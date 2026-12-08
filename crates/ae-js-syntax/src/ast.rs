@@ -127,6 +127,9 @@ pub struct Class {
     pub name: Option<String>,
     /// `extends` expression.
     pub super_class: Option<Box<Expr>>,
+    /// Class decorator expressions in source order (`@a @b class C {}`).
+    /// Empty without decorators (proposal-decorators `ClassDeclaration`).
+    pub decorators: Vec<Expr>,
     /// Methods and fields in source order.
     pub elements: Vec<ClassElement>,
 }
@@ -144,8 +147,10 @@ pub enum ClassElement {
         kind: MethodKind,
         /// `static` method.
         is_static: bool,
+        /// Decorator expressions in source order.
+        decorators: Vec<Expr>,
     },
-    /// Public instance or static field.
+    /// Public instance or static field, or an auto-accessor (`accessor x`).
     Field {
         /// Name.
         key: PropKey,
@@ -153,6 +158,11 @@ pub enum ClassElement {
         init: Option<Expr>,
         /// `static` field.
         is_static: bool,
+        /// Decorator expressions in source order.
+        decorators: Vec<Expr>,
+        /// `accessor` field: a getter/setter pair over a private slot
+        /// (proposal-decorators `FieldDefinition` `accessor` prefix).
+        auto: bool,
     },
     /// Class static initialization block (ECMA-262 §15.7.14).
     StaticBlock {
@@ -193,6 +203,8 @@ pub enum ForLeft {
         kind: VarKind,
         /// Binding.
         binding: Binding,
+        /// Annex B initializer on a sloppy `for (var id = init in ...)`.
+        init: Option<Expr>,
     },
     /// Assignment target expression.
     Expr(Expr),
@@ -335,6 +347,60 @@ pub enum Stmt {
     },
     /// `debugger`.
     Debugger,
+    /// `import` or `export` (module goal only).
+    Module(ModuleItem),
+}
+
+/// One module import or export.
+///
+/// Spec: ECMA-262 §16.2.2 (`ModuleItem`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModuleItem {
+    /// `import` declaration. `names` entries are `(imported, local)`.
+    Import {
+        /// Default binding, if present. Also the local binding of `import source`.
+        default_bind: Option<String>,
+        /// Named imports.
+        names: Vec<(String, String)>,
+        /// `import * as` binding.
+        namespace: Option<String>,
+        /// Module specifier.
+        specifier: String,
+        /// `with` clause entries, in source order. Keys are decoded strings.
+        attributes: Vec<(String, String)>,
+        /// `import source` binding (ECMA-262 source-phase import).
+        source_phase: bool,
+        /// `import defer * as` namespace. The module is not evaluated with the importer.
+        deferred: bool,
+    },
+    /// `export` of a declaration.
+    ExportDecl(Box<Stmt>),
+    /// `export { ... }` or `export { ... } from`.
+    /// Entries are `(local_or_imported, exported)`.
+    ExportNames {
+        /// Exported pairs.
+        names: Vec<(String, String)>,
+        /// Source module when this is `export ... from`.
+        from: Option<String>,
+        /// `with` clause on `export ... from`. Empty when there is no `from`.
+        attributes: Vec<(String, String)>,
+    },
+    /// `export *` or `export * as ns`.
+    ExportAll {
+        /// Source module.
+        specifier: String,
+        /// `export * as` name. Absent for a bare star export.
+        namespace: Option<String>,
+        /// `with` clause entries.
+        attributes: Vec<(String, String)>,
+    },
+    /// `export default`.
+    ExportDefault {
+        /// Function or class declaration, when the default is one.
+        decl: Option<Box<Stmt>>,
+        /// Assignment expression, when the default is not a declaration.
+        expr: Option<Expr>,
+    },
 }
 
 /// Unary operator.
@@ -496,8 +562,10 @@ pub enum Arg {
 pub enum TemplatePart {
     /// Cooked text, with the verbatim raw chunk alongside for tagged templates.
     Text {
-        /// Escape-processed value (ECMA-262 §12.8.6 `TV`).
-        cooked: String,
+        /// Escape-processed value (ECMA-262 §12.8.6 `TV`). `None` is an
+        /// invalid escape: a syntax error in an untagged template, and
+        /// `undefined` in a tagged one.
+        cooked: Option<String>,
         /// Unprocessed source text (ECMA-262 §12.8.6 `TRV`).
         raw: String,
     },
@@ -519,6 +587,8 @@ pub enum Expr {
     Super,
     /// `new.target`.
     NewTarget,
+    /// `import.meta` (ECMA-262 `ImportMeta`). Only valid in module goal code.
+    ImportMeta,
     /// `null`.
     Null,
     /// `true` / `false`.
@@ -536,10 +606,12 @@ pub enum Expr {
     BigInt(String),
     /// String literal.
     String {
-        /// Value.
+        /// Scalar value. Lossy when `units` is present.
         value: String,
         /// Contained a legacy octal escape.
         legacy_octal_escape: bool,
+        /// UTF-16 code units when the literal contains an unpaired surrogate.
+        units: Option<Vec<u16>>,
     },
     /// Regular expression literal.
     Regex {
@@ -548,10 +620,22 @@ pub enum Expr {
         /// Flags source.
         flags: String,
     },
-    /// Array literal. `None` is a hole.
-    Array(Vec<Option<Expr>>),
+    /// Array literal. `None` is a hole. `trailing_comma` distinguishes
+    /// `[...x,]` from `[...x]`: the former is a valid literal but an invalid
+    /// assignment pattern (ECMA-262 §13.15.5.2), so the cover grammar needs it.
+    Array {
+        /// Element expressions; `None` is an elision hole.
+        elements: Vec<Option<Expr>>,
+        /// A comma appeared directly before the closing bracket.
+        trailing_comma: bool,
+    },
     /// Object literal.
-    Object(Vec<ObjProp>),
+    Object {
+        /// Property definitions in source order.
+        props: Vec<ObjProp>,
+        /// A comma appeared directly before the closing brace.
+        trailing_comma: bool,
+    },
     /// Parenthesized expression. Preserved so `??` / `&&` / `||` mixing can see real parentheses.
     Paren(Box<Expr>),
     /// Function expression.
@@ -562,6 +646,19 @@ pub enum Expr {
     Arrow(Func),
     /// `await` in an async function body (ECMA-262 §14.8 / §25.7).
     Await(Box<Expr>),
+    /// `import(specifier)` or `import.source(specifier)` (ECMA-262 §13.3.10).
+    /// `options` is the second argument when present. Source-phase calls have
+    /// no options expression.
+    ImportCall {
+        /// Module specifier expression.
+        specifier: Box<Expr>,
+        /// Optional options expression.
+        options: Option<Box<Expr>>,
+        /// `import.source(...)` rather than `import(...)`.
+        source_phase: bool,
+        /// `import.defer(...)`.
+        defer_phase: bool,
+    },
     /// `yield` in a generator body (ECMA-262 §27.3). `delegate` marks `yield*`;
     /// the operand is absent for a bare `yield`.
     Yield {
@@ -663,7 +760,7 @@ pub struct Script {
     pub body: Vec<Stmt>,
     /// `"use strict"` prologue or an inherited strict context.
     pub strict: bool,
-    /// Parsed with the Module goal. Always strict. `await` is reserved, and
-    /// `await using` is legal at the top level.
+    /// Parsed with the Module goal. Always strict. `using` is legal at the
+    /// top level and `await` is reserved as a binding name.
     pub module: bool,
 }

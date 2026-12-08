@@ -152,11 +152,7 @@ impl<'gc> Interp<'gc> {
         }
     }
     fn error_realm_proto(&mut self, name: &str) -> Option<Gc<'gc, JsCell>> {
-        let callee_cell = if let Some(cell) = self.native_callees.last() {
-            *cell
-        } else {
-            self.frames.last()?.callee.cell?
-        };
+        let callee_cell = self.running_callee_cell()?;
         let global = self
             .scope
             .read_field(callee_cell, |c| &c.realm)
@@ -374,7 +370,10 @@ impl<'gc> Interp<'gc> {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             return Ok(object.strict);
         }
-        Ok(kind == KIND_FUNCTION)
+        // test262 host contract: the [[IsHTMLDDA]] object is callable and
+        // returns null. `typeof` still reports `undefined` because that check
+        // runs before this one (ECMA-262 §B.5.2).
+        Ok(kind == KIND_FUNCTION || kind == crate::cell::KIND_HTMLDDA)
     }
 
     pub(crate) fn is_array(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -767,8 +766,10 @@ impl<'gc> Interp<'gc> {
         if let (Some(a), Some(b)) = (self.as_number(left), self.as_number(right)) {
             return Ok(value::number_strict_eq(a, b));
         }
-        if let (Some(a), Some(b)) = (self.primitive_string(left)?, self.primitive_string(right)?) {
-            return Ok(a == b);
+        if self.primitive_string(left)?.is_some() && self.primitive_string(right)?.is_some() {
+            // Lone surrogates compare by code unit. The lossy `text` of two
+            // different unpaired units is the same replacement character.
+            return Ok(self.string_units(left)? == self.string_units(right)?);
         }
         if let (Some(a), Some(b)) = (self.symbol_id(left), self.symbol_id(right)) {
             return Ok(a == b);
@@ -1662,6 +1663,26 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
+    /// UTF-16 code units of a string. A primitive string with unpaired
+    /// surrogates answers its stored units; every other value goes through
+    /// `ToString` and then `encode_utf16`.
+    pub(crate) fn string_units(&mut self, val: Val<'gc>) -> Result<Vec<u16>, Fail<'gc>> {
+        if let Some(cell) = val.cell {
+            let snap = {
+                let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+                (cell_ref.kind == KIND_STRING)
+                    .then(|| (cell_ref.text.clone(), cell_ref.code_units.clone()))
+            };
+            if let Some((text, units)) = snap {
+                if units.is_empty() {
+                    return Ok(text.encode_utf16().collect());
+                }
+                return Ok(units);
+            }
+        }
+        Ok(self.to_string(val)?.encode_utf16().collect())
+    }
+
     pub(crate) fn new_string(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
         let proto = self.string_proto;
         let owned = text.to_owned();
@@ -1673,6 +1694,29 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         Ok(Val::from_cell(cell))
+    }
+
+    /// A string from UTF-16 code units. Well-formed sequences store the
+    /// scalar `String`; unpaired surrogates keep the units beside a lossy
+    /// display copy (ECMA-262 §6.1.4).
+    pub(crate) fn new_string_units(&mut self, units: &[u16]) -> Result<Val<'gc>, Fail<'gc>> {
+        match String::from_utf16(units) {
+            Ok(text) => self.new_string(&text),
+            Err(_) => {
+                let proto = self.string_proto;
+                let text = String::from_utf16_lossy(units);
+                let owned = units.to_vec();
+                let cell = self.alloc_with(|token| {
+                    let mut cell = JsCell::blank(KIND_STRING);
+                    cell.extensible = false;
+                    cell.text = text;
+                    cell.code_units = owned;
+                    cell.proto = token.field(proto);
+                    cell
+                })?;
+                Ok(Val::from_cell(cell))
+            }
+        }
     }
 
     pub(crate) fn new_string_box(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1719,14 +1763,60 @@ impl<'gc> Interp<'gc> {
         let proto = self.regexp_proto;
         let pattern = pattern.to_owned();
         let flags = flags.to_owned();
+        let realm = self.active_realm_global()?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_REGEXP);
             cell.proto = token.field(proto);
             cell.text = pattern;
             cell.flags = flags;
+            cell.realm = token.field(realm);
             cell
         })?;
         Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn mark_regexp_subclass(&mut self, re: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = re.cell else {
+            return Ok(());
+        };
+        self.scope
+            .mutate_cell(cell, |object, _| object.derived = true)
+            .map_err(fail_gc)
+    }
+
+    /// Realm global of the builtin currently running, else the active frame's
+    /// function, else this VM's global.
+    /// The builtin is the running context only when it was entered after the
+    /// current frame. A function invoked through `Function.prototype.call`
+    /// keeps `call` on the native stack, but the running realm is the
+    /// function's (ECMA-262 §9.3.1).
+    pub(crate) fn running_callee_cell(&self) -> Option<Gc<'gc, JsCell>> {
+        let frame = self.frames.last();
+        let native_above = frame
+            .map(|frame| self.native_callees.len() > frame.native_depth)
+            .unwrap_or(!self.native_callees.is_empty());
+        if native_above {
+            self.native_callees
+                .last()
+                .copied()
+                .or_else(|| frame.and_then(|frame| frame.callee.cell))
+        } else {
+            frame
+                .and_then(|frame| frame.callee.cell)
+                .or_else(|| self.native_callees.last().copied())
+        }
+    }
+
+    pub(crate) fn active_realm_global(&mut self) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = self.running_callee_cell() else {
+            return Ok(self.global);
+        };
+        let global = self
+            .scope
+            .read_field(cell, |object| &object.realm)
+            .map_err(fail_gc)?
+            .unwrap_or(self.global);
+        Ok(global)
     }
 
     fn alloc_ordinary(&mut self, proto: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1800,6 +1890,7 @@ impl<'gc> Interp<'gc> {
             field_inits: func.field_inits.clone(),
             no_arguments: func.no_arguments,
             mapped_params: func.mapped_params.clone(),
+            non_simple_params: func.non_simple_params,
         })
     }
 
@@ -1842,6 +1933,7 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn const_str(&self, idx: u32) -> Result<String, Fail<'gc>> {
         match self.program.constants.get(value::u32_as_usize(idx)) {
             Some(ae_js_bytecode::Constant::String(text)) => Ok(text.clone()),
+            Some(ae_js_bytecode::Constant::Wtf16(units)) => Ok(String::from_utf16_lossy(units)),
             _ => Err(host("bad string constant")),
         }
     }

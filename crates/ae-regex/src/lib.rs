@@ -608,7 +608,6 @@ mod tests {
             r"(?<a>x)\k<b>",
             r"(?<a>x)(?<a>y)",
             r"(?<\u0061>x)(?<a>y)",
-            r"(?<a>x)|(?<a>y)",
         ] {
             assert!(
                 RegExp::compile(pattern, "").is_err(),
@@ -621,6 +620,8 @@ mod tests {
         assert!(RegExp::compile(r"(?<a>x)\k<b>", "").is_err());
         let duplicate = error_from(RegExp::compile(r"(?<a>x)(?<a>y)", ""), "compile")?;
         assert!(duplicate.message.contains("duplicate capture group name"));
+        let across = RegExp::compile(r"(?<a>x)|(?<a>y)", "")?;
+        assert_eq!(across.named_groups().len(), 2);
         let unknown = error_from(RegExp::compile(r"(?<a>x)\k<b>", ""), "compile")?;
         assert!(unknown.message.contains("unknown capture group name"));
         Ok(())

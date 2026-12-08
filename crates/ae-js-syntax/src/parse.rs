@@ -98,17 +98,16 @@ pub fn parse_script_with_strict(
 
 /// Parses `source` as a module.
 ///
-/// Modules are strict. `await` is reserved as a binding name in every nested
-/// scope, and an `await` expression or `await using` declaration is legal at
-/// the top level, outside nested functions (ECMA-262 §16.1, §14.1). Import
-/// and export declarations are rejected.
+/// Modules are strict, `await` is reserved as a binding or label, and an
+/// `await` expression is legal at the top level (ECMA-262 §16.1, §14.1).
 ///
 /// # Errors
 /// Returns [`SyntaxError`] for invalid syntax or a host stack guard trip.
 pub fn parse_module(source: &str) -> Result<Script, SyntaxError> {
-    let mut parser = Parser::new(source)?;
+    let mut parser = Parser::open(source, false)?;
     parser.in_module = true;
     parser.module_top = true;
+    parser.allow_module_items = true;
     let mut body = parser.parse_stmt_list(0, true)?;
     if parser.cur.kind != Tok::Eof {
         return Err(parser.err("unexpected token after module"));
@@ -179,6 +178,15 @@ pub fn parse_dynamic_function(
     if directive {
         propagate_strict(&mut body);
         enforce_strict_list(&body)?;
+        // ECMA-262 §20.2.1.1 CreateDynamicFunction: in strict mode the
+        // formal parameters reject eval/arguments and the strict reserved
+        // words exactly as a source-declared strict function does.
+        for param in &params {
+            enforce_strict_binding(&param.binding)?;
+        }
+        if let Some(rest) = &rest {
+            enforce_strict_binding(rest)?;
+        }
         reject_duplicate_or_strict_params(&params, rest.as_deref())?;
     } else if params_are_non_simple(&params, rest.as_deref()) {
         reject_duplicate_or_strict_params(&params, rest.as_deref())?;
@@ -208,11 +216,14 @@ struct Parser<'a> {
     lex: Lexer<'a>,
     cur: Token,
     in_async: bool,
-    /// Module goal. `await` stays reserved inside nested functions.
+    /// Module goal. `await` is reserved as a binding name in every nested
+    /// function, not only in async functions.
     in_module: bool,
     /// Top level of a module, outside nested functions. `await` expressions
-    /// and `await using` are legal here.
+    /// are legal here.
     module_top: bool,
+    /// `import` and `export` are legal only in the module's own statement list.
+    allow_module_items: bool,
     in_generator: bool,
     /// Set while parsing a class static initialization block body: `await`
     /// is a reserved identifier there even though await expressions are not
@@ -237,11 +248,20 @@ struct Parser<'a> {
     /// The regex flag the most recent lexer read used — the classification
     /// of whatever token that read produced.
     last_regex_flag: bool,
+    /// Arrow forms are AssignmentExpressions. Once a lower-precedence
+    /// operator has taken its left operand, a following `=>` is a syntax
+    /// error (`#f in () => {}`, `1 + () => 1`), not an arrow.
+    allow_arrow: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Result<Self, SyntaxError> {
+        Self::open(source, true)
+    }
+
+    fn open(source: &'a str, html_comments: bool) -> Result<Self, SyntaxError> {
         let mut lex = Lexer::new(source);
+        lex.allow_html_comments = html_comments;
         let cur = lex.read(true)?;
         Ok(Self {
             lex,
@@ -249,6 +269,7 @@ impl<'a> Parser<'a> {
             in_async: false,
             in_module: false,
             module_top: false,
+            allow_module_items: false,
             in_generator: false,
             in_static_block: false,
             active_labels: Vec::new(),
@@ -256,44 +277,12 @@ impl<'a> Parser<'a> {
             no_fn_decl: false,
             brace_stack: Vec::new(),
             last_regex_flag: true,
+            allow_arrow: false,
         })
     }
 
     fn err(&self, message: impl Into<String>) -> SyntaxError {
         SyntaxError::at(self.lex.source(), self.cur.offset, message)
-    }
-
-    /// Await expressions and `await using` are legal in async functions and
-    /// at module top level. Nested functions clear `module_top`.
-    fn await_expr_ok(&self) -> bool {
-        self.in_async || self.module_top
-    }
-
-    /// `await` is not a binding or identifier reference in modules, async
-    /// functions, or static blocks.
-    fn await_reserved(&self) -> bool {
-        self.in_async || self.in_module || self.in_static_block
-    }
-
-    /// Import and export declarations are not part of this evaluator.
-    /// `import(` stays a call expression.
-    fn reject_module_declaration(&mut self) -> Result<(), SyntaxError> {
-        if !self.in_module {
-            return Ok(());
-        }
-        if self.cur_is_exact("export") {
-            return Err(self.err("export declarations are not supported"));
-        }
-        if self.cur_is_exact("import") {
-            let mark = self.mark();
-            self.advance()?;
-            let call = self.cur.kind == Tok::LParen;
-            self.rewind(mark);
-            if !call {
-                return Err(self.err("import declarations are not supported"));
-            }
-        }
-        Ok(())
     }
 
     fn depth(&self, depth: u32) -> Result<(), SyntaxError> {
@@ -320,7 +309,11 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) -> Result<(), SyntaxError> {
-        let regex = if matches!(self.cur.kind, Tok::RBrace) {
+        let regex = if self.await_operator_token() {
+            // `await` takes a UnaryExpression, so `/` starts a
+            // RegularExpressionLiteral (ECMA-262 §12.9.5).
+            true
+        } else if matches!(self.cur.kind, Tok::RBrace) {
             // A brace that opened in expression-start position closed an
             // object literal or destructuring — a value — so what follows
             // divides rather than opening a regex. Blocks close in statement
@@ -397,8 +390,10 @@ impl<'a> Parser<'a> {
         if lexical && name == "let" {
             return Err(self.err("'let' is not a valid lexical binding name"));
         }
-        if self.await_reserved() && name == "await" {
-            return Err(self.err("'await' is not a valid binding name here"));
+        if (self.in_module || self.in_async || self.in_static_block) && name == "await" {
+            return Err(
+                self.err("'await' is not a valid binding name in a module or async function")
+            );
         }
         if self.in_generator && name == "yield" {
             return Err(self.err("'yield' is not a valid binding name in a generator"));
@@ -408,6 +403,457 @@ impl<'a> Parser<'a> {
         }
         self.advance()?;
         Ok(name)
+    }
+
+    fn module_top_decl(&self, kind: &str) -> Result<(), SyntaxError> {
+        if self.in_module && self.module_top && self.allow_module_items && !self.no_lexical_decl {
+            return Ok(());
+        }
+        Err(self.err(format!(
+            "{kind} declarations can only appear at the top level of a module"
+        )))
+    }
+
+    fn eat_contextual(&mut self, word: &str) -> Result<bool, SyntaxError> {
+        if self.cur.escaped {
+            return Ok(false);
+        }
+        if matches!(&self.cur.kind, Tok::Ident(name) if name == word) {
+            self.advance()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn expect_contextual(&mut self, word: &str) -> Result<(), SyntaxError> {
+        if self.eat_contextual(word)? {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected '{word}'")))
+        }
+    }
+
+    fn module_export_name(&mut self) -> Result<String, SyntaxError> {
+        if let Tok::String {
+            value,
+            legacy_octal_escape,
+            units,
+        } = &self.cur.kind
+        {
+            if *legacy_octal_escape {
+                return Err(self.err("legacy octal escape in module export name"));
+            }
+            // ModuleExportName rejects a StringLiteral that is not
+            // well-formed Unicode (ECMA-262 §16.2.3.1). Unpaired surrogates
+            // are the case the lexer records as UTF-16 units.
+            if units.is_some() {
+                return Err(self.err("module export name is not well-formed Unicode"));
+            }
+            let name = value.clone();
+            self.advance()?;
+            return Ok(name);
+        }
+        let name = match &self.cur.kind {
+            Tok::Ident(name) | Tok::EscapedKw(name) => name.clone(),
+            Tok::Kw(kw) => keyword_token_name(*kw)
+                .ok_or_else(|| self.err("expected export name"))?
+                .to_owned(),
+            _ => return Err(self.err("expected export name")),
+        };
+        self.advance()?;
+        Ok(name)
+    }
+
+    fn take_specifier(&mut self) -> Result<String, SyntaxError> {
+        let Tok::String {
+            value,
+            legacy_octal_escape,
+            ..
+        } = &self.cur.kind
+        else {
+            return Err(self.err("expected a module specifier string"));
+        };
+        if *legacy_octal_escape {
+            return Err(self.err("legacy octal escape in module specifier"));
+        }
+        let value = value.clone();
+        self.advance()?;
+        Ok(value)
+    }
+
+    /// Entries are `(left, right, left_is_local_binding)`.
+    fn parse_name_pairs(
+        &mut self,
+        export: bool,
+    ) -> Result<Vec<(String, String, bool)>, SyntaxError> {
+        self.expect(Tok::LBrace, "'{'")?;
+        let mut names = Vec::new();
+        if self.cur.kind != Tok::RBrace {
+            loop {
+                let first_was_string = matches!(self.cur.kind, Tok::String { .. });
+                let first_was_reserved = matches!(self.cur.kind, Tok::Kw(_) | Tok::EscapedKw(_));
+                let left_is_binding = !first_was_string && !first_was_reserved;
+                let first = self.module_export_name()?;
+                let (left, right) = if self.eat_contextual("as")? {
+                    let second = if export {
+                        self.module_export_name()?
+                    } else {
+                        self.take_name(true, true)?
+                    };
+                    (first, second)
+                } else if !export && (first_was_string || first_was_reserved) {
+                    return Err(self.err("a module name in this position requires 'as'"));
+                } else if export && first_was_string {
+                    // `export { "name" } from "..."` re-exports that name.
+                    // Without `from`, the later binding check rejects it.
+                    let exported = first.clone();
+                    (first, exported)
+                } else if !export && (first == "eval" || first == "arguments") {
+                    return Err(self.err("cannot bind 'eval' or 'arguments' in strict mode"));
+                } else {
+                    let local = first.clone();
+                    (first, local)
+                };
+                names.push((left, right, left_is_binding));
+                if !self.bump_if(Tok::Comma)? || self.cur.kind == Tok::RBrace {
+                    break;
+                }
+            }
+        }
+        self.expect(Tok::RBrace, "'}'")?;
+        Ok(names)
+    }
+
+    /// `with { ... }` or the legacy `assert { ... }` (no line terminator before
+    /// `assert`). Duplicate decoded keys are a syntax error.
+    fn parse_with_clause(&mut self) -> Result<Vec<(String, String)>, SyntaxError> {
+        if !self.at_attributes_keyword() {
+            return Ok(Vec::new());
+        }
+        self.advance()?;
+        self.expect(Tok::LBrace, "'{'")?;
+        let mut attributes = Vec::new();
+        if self.cur.kind != Tok::RBrace {
+            loop {
+                let key = self.attribute_key()?;
+                self.expect(Tok::Colon, "':'")?;
+                let value = self.attribute_value()?;
+                if attributes.iter().any(|(found, _)| found == &key) {
+                    return Err(self.err("duplicate import attribute key"));
+                }
+                attributes.push((key, value));
+                if !self.bump_if(Tok::Comma)? || self.cur.kind == Tok::RBrace {
+                    break;
+                }
+            }
+        }
+        self.expect(Tok::RBrace, "'}'")?;
+        Ok(attributes)
+    }
+
+    fn at_attributes_keyword(&self) -> bool {
+        if self.at_kw(Kw::With) {
+            return true;
+        }
+        // Legacy `assert` keyword. A line terminator makes it a statement.
+        self.cur_is_exact("assert") && !self.cur.newline_before
+    }
+
+    fn attribute_key(&mut self) -> Result<String, SyntaxError> {
+        if matches!(self.cur.kind, Tok::String { .. }) {
+            return self.module_string_value("import attribute key");
+        }
+        let name = match &self.cur.kind {
+            Tok::Ident(name) => name.clone(),
+            Tok::Kw(kw) => keyword_token_name(*kw)
+                .ok_or_else(|| self.err("expected an import attribute key"))?
+                .to_owned(),
+            _ => return Err(self.err("expected an import attribute key")),
+        };
+        self.advance()?;
+        Ok(name)
+    }
+
+    fn attribute_value(&mut self) -> Result<String, SyntaxError> {
+        if !matches!(self.cur.kind, Tok::String { .. }) {
+            return Err(self.err("import attribute value must be a string"));
+        }
+        self.module_string_value("import attribute value")
+    }
+
+    fn module_string_value(&mut self, what: &str) -> Result<String, SyntaxError> {
+        let Tok::String {
+            value,
+            legacy_octal_escape,
+            ..
+        } = &self.cur.kind
+        else {
+            return Err(self.err(format!("expected a string for {what}")));
+        };
+        if *legacy_octal_escape {
+            return Err(self.err(format!("legacy octal escape in {what}")));
+        }
+        let value = value.clone();
+        self.advance()?;
+        Ok(value)
+    }
+
+    /// `import source Binding from "..."` is a source-phase import.
+    /// `import source from "..."` is a default import whose local name is `source`.
+    fn source_phase_import(&mut self) -> Result<bool, SyntaxError> {
+        if !self.cur_is_exact("source") {
+            return Ok(false);
+        }
+        let mark = self.mark();
+        self.advance()?;
+        let phase = if self.cur.kind == Tok::Comma {
+            false
+        } else if self.cur_is_exact("from") {
+            let nested = self.mark();
+            self.advance()?;
+            let from_clause = matches!(self.cur.kind, Tok::String { .. });
+            self.rewind(nested);
+            !from_clause
+        } else {
+            matches!(self.cur.kind, Tok::Ident(_))
+        };
+        self.rewind(mark);
+        Ok(phase)
+    }
+
+    fn parse_import(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.module_top_decl("import")?;
+        self.advance()?;
+        if self.cur.kind == Tok::LParen {
+            return Err(self.err("dynamic import is not a module declaration"));
+        }
+        if matches!(self.cur.kind, Tok::String { .. }) {
+            let specifier = self.take_specifier()?;
+            let attributes = self.parse_with_clause()?;
+            self.semi()?;
+            return Ok(Stmt::Module(ModuleItem::Import {
+                default_bind: None,
+                names: Vec::new(),
+                namespace: None,
+                specifier,
+                attributes,
+                source_phase: false,
+                deferred: false,
+            }));
+        }
+        if self.defer_namespace_import()? {
+            self.advance()?;
+            if self.cur.kind != Tok::Star {
+                return Err(self.err("import defer expects '* as'"));
+            }
+            self.advance()?;
+            self.expect_contextual("as")?;
+            let namespace = Some(self.take_name(true, true)?);
+            self.expect_contextual("from")?;
+            let specifier = self.take_specifier()?;
+            let attributes = self.parse_with_clause()?;
+            self.semi()?;
+            let _ = depth;
+            return Ok(Stmt::Module(ModuleItem::Import {
+                default_bind: None,
+                names: Vec::new(),
+                namespace,
+                specifier,
+                attributes,
+                source_phase: false,
+                deferred: true,
+            }));
+        }
+        if self.source_phase_import()? {
+            self.advance()?;
+            let local = self.take_name(true, true)?;
+            self.expect_contextual("from")?;
+            let specifier = self.take_specifier()?;
+            let attributes = self.parse_with_clause()?;
+            self.semi()?;
+            let _ = depth;
+            return Ok(Stmt::Module(ModuleItem::Import {
+                default_bind: Some(local),
+                names: Vec::new(),
+                namespace: None,
+                specifier,
+                attributes,
+                source_phase: true,
+                deferred: false,
+            }));
+        }
+        let mut default_bind = None;
+        let mut namespace = None;
+        let mut names = Vec::new();
+        if self.cur.kind == Tok::Star {
+            self.advance()?;
+            self.expect_contextual("as")?;
+            namespace = Some(self.take_name(true, true)?);
+        } else if self.cur.kind == Tok::LBrace {
+            names = self
+                .parse_name_pairs(false)?
+                .into_iter()
+                .map(|(imported, local, _)| (imported, local))
+                .collect();
+        } else {
+            default_bind = Some(self.take_name(true, true)?);
+            if self.bump_if(Tok::Comma)? {
+                if self.cur.kind == Tok::Star {
+                    self.advance()?;
+                    self.expect_contextual("as")?;
+                    namespace = Some(self.take_name(true, true)?);
+                } else if self.cur.kind == Tok::LBrace {
+                    names = self
+                        .parse_name_pairs(false)?
+                        .into_iter()
+                        .map(|(imported, local, _)| (imported, local))
+                        .collect();
+                } else {
+                    return Err(self.err("expected named imports"));
+                }
+            }
+        }
+        self.expect_contextual("from")?;
+        let specifier = self.take_specifier()?;
+        let attributes = self.parse_with_clause()?;
+        self.semi()?;
+        let _ = depth;
+        Ok(Stmt::Module(ModuleItem::Import {
+            default_bind,
+            names,
+            namespace,
+            specifier,
+            attributes,
+            source_phase: false,
+            deferred: false,
+        }))
+    }
+
+    /// `import defer * as ns` is a deferred namespace import.
+    /// `import defer from "..."` is a default import named `defer`.
+    fn defer_namespace_import(&mut self) -> Result<bool, SyntaxError> {
+        if !self.cur_is_exact("defer") {
+            return Ok(false);
+        }
+        let mark = self.mark();
+        self.advance()?;
+        let deferred = self.cur.kind == Tok::Star;
+        self.rewind(mark);
+        Ok(deferred)
+    }
+
+    fn parse_export(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.module_top_decl("export")?;
+        self.advance()?;
+        if self.cur.kind == Tok::Star {
+            self.advance()?;
+            let namespace = if self.eat_contextual("as")? {
+                Some(self.module_export_name()?)
+            } else {
+                None
+            };
+            self.expect_contextual("from")?;
+            let specifier = self.take_specifier()?;
+            let attributes = self.parse_with_clause()?;
+            self.semi()?;
+            return Ok(Stmt::Module(ModuleItem::ExportAll {
+                specifier,
+                namespace,
+                attributes,
+            }));
+        }
+        if self.cur.kind == Tok::LBrace {
+            let parsed = self.parse_name_pairs(true)?;
+            let (from, attributes) = if self.eat_contextual("from")? {
+                let specifier = self.take_specifier()?;
+                let attributes = self.parse_with_clause()?;
+                (Some(specifier), attributes)
+            } else {
+                (None, Vec::new())
+            };
+            if from.is_none() {
+                for (local, _, binding) in &parsed {
+                    if !binding || local == "eval" || local == "arguments" {
+                        return Err(self.err(format!("'{local}' is not a local export binding")));
+                    }
+                }
+            }
+            let names = parsed
+                .into_iter()
+                .map(|(left, right, _)| (left, right))
+                .collect();
+            self.semi()?;
+            return Ok(Stmt::Module(ModuleItem::ExportNames {
+                names,
+                from,
+                attributes,
+            }));
+        }
+        if self.eat_kw(Kw::Default)? {
+            return self.parse_export_default(depth);
+        }
+        let decl = self.parse_stmt(depth, false)?;
+        if !matches!(
+            decl,
+            Stmt::Var { .. } | Stmt::Function { .. } | Stmt::Class(_)
+        ) {
+            return Err(self.err("export expects a declaration"));
+        }
+        Ok(Stmt::Module(ModuleItem::ExportDecl(Box::new(decl))))
+    }
+
+    fn parse_export_default(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        if self.cur_is_exact("async") {
+            let mark = self.mark();
+            self.advance()?;
+            if self.at_kw(Kw::Function) && !self.cur.newline_before {
+                self.advance()?;
+                let is_generator = self.bump_if(Tok::Star)?;
+                let mut func =
+                    self.parse_function(depth + 1, true, true, false, true, is_generator)?;
+                if func.name.is_none() {
+                    func.name = Some("*default*".to_owned());
+                }
+                return Ok(Stmt::Module(ModuleItem::ExportDefault {
+                    decl: Some(Box::new(Stmt::Function {
+                        func,
+                        annex_b: false,
+                    })),
+                    expr: None,
+                }));
+            }
+            self.rewind(mark);
+        }
+        if self.at_kw(Kw::Function) {
+            self.advance()?;
+            let is_generator = self.bump_if(Tok::Star)?;
+            let mut func =
+                self.parse_function(depth + 1, true, true, false, false, is_generator)?;
+            if func.name.is_none() {
+                func.name = Some("*default*".to_owned());
+            }
+            return Ok(Stmt::Module(ModuleItem::ExportDefault {
+                decl: Some(Box::new(Stmt::Function {
+                    func,
+                    annex_b: false,
+                })),
+                expr: None,
+            }));
+        }
+        if self.at_kw(Kw::Class) {
+            self.advance()?;
+            let class = self.parse_class(depth + 1, true, Vec::new())?;
+            return Ok(Stmt::Module(ModuleItem::ExportDefault {
+                decl: Some(Box::new(Stmt::Class(class))),
+                expr: None,
+            }));
+        }
+        let expr = self.parse_assign(depth + 1, true)?;
+        self.semi()?;
+        Ok(Stmt::Module(ModuleItem::ExportDefault {
+            decl: None,
+            expr: Some(expr),
+        }))
     }
 
     fn parse_stmt_list(&mut self, depth: u32, until_eof: bool) -> Result<Vec<Stmt>, SyntaxError> {
@@ -421,7 +867,6 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self, depth: u32, annex_ok: bool) -> Result<Stmt, SyntaxError> {
         self.depth(depth)?;
-        self.reject_module_declaration()?;
         match self.cur.kind {
             Tok::Semi => {
                 self.advance()?;
@@ -479,7 +924,29 @@ impl<'a> Parser<'a> {
                     );
                 }
                 self.advance()?;
-                Ok(Stmt::Class(self.parse_class(depth + 1, false)?))
+                Ok(Stmt::Class(self.parse_class(
+                    depth + 1,
+                    false,
+                    Vec::new(),
+                )?))
+            }
+            // ClassDeclaration : DecoratorList? class BindingIdentifier ClassTail
+            Tok::At => {
+                if self.no_lexical_decl {
+                    return Err(
+                        self.err("class declarations are not valid single-statement bodies")
+                    );
+                }
+                let decorators = self.parse_decorators(depth + 1)?;
+                if !self.at_kw(Kw::Class) {
+                    return Err(self.err("decorators are only valid on classes"));
+                }
+                self.advance()?;
+                Ok(Stmt::Class(self.parse_class(
+                    depth + 1,
+                    false,
+                    decorators,
+                )?))
             }
             Tok::Kw(Kw::If) => self.parse_if(depth),
             Tok::Kw(Kw::While) => self.parse_while(depth),
@@ -497,8 +964,18 @@ impl<'a> Parser<'a> {
                 self.semi()?;
                 Ok(Stmt::Debugger)
             }
-            Tok::Kw(Kw::Import) => Err(self.err("import declarations are not implemented")),
-            Tok::Kw(Kw::Export) => Err(self.err("export declarations are not implemented")),
+            Tok::Kw(Kw::Import) => {
+                let mark = self.mark();
+                self.advance()?;
+                let call = matches!(self.cur.kind, Tok::LParen | Tok::Dot);
+                self.rewind(mark);
+                if call {
+                    self.parse_expr_stmt(depth)
+                } else {
+                    self.parse_import(depth)
+                }
+            }
+            Tok::Kw(Kw::Export) => self.parse_export(depth),
             Tok::Kw(Kw::Enum) => Err(self.err("'enum' is reserved")),
             Tok::Ident(_) => {
                 if self.cur_is_exact("async") {
@@ -564,6 +1041,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `await` is an operator only when spelled exactly, in a context that
+    /// allows AwaitExpression. Static blocks reserve the identifier and do
+    /// not allow the expression (ECMA-262 §15.7.14).
+    fn await_operator_token(&self) -> bool {
+        !self.in_static_block && (self.in_async || self.module_top) && self.cur_is_exact("await")
+    }
+
     fn cur_is(&self, name: &str) -> bool {
         matches!(&self.cur.kind, Tok::Ident(got) if got == name)
     }
@@ -626,6 +1110,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_inner(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        let saved = self.allow_module_items;
+        self.allow_module_items = false;
+        let result = self.parse_braced_statements(depth);
+        self.allow_module_items = saved;
+        result
+    }
+
+    fn parse_braced_statements(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.expect(Tok::LBrace, "'{'")?;
         let mut body = Vec::new();
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
@@ -675,7 +1167,8 @@ impl<'a> Parser<'a> {
         // `await using` declares in async contexts only (ECMA-262 §14.3.3) —
         // outside them the tokens stay an ordinary await expression over the
         // `using` identifier.
-        if self.cur_is_exact("await") && self.await_expr_ok() && !self.no_lexical_decl {
+        if self.cur_is_exact("await") && (self.in_async || self.module_top) && !self.no_lexical_decl
+        {
             let mark = self.mark();
             self.advance()?;
             let using_next = self.cur_is_exact("using");
@@ -799,8 +1292,10 @@ impl<'a> Parser<'a> {
     fn parse_for(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.advance()?;
         // `for await (` and `for (await using …)` are valid in async functions
-        // and at module top level (ECMA-262 §14.7.5).
-        let is_await = self.cur_is_exact("await") && self.await_expr_ok();
+        // and at module top level (ECMA-262 §14.7.5). Nested functions clear
+        // `module_top`, so a non-async function does not inherit it.
+        let async_context = self.in_async || self.module_top;
+        let is_await = self.cur_is_exact("await") && async_context;
         if is_await {
             self.advance()?;
         }
@@ -811,8 +1306,8 @@ impl<'a> Parser<'a> {
         // `for (using …)` and `for (await using …)` head declarations are
         // contextual exactly as their statement forms are — the keyword only
         // introduces a declaration when a binding identifier directly follows
-        // (ECMA-262 §14.7.5). `await using` uses the same context as
-        // `for await`, including module top level.
+        // (ECMA-262 §14.7.5). `await using` uses the same async context as
+        // `for await`, including module top level, not only `for await`.
         if self.cur_is_exact("using") {
             let mark = self.mark();
             self.advance()?;
@@ -845,6 +1340,7 @@ impl<'a> Parser<'a> {
                         ForLeft::Decl {
                             kind: VarKind::Using,
                             binding,
+                            init: None,
                         },
                         is_await,
                     );
@@ -872,7 +1368,7 @@ impl<'a> Parser<'a> {
             }
             self.rewind(mark);
         }
-        if self.cur_is_exact("await") && self.await_expr_ok() {
+        if self.cur_is_exact("await") && async_context {
             let mark = self.mark();
             self.advance()?;
             let using_next = self.cur_is_exact("using");
@@ -890,6 +1386,7 @@ impl<'a> Parser<'a> {
                         ForLeft::Decl {
                             kind: VarKind::AwaitUsing,
                             binding,
+                            init: None,
                         },
                         is_await,
                     );
@@ -931,7 +1428,15 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let binding = self.parse_binding(depth + 1, kind != VarKind::Var)?;
             if self.at_kw(Kw::In) || self.cur_is_exact("of") {
-                return self.finish_for_each(depth, ForLeft::Decl { kind, binding }, is_await);
+                return self.finish_for_each(
+                    depth,
+                    ForLeft::Decl {
+                        kind,
+                        binding,
+                        init: None,
+                    },
+                    is_await,
+                );
             }
             let init_expr = if self.bump_if(Tok::Eq)? {
                 Some(self.parse_assign(depth + 1, false)?)
@@ -939,10 +1444,24 @@ impl<'a> Parser<'a> {
                 None
             };
             if self.at_kw(Kw::In) || self.cur_is_exact("of") {
-                if init_expr.is_some() {
+                // Annex B.3.5: a sloppy `for (var BindingIdentifier = init in expr)`
+                // is legal. `let`/`const`, patterns, `for-of`, and strict mode are not.
+                let annex_b = init_expr.is_some()
+                    && kind == VarKind::Var
+                    && self.at_kw(Kw::In)
+                    && matches!(binding, Binding::Ident(_));
+                if init_expr.is_some() && !annex_b {
                     return Err(self.err("for-in/of declaration cannot have an initializer"));
                 }
-                return self.finish_for_each(depth, ForLeft::Decl { kind, binding }, is_await);
+                return self.finish_for_each(
+                    depth,
+                    ForLeft::Decl {
+                        kind,
+                        binding,
+                        init: init_expr,
+                    },
+                    is_await,
+                );
             }
             let mut decls = vec![VarDecl {
                 binding,
@@ -992,6 +1511,11 @@ impl<'a> Parser<'a> {
         left: ForLeft,
         is_await: bool,
     ) -> Result<Stmt, SyntaxError> {
+        // ECMA-262 §14.7.5 static semantics: the expression head is a
+        // LeftHandSideExpression whose AssignmentTargetType must be simple.
+        if let ForLeft::Expr(expr) = &left {
+            self.check_assign_target(expr)?;
+        }
         let of = self.cur_is_exact("of");
         if of {
             self.advance()?;
@@ -1015,7 +1539,7 @@ impl<'a> Parser<'a> {
         self.expect(Tok::RParen, "')'")?;
         // Spec: ECMA-262 §14.7.5 static semantics — a lexical declaration in
         // the head may not bind the same name twice (var duplicates are fine).
-        if let ForLeft::Decl { kind, binding } = &left {
+        if let ForLeft::Decl { kind, binding, .. } = &left {
             if !matches!(kind, VarKind::Var) {
                 let mut names = Vec::new();
                 collect_binding_idents(binding, &mut names);
@@ -1065,6 +1589,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_switch(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        let saved = self.allow_module_items;
+        self.allow_module_items = false;
+        let result = self.parse_switch_body(depth);
+        self.allow_module_items = saved;
+        result
+    }
+
+    fn parse_switch_body(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.advance()?;
         self.expect(Tok::LParen, "'('")?;
         let discriminant = self.parse_expression(depth + 1, true)?;
@@ -1269,11 +1801,31 @@ impl<'a> Parser<'a> {
                 value: Some(Box::new(value)),
             });
         }
-        let left = self.parse_cond(depth + 1, allow_in)?;
+        let saved_arrow = self.allow_arrow;
+        self.allow_arrow = true;
+        let left = self.parse_cond(depth + 1, allow_in);
+        self.allow_arrow = saved_arrow;
+        let left = left?;
         let Some(op) = assign_op(&self.cur.kind) else {
             return Ok(left);
         };
         self.advance()?;
+        // ECMA-262 §13.15.1 static semantics: the left side must be a valid
+        // assignment target. Plain `=` additionally accepts the array/object
+        // cover forms as AssignmentPatterns; compound operators never do.
+        if op == AssignOp::Assign {
+            self.check_assign_target(&left)?;
+        } else if matches!(
+            op,
+            AssignOp::LogicalAnd | AssignOp::LogicalOr | AssignOp::LogicalNullish
+        ) {
+            // Logical assignment requires a simple target. A sloppy call is
+            // ~web-compat~, which is not simple, so `f() &&= 1` is a syntax
+            // error. `=` and `+=` keep the runtime ReferenceError path.
+            self.check_logical_target(&left)?;
+        } else {
+            self.check_simple_target(&left)?;
+        }
         let right = self.parse_assign(depth + 1, allow_in)?;
         Ok(Expr::Assign {
             op,
@@ -1351,7 +1903,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_rel(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
-        let mut left = self.parse_shift(depth + 1, allow_in)?;
+        // `PrivateIdentifier in ShiftExpression` is its own production.
+        // A private name is not a primary, so it cannot be the right operand
+        // (`#f in #f in this` is a syntax error; `#f in this in this` is not).
+        let mut left = if allow_in && matches!(self.cur.kind, Tok::PrivateIdent(_)) {
+            let Tok::PrivateIdent(name) = self.cur.kind.clone() else {
+                return Err(self.err("private name is only valid on the left of 'in'"));
+            };
+            self.advance()?;
+            if !matches!(self.cur.kind, Tok::Kw(Kw::In)) {
+                return Err(self.err("private name is only valid on the left of 'in'"));
+            }
+            self.allow_arrow = false;
+            self.advance()?;
+            let right = self.parse_shift(depth + 1, allow_in)?;
+            Expr::Binary {
+                op: BinOp::In,
+                left: Box::new(Expr::PrivateName(name)),
+                right: Box::new(right),
+            }
+        } else {
+            self.parse_shift(depth + 1, allow_in)?
+        };
         loop {
             let op = match &self.cur.kind {
                 Tok::Lt => BinOp::Lt,
@@ -1362,6 +1935,7 @@ impl<'a> Parser<'a> {
                 Tok::Kw(Kw::In) if allow_in => BinOp::In,
                 _ => break,
             };
+            self.allow_arrow = false;
             self.advance()?;
             let right = self.parse_shift(depth + 1, allow_in)?;
             left = Expr::Binary {
@@ -1411,6 +1985,7 @@ impl<'a> Parser<'a> {
             if matches!(left, Expr::Unary { .. }) {
                 return Err(self.err("unary expression is not allowed on the left of '**'"));
             }
+            self.allow_arrow = false;
             self.advance()?;
             let right = self.parse_pow(depth + 1, allow_in)?;
             return Ok(Expr::Binary {
@@ -1432,6 +2007,7 @@ impl<'a> Parser<'a> {
         self.depth(depth)?;
         let mut left = lower(self, depth + 1, allow_in)?;
         while let Some(op) = map(&self.cur.kind) {
+            self.allow_arrow = false;
             self.advance()?;
             let right = lower(self, depth + 1, allow_in)?;
             check_logical_mix(op, &left, &right).map_err(|message| self.err(message))?;
@@ -1456,8 +2032,10 @@ impl<'a> Parser<'a> {
             } else {
                 UpdateOp::Dec
             };
+            self.allow_arrow = false;
             self.advance()?;
             let argument = self.parse_unary(depth + 1)?;
+            self.check_simple_target(&argument)?;
             return Ok(Expr::Update {
                 op,
                 prefix: true,
@@ -1475,6 +2053,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if let Some(op) = op {
+            self.allow_arrow = false;
             self.advance()?;
             let argument = self.parse_unary(depth + 1)?;
             // ECMA-262 §13.5.1.1: deleting a private reference is an early
@@ -1487,7 +2066,8 @@ impl<'a> Parser<'a> {
                 argument: Box::new(argument),
             });
         }
-        if self.cur_is("await") && self.await_expr_ok() {
+        if self.await_operator_token() {
+            self.allow_arrow = false;
             self.advance()?;
             let argument = self.parse_unary(depth + 1)?;
             return Ok(Expr::Await(Box::new(argument)));
@@ -1499,8 +2079,68 @@ impl<'a> Parser<'a> {
         self.parse_postfix(depth + 1, primary, false)
     }
 
+    fn parse_import_call(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        self.allow_arrow = false;
+        self.advance()?;
+        if self.bump_if(Tok::Dot)? {
+            if self.cur_is_exact("meta") {
+                if !self.in_module {
+                    return Err(self.err("import.meta is only valid in a module"));
+                }
+                self.advance()?;
+                return Ok(Expr::ImportMeta);
+            }
+            if self.cur_is_exact("defer") {
+                self.advance()?;
+                return self.finish_import_call(depth, false, true);
+            }
+            if !self.cur_is_exact("source") {
+                return Err(self.err("expected 'import.meta', 'import.source', or 'import.defer'"));
+            }
+            self.advance()?;
+            return self.finish_import_call(depth, true, false);
+        }
+        self.finish_import_call(depth, false, false)
+    }
+
+    fn finish_import_call(
+        &mut self,
+        depth: u32,
+        source_phase: bool,
+        defer_phase: bool,
+    ) -> Result<Expr, SyntaxError> {
+        self.expect(Tok::LParen, "'('")?;
+        if (source_phase || defer_phase) && self.cur.kind == Tok::RParen {
+            return Err(self.err("import call requires a specifier"));
+        }
+        if self.cur.kind == Tok::Spread {
+            return Err(self.err("import() does not accept a rest argument"));
+        }
+        let specifier = self.parse_assign(depth + 1, true)?;
+        let options = if self.bump_if(Tok::Comma)? && self.cur.kind != Tok::RParen {
+            if source_phase || defer_phase {
+                return Err(self.err("this import call accepts one argument"));
+            }
+            Some(Box::new(self.parse_assign(depth + 1, true)?))
+        } else {
+            None
+        };
+        if self.bump_if(Tok::Comma)? && self.cur.kind != Tok::RParen {
+            return Err(self.err("import() accepts at most two arguments"));
+        }
+        self.expect(Tok::RParen, "')'")?;
+        Ok(Expr::ImportCall {
+            specifier: Box::new(specifier),
+            options,
+            source_phase,
+            defer_phase,
+        })
+    }
+
     fn parse_new(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
+        self.allow_arrow = false;
         self.advance()?;
         if self.bump_if(Tok::Dot)? {
             if self.cur_is_exact("target") {
@@ -1518,6 +2158,9 @@ impl<'a> Parser<'a> {
             let primary = self.parse_primary(depth + 1)?;
             self.parse_postfix(depth + 1, primary, true)?
         };
+        if import_call_rooted(&callee_base) {
+            return Err(self.err("'import' cannot be constructed"));
+        }
         let arguments = if self.cur.kind == Tok::LParen {
             self.parse_args(depth + 1)?
         } else {
@@ -1567,6 +2210,9 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let property = self.property_name()?;
+                // SuperProperty is `super.IdentifierName` or `super[expr]`.
+                // `super.#x` is not in the grammar (ECMA-262 §13.3.7).
+                self.reject_super_private(&expr, &property)?;
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property: Box::new(property),
@@ -1576,6 +2222,7 @@ impl<'a> Parser<'a> {
             } else if self.cur.kind == Tok::Dot {
                 self.advance()?;
                 let property = self.property_name()?;
+                self.reject_super_private(&expr, &property)?;
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property: Box::new(property),
@@ -1609,6 +2256,7 @@ impl<'a> Parser<'a> {
                     UpdateOp::Dec
                 };
                 self.advance()?;
+                self.check_simple_target(&expr)?;
                 expr = Expr::Update {
                     op,
                     prefix: false,
@@ -1645,6 +2293,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::String {
                 value: name,
                 legacy_octal_escape: false,
+                units: None,
             });
         }
         if let Some(name) = self.ident_text() {
@@ -1652,6 +2301,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::String {
                 value: name,
                 legacy_octal_escape: false,
+                units: None,
             });
         }
         if let Tok::Kw(kw) = self.cur.kind {
@@ -1662,6 +2312,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::String {
                 value: name.to_owned(),
                 legacy_octal_escape: false,
+                units: None,
             });
         }
         Err(self.err("expected property name"))
@@ -1695,13 +2346,10 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
         match self.cur.kind.clone() {
-            // `#x in obj` — a private name in primary position is valid only
-            // as the left operand of the relational `in` (ECMA-262 §15.7.1);
-            // any other use is rejected when the name fails to resolve.
-            Tok::PrivateIdent(name) => {
-                self.advance()?;
-                Ok(Expr::PrivateName(name))
-            }
+            // PrivateIdentifier is not a PrimaryExpression. `parse_rel`
+            // accepts it only as the left operand of `in`.
+            Tok::Kw(Kw::Import) => self.parse_import_call(depth),
+            Tok::PrivateIdent(_) => Err(self.err("private name is only valid on the left of 'in'")),
             Tok::Ident(name) => {
                 if name == "async" && self.cur_is_exact("async") {
                     let mark = self.mark();
@@ -1725,7 +2373,10 @@ impl<'a> Parser<'a> {
                         if let Some(param) = self.ident_text() {
                             let arrow_mark = self.mark();
                             self.advance()?;
-                            if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                            if self.allow_arrow
+                                && self.cur.kind == Tok::Arrow
+                                && !self.cur.newline_before
+                            {
                                 self.advance()?;
                                 return self.parse_arrow(
                                     depth + 1,
@@ -1739,7 +2390,10 @@ impl<'a> Parser<'a> {
                             }
                             self.rewind(arrow_mark);
                         }
-                        if self.cur.kind == Tok::LParen && self.async_paren_is_arrow()? {
+                        if self.allow_arrow
+                            && self.cur.kind == Tok::LParen
+                            && self.async_paren_is_arrow()?
+                        {
                             return self.parse_paren(depth + 1, true);
                         }
                     }
@@ -1754,7 +2408,7 @@ impl<'a> Parser<'a> {
                 // use there is an early error even in sloppy mode, including
                 // the arrow-parameter form handled just below (ECMA-262
                 // §12.1.1, §13.1.1).
-                if self.await_reserved() && owned == "await" {
+                if (self.in_module || self.in_async || self.in_static_block) && owned == "await" {
                     return Err(self
                         .err("'await' is not a valid identifier reference in an async function"));
                 }
@@ -1764,7 +2418,7 @@ impl<'a> Parser<'a> {
                     );
                 }
                 self.advance()?;
-                if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                     self.advance()?;
                     return self.parse_arrow(
                         depth + 1,
@@ -1815,7 +2469,24 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Class) => {
                 self.advance()?;
-                Ok(Expr::Class(self.parse_class(depth + 1, true)?))
+                Ok(Expr::Class(self.parse_class(
+                    depth + 1,
+                    true,
+                    Vec::new(),
+                )?))
+            }
+            // ClassExpression : DecoratorList? class ClassTail
+            Tok::At => {
+                let decorators = self.parse_decorators(depth + 1)?;
+                if !self.at_kw(Kw::Class) {
+                    return Err(self.err("decorators are only valid on classes"));
+                }
+                self.advance()?;
+                Ok(Expr::Class(self.parse_class(
+                    depth + 1,
+                    true,
+                    decorators,
+                )?))
             }
             Tok::Number { value, legacy } => {
                 self.advance()?;
@@ -1828,11 +2499,13 @@ impl<'a> Parser<'a> {
             Tok::String {
                 value,
                 legacy_octal_escape,
+                units,
             } => {
                 self.advance()?;
                 Ok(Expr::String {
                     value,
                     legacy_octal_escape,
+                    units,
                 })
             }
             Tok::Regex { pattern, flags } => {
@@ -1857,12 +2530,12 @@ impl<'a> Parser<'a> {
                         self.err("'yield' is not a valid identifier reference in a generator")
                     );
                 }
-                if self.await_reserved() && owned == "await" {
+                if (self.in_module || self.in_async || self.in_static_block) && owned == "await" {
                     return Err(self
                         .err("'await' is not a valid identifier reference in an async function"));
                 }
                 self.advance()?;
-                if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                     self.advance()?;
                     return self.parse_arrow(
                         depth + 1,
@@ -1892,7 +2565,7 @@ impl<'a> Parser<'a> {
                 // A keyword-spelled sloppy identifier introduces a
                 // single-parameter arrow exactly as an ordinary identifier
                 // does (`yield => 1` is valid sloppy code outside generators).
-                if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                     self.advance()?;
                     return self.parse_arrow(
                         depth + 1,
@@ -1942,7 +2615,7 @@ impl<'a> Parser<'a> {
     fn parse_paren(&mut self, depth: u32, is_async: bool) -> Result<Expr, SyntaxError> {
         self.expect(Tok::LParen, "'('")?;
         if self.bump_if(Tok::RParen)? {
-            if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+            if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                 self.advance()?;
                 return self.parse_arrow(depth + 1, Vec::new(), None, is_async);
             }
@@ -1979,7 +2652,7 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect(Tok::RParen, "')'")?;
-        if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+        if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
             self.advance()?;
             let mut params = Vec::new();
             for item in items {
@@ -2070,14 +2743,17 @@ impl<'a> Parser<'a> {
     fn parse_array(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.expect(Tok::LBrack, "'['")?;
         let mut elements = Vec::new();
+        let mut trailing_comma = false;
         loop {
             if self.bump_if(Tok::RBrack)? {
                 break;
             }
             if self.bump_if(Tok::Comma)? {
                 elements.push(None);
+                trailing_comma = true;
                 continue;
             }
+            trailing_comma = false;
             if self.cur.kind == Tok::Spread {
                 self.advance()?;
                 elements.push(Some(Expr::Spread(Box::new(
@@ -2087,19 +2763,27 @@ impl<'a> Parser<'a> {
                 elements.push(Some(self.parse_assign(depth + 1, true)?));
             }
             if self.bump_if(Tok::Comma)? {
+                trailing_comma = true;
                 continue;
             }
             self.expect(Tok::RBrack, "']'")?;
             break;
         }
-        Ok(Expr::Array(elements))
+        Ok(Expr::Array {
+            elements,
+            trailing_comma,
+        })
     }
 
     fn parse_object(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.expect(Tok::LBrace, "'{'")?;
         let mut props = Vec::new();
+        let mut trailing_comma = false;
         if self.bump_if(Tok::RBrace)? {
-            return Ok(Expr::Object(props));
+            return Ok(Expr::Object {
+                props,
+                trailing_comma,
+            });
         }
         loop {
             if self.cur.kind == Tok::Spread {
@@ -2110,6 +2794,7 @@ impl<'a> Parser<'a> {
             }
             if self.bump_if(Tok::Comma)? {
                 if self.cur.kind == Tok::RBrace {
+                    trailing_comma = true;
                     break;
                 }
                 continue;
@@ -2117,7 +2802,10 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect(Tok::RBrace, "'}'")?;
-        Ok(Expr::Object(props))
+        Ok(Expr::Object {
+            props,
+            trailing_comma,
+        })
     }
 
     fn parse_obj_lit_key(&mut self, depth: u32) -> Result<(PropKey, Option<String>), SyntaxError> {
@@ -2252,7 +2940,7 @@ impl<'a> Parser<'a> {
             // Shorthand properties are identifier references — the same
             // await/yield reservations apply as in expression position
             // (ECMA-262 §12.1.1, §15.7.14).
-            if self.await_reserved() && name == "await" {
+            if (self.in_module || self.in_async || self.in_static_block) && name == "await" {
                 return Err(self.err("'await' is not a valid shorthand property here"));
             }
             if self.in_generator && name == "yield" {
@@ -2299,6 +2987,7 @@ impl<'a> Parser<'a> {
             Tok::String {
                 value,
                 legacy_octal_escape: _,
+                units: _,
             } => {
                 self.advance()?;
                 Ok((PropKey::String(value), None))
@@ -2349,19 +3038,26 @@ impl<'a> Parser<'a> {
     fn parse_template(
         &mut self,
         depth: u32,
-        first: String,
+        first: Option<String>,
         first_raw: String,
         tail: bool,
     ) -> Result<Expr, SyntaxError> {
-        Ok(Expr::Template(
-            self.parse_template_parts(depth, first, first_raw, tail)?,
-        ))
+        let parts = self.parse_template_parts(depth, first, first_raw, tail)?;
+        // Untagged templates cannot contain an invalid escape. Tagged
+        // templates keep the cooked value as `undefined` (ECMA-262 §12.9.6).
+        if parts
+            .iter()
+            .any(|part| matches!(part, TemplatePart::Text { cooked: None, .. }))
+        {
+            return Err(self.err("invalid escape in template literal"));
+        }
+        Ok(Expr::Template(parts))
     }
 
     fn parse_template_parts(
         &mut self,
         depth: u32,
-        first: String,
+        first: Option<String>,
         first_raw: String,
         mut tail: bool,
     ) -> Result<Vec<TemplatePart>, SyntaxError> {
@@ -2668,7 +3364,9 @@ impl<'a> Parser<'a> {
                             if lexical && name == "let" {
                                 return Err(self.err("'let' is not a valid lexical binding name"));
                             }
-                            if self.await_reserved() && name == "await" {
+                            if (self.in_module || self.in_async || self.in_static_block)
+                                && name == "await"
+                            {
                                 return Err(self.err(
                                     "'await' is not a valid binding name in an async function",
                                 ));
@@ -2711,6 +3409,132 @@ impl<'a> Parser<'a> {
         Ok(Binding::Ident(self.take_name(false, lexical)?))
     }
 
+    /// AssignmentTargetType of a LeftHandSideExpression (ECMA-262 §13.15.1)
+    /// as the AssignmentPattern cover grammar reinterprets it: array and
+    /// object literals are validated as patterns, parenthesized forms only
+    /// keep a simple reference, everything else must be a simple target.
+    fn check_assign_target(&self, expr: &Expr) -> Result<(), SyntaxError> {
+        match expr {
+            Expr::Ident(_) => Ok(()),
+            Expr::Member {
+                optional: false, ..
+            } => Ok(()),
+            // ECMA-262 §13.15.5.2: a parenthesized expression is only ever a
+            // simple target when it wraps one; parenthesized patterns are
+            // early errors (`([a]) = b`).
+            // `(f()) = 1` stays a runtime ReferenceError in sloppy code.
+            // `(f()) += 1` does not: compound targets go through
+            // `check_simple_target`, which rejects calls.
+            Expr::Paren(inner) => self.check_eq_paren(inner),
+            // Calls are simple targets in sloppy code; the runtime raises
+            // for them, and strict handling is unchanged from the compiler.
+            Expr::Call { .. } => Ok(()),
+            Expr::Array {
+                elements,
+                trailing_comma,
+            } => {
+                for (index, element) in elements.iter().enumerate() {
+                    let Some(element) = element else {
+                        continue;
+                    };
+                    if let Expr::Spread(inner) = element {
+                        if index + 1 != elements.len() || *trailing_comma {
+                            return Err(self.err("rest element must be the final element"));
+                        }
+                        if matches!(
+                            **inner,
+                            Expr::Assign {
+                                op: AssignOp::Assign,
+                                ..
+                            }
+                        ) {
+                            return Err(self.err("rest element cannot have an initializer"));
+                        }
+                        self.check_assign_target(inner)?;
+                    } else {
+                        self.check_assignment_element(element)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Object {
+                props,
+                trailing_comma,
+            } => {
+                for (index, prop) in props.iter().enumerate() {
+                    match prop {
+                        ObjProp::Spread(inner) => {
+                            if index + 1 != props.len() || *trailing_comma {
+                                return Err(self.err("rest property must be the final property"));
+                            }
+                            if matches!(inner, Expr::Assign { .. }) {
+                                return Err(self.err("rest property cannot have an initializer"));
+                            }
+                            self.check_assign_target(inner)?;
+                        }
+                        ObjProp::Value { value, .. } => self.check_assignment_element(value)?,
+                        ObjProp::Method { .. } => {
+                            return Err(self.err("method is not a valid assignment target"));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(self.err("invalid assignment target")),
+        }
+    }
+
+    /// Logical assignment targets must be simple. A call is ~web-compat~, not
+    /// simple, including through parentheses (`(f()) &&= 1`).
+    fn check_logical_target(&self, expr: &Expr) -> Result<(), SyntaxError> {
+        match expr {
+            Expr::Ident(_) => Ok(()),
+            Expr::Member {
+                optional: false, ..
+            } => Ok(()),
+            Expr::Paren(inner) => self.check_logical_target(inner),
+            _ => Err(self.err("invalid assignment target")),
+        }
+    }
+
+    /// IsValidSimpleAssignmentTarget for non-`=` operators: no patterns are
+    /// ever allowed, but a parenthesized reference survives (§13.15.1).
+    fn check_simple_target(&self, expr: &Expr) -> Result<(), SyntaxError> {
+        match expr {
+            Expr::Ident(_) => Ok(()),
+            Expr::Member {
+                optional: false, ..
+            } => Ok(()),
+            Expr::Paren(inner) => self.check_simple_target(inner),
+            // Sloppy call targets are a runtime ReferenceError (Annex B web
+            // compat). Strict mode rejects them when the strict pass runs
+            // and again in the compiler.
+            Expr::Call { .. } => Ok(()),
+            _ => Err(self.err("invalid assignment target")),
+        }
+    }
+
+    fn check_eq_paren(&self, expr: &Expr) -> Result<(), SyntaxError> {
+        match expr {
+            Expr::Paren(inner) => self.check_eq_paren(inner),
+            Expr::Call { .. } => Ok(()),
+            other => self.check_simple_target(other),
+        }
+    }
+
+    /// A single AssignmentElement: optional initializer around a target.
+    fn check_assignment_element(&self, expr: &Expr) -> Result<(), SyntaxError> {
+        if let Expr::Assign {
+            op: AssignOp::Assign,
+            left,
+            ..
+        } = expr
+        {
+            return self.check_assign_target(left);
+        }
+        self.check_assign_target(expr)
+    }
+
     fn cover_binding(&mut self, expr: Expr) -> Result<Binding, SyntaxError> {
         match expr {
             Expr::Ident(name) => Ok(Binding::Ident(name)),
@@ -2725,7 +3549,10 @@ impl<'a> Parser<'a> {
                 let _ = right;
                 Ok(binding)
             }
-            Expr::Array(items) => {
+            Expr::Array {
+                elements: items,
+                trailing_comma,
+            } => {
                 let mut elements = Vec::new();
                 let mut rest = None;
                 for item in items {
@@ -2758,9 +3585,18 @@ impl<'a> Parser<'a> {
                         elements.push(Some(self.cover_element(item)?));
                     }
                 }
+                if rest.is_some() && trailing_comma {
+                    // `[...x,]` parses as an array literal with a trailing
+                    // comma, but AssignmentRestElement must be final
+                    // (ECMA-262 §13.15.5.2).
+                    return Err(self.err("rest element must be the final element"));
+                }
                 Ok(Binding::Array { elements, rest })
             }
-            Expr::Object(props) => {
+            Expr::Object {
+                props,
+                trailing_comma,
+            } => {
                 let mut out = Vec::new();
                 let mut rest = None;
                 for prop in props {
@@ -2793,6 +3629,11 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                if rest.is_some() && trailing_comma {
+                    // `{...x,}` is an object literal, not an
+                    // ObjectAssignmentPattern (ECMA-262 §13.15.5.2).
+                    return Err(self.err("rest element must be the final property"));
+                }
                 Ok(Binding::Object { props: out, rest })
             }
             Expr::Paren(inner) => self.cover_binding(*inner),
@@ -2818,7 +3659,51 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_class(&mut self, depth: u32, expression: bool) -> Result<Class, SyntaxError> {
+    /// `DecoratorList` (proposal-decorators): every `@`-prefixed decorator
+    /// expression in source order. The grammar restricts each decorator to a
+    /// member-access chain rooted at an identifier reference or a
+    /// parenthesized expression, optionally ending in one call:
+    ///
+    /// `Decorator : @ DecoratorMemberExpression | @ DecoratorParenthesizedExpression | @ DecoratorCallExpression`
+    fn parse_decorators(&mut self, depth: u32) -> Result<Vec<Expr>, SyntaxError> {
+        let mut decorators = Vec::new();
+        while self.cur.kind == Tok::At {
+            self.advance()?;
+            let mut expr = if self.bump_if(Tok::LParen)? {
+                let inner = self.parse_expression(depth + 1, true)?;
+                self.expect(Tok::RParen, "')'")?;
+                Expr::Paren(Box::new(inner))
+            } else {
+                Expr::Ident(self.take_name(false, false)?)
+            };
+            while self.bump_if(Tok::Dot)? {
+                let property = self.property_name()?;
+                expr = Expr::Member {
+                    object: Box::new(expr),
+                    property: Box::new(property),
+                    computed: false,
+                    optional: false,
+                };
+            }
+            if self.cur.kind == Tok::LParen {
+                let arguments = self.parse_args(depth + 1)?;
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    arguments,
+                    optional: false,
+                };
+            }
+            decorators.push(expr);
+        }
+        Ok(decorators)
+    }
+
+    fn parse_class(
+        &mut self,
+        depth: u32,
+        expression: bool,
+        decorators: Vec<Expr>,
+    ) -> Result<Class, SyntaxError> {
         let name = if expression {
             if self.ident_text().is_some()
                 && !self.at_kw(Kw::Extends)
@@ -2850,7 +3735,15 @@ impl<'a> Parser<'a> {
         let mut elements = Vec::new();
         let mut seen_constructor = false;
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
+            // ClassElement : DecoratorList? MethodDefinition | DecoratorList? FieldDefinition ;
+            // A decorator list always precedes an element: bare `;` between
+            // decorated elements is an error, and the static-block
+            // production has no decorators at all (proposal-decorators).
+            let element_decorators = self.parse_decorators(depth + 1)?;
             if self.bump_if(Tok::Semi)? {
+                if !element_decorators.is_empty() {
+                    return Err(self.err("decorator must be followed by a class element"));
+                }
                 continue;
             }
             let is_static = if self.at_kw(Kw::Static) {
@@ -2868,6 +3761,9 @@ impl<'a> Parser<'a> {
                     self.rewind(mark);
                     false
                 } else if self.cur.kind == Tok::LBrace {
+                    if !element_decorators.is_empty() {
+                        return Err(self.err("a static block cannot be decorated"));
+                    }
                     // Class static initialization block (ECMA-262 §15.7.14):
                     // a statement list evaluated once at class definition
                     // time with `this` bound to the constructor.
@@ -2879,11 +3775,9 @@ impl<'a> Parser<'a> {
                     let outer_async = self.in_async;
                     let outer_generator = self.in_generator;
                     let outer_static = self.in_static_block;
-                    let outer_module_top = self.module_top;
                     self.in_async = false;
                     self.in_generator = false;
                     self.in_static_block = true;
-                    self.module_top = false;
                     // Static-block function declarations are block-level
                     // bindings, so the statement loop needs the same
                     // Annex-B-position lookahead bare blocks use — the
@@ -2901,7 +3795,6 @@ impl<'a> Parser<'a> {
                     self.in_async = outer_async;
                     self.in_generator = outer_generator;
                     self.in_static_block = outer_static;
-                    self.module_top = outer_module_top;
                     let body: Vec<Stmt> = body_result?;
                     self.expect(Tok::RBrace, "'}'")?;
                     elements.push(ClassElement::StaticBlock { body });
@@ -2915,6 +3808,27 @@ impl<'a> Parser<'a> {
             let method_generator = if self.cur.kind == Tok::Star {
                 self.advance()?;
                 true
+            } else {
+                false
+            };
+            // `accessor` is a field prefix only with no line terminator before
+            // the name. `accessor\n x` is a field named `accessor`
+            // (proposal-decorators FieldDefinition). An escaped spelling is
+            // an ordinary identifier, same as `get`/`set`.
+            let auto = if !method_generator && self.cur_is_exact("accessor") {
+                let mark = self.mark();
+                self.advance()?;
+                let starts_name = !self.cur.newline_before
+                    && !matches!(
+                        self.cur.kind,
+                        Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Star | Tok::Comma
+                    );
+                if starts_name {
+                    true
+                } else {
+                    self.rewind(mark);
+                    false
+                }
             } else {
                 false
             };
@@ -2940,6 +3854,9 @@ impl<'a> Parser<'a> {
             // parameter list, while `foo\n["x"]` is a bare field followed
             // by a computed-key element.
             let is_getset = matches!(kind, MethodKind::Getter | MethodKind::Setter);
+            if auto && (is_getset || self.cur.kind == Tok::LParen) {
+                return Err(self.err("an accessor field cannot be a method"));
+            }
             if !is_getset && self.cur.kind != Tok::LParen {
                 // ECMA-262 §15.7.1 early error: a field (instance or static)
                 // literally named `constructor` is invalid.
@@ -2967,6 +3884,8 @@ impl<'a> Parser<'a> {
                     key,
                     init,
                     is_static,
+                    decorators: element_decorators,
+                    auto,
                 });
             } else {
                 // Constructor semantics before the body parse: instance
@@ -3008,6 +3927,7 @@ impl<'a> Parser<'a> {
                     func,
                     kind,
                     is_static,
+                    decorators: element_decorators,
                 });
             }
         }
@@ -3019,6 +3939,7 @@ impl<'a> Parser<'a> {
         let mut class = Class {
             name,
             super_class,
+            decorators,
             elements,
         };
         propagate_strict_class(&mut class);
@@ -3180,19 +4101,37 @@ fn binding_has_yield(binding: &Binding) -> bool {
     }
 }
 
+/// `new import('').prop` is still a `new` of an ImportCall. ImportCall is a
+/// CallExpression, not a MemberExpression, so no postfix makes it constructible.
+fn import_call_rooted(expr: &Expr) -> bool {
+    match expr {
+        Expr::ImportCall { .. } => true,
+        Expr::Member { object, .. } | Expr::Call { callee: object, .. } => {
+            import_call_rooted(object)
+        }
+        _ => false,
+    }
+}
+
 fn expr_has_yield_syntax(expr: &Expr) -> bool {
     match expr {
         Expr::Yield { .. } => true,
         Expr::Ident(name) => name == "yield",
         Expr::Function(_) | Expr::Class(_) => false,
         Expr::Arrow(func) => generator_params_are_invalid(&func.params, func.rest.as_deref()),
-        Expr::Array(items) => items.iter().flatten().any(expr_has_yield_syntax),
-        Expr::Object(props) => props.iter().any(|prop| match prop {
+        Expr::Array { elements, .. } => elements.iter().flatten().any(expr_has_yield_syntax),
+        Expr::Object { props, .. } => props.iter().any(|prop| match prop {
             ObjProp::Value { value, .. } | ObjProp::Spread(value) => expr_has_yield_syntax(value),
             ObjProp::Method { .. } => false,
         }),
         Expr::Paren(inner) | Expr::Spread(inner) => expr_has_yield_syntax(inner),
         Expr::Await(inner) => expr_has_yield_syntax(inner),
+        Expr::ImportCall {
+            specifier, options, ..
+        } => {
+            expr_has_yield_syntax(specifier)
+                || options.as_deref().is_some_and(expr_has_yield_syntax)
+        }
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
             expr_has_yield_syntax(argument)
         }
@@ -3263,14 +4202,20 @@ fn expr_has_await_syntax(expr: &Expr) -> bool {
         Expr::Ident(name) => name == "await",
         Expr::Function(_) | Expr::Class(_) => false,
         Expr::Arrow(func) => async_params_are_invalid(&func.params, func.rest.as_deref()),
-        Expr::Array(items) => items.iter().flatten().any(expr_has_await_syntax),
-        Expr::Object(props) => props.iter().any(|prop| match prop {
+        Expr::Array { elements, .. } => elements.iter().flatten().any(expr_has_await_syntax),
+        Expr::Object { props, .. } => props.iter().any(|prop| match prop {
             ObjProp::Value { value, .. } | ObjProp::Spread(value) => expr_has_await_syntax(value),
             ObjProp::Method { .. } => false,
         }),
         Expr::Paren(inner) | Expr::Spread(inner) => expr_has_await_syntax(inner),
         Expr::PrivateName(_) => false,
         Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_has_await_syntax),
+        Expr::ImportCall {
+            specifier, options, ..
+        } => {
+            expr_has_await_syntax(specifier)
+                || options.as_deref().is_some_and(expr_has_await_syntax)
+        }
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
             expr_has_await_syntax(argument)
         }
@@ -3313,6 +4258,7 @@ fn expr_has_await_syntax(expr: &Expr) -> bool {
         Expr::This
         | Expr::Super
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -3403,6 +4349,23 @@ fn keyword_token_name(kw: Kw) -> Option<&'static str> {
         Kw::With => "with",
         _ => return None,
     })
+}
+
+impl Parser<'_> {
+    fn reject_super_private(&self, object: &Expr, property: &Expr) -> Result<(), SyntaxError> {
+        if is_super_expr(object) && matches!(property, Expr::PrivateName(_)) {
+            return Err(self.err("private names cannot be accessed on super"));
+        }
+        Ok(())
+    }
+}
+
+fn is_super_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Super => true,
+        Expr::Paren(inner) => is_super_expr(inner),
+        _ => false,
+    }
 }
 
 /// True when the expression is a private member reference — `obj.#x` —
@@ -3506,6 +4469,7 @@ fn propagate_strict_stmt(stmt: &mut Stmt) {
             propagate_strict_expr(object);
             propagate_strict_stmt(body);
         }
+        Stmt::Module(item) => propagate_module_item(item),
         Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr)) => {
             propagate_strict_expr(expr)
         }
@@ -3548,12 +4512,12 @@ fn propagate_strict_class(class: &mut Class) {
 fn propagate_strict_expr(expr: &mut Expr) {
     match expr {
         Expr::PrivateName(_) => {}
-        Expr::Array(items) => {
-            for item in items.iter_mut().flatten() {
+        Expr::Array { elements, .. } => {
+            for item in elements.iter_mut().flatten() {
                 propagate_strict_expr(item);
             }
         }
-        Expr::Object(props) => {
+        Expr::Object { props, .. } => {
             for prop in props {
                 match prop {
                     ObjProp::Value { value, .. } | ObjProp::Spread(value) => {
@@ -3566,6 +4530,14 @@ fn propagate_strict_expr(expr: &mut Expr) {
         Expr::Yield { value, .. } => {
             if let Some(inner) = value.as_deref_mut() {
                 propagate_strict_expr(inner);
+            }
+        }
+        Expr::ImportCall {
+            specifier, options, ..
+        } => {
+            propagate_strict_expr(specifier);
+            if let Some(options) = options {
+                propagate_strict_expr(options);
             }
         }
         Expr::Await(inner)
@@ -3635,6 +4607,7 @@ fn propagate_strict_expr(expr: &mut Expr) {
         | Expr::This
         | Expr::Super
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -3894,6 +4867,13 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
         } => {
             match left {
                 ForLeft::Expr(expr) => enforce_strict_expr(expr)?,
+                ForLeft::Decl { init: Some(_), .. } => {
+                    return Err(SyntaxError {
+                        message: "for-in initializer is not allowed in strict mode".to_owned(),
+                        line: 1,
+                        column: 1,
+                    });
+                }
                 ForLeft::Decl { binding, .. } => enforce_strict_binding(binding)?,
             }
             enforce_strict_expr(right)?;
@@ -3961,6 +4941,42 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
             line: 1,
             column: 1,
         }),
+        Stmt::Module(item) => enforce_module_item(item),
+    }
+}
+
+fn propagate_module_item(item: &mut ModuleItem) {
+    match item {
+        ModuleItem::Import { .. }
+        | ModuleItem::ExportNames { .. }
+        | ModuleItem::ExportAll { .. } => {}
+        ModuleItem::ExportDecl(stmt) => propagate_strict_stmt(stmt),
+        ModuleItem::ExportDefault { decl, expr } => {
+            if let Some(stmt) = decl {
+                propagate_strict_stmt(stmt);
+            }
+            if let Some(expr) = expr {
+                propagate_strict_expr(expr);
+            }
+        }
+    }
+}
+
+fn enforce_module_item(item: &ModuleItem) -> Result<(), SyntaxError> {
+    match item {
+        ModuleItem::Import { .. }
+        | ModuleItem::ExportNames { .. }
+        | ModuleItem::ExportAll { .. } => Ok(()),
+        ModuleItem::ExportDecl(stmt) => enforce_strict_stmt(stmt),
+        ModuleItem::ExportDefault { decl, expr } => {
+            if let Some(stmt) = decl {
+                enforce_strict_stmt(stmt)?;
+            }
+            if let Some(expr) = expr {
+                enforce_strict_expr(expr)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -4143,19 +5159,20 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
         | Expr::This
         | Expr::Super
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. } => Ok(()),
-        Expr::Array(items) => {
-            for item in items.iter().flatten() {
+        Expr::Array { elements, .. } => {
+            for item in elements.iter().flatten() {
                 enforce_strict_expr(item)?;
             }
             Ok(())
         }
-        Expr::Object(props) => {
+        Expr::Object { props, .. } => {
             for prop in props {
                 match prop {
                     ObjProp::Value { value, .. } | ObjProp::Spread(value) => {
@@ -4163,6 +5180,15 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
                     }
                     ObjProp::Method { func, .. } => enforce_func_impl(func, false)?,
                 }
+            }
+            Ok(())
+        }
+        Expr::ImportCall {
+            specifier, options, ..
+        } => {
+            enforce_strict_expr(specifier)?;
+            if let Some(options) = options {
+                enforce_strict_expr(options)?;
             }
             Ok(())
         }

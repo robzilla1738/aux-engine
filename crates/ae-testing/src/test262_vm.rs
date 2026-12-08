@@ -7,14 +7,14 @@
 //! harness errors rather than passes. Spec: Test262 INTERPRETING.md (Test Execution, Strict
 //! Mode, `includes`, and `flags`) and Aux Engine SPEC §24.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
-    ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, parse_script,
+    ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, parse_script,
 };
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
@@ -113,11 +113,6 @@ impl AeJsVmTest262Executor {
 
     fn execute_tier0(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
         validate_mode_flags(case)?;
-        if case.metadata.flags.contains("module") {
-            return Err(execution_error(
-                "module execution is unavailable: ae-js-vm has no module loader or linker",
-            ));
-        }
         if let Some((feature, reason)) = case
             .metadata
             .features
@@ -133,12 +128,53 @@ impl AeJsVmTest262Executor {
                 "host or engine capability '{name}' referenced by the test is unavailable"
             )));
         }
+        if case.metadata.flags.contains("module") {
+            return self.execute_module(case);
+        }
 
         let mut completions = Vec::new();
         for strict in strict_modes(&case.metadata) {
             completions.push(self.execute_variant(case, strict)?);
         }
         aggregate_mode_completions(&case.metadata, completions)
+    }
+
+    fn execute_module(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
+        let mut realm = Realm::new().map_err(|err| {
+            execution_error(format!(
+                "create an ae-js-vm realm for {}: {err}",
+                case.test_id
+            ))
+        })?;
+        realm.set_instruction_fuel(100_000_000);
+        install_module_loader(&mut realm, case);
+        if let Err(err) = realm.eval(PRINT_PRELUDE) {
+            return Err(execution_error(format!(
+                "host print prelude did not complete normally: {err}"
+            )));
+        }
+        if !case.metadata.flags.contains("raw") {
+            for include in harness_include_names(&case.metadata) {
+                let key = normalize_include_name(include)?;
+                let source = self.harness_files.get(&key).ok_or_else(|| {
+                    execution_error(format!(
+                        "harness include '{include}' was not found below {}",
+                        self.harness_dir.display()
+                    ))
+                })?;
+                if let Err(err) = realm.eval(source) {
+                    return Err(execution_error(format!(
+                        "harness include '{include}' did not complete normally: {err}"
+                    )));
+                }
+            }
+        }
+        let completion = load_module_graph(&mut realm, case);
+        if case.metadata.flags.contains("async") {
+            async_completion_from_vm(&mut realm, completion)
+        } else {
+            completion_from_vm(completion)
+        }
     }
 
     fn execute_variant(
@@ -158,6 +194,7 @@ impl AeJsVmTest262Executor {
         // case cooperatively. Fuel exhaustion surfaces as a host error and is
         // counted as a failure, never a pass.
         realm.set_instruction_fuel(100_000_000);
+        install_module_loader(&mut realm, case);
         if let Err(err) = realm.eval(PRINT_PRELUDE) {
             return Err(execution_error(format!(
                 "host print prelude did not complete normally: {err}"
@@ -248,6 +285,63 @@ impl Test262Executor for AeJsVmTest262Executor {
         }
         self.execute_tier0(case)
     }
+}
+
+fn install_module_loader(realm: &mut Realm, case: &Test262Case) {
+    realm.set_script_referrer(case.path.display().to_string());
+    realm.set_module_loader(|id| fs::read_to_string(id).map_err(|err| err.to_string()));
+}
+
+fn load_module_graph(realm: &mut Realm, case: &Test262Case) -> Result<EvalOutcome, VmError> {
+    let entry = case.path.display().to_string();
+    let mut units = vec![(entry.clone(), case.source.clone())];
+    let mut pending = vec![entry.clone()];
+    let mut seen = BTreeSet::from([entry.clone()]);
+    while let Some(id) = pending.pop() {
+        let source = if id == entry {
+            case.source.clone()
+        } else {
+            // A missing requested module is a resolution error only when
+            // the entry itself has no earlier syntax error. The VM reports
+            // that order.
+            let Ok(text) = fs::read_to_string(&id) else {
+                continue;
+            };
+            units.push((id.clone(), text.clone()));
+            text
+        };
+        let Ok(script) = ae_js_syntax::parse_module(&source) else {
+            continue;
+        };
+        for specifier in module_specifiers(&script) {
+            let resolved =
+                ae_js_vm::resolve_module_specifier(&id, &specifier).map_err(VmError::Resolution)?;
+            if seen.insert(resolved.clone()) {
+                pending.push(resolved);
+            }
+        }
+    }
+    realm.eval_modules(&units, &entry)
+}
+
+fn module_specifiers(script: &ae_js_syntax::Script) -> Vec<String> {
+    let mut specs = Vec::new();
+    for stmt in &script.body {
+        let ae_js_syntax::Stmt::Module(item) = stmt else {
+            continue;
+        };
+        match item {
+            ModuleItem::Import { specifier, .. } | ModuleItem::ExportAll { specifier, .. } => {
+                specs.push(specifier.clone());
+            }
+            ModuleItem::ExportNames {
+                from: Some(specifier),
+                ..
+            } => specs.push(specifier.clone()),
+            _ => {}
+        }
+    }
+    specs
 }
 
 fn execution_error(message: impl Into<String>) -> Test262ExecutionError {
@@ -415,6 +509,10 @@ fn completion_from_vm(
         }),
         Err(VmError::Syntax(message)) => parse_completion(message, "syntax"),
         Err(VmError::Compile(message)) => parse_completion(message, "compile"),
+        Err(VmError::Resolution(message)) => Ok(JsCompletion::ResolutionError {
+            error_type: "SyntaxError".to_owned(),
+            message: Some(message),
+        }),
         Err(VmError::Host(message)) => Err(execution_error(format!(
             "ae-js-vm host failure during test evaluation: {message}"
         ))),
@@ -510,10 +608,17 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
     if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
         return Some("ECMA-402 Intl is absent from ae-js-vm");
     }
-    if feature.starts_with("source-phase-imports")
-        || feature.starts_with("import-")
-        || feature.starts_with("export-")
+    // `import-attributes`, `import-defer`, and `import-text` are implemented.
+    if feature.starts_with("import-")
+        && feature != "import-attributes"
+        && feature != "import-defer"
+        && feature != "import-text"
     {
+        return Some("module loading and import/export evaluation are absent from ae-js-vm");
+    }
+    // `export * as ns from` is implemented. Other `export-` feature tags still
+    // name productions this parser does not evaluate.
+    if feature.starts_with("export-") && feature != "export-star-as-namespace-from-module" {
         return Some("module loading and import/export evaluation are absent from ae-js-vm");
     }
     unsupported_feature_exact(feature)
@@ -521,17 +626,8 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
 
 fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
-        "top-level-await" => Some("top-level await is absent from ae-js-vm"),
         "ShadowRealm" => Some("ShadowRealm is unavailable"),
-        "decorators" => Some("decorators are not implemented by ae-js-syntax"),
-        "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
-            Some("module evaluation is absent from ae-js-vm")
-        }
         "host-gc-required" => Some("a host-exposed GC hook is absent"),
-
-        "regexp-duplicate-named-groups" => {
-            Some("duplicate named capture groups are not implemented by ae-regex")
-        }
         "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         _ => None,
     }
@@ -642,6 +738,20 @@ fn unsupported_in_stmt(statement: &Stmt) -> Option<&'static str> {
         Stmt::With { object, body } => {
             first_capability([unsupported_in_expr(object), unsupported_in_stmt(body)])
         }
+        Stmt::Module(item) => unsupported_in_module(item),
+    }
+}
+
+fn unsupported_in_module(item: &ModuleItem) -> Option<&'static str> {
+    match item {
+        ModuleItem::Import { .. }
+        | ModuleItem::ExportNames { .. }
+        | ModuleItem::ExportAll { .. } => None,
+        ModuleItem::ExportDecl(stmt) => unsupported_in_stmt(stmt),
+        ModuleItem::ExportDefault { decl, expr } => first_capability([
+            decl.as_deref().and_then(unsupported_in_stmt),
+            unsupported_in_optional_expr(expr.as_ref()),
+        ]),
     }
 }
 
@@ -759,6 +869,7 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         Expr::This
         | Expr::Super
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
@@ -766,9 +877,15 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         | Expr::String { .. }
         | Expr::Regex { .. }
         | Expr::PrivateName(_) => None,
-        Expr::Array(items) => items.iter().flatten().find_map(unsupported_in_expr),
-        Expr::Object(props) => props.iter().find_map(unsupported_in_obj_prop),
+        Expr::Array { elements, .. } => elements.iter().flatten().find_map(unsupported_in_expr),
+        Expr::Object { props, .. } => props.iter().find_map(unsupported_in_obj_prop),
         Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),
+        Expr::ImportCall {
+            specifier, options, ..
+        } => first_capability([
+            unsupported_in_expr(specifier),
+            options.as_deref().and_then(unsupported_in_expr),
+        ]),
         Expr::Yield { value, .. } => value.as_deref().and_then(unsupported_in_expr),
         Expr::Function(func) | Expr::Arrow(func) => unsupported_in_func(func),
         Expr::Class(class) => unsupported_in_class(class),
@@ -1029,10 +1146,13 @@ mod tests {
             &executor,
             "/*---\ndescription: unsupported import declaration\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nimport 'unsupported';\n",
         )?;
-        let Err(error) = outcome else {
-            return Err("unsupported generator became a JavaScript completion".into());
+        let Ok(completion) = outcome else {
+            return Err("a script import is a real early error, not a harness failure".into());
         };
-        assert!(error.message.contains("capability") || error.message.contains("unavailable"));
+        assert!(matches!(
+            completion,
+            JsCompletion::ParseError { ref error_type, .. } if error_type == "SyntaxError"
+        ));
         Ok(())
     }
 
@@ -1042,21 +1162,9 @@ mod tests {
         let fixture = Fixture::new("capabilities")?;
         let executor = fixture.executor()?;
         {
-            let (source, expected) = (
-                "/*---\ndescription: module\nflags: [module]\n---*/\n1;\n",
-                "module execution is unavailable",
-            );
-            let outcome = execute(&executor, source)?;
-            let Err(error) = outcome else {
-                return Err(
-                    format!("capability-limited case unexpectedly completed: {expected}").into(),
-                );
-            };
-            assert!(
-                error.message.contains(expected),
-                "{} did not contain {expected:?}",
-                error.message
-            );
+            let source = "/*---\ndescription: module\nflags: [module]\n---*/\n1;\n";
+            let outcome = execute(&executor, source)??;
+            assert_eq!(outcome, JsCompletion::Normal);
         }
         Ok(())
     }

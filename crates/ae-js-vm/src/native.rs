@@ -346,6 +346,14 @@ pub(crate) const N_OBJ_GET_OWN_DESCS: u32 = 254;
 pub(crate) const N_OBJ_IS: u32 = 255;
 pub(crate) const N_ASYNC_RESUME_FULFILL: u32 = 269;
 pub(crate) const N_ASYNC_RESUME_REJECT: u32 = 270;
+/// Fulfillment reaction of an async module body (ECMA-262 §16.2.1.6.1.3.2).
+pub(crate) const N_MODULE_EVAL_FULFILLED: u32 = 860;
+/// Rejection reaction of an async module body.
+pub(crate) const N_MODULE_EVAL_REJECTED: u32 = 861;
+/// `%AbstractModuleSource%` throws whether it is called or constructed.
+pub(crate) const N_ABSTRACT_MODULE_SOURCE: u32 = 862;
+/// `get %AbstractModuleSource%.prototype [ @@toStringTag ]`.
+pub(crate) const N_MODULE_SOURCE_TAG: u32 = 863;
 pub(crate) const N_ASYNC_FUNCTION: u32 = 271;
 pub(crate) const N_GEN_FUNCTION: u32 = 360;
 pub(crate) const N_ASYNC_GEN_FUNCTION: u32 = 361;
@@ -377,6 +385,14 @@ pub(crate) const N_ADISP_STEP_REJECT: u32 = 535;
 /// into the finally frame's pending completion through SuppressedError
 /// chaining instead of raising over it (ECMA-262 §7.4.7 step 4.a).
 pub(crate) const N_DISPOSE_AWAIT_REJECT: u32 = 536;
+/// Continuation pair for the awaited `return`-completion value of async
+/// delegation when the inner iterator has no `return` method.
+pub(crate) const N_AGEN_DELEGATE_RETURN_FULFILL: u32 = 537;
+pub(crate) const N_AGEN_DELEGATE_RETURN_REJECT: u32 = 538;
+/// Continuation pair for the awaited close result of the `yield*` throw path
+/// before the mandated TypeError.
+pub(crate) const N_AGEN_THROW_CLOSE_FULFILL: u32 = 539;
+pub(crate) const N_AGEN_THROW_CLOSE_REJECT: u32 = 540;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -512,6 +528,11 @@ pub(crate) const N_SUPPRESSED_ERROR: u32 = 828;
 pub(crate) const N_ARR_TO_LOCALE_STRING: u32 = 829;
 pub(crate) const N_NUM_TO_LOCALE_STRING: u32 = 830;
 pub(crate) const N_FN_HAS_INSTANCE: u32 = 831;
+pub(crate) const N_AFS_NEXT: u32 = 845;
+pub(crate) const N_AFS_RETURN: u32 = 846;
+pub(crate) const N_AFS_THROW: u32 = 847;
+pub(crate) const N_AFS_FULFILL: u32 = 848;
+pub(crate) const N_AFS_VALUE_REJECT: u32 = 849;
 pub(crate) const N_STR_ANCHOR: u32 = 386;
 pub(crate) const N_STR_BIG: u32 = 387;
 pub(crate) const N_STR_BLINK: u32 = 388;
@@ -2856,6 +2877,44 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     set_proto(scope, htmldda, object_proto)?;
     def_gc(scope, host_262, "IsHTMLDDA", htmldda, true, false, true)?;
 
+    // %AbstractModuleSource% (ECMA-262 source phase). The constructor throws.
+    // The @@toStringTag getter returns undefined unless `this` has
+    // [[ModuleSourceClassName]] (`KIND_MODULE_SOURCE`).
+    let module_source_proto = ordinary(scope)?;
+    set_proto(scope, module_source_proto, object_proto)?;
+    let module_source_ctor = ctor(
+        scope,
+        "AbstractModuleSource",
+        0,
+        N_ABSTRACT_MODULE_SOURCE,
+        function_proto,
+        module_source_proto,
+    )?;
+    let module_source_tag = make_fn(
+        scope,
+        "get [Symbol.toStringTag]",
+        0,
+        N_MODULE_SOURCE_TAG,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair_key(
+        scope,
+        module_source_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        Some(module_source_tag),
+        None,
+    )?;
+    def_gc(
+        scope,
+        host_262,
+        "AbstractModuleSource",
+        module_source_ctor,
+        true,
+        false,
+        true,
+    )?;
+
     // %Proxy% (ECMA-262 §28.2.1) — a constructor with no prototype object:
     // proxy instances derive every behavior from their target through the
     // trap machinery rather than inheriting from a shared prototype.
@@ -3125,6 +3184,20 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         }
     }
 
+    // `eval`'s captured environment is this realm's lexical env, so a
+    // cross-realm call can restore both the global and the lexical root.
+    let eval_slot =
+        scope.get(global)?.props.iter().position(|prop| {
+            matches!(&prop.key, Key::Str(name) if name == "eval") && !prop.accessor
+        });
+    if let Some(slot) = eval_slot
+        && let Some(eval_fn) = scope.read_field(global, |cell| &cell.props[slot].value.edge)?
+    {
+        scope.mutate_cell(eval_fn, |cell, token| {
+            cell.env = token.field(lexical);
+        })?;
+    }
+
     // `%TypedArray%.prototype.toString` is the very same function object as
     // `Array.prototype.toString` — the strictness typed arrays need arrives
     // through their own `join` override, which the shared generic delegates
@@ -3390,9 +3463,8 @@ pub(crate) fn call<'gc>(
             Ok(Val::bool(n.is_finite()))
         }
         N_ESCAPE => {
-            let text = vm.to_string(arg(0))?;
-            let escaped = escape_js(&text);
-            vm.new_string(&escaped)
+            let units = vm.string_units(arg(0))?;
+            vm.new_string(&escape_units(&units))
         }
         N_UNESCAPE => {
             let text = vm.to_string(arg(0))?;
@@ -3415,13 +3487,10 @@ pub(crate) fn call<'gc>(
             let text = vm.to_string(arg(0))?;
             decode(vm, &text, true)
         }
-        // Spec: ECMA-262 §19.2.1 and §19.2.1.1. The bytecode marks only the
-        // syntactic `eval` callee form; reaching this native id proves the callee
-        // is this realm's `%eval%` intrinsic because that id is not script-visible.
-        N_EVAL => {
-            let strict_caller = direct_eval_syntax && vm.frame_strict();
-            vm.perform_eval(arg(0), direct_eval_syntax, strict_caller)
-        }
+        // Direct eval is only this realm's `%eval%` reached through the
+        // identifier `eval`. Another realm's eval shares the native id but
+        // runs in its own realm (ECMA-262 §19.2.1.1).
+        N_EVAL => vm.call_eval(callee, arg(0), direct_eval_syntax),
         N_REFLECT_APPLY => reflect_apply(vm, arg(0), arg(1), arg(2)),
         N_REFLECT_CONSTRUCT => reflect_construct(vm, arg(0), arg(1), arg(2), args.len() >= 3),
         N_REFLECT_DEFINE_PROPERTY => reflect_define_property(vm, arg(0), arg(1), arg(2)),
@@ -3675,9 +3744,9 @@ pub(crate) fn call<'gc>(
             if vm.is_nullish(this) {
                 return Err(vm.type_error("String.prototype method called on null or undefined"));
             }
-            let text = vm.string_of(this)?;
-            let piece = str_substr(&text, arg(0), arg(1), args.len() >= 2, vm)?;
-            vm.new_string(&piece)
+            let units = vm.string_units(this)?;
+            let piece = str_substr(&units, arg(0), arg(1), args.len() >= 2, vm)?;
+            vm.new_string_units(&piece)
         }
         N_STR_INDEX_OF => str_index(vm, this, arg(0), arg(1), false),
         N_STR_CONCAT => str_concat(vm, this, args),
@@ -3904,6 +3973,10 @@ pub(crate) fn call<'gc>(
         N_PROMISE_REASON_THROWER => vm.promise_reason_thrower(callee, construct),
         N_ASYNC_RESUME_FULFILL => vm.async_resume(callee, arg(0), false, construct),
         N_ASYNC_RESUME_REJECT => vm.async_resume(callee, arg(0), true, construct),
+        N_MODULE_EVAL_FULFILLED => vm.module_eval_reaction(callee, arg(0), false, construct),
+        N_MODULE_EVAL_REJECTED => vm.module_eval_reaction(callee, arg(0), true, construct),
+        N_ABSTRACT_MODULE_SOURCE => Err(vm.type_error("%AbstractModuleSource% cannot be invoked")),
+        N_MODULE_SOURCE_TAG => vm.module_source_to_string_tag(this),
         N_DISPOSE_AWAIT_REJECT => vm.dispose_await_reject(callee, arg(0), construct),
         N_ASYNC_FUNCTION => {
             vm.create_dynamic_function(args, true, false, callee, new_target, construct)
@@ -3943,6 +4016,11 @@ pub(crate) fn call<'gc>(
         N_ITER_HELPER_NEXT => vm.iter_helper_next(this),
         N_ITER_WRAP_NEXT => vm.iter_wrap_next(this),
         N_ITER_WRAP_RETURN => vm.iter_wrap_return(this),
+        N_AFS_NEXT => vm.afs_invoke(this, "next", args),
+        N_AFS_RETURN => vm.afs_invoke(this, "return", args),
+        N_AFS_THROW => vm.afs_invoke(this, "throw", args),
+        N_AFS_FULFILL => vm.afs_fulfill(callee, arg(0)),
+        N_AFS_VALUE_REJECT => vm.afs_value_reject(arg(0)),
         N_AGEN_NEXT => vm.agen_enqueue(this, arg(0), 0, !args.is_empty()),
         N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2, !args.is_empty()),
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1, !args.is_empty()),
@@ -3952,6 +4030,10 @@ pub(crate) fn call<'gc>(
         N_AGEN_RETURN_DRIVE_REJECT => vm.agen_await_return_continue(callee, arg(0), true),
         N_AGEN_DELEGATE_FULFILL => vm.agen_delegate_continue(callee, arg(0), false),
         N_AGEN_DELEGATE_REJECT => vm.agen_delegate_continue(callee, arg(0), true),
+        N_AGEN_DELEGATE_RETURN_FULFILL => vm.agen_delegate_return_continue(callee, arg(0), false),
+        N_AGEN_DELEGATE_RETURN_REJECT => vm.agen_delegate_return_continue(callee, arg(0), true),
+        N_AGEN_THROW_CLOSE_FULFILL => vm.agen_throw_close_continue(callee, arg(0), false),
+        N_AGEN_THROW_CLOSE_REJECT => vm.agen_throw_close_continue(callee, arg(0), true),
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
@@ -4168,6 +4250,11 @@ fn regexp_ctor<'gc>(
         };
         vm.new_regexp(&source, &flag)?
     };
+    // ECMA-262 §B.2.5.1: `compile` rejects subclass instances. A divergent
+    // `new.target` is the subclass (or a `Reflect.construct` target).
+    if vm.is_object(new_target)? && new_target.cell() != vm.native_callees.last().copied() {
+        vm.mark_regexp_subclass(made)?;
+    }
     // OrdinaryCreateFromConstructor: subclassed construction receives its
     // prototype from newTarget.prototype — a `class R extends RegExp`
     // instance must chain through R.prototype so subclass methods resolve.
@@ -6256,10 +6343,19 @@ fn array_splice<'gc>(
             }
         }
     }
-    for (i, item) in args.iter().skip(2).enumerate() {
-        vm.set_index(this, actual_start + i as u32, *item)?;
+    // ECMA-262 §23.1.3.28: `len + insertCount - actualDeleteCount` is a
+    // mathematical integer. Above 2^53-1 it is a TypeError, never a wrap.
+    let new_len = u64::from(len) - u64::from(delete_count) + u64::from(insert_count);
+    if new_len > 9_007_199_254_740_991 {
+        return Err(vm.type_error("Invalid array length"));
     }
-    vm.set_length(this, f64::from(len - delete_count + insert_count))?;
+    for (i, item) in args.iter().skip(2).enumerate() {
+        let Ok(offset) = u64::try_from(i) else {
+            return Err(vm.type_error("Invalid array length"));
+        };
+        vm.set_index64(this, u64::from(actual_start) + offset, *item)?;
+    }
+    vm.set_length(this, new_len as f64)?;
     Ok(removed)
 }
 
@@ -7514,7 +7610,7 @@ fn char_code_at<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let units = utf16(&vm.string_of(this)?);
+    let units = vm.string_units(this)?;
     let n = vm.to_integer(index)?;
     if n < 0.0 {
         return Ok(Val::number(f64::NAN));
@@ -7597,13 +7693,12 @@ fn str_substring<'gc>(
 }
 
 fn str_substr<'gc>(
-    text: &str,
+    units: &[u16],
     start: Val<'gc>,
     len_val: Val<'gc>,
     has_len: bool,
     vm: &mut Interp<'gc>,
-) -> Result<String, Fail<'gc>> {
-    let units = utf16(text);
+) -> Result<Vec<u16>, Fail<'gc>> {
     let len = u32::try_from(units.len()).unwrap_or(u32::MAX);
     let mut from = vm.to_integer(start)?;
     if from < 0.0 {
@@ -7635,7 +7730,9 @@ fn str_substr<'gc>(
     };
     let end = (f64::from(from) + size).min(f64::from(len));
     let end = if end < 0.0 { 0 } else { end as u32 };
-    Ok(slice_units(&units, from, end))
+    let from = value::u32_as_usize(from).min(units.len());
+    let end = value::u32_as_usize(end).min(units.len());
+    Ok(units.get(from..end).unwrap_or_default().to_vec())
 }
 
 /// Spec: ECMA-262 §22.1.3.5 — the receiver is coercible-checked and each
@@ -8654,7 +8751,7 @@ fn str_from_char_code<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Va
         let n = vm.to_number(*arg)?;
         units.push(value::to_uint32(n) as u16);
     }
-    vm.new_string(&String::from_utf16_lossy(&units))
+    vm.new_string_units(&units)
 }
 
 fn slice_units(units: &[u16], from: u32, to: u32) -> String {
@@ -8812,24 +8909,26 @@ fn parse_float_js(text: &str) -> f64 {
     text[..end + full_end].parse().unwrap_or(f64::NAN)
 }
 
-fn escape_js(text: &str) -> String {
+fn escape_units(units: &[u16]) -> String {
     let mut out = String::new();
-    for ch in text.chars() {
-        if matches!(ch, 'A'..='Z' | 'a'..='z' | '0'..='9' | '@' | '*' | '_' | '+' | '-' | '.' | '/')
-        {
-            out.push(ch);
-        } else if u32::from(ch) < 256 {
-            let code = u32::from(ch);
+    for &unit in units {
+        let code = u32::from(unit);
+        if matches!(
+            unit,
+            0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x40 | 0x2A | 0x5F | 0x2B | 0x2D | 0x2E | 0x2F
+        ) {
+            // The unescaped set is ASCII, so the code unit is a scalar.
+            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+        } else if unit < 256 {
             out.push('%');
             out.push(hex(code >> 4));
             out.push(hex(code & 0xf));
         } else {
-            let n = u32::from(ch);
             out.push_str("%u");
-            out.push(hex((n >> 12) & 0xf));
-            out.push(hex((n >> 8) & 0xf));
-            out.push(hex((n >> 4) & 0xf));
-            out.push(hex(n & 0xf));
+            out.push(hex((code >> 12) & 0xf));
+            out.push(hex((code >> 8) & 0xf));
+            out.push(hex((code >> 4) & 0xf));
+            out.push(hex(code & 0xf));
         }
     }
     out
@@ -9087,6 +9186,29 @@ fn json_is_raw_json<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'g
 /// by the holder cell identity plus the member key exactly as the internalize
 /// walk names them, carrying the verbatim source slice of each parsed child.
 type JsonSpans = std::collections::HashMap<(u32, String), (String, u64)>;
+/// `ParseJSONModule`'s grammar check. The value itself is built by [`parse_json`].
+pub(crate) fn json_source_is_valid(text: &str) -> bool {
+    let mut parser = Json {
+        text,
+        index: 0,
+        spans: std::collections::HashMap::new(),
+    };
+    parser.skip();
+    if !parser.accept_value() {
+        return false;
+    }
+    parser.skip();
+    parser.index == text.len()
+}
+
+/// `JSON.parse` of a module source, without a reviver.
+pub(crate) fn parse_json_value<'gc>(
+    vm: &mut Interp<'gc>,
+    text: &str,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    Ok(parse_json(vm, text)?.0)
+}
+
 fn parse_json<'gc>(
     vm: &mut Interp<'gc>,
     text: &str,
@@ -9126,6 +9248,74 @@ impl Json<'_> {
         self.index += ch.len_utf8();
         Some(ch)
     }
+    fn accept_value(&mut self) -> bool {
+        self.skip();
+        match self.peek() {
+            Some('n') => self.accept_word("null"),
+            Some('t') => self.accept_word("true"),
+            Some('f') => self.accept_word("false"),
+            Some('"') => self.string().is_ok(),
+            Some('[') => self.accept_array(),
+            Some('{') => self.accept_object(),
+            Some('-' | '0'..='9') => self.number().is_ok(),
+            _ => false,
+        }
+    }
+
+    fn accept_word(&mut self, word: &str) -> bool {
+        if self.text[self.index..].starts_with(word) {
+            self.index += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn accept_array(&mut self) -> bool {
+        self.bump();
+        self.skip();
+        if self.peek() == Some(']') {
+            self.bump();
+            return true;
+        }
+        loop {
+            if !self.accept_value() {
+                return false;
+            }
+            self.skip();
+            match self.bump() {
+                Some(',') => {}
+                Some(']') => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn accept_object(&mut self) -> bool {
+        self.bump();
+        self.skip();
+        if self.peek() == Some('}') {
+            self.bump();
+            return true;
+        }
+        loop {
+            self.skip();
+            if self.peek() != Some('"') || self.string().is_err() {
+                return false;
+            }
+            self.skip();
+            if self.bump() != Some(':') || !self.accept_value() {
+                return false;
+            }
+            self.skip();
+            match self.bump() {
+                Some(',') => {}
+                Some('}') => return true,
+                _ => return false,
+            }
+        }
+    }
+
     fn value<'gc>(&mut self, vm: &mut Interp<'gc>) -> Result<(Val<'gc>, usize, usize), Fail<'gc>> {
         self.skip();
         let start = self.index;

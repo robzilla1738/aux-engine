@@ -200,7 +200,128 @@ mod tests {
     }
 
     #[test]
+    fn module_import_and_export_parse() -> Result<(), SyntaxError> {
+        let parsed = parse_module(
+            "import def, { a as b, c } from './m.js';\nexport { b };\nexport default 1;\n",
+        )?;
+        assert!(matches!(
+            parsed.body.first(),
+            Some(Stmt::Module(ModuleItem::Import {
+                default_bind: Some(name),
+                specifier,
+                ..
+            })) if name == "def" && specifier == "./m.js"
+        ));
+        assert!(parse_module("export {} \\u0066rom './m.js';").is_err());
+        assert!(parse_script("import x from './m.js';").is_err());
+        assert!(parse_module("/*\n*/-->").is_err());
+        assert!(parse_module("{ export default null; }").is_err());
+        let awaited = parse_module("await /1/;")?;
+        assert!(matches!(
+            awaited.body.first(),
+            Some(Stmt::Expr(Expr::Await(inner)))
+                if matches!(inner.as_ref(), Expr::Regex { pattern, .. } if pattern == "1")
+        ));
+        assert!(parse_module("\\u0061wait 0;").is_err());
+        assert!(parse_module("export { x as \"\\uD800\" };").is_err());
+        assert!(matches!(
+            parse_script("import('./m.js');")?.body.first(),
+            Some(Stmt::Expr(Expr::ImportCall { .. }))
+        ));
+        assert!(parse_script("new import('./m.js');").is_err());
+        assert!(parse_script("new import('').prop;").is_err());
+        assert!(parse_script("import.meta;").is_err());
+        assert!(parse_module("import.meta;").is_ok());
+        assert!(parse_module("function f() { return import.meta; }").is_ok());
+        assert!(parse_module("import.meta = 0;").is_err());
+        assert!(parse_module("import.meta++;").is_err());
+        assert!(parse_module("import.m\\u0065ta;").is_err());
+        assert!(matches!(
+            parse_module("import defer * as ns from './m.js';")?.body.first(),
+            Some(Stmt::Module(ModuleItem::Import {
+                namespace: Some(name),
+                deferred: true,
+                ..
+            })) if name == "ns"
+        ));
+        assert!(matches!(
+            parse_module("import defer from './m.js';")?.body.first(),
+            Some(Stmt::Module(ModuleItem::Import {
+                default_bind: Some(name),
+                deferred: false,
+                ..
+            })) if name == "defer"
+        ));
+        assert!(parse_module("import defer { x } from './m.js';").is_err());
+        assert!(matches!(
+            parse_script("import.defer('./m.js');")?.body.first(),
+            Some(Stmt::Expr(Expr::ImportCall {
+                defer_phase: true,
+                ..
+            }))
+        ));
+        assert!(parse_script("import.defer();").is_err());
+        assert!(parse_script("new import.defer('./m.js');").is_err());
+        assert!(parse_module("im\\u0070ort.meta;").is_err());
+        assert!(matches!(
+            parse_module("import.meta;")?.body.first(),
+            Some(Stmt::Expr(Expr::ImportMeta))
+        ));
+        assert!(parse_script("new import.source('');").is_err());
+        assert!(parse_script("import.source();").is_err());
+        assert!(parse_script("import.source(...['x']);").is_err());
+        assert!(matches!(
+            parse_script("import.source('./m.js');")?.body.first(),
+            Some(Stmt::Expr(Expr::ImportCall {
+                source_phase: true,
+                ..
+            }))
+        ));
+        let with_empty = parse_module("import x from './m.js' with {};")?;
+        assert!(matches!(
+            with_empty.body.first(),
+            Some(Stmt::Module(ModuleItem::Import {
+                default_bind: Some(name),
+                attributes,
+                source_phase: false,
+                ..
+            })) if name == "x" && attributes.is_empty()
+        ));
+        assert!(
+            parse_module("export * from './m.js' with { type: 'json', 'typ\\u0065': '' };")
+                .is_err()
+        );
+        let source = parse_module("import source y from './m.js';")?;
+        assert!(matches!(
+            source.body.first(),
+            Some(Stmt::Module(ModuleItem::Import {
+                default_bind: Some(name),
+                source_phase: true,
+                ..
+            })) if name == "y"
+        ));
+        let named_source = parse_module("import source from './m.js';")?;
+        assert!(matches!(
+            named_source.body.first(),
+            Some(Stmt::Module(ModuleItem::Import {
+                default_bind: Some(name),
+                source_phase: false,
+                ..
+            })) if name == "source"
+        ));
+        let named = parse_module("export { x as \"ok\" } from \"./m.js\";")?;
+        assert!(matches!(
+            named.body.first(),
+            Some(Stmt::Module(ModuleItem::ExportNames { names, from: Some(_), .. }))
+                if names.first().is_some_and(|(local, exported)| local == "x" && exported == "ok")
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn module_for_await_using_is_a_for_of_declaration() -> Result<(), SyntaxError> {
+        // `for (await using x of y)` is a for-of declaration at module top
+        // level. It is not `for await`, and `of` is not a missing semicolon.
         let parsed = parse_module("for (await using x of y) {}")?;
         assert!(matches!(
             parsed.body.first(),
@@ -209,30 +330,43 @@ mod tests {
                 left: ForLeft::Decl {
                     kind: VarKind::AwaitUsing,
                     binding: Binding::Ident(name),
+                    ..
                 },
                 ..
             }) if name == "x"
         ));
-        assert!(parse_module("function f() { for (await using x of y) {} }").is_err());
-        assert!(parse_script("for (await using x of y) {}").is_err());
-        let looped = parse_module(
-            "function resource(id) { return { id: id }; }
-            for (await using x of [resource(1)]) { x; }",
-        )?;
-        assert!(
-            looped.body.iter().any(|stmt| matches!(
-                stmt,
-                Stmt::ForOf {
-                    is_await: false,
-                    left: ForLeft::Decl {
-                        kind: VarKind::AwaitUsing,
-                        ..
-                    },
+        let awaited = parse_module("for await (using x of y) {}")?;
+        assert!(matches!(
+            awaited.body.first(),
+            Some(Stmt::ForOf {
+                is_await: true,
+                left: ForLeft::Decl {
+                    kind: VarKind::Using,
                     ..
-                }
-            )),
-            "module for-await-using parsed as {looped:?}"
-        );
+                },
+                ..
+            })
+        ));
+        assert!(script("for (var a = 1 in {}) {}").is_ok());
+        assert!(script("for (var a = 1 of {}) {}").is_err());
+        assert!(script("f() &&= 1;").is_err());
+        assert!(script("(f()) ||= 1;").is_err());
+        assert!(script("f() ??= 1;").is_err());
+        assert!(script("f() += 1;").is_ok());
+        assert!(script("f() = 1;").is_ok());
+        assert!(script("'use strict'; for (var a = 1 in {}) {}").is_err());
+        let declared = script("async function f() { for (await using x of y) {} }")?;
+        assert!(matches!(
+            declared.body.first(),
+            Some(Stmt::Function { func, .. }) if matches!(
+                func.body.first(),
+                Some(Stmt::ForOf {
+                    is_await: false,
+                    left: ForLeft::Decl { kind: VarKind::AwaitUsing, .. },
+                    ..
+                })
+            )
+        ));
         Ok(())
     }
 }

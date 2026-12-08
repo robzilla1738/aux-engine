@@ -53,17 +53,17 @@ mod compile;
 mod op;
 
 pub use compile::{
-    CompileError, compile_script, compile_script_eval, compile_script_with_super,
-    script_contains_arguments,
+    CompileError, CompiledModule, compile_module, compile_script, compile_script_eval,
+    compile_script_with_super, eval_var_declared_names, script_contains_arguments,
 };
 pub use op::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
-    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR,
-    DecodeError, Op, Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS,
-    UN_STR, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY,
-    WHEN_UNDEF, rebase,
+    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_FUNCTION, DECL_GLOBAL, DECL_LET,
+    DECL_VAR, DecodeError, Op, Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC,
+    UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_NULLISH,
+    WHEN_TRUTHY, WHEN_UNDEF, rebase,
 };
 
 #[cfg(test)]

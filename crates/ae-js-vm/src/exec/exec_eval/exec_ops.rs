@@ -7,13 +7,16 @@
 
 use std::collections::BTreeSet;
 
+mod module_runtime;
+
 use ae_gc::{EphemeronMapId, Gc};
 use ae_js_bytecode::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_EVAL, CALL_METHOD,
-    CALL_NEW, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC,
-    UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID, compile_script_with_super,
+    CALL_NEW, DECL_CONST, DECL_FNNAME, DECL_FUNCTION, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT,
+    UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID,
+    compile_script_with_super,
 };
 use ae_regex::RegExp;
 
@@ -22,9 +25,9 @@ use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_ARR_ENTRY, ITER_ARR_KEY, ITER_MAP_KEY,
     ITER_MAP_VALUE, ITER_RE_MATCHALL, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY,
     ITER_TA_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
-    KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING,
-    KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry,
-    Prop, Slot,
+    KIND_HTMLDDA, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET,
+    KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE,
+    Key, MapEntry, Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
@@ -115,6 +118,17 @@ enum Invoke<'gc> {
     Pushed,
 }
 
+/// Whether `unwind` to `target`/`pc` leaves this try region.
+///
+/// Environment depth alone is not enough. A `try` written in a switch case
+/// records the switch environment, which is also the break depth, and the
+/// break lands at or past `end_pc`. `for (using …) break` has that same
+/// depth but lands before `TryEnd`, and that `TryEnd` is what enters the
+/// dispose finally.
+fn unwind_exits_try(env_len: usize, end_pc: u32, target: usize, pc: u32) -> bool {
+    env_len > target || (env_len == target && pc >= end_pc)
+}
+
 impl<'gc> Interp<'gc> {
     pub(crate) fn get(
         &mut self,
@@ -155,6 +169,11 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(Val::undef());
         };
+        if self.kind(cell)? == crate::cell::KIND_MODULE_NS {
+            if let Some(name) = module_runtime::namespace_name(&key) {
+                return self.namespace_get(cell, name.as_ref());
+            }
+        }
         // Legacy live-caller magic: reading `caller` on a function object
         // bypasses the inherited %ThrowTypeError% poison and resolves the
         // receiver's active invocation instead, unless an own property
@@ -190,6 +209,9 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return self.strict_fail(strict, "Cannot assign to a primitive");
         };
+        if self.kind(cell)? == crate::cell::KIND_MODULE_NS {
+            return self.strict_fail(strict, "Cannot assign to a module namespace property");
+        }
         if self.walk_set(cell, &key, value, receiver)? {
             Ok(())
         } else {
@@ -208,6 +230,9 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
+        if self.kind(cell)? == crate::cell::KIND_MODULE_NS {
+            return Ok(false);
+        }
         self.walk_set(cell, &key, value, receiver)
     }
 
@@ -421,6 +446,16 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         };
         let kind = self.kind(cell)?;
+        if kind == crate::cell::KIND_MODULE_NS {
+            let exported = match module_runtime::namespace_name(&key) {
+                Some(name) => self.namespace_has(cell, name.as_ref())?,
+                None => matches!(key, PKey::Sym(id) if id == crate::native::SYM_TO_STRING_TAG),
+            };
+            if exported {
+                return self.reject_delete(strict);
+            }
+            return Ok(true);
+        }
         if kind == KIND_PROXY {
             let deleted = self.proxy_delete(cell, &key)?;
             if !deleted {
@@ -1186,6 +1221,9 @@ impl<'gc> Interp<'gc> {
             return Ok(Vec::new());
         };
         let kind = self.kind(cell)?;
+        if kind == crate::cell::KIND_MODULE_NS {
+            return self.namespace_keys(cell);
+        }
         if kind == KIND_PROXY {
             return self.proxy_own_keys(cell);
         }
@@ -1265,6 +1303,11 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let kind = self.kind(cell)?;
+        if kind == crate::cell::KIND_MODULE_NS
+            && let Some(name) = module_runtime::namespace_name(key)
+        {
+            return self.namespace_own_str(cell, name.as_ref());
+        }
         if kind == KIND_PROXY && !private_keyed(key) {
             return self.proxy_get_own_property(cell, key);
         }
@@ -1628,6 +1671,24 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         desc: PropertyDesc<'gc>,
     ) -> Result<bool, Fail<'gc>> {
+        if let Some(cell) = obj.cell
+            && self.kind(cell)? == crate::cell::KIND_MODULE_NS
+            && let Some(name) = module_runtime::namespace_name(key)
+        {
+            // An export's descriptor is writable, enumerable, and
+            // non-configurable. A request that does not change those
+            // attributes succeeds; anything else is rejected. Absent
+            // exports cannot be created.
+            if !self.namespace_has(cell, name.as_ref())? {
+                return Ok(false);
+            }
+            let changes_value =
+                desc.value.is_some() || desc.getter.is_some() || desc.setter.is_some();
+            let conflicts = desc.writable == Some(false)
+                || desc.enumerable == Some(false)
+                || desc.configurable == Some(true);
+            return Ok(!changes_value && !conflicts);
+        }
         let index = Self::key_index(key);
         let link = match index {
             Some(at) => self.mapped_link(obj, at)?,
@@ -3281,6 +3342,9 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
         frame.var_env = VariableEnv::Declarative(env);
+        // The parameter prologue is over: a direct eval in the body no longer
+        // treats the current environment as an intervening scope.
+        frame.param_phase = false;
         Ok(())
     }
 
@@ -3336,7 +3400,7 @@ impl<'gc> Interp<'gc> {
             let mutable = kind == DECL_LET;
             return self.add_binding(env, name, bind_kind, mutable, false);
         }
-        if kind == DECL_VAR || kind == DECL_GLOBAL {
+        if kind == DECL_VAR || kind == DECL_GLOBAL || kind == DECL_FUNCTION {
             let eval_target = self
                 .frames
                 .last()
@@ -3344,7 +3408,11 @@ impl<'gc> Interp<'gc> {
                 .map(|frame| frame.var_env);
             let target = if let Some(target) = eval_target {
                 Some(target)
-            } else if kind == DECL_VAR {
+            } else if kind == DECL_VAR || kind == DECL_FUNCTION {
+                // Function declarations are var-scoped. Inside a function
+                // they bind in that function's variable environment; at
+                // script scope `var_env` is absent and they fall through to
+                // the global object (ECMA-262 §14.1.2, §16.1.7).
                 self.var_env()?.map(VariableEnv::Declarative)
             } else {
                 None
@@ -3462,7 +3530,16 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn get_name(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
-        match self.lookup(name)? {
+        let found = self.lookup(name)?;
+        self.read_found(name, found)
+    }
+
+    /// Get the value of a reference that `lookup` already resolved.
+    ///
+    /// Object environments re-check the property here (GetBindingValue). That
+    /// second `has` is the only extra trap; the lookup itself is not repeated.
+    fn read_found(&mut self, name: &str, found: Option<Found<'gc>>) -> Result<Val<'gc>, Fail<'gc>> {
+        match found {
             Some(Found::Binding { env, index }) => self.read_binding(env, index, true),
             Some(Found::Object(obj)) => {
                 // Object-environment GetBindingValue (ECMA-262 §8.1.1.2.2)
@@ -3840,6 +3917,22 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// Identifier call. A `with` binding supplies that object as `this`;
+    /// every other base yields `undefined` (ECMA-262 §13.3.6.1).
+    pub(crate) fn call_name(&mut self, dst: u32, name: &str) -> Result<(), Fail<'gc>> {
+        // One resolution (ECMA-262 §13.3.6.1). A second lookup would fire
+        // `has` and `@@unscopables` again before GetBindingValue.
+        let found = self.lookup(name)?;
+        let this = match &found {
+            Some(Found::Object(obj)) => *obj,
+            _ => Val::undef(),
+        };
+        let callee = self.read_found(name, found)?;
+        let args = self.take_args()?;
+        let _invoked = self.launch(callee, this, args, Val::undef(), false, dst, false)?;
+        Ok(())
+    }
+
     pub(crate) fn call_value(
         &mut self,
         callee: Val<'gc>,
@@ -3905,6 +3998,23 @@ impl<'gc> Interp<'gc> {
         };
         let Some(ctor) = callee.cell else {
             return Err(self.type_error("super() called outside a class constructor"));
+        };
+        // An arrow's `super()` uses the constructor it was created in, not
+        // the arrow function. That constructor is captured so the call still
+        // works after the constructor frame has returned.
+        let ctor = if self
+            .scope
+            .get(ctor)
+            .map(|object| object.arrow)
+            .unwrap_or(false)
+        {
+            self.scope
+                .read_field(ctor, |object| &object.captured_ctor)
+                .ok()
+                .flatten()
+                .ok_or_else(|| self.type_error("super() called outside a class constructor"))?
+        } else {
+            ctor
         };
         let super_ctor = self
             .proto_of(ctor)?
@@ -3994,16 +4104,51 @@ impl<'gc> Interp<'gc> {
         };
         let target_cell = target.cell;
         let target_bits = target.bits;
+        let captured_ctor = if meta.arrow {
+            let owner_index = self.this_owner_index(self.frames.len().saturating_sub(1));
+            let (owner_callee, constructing) = self
+                .frames
+                .get(owner_index)
+                .map(|frame| (frame.callee.cell, frame.constructing))
+                .unwrap_or((None, false));
+            match owner_callee {
+                Some(cell)
+                    if self
+                        .scope
+                        .get(cell)
+                        .map(|object| object.arrow)
+                        .unwrap_or(false) =>
+                {
+                    self.scope
+                        .read_field(cell, |object| &object.captured_ctor)
+                        .ok()
+                        .flatten()
+                }
+                Some(cell) if constructing => Some(cell),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let name = meta.name.clone();
         let length = f64::from(meta.length);
         let strict = meta.strict;
         let arrow = meta.arrow;
         let constructable = meta.construct && !meta.arrow;
         let derived = meta.derived;
-        // GetFunctionRealm capture: the interpreter's intrinsic fields are the
-        // running realm, so the global at creation time is the function's
-        // realm identity for cross-realm prototype fallback (ECMA-262 §7.3.24).
-        let realm = self.global;
+        // GetFunctionRealm (ECMA-262 §7.3.24): a function created while another
+        // realm's function is running belongs to that realm. The interpreter
+        // global stays the caller's when `otherRealm.Function` is invoked
+        // without swapping intrinsics.
+        let realm = if let Some(cell) = self.running_callee_cell() {
+            self.scope
+                .read_field(cell, |object| &object.realm)
+                .ok()
+                .flatten()
+                .unwrap_or(self.global)
+        } else {
+            self.global
+        };
         let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
             cell.proto = token.field(proto);
@@ -4025,6 +4170,7 @@ impl<'gc> Interp<'gc> {
             cell.captured_this = token.field_option(this_cell);
             cell.captured_target_imm = target_bits;
             cell.captured_target = token.field_option(target_cell);
+            cell.captured_ctor = token.field_option(captured_ctor);
             cell.home = token.field_option(arrow_home);
             cell
         })?;
@@ -4231,20 +4377,26 @@ impl<'gc> Interp<'gc> {
         let target = env_base
             .saturating_add(value::u32_as_usize(depth))
             .max(entry);
-        if let Some(index) = self.finally_outside(target)? {
+        if let Some(index) = self.finally_outside(target, pc)? {
             self.set_phase(index, Phase::InFinally)?;
             self.set_pending(Pending::Unwind { depth, pc })?;
             let info = self.try_info(index)?;
             self.restore_env(info.env_len)?;
             return self.jump(info.finally_pc);
         }
-        // The unwind exits every try region recorded above the target depth:
-        // their activations can never resume, so their records retire here —
-        // otherwise the stale env_len positions corrupt later unwinds and
-        // scope exits once the environment stack drops below them.
+        // Retire try records the jump will not resume. A record whose
+        // environment equals the target is still live when the destination
+        // is before its end — `for (using …) break` lands on `TryEnd`, which
+        // enters the dispose finally. A destination at or past `end_pc`
+        // leaves the region; keeping the record makes a later `return`
+        // restore past the live stack.
         {
             let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
-            while frame.tries.last().is_some_and(|rec| rec.env_len > target) {
+            while frame
+                .tries
+                .last()
+                .is_some_and(|rec| unwind_exits_try(rec.env_len, rec.end_pc, target, pc))
+            {
                 frame.tries.pop();
             }
         }
@@ -6634,7 +6786,12 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(iter);
         }
-        self.get_iterator(src)
+        // ECMA-262 §7.4.3 CreateAsyncFromSyncIterator: a sync iterable is
+        // wrapped so each step's value passes through PromiseResolve and the
+        // loop awaits that promise. Using the sync iterator directly skips
+        // both the constructor lookup and the extra microtask.
+        let sync_iter = self.get_iterator(src)?;
+        self.async_from_sync_iterator(sync_iter)
     }
 
     pub(crate) fn iter_step_op(
@@ -7175,12 +7332,13 @@ impl<'gc> Interp<'gc> {
         Ok(Some(self.get_str(result, "value")?))
     }
     /// Capture the iterator's next method once, as GetIteratorFromMethod does.
+    /// ECMA-262 §7.4.2 step 5 stores whatever `next` member exists without
+    /// validating it: a non-callable method only fails later when
+    /// `IteratorNext` actually calls it (§7.4.3), so observables sequenced
+    /// between acquisition and the first step (destructuring target
+    /// evaluation, for instance) run first.
     pub(crate) fn iter_next_method(&mut self, iter: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let next = self.get_str(iter, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
-        Ok(next)
+        self.get_str(iter, "next")
     }
 
     fn close_on_fail(&mut self, iter: Val<'gc>, fail: Fail<'gc>) -> Fail<'gc> {
@@ -8100,6 +8258,23 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if !self.is_regexp(this)? {
             return Err(self.type_error("RegExp.prototype.compile requires a RegExp receiver"));
+        }
+        // ECMA-262 §B.2.5.1: the receiver must be an instance created by this
+        // realm's %RegExp% constructor. Subclasses and cross-realm instances
+        // throw, using the compile function's own realm for the TypeError.
+        if let Some(cell) = this.cell {
+            let subclass = self.scope.get(cell).map_err(fail_gc)?.derived;
+            let created = self
+                .scope
+                .read_field(cell, |object| &object.realm)
+                .map_err(fail_gc)?
+                .unwrap_or(self.global);
+            let here = self.active_realm_global()?;
+            if subclass || created != here {
+                return Err(
+                    self.type_error("RegExp.prototype.compile requires a RegExp from this realm")
+                );
+            }
         }
         let (source, flag_text) = if self.is_regexp(pattern)? {
             if !self.is_undefined(flags) {
@@ -9426,8 +9601,18 @@ impl<'gc> Interp<'gc> {
             BIN_SEQ => Ok(Val::bool(self.strict_eq(left, right)?)),
             BIN_SNE => Ok(Val::bool(!self.strict_eq(left, right)?)),
             BIN_LT => Ok(Val::bool(self.compare(left, right)?.unwrap_or(false))),
-            BIN_GT => Ok(Val::bool(self.compare(right, left)?.unwrap_or(false))),
-            BIN_LTE => Ok(Val::bool(!self.compare(right, left)?.unwrap_or(true))),
+            // `>` and `<=` compare the swapped pair, but ToPrimitive still
+            // runs left to right (ECMA-262 §7.2.13, LeftFirst = false).
+            BIN_GT => {
+                let left = self.to_primitive(left, Hint::Number)?;
+                let right = self.to_primitive(right, Hint::Number)?;
+                Ok(Val::bool(self.compare(right, left)?.unwrap_or(false)))
+            }
+            BIN_LTE => {
+                let left = self.to_primitive(left, Hint::Number)?;
+                let right = self.to_primitive(right, Hint::Number)?;
+                Ok(Val::bool(!self.compare(right, left)?.unwrap_or(true)))
+            }
             BIN_GTE => Ok(Val::bool(!self.compare(left, right)?.unwrap_or(true))),
             BIN_IN => {
                 if !self.is_object(right)? {
@@ -9606,6 +9791,13 @@ impl<'gc> Interp<'gc> {
         receiver: Val<'gc>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        // A namespace used as a prototype still answers with its exotic
+        // [[Get]]. Missing exports are `undefined` and do not walk further.
+        if kind == crate::cell::KIND_MODULE_NS
+            && let Some(name) = module_runtime::namespace_name(key)
+        {
+            return Ok(Some(self.namespace_get(cell, name.as_ref())?));
+        }
         if kind == KIND_PROXY && !private_keyed(key) {
             // A proxy never falls through to its own prototype chain — the
             // trap result, or the forwarded target lookup, is final.
@@ -9837,6 +10029,16 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
+        // PrivateIn reads [[PrivateElements]] of this object only. It does
+        // not call [[HasProperty]], so a deferred namespace is not evaluated.
+        if private_keyed(key) {
+            return self.cell_has(cell, key);
+        }
+        if self.kind(cell)? == crate::cell::KIND_MODULE_NS
+            && let Some(name) = module_runtime::namespace_name(key)
+        {
+            return self.namespace_has(cell, name.as_ref());
+        }
         self.walk_has(Some(cell), key)
     }
 
@@ -9852,6 +10054,11 @@ impl<'gc> Interp<'gc> {
                 return Ok(false);
             }
             seen.push(raw);
+            if self.kind(cell)? == crate::cell::KIND_MODULE_NS
+                && let Some(name) = module_runtime::namespace_name(key)
+            {
+                return self.namespace_has(cell, name.as_ref());
+            }
             if self.kind(cell)? == KIND_PROXY && !private_keyed(key) {
                 return self.proxy_has(cell, key);
             }
@@ -9874,6 +10081,13 @@ impl<'gc> Interp<'gc> {
             // HasOwnProperty reads the object's full `[[GetOwnProperty]]`
             // (ECMA-262 §7.3.13) — for proxies the trap decides presence.
             return Ok(self.proxy_get_own_property(cell, key)?.is_some());
+        }
+        if self.kind(cell)? == crate::cell::KIND_MODULE_NS
+            && let Some(name) = module_runtime::namespace_name(key)
+        {
+            // [[GetOwnProperty]] step 4 reads the export, so an uninitialized
+            // binding throws before presence is answered.
+            return Ok(self.namespace_own_str(cell, name.as_ref())?.is_some());
         }
         self.cell_has(cell, key)
     }
@@ -10625,6 +10839,49 @@ impl<'gc> Interp<'gc> {
     /// environment; and the script completion value (or abrupt completion) is the
     /// result. `%eval%` identity and syntactic directness are established by the
     /// caller before `direct` is set here.
+    /// `%eval%` entry. Same-realm syntactic `eval(...)` is direct. A call to
+    /// another realm's eval function is an indirect eval in that realm.
+    pub(crate) fn call_eval(
+        &mut self,
+        callee: Val<'gc>,
+        input: Val<'gc>,
+        direct_syntax: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (home_global, home_lexical) = if let Some(cell) = callee.cell {
+            let global = self
+                .scope
+                .read_field(cell, |object| &object.realm)
+                .ok()
+                .flatten();
+            let lexical = self
+                .scope
+                .read_field(cell, |object| &object.env)
+                .ok()
+                .flatten();
+            (global, lexical)
+        } else {
+            (None, None)
+        };
+        let foreign = home_global
+            .is_some_and(|global| global.compressed().raw() != self.global.compressed().raw());
+        if !foreign {
+            let strict_caller = direct_syntax && self.frame_strict();
+            return self.perform_eval(input, direct_syntax, strict_caller);
+        }
+        let saved_global = self.global;
+        let saved_lexical = self.lexical;
+        if let Some(global) = home_global {
+            self.global = global;
+        }
+        if let Some(lexical) = home_lexical {
+            self.lexical = lexical;
+        }
+        let result = self.perform_eval(input, false, false);
+        self.global = saved_global;
+        self.lexical = saved_lexical;
+        result
+    }
+
     pub(crate) fn perform_eval(
         &mut self,
         input: Val<'gc>,
@@ -10725,6 +10982,36 @@ impl<'gc> Interp<'gc> {
         };
         if strict_eval {
             var_env = VariableEnv::Declarative(lex_env);
+        } else if direct
+            && let VariableEnv::Declarative(target) = var_env
+            && self
+                .frames
+                .get(caller_index)
+                .is_some_and(|frame| frame.param_phase)
+        {
+            // ECMA-262 §19.2.1.4 step 3.b: a var name may not hoist over a
+            // binding in any declarative environment between the eval's own
+            // environment and its variable environment. With parameter
+            // expressions the parameter environment (and the arguments
+            // object bound there, §10.2.11 step 22) sits exactly there:
+            // `function f(p = eval("var arguments")) { function arguments() {} }`
+            // is a SyntaxError. The engine's parameter prologue shares one
+            // environment with the variable environment, so while the
+            // prologue runs that environment itself is the intervening scope.
+            for name in ae_js_bytecode::eval_var_declared_names(&script.body, script.strict) {
+                let mut current = Some(lex_env);
+                while let Some(env) = current {
+                    if self.find_binding(env, &name)?.is_some() {
+                        return Err(
+                            self.syntax_error(&format!("redeclaration of '{name}' in eval code"))
+                        );
+                    }
+                    if env == target {
+                        break;
+                    }
+                    current = self.env_snap(env)?.parent;
+                }
+            }
         }
 
         let (
@@ -11095,10 +11382,35 @@ impl<'gc> Interp<'gc> {
                     mutable,
                     initialized,
                     slot: crate::cell::Slot::undef(),
+                    alias_env: ae_gc::GcField::null(),
+                    alias_index: 0,
                 });
             })
             .map_err(fail_gc)?;
         Ok(())
+    }
+
+    fn import_target(
+        &self,
+        env: Gc<'gc, JsCell>,
+        index: usize,
+    ) -> Result<(Gc<'gc, JsCell>, usize), Fail<'gc>> {
+        let alias = self
+            .scope
+            .read_field(env, |cell| &cell.bindings[index].alias_env)
+            .map_err(fail_gc)?;
+        let alias_index = self
+            .scope
+            .get(env)
+            .map_err(fail_gc)?
+            .bindings
+            .get(index)
+            .map(|binding| binding.alias_index)
+            .unwrap_or(0);
+        let Some(target) = alias else {
+            return Err(host("import binding has no target"));
+        };
+        Ok((target, usize::try_from(alias_index).unwrap_or(usize::MAX)))
     }
 
     fn binding_view(&self, env: Gc<'gc, JsCell>, index: usize) -> Result<BindingView, Fail<'gc>> {
@@ -11123,6 +11435,10 @@ impl<'gc> Interp<'gc> {
         check_tdz: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let view = self.binding_view(env, index)?;
+        if view.kind == crate::cell::BIND_IMPORT {
+            let (target_env, target_index) = self.import_target(env, index)?;
+            return self.read_binding(target_env, target_index, true);
+        }
         if check_tdz && !view.initialized {
             // ECMA-262 §13.3.1 — reading an uninitialized lexical binding is a
             // catchable ReferenceError, never a host condition.
@@ -11195,6 +11511,19 @@ impl<'gc> Interp<'gc> {
             self.store_result(dst, result)?;
             return Ok(Invoke::Done(result));
         }
+        // test262 host: calling the [[IsHTMLDDA]] object returns null. GetMethod
+        // therefore invokes it (the match/replace/iterator tests) rather than
+        // treating the value as a missing method.
+        if let Some(cell) = callee.cell
+            && self.kind(cell)? == KIND_HTMLDDA
+        {
+            if construct {
+                return Err(self.type_error("Value is not a constructor"));
+            }
+            let result = Val::null();
+            self.store_result(dst, result)?;
+            return Ok(Invoke::Done(result));
+        }
         if !self.is_callable(callee)? {
             return Err(self.type_error("Value is not a function"));
         }
@@ -11260,23 +11589,30 @@ impl<'gc> Interp<'gc> {
             callee,
         )?;
         if snap.arrow {
-            // ECMA-262 §9.2.1.2 — an arrow never provides `this`; this-and-
-            // super resolution must reach the frame that does provide it.
-            // That frame is the nearest constructor on the dynamic chain —
-            // necessarily live for the pre-super window because a pre-super
-            // arrow cannot outlive its constructor, and present for the
-            // synchronous invocation shapes the lexical nest implies —
-            // however many plain-function or arrow frames the invocation
-            // passed through. When no constructor is executing the arrow is
-            // self-contained: escaping arrows stay immune to call-site
-            // rebinding exactly as ECMA-262 §14.2.17 requires.
-            let owner_index = (0..self.frames.len().saturating_sub(1))
-                .rev()
-                .find(|&index| {
-                    self.frames
-                        .get(index)
-                        .is_some_and(|frame| frame.constructing)
-                });
+            // The arrow's `this` is the constructor it was created in, not
+            // whichever constructor is currently running. `super()` in a
+            // derived constructor invokes the base while the derived frame
+            // is still uninitialized; the nearest constructing frame would
+            // be the base (ECMA-262 §13.3.7.1, GetThisEnvironment).
+            let ctor = callee.cell.and_then(|cell| {
+                self.scope
+                    .read_field(cell, |object| &object.captured_ctor)
+                    .ok()
+                    .flatten()
+            });
+            let owner_index = ctor.and_then(|ctor| {
+                let want = ctor.compressed().raw();
+                (0..self.frames.len().saturating_sub(1))
+                    .rev()
+                    .find(|&index| {
+                        self.frames.get(index).is_some_and(|frame| {
+                            frame
+                                .callee
+                                .cell
+                                .is_some_and(|cell| cell.compressed().raw() == want)
+                        })
+                    })
+            });
             if let (Some(owner), Some(frame)) = (owner_index, self.frames.last_mut()) {
                 frame.this_owner = Some(owner);
             }
@@ -11598,6 +11934,7 @@ impl<'gc> Interp<'gc> {
             constructing,
             args,
             var_env: VariableEnv::Global,
+            param_phase: meta.non_simple_params,
             eval_frame: false,
             this_owner: None,
             in_function,
@@ -11608,6 +11945,7 @@ impl<'gc> Interp<'gc> {
             async_suspended: false,
             arg_base,
             mark_base,
+            native_depth: self.native_callees.len(),
         });
         Ok(())
     }
@@ -11755,10 +12093,13 @@ impl<'gc> Interp<'gc> {
             self.envs.truncate(entry);
             self.frames.pop();
             if async_gen {
-                // ECMA-262 §27.6.3.5: completion resolves the head-of-queue
-                // request with `done: true` — through the promise-unwrap hop
-                // so thenable return values assimilate before settling.
-                self.agen_return_settle(generator, result)?;
+                // ECMA-262 §27.6.3.5/§27.6.3.2: the body completion settles
+                // the head-of-queue request directly with `done: true`. The
+                // awaits an async generator performs happen elsewhere and
+                // exactly once each: explicit return expressions await at the
+                // statement (§13.10.1), and return resumptions await in
+                // AsyncGeneratorAwaitReturn / AsyncGeneratorYield.
+                self.agen_settle(generator, Ok((result, true)))?;
             }
             return Ok(());
         }
@@ -11845,11 +12186,13 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
-    fn finally_outside(&self, target: usize) -> Result<Option<usize>, Fail<'gc>> {
+    fn finally_outside(&self, target: usize, pc: u32) -> Result<Option<usize>, Fail<'gc>> {
         let len = self.try_len()?;
         for index in (0..len).rev() {
             let info = self.try_info(index)?;
-            if info.finally_pc != ABSENT && info.phase != Phase::InFinally && info.env_len > target
+            if info.finally_pc != ABSENT
+                && info.phase != Phase::InFinally
+                && unwind_exits_try(info.env_len, info.end_pc, target, pc)
             {
                 return Ok(Some(index));
             }
@@ -12669,6 +13012,21 @@ fn ast_new_target_stmt(stmt: &ae_js_syntax::Stmt) -> bool {
         }
         Stmt::Label { body, .. } => ast_new_target_stmt(body),
         Stmt::With { object, body } => ast_new_target_expr(object) || ast_new_target_stmt(body),
+        Stmt::Module(item) => ast_new_target_module(item),
+    }
+}
+
+fn ast_new_target_module(item: &ae_js_syntax::ModuleItem) -> bool {
+    use ae_js_syntax::ModuleItem;
+    match item {
+        ModuleItem::Import { .. }
+        | ModuleItem::ExportNames { .. }
+        | ModuleItem::ExportAll { .. } => false,
+        ModuleItem::ExportDecl(stmt) => ast_new_target_stmt(stmt),
+        ModuleItem::ExportDefault { decl, expr } => {
+            decl.as_deref().is_some_and(ast_new_target_stmt)
+                || expr.as_ref().is_some_and(ast_new_target_expr)
+        }
     }
 }
 
@@ -12713,6 +13071,7 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
     use ae_js_syntax::{Arg, Expr, ObjProp, PropKey, TemplatePart};
     match expr {
         Expr::NewTarget => true,
+        Expr::ImportMeta => false,
         Expr::Ident(_)
         | Expr::This
         | Expr::Super
@@ -12724,9 +13083,9 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
         | Expr::Regex { .. }
         | Expr::PrivateName(_)
         | Expr::Function(_) => false,
-        Expr::Array(items) => items.iter().flatten().any(ast_new_target_expr),
+        Expr::Array { elements, .. } => elements.iter().flatten().any(ast_new_target_expr),
         Expr::Yield { value, .. } => value.as_deref().is_some_and(ast_new_target_expr),
-        Expr::Object(props) => props.iter().any(|prop| match prop {
+        Expr::Object { props, .. } => props.iter().any(|prop| match prop {
             ObjProp::Value { key, value, .. } => {
                 matches!(key, PropKey::Computed(expr) if ast_new_target_expr(expr))
                     || ast_new_target_expr(value)
@@ -12737,6 +13096,9 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
             ObjProp::Spread(expr) => ast_new_target_expr(expr),
         }),
         Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => ast_new_target_expr(inner),
+        Expr::ImportCall {
+            specifier, options, ..
+        } => ast_new_target_expr(specifier) || options.as_deref().is_some_and(ast_new_target_expr),
         Expr::Arrow(func) => {
             ast_new_target_stmts(&func.body)
                 || func.expression.as_deref().is_some_and(ast_new_target_expr)

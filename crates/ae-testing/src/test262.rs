@@ -411,7 +411,9 @@ where
         let mut workers = Vec::new();
         for _ in 0..jobs {
             let next = &next;
-            workers.push(scope.spawn(move || {
+            // 16 MiB: the 2 MiB default stack aborted parallel language runs.
+            let builder = std::thread::Builder::new().stack_size(16 * 1024 * 1024);
+            match builder.spawn_scoped(scope, move || {
                 let mut out = Vec::new();
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -431,7 +433,20 @@ where
                     out.push((index, row));
                 }
                 out
-            }));
+            }) {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test262 worker spawn failed ({err}); running serially"
+                    );
+                    if workers.is_empty() {
+                        return None;
+                    }
+                    break;
+                }
+            }
         }
         let mut rows = Vec::with_capacity(cases.len());
         for worker in workers {
@@ -440,8 +455,11 @@ where
             }
         }
         rows.sort_by_key(|(index, _)| *index);
-        rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+        Some(rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>())
     });
+    let Some(rows) = rows else {
+        return run_test262_parity_matrix(cases, executor);
+    };
     summarize_case_matrix(rows)
 }
 

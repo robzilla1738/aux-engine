@@ -156,6 +156,11 @@ fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, Stri
         {
             continue;
         }
+        // The conformance floor is the non-staging corpus. Staging proposals
+        // are not passes and are not part of the denominator.
+        if test_id.split('/').any(|part| part == "staging") {
+            continue;
+        }
         if skipped < options.skip {
             skipped += 1;
             continue;
@@ -265,6 +270,29 @@ mod tests {
         let cases = load_selected_cases(&options)?;
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].test_id, "z/pass.js");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_paths_are_outside_the_conformance_corpus() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new()?;
+        let body = "/*---\ndescription: case\n---*/\n1;\n";
+        fixture.write("tests/language/pass.js", body)?;
+        fixture.write("tests/staging/early.js", body)?;
+        fixture.write("tests/built-ins/staging/nested.js", body)?;
+        let options = RunnerOptions {
+            tests: fixture.root.join("tests"),
+            harness: fixture.root.join("harness"),
+            out: fixture.root.join("out.json"),
+            limit: None,
+            skip: 0,
+            filter: None,
+            jobs: 1,
+        };
+        let cases = load_selected_cases(&options)?;
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].test_id, "language/pass.js");
         Ok(())
     }
 

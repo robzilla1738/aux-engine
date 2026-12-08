@@ -1029,6 +1029,7 @@ mod tests {
             no_arguments: false,
             private_names: Vec::new(),
             mapped_params: Vec::new(),
+            non_simple_params: false,
         }
     }
 
@@ -1243,6 +1244,7 @@ mod tests {
             no_arguments: false,
             private_names: Vec::new(),
             mapped_params: Vec::new(),
+            non_simple_params: false,
         };
         let constants = [Constant::Number(2.0), Constant::Number(4.0)];
         let code = require_code(&func, &constants)?;
@@ -1324,6 +1326,7 @@ mod tests {
             no_arguments: false,
             private_names: Vec::new(),
             mapped_params: Vec::new(),
+            non_simple_params: false,
         };
         let constants = [Constant::Number(1_000_000.0)];
         let code = require_code(&func, &constants)?;
@@ -1895,6 +1898,7 @@ mod tests {
             no_arguments: false,
             private_names: Vec::new(),
             mapped_params: Vec::new(),
+            non_simple_params: false,
         }
     }
 
@@ -1924,6 +1928,7 @@ mod tests {
             no_arguments: false,
             private_names: Vec::new(),
             mapped_params: Vec::new(),
+            non_simple_params: false,
         }
     }
 }

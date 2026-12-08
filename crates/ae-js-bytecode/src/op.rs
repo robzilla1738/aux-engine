@@ -13,6 +13,8 @@ pub enum Constant {
     Number(f64),
     /// UTF-8 string constant (ECMAScript strings are UTF-16 at runtime).
     String(String),
+    /// UTF-16 code units of a string that contains an unpaired surrogate.
+    Wtf16(Vec<u16>),
     /// `BigInt` literal body: decimal digits or a `0x`/`0o`/`0b` run.
     /// Spec: ECMA-262 §12.8.3 (`BigIntLiteral`). The VM owns the value domain.
     BigInt(String),
@@ -63,6 +65,13 @@ pub struct ByteFunc {
     /// string at positions shadowed by a later duplicate (ECMA-262
     /// §10.4.4.6.1 — only the final occurrence of a name is mapped).
     pub mapped_params: Vec<String>,
+    /// The formals carry parameter expressions (defaults, patterns, or a
+    /// rest element). FunctionDeclarationInstantiation then binds the
+    /// parameters (and the arguments object) in a separate environment that a
+    /// direct eval inside an initializer can still see (ECMA-262 §10.2.11
+    /// steps 19–22), which EvalDeclarationInstantiation rejects as a var
+    /// hoisting conflict (§19.2.1.4 step 3.b).
+    pub non_simple_params: bool,
 }
 
 /// Compiled script and the functions it closes over.
@@ -190,6 +199,10 @@ pub const DECL_GLOBAL: u8 = 3;
 /// Function-expression self-name: immutable like a `const` but silent on
 /// sloppy writes, matching CreateImmutableBinding consensus behavior.
 pub const DECL_FNNAME: u8 = 4;
+/// Hoisted function declaration. Behaves as [`DECL_VAR`] in declarative
+/// environments, but a global target applies `CanDeclareGlobalFunction`
+/// (ECMA-262 §9.1.1.4.15) instead of `CanDeclareGlobalVar` (§9.1.1.4.14).
+pub const DECL_FUNCTION: u8 = 5;
 
 /// Ordinary call. `this` is `undefined` (strict callee) or the global object.
 pub const CALL: u8 = 0;
@@ -219,6 +232,15 @@ pub enum Op {
         /// Destination register.
         dst: u32,
     },
+    /// A private name created for this evaluation of a class.
+    ///
+    /// Spec: ECMA-262 §9.2 — each evaluation of a class definition allocates
+    /// fresh Private Names. The string uses the `\0#…#digits` shape the VM
+    /// treats as a private key.
+    FreshPrivate {
+        /// Destination register.
+        dst: u32,
+    },
     /// `null`
     LoadNull {
         /// Destination register.
@@ -238,6 +260,11 @@ pub enum Op {
     },
     /// `new.target`.
     LoadNewTarget {
+        /// Destination register.
+        dst: u32,
+    },
+    /// `import.meta` for the active module.
+    LoadImportMeta {
         /// Destination register.
         dst: u32,
     },
@@ -552,6 +579,14 @@ pub enum Op {
     },
     /// Mark the argument-list base so nested calls can nest.
     ArgMark,
+    /// Call an identifier. `this` is the `with` base when the name resolves
+    /// there, otherwise `undefined` (ECMA-262 §13.3.6.1 WithBaseObject).
+    CallName {
+        /// Destination register.
+        dst: u32,
+        /// Name constant index.
+        name: u32,
+    },
     /// Call or construct. Arguments sit above the matching [`Op::ArgMark`].
     Call {
         /// Destination register.
@@ -816,6 +851,19 @@ pub enum Op {
         /// Awaited value register.
         src: u32,
     },
+    /// `import(specifier)` or `import.source(specifier)`.
+    /// The result is a promise. `options == u32::MAX` means the options
+    /// expression was absent.
+    DynamicImport {
+        /// Destination register.
+        dst: u32,
+        /// Specifier value register.
+        src: u32,
+        /// Options value register, or `u32::MAX` when the expression is absent.
+        options: u32,
+        /// `1` for `import.source`.
+        source: u32,
+    },
     /// `yield`: capture the generator frame into its generator object and unwind
     /// to the resumer. Execution resumes at the next instruction with `dst`
     /// holding the value passed to `next` (ECMA-262 §27.3.3).
@@ -879,6 +927,13 @@ impl Program {
                     out.push(3);
                     write_str(&mut out, text);
                 }
+                Constant::Wtf16(units) => {
+                    out.push(4);
+                    write_u32(&mut out, u32_len(units.len()));
+                    for unit in units {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                }
             }
         }
         write_u32(&mut out, u32_len(self.functions.len()));
@@ -895,6 +950,7 @@ impl Program {
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
             out.push(u8::from(func.no_arguments));
+            out.push(u8::from(func.non_simple_params));
             write_u32(&mut out, u32_len(func.private_names.len()));
             for (textual, compiled) in &func.private_names {
                 write_str(&mut out, textual);
@@ -940,6 +996,16 @@ impl Program {
                 }
                 2 => constants.push(Constant::String(read_str(bytes, &mut i)?)),
                 3 => constants.push(Constant::BigInt(read_str(bytes, &mut i)?)),
+                4 => {
+                    let len = read_u32(bytes, &mut i)?;
+                    let mut units = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+                    for _ in 0..len {
+                        let lo = read_u8(bytes, &mut i)?;
+                        let hi = read_u8(bytes, &mut i)?;
+                        units.push(u16::from_le_bytes([lo, hi]));
+                    }
+                    constants.push(Constant::Wtf16(units));
+                }
                 _ => {
                     return Err(DecodeError {
                         message: "bad constant tag".to_owned(),
@@ -962,6 +1028,7 @@ impl Program {
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
             let no_arguments = read_u8(bytes, &mut i)? == 1;
+            let non_simple_params = read_u8(bytes, &mut i)? == 1;
             let private_len = read_u32(bytes, &mut i)?;
             let mut private_names = Vec::new();
             for _ in 0..private_len {
@@ -1001,6 +1068,7 @@ impl Program {
                 no_arguments,
                 private_names,
                 mapped_params,
+                non_simple_params,
             });
         }
         if i != bytes.len() {
@@ -1159,10 +1227,12 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::Nop => words.push(0),
         Op::LoadConst { dst, idx } => push3(words, 1, dst, idx),
         Op::LoadUndef { dst } => push3(words, 2, dst, 0),
+        Op::FreshPrivate { dst } => push3(words, 88, dst, 0),
         Op::LoadNull { dst } => push3(words, 3, dst, 0),
         Op::LoadBool { dst, value } => push3(words, 4, dst, u32::from(value)),
         Op::LoadThis { dst } => push3(words, 5, dst, 0),
         Op::LoadNewTarget { dst } => push3(words, 6, dst, 0),
+        Op::LoadImportMeta { dst } => push3(words, 91, dst, 0),
         Op::LoadArg { dst, index } => push3(words, 7, dst, index),
         Op::ArgsRest { dst, skip } => push3(words, 8, dst, skip),
         Op::MakeArguments { dst } => push3(words, 83, dst, 0),
@@ -1211,6 +1281,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::SpreadArg { src } => push3(words, 35, src, 0),
         Op::SpreadDirect { src } => push3(words, 82, src, 0),
         Op::ArgMark => words.push(36),
+        Op::CallName { dst, name } => push3(words, 89, dst, name),
         Op::Call {
             dst,
             callee,
@@ -1283,6 +1354,12 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::RestObj { dst, src, keys } => words.extend([59, dst, src, keys]),
         Op::Debugger => words.push(60),
         Op::Await { dst, src } => push3(words, 61, dst, src),
+        Op::DynamicImport {
+            dst,
+            src,
+            options,
+            source,
+        } => words.extend([90, dst, src, options, source]),
         Op::Yield { dst, src, delegate } => words.extend([62, dst, src, delegate]),
         Op::GeneratorStart => words.push(63),
         Op::Callee { dst } => {
@@ -1517,6 +1594,11 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             Op::SpreadDirect { src }
         }
         36 => Op::ArgMark,
+        89 => {
+            let dst = take(words, i)?;
+            let name = take(words, i)?;
+            Op::CallName { dst, name }
+        }
         37 => Op::Call {
             dst: take(words, i)?,
             callee: take(words, i)?,
@@ -1633,6 +1715,15 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             dst: take(words, i)?,
             src: take(words, i)?,
         },
+        91 => Op::LoadImportMeta {
+            dst: take(words, i)?,
+        },
+        90 => Op::DynamicImport {
+            dst: take(words, i)?,
+            src: take(words, i)?,
+            options: take(words, i)?,
+            source: take(words, i)?,
+        },
         62 => Op::Yield {
             dst: take(words, i)?,
             src: take(words, i)?,
@@ -1674,6 +1765,11 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             value: take(words, i)?,
             scratch: take(words, i)?,
         },
+        88 => {
+            let dst = take(words, i)?;
+            let _pad = take(words, i)?;
+            Op::FreshPrivate { dst }
+        }
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),
@@ -1716,7 +1812,8 @@ fn rebase_op(op: &mut Op, const_base: u32, func_base: u32) -> Result<(), DecodeE
         | Op::DeleteName { name, .. }
         | Op::Declare { name, .. }
         | Op::SetVarName { name, .. }
-        | Op::InitName { name, .. } => *name = add(*name, const_base, "constant")?,
+        | Op::InitName { name, .. }
+        | Op::CallName { name, .. } => *name = add(*name, const_base, "constant")?,
         Op::TemplateObject { base, .. } => *base = add(*base, const_base, "constant")?,
         Op::Closure { func, .. } => *func = add(*func, func_base, "function")?,
         Op::RegExp { pattern, flags, .. } => {

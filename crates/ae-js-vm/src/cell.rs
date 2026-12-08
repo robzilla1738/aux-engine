@@ -126,6 +126,13 @@ pub(crate) const KIND_WEAKREF: u8 = 34;
 pub(crate) const KIND_FINALREG: u8 = 35;
 pub(crate) const KIND_DISPOSABLE: u8 = 36;
 pub(crate) const KIND_ASYNC_DISPOSABLE: u8 = 37;
+/// Module namespace exotic object (ECMA-262 §10.4.6). `primitive_id` is the
+/// module index in the active graph. `keys` lists the sorted export names.
+pub(crate) const KIND_MODULE_NS: u8 = 38;
+/// Module source exotic object (ECMA-262 source phase). `name` is
+/// [[ModuleSourceClassName]]. The prototype chain reaches
+/// `%AbstractModuleSource%.prototype`.
+pub(crate) const KIND_MODULE_SOURCE: u8 = 39;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
@@ -156,6 +163,8 @@ pub(crate) const BIND_VAR: u8 = 0;
 pub(crate) const BIND_LET: u8 = 1;
 /// `const`
 pub(crate) const BIND_CONST: u8 = 2;
+/// Immutable indirect import binding (ECMA-262 §9.1.1.6).
+pub(crate) const BIND_IMPORT: u8 = 3;
 
 /// Property or binding key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +308,10 @@ pub(crate) struct Binding {
     pub initialized: bool,
     /// Value.
     pub slot: Slot,
+    /// Target environment of a [`BIND_IMPORT`] binding. Null for local bindings.
+    pub alias_env: GcField<JsCell>,
+    /// Binding index in [`Self::alias_env`].
+    pub alias_index: u32,
 }
 
 /// JavaScript object, environment, or primitive box allocated in the cage.
@@ -381,6 +394,9 @@ pub(crate) struct JsCell {
     pub captured_target_imm: u64,
     /// Arrow-captured `new.target` object.
     pub captured_target: GcField<JsCell>,
+    /// Constructor function an arrow's `super()` must invoke. Lexical, so it
+    /// survives after the constructor frame is gone (ECMA-262 §13.3.7.1).
+    pub captured_ctor: GcField<JsCell>,
     /// `[[MapData]]` in insertion order. Empty on every other kind.
     pub entries: Vec<MapEntry>,
     /// Promise `[[PromiseResult]]` (ECMA-262 §27.2).
@@ -393,6 +409,10 @@ pub(crate) struct JsCell {
     pub capability_resolve: Slot,
     /// PromiseCapability `[[Reject]]` storage (ECMA-262 §27.2.1.1).
     pub capability_reject: Slot,
+    /// UTF-16 code units of a string that is not valid Unicode. Empty means
+    /// `text` is the canonical scalar content and `encode_utf16` is exact.
+    /// Lone surrogates cannot live in a Rust `String` (ECMA-262 §6.1.4).
+    pub code_units: Vec<u16>,
 }
 
 impl JsCell {
@@ -443,12 +463,14 @@ impl JsCell {
             captured_this: GcField::null(),
             captured_target_imm: value::undef(),
             captured_target: GcField::null(),
+            captured_ctor: GcField::null(),
             entries: Vec::new(),
             promise_result: Slot::undef(),
             promise_fulfill_reactions: Vec::new(),
             promise_reject_reactions: Vec::new(),
             capability_resolve: Slot::undef(),
             capability_reject: Slot::undef(),
+            code_units: Vec::new(),
         }
     }
 }
@@ -486,9 +508,11 @@ unsafe impl Trace for JsCell {
         tracer.mark_field(&self.realm);
         for binding in &self.bindings {
             mark_slot(&binding.slot, tracer);
+            tracer.mark_field(&binding.alias_env);
         }
         tracer.mark_field(&self.captured_this);
         tracer.mark_field(&self.captured_target);
+        tracer.mark_field(&self.captured_ctor);
         for entry in &self.entries {
             mark_slot(&entry.key, tracer);
             mark_slot(&entry.value, tracer);
@@ -523,9 +547,11 @@ unsafe impl Trace for JsCell {
         updater.update_field(&mut self.realm);
         for binding in &mut self.bindings {
             update_slot(&mut binding.slot, updater);
+            updater.update_field(&mut binding.alias_env);
         }
         updater.update_field(&mut self.captured_this);
         updater.update_field(&mut self.captured_target);
+        updater.update_field(&mut self.captured_ctor);
         for entry in &mut self.entries {
             update_slot(&mut entry.key, updater);
             update_slot(&mut entry.value, updater);
@@ -547,7 +573,7 @@ unsafe impl Trace for JsCell {
 impl SnapshotCodec for JsCell {
     fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AEJSCEL2");
+        out.extend_from_slice(b"AEJSCEL3");
         out.push(self.kind);
         out.push(u8::from(self.extensible));
         out.push(u8::from(self.strict));
@@ -598,6 +624,8 @@ impl SnapshotCodec for JsCell {
             out.push(u8::from(binding.initialized));
             push_u64(&mut out, binding.slot.imm);
             push_u32(&mut out, binding.slot.edge.raw().raw());
+            push_u32(&mut out, binding.alias_env.raw().raw());
+            push_u32(&mut out, binding.alias_index);
         }
         push_u32(&mut out, self.proto.raw().raw());
         push_u32(&mut out, self.env.raw().raw());
@@ -634,6 +662,12 @@ impl SnapshotCodec for JsCell {
         out.push(u8::from(self.length_writable));
         out.push(u8::from(self.regexp_li_writable));
         push_u32(&mut out, self.realm.raw().raw());
+        push_u32(&mut out, self.captured_ctor.raw().raw());
+        // Lone-surrogate strings. Older images end before this tail.
+        push_u32(&mut out, u32_len(self.code_units.len())?);
+        for unit in &self.code_units {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
         Ok(out)
     }
 
@@ -652,6 +686,7 @@ impl SnapshotCodec for JsCell {
         let version = match magic {
             b"AEJSCEL1" => 1,
             b"AEJSCEL2" => 2,
+            b"AEJSCEL3" => 3,
             _ => return Err(SnapshotError::CodecError("bad JsCell magic".to_owned())),
         };
         let mut cell = Self::blank(cur.u8()?);
@@ -717,15 +752,28 @@ impl SnapshotCodec for JsCell {
         }
         let bind_len = cur.u32()?;
         for _ in 0..bind_len {
+            let name = cur.str()?;
+            let kind = cur.u8()?;
+            let mutable = cur.u8()? == 1;
+            let initialized = cur.u8()? == 1;
+            let imm = cur.u64()?;
+            let edge = cur.u32()?;
+            let (alias_env, alias_index) = if version >= 3 {
+                (edges.field(CompressedPtr::from_raw(cur.u32()?)), cur.u32()?)
+            } else {
+                (GcField::null(), 0)
+            };
             cell.bindings.push(Binding {
-                name: cur.str()?,
-                kind: cur.u8()?,
-                mutable: cur.u8()? == 1,
-                initialized: cur.u8()? == 1,
+                name,
+                kind,
+                mutable,
+                initialized,
                 slot: Slot {
-                    imm: cur.u64()?,
-                    edge: edges.field(CompressedPtr::from_raw(cur.u32()?)),
+                    imm,
+                    edge: edges.field(CompressedPtr::from_raw(edge)),
                 },
+                alias_env,
+                alias_index,
             });
         }
         cell.proto = edges.field(CompressedPtr::from_raw(cur.u32()?));
@@ -776,6 +824,18 @@ impl SnapshotCodec for JsCell {
             cell.regexp_li_writable = cur.u8()? == 1;
             if cur.i < cur.bytes.len() {
                 cell.realm = edges.field(CompressedPtr::from_raw(cur.u32()?));
+            }
+            if cur.i < cur.bytes.len() {
+                cell.captured_ctor = edges.field(CompressedPtr::from_raw(cur.u32()?));
+            }
+        }
+        if cur.i < cur.bytes.len() {
+            let count = cur.u32()?;
+            cell.code_units = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            for _ in 0..count {
+                let bytes = cur.take(2)?;
+                cell.code_units
+                    .push(u16::from_le_bytes([bytes[0], bytes[1]]));
             }
         }
         if cur.i != cur.bytes.len() {

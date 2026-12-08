@@ -56,8 +56,9 @@
 //! Promise objects (ECMA-262 §27.2) are present for the constructor,
 //! `then`/`catch`/`finally`, `Promise.resolve`, and `Promise.reject`. Reaction
 //! and thenable jobs use the realm's FIFO microtask checkpoint after the
-//! outermost script. Absent from this tier: modules, `async`, generators,
-//! `Proxy`, `Intl`, `Temporal`, `Date`, `SharedArrayBuffer`, and `Atomics`.
+//! outermost script. Module `import` and `export` link through a module
+//! environment with live indirect bindings. Absent from this tier: dynamic
+//! `import()`, `import.meta`, top-level await, `Intl`, and `Temporal`.
 //! Host rejection tracking is also absent. The full promise combinator surface
 //! (`Promise.all`, `allSettled`, `any`, `race`, `try`, `withResolvers`,
 //! `Promise.prototype.finally`, and `AggregateError`) is installed following
@@ -80,10 +81,19 @@ mod buffer;
 mod cell;
 mod date;
 mod exec;
+mod module_rec;
 mod native;
 mod value;
 
 pub use exec::{EvalOutcome, Realm, RealmSnapshot, VmError};
+
+/// Resolves `spec` against the directory of `base` the same way module evaluation does.
+///
+/// # Errors
+/// The specifier is not a relative or absolute path.
+pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String> {
+    crate::module_rec::resolve_specifier(base, spec).map_err(|err| err.message)
+}
 
 /// Which storage area family a web-facing `Storage` object uses.
 ///
@@ -175,6 +185,733 @@ mod tests {
     }
 
     #[test]
+    fn module_import_is_a_live_binding() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/a.js".to_owned(),
+                    "import { x, inc } from './b.js'; inc(); x".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "export let x = 1; export function inc() { x = 2; }".to_owned(),
+                ),
+            ],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "2");
+        let leaked = eval(&mut realm, "typeof x")?;
+        assert_eq!(leaked, "undefined");
+        Ok(())
+    }
+
+    #[test]
+    fn star_reexport_of_one_binding_is_not_ambiguous() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "export * from './via.js'; export * from './re.js'; import { foo } from './entry.js'; foo"
+                        .to_owned(),
+                ),
+                (
+                    "/via.js".to_owned(),
+                    "export { foo } from './origin.js';".to_owned(),
+                ),
+                (
+                    "/re.js".to_owned(),
+                    "import { foo } from './origin.js'; export { foo };".to_owned(),
+                ),
+                (
+                    "/origin.js".to_owned(),
+                    "export const foo = 2;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn namespace_omits_an_ambiguous_star_export() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import * as ns from './ns.js'; ('first' in ns)+':'+('second' in ns)+':'+('both' in ns)"
+                        .to_owned(),
+                ),
+                (
+                    "/ns.js".to_owned(),
+                    "export * from './a.js'; export * from './b.js';".to_owned(),
+                ),
+                (
+                    "/a.js".to_owned(),
+                    "export var first = null; export var both = null;".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "export var second = null; export var both = null;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:true:false");
+        Ok(())
+    }
+
+    #[test]
+    fn requested_modules_evaluate_in_source_order() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import './a.js'; export {} from './b.js'; import './c.js'; Function('return this;')().order"
+                        .to_owned(),
+                ),
+                (
+                    "/a.js".to_owned(),
+                    "Function('return this;')().order = 'a';".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "Function('return this;')().order += 'b';".to_owned(),
+                ),
+                (
+                    "/c.js".to_owned(),
+                    "Function('return this;')().order += 'c';".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "abc");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_export_star_as_default_is_a_syntax_error() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let err = match realm.eval_modules(
+            &[(
+                "/a.js".to_owned(),
+                "var x; export default x; export * as default from './missing.js';".to_owned(),
+            )],
+            "/a.js",
+        ) {
+            Err(err) => err,
+            Ok(value) => {
+                return Err(VmError::Host(format!(
+                    "expected a syntax error, got {}",
+                    value.value
+                )));
+            }
+        };
+        match err {
+            VmError::Compile(message) | VmError::Syntax(message) => {
+                assert!(message.contains("duplicate export"));
+            }
+            other => {
+                return Err(VmError::Host(format!(
+                    "expected a syntax error, got {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_import_evaluates_once_and_reuses_the_namespace() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/a.js");
+        realm.set_module_loader(|id| match id {
+            "/b.js" => Ok("globalThis.loads = (globalThis.loads || 0) + 1; export const value = globalThis.loads;".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/a.js".to_owned(),
+                "const first = await import('./b.js'); const second = await import('./b.js'); first.value + ':' + second.value + ':' + (first === second)".to_owned(),
+            )],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "1:1:true");
+        Ok(())
+    }
+
+    #[test]
+    fn module_namespace_exposes_string_and_index_export_names() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import * as ns from './m.js'; ns['ok'] + ':' + ns[0]".to_owned(),
+                ),
+                (
+                    "/m.js".to_owned(),
+                    "export const value = 3; export { value as 'ok', value as '0' };".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "3:3");
+        Ok(())
+    }
+
+    #[test]
+    fn import_attributes_do_not_change_evaluation() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/a.js".to_owned(),
+                    "import x from './b.js' with {}; x".to_owned(),
+                ),
+                ("/b.js".to_owned(), "export default 262.1".to_owned()),
+            ],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "262.1");
+        Ok(())
+    }
+
+    #[test]
+    fn source_phase_reexport_is_an_abstract_module_source() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import { x } from './re.js'; import * as ns from './re.js'; (x instanceof $262.AbstractModuleSource) + ':' + (ns.x === x)".to_owned(),
+                ),
+                (
+                    "/re.js".to_owned(),
+                    "import source x from '<module source>'; export { x };".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:true");
+        Ok(())
+    }
+
+    #[test]
+    fn import_source_call_returns_the_module_source() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[(
+                "/a.js".to_owned(),
+                "const src = await import.source('<module source>'); src instanceof $262.AbstractModuleSource".to_owned(),
+            )],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn import_options_reject_a_primitive() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/a.js");
+        realm.set_module_loader(|id| match id {
+            "/b.js" => Ok("export default 1".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/a.js".to_owned(),
+                "let name = ''; try { await import('./b.js', 1); name = 'ok'; } catch (e) { name = e.name; } name".to_owned(),
+            )],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "TypeError");
+        Ok(())
+    }
+
+    #[test]
+    fn import_defer_evaluates_on_namespace_get() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "globalThis.evaluations = []; import defer * as ns from './dep.js'; let text = ''; try { text = globalThis.evaluations.length + ':' + ns.exported + ':' + globalThis.evaluations.join(','); } catch (e) { text = e.name + ':' + e.message; } text".to_owned(),
+                ),
+                (
+                    "/dep.js".to_owned(),
+                    "globalThis.evaluations.push('dep'); export let exported = 3;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "0:3:dep");
+        Ok(())
+    }
+
+    #[test]
+    fn import_defer_evaluation_keeps_the_callers_argument_mark() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "globalThis.evaluations = []; import defer * as ns from './dep.js'; function check(value) { return value; } check(ns.exported) + ':' + globalThis.evaluations.join(',')".to_owned(),
+                ),
+                (
+                    "/dep.js".to_owned(),
+                    "globalThis.evaluations.push('dep'); export const exported = 3;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "3:dep");
+        Ok(())
+    }
+
+    #[test]
+    fn import_defer_namespace_get_walks_the_prototype() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "globalThis.evaluations = []; import defer * as ns from './dep.js'; const obj = Object.create(ns); const has = 'exported' in obj; const via = obj.exported; const child = { read(key) { return super[key]; } }; Object.setPrototypeOf(child, ns); const supered = child.read('exported'); globalThis.evaluations.join(',') + ':' + has + ':' + via + ':' + supered".to_owned(),
+                ),
+                (
+                    "/dep.js".to_owned(),
+                    "globalThis.evaluations.push('dep'); export let exported = 3;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "dep:true:3:3");
+        Ok(())
+    }
+
+    #[test]
+    fn import_defer_reexport_keeps_the_deferred_namespace() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import defer * as direct from './dep.js'; import { ns } from './re.js'; const nested = direct.nested; nested.foo; (direct === ns) + ':' + nested[Symbol.toStringTag] + ':' + ns[Symbol.toStringTag] + ':' + globalThis.evaluations.join(',')".to_owned(),
+                ),
+                (
+                    "/re.js".to_owned(),
+                    "globalThis.evaluations = []; import defer * as ns from './dep.js'; globalThis.evaluations.push('re'); export { ns };".to_owned(),
+                ),
+                (
+                    "/dep.js".to_owned(),
+                    "import defer * as nested from './leaf.js'; globalThis.evaluations.push('dep'); export { nested }; export const foo = 42;".to_owned(),
+                ),
+                (
+                    "/leaf.js".to_owned(),
+                    "globalThis.evaluations.push('leaf'); export const foo = 1;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        // `re` evaluates because it is eager. `dep` evaluates when `nested`
+        // is read. `leaf` evaluates on the deferred namespace's property.
+        assert_eq!(
+            value.value,
+            "true:Deferred Module:Deferred Module:re,dep,leaf"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn import_defer_private_brand_does_not_evaluate() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "globalThis.evaluations = []; import defer * as ns from './dep.js'; class Marker extends function (x) { return x } { #mark = 'bar'; static access(obj) { return #mark in obj; } } let thrown = false; try { new Marker(ns); } catch (e) { thrown = e instanceof TypeError; } thrown + ':' + Marker.access(ns) + ':' + globalThis.evaluations.length".to_owned(),
+                ),
+                (
+                    "/dep.js".to_owned(),
+                    "globalThis.evaluations.push('dep'); export const exported = 1;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:false:0");
+        Ok(())
+    }
+
+    #[test]
+    fn import_defer_rethrows_the_same_evaluation_error() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/entry.js");
+        realm.set_module_loader(|id| match id {
+            "/throws.js" => Ok("throw { someError: 'the error' };".to_owned()),
+            "/re.js" => Ok("import defer * as ns from './throws.js'; export { ns };".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "let err1; try { await import('./throws.js'); } catch (e) { err1 = e; } const { ns } = await import('./re.js'); let err2; try { ns.foo; } catch (e) { err2 = e; } (err1 === err2) + ':' + err1.someError".to_owned(),
+            )],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:the error");
+        Ok(())
+    }
+
+    #[test]
+    fn json_module_default_is_one_parsed_object() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import first from './data.json' with { type: 'json' }; import { default as second } from './data.json' with { type: 'json' }; import * as ns from './data.json' with { type: 'json' }; (first === second) + ':' + (ns.default === first) + ':' + Object.getOwnPropertyNames(ns).length + ':' + first.test262 + ':' + first.number + ':' + Object.isExtensible(first) + ':' + (Object.getPrototypeOf(first) === Object.prototype)".to_owned(),
+                ),
+                (
+                    "/data.json".to_owned(),
+                    " \r\t{\"test262\":\"JSON module\",\"number\":42}\r\t ".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:true:1:JSON module:42:true:true");
+        Ok(())
+    }
+
+    #[test]
+    fn json_module_parses_each_json_value() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import n from './n.json' with { type: 'json' }; import b from './b.json' with { type: 'json' }; import s from './s.json' with { type: 'json' }; import z from './z.json' with { type: 'json' }; import a from './a.json' with { type: 'json' }; (n === -1.2345) + ':' + b + ':' + s + ':' + String(z) + ':' + Array.isArray(a) + ':' + (Object.getPrototypeOf(a) === Array.prototype) + ':' + a.length + ':' + (a.extra = 1)".to_owned(),
+                ),
+                ("/n.json".to_owned(), "-1234.500e-003".to_owned()),
+                ("/b.json".to_owned(), "true".to_owned()),
+                ("/s.json".to_owned(), "\"a string value\"".to_owned()),
+                ("/z.json".to_owned(), "null".to_owned()),
+                (
+                    "/a.json".to_owned(),
+                    "[-1.2345,true,\"a string value\",null,{},[]]".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:true:a string value:null:true:true:6:1");
+        Ok(())
+    }
+
+    #[test]
+    fn json_module_deferred_namespace_reads_default_after_the_tag() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import defer * as ns from './data.json' with { type: 'json' }; const tag = ns[Symbol.toStringTag]; const value = ns.default; tag + ':' + value.test262 + ':' + value.number".to_owned(),
+                ),
+                (
+                    "/data.json".to_owned(),
+                    "{\"test262\":\"JSON module\",\"number\":42}".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "Deferred Module:JSON module:42");
+        Ok(())
+    }
+
+    #[test]
+    fn json_module_dynamic_import_reuses_the_parsed_value() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/entry.js");
+        realm.set_module_loader(|id| match id {
+            "/data.json" => Ok("{\"n\":1}".to_owned()),
+            "/only.json" => Ok("262".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import value from './data.json' with { type: 'json' }; const again = await import('./data.json', { with: { type: 'json' } }); const only = await import('./only.json', { with: { type: 'json' } }); (again.default === value) + ':' + value.n + ':' + only.default".to_owned(),
+                ),
+                ("/data.json".to_owned(), "{\"n\":1}".to_owned()),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:1:262");
+        Ok(())
+    }
+
+    #[test]
+    fn text_module_default_is_the_source_text() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import value from './note.txt' with { type: 'text' }; import empty from './empty.txt' with { type: 'text' }; import code from './bad.js' with { type: 'text' }; import * as ns from './note.txt' with { type: 'text' }; (value === 'a string value') + ':' + empty.length + ':' + code.includes('invalid') + ':' + (ns.default === value) + ':' + Object.getOwnPropertyNames(ns).length".to_owned(),
+                ),
+                ("/note.txt".to_owned(), "a string value".to_owned()),
+                ("/empty.txt".to_owned(), String::new()),
+                ("/bad.js".to_owned(), "invalid { javascript".to_owned()),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:0:true:true:1");
+        Ok(())
+    }
+
+    #[test]
+    fn text_module_can_import_its_own_source() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let source = "import value from './entry.js' with { type: 'text' }; typeof value + ':' + value.startsWith('import value')";
+        let value =
+            realm.eval_modules(&[("/entry.js".to_owned(), source.to_owned())], "/entry.js")?;
+        assert_eq!(value.value, "string:true");
+        Ok(())
+    }
+
+    #[test]
+    fn text_module_dynamic_import_returns_the_source() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/entry.js");
+        realm.set_module_loader(|id| match id {
+            "/note.txt" => Ok("a string value".to_owned()),
+            "/only.txt" => Ok("262".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import value from './note.txt' with { type: 'text' }; const again = await import('./note.txt', { with: { type: 'text' } }); const only = await import('./only.txt', { with: { type: 'text' } }); (again.default === value) + ':' + only.default".to_owned(),
+                ),
+                ("/note.txt".to_owned(), "a string value".to_owned()),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:262");
+        Ok(())
+    }
+
+    #[test]
+    fn json_module_invalid_text_and_named_imports_are_resolution_errors() -> Result<(), VmError> {
+        {
+            let mut realm = realm()?;
+            let invalid = realm.eval_modules(
+                &[
+                    (
+                        "/entry.js".to_owned(),
+                        "import value from './bad.json' with { type: 'json' }; value".to_owned(),
+                    ),
+                    ("/bad.json".to_owned(), "{ notJson: 0 }".to_owned()),
+                ],
+                "/entry.js",
+            );
+            assert!(
+                matches!(invalid, Err(VmError::Resolution(_))),
+                "{invalid:?}"
+            );
+        }
+        let mut realm = realm()?;
+        let named = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import { name } from './data.json' with { type: 'json' }; name".to_owned(),
+                ),
+                ("/data.json".to_owned(), "{\"name\":1}".to_owned()),
+            ],
+            "/entry.js",
+        );
+        assert!(matches!(named, Err(VmError::Resolution(_))), "{named:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_namespace_is_not_callable() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import defer * as ns from './dep.js'; let apply = ''; try { Reflect.apply(ns, null, []); } catch (e) { apply = e.name; } let construct = ''; try { Reflect.construct(ns, [], function () {}); } catch (e) { construct = e.name; } const keys = Reflect.ownKeys(ns).map((key) => typeof key === 'symbol' ? 'symbol' : key).join(','); apply + ':' + construct + ':' + keys + ':' + (typeof ns)".to_owned(),
+                ),
+                (
+                    "/dep.js".to_owned(),
+                    "export const bar = 2; export const foo = 1;".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "TypeError:TypeError:bar,foo,symbol:object");
+        Ok(())
+    }
+
+    #[test]
+    fn import_meta_is_one_null_prototype_object_per_module() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import { meta, getMeta } from './f.js'; const mine = import.meta; const same = (function () { return import.meta; })(); import.meta.added = 1; (mine === same) + ':' + (mine === meta) + ':' + (meta === getMeta()) + ':' + (Object.getPrototypeOf(mine) === null) + ':' + mine.added + ':' + (typeof mine)".to_owned(),
+                ),
+                (
+                    "/f.js".to_owned(),
+                    "export var meta = import.meta; export function getMeta() { return import.meta; }".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:false:true:true:1:object");
+        let eval_name = realm.eval_modules(
+            &[(
+                "/a.js".to_owned(),
+                "let name = ''; try { eval('import.meta'); name = 'ok'; } catch (e) { name = e.name; } try { Function('import.meta'); name += ':ok'; } catch (e) { name += ':' + e.name; } name".to_owned(),
+            )],
+            "/a.js",
+        )?;
+        assert_eq!(eval_name.value, "SyntaxError:SyntaxError");
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_await_resolves_to_the_module_completion() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[("/a.js".to_owned(), "await Promise.resolve(7)".to_owned())],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "7");
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_await_runs_importers_after_the_dependency() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import './a.js'; Function('return this;')().order".to_owned(),
+                ),
+                (
+                    "/a.js".to_owned(),
+                    "import './b.js'; Function('return this;')().order += 'a';".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "await Promise.resolve(); Function('return this;')().order = 'b';".to_owned(),
+                ),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "ba");
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_await_cycle_runs_the_sync_participant_first() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/a.js".to_owned(),
+                    "import './b.js'; await Promise.resolve(); Function('return this;')().order += 'a'; Function('return this;')().order".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "import './a.js'; Function('return this;')().order = 'b';".to_owned(),
+                ),
+            ],
+            "/a.js",
+        )?;
+        assert_eq!(value.value, "ba");
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_await_rejection_rejects_the_importer() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let err = match realm.eval_modules(
+            &[
+                (
+                    "/a.js".to_owned(),
+                    "import './b.js'; Function('return this;')().order = 'a';".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "await Promise.reject(new Error('no'));".to_owned(),
+                ),
+            ],
+            "/a.js",
+        ) {
+            Err(err) => err,
+            Ok(value) => {
+                return Err(VmError::Host(format!(
+                    "expected a rejection, got {}",
+                    value.value
+                )));
+            }
+        };
+        match err {
+            VmError::Exception { name, message } => {
+                assert_eq!(name, "Error");
+                assert_eq!(message, "no");
+            }
+            other => return Err(VmError::Host(format!("expected an exception, got {other}"))),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn module_import_sees_uninitialized_export() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let err = match realm.eval_modules(
+            &[
+                (
+                    "/a.js".to_owned(),
+                    "import { x } from './b.js'; export let y = x;".to_owned(),
+                ),
+                (
+                    "/b.js".to_owned(),
+                    "import { y } from './a.js'; export let x = y;".to_owned(),
+                ),
+            ],
+            "/a.js",
+        ) {
+            Err(err) => err,
+            Ok(value) => {
+                return Err(VmError::Host(format!(
+                    "expected ReferenceError, got {}",
+                    value.value
+                )));
+            }
+        };
+        match err {
+            VmError::Exception { name, .. } => assert_eq!(name, "ReferenceError"),
+            other => {
+                return Err(VmError::Host(format!(
+                    "expected ReferenceError, got {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn arithmetic_closure_object_array_class_and_regexp() -> Result<(), VmError> {
         let mut realm = realm()?;
         assert_eq!(eval(&mut realm, "1+2*3")?, "7");
@@ -201,6 +938,61 @@ mod tests {
             "3"
         );
         assert_eq!(eval(&mut realm, "/a+/.test('aaa')")?, "true");
+        // Annex B: escape walks UTF-16 code units, and a non-strict for-in
+        // initializer runs once before the right-hand side.
+        assert_eq!(eval(&mut realm, "escape('\\u{10401}')")?, "%uD801%uDC01");
+        assert_eq!(
+            eval(&mut realm, "escape('\\ud834\\udf06')")?,
+            "%uD834%uDF06"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var pair = '\\ud834\\udf06'; var lead = pair.substr(0, 1); var trail = pair.substr(1); lead.charCodeAt(0) + ':' + trail.charCodeAt(0) + ':' + (lead === trail)"
+            )?,
+            "55348:57094:false"
+        );
+        assert_throws(&mut realm, "''.match({ [Symbol.match]: 1 })", "TypeError")?;
+        let trace = eval(
+            &mut realm,
+            r"
+function probe(fn) {
+  try { return fn(); } catch (e) { return 'THROW ' + e; }
+}
+probe(function() {
+  arguments.toString();
+  { arguments(); function arguments() {} arguments(); }
+  arguments.toString();
+  return 'simple';
+}) + '/' + probe(function(x) {
+  arguments.toString();
+  { arguments(); function arguments() {} arguments(); }
+  arguments.toString();
+  return 'named';
+}) + '/' + probe(function(..._) {
+  arguments.toString();
+  { arguments(); function arguments() {} arguments(); }
+  arguments.toString();
+  return 'rest';
+})
+",
+        )?;
+        assert_eq!(trace, "simple/named/rest");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var n = 0; for (var a = ++n in {x:1}); a + ':' + n"
+            )?,
+            "x:1"
+        );
+        // IsHTMLDDA is callable and returns null, so @@replace is invoked.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var o = $262.IsHTMLDDA; Object.defineProperty(o, Symbol.replace, { get: function() { return o; } }); 'ab'.replace(o)"
+            )?,
+            "null"
+        );
         let strict = realm.eval("'use strict'; undeclared = 1");
         match strict {
             Err(VmError::Exception { name, .. }) if name == "ReferenceError" => {}
@@ -210,6 +1002,19 @@ mod tests {
                 )));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn splice_past_uint32_length_is_a_range_error() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Two inserts at length 2^32-2 would wrap a u32 length. The spec
+        // rejects an array length above 2^32-1 with RangeError.
+        assert_throws(
+            &mut realm,
+            "var a = []; a.length = 4294967294; a.splice(4294967294, 0, 1, 2)",
+            "RangeError",
+        )?;
         Ok(())
     }
 

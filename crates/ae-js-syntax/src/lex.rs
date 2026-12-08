@@ -79,13 +79,17 @@ pub(crate) enum Tok {
     String {
         value: String,
         legacy_octal_escape: bool,
+        /// UTF-16 code units when `value` cannot hold them: the literal
+        /// contains an unpaired surrogate. `None` means `value` is exact.
+        units: Option<Vec<u16>>,
     },
     Regex {
         pattern: String,
         flags: String,
     },
     Template {
-        cooked: String,
+        /// `None` when the chunk contains an invalid escape sequence.
+        cooked: Option<String>,
         /// Verbatim source text of the chunk, escape sequences unprocessed
         /// (ECMA-262 §12.8.6 `TV`/`TRV` distinction — tagged templates expose it).
         raw: String,
@@ -102,6 +106,8 @@ pub(crate) enum Tok {
     Semi,
     Comma,
     Colon,
+    /// `@` decorator introducer.
+    At,
     Question,
     QDot,
     Qq,
@@ -158,6 +164,9 @@ pub(crate) struct Token {
     pub kind: Tok,
     pub newline_before: bool,
     pub offset: usize,
+    /// The token's identifier text was written with a Unicode escape.
+    /// Contextual keywords (`from`, `as`) reject that spelling.
+    pub escaped: bool,
 }
 
 pub(crate) struct Lexer<'a> {
@@ -169,6 +178,10 @@ pub(crate) struct Lexer<'a> {
     /// of the source text, where annex-B `-->` comments open freely
     /// (ECMA-262 §B.1.3).
     seen_token: bool,
+    /// Set by [`Self::read_ident`] when the identifier used a Unicode escape.
+    ident_escaped: bool,
+    /// Annex B HTML-like comments. Module code turns them off.
+    pub(crate) allow_html_comments: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -178,6 +191,8 @@ impl<'a> Lexer<'a> {
             i: 0,
             template: false,
             seen_token: false,
+            ident_escaped: false,
+            allow_html_comments: true,
         }
     }
 
@@ -193,6 +208,7 @@ impl<'a> Lexer<'a> {
         if self.template {
             return self.read_template_chunk();
         }
+        self.ident_escaped = false;
         let newline_before = self.skip_ws_and_comments()?;
         let offset = self.i;
         let Some(ch) = self.peek() else {
@@ -200,6 +216,7 @@ impl<'a> Lexer<'a> {
                 kind: Tok::Eof,
                 newline_before,
                 offset,
+                escaped: false,
             });
         };
         let kind = match ch {
@@ -219,6 +236,7 @@ impl<'a> Lexer<'a> {
             kind,
             newline_before,
             offset,
+            escaped: self.ident_escaped,
         })
     }
 
@@ -234,6 +252,9 @@ impl<'a> Lexer<'a> {
             ',' => Ok(self.simple(Tok::Comma)),
             ':' => Ok(self.simple(Tok::Colon)),
             '~' => Ok(self.simple(Tok::Tilde)),
+            // `@` only opens a decorator; the parser rejects it everywhere
+            // else (ECMA-262 proposal-decorators `Decorator : @ ...`).
+            '@' => Ok(self.simple(Tok::At)),
             '?' => {
                 self.bump();
                 // `?.` forms the optional-chaining punctuator only when no
@@ -385,12 +406,11 @@ impl<'a> Lexer<'a> {
             c if is_ident_start(c) || c == '\\' => self.read_ident(),
             '#' => {
                 self.bump();
-                match self.read_ident()? {
-                    Tok::Ident(name) => Ok(Tok::PrivateIdent(name)),
-                    _ => Err(self.error("invalid private identifier")),
-                }
+                // PrivateIdentifier is `#` IdentifierName, so reserved words
+                // are legal (`#yield`, `#await`). ECMA-262 §12.7.1.
+                let (name, _) = self.read_identifier_name()?;
+                Ok(Tok::PrivateIdent(name))
             }
-            '@' => Err(self.error("decorators are not implemented")),
             _ => Err(self.error(format!("unexpected character U+{:04X}", u32::from(ch)))),
         }
     }
@@ -417,6 +437,18 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_ident(&mut self) -> Result<Tok, SyntaxError> {
+        let (name, escaped) = self.read_identifier_name()?;
+        self.ident_escaped = escaped;
+        if escaped && keyword(&name).is_some() {
+            return Ok(Tok::EscapedKw(name));
+        }
+        Ok(keyword(&name).map_or(Tok::Ident(name), Tok::Kw))
+    }
+
+    /// `IdentifierName`, including reserved words. The bool is set when any
+    /// code point was written with a Unicode escape. Callers that need an
+    /// `Identifier` still reject keywords themselves.
+    fn read_identifier_name(&mut self) -> Result<(String, bool), SyntaxError> {
         let mut name = String::new();
         let mut escaped = false;
         loop {
@@ -450,12 +482,7 @@ impl<'a> Lexer<'a> {
         if name.is_empty() {
             return Err(self.error("expected identifier"));
         }
-        if escaped {
-            if keyword(&name).is_some() {
-                return Ok(Tok::EscapedKw(name));
-            }
-        }
-        Ok(keyword(&name).map_or(Tok::Ident(name), Tok::Kw))
+        Ok((name, escaped))
     }
 
     fn read_unicode_escape_ident(&mut self) -> Result<char, SyntaxError> {
@@ -728,15 +755,20 @@ impl<'a> Lexer<'a> {
 
     fn read_string(&mut self, quote: char) -> Result<Tok, SyntaxError> {
         self.bump();
-        let (value, legacy) = self.scan_quoted(quote, false)?;
+        let (value, legacy, units) = self.scan_quoted(quote, false)?;
         Ok(Tok::String {
             value,
             legacy_octal_escape: legacy,
+            units,
         })
     }
 
-    fn scan_quoted(&mut self, quote: char, template: bool) -> Result<(String, bool), SyntaxError> {
-        let mut out = String::new();
+    fn scan_quoted(
+        &mut self,
+        quote: char,
+        template: bool,
+    ) -> Result<(String, bool, Option<Vec<u16>>), SyntaxError> {
+        let mut units = Vec::new();
         let mut legacy = false;
         loop {
             let Some(ch) = self.bump() else {
@@ -754,15 +786,17 @@ impl<'a> Lexer<'a> {
                     return Err(self.error("unterminated escape"));
                 };
                 match esc {
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000c}'),
-                    'v' => out.push('\u{000b}'),
-                    '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => out.push('\0'),
-                    'x' => out.push(self.hex_char(2)?),
-                    'u' => out.push(self.unicode_char()?),
+                    'n' => push_scalar(&mut units, '\n'),
+                    'r' => push_scalar(&mut units, '\r'),
+                    't' => push_scalar(&mut units, '\t'),
+                    'b' => push_scalar(&mut units, '\u{0008}'),
+                    'f' => push_scalar(&mut units, '\u{000c}'),
+                    'v' => push_scalar(&mut units, '\u{000b}'),
+                    '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => {
+                        push_scalar(&mut units, '\0');
+                    }
+                    'x' => push_scalar(&mut units, self.hex_char(2)?),
+                    'u' => units.extend(self.string_unicode_units()?),
                     '\n' => {}
                     '\r' => {
                         self.eat('\n');
@@ -777,31 +811,23 @@ impl<'a> Lexer<'a> {
                             return Err(self.error("octal escape in template literal"));
                         }
                         legacy = true;
-                        out.push(self.octal_escape(c)?);
+                        push_scalar(&mut units, self.octal_escape(c)?);
                     }
-                    other => out.push(other),
+                    other => push_scalar(&mut units, other),
                 }
             } else if is_line_terminator(ch) && !template {
                 return Err(self.error("unterminated string"));
             } else {
-                out.push(ch);
+                push_scalar(&mut units, ch);
             }
         }
-        Ok((out, legacy))
+        Ok(finish_string_units(units, legacy))
     }
 
-    fn hex_char(&mut self, n: usize) -> Result<char, SyntaxError> {
-        let mut value = 0u32;
-        for _ in 0..n {
-            let Some(h) = self.bump().filter(|c| c.is_ascii_hexdigit()) else {
-                return Err(self.error("invalid hex escape"));
-            };
-            value = (value << 4) | hex_val(h);
-        }
-        char::from_u32(value).ok_or_else(|| self.error("invalid hex escape"))
-    }
-
-    fn unicode_char(&mut self) -> Result<char, SyntaxError> {
+    /// One `\u` escape inside a string: a braced form is a Unicode scalar,
+    /// and `\uXXXX` is a single UTF-16 code unit, including a lone surrogate
+    /// (ECMA-262 §11.8.4).
+    fn string_unicode_units(&mut self) -> Result<Vec<u16>, SyntaxError> {
         if self.eat('{') {
             let start = self.i;
             while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
@@ -812,12 +838,10 @@ impl<'a> Lexer<'a> {
             }
             let digits = self.src.get(start..self.i.saturating_sub(1)).unwrap_or("");
             let cp = parse_hex_cp(digits).ok_or_else(|| self.error("invalid unicode escape"))?;
-            return char::from_u32(cp).ok_or_else(|| self.error("invalid unicode escape"));
+            let ch = char::from_u32(cp).ok_or_else(|| self.error("invalid unicode escape"))?;
+            let mut buf = [0u16; 2];
+            return Ok(ch.encode_utf16(&mut buf).to_vec());
         }
-        // ECMA-262 §11.8.4.1: a well-formed surrogate pair written as two
-        // `\uXXXX` escapes denotes its astral scalar — the engine's UTF-8
-        // string representation cannot carry a lone surrogate, but a paired
-        // sequence combines into the scalar it always meant.
         let mut value = 0u32;
         for _ in 0..4 {
             let Some(h) = self.bump().filter(|c| c.is_ascii_hexdigit()) else {
@@ -825,26 +849,17 @@ impl<'a> Lexer<'a> {
             };
             value = (value << 4) | hex_val(h);
         }
-        if (0xD800..0xDC00).contains(&value)
-            && self.peek() == Some('\\')
-            && self.peek_at(1) == Some('u')
-        {
-            let mut low = 0u32;
-            let mut paired = true;
-            for k in 2..6 {
-                let Some(h) = self.peek_at(k).filter(|c| c.is_ascii_hexdigit()) else {
-                    paired = false;
-                    break;
-                };
-                low = (low << 4) | hex_val(h);
-            }
-            if paired && (0xDC00..0xE000).contains(&low) {
-                for _ in 0..6 {
-                    self.bump();
-                }
-                let cp = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
-                return char::from_u32(cp).ok_or_else(|| self.error("invalid hex escape"));
-            }
+        // Four hex digits fit in a code unit.
+        Ok(vec![value as u16])
+    }
+
+    fn hex_char(&mut self, n: usize) -> Result<char, SyntaxError> {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let Some(h) = self.bump().filter(|c| c.is_ascii_hexdigit()) else {
+                return Err(self.error("invalid hex escape"));
+            };
+            value = (value << 4) | hex_val(h);
         }
         char::from_u32(value).ok_or_else(|| self.error("invalid hex escape"))
     }
@@ -916,6 +931,7 @@ impl<'a> Lexer<'a> {
         offset: usize,
     ) -> Result<Token, SyntaxError> {
         let mut cooked = String::new();
+        let mut cooked_ok = true;
         let raw_start = self.i;
         loop {
             let Some(ch) = self.bump() else {
@@ -926,12 +942,13 @@ impl<'a> Lexer<'a> {
                 let raw = normalize_trv(self.src.get(raw_start..self.i - 1).unwrap_or(""));
                 return Ok(Token {
                     kind: Tok::Template {
-                        cooked,
+                        cooked: cooked_ok.then_some(cooked),
                         raw,
                         tail: true,
                     },
                     newline_before,
                     offset,
+                    escaped: false,
                 });
             }
             if ch == '$' && self.eat('{') {
@@ -942,12 +959,13 @@ impl<'a> Lexer<'a> {
                 let raw = normalize_trv(self.src.get(raw_start..self.i - 2).unwrap_or(""));
                 return Ok(Token {
                     kind: Tok::Template {
-                        cooked,
+                        cooked: cooked_ok.then_some(cooked),
                         raw,
                         tail: false,
                     },
                     newline_before,
                     offset,
+                    escaped: false,
                 });
             }
             if ch == '\\' {
@@ -955,13 +973,41 @@ impl<'a> Lexer<'a> {
                     return Err(self.error("unterminated template"));
                 };
                 match esc {
-                    'n' => cooked.push('\n'),
-                    'r' => cooked.push('\r'),
-                    't' => cooked.push('\t'),
-                    'b' => cooked.push('\u{0008}'),
-                    'f' => cooked.push('\u{000c}'),
-                    'v' => cooked.push('\u{000b}'),
-                    '`' | '\\' | '$' => cooked.push(esc),
+                    'n' => {
+                        if cooked_ok {
+                            cooked.push('\n');
+                        }
+                    }
+                    'r' => {
+                        if cooked_ok {
+                            cooked.push('\r');
+                        }
+                    }
+                    't' => {
+                        if cooked_ok {
+                            cooked.push('\t');
+                        }
+                    }
+                    'b' => {
+                        if cooked_ok {
+                            cooked.push('\u{0008}');
+                        }
+                    }
+                    'f' => {
+                        if cooked_ok {
+                            cooked.push('\u{000c}');
+                        }
+                    }
+                    'v' => {
+                        if cooked_ok {
+                            cooked.push('\u{000b}');
+                        }
+                    }
+                    '`' | '\\' | '$' => {
+                        if cooked_ok {
+                            cooked.push(esc);
+                        }
+                    }
                     '\n' => {}
                     '\r' => {
                         self.eat('\n');
@@ -970,17 +1016,98 @@ impl<'a> Lexer<'a> {
                     // kind, separators included (ECMA-262 §12.9.6.1 — the TV
                     // of `<LS>`/`<PS>` after the reverse solidus is empty).
                     '\u{2028}' | '\u{2029}' => {}
-                    'x' => cooked.push(self.hex_char(2)?),
-                    'u' => cooked.push(self.unicode_char()?),
-                    '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => cooked.push('\0'),
-                    c if c.is_ascii_digit() => {
-                        // The template grammar has no legacy octal production
-                        // at all — `\8`, `\9`, and digit-followed `\0` are
-                        // syntax errors in every mode (ECMA-262 §12.9.6 with
-                        // Annex B.1.2 scoped to string literals only).
-                        return Err(self.error("octal escape in template literal"));
+                    // Peek, don't consume a non-hex follower. `hex_char`
+                    // would swallow the closing `` ` `` of `\u0``.
+                    'x' => {
+                        let mut value = 0u32;
+                        let mut ok = true;
+                        for _ in 0..2 {
+                            match self.peek() {
+                                Some(h) if h.is_ascii_hexdigit() => {
+                                    self.bump();
+                                    value = (value << 4) | hex_val(h);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && cooked_ok {
+                            match char::from_u32(value) {
+                                Some(ch) => cooked.push(ch),
+                                None => cooked_ok = false,
+                            }
+                        } else if !ok {
+                            cooked_ok = false;
+                        }
                     }
-                    other => cooked.push(other),
+                    'u' => {
+                        if self.peek() == Some('{') {
+                            self.bump();
+                            let start = self.i;
+                            while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                                self.bump();
+                            }
+                            let closed = self.eat('}');
+                            let digits = self
+                                .src
+                                .get(start..self.i.saturating_sub(usize::from(closed)))
+                                .unwrap_or("");
+                            let ch = closed
+                                .then(|| parse_hex_cp(digits).and_then(char::from_u32))
+                                .flatten();
+                            if let Some(ch) = ch {
+                                if cooked_ok {
+                                    cooked.push(ch);
+                                }
+                            } else {
+                                cooked_ok = false;
+                            }
+                        } else {
+                            let mut value = 0u32;
+                            let mut ok = true;
+                            for _ in 0..4 {
+                                match self.peek() {
+                                    Some(h) if h.is_ascii_hexdigit() => {
+                                        self.bump();
+                                        value = (value << 4) | hex_val(h);
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok && cooked_ok {
+                                match char::from_u32(value) {
+                                    Some(ch) => cooked.push(ch),
+                                    None => cooked_ok = false,
+                                }
+                            } else if !ok {
+                                cooked_ok = false;
+                            }
+                        }
+                    }
+                    '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => {
+                        if cooked_ok {
+                            cooked.push('\0');
+                        }
+                    }
+                    // Legacy octal and `\8`/`\9` are not template escapes.
+                    // The chunk's cooked value is undefined; an untagged
+                    // template rejects that later (ECMA-262 §12.9.6).
+                    c if c.is_ascii_digit() => {
+                        cooked_ok = false;
+                        if c < '8' {
+                            let _ = self.octal_escape(c);
+                        }
+                    }
+                    other => {
+                        if cooked_ok {
+                            cooked.push(other);
+                        }
+                    }
                 }
             } else if ch == '\r' {
                 // The TV normalizes line terminator sequences exactly like
@@ -1055,8 +1182,8 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            // Annex B.1.3 HTML-like comments.
-            if ch == '<' && self.starts_with("<!--") {
+            // Annex B.1.3 HTML-like comments. Modules do not have this production.
+            if self.allow_html_comments && ch == '<' && self.starts_with("<!--") {
                 while let Some(c) = self.peek() {
                     if is_line_terminator(c) {
                         break;
@@ -1065,7 +1192,11 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            if ch == '-' && (newline || !self.seen_token) && self.starts_with("-->") {
+            if self.allow_html_comments
+                && ch == '-'
+                && (newline || !self.seen_token)
+                && self.starts_with("-->")
+            {
                 while let Some(c) = self.peek() {
                     if is_line_terminator(c) {
                         break;
@@ -1114,6 +1245,18 @@ fn is_ident_start(ch: char) -> bool {
 
 fn is_ident_continue(ch: char) -> bool {
     ch == '$' || ch == '\u{200c}' || ch == '\u{200d}' || is_xid_continue(ch)
+}
+
+fn push_scalar(units: &mut Vec<u16>, ch: char) {
+    let mut buf = [0u16; 2];
+    units.extend_from_slice(ch.encode_utf16(&mut buf));
+}
+
+fn finish_string_units(units: Vec<u16>, legacy: bool) -> (String, bool, Option<Vec<u16>>) {
+    match String::from_utf16(&units) {
+        Ok(text) => (text, legacy, None),
+        Err(_) => (String::from_utf16_lossy(&units), legacy, Some(units)),
+    }
 }
 
 fn is_line_terminator(ch: char) -> bool {

@@ -40,8 +40,10 @@ fn doctype_selects_the_whatwg_quirks_mode() -> Result<(), String> {
         }
     }
 
-    let mut options = HtmlParserOptions::default();
-    options.iframe_srcdoc = true;
+    let options = HtmlParserOptions {
+        iframe_srcdoc: true,
+        ..HtmlParserOptions::default()
+    };
     let srcdoc = parse_document_with_options(
         "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>",
         options,

@@ -17,7 +17,8 @@ use ae_gc::{Gc, GcBarrierToken};
 
 use super::exec_run::{fail_gc, write_slot};
 use super::{
-    CallMode, Fail, Frame, Interp, Microtask, NO_DST, PKey, Pending, Phase, TryRec, Val, host,
+    CallMode, Fail, Frame, Interp, Microtask, NO_DST, PKey, Pending, Phase, PropertyDesc, TryRec,
+    Val, host,
 };
 use crate::cell::{
     Element, JsCell, KIND_ASYNC_CONTINUATION, KIND_ENV, KIND_FUNCTION, KIND_GENERATOR,
@@ -27,11 +28,11 @@ use crate::cell::{
 use crate::native::{
     N_ADISP_STEP_FULFILL, N_ADISP_STEP_REJECT, N_AGEN_RETURN_DRIVE_FULFILL,
     N_AGEN_RETURN_DRIVE_REJECT, N_AGEN_RETURN_FULFILL, N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT,
-    N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
-    N_PROMISE_CAPABILITY_EXECUTOR, N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN,
-    N_PROMISE_REASON_THROWER, N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION,
-    N_PROMISE_SETTLED_FULFILL_ELEMENT, N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK,
-    SYM_SPECIES,
+    N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT, N_MODULE_EVAL_FULFILLED, N_MODULE_EVAL_REJECTED,
+    N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT, N_PROMISE_CAPABILITY_EXECUTOR,
+    N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN, N_PROMISE_REASON_THROWER,
+    N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION, N_PROMISE_SETTLED_FULFILL_ELEMENT,
+    N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK, SYM_SPECIES,
 };
 use crate::value;
 
@@ -159,6 +160,204 @@ impl<'gc> Interp<'gc> {
         let (promise, resolve, _) = self.capability_parts(capability)?;
         self.call_value(resolve, Val::undef(), &[value], CallMode::Call)?;
         Ok(promise)
+    }
+
+    /// Wrap a sync iterator as an async-from-sync iterator (ECMA-262 §27.1.4).
+    pub(crate) fn async_from_sync_iterator(
+        &mut self,
+        sync_iter: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(iter_cell) = sync_iter.cell else {
+            return Err(self.type_error("sync iterator is not an object"));
+        };
+        let proto = self.afs_proto()?;
+        let Some(proto_cell) = proto.cell else {
+            return Err(host("async-from-sync prototype missing"));
+        };
+        let obj = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(proto_cell);
+            cell.target = token.field(iter_cell);
+            cell
+        })?;
+        Ok(Val::from_cell(obj))
+    }
+
+    fn afs_proto(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        const KEY: &str = "\u{200c}async-from-sync";
+        let root = Val::from_cell(self.global);
+        let existing = self.get_str(root, KEY)?;
+        if self.is_object(existing)? {
+            return Ok(existing);
+        }
+        let proto = self.new_object()?;
+        let function_proto = self.function_proto;
+        let mut install = |name: &str, id: u32| -> Result<(), Fail<'gc>> {
+            let function = self.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_FUNCTION);
+                cell.proto = token.field(function_proto);
+                cell.native_id = id;
+                cell.length = 1.0;
+                name.clone_into(&mut cell.name);
+                cell
+            })?;
+            self.create_data_str(proto, name, Val::from_cell(function))
+        };
+        install("next", crate::native::N_AFS_NEXT)?;
+        install("return", crate::native::N_AFS_RETURN)?;
+        install("throw", crate::native::N_AFS_THROW)?;
+        self.define_own_property(
+            root,
+            &PKey::Str(KEY.to_owned()),
+            PropertyDesc {
+                value: Some(proto),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(false),
+                getter: None,
+                setter: None,
+            },
+        )?;
+        Ok(proto)
+    }
+
+    /// `%AsyncFromSyncIteratorPrototype%` next/return/throw (ECMA-262 §27.1.4.2).
+    pub(crate) fn afs_invoke(
+        &mut self,
+        this: Val<'gc>,
+        method_name: &str,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let capability = self.new_promise_capability(intrinsic)?;
+        let (promise, resolve, reject) = self.capability_parts(capability)?;
+        let iterator = match self.afs_sync_iterator(this) {
+            Ok(iterator) => iterator,
+            Err(Fail::Throw(error)) => {
+                self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
+                return Ok(promise);
+            }
+            Err(fail) => return Err(fail),
+        };
+        let method = match self.get_str(iterator, method_name) {
+            Ok(method) => method,
+            Err(Fail::Throw(error)) => {
+                self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
+                return Ok(promise);
+            }
+            Err(fail) => return Err(fail),
+        };
+        if self.is_nullish(method) {
+            if method_name == "return" {
+                let value = args.first().copied().unwrap_or_else(Val::undef);
+                let done = self.iter_result(value, true)?;
+                self.call_value(resolve, Val::undef(), &[done], CallMode::Call)?;
+                return Ok(promise);
+            }
+            let error = match self.type_error("sync iterator method is missing") {
+                Fail::Throw(error) => error,
+                fail => return Err(fail),
+            };
+            self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
+            return Ok(promise);
+        }
+        if !self.is_callable(method)? {
+            let error = match self.type_error("sync iterator method is not callable") {
+                Fail::Throw(error) => error,
+                fail => return Err(fail),
+            };
+            self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
+            return Ok(promise);
+        }
+        let result = self.call_value(method, iterator, args, CallMode::Call);
+        match result {
+            Ok(result) => self.afs_continuation(result, capability),
+            Err(Fail::Throw(error)) => {
+                self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
+                Ok(promise)
+            }
+            Err(fail) => Err(fail),
+        }
+    }
+
+    fn afs_sync_iterator(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("async-from-sync method called on a non-object"));
+        };
+        let iter = self
+            .scope
+            .read_field(cell, |object| &object.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| self.type_error("async-from-sync iterator is missing"))?;
+        Ok(Val::from_cell(iter))
+    }
+
+    /// `AsyncFromSyncIteratorContinuation` (ECMA-262 §27.1.4.4).
+    fn afs_continuation(
+        &mut self,
+        result: Val<'gc>,
+        capability: Gc<'gc, JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (promise, _, reject) = self.capability_parts(capability)?;
+        let reject_now = |vm: &mut Self, error: Val<'gc>| -> Result<Val<'gc>, Fail<'gc>> {
+            let (_, _, reject) = vm.capability_parts(capability)?;
+            vm.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
+            Ok(promise)
+        };
+        if !self.is_object(result)? {
+            let error = match self.type_error("Iterator result is not an object") {
+                Fail::Throw(error) => error,
+                fail => return Err(fail),
+            };
+            return reject_now(self, error);
+        }
+        let done = match self.get_str(result, "done") {
+            Ok(done) => self.to_boolean(done)?,
+            Err(Fail::Throw(error)) => return reject_now(self, error),
+            Err(fail) => return Err(fail),
+        };
+        let value = match self.get_str(result, "value") {
+            Ok(value) => value,
+            Err(Fail::Throw(error)) => return reject_now(self, error),
+            Err(fail) => return Err(fail),
+        };
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let wrapper = match self.promise_resolve_op(intrinsic, value) {
+            Ok(wrapper) => wrapper,
+            Err(Fail::Throw(error)) => return reject_now(self, error),
+            Err(fail) => return Err(fail),
+        };
+        let fulfill = self.native_promise_function(crate::native::N_AFS_FULFILL, 1, capability)?;
+        if let Some(cell) = fulfill.cell {
+            self.scope
+                .mutate_cell(cell, |object, _| {
+                    object.number = if done { 1.0 } else { 0.0 };
+                })
+                .map_err(fail_gc)?;
+        }
+        let value_reject =
+            self.native_promise_function(crate::native::N_AFS_VALUE_REJECT, 1, capability)?;
+        self.perform_promise_then(wrapper, fulfill, value_reject, capability)?;
+        let _ = reject;
+        Ok(promise)
+    }
+
+    pub(crate) fn afs_fulfill(
+        &mut self,
+        callee: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let done = callee
+            .cell
+            .map(|cell| self.scope.get(cell).map(|object| object.number != 0.0))
+            .transpose()
+            .map_err(fail_gc)?
+            .unwrap_or(false);
+        self.iter_result(value, done)
+    }
+
+    pub(crate) fn afs_value_reject(&mut self, reason: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        Err(Fail::Throw(reason))
     }
 
     /// `Promise.reject ( r )` (ECMA-262 §27.2.4.6).
@@ -359,6 +558,14 @@ impl<'gc> Interp<'gc> {
                 thenable,
                 then,
             } => self.run_thenable_job(promise, thenable, then),
+            Microtask::DynamicImport {
+                promise,
+                referrer,
+                specifier,
+                phase,
+                json,
+                text,
+            } => self.run_dynamic_import(promise, &referrer, &specifier, phase, json, text),
         }
     }
 
@@ -1914,6 +2121,61 @@ impl<'gc> Interp<'gc> {
     /// promise is delivered as the original call result.
     /// The fulfillment value of an async module evaluation, or the rejection
     /// as a throw. The promise is the script frame's result promise.
+    /// `PerformPromiseThen` reactions that resume cyclic-module parents when an
+    /// async module body settles (ECMA-262 §16.2.1.6.1.3.2).
+    pub(crate) fn watch_module_evaluation(
+        &mut self,
+        module: u32,
+        promise: Gc<'gc, JsCell>,
+    ) -> Result<(), Fail<'gc>> {
+        let fulfill = self.module_reaction(N_MODULE_EVAL_FULFILLED, module, promise)?;
+        let reject = self.module_reaction(N_MODULE_EVAL_REJECTED, module, promise)?;
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(Val::from_cell(promise), fulfill, reject, capability)
+    }
+
+    fn module_reaction(
+        &mut self,
+        native_id: u32,
+        module: u32,
+        promise: Gc<'gc, JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.function_proto;
+        let cell = self
+            .scope
+            .alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_FUNCTION);
+                cell.proto = token.field(proto);
+                cell.native_id = native_id;
+                cell.primitive_id = module;
+                cell.target = token.field(promise);
+                cell.length = 1.0;
+                cell
+            })
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn module_eval_reaction(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejected: bool,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if construct {
+            return Err(self.type_error("module evaluation reaction is not a constructor"));
+        }
+        let index = self.module_reaction_index(callee)?;
+        if rejected {
+            self.async_module_rejected(index, argument)?;
+        } else {
+            self.async_module_fulfilled(index)?;
+        }
+        Ok(Val::undef())
+    }
+
     pub(crate) fn async_evaluation_value(
         &mut self,
         promise: Gc<'gc, JsCell>,
@@ -2454,6 +2716,7 @@ impl<'gc> Interp<'gc> {
             constructing: flags & CONT_CONSTRUCTING != 0,
             args,
             var_env,
+            param_phase: false,
             eval_frame: false,
             this_owner: None,
             in_function: true,
@@ -2472,6 +2735,7 @@ impl<'gc> Interp<'gc> {
             async_suspended: flags & CONT_SUSPENDED != 0,
             arg_base,
             mark_base,
+            native_depth: self.native_callees.len(),
         });
         self.exception = if exception_present {
             Some(exception)
@@ -3820,6 +4084,63 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// Continuation for the awaited `return`-completion value of async
+    /// delegation with no inner `return` method (ECMA-262 §15.5.5 YieldDelegate
+    /// step c.iii): fulfillment propagates the return completion, rejection
+    /// injects the reason at the `yield*` point so body `catch` clauses observe
+    /// it. The generator rides in the callee's target slot.
+    pub(crate) fn agen_delegate_return_continue(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("delegation return continuation without a cell"));
+        };
+        let generator = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("delegation return continuation missing its generator"))?;
+        let outcome = if rejection {
+            self.delegate_inject(generator, argument, 0)
+        } else {
+            self.delegate_return(generator, argument, 0)
+        };
+        self.agen_delegate_settle_escape(generator, outcome)?;
+        Ok(Val::undef())
+    }
+
+    /// Continuation for the awaited close result of the `yield*` throw path:
+    /// whatever the close produced (value or rejection), the mandated fresh
+    /// TypeError is injected at the delegation point (ECMA-262 §15.5.5
+    /// YieldDelegate step b.iii with §7.4.13 AsyncIteratorClose).
+    pub(crate) fn agen_throw_close_continue(
+        &mut self,
+        callee: Val<'gc>,
+        _argument: Val<'gc>,
+        _rejection: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("throw-close continuation without a cell"));
+        };
+        let generator = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("throw-close continuation missing its generator"))?;
+        let proto = self.type_error_proto;
+        let error = self.make_error(
+            proto,
+            "TypeError",
+            "The iterator does not provide a 'throw' method",
+        )?;
+        let outcome = self.delegate_inject(generator, error, 0);
+        self.agen_delegate_settle_escape(generator, outcome)?;
+        Ok(Val::undef())
+    }
+
     /// Read the done/value pair off an iterator result exactly once.
     fn delegate_read_pair(&mut self, result: Val<'gc>) -> Result<(bool, Val<'gc>), Fail<'gc>> {
         let done_val = self.get_str(result, "done")?;
@@ -3920,8 +4241,53 @@ impl<'gc> Interp<'gc> {
                     if self.is_callable(throw_method)? {
                         self.call_value(throw_method, iterator, &[argument], CallMode::Call)
                     } else {
-                        let _ = self.iter_close(iterator);
-                        return self.delegate_inject(gen_obj, argument, depth);
+                        // No inner `throw`: AsyncIteratorClose runs first, and
+                        // its failures are swallowed by the throw completion
+                        // while its awaited result still ticks; then a FRESH
+                        // TypeError is raised at the delegation point
+                        // (ECMA-262 §15.5.5 YieldDelegate step b.iii).
+                        let return_method = match self.get_str(iterator, "return") {
+                            Ok(method) => method,
+                            Err(Fail::Throw(_)) => Val::undef(),
+                            Err(fail) => return Err(fail),
+                        };
+                        if self.is_callable(return_method)? {
+                            match self.call_value(return_method, iterator, &[], CallMode::Call) {
+                                Ok(value) => {
+                                    let intrinsic = Val::from_cell(self.promise_ctor);
+                                    match self.promise_resolve_op(intrinsic, value) {
+                                        Ok(resolved) => {
+                                            let fulfill = self.native_promise_function(
+                                                crate::native::N_AGEN_THROW_CLOSE_FULFILL,
+                                                1,
+                                                gen_obj,
+                                            )?;
+                                            let reject = self.native_promise_function(
+                                                crate::native::N_AGEN_THROW_CLOSE_REJECT,
+                                                1,
+                                                gen_obj,
+                                            )?;
+                                            let capability =
+                                                self.new_promise_capability(intrinsic)?;
+                                            return self.perform_promise_then(
+                                                resolved, fulfill, reject, capability,
+                                            );
+                                        }
+                                        Err(Fail::Throw(_)) => {}
+                                        Err(fail) => return Err(fail),
+                                    }
+                                }
+                                Err(Fail::Throw(_)) => {}
+                                Err(fail) => return Err(fail),
+                            }
+                        }
+                        let proto = self.type_error_proto;
+                        let error = self.make_error(
+                            proto,
+                            "TypeError",
+                            "The iterator does not provide a 'throw' method",
+                        )?;
+                        return self.delegate_inject(gen_obj, error, depth);
                     }
                 }
                 _ => {
@@ -3935,7 +4301,29 @@ impl<'gc> Interp<'gc> {
                     if self.is_callable(return_method)? {
                         self.call_value(return_method, iterator, &[argument], CallMode::Call)
                     } else {
-                        return self.delegate_return(gen_obj, argument, depth);
+                        // ECMA-262 §15.5.5 YieldDelegate step c.iii: with no
+                        // inner `return`, the received value is awaited once
+                        // before the return completion propagates.
+                        let intrinsic = Val::from_cell(self.promise_ctor);
+                        let resolved = match self.promise_resolve_op(intrinsic, argument) {
+                            Ok(resolved) => resolved,
+                            Err(Fail::Throw(reason)) => {
+                                return self.delegate_inject(gen_obj, reason, depth);
+                            }
+                            Err(fail) => return Err(fail),
+                        };
+                        let fulfill = self.native_promise_function(
+                            crate::native::N_AGEN_DELEGATE_RETURN_FULFILL,
+                            1,
+                            gen_obj,
+                        )?;
+                        let reject = self.native_promise_function(
+                            crate::native::N_AGEN_DELEGATE_RETURN_REJECT,
+                            1,
+                            gen_obj,
+                        )?;
+                        let capability = self.new_promise_capability(intrinsic)?;
+                        return self.perform_promise_then(resolved, fulfill, reject, capability);
                     }
                 }
             };

@@ -1,0 +1,940 @@
+//! Module graph records and export resolution.
+//!
+//! Spec: ECMA-262 §16.2.1.6 (`ResolveExport`, `GetExportedNames`). The tables
+//! are plain data so linking can fail with a resolution error before any
+//! module body runs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+
+use ae_js_syntax::{ModuleItem, Script, Stmt};
+
+/// Indirect binding name for a source-phase import (`~source~`).
+pub(crate) const SOURCE_BINDING: &str = "*source*";
+/// Host module id that provides a `%AbstractModuleSource%` instance.
+///
+/// Test262 resolves the specifier `'<module source>'` to one shared module
+/// record. Ordinary source-text modules do not expose a source phase.
+pub(crate) const HOST_MODULE_SOURCE: &str = "<module source>";
+
+/// One requested module edge after specifier resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportRec {
+    /// Local binding. Empty for a side-effect import.
+    pub local: String,
+    /// `"*"` for a namespace import, otherwise the export name.
+    pub import: String,
+    /// Index of the requested module in the prepared graph.
+    pub request: usize,
+    /// Namespace import. The local binding holds the namespace object.
+    pub namespace: bool,
+    /// `import defer * as`. The namespace is deferred and does not evaluate the module.
+    pub deferred: bool,
+}
+
+/// One export entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportRec {
+    /// A local binding exported under `name`.
+    Local { name: String, local: String },
+    /// `export { import as name } from`.
+    Indirect {
+        name: String,
+        import: String,
+        request: usize,
+    },
+    /// `export * from`.
+    Star { request: usize },
+    /// `export * as name from`, or a re-export of a namespace import.
+    /// `deferred` is the `import defer * as` phase of that import.
+    StarAs {
+        name: String,
+        request: usize,
+        deferred: bool,
+    },
+}
+
+/// A module after parsing, compilation is separate.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedModule {
+    /// Stable id. Relative specifiers resolve against it.
+    pub id: String,
+    /// Parsed module.
+    pub script: Script,
+    /// Import bindings.
+    pub imports: Vec<ImportRec>,
+    /// Export entries.
+    pub exports: Vec<ExportRec>,
+    /// Modules this one requests, in source order, without duplicates.
+    pub deps: Vec<usize>,
+    /// [[RequestedModules]] in source order. The bool is the defer phase.
+    /// The same module may appear twice when it is both deferred and eager.
+    pub edges: Vec<(usize, bool)>,
+    /// Source of a JSON module. `None` unless this record is `type: "json"`.
+    ///
+    /// `ParseJSONModule` turns this text into the `default` export. The script
+    /// is the synthetic `export default null` record that holds that binding.
+    pub json: Option<String>,
+    /// Source of a text module. `None` unless this record is `type: "text"`.
+    ///
+    /// `CreateTextModule` exports this string as `default`. The same path can
+    /// also have a source-text record; the two are different modules.
+    pub text: Option<String>,
+}
+
+/// How a module record was requested. The path alone is not the identity:
+/// one file may be both a JavaScript module and a text or JSON module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ModuleType {
+    /// Source text. Parsed and evaluated as JavaScript.
+    Source,
+    /// `type: "json"`.
+    Json,
+    /// `type: "text"`.
+    Text,
+}
+
+/// One module discovered by dynamic `import()`.
+pub(crate) struct NewModule {
+    /// Resolved module id.
+    pub id: String,
+    /// File source.
+    pub source: String,
+    /// Requested module type.
+    pub kind: ModuleType,
+}
+
+/// Where an import reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedBinding {
+    /// Module that owns the local binding.
+    pub module: usize,
+    /// Local binding name in that module.
+    pub local: String,
+}
+
+/// Failure while linking the graph. Test262 reports this as `resolution`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolveError {
+    /// Diagnostic.
+    pub message: String,
+}
+
+/// Parses `units` and resolves every specifier against `entry`.
+///
+/// # Errors
+/// A missing module, a parse error, or a failed export resolution.
+pub(crate) fn prepare_graph(
+    units: &[(String, String)],
+    entry: &str,
+) -> Result<Vec<PreparedModule>, ResolveError> {
+    let mut pending = vec![(entry.to_owned(), ModuleType::Source)];
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some((id, kind)) = pending.pop() {
+        if !seen.insert((id.clone(), kind)) {
+            continue;
+        }
+        let source = provided_source(units, &id)?;
+        let (script, json_source, text_source) = match kind {
+            ModuleType::Json => {
+                if !crate::native::json_source_is_valid(&source) {
+                    return Err(ResolveError {
+                        message: format!("{id}: invalid JSON"),
+                    });
+                }
+                (synthetic_default_script()?, Some(source), None)
+            }
+            ModuleType::Text => (synthetic_default_script()?, None, Some(source)),
+            ModuleType::Source => {
+                let script = ae_js_syntax::parse_module(&source).map_err(|err| ResolveError {
+                    message: format!("{id}: {err}"),
+                })?;
+                for (request, request_kind) in typed_requests(&script, &id)? {
+                    pending.push((request, request_kind));
+                }
+                (script, None, None)
+            }
+        };
+        order.push((id, script, json_source, text_source, kind));
+    }
+    let ids: Vec<String> = order.iter().map(|(id, _, _, _, _)| id.clone()).collect();
+    let kinds: Vec<ModuleType> = order.iter().map(|(_, _, _, _, kind)| *kind).collect();
+    let mut prepared = Vec::new();
+    for (id, script, json, text, _) in order {
+        let (imports, exports) = link_entries(&script, &id, &ids, &kinds)?;
+        let RequestEdges { deps, edges } = request_edges(&script, &id, &ids, &kinds)?;
+        prepared.push(PreparedModule {
+            id,
+            script,
+            imports,
+            exports,
+            deps,
+            edges,
+            json,
+            text,
+        });
+    }
+    resolve_imports(&prepared)?;
+    Ok(prepared)
+}
+
+/// Links `new_sources` onto `existing`. Modules already in `existing` keep
+/// their records. New modules may import those existing ids.
+///
+/// # Errors
+/// A parse error, an unresolvable specifier, or a failed export resolution.
+pub(crate) fn extend_graph(
+    existing: &[PreparedModule],
+    new_modules: &[NewModule],
+) -> Result<Vec<PreparedModule>, ResolveError> {
+    let mut graph = existing.to_vec();
+    let base = graph.len();
+    for module in new_modules {
+        let (script, json_source, text_source) = match module.kind {
+            ModuleType::Json => {
+                if !crate::native::json_source_is_valid(&module.source) {
+                    return Err(ResolveError {
+                        message: format!("{}: invalid JSON", module.id),
+                    });
+                }
+                (
+                    synthetic_default_script()?,
+                    Some(module.source.clone()),
+                    None,
+                )
+            }
+            ModuleType::Text => (
+                synthetic_default_script()?,
+                None,
+                Some(module.source.clone()),
+            ),
+            ModuleType::Source => {
+                let script =
+                    ae_js_syntax::parse_module(&module.source).map_err(|err| ResolveError {
+                        message: format!("{}: {err}", module.id),
+                    })?;
+                (script, None, None)
+            }
+        };
+        graph.push(PreparedModule {
+            id: module.id.clone(),
+            script,
+            imports: Vec::new(),
+            exports: Vec::new(),
+            deps: Vec::new(),
+            edges: Vec::new(),
+            json: json_source,
+            text: text_source,
+        });
+    }
+    let ids: Vec<String> = graph.iter().map(|module| module.id.clone()).collect();
+    let kinds: Vec<ModuleType> = graph.iter().map(module_record_type).collect();
+    for index in base..graph.len() {
+        let id = graph[index].id.clone();
+        let (imports, exports) = link_entries(&graph[index].script, &id, &ids, &kinds)?;
+        let RequestEdges { deps, edges } = request_edges(&graph[index].script, &id, &ids, &kinds)?;
+        graph[index].imports = imports;
+        graph[index].exports = exports;
+        graph[index].deps = deps;
+        graph[index].edges = edges;
+    }
+    resolve_imports(&graph)?;
+    Ok(graph.split_off(base))
+}
+
+/// `export default null` record that holds a synthetic module's `default` export.
+fn synthetic_default_script() -> Result<Script, ResolveError> {
+    ae_js_syntax::parse_module("export default null;").map_err(|err| ResolveError {
+        message: format!("synthetic module shell: {err}"),
+    })
+}
+
+pub(crate) fn module_record_type(module: &PreparedModule) -> ModuleType {
+    if module.json.is_some() {
+        ModuleType::Json
+    } else if module.text.is_some() {
+        ModuleType::Text
+    } else {
+        ModuleType::Source
+    }
+}
+
+fn module_type(attributes: &[(String, String)]) -> ModuleType {
+    match attributes
+        .iter()
+        .find(|(key, _)| key == "type")
+        .map(|(_, value)| value.as_str())
+    {
+        Some("json") => ModuleType::Json,
+        Some("text") => ModuleType::Text,
+        _ => ModuleType::Source,
+    }
+}
+
+/// Every module this script requests, with the type selected by its attributes.
+pub(crate) fn typed_requests(
+    script: &Script,
+    id: &str,
+) -> Result<Vec<(String, ModuleType)>, ResolveError> {
+    let mut requests = Vec::new();
+    for stmt in &script.body {
+        let Stmt::Module(item) = stmt else {
+            continue;
+        };
+        let (specifier, attributes) = match item {
+            ModuleItem::Import {
+                specifier,
+                attributes,
+                ..
+            }
+            | ModuleItem::ExportAll {
+                specifier,
+                attributes,
+                ..
+            } => (specifier, attributes),
+            ModuleItem::ExportNames {
+                from: Some(specifier),
+                attributes,
+                ..
+            } => (specifier, attributes),
+            _ => continue,
+        };
+        requests.push((resolve_specifier(id, specifier)?, module_type(attributes)));
+    }
+    Ok(requests)
+}
+
+struct ImportedName {
+    specifier: String,
+    import: String,
+    kind: ModuleType,
+}
+
+fn link_entries(
+    script: &Script,
+    id: &str,
+    ids: &[String],
+    kinds: &[ModuleType],
+) -> Result<(Vec<ImportRec>, Vec<ExportRec>), ResolveError> {
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+    // Local name of an import, and the module plus import name it resolves through.
+    // `import` is `"*"` for a namespace import. Re-exporting that local name is an
+    // indirect export of the original binding, not a new local one (ECMA-262
+    // §16.2.1.7.1 step 10.1.ii).
+    let mut imported: BTreeMap<String, ImportedName> = BTreeMap::new();
+    for stmt in &script.body {
+        let Stmt::Module(ModuleItem::Import {
+            default_bind,
+            names,
+            namespace,
+            specifier,
+            attributes,
+            source_phase,
+            deferred,
+            ..
+        }) = stmt
+        else {
+            continue;
+        };
+        let _ = source_phase;
+        let resolved = resolve_specifier(id, specifier)?;
+        let kind = module_type(attributes);
+        let record = |import: String| ImportedName {
+            specifier: resolved.clone(),
+            import,
+            kind,
+        };
+        if *source_phase {
+            if let Some(local) = default_bind {
+                imported.insert(local.clone(), record(SOURCE_BINDING.to_owned()));
+            }
+            continue;
+        }
+        if let Some(local) = default_bind {
+            imported.insert(local.clone(), record("default".to_owned()));
+        }
+        for (import, local) in names {
+            imported.insert(local.clone(), record(import.clone()));
+        }
+        if let Some(local) = namespace {
+            // Re-exporting the local is an indirect namespace export. The
+            // defer phase selects [[DeferredNamespace]] rather than [[Namespace]].
+            let import_name = if *deferred { "*defer*" } else { "*" };
+            imported.insert(local.clone(), record(import_name.to_owned()));
+        }
+    }
+    for stmt in &script.body {
+        let Stmt::Module(item) = stmt else {
+            continue;
+        };
+        match item {
+            ModuleItem::Import {
+                default_bind,
+                names,
+                namespace,
+                specifier,
+                attributes,
+                source_phase,
+                deferred,
+                ..
+            } => {
+                let request = index_of_kind(
+                    ids,
+                    kinds,
+                    &resolve_specifier(id, specifier)?,
+                    module_type(attributes),
+                )?;
+                if *source_phase {
+                    if let Some(local) = default_bind {
+                        imports.push(ImportRec {
+                            local: local.clone(),
+                            import: SOURCE_BINDING.to_owned(),
+                            request,
+                            namespace: false,
+                            deferred: false,
+                        });
+                    }
+                    continue;
+                }
+                if let Some(local) = default_bind {
+                    imports.push(ImportRec {
+                        local: local.clone(),
+                        import: "default".to_owned(),
+                        request,
+                        namespace: false,
+                        deferred: false,
+                    });
+                }
+                for (imported, local) in names {
+                    imports.push(ImportRec {
+                        local: local.clone(),
+                        import: imported.clone(),
+                        request,
+                        namespace: false,
+                        deferred: false,
+                    });
+                }
+                if let Some(local) = namespace {
+                    imports.push(ImportRec {
+                        local: local.clone(),
+                        import: "*".to_owned(),
+                        request,
+                        namespace: true,
+                        deferred: *deferred,
+                    });
+                }
+                if default_bind.is_none() && names.is_empty() && namespace.is_none() {
+                    imports.push(ImportRec {
+                        local: String::new(),
+                        import: String::new(),
+                        request,
+                        namespace: false,
+                        deferred: false,
+                    });
+                }
+            }
+            ModuleItem::ExportDecl(inner) => push_decl_exports(inner, &mut exports),
+            ModuleItem::ExportNames {
+                names,
+                from,
+                attributes,
+                ..
+            } => {
+                if let Some(specifier) = from {
+                    let request = index_of_kind(
+                        ids,
+                        kinds,
+                        &resolve_specifier(id, specifier)?,
+                        module_type(attributes),
+                    )?;
+                    for (imported, exported) in names {
+                        exports.push(ExportRec::Indirect {
+                            name: exported.clone(),
+                            import: imported.clone(),
+                            request,
+                        });
+                    }
+                } else {
+                    for (local, exported) in names {
+                        if let Some(binding) = imported.get(local) {
+                            let request =
+                                index_of_kind(ids, kinds, &binding.specifier, binding.kind)?;
+                            let import = &binding.import;
+                            if import == "*" || import == "*defer*" {
+                                exports.push(ExportRec::StarAs {
+                                    name: exported.clone(),
+                                    request,
+                                    deferred: import == "*defer*",
+                                });
+                            } else {
+                                exports.push(ExportRec::Indirect {
+                                    name: exported.clone(),
+                                    import: import.clone(),
+                                    request,
+                                });
+                            }
+                        } else {
+                            exports.push(ExportRec::Local {
+                                name: exported.clone(),
+                                local: local.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            ModuleItem::ExportAll {
+                specifier,
+                namespace,
+                attributes,
+                ..
+            } => {
+                let request = index_of_kind(
+                    ids,
+                    kinds,
+                    &resolve_specifier(id, specifier)?,
+                    module_type(attributes),
+                )?;
+                if let Some(name) = namespace {
+                    exports.push(ExportRec::StarAs {
+                        name: name.clone(),
+                        request,
+                        deferred: false,
+                    });
+                } else {
+                    exports.push(ExportRec::Star { request });
+                }
+            }
+            ModuleItem::ExportDefault { decl, .. } => {
+                exports.push(ExportRec::Local {
+                    name: "default".to_owned(),
+                    local: default_local(decl.as_deref()),
+                });
+            }
+        }
+    }
+    Ok((imports, exports))
+}
+
+fn default_local(decl: Option<&Stmt>) -> String {
+    if let Some(Stmt::Function { func, .. }) = decl
+        && let Some(name) = &func.name
+    {
+        return name.clone();
+    }
+    "*default*".to_owned()
+}
+
+fn push_decl_exports(stmt: &Stmt, exports: &mut Vec<ExportRec>) {
+    let mut names = Vec::new();
+    match stmt {
+        Stmt::Function { func, .. } => {
+            if let Some(name) = &func.name {
+                names.push(name.clone());
+            }
+        }
+        Stmt::Class(class) => {
+            if let Some(name) = &class.name {
+                names.push(name.clone());
+            }
+        }
+        Stmt::Var { decls, .. } => {
+            for decl in decls {
+                bound(decl, &mut names);
+            }
+        }
+        _ => {}
+    }
+    for name in names {
+        exports.push(ExportRec::Local {
+            name: name.clone(),
+            local: name,
+        });
+    }
+}
+
+fn bound(decl: &ae_js_syntax::VarDecl, names: &mut Vec<String>) {
+    fn walk(binding: &ae_js_syntax::Binding, names: &mut Vec<String>) {
+        match binding {
+            ae_js_syntax::Binding::Ident(name) => names.push(name.clone()),
+            ae_js_syntax::Binding::Array { elements, rest } => {
+                for element in elements.iter().flatten() {
+                    walk(&element.binding, names);
+                }
+                if let Some(rest) = rest {
+                    walk(rest, names);
+                }
+            }
+            ae_js_syntax::Binding::Object { props, rest } => {
+                for prop in props {
+                    walk(&prop.binding, names);
+                }
+                if let Some(rest) = rest {
+                    walk(rest, names);
+                }
+            }
+        }
+    }
+    walk(&decl.binding, names);
+}
+
+struct RequestEdges {
+    deps: Vec<usize>,
+    edges: Vec<(usize, bool)>,
+}
+
+/// [[RequestedModules]] with the defer phase, deduped by `(module, phase)`.
+fn request_edges(
+    script: &Script,
+    id: &str,
+    ids: &[String],
+    kinds: &[ModuleType],
+) -> Result<RequestEdges, ResolveError> {
+    let mut edges = Vec::new();
+    for stmt in &script.body {
+        let Stmt::Module(item) = stmt else {
+            continue;
+        };
+        let (specifier, deferred, attributes) = match item {
+            ModuleItem::Import {
+                specifier,
+                deferred,
+                attributes,
+                ..
+            } => (specifier, *deferred, attributes),
+            ModuleItem::ExportAll {
+                specifier,
+                attributes,
+                ..
+            } => (specifier, false, attributes),
+            ModuleItem::ExportNames {
+                from: Some(specifier),
+                attributes,
+                ..
+            } => (specifier, false, attributes),
+            _ => continue,
+        };
+        let request = index_of_kind(
+            ids,
+            kinds,
+            &resolve_specifier(id, specifier)?,
+            module_type(attributes),
+        )?;
+        let edge = (request, deferred);
+        if !edges.contains(&edge) {
+            edges.push(edge);
+        }
+    }
+    let mut deps = Vec::new();
+    for (request, _) in &edges {
+        if !deps.contains(request) {
+            deps.push(*request);
+        }
+    }
+    Ok(RequestEdges { deps, edges })
+}
+
+fn provided_source(units: &[(String, String)], id: &str) -> Result<String, ResolveError> {
+    if id == HOST_MODULE_SOURCE {
+        return Ok(String::new());
+    }
+    units
+        .iter()
+        .find(|(unit_id, _)| unit_id == id)
+        .map(|(_, source)| source.clone())
+        .ok_or_else(|| ResolveError {
+            message: format!("module '{id}' was not provided"),
+        })
+}
+
+fn index_of_kind(
+    ids: &[String],
+    kinds: &[ModuleType],
+    id: &str,
+    kind: ModuleType,
+) -> Result<usize, ResolveError> {
+    ids.iter()
+        .zip(kinds)
+        .position(|(found, module_kind)| found == id && *module_kind == kind)
+        .ok_or_else(|| ResolveError {
+            message: format!("module '{id}' was not loaded"),
+        })
+}
+
+/// Resolves `spec` against the directory of `base`.
+///
+/// # Errors
+/// The specifier is not a relative or absolute path.
+pub(crate) fn resolve_specifier(base: &str, spec: &str) -> Result<String, ResolveError> {
+    if spec == HOST_MODULE_SOURCE {
+        return Ok(HOST_MODULE_SOURCE.to_owned());
+    }
+    if !(spec.starts_with('.') || spec.starts_with('/')) {
+        return Err(ResolveError {
+            message: format!("cannot resolve module specifier '{spec}'"),
+        });
+    }
+    let base_path = Path::new(base);
+    let joined = if spec.starts_with('/') {
+        Path::new(spec).to_path_buf()
+    } else {
+        base_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(spec)
+    };
+    Ok(normalize_path(&joined))
+}
+
+fn normalize_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut absolute = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {
+                absolute = true;
+                parts.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::Prefix(_) => {}
+        }
+    }
+    if absolute {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn resolve_imports(modules: &[PreparedModule]) -> Result<(), ResolveError> {
+    for (index, module) in modules.iter().enumerate() {
+        for import in &module.imports {
+            if import.local.is_empty() || import.namespace || import.import == SOURCE_BINDING {
+                continue;
+            }
+            match resolve_export(modules, import.request, &import.import, &mut Vec::new())? {
+                ExportResolution::Found(_) => {}
+                ExportResolution::Ambiguous => {
+                    return Err(ResolveError {
+                        message: format!(
+                            "ambiguous export '{}' imported by '{}'",
+                            import.import, module.id
+                        ),
+                    });
+                }
+                ExportResolution::Missing => {
+                    return Err(ResolveError {
+                        message: format!(
+                            "module '{}' has no export '{}' required by '{}'",
+                            modules[import.request].id, import.import, module.id
+                        ),
+                    });
+                }
+            }
+        }
+        for export in &module.exports {
+            let ExportRec::Indirect {
+                import, request, ..
+            } = export
+            else {
+                continue;
+            };
+            if import == SOURCE_BINDING {
+                let _ = request;
+                continue;
+            }
+            match resolve_export(modules, *request, import, &mut Vec::new())? {
+                ExportResolution::Found(_) => {}
+                ExportResolution::Ambiguous => {
+                    return Err(ResolveError {
+                        message: format!("ambiguous export '{import}'"),
+                    });
+                }
+                ExportResolution::Missing => {
+                    return Err(ResolveError {
+                        message: format!(
+                            "module '{}' has no export '{import}'",
+                            modules[*request].id
+                        ),
+                    });
+                }
+            }
+        }
+        let _ = index;
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ExportResolution {
+    Found(ResolvedBinding),
+    Missing,
+    Ambiguous,
+}
+
+/// Resolves `name` exported by `module`.
+pub(crate) fn resolve_export(
+    modules: &[PreparedModule],
+    module: usize,
+    name: &str,
+    stack: &mut Vec<(usize, String)>,
+) -> Result<ExportResolution, ResolveError> {
+    if stack
+        .iter()
+        .any(|(seen, seen_name)| *seen == module && seen_name == name)
+    {
+        return Ok(ExportResolution::Missing);
+    }
+    stack.push((module, name.to_owned()));
+    let result = resolve_export_inner(modules, module, name, stack)?;
+    stack.pop();
+    Ok(result)
+}
+
+fn resolve_export_inner(
+    modules: &[PreparedModule],
+    module: usize,
+    name: &str,
+    stack: &mut Vec<(usize, String)>,
+) -> Result<ExportResolution, ResolveError> {
+    let record = &modules[module];
+    for export in &record.exports {
+        match export {
+            ExportRec::Local {
+                name: exported,
+                local,
+            } if exported == name => {
+                return Ok(ExportResolution::Found(ResolvedBinding {
+                    module,
+                    local: local.clone(),
+                }));
+            }
+            ExportRec::Indirect {
+                name: exported,
+                import,
+                request,
+            } if exported == name => {
+                if import == SOURCE_BINDING {
+                    return Ok(ExportResolution::Found(ResolvedBinding {
+                        module: *request,
+                        local: SOURCE_BINDING.to_owned(),
+                    }));
+                }
+                return resolve_export(modules, *request, import, stack);
+            }
+            ExportRec::StarAs {
+                name: exported,
+                request,
+                deferred,
+            } if exported == name => {
+                return Ok(ExportResolution::Found(ResolvedBinding {
+                    module: *request,
+                    local: if *deferred {
+                        "*deferred-namespace*".to_owned()
+                    } else {
+                        "*namespace*".to_owned()
+                    },
+                }));
+            }
+            _ => {}
+        }
+    }
+    let mut found: Option<ResolvedBinding> = None;
+    for export in &record.exports {
+        let ExportRec::Star { request } = export else {
+            continue;
+        };
+        if name == "default" {
+            continue;
+        }
+        match resolve_export(modules, *request, name, stack)? {
+            ExportResolution::Missing => {}
+            ExportResolution::Ambiguous => return Ok(ExportResolution::Ambiguous),
+            ExportResolution::Found(binding) => {
+                if let Some(previous) = &found
+                    && (previous.module != binding.module || previous.local != binding.local)
+                {
+                    return Ok(ExportResolution::Ambiguous);
+                }
+                found = Some(binding);
+            }
+        }
+    }
+    Ok(found.map_or(ExportResolution::Missing, ExportResolution::Found))
+}
+
+/// Sorted unambiguous export names of `module`.
+///
+/// `GetModuleNamespace` drops a name whose `ResolveExport` is `"ambiguous"`
+/// and does not throw for that name (ECMA-262 §10.4.6.11). `default` is not
+/// copied by `export *`.
+pub(crate) fn exported_names(modules: &[PreparedModule], module: usize) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let mut stack = Vec::new();
+    collect_exported_names(modules, module, &mut names, &mut stack);
+    let mut list: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            !matches!(
+                resolve_export(modules, module, name, &mut Vec::new()),
+                Ok(ExportResolution::Ambiguous)
+            )
+        })
+        .collect();
+    list.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
+    list
+}
+
+fn collect_exported_names(
+    modules: &[PreparedModule],
+    module: usize,
+    names: &mut BTreeSet<String>,
+    stack: &mut Vec<usize>,
+) {
+    if stack.contains(&module) {
+        return;
+    }
+    stack.push(module);
+    for export in &modules[module].exports {
+        match export {
+            ExportRec::Local { name, .. }
+            | ExportRec::Indirect { name, .. }
+            | ExportRec::StarAs { name, .. } => {
+                names.insert(name.clone());
+            }
+            ExportRec::Star { request } => {
+                let before = names.clone();
+                collect_exported_names(modules, *request, names, stack);
+                names.remove("default");
+                for kept in before {
+                    names.insert(kept);
+                }
+            }
+        }
+    }
+    stack.pop();
+}
+
+/// The resolved target of a named import. Namespace imports are not included.
+///
+/// # Errors
+/// The export is missing or ambiguous. [`prepare_graph`] already rejects those.
+pub(crate) fn resolved_import(
+    modules: &[PreparedModule],
+    import: &ImportRec,
+) -> Result<ResolvedBinding, ResolveError> {
+    match resolve_export(modules, import.request, &import.import, &mut Vec::new())? {
+        ExportResolution::Found(binding) => Ok(binding),
+        ExportResolution::Ambiguous => Err(ResolveError {
+            message: format!("ambiguous export '{}'", import.import),
+        }),
+        ExportResolution::Missing => Err(ResolveError {
+            message: format!("missing export '{}'", import.import),
+        }),
+    }
+}

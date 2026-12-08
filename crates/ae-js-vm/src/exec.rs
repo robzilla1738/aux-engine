@@ -16,7 +16,7 @@ use ae_gc::{
     GcScope, HeapSnapshot,
 };
 use ae_jit_masm::thread_dispatch;
-use ae_js_bytecode::{Program, compile_script, rebase};
+use ae_js_bytecode::{Program, compile_module, compile_script, rebase};
 use ae_js_syntax::{parse_module, parse_script};
 
 use crate::WebStorageHost;
@@ -48,6 +48,8 @@ pub enum VmError {
     Compile(String),
     /// The host or the heap failed.
     Host(String),
+    /// Module resolution failed before evaluation.
+    Resolution(String),
     /// A JavaScript exception escaped the script.
     Exception {
         /// `name`
@@ -63,6 +65,7 @@ impl fmt::Display for VmError {
             Self::Syntax(message) => write!(f, "syntax error: {message}"),
             Self::Compile(message) => write!(f, "compile error: {message}"),
             Self::Host(message) => write!(f, "host error: {message}"),
+            Self::Resolution(message) => write!(f, "resolution error: {message}"),
             Self::Exception { name, message } => {
                 if message.is_empty() {
                     write!(f, "{name}")
@@ -82,6 +85,9 @@ pub struct RealmSnapshot {
     bytes: Vec<u8>,
 }
 
+/// Reads the source of a resolved module id for `import()`.
+pub(crate) type ModuleSourceLoader = Box<dyn Fn(&str) -> Result<String, String> + Send>;
+
 /// One JavaScript realm. Objects live in `heap`; symbols and bytecode live beside it.
 pub struct Realm {
     heap: GcHeap,
@@ -96,6 +102,11 @@ pub struct Realm {
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
     web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// Reads a resolved module id when `import()` asks for a module that is
+    /// not already in the active graph.
+    module_loader: Option<ModuleSourceLoader>,
+    /// Path `import()` resolves against when the running code is a script.
+    script_referrer: String,
     instruction_fuel: u64,
 }
 
@@ -169,8 +180,23 @@ impl Realm {
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
             web_storage_host: None,
+            module_loader: None,
+            script_referrer: String::new(),
             instruction_fuel: u64::MAX,
         })
+    }
+
+    /// Installs the host that reads module source for `import()`.
+    pub fn set_module_loader(
+        &mut self,
+        loader: impl Fn(&str) -> Result<String, String> + Send + 'static,
+    ) {
+        self.module_loader = Some(Box::new(loader));
+    }
+
+    /// Sets the script path `import()` resolves relative specifiers against.
+    pub fn set_script_referrer(&mut self, referrer: impl Into<String>) {
+        self.script_referrer = referrer.into();
     }
 
     /// Installs `localStorage`, `sessionStorage`, and `Storage` in this realm.
@@ -220,15 +246,152 @@ impl Realm {
 
     /// Parse `source` as a module, then compile, link, and run it.
     ///
-    /// A module whose body awaits — including `for (await using …)` disposal —
-    /// is an async evaluation. Import and export declarations are rejected
-    /// by the parser.
+    /// The module goal is strict, reserves `await` as a binding name, and
+    /// allows `using` at the top level. Import and export declarations are
+    /// still rejected by the parser.
     ///
     /// # Errors
     /// Syntax, compile, exception, or host failure.
     pub fn eval_module(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
-        let script = parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
-        self.eval_script(script)
+        self.eval_modules(&[("<module>".to_owned(), source.to_owned())], "<module>")
+    }
+
+    /// Loads, instantiates, and evaluates the module graph whose entry id is
+    /// `entry`. Each pair is `(id, source)`. Relative specifiers resolve
+    /// against the importing module's id.
+    ///
+    /// # Errors
+    /// Syntax, resolution, compile, exception, or host failure.
+    pub fn eval_modules(
+        &mut self,
+        modules: &[(String, String)],
+        entry: &str,
+    ) -> Result<EvalOutcome, VmError> {
+        // Duplicate exported names are an early SyntaxError and do not require
+        // the requested module to exist (ECMA-262 §16.2.1.1).
+        if let Some((_, source)) = modules.iter().find(|(id, _)| id == entry) {
+            let entry_script =
+                parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
+            compile_module(&entry_script).map_err(|err| VmError::Compile(err.to_string()))?;
+        }
+        let prepared = crate::module_rec::prepare_graph(modules, entry).map_err(|err| {
+            let entry_syntax = err.message.starts_with(&format!("{entry}:"))
+                && err.message.contains("syntax error");
+            if entry_syntax {
+                VmError::Syntax(err.message)
+            } else {
+                VmError::Resolution(err.message)
+            }
+        })?;
+        let entry_index = prepared
+            .iter()
+            .position(|module| module.id == entry)
+            .ok_or_else(|| {
+                VmError::Resolution(format!("entry module '{entry}' is not in the graph"))
+            })?;
+        let mut mains = Vec::new();
+        let mut eval_pcs = Vec::new();
+        for module in &prepared {
+            let compiled = compile_module(&module.script).map_err(|err| {
+                if module.id == entry {
+                    VmError::Compile(err.to_string())
+                } else {
+                    VmError::Resolution(err.to_string())
+                }
+            })?;
+            let main = link(&mut self.program, compiled.program)?;
+            mains.push(main);
+            eval_pcs.push(compiled.eval_pc);
+        }
+        let symbols = std::mem::take(&mut self.symbols);
+        let symbol_registry = std::mem::take(&mut self.symbol_registry);
+        let bigints = std::mem::take(&mut self.bigints);
+        let regexp_statics = std::mem::take(&mut self.regexp_statics);
+        let prng = self.prng;
+        let buffer_registry = self.buffer_registry;
+        let program = self.program.clone();
+        let mut web_storage_host = self.web_storage_host.take();
+        let mut module_loader = self.module_loader.take();
+        let script_referrer = self.script_referrer.clone();
+        let instruction_fuel = self.instruction_fuel;
+        let packed = self.heap.mutate(|scope| {
+            let mut vm = Interp::boot(
+                scope,
+                program,
+                symbols,
+                symbol_registry,
+                bigints,
+                regexp_statics,
+                prng,
+                buffer_registry,
+            )?;
+            vm.web_storage_host = web_storage_host.take();
+            vm.module_loader = module_loader.take();
+            vm.script_referrer = script_referrer;
+            vm.module_parent = Some(vm.lexical);
+            vm.fuel = instruction_fuel;
+            vm.module_graph = prepared;
+            vm.module_mains = mains;
+            vm.module_eval_pcs = eval_pcs;
+            let ran = (|| {
+                vm.install_module_envs()?;
+                vm.instantiate_modules()?;
+                vm.evaluate_module(entry_index)?;
+                vm.drain_microtasks()?;
+                Ok(())
+            })();
+            let result = match ran {
+                Ok(()) => vm.module_outcome(),
+                Err(fail) => Err(vm.fail_to_vm(fail)),
+            };
+            let program = std::mem::replace(
+                &mut vm.program,
+                Program {
+                    constants: Vec::new(),
+                    functions: Vec::new(),
+                    main: 0,
+                },
+            );
+            Ok((
+                result,
+                program,
+                vm.symbols,
+                vm.symbol_registry,
+                vm.bigints,
+                vm.regexp_statics,
+                vm.prng,
+                vm.web_storage_host.take(),
+                vm.module_loader.take(),
+            ))
+        });
+        match packed {
+            Ok((
+                result,
+                program,
+                symbols,
+                symbol_registry,
+                bigints,
+                regexp_statics,
+                prng,
+                host,
+                loader,
+            )) => {
+                self.program = program;
+                self.symbols = symbols;
+                self.symbol_registry = symbol_registry;
+                self.bigints = bigints;
+                self.regexp_statics = regexp_statics;
+                self.prng = prng;
+                self.web_storage_host = host.or(web_storage_host);
+                self.module_loader = loader.or(module_loader);
+                result
+            }
+            Err(error) => {
+                self.web_storage_host = web_storage_host;
+                self.module_loader = module_loader;
+                Err(error)
+            }
+        }
     }
 
     fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
@@ -242,6 +405,8 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let mut module_loader = self.module_loader.take();
+        let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
         let packed = self.heap.mutate(|scope| {
             let mut vm = match Interp::boot(
@@ -258,6 +423,9 @@ impl Realm {
                 Err(err) => return Err(err),
             };
             vm.web_storage_host = web_storage_host.take();
+            vm.module_loader = module_loader.take();
+            vm.script_referrer = script_referrer;
+            vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
             let result = vm.run(main);
             let program = std::mem::replace(
@@ -277,6 +445,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.module_loader.take(),
             ))
         });
         match packed {
@@ -289,6 +458,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                loader,
             )) => {
                 self.program = program;
                 self.symbols = symbols;
@@ -297,10 +467,12 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.module_loader = loader.or(module_loader);
                 result
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
+                self.module_loader = module_loader;
                 Err(error)
             }
         }
@@ -1053,6 +1225,12 @@ struct Frame<'gc> {
     /// (ECMA-262 §19.2.1.1). Ordinary functions update this when their first
     /// function environment is entered.
     var_env: VariableEnv<'gc>,
+    /// Still executing the parameter-binding prologue of a function with
+    /// non-simple formals. The parameter environment is the variable
+    /// environment until the body environment is entered, so a direct eval
+    /// here must treat the current environment itself as an intervening
+    /// scope (ECMA-262 §19.2.1.4 step 3.b with §10.2.11 steps 19–22).
+    param_phase: bool,
     /// True only for an eval script execution frame.
     eval_frame: bool,
     /// Frame that owns the function `this` binding for direct eval. Eval has no
@@ -1073,6 +1251,9 @@ struct Frame<'gc> {
     async_suspended: bool,
     arg_base: usize,
     mark_base: usize,
+    /// `native_callees.len()` when this frame was pushed. A longer list means
+    /// a builtin is the running context; an equal list means this frame is.
+    native_depth: usize,
 }
 
 struct Meta {
@@ -1090,6 +1271,26 @@ struct Meta {
     field_inits: Vec<u32>,
     no_arguments: bool,
     mapped_params: Vec<String>,
+    non_simple_params: bool,
+}
+
+/// Per-module state for Cyclic Module evaluation (ECMA-262 §16.2.1.6).
+///
+/// `order` is unset until the module is async or depends on an async module.
+/// `done` is [[AsyncEvaluationOrder]] `done`. The body's result promise is
+/// `body`; the host reads that value. The cycle-root evaluation promise from
+/// `Evaluate` is not reified here: this host drains the graph to completion.
+pub(crate) struct ModuleProgress<'gc> {
+    pub(crate) status: u8,
+    pub(crate) dfs_ancestor: u32,
+    pub(crate) pending: u32,
+    pub(crate) cycle_root: u32,
+    pub(crate) parents: Vec<u32>,
+    pub(crate) order: Option<u32>,
+    pub(crate) done: bool,
+    pub(crate) has_tla: bool,
+    pub(crate) body: Option<Gc<'gc, JsCell>>,
+    pub(crate) error: Option<Val<'gc>>,
 }
 
 /// One ECMA-262 promise job queued for the realm microtask checkpoint.
@@ -1106,6 +1307,21 @@ pub(crate) enum Microtask<'gc> {
         promise: Gc<'gc, JsCell>,
         thenable: Val<'gc>,
         then: Val<'gc>,
+    },
+    /// Host load of a dynamic `import()` (ECMA-262 §13.3.10).
+    DynamicImport {
+        /// Promise returned to the caller.
+        promise: Gc<'gc, JsCell>,
+        /// Script path or module id the specifier resolves against.
+        referrer: String,
+        /// Specifier text after `ToString`.
+        specifier: String,
+        /// `0` evaluates, `1` is `import.source`, `2` is `import.defer`.
+        phase: u8,
+        /// The module request's `type` attribute is `"json"`.
+        json: bool,
+        /// The module request's `type` attribute is `"text"`.
+        text: bool,
     },
 }
 
@@ -1190,6 +1406,36 @@ pub(crate) struct Interp<'gc> {
     debugger_hits: u32,
     microtasks: VecDeque<Microtask<'gc>>,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
+    pub(crate) module_loader: Option<ModuleSourceLoader>,
+    pub(crate) script_referrer: String,
+    /// Environment parent shared by module environments.
+    pub(crate) module_parent: Option<Gc<'gc, JsCell>>,
+    /// Dynamic `import()` promises waiting for a module to finish evaluating.
+    /// `(watch, promise, phase, result module)`.
+    pub(crate) module_import_waiters: Vec<(usize, Gc<'gc, JsCell>, u8, usize)>,
+    /// When set, the outermost frame returns before executing this pc.
+    /// Module instantiation runs the declaration prefix, then evaluation
+    /// resumes at the same pc.
+    pub(crate) prefix_stop: Option<u32>,
+    /// Module code's `this` binding is `undefined` (ECMA-262 §10.4.1).
+    pub(crate) module_this: bool,
+    /// Prepared module graph for the active evaluation. Empty outside it.
+    pub(crate) module_graph: Vec<crate::module_rec::PreparedModule>,
+    /// Module environments parallel to [`Self::module_graph`].
+    pub(crate) module_envs: Vec<Gc<'gc, JsCell>>,
+    /// Linked function index of each module.
+    pub(crate) module_mains: Vec<u32>,
+    /// Evaluation pc of each module.
+    pub(crate) module_eval_pcs: Vec<u32>,
+    /// Cyclic-module evaluation state, parallel to [`Self::module_graph`].
+    pub(crate) module_progress: Vec<ModuleProgress<'gc>>,
+    /// Next [[AsyncEvaluationOrder]] integer for this graph.
+    pub(crate) module_async_counter: u32,
+    /// Graph entry whose completion the host reports.
+    pub(crate) module_entry: usize,
+    /// Sync completion of the entry, captured before a later module overwrites
+    /// [`Self::returned`].
+    pub(crate) module_entry_completion: Option<Val<'gc>>,
     /// Remaining bytecode instruction budget. `u64::MAX` is effectively
     /// unlimited for production use; conformance harnesses set a finite
     /// budget so a pathological or non-terminating program unwinds with a

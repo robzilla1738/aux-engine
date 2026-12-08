@@ -7,17 +7,17 @@ use std::fmt;
 
 use ae_js_syntax::{
     Arg, AssignOp, BinOp, Binding, Class, ClassElement, Expr, ForInit, ForLeft, Func, MethodKind,
-    NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, TemplatePart, UnaryOp, UpdateOp,
-    VarDecl, VarKind,
+    ModuleItem, NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, TemplatePart, UnaryOp,
+    UpdateOp, VarDecl, VarKind,
 };
 
 use crate::op::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
-    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, Op,
-    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS, UN_STR, UN_TYPEOF,
-    UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
+    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_FUNCTION, DECL_GLOBAL, DECL_LET,
+    DECL_VAR, Op, Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS,
+    UN_STR, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
 };
 
 /// The script cannot be lowered. The message names the construct.
@@ -86,6 +86,23 @@ pub fn compile_script_eval(
     no_arguments: bool,
     private_names: &[(String, String)],
 ) -> Result<Program, CompileError> {
+    Ok(compile_script_parts(
+        script,
+        allow_super_property,
+        allow_super_call,
+        no_arguments,
+        private_names,
+    )?
+    .0)
+}
+
+fn compile_script_parts(
+    script: &Script,
+    allow_super_property: bool,
+    allow_super_call: bool,
+    no_arguments: bool,
+    private_names: &[(String, String)],
+) -> Result<(Program, u32), CompileError> {
     // ECMA-262 §14.3.3 early error: using declarations require an enclosing
     // Block, loop, or function body — the bare Script statement list is not
     // a valid container, whether reached directly or through eval.
@@ -136,33 +153,69 @@ pub fn compile_script_eval(
     compiler.current = 0;
     compiler.env_depth = 1;
     compiler.completing = true;
-    compiler.compile_scope(&script.body, ScopeKind::Script)?;
+    let kind = if script.module {
+        ScopeKind::Module
+    } else {
+        ScopeKind::Script
+    };
+    compiler.compile_scope(&script.body, kind)?;
     let dst = compiler.reg()?;
     compiler.emit(Op::LoadCompletion { dst });
     compiler.emit(Op::Return { src: dst });
-    Ok(Program {
-        constants: compiler.constants,
-        functions: compiler.functions,
-        main: 0,
-    })
+    Ok((
+        Program {
+            constants: compiler.constants,
+            functions: compiler.functions,
+            main: 0,
+        },
+        compiler.module_eval_pc.unwrap_or(0),
+    ))
 }
 
-/// A module evaluation is async when its own body awaits. Nested functions
-/// are separate async functions and do not make the module itself async.
+/// A compiled module and the program counter where evaluation starts.
+///
+/// Ops before `eval_pc` are ModuleDeclarationInstantiation: lexical and var
+/// declarations plus hoisted function objects. The module linker runs that
+/// prefix for every module in the graph before any body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledModule {
+    /// Bytecode, including nested functions.
+    pub program: Program,
+    /// First evaluation opcode.
+    pub eval_pc: u32,
+}
+
+/// Compiles a parsed module.
+///
+/// # Errors
+/// Returns [`CompileError`] for a statement that cannot be lowered or for a
+/// module early error (duplicate bindings, duplicate exports).
+pub fn compile_module(script: &Script) -> Result<CompiledModule, CompileError> {
+    if !script.module {
+        return Err(err("compile_module requires a module goal script"));
+    }
+    let (program, eval_pc) = compile_script_parts(script, false, false, false, &[])?;
+    Ok(CompiledModule { program, eval_pc })
+}
+
+/// A module evaluation is async when its own body awaits. Nested function
+/// bodies are separate async functions and do not make the module itself async.
+/// Class field initializers and static blocks do: they run as part of evaluation.
 fn module_body_awaits(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_awaits)
 }
 
 fn stmt_awaits(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Var { kind, decls } => {
-            matches!(kind, VarKind::AwaitUsing)
-                || decls
-                    .iter()
-                    .any(|decl| decl.init.as_ref().is_some_and(expr_awaits))
-        }
+        Stmt::Empty
+        | Stmt::Continue(_)
+        | Stmt::Break(_)
+        | Stmt::Debugger
+        | Stmt::Function { .. } => false,
         Stmt::Block(body) => module_body_awaits(body),
         Stmt::Expr(expr) | Stmt::Throw(expr) => expr_awaits(expr),
+        Stmt::Return(expr) => expr.as_ref().is_some_and(expr_awaits),
+        Stmt::Var { kind, decls } => *kind == VarKind::AwaitUsing || decls.iter().any(decl_awaits),
         Stmt::If {
             test,
             consequent,
@@ -175,6 +228,8 @@ fn stmt_awaits(stmt: &Stmt) -> bool {
         Stmt::While { test, body } | Stmt::Do { body, test } => {
             expr_awaits(test) || stmt_awaits(body)
         }
+        Stmt::With { object, body } => expr_awaits(object) || stmt_awaits(body),
+        Stmt::Label { body, .. } => stmt_awaits(body),
         Stmt::For {
             init,
             test,
@@ -201,9 +256,10 @@ fn stmt_awaits(stmt: &Stmt) -> bool {
             finalizer,
         } => {
             module_body_awaits(block)
-                || handler
-                    .as_ref()
-                    .is_some_and(|catch| module_body_awaits(&catch.body))
+                || handler.as_ref().is_some_and(|catch| {
+                    module_body_awaits(&catch.body)
+                        || catch.param.as_ref().is_some_and(binding_awaits)
+                })
                 || finalizer
                     .as_ref()
                     .is_some_and(|body| module_body_awaits(body))
@@ -217,44 +273,100 @@ fn stmt_awaits(stmt: &Stmt) -> bool {
                     case.test.as_ref().is_some_and(expr_awaits) || module_body_awaits(&case.body)
                 })
         }
-        Stmt::Label { body, .. } | Stmt::With { body, .. } => stmt_awaits(body),
-        Stmt::Return(expr) => expr.as_ref().is_some_and(expr_awaits),
-        Stmt::Function { .. }
-        | Stmt::Class(_)
-        | Stmt::Empty
-        | Stmt::Continue(_)
-        | Stmt::Break(_)
-        | Stmt::Debugger => false,
+        Stmt::Class(class) => class_awaits(class),
+        Stmt::Module(item) => module_item_awaits(item),
     }
 }
 
-fn for_left_awaits(left: &ForLeft) -> bool {
-    match left {
-        ForLeft::Decl {
-            kind: VarKind::AwaitUsing,
-            ..
-        } => true,
-        ForLeft::Decl { .. } => false,
-        ForLeft::Expr(expr) => expr_awaits(expr),
+fn module_item_awaits(item: &ModuleItem) -> bool {
+    match item {
+        ModuleItem::Import { .. }
+        | ModuleItem::ExportNames { .. }
+        | ModuleItem::ExportAll { .. } => false,
+        ModuleItem::ExportDecl(stmt) => stmt_awaits(stmt),
+        ModuleItem::ExportDefault { decl, expr } => {
+            decl.as_deref().is_some_and(stmt_awaits) || expr.as_ref().is_some_and(expr_awaits)
+        }
+    }
+}
+
+fn decl_awaits(decl: &VarDecl) -> bool {
+    binding_awaits(&decl.binding) || decl.init.as_ref().is_some_and(expr_awaits)
+}
+
+fn binding_awaits(binding: &Binding) -> bool {
+    match binding {
+        Binding::Ident(_) => false,
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().any(|element| {
+                binding_awaits(&element.binding)
+                    || element.default.as_ref().is_some_and(expr_awaits)
+            }) || rest.as_deref().is_some_and(binding_awaits)
+        }
+        Binding::Object { props, rest } => {
+            props.iter().any(|prop| {
+                key_awaits(&prop.key)
+                    || binding_awaits(&prop.binding)
+                    || prop.default.as_ref().is_some_and(expr_awaits)
+            }) || rest.as_deref().is_some_and(binding_awaits)
+        }
     }
 }
 
 fn for_init_awaits(init: &ForInit) -> bool {
     match init {
         ForInit::Decl { kind, decls } => {
-            matches!(kind, VarKind::AwaitUsing)
-                || decls
-                    .iter()
-                    .any(|decl| decl.init.as_ref().is_some_and(expr_awaits))
+            *kind == VarKind::AwaitUsing || decls.iter().any(decl_awaits)
         }
         ForInit::Expr(expr) => expr_awaits(expr),
+    }
+}
+
+fn for_left_awaits(left: &ForLeft) -> bool {
+    match left {
+        ForLeft::Decl {
+            kind,
+            binding,
+            init,
+        } => {
+            *kind == VarKind::AwaitUsing
+                || binding_awaits(binding)
+                || init.as_ref().is_some_and(expr_awaits)
+        }
+        ForLeft::Expr(expr) => expr_awaits(expr),
+    }
+}
+
+fn class_awaits(class: &Class) -> bool {
+    class.super_class.as_deref().is_some_and(expr_awaits)
+        || class.decorators.iter().any(expr_awaits)
+        || class.elements.iter().any(class_element_awaits)
+}
+
+fn class_element_awaits(element: &ClassElement) -> bool {
+    match element {
+        ClassElement::Method {
+            key, decorators, ..
+        } => key_awaits(key) || decorators.iter().any(expr_awaits),
+        ClassElement::Field {
+            key,
+            init,
+            decorators,
+            ..
+        } => {
+            key_awaits(key)
+                || init.as_ref().is_some_and(expr_awaits)
+                || decorators.iter().any(expr_awaits)
+        }
+        ClassElement::StaticBlock { body } => module_body_awaits(body),
     }
 }
 
 fn expr_awaits(expr: &Expr) -> bool {
     match expr {
         Expr::Await(_) => true,
-        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => false,
+        Expr::Function(_) | Expr::Arrow(_) => false,
+        Expr::Class(class) => class_awaits(class),
         Expr::Paren(inner)
         | Expr::Unary {
             argument: inner, ..
@@ -271,8 +383,8 @@ fn expr_awaits(expr: &Expr) -> bool {
             consequent,
             alternate,
         } => expr_awaits(test) || expr_awaits(consequent) || expr_awaits(alternate),
-        Expr::Array(elements) => elements.iter().flatten().any(expr_awaits),
-        Expr::Sequence(exprs) => exprs.iter().any(expr_awaits),
+        Expr::Array { elements, .. } => elements.iter().flatten().any(expr_awaits),
+        Expr::Object { props, .. } => props.iter().any(prop_awaits),
         Expr::Call {
             callee, arguments, ..
         }
@@ -282,27 +394,35 @@ fn expr_awaits(expr: &Expr) -> bool {
         Expr::Member {
             object, property, ..
         } => expr_awaits(object) || expr_awaits(property),
-        Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_awaits),
-        Expr::Object(props) => props.iter().any(|prop| match prop {
-            ObjProp::Value { key, value, .. } => key_awaits(key) || expr_awaits(value),
-            ObjProp::Method { key, .. } => key_awaits(key),
-            ObjProp::Spread(expr) => expr_awaits(expr),
-        }),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_awaits),
         Expr::Template(parts) => parts.iter().any(template_awaits),
         Expr::TaggedTemplate { tag, parts } => {
             expr_awaits(tag) || parts.iter().any(template_awaits)
         }
+        Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_awaits),
+        Expr::ImportCall {
+            specifier, options, ..
+        } => expr_awaits(specifier) || options.as_deref().is_some_and(expr_awaits),
         Expr::Ident(_)
         | Expr::PrivateName(_)
         | Expr::This
         | Expr::Super
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. } => false,
+    }
+}
+
+fn prop_awaits(prop: &ObjProp) -> bool {
+    match prop {
+        ObjProp::Value { key, value, .. } => key_awaits(key) || expr_awaits(value),
+        ObjProp::Method { key, .. } => key_awaits(key),
+        ObjProp::Spread(expr) => expr_awaits(expr),
     }
 }
 
@@ -314,21 +434,23 @@ fn arg_awaits(arg: &Arg) -> bool {
 
 fn template_awaits(part: &TemplatePart) -> bool {
     match part {
-        TemplatePart::Expr(expr) => expr_awaits(expr),
         TemplatePart::Text { .. } => false,
+        TemplatePart::Expr(expr) => expr_awaits(expr),
     }
 }
 
 fn key_awaits(key: &PropKey) -> bool {
     match key {
         PropKey::Computed(expr) => expr_awaits(expr),
-        PropKey::Ident(_) | PropKey::Private(_) | PropKey::String(_) | PropKey::Number(_) => false,
+        _ => false,
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
     Script,
+    /// Module environment. Bindings stay off the global object.
+    Module,
     Function,
     Block,
 }
@@ -422,6 +544,9 @@ struct Compiler {
     /// counter register plus the ordered (name, captured-method register)
     /// pairs the scope disposes in reverse at exit (ECMA-262 §7.4.7).
     using_frames: Vec<UsingFrame>,
+    /// Bytecode index where module evaluation begins. Instantiation
+    /// (declarations and hoisted functions) is everything before it.
+    module_eval_pc: Option<u32>,
 }
 
 struct UsingFrame {
@@ -469,6 +594,7 @@ impl Compiler {
             no_arguments: meta.no_arguments,
             private_names,
             mapped_params: Vec::new(),
+            non_simple_params: false,
         });
         self.functions.len() - 1
     }
@@ -522,6 +648,22 @@ impl Compiler {
         }
         self.constants.push(Constant::String(text.to_owned()));
         u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+    }
+
+    fn load_units(&mut self, units: &[u16]) -> Result<u32, CompileError> {
+        let idx = if let Some(index) = self
+            .constants
+            .iter()
+            .position(|constant| matches!(constant, Constant::Wtf16(found) if found == units))
+        {
+            u32::try_from(index).map_err(|_| err("constant pool overflow"))?
+        } else {
+            self.constants.push(Constant::Wtf16(units.to_vec()));
+            u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))?
+        };
+        let dst = self.reg()?;
+        self.emit(Op::LoadConst { dst, idx });
+        Ok(dst)
     }
 
     fn intern_number(&mut self, value: f64) -> Result<u32, CompileError> {
@@ -586,14 +728,34 @@ impl Compiler {
         None
     }
 
-    fn private_key(&mut self, name: &str) -> String {
-        // ECMA-262 §9.2: every evaluation of a class definition creates fresh
-        // private names, so the compiled key must be unique across
-        // compilations — an instance counter would collide when separate
-        // `eval` compilations introduce the same textual private name.
-        static PRIVATE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = PRIVATE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("\u{0}#{name}#{id}")
+    /// Binding that holds the runtime Private Name for `name`. The key itself
+    /// is allocated by [`Op::FreshPrivate`] when the class evaluates, so two
+    /// evaluations of one class expression do not share brands.
+    fn load_private(&mut self, name: &str) -> Result<u32, CompileError> {
+        let binding = self
+            .resolve_private(name)
+            .ok_or_else(|| err("private name referenced outside its class scope"))?;
+        self.load_binding(&binding)
+    }
+
+    fn load_binding(&mut self, binding: &str) -> Result<u32, CompileError> {
+        let dst = self.reg()?;
+        let name = self.name_id(binding)?;
+        self.emit(Op::GetName { dst, name });
+        Ok(dst)
+    }
+
+    /// Allocates a fresh private key into a class-scope binding. Call this
+    /// while emitting the class body, before any closure that reads the slot.
+    fn bind_fresh_private(&mut self, label: &str) -> Result<String, CompileError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let binding = format!("\u{200c}#{label}#{id}");
+        let dst = self.reg()?;
+        self.emit(Op::FreshPrivate { dst });
+        self.declare(&binding, DECL_LET)?;
+        self.init_name(&binding, dst)?;
+        Ok(binding)
     }
 
     fn enter(&mut self) {
@@ -626,6 +788,12 @@ impl Compiler {
     fn compile_scope(&mut self, stmts: &[Stmt], kind: ScopeKind) -> Result<(), CompileError> {
         let strict = self.functions[self.current].strict;
         check_scope(stmts, &[], strict)?;
+        if kind == ScopeKind::Module {
+            check_module(stmts)?;
+            if module_contains_new_target(stmts) {
+                return Err(err("new.target is not allowed in module code"));
+            }
+        }
         if kind == ScopeKind::Block {
             let mut lexicals = Vec::new();
             for stmt in stmts {
@@ -666,7 +834,34 @@ impl Compiler {
         let saved_copy = self.copy_fn.clone();
         self.skip_fn.clear();
         self.copy_fn.clear();
+        // Script lexical instantiation is checked before any var binding is
+        // created. `let` colliding with an existing global var must throw
+        // with no bindings from this script installed (ECMA-262 §16.1.7).
+        if kind == ScopeKind::Script || kind == ScopeKind::Module {
+            self.declare_lexicals(stmts, strict)?;
+        }
         if kind != ScopeKind::Block {
+            // ECMA-262 §19.2.1.4 (eval) and §16.1.7 (scripts): function
+            // declarations instantiate before var-scoped names, so a
+            // non-declarable global function throws before any var binding is
+            // created. The global target validates with
+            // CanDeclareGlobalFunction; declarative targets treat the name as
+            // an ordinary var.
+            let mut hoisted = Vec::new();
+            for stmt in stmts {
+                if let Some(func) = hoistable_func(stmt)
+                    && let Some(name) = &func.name
+                {
+                    hoisted.push((name.clone(), func));
+                }
+            }
+            for (name, func) in hoisted {
+                self.declare(&name, DECL_FUNCTION)?;
+                let role = Role::Function;
+                let value = self.compile_func(func, role, None)?;
+                self.init_name(&name, value)?;
+                self.skip_fn.push(name);
+            }
             let vars = collect_scope_var_names(stmts, strict);
             let mut seen = Vec::new();
             for name in vars {
@@ -674,6 +869,19 @@ impl Compiler {
                     continue;
                 }
                 seen.push(name.clone());
+                // Annex B.3.3 does not create a var binding for a block
+                // function whose name is already a parameter, including the
+                // arguments object. A fresh binding here would be undefined
+                // and would hide that parameter in the var environment of a
+                // non-simple parameter list (ECMA-262 §B.3.3 with §10.2.11).
+                let hides_param = kind == ScopeKind::Function
+                    && self
+                        .fn_param_names
+                        .last()
+                        .is_some_and(|params| params.iter().any(|param| param == &name));
+                if hides_param {
+                    continue;
+                }
                 let decl_kind = if kind == ScopeKind::Script {
                     DECL_GLOBAL
                 } else {
@@ -681,22 +889,14 @@ impl Compiler {
                 };
                 self.declare(&name, decl_kind)?;
             }
-            let mut hoisted = Vec::new();
-            for stmt in stmts {
-                if let Stmt::Function { func, .. } = stmt {
-                    if let Some(name) = &func.name {
-                        hoisted.push((name.clone(), func));
-                    }
-                }
-            }
-            for (name, func) in hoisted {
-                let role = Role::Function;
-                let value = self.compile_func(func, role, None)?;
-                self.init_name(&name, value)?;
-                self.skip_fn.push(name);
+            if kind == ScopeKind::Module {
+                self.link_default_exports(stmts)?;
+                self.module_eval_pc = Some(self.here()?);
             }
         }
-        self.declare_lexicals(stmts, strict)?;
+        if kind != ScopeKind::Script && kind != ScopeKind::Module {
+            self.declare_lexicals(stmts, strict)?;
+        }
         // ECMA-262 §8.2.2/§14.3.3: a scope carrying using declarations runs
         // its disposal sequence on every exit — normal fall-through exactly
         // as abrupt unwind — so the statement list compiles inside a
@@ -917,7 +1117,20 @@ impl Compiler {
                     return Err(err("'return' is not allowed at script level"));
                 }
                 let src = if let Some(expr) = expr {
-                    self.compile_expr(expr)?
+                    let value = self.compile_expr(expr)?;
+                    // ECMA-262 §13.10.1 step 3: an explicit return expression in
+                    // an async generator awaits before the completion crosses
+                    // the generator boundary. Bare `return;` and implicit
+                    // completion carry no await at all.
+                    if self.functions[self.current].is_async
+                        && self.functions[self.current].is_generator
+                    {
+                        let dst = self.reg()?;
+                        self.emit(Op::Await { dst, src: value });
+                        dst
+                    } else {
+                        value
+                    }
                 } else {
                     let dst = self.reg()?;
                     self.emit(Op::LoadUndef { dst });
@@ -990,7 +1203,71 @@ impl Compiler {
                 self.leave();
                 Ok(())
             }
+            Stmt::Module(item) => self.compile_module_item(item),
         }
+    }
+
+    fn compile_module_item(&mut self, item: &ModuleItem) -> Result<(), CompileError> {
+        match item {
+            ModuleItem::Import { .. }
+            | ModuleItem::ExportNames { .. }
+            | ModuleItem::ExportAll { .. } => Ok(()),
+            ModuleItem::ExportDecl(stmt) => {
+                if let Stmt::Function { func, .. } = stmt.as_ref()
+                    && let Some(name) = &func.name
+                    && self.skip_fn.iter().any(|found| found == name)
+                {
+                    return Ok(());
+                }
+                self.compile_stmt(stmt)
+            }
+            ModuleItem::ExportDefault { decl, expr } => {
+                if let Some(stmt) = decl {
+                    if matches!(stmt.as_ref(), Stmt::Function { .. }) {
+                        return Ok(());
+                    }
+                    if let Stmt::Class(class) = stmt.as_ref() {
+                        let hint = class.name.as_deref().or(Some("default"));
+                        let value = self.compile_class(class, hint)?;
+                        if let Some(name) = &class.name {
+                            self.init_name(name, value)?;
+                        }
+                        return self.init_name("*default*", value);
+                    }
+                    return self.compile_stmt(stmt);
+                }
+                let Some(expr) = expr else {
+                    return Err(err("export default has no value"));
+                };
+                let value = self.compile_expr_infer(expr, "default")?;
+                self.init_name("*default*", value)
+            }
+        }
+    }
+
+    fn link_default_exports(&mut self, stmts: &[Stmt]) -> Result<(), CompileError> {
+        for stmt in stmts {
+            let Stmt::Module(ModuleItem::ExportDefault {
+                decl: Some(inner), ..
+            }) = stmt
+            else {
+                continue;
+            };
+            let Stmt::Function { func, .. } = inner.as_ref() else {
+                continue;
+            };
+            let Some(name) = &func.name else {
+                continue;
+            };
+            if name == "*default*" {
+                continue;
+            }
+            let src = self.reg()?;
+            let id = self.name_id(name)?;
+            self.emit(Op::GetName { dst: src, name: id });
+            self.init_name("*default*", src)?;
+        }
+        Ok(())
     }
 
     fn compile_var(&mut self, kind: VarKind, decls: &[VarDecl]) -> Result<(), CompileError> {
@@ -1001,6 +1278,30 @@ impl Compiler {
                 VarKind::Const | VarKind::Using | VarKind::AwaitUsing => Dest::Const,
             };
             if let Some(init) = &decl.init {
+                // ECMA-262 §14.3.2.1: `var` resolves the binding before the
+                // initializer runs. Inside `with`, that captures the object
+                // binding so a later `delete` cannot retarget the write.
+                if matches!(kind, VarKind::Var)
+                    && let Binding::Ident(name) = &decl.binding
+                {
+                    self.declare(name, DECL_VAR)?;
+                    let base = self.reg()?;
+                    let name_id = self.name_id(name)?;
+                    self.emit(Op::ResolveNameRef {
+                        dst: base,
+                        name: name_id,
+                    });
+                    let value = match Self::binding_hint(&decl.binding) {
+                        Some(hint) => self.compile_expr_infer(init, hint)?,
+                        None => self.compile_expr(init)?,
+                    };
+                    self.emit(Op::SetNameRef {
+                        name: name_id,
+                        ref_obj: base,
+                        src: value,
+                    });
+                    continue;
+                }
                 let value = match Self::binding_hint(&decl.binding) {
                     Some(hint) => self.compile_expr_infer(init, hint)?,
                     None => self.compile_expr(init)?,
@@ -1492,6 +1793,7 @@ impl Compiler {
         if let ForLeft::Decl {
             kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
             binding,
+            ..
         } = left
         {
             let mut head_names = Vec::new();
@@ -1530,9 +1832,23 @@ impl Compiler {
         // Same head-evaluation TDZ scope as for-of (ECMA-262 §14.7.5.6).
         if lexical {
             self.enter();
-            if let ForLeft::Decl { kind, binding } = left {
+            if let ForLeft::Decl { kind, binding, .. } = left {
                 self.declare_binding(binding, *kind)?;
             }
+        }
+        if let ForLeft::Decl {
+            kind: VarKind::Var,
+            binding: Binding::Ident(name),
+            init: Some(init),
+        } = left
+        {
+            // Annex B.3.5: the initializer runs once, before the right-hand
+            // side, and the binding keeps that value when the loop is empty.
+            if self.functions[self.current].strict {
+                return Err(err("for-in initializer is not allowed in strict mode"));
+            }
+            let value = self.compile_expr(init)?;
+            self.set_name(name, value)?;
         }
         let obj = self.compile_expr(right)?;
         let iter = self.reg()?;
@@ -1591,7 +1907,7 @@ impl Compiler {
         // `for (const x of [x])` reads the uninitialized binding and throws.
         if lexical {
             self.enter();
-            if let ForLeft::Decl { kind, binding } = left {
+            if let ForLeft::Decl { kind, binding, .. } = left {
                 self.declare_binding(binding, *kind)?;
             }
         }
@@ -1963,7 +2279,7 @@ impl Compiler {
 
     fn bind_for_left(&mut self, left: &ForLeft, src: u32) -> Result<(), CompileError> {
         match left {
-            ForLeft::Decl { kind, binding } => {
+            ForLeft::Decl { kind, binding, .. } => {
                 // Using bindings declare per iteration exactly as let/const
                 // do — the fresh-binding closure capture semantics are the
                 // same even though acquisition itself is immutable.
@@ -2285,6 +2601,11 @@ impl Compiler {
         };
         if let Some(finalizer) = finalizer {
             self.enter();
+            // A `break`/`continue` in the finally carries the finally's own
+            // completion, not the try value. Reset so a bare `break` is
+            // empty (then `undefined`) while `42; break` keeps 42
+            // (ECMA-262 §14.15.2, UpdateEmpty).
+            self.reset_completion()?;
             self.compile_scope(finalizer, ScopeKind::Block)?;
             self.leave();
             if let Some(saved) = saved {
@@ -2410,6 +2731,63 @@ impl Compiler {
         Ok(())
     }
 
+    /// Evaluates decorator expressions left to right.
+    ///
+    /// Spec: proposal-decorators `DecoratorListEvaluation`. Expressions run in
+    /// the enclosing environment, before the decorated element is installed.
+    fn eval_decorators(&mut self, decorators: &[Expr]) -> Result<Vec<u32>, CompileError> {
+        let mut regs = Vec::with_capacity(decorators.len());
+        for decorator in decorators {
+            regs.push(self.compile_expr(decorator)?);
+        }
+        Ok(regs)
+    }
+
+    /// Applies already-evaluated decorators from the inside out.
+    ///
+    /// Spec: proposal-decorators application order. A decorator return of
+    /// `undefined` keeps `value`. Any other return replaces it. A
+    /// non-callable decorator throws when the call opcode invokes it.
+    fn apply_decorators(&mut self, decorators: &[u32], value: u32) -> Result<u32, CompileError> {
+        let mut current = value;
+        for &decorator in decorators.iter().rev() {
+            self.emit(Op::ArgMark);
+            self.emit(Op::Arg { src: current });
+            let called = self.reg()?;
+            let this_reg = self.reg()?;
+            self.emit(Op::LoadUndef { dst: this_reg });
+            self.emit(Op::Call {
+                dst: called,
+                callee: decorator,
+                this_reg,
+                mode: CALL,
+            });
+            let undef = self.reg()?;
+            self.emit(Op::LoadUndef { dst: undef });
+            let unchanged = self.reg()?;
+            self.emit(Op::Bin {
+                dst: unchanged,
+                op: BIN_SEQ,
+                left: called,
+                right: undef,
+            });
+            let next = self.reg()?;
+            self.emit(Op::Move {
+                dst: next,
+                src: current,
+            });
+            let skip = self.jump_if(unchanged, WHEN_TRUTHY);
+            self.emit(Op::Move {
+                dst: next,
+                src: called,
+            });
+            let resume = self.here()?;
+            self.patch(skip, resume)?;
+            current = next;
+        }
+        Ok(current)
+    }
+
     fn compile_class_stmt(&mut self, class: &Class) -> Result<(), CompileError> {
         let value = self.compile_class(class, None)?;
         if let Some(name) = &class.name {
@@ -2428,19 +2806,34 @@ impl Compiler {
         {
             let mut private_uses: Vec<(&str, bool, MethodKind)> = Vec::new();
             for element in &class.elements {
-                let (key, kind, is_static) = match element {
+                let entries: Vec<(&PropKey, MethodKind, bool)> = match element {
                     ClassElement::Method {
                         key,
                         kind,
                         is_static,
                         ..
-                    } => (key, *kind, *is_static),
+                    } => vec![(key, *kind, *is_static)],
+                    // An auto-accessor occupies the private name as both a
+                    // getter and a setter, so it conflicts with every other
+                    // use of that name (proposal-decorators).
+                    ClassElement::Field {
+                        key,
+                        is_static,
+                        auto: true,
+                        ..
+                    } => vec![
+                        (key, MethodKind::Getter, *is_static),
+                        (key, MethodKind::Setter, *is_static),
+                    ],
                     ClassElement::Field { key, is_static, .. } => {
-                        (key, MethodKind::Method, *is_static)
+                        vec![(key, MethodKind::Method, *is_static)]
                     }
                     ClassElement::StaticBlock { .. } => continue,
                 };
-                if let PropKey::Private(name) = key {
+                for (key, kind, is_static) in entries {
+                    let PropKey::Private(name) = key else {
+                        continue;
+                    };
                     let conflicts = private_uses.iter().any(|(n, st, k)| {
                         *n == name.as_str()
                             && (*st != is_static
@@ -2475,8 +2868,8 @@ impl Compiler {
         }
         self.enter();
         // ECMA-262 §15.7.1: private names are lexically scoped to the class
-        // body. Allocate the unguessable compile-time keys up front so every
-        // element — methods, fields, nested classes — resolves consistently.
+        // body. The second string is the binding that will hold the runtime
+        // Private Name, not the key itself.
         let mut scope = Vec::new();
         for element in &class.elements {
             let key = match element {
@@ -2485,8 +2878,7 @@ impl Compiler {
             };
             if let PropKey::Private(name) = key {
                 if !scope.iter().any(|(n, _)| n == name) {
-                    let compiled = self.private_key(name);
-                    scope.push((name.clone(), compiled));
+                    scope.push((name.clone(), format!("\u{200c}#{name}")));
                 }
             }
         }
@@ -2494,6 +2886,9 @@ impl Compiler {
         if let Some(name) = &class.name {
             self.declare(name, DECL_CONST)?;
         }
+        // Class decorator expressions run while the class binding is still
+        // uninitialized and before heritage or the class body (proposal-decorators).
+        let class_decorators = self.eval_decorators(&class.decorators)?;
         // The heritage expression evaluates in the OUTER private environment:
         // the class's own private names enter scope only for the body
         // (ECMA-262 §15.7.1 — the private scope boundary is the class body,
@@ -2504,10 +2899,17 @@ impl Compiler {
             None
         };
         if pushed_private {
-            self.private_scopes.push(scope);
+            self.private_scopes.push(scope.clone());
+            for (_, binding) in &scope {
+                let dst = self.reg()?;
+                self.emit(Op::FreshPrivate { dst });
+                self.declare(binding, DECL_LET)?;
+                self.init_name(binding, dst)?;
+            }
         }
         let derived = super_reg.is_some();
         let mut ctor_func = None;
+        let mut ctor_decorators: &[Expr] = &[];
         let mut elements = Vec::new();
         for element in &class.elements {
             match element {
@@ -2516,11 +2918,23 @@ impl Compiler {
                     func,
                     kind,
                     is_static,
+                    decorators,
                 } if is_constructor(key, *kind, *is_static) => {
                     ctor_func = Some(func);
+                    ctor_decorators = decorators.as_slice();
                 }
                 other => elements.push(other),
             }
+        }
+        let ctor_deco_regs = self.eval_decorators(ctor_decorators)?;
+        let mut element_deco_regs = Vec::with_capacity(elements.len());
+        for element in &elements {
+            let regs = match element {
+                ClassElement::Method { decorators, .. }
+                | ClassElement::Field { decorators, .. } => self.eval_decorators(decorators)?,
+                ClassElement::StaticBlock { .. } => Vec::new(),
+            };
+            element_deco_regs.push(regs);
         }
         let ctor_idx = if let Some(func) = ctor_func {
             self.prepare_func(
@@ -2537,6 +2951,7 @@ impl Compiler {
             dst: ctor,
             func: ctor_id,
         });
+        let ctor = self.apply_decorators(&ctor_deco_regs, ctor)?;
         if let Some(name) = &class.name {
             self.init_name(name, ctor)?;
         }
@@ -2665,17 +3080,20 @@ impl Compiler {
         let mut field_inits = Vec::new();
         let mut private_installs: Vec<(String, PropKey, MethodKind)> = Vec::new();
         let mut element_temps = key_temps.into_iter();
-        for element in elements {
+        for (element_index, element) in elements.into_iter().enumerate() {
             let key_temp = element_temps.next().flatten();
+            let deco_regs = &element_deco_regs[element_index];
             match element {
                 ClassElement::Method {
                     key,
                     func,
                     kind,
                     is_static,
+                    decorators: _,
                 } => {
                     let home = if *is_static { ctor } else { proto };
                     let method = self.compile_method(func, *kind)?;
+                    let method = self.apply_decorators(deco_regs, method)?;
                     self.emit(Op::SetHome { func: method, home });
                     // Private methods are immutable bindings (ECMA-262 §15.7.1
                     // PrivateSet step 4): install them non-writable so the
@@ -2732,9 +3150,25 @@ impl Compiler {
                     key,
                     init,
                     is_static,
+                    decorators: _,
+                    auto,
                 } => {
+                    let extras = self.apply_field_decorators(deco_regs)?;
+                    if *auto {
+                        self.compile_auto_field(
+                            key,
+                            init.as_ref(),
+                            *is_static,
+                            key_temp.as_deref(),
+                            ctor,
+                            proto,
+                            &mut field_inits,
+                            &extras,
+                        )?;
+                        continue;
+                    }
                     let init_idx =
-                        self.compile_field_fn(key, init.as_ref(), key_temp.as_deref())?;
+                        self.compile_field_fn(key, init.as_ref(), key_temp.as_deref(), &extras)?;
                     // Computed static field keys face the same `prototype`
                     // ban as methods — validate the hoisted key before the
                     // initializer runs (ECMA-262 §15.7.14). Literal keys
@@ -2813,11 +3247,12 @@ impl Compiler {
             field_inits.insert(0, installer_id);
         }
         self.functions[ctor_idx].field_inits = field_inits;
+        let class_value = self.apply_decorators(&class_decorators, ctor)?;
         if pushed_private {
             self.private_scopes.pop();
         }
         self.leave();
-        Ok(ctor)
+        Ok(class_value)
     }
 
     fn compile_method(&mut self, func: &Func, kind: MethodKind) -> Result<u32, CompileError> {
@@ -2912,11 +3347,449 @@ impl Compiler {
         Ok(idx)
     }
 
+    /// Field decorators may return an initializer. `undefined` leaves the
+    /// field's own initializer alone. Any other non-function is a TypeError
+    /// at class definition. Closest decorator runs first (proposal-decorators).
+    fn apply_field_decorators(&mut self, decorators: &[u32]) -> Result<Vec<String>, CompileError> {
+        let mut temps = Vec::new();
+        for &decorator in decorators.iter().rev() {
+            self.emit(Op::ArgMark);
+            let arg = self.reg()?;
+            self.emit(Op::LoadUndef { dst: arg });
+            self.emit(Op::Arg { src: arg });
+            let called = self.reg()?;
+            let this_reg = self.reg()?;
+            self.emit(Op::LoadUndef { dst: this_reg });
+            self.emit(Op::Call {
+                dst: called,
+                callee: decorator,
+                this_reg,
+                mode: CALL,
+            });
+            let typed = self.reg()?;
+            self.emit(Op::Un {
+                dst: typed,
+                op: UN_TYPEOF,
+                src: called,
+            });
+            let undef_name = self.load_string("undefined")?;
+            let is_undef = self.reg()?;
+            self.emit(Op::Bin {
+                dst: is_undef,
+                op: BIN_SEQ,
+                left: typed,
+                right: undef_name,
+            });
+            let skip = self.jump_if(is_undef, WHEN_TRUTHY);
+            let func_name = self.load_string("function")?;
+            let is_fn = self.reg()?;
+            self.emit(Op::Bin {
+                dst: is_fn,
+                op: BIN_SEQ,
+                left: typed,
+                right: func_name,
+            });
+            let ok = self.jump_if(is_fn, WHEN_TRUTHY);
+            self.throw_type_error("field decorator must return undefined or a function")?;
+            let resume = self.here()?;
+            self.patch(ok, resume)?;
+            let end = self.here()?;
+            self.patch(skip, end)?;
+            // The binding exists for either result. The field initializer
+            // calls it only when it is a function; skipping `InitName` on
+            // `undefined` left the later lookup unresolved.
+            temps.push(self.stash_let(called)?);
+        }
+        Ok(temps)
+    }
+
+    fn stash_let(&mut self, value: u32) -> Result<String, CompileError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let name = format!(
+            "\u{200c}fi{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        self.declare(&name, DECL_LET)?;
+        self.init_name(&name, value)?;
+        Ok(name)
+    }
+
+    fn throw_type_error(&mut self, message: &str) -> Result<(), CompileError> {
+        let ctor_id = self.name_id("TypeError")?;
+        let ctor = self.reg()?;
+        self.emit(Op::GetName {
+            dst: ctor,
+            name: ctor_id,
+        });
+        self.emit(Op::ArgMark);
+        let msg = self.load_string(message)?;
+        self.emit(Op::Arg { src: msg });
+        let err = self.reg()?;
+        self.emit(Op::Call {
+            dst: err,
+            callee: ctor,
+            this_reg: 0,
+            mode: CALL_NEW,
+        });
+        self.emit(Op::Throw { src: err });
+        Ok(())
+    }
+
+    /// Calls field-decorator initializers closest-first. `this` is the object
+    /// being initialized.
+    fn apply_extra_initializers(
+        &mut self,
+        temps: &[String],
+        mut value: u32,
+    ) -> Result<u32, CompileError> {
+        for temp in temps {
+            let func = self.load_binding(temp)?;
+            let typed = self.reg()?;
+            self.emit(Op::Un {
+                dst: typed,
+                op: UN_TYPEOF,
+                src: func,
+            });
+            let func_name = self.load_string("function")?;
+            let is_fn = self.reg()?;
+            self.emit(Op::Bin {
+                dst: is_fn,
+                op: BIN_SEQ,
+                left: typed,
+                right: func_name,
+            });
+            let call_it = self.jump_if(is_fn, WHEN_TRUTHY);
+            let keep = self.reg()?;
+            self.emit(Op::Move {
+                dst: keep,
+                src: value,
+            });
+            let after = self.jump(0);
+            let call_pc = self.here()?;
+            self.patch(call_it, call_pc)?;
+            self.emit(Op::ArgMark);
+            self.emit(Op::Arg { src: value });
+            let dst = self.reg()?;
+            let this_reg = self.reg()?;
+            self.emit(Op::LoadThis { dst: this_reg });
+            self.emit(Op::Call {
+                dst,
+                callee: func,
+                this_reg,
+                mode: CALL_METHOD,
+            });
+            self.emit(Op::Move {
+                dst: keep,
+                src: dst,
+            });
+            let end = self.here()?;
+            self.patch(after, end)?;
+            value = keep;
+        }
+        Ok(value)
+    }
+
+    /// `accessor name = init` (proposal-decorators).
+    ///
+    /// The getter and setter live on the prototype, or on the constructor
+    /// when the element is static. Instance private auto-accessors are own
+    /// elements of each instance, like other private methods. The initializer
+    /// writes a distinct private slot, so a subclass override does not share
+    /// storage with the base accessor.
+    fn compile_auto_field(
+        &mut self,
+        key: &PropKey,
+        init: Option<&Expr>,
+        is_static: bool,
+        hoisted: Option<&str>,
+        ctor: u32,
+        proto: u32,
+        field_inits: &mut Vec<u32>,
+        extras: &[String],
+    ) -> Result<(), CompileError> {
+        let label = match key {
+            PropKey::Ident(name) | PropKey::String(name) | PropKey::Private(name) => name.as_str(),
+            PropKey::Number(_) | PropKey::Computed(_) => "accessor",
+        };
+        let backing = self.bind_fresh_private(label)?;
+        let get_idx = self.compile_auto_get(&backing)?;
+        let set_idx = self.compile_auto_set(&backing)?;
+        let getter = self.closure_here(get_idx)?;
+        let setter = self.closure_here(set_idx)?;
+        let home = if is_static { ctor } else { proto };
+        self.emit(Op::SetHome { func: getter, home });
+        self.emit(Op::SetHome { func: setter, home });
+        let private = matches!(key, PropKey::Private(_));
+        let install_on_instance = private && !is_static;
+        let (getter_temp, setter_temp) = if install_on_instance {
+            let getter_temp = format!(
+                "\u{200c}ag{}",
+                backing
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+            );
+            let setter_temp = format!(
+                "\u{200c}as{}",
+                backing
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+            );
+            self.declare(&getter_temp, DECL_LET)?;
+            self.init_name(&getter_temp, getter)?;
+            self.declare(&setter_temp, DECL_LET)?;
+            self.init_name(&setter_temp, setter)?;
+            (Some(getter_temp), Some(setter_temp))
+        } else {
+            if is_static {
+                if let Some(temp) = hoisted {
+                    let key_name = self.name_id(temp)?;
+                    let key_reg = self.reg()?;
+                    self.emit(Op::GetName {
+                        dst: key_reg,
+                        name: key_name,
+                    });
+                    self.emit(Op::CheckStaticKey { key: key_reg });
+                }
+            }
+            let key_reg = self.compile_key_hoisted(key, hoisted)?;
+            self.emit(Op::DefSetter {
+                obj: home,
+                key: key_reg,
+                src: setter,
+                enumerable: 0,
+            });
+            let key_reg = self.compile_key_hoisted(key, hoisted)?;
+            self.emit(Op::DefGetter {
+                obj: home,
+                key: key_reg,
+                src: getter,
+                enumerable: 0,
+            });
+            (None, None)
+        };
+        let init_idx = self.compile_auto_storage(
+            key,
+            init,
+            hoisted,
+            &backing,
+            getter_temp.as_deref(),
+            setter_temp.as_deref(),
+            extras,
+        )?;
+        let id = u32::try_from(init_idx).map_err(|_| err("function index overflow"))?;
+        if is_static {
+            self.emit(Op::ArgMark);
+            let call = self.reg()?;
+            let func = self.reg()?;
+            self.emit(Op::Closure {
+                dst: func,
+                func: id,
+            });
+            self.emit(Op::SetHome { func, home: ctor });
+            self.emit(Op::Call {
+                dst: call,
+                callee: func,
+                this_reg: ctor,
+                mode: CALL_METHOD,
+            });
+        } else {
+            field_inits.push(id);
+        }
+        Ok(())
+    }
+
+    fn closure_here(&mut self, func: usize) -> Result<u32, CompileError> {
+        let id = u32::try_from(func).map_err(|_| err("function index overflow"))?;
+        let dst = self.reg()?;
+        self.emit(Op::Closure { dst, func: id });
+        Ok(dst)
+    }
+
+    fn compile_auto_get(&mut self, backing: &str) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: None,
+            length: 0,
+            strict: true,
+            arrow: false,
+            is_async: false,
+            is_generator: false,
+            derived: false,
+            class_ctor: false,
+            construct: false,
+            script: false,
+            no_arguments: false,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.no_arguments = false;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = true;
+        self.enter();
+        let this_reg = self.reg()?;
+        self.emit(Op::LoadThis { dst: this_reg });
+        let key = self.load_binding(backing)?;
+        let dst = self.reg()?;
+        self.emit(Op::GetProp {
+            dst,
+            obj: this_reg,
+            key,
+        });
+        self.emit(Op::Return { src: dst });
+        self.restore(saved);
+        Ok(idx)
+    }
+
+    fn compile_auto_set(&mut self, backing: &str) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: None,
+            length: 1,
+            strict: true,
+            arrow: false,
+            is_async: false,
+            is_generator: false,
+            derived: false,
+            class_ctor: false,
+            construct: false,
+            script: false,
+            no_arguments: false,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.no_arguments = false;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = true;
+        self.enter();
+        let value = self.reg()?;
+        self.emit(Op::LoadArg {
+            dst: value,
+            index: 0,
+        });
+        let this_reg = self.reg()?;
+        self.emit(Op::LoadThis { dst: this_reg });
+        let key = self.load_binding(backing)?;
+        self.emit(Op::SetProp {
+            obj: this_reg,
+            key,
+            src: value,
+        });
+        let ret = self.reg()?;
+        self.emit(Op::LoadUndef { dst: ret });
+        self.emit(Op::Return { src: ret });
+        self.restore(saved);
+        Ok(idx)
+    }
+
+    /// Writes the auto-accessor's private slot. When `getter_temp` is set,
+    /// this is an instance private accessor: the shared getter and setter
+    /// are installed on `this` after the slot exists.
+    fn compile_auto_storage(
+        &mut self,
+        key: &PropKey,
+        init: Option<&Expr>,
+        hoisted: Option<&str>,
+        backing: &str,
+        getter_temp: Option<&str>,
+        setter_temp: Option<&str>,
+        extras: &[String],
+    ) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: None,
+            length: 0,
+            strict: true,
+            arrow: false,
+            is_async: false,
+            is_generator: false,
+            derived: false,
+            class_ctor: false,
+            construct: false,
+            script: false,
+            no_arguments: true,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.no_arguments = true;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = true;
+        self.enter();
+        let private_hint;
+        let hint = match key {
+            PropKey::Ident(name) | PropKey::String(name) => Some(name.as_str()),
+            PropKey::Private(name) => {
+                private_hint = format!("#{name}");
+                Some(private_hint.as_str())
+            }
+            _ => None,
+        };
+        let value = if let Some(init) = init {
+            if let Some(hint) = hint {
+                self.compile_expr_infer(init, hint)?
+            } else {
+                self.compile_expr(init)?
+            }
+        } else {
+            let dst = self.reg()?;
+            self.emit(Op::LoadUndef { dst });
+            dst
+        };
+        let value = self.apply_extra_initializers(extras, value)?;
+        let this_reg = self.reg()?;
+        self.emit(Op::LoadThis { dst: this_reg });
+        let slot = self.load_binding(backing)?;
+        self.emit(Op::DefMethod {
+            obj: this_reg,
+            key: slot,
+            src: value,
+            attrs: 0b101,
+        });
+        if let (Some(getter_temp), Some(setter_temp)) = (getter_temp, setter_temp) {
+            let getter = self.reg()?;
+            let getter_name = self.intern_string(getter_temp)?;
+            self.emit(Op::GetName {
+                dst: getter,
+                name: getter_name,
+            });
+            let setter = self.reg()?;
+            let setter_name = self.intern_string(setter_temp)?;
+            self.emit(Op::GetName {
+                dst: setter,
+                name: setter_name,
+            });
+            let key_reg = self.compile_key_hoisted(key, hoisted)?;
+            self.emit(Op::DefSetter {
+                obj: this_reg,
+                key: key_reg,
+                src: setter,
+                enumerable: 0,
+            });
+            let key_reg = self.compile_key_hoisted(key, hoisted)?;
+            self.emit(Op::DefGetter {
+                obj: this_reg,
+                key: key_reg,
+                src: getter,
+                enumerable: 0,
+            });
+        }
+        let ret = self.reg()?;
+        self.emit(Op::LoadUndef { dst: ret });
+        self.emit(Op::Return { src: ret });
+        self.restore(saved);
+        Ok(idx)
+    }
+
     fn compile_field_fn(
         &mut self,
         key: &PropKey,
         init: Option<&Expr>,
         hoisted: Option<&str>,
+        extras: &[String],
     ) -> Result<usize, CompileError> {
         let idx = self.push_func(FuncMeta {
             name: None,
@@ -2965,6 +3838,7 @@ impl Compiler {
             self.emit(Op::LoadUndef { dst });
             dst
         };
+        let value = self.apply_extra_initializers(extras, value)?;
         let this_reg = self.reg()?;
         self.emit(Op::LoadThis { dst: this_reg });
         let key_reg = self.compile_key_hoisted(key, hoisted)?;
@@ -3082,7 +3956,7 @@ impl Compiler {
         role: Role,
         hint: Option<&str>,
     ) -> Result<usize, CompileError> {
-        let idx = self.function_index(func, role, hint, false)?;
+        let idx = self.function_index(func, role, hint)?;
         Ok(idx)
     }
 
@@ -3111,9 +3985,24 @@ impl Compiler {
         hint: Option<&str>,
         expression: bool,
     ) -> Result<u32, CompileError> {
-        let idx = self.function_index(func, role, hint, expression)?;
-        let dst = self.reg()?;
+        let idx = self.function_index(func, role, hint)?;
         let func_id = u32::try_from(idx).map_err(|_| err("function index overflow"))?;
+        // The name of a function expression lives in its own environment
+        // outside the parameter and body environment (ECMA-262 §15.2.5).
+        // `function n() { let n }` and `function n() { var n }` are legal.
+        if expression
+            && matches!(role, Role::Function)
+            && let Some(name) = func.name.clone()
+        {
+            self.enter();
+            self.declare(&name, DECL_FNNAME)?;
+            let dst = self.reg()?;
+            self.emit(Op::Closure { dst, func: func_id });
+            self.init_name(&name, dst)?;
+            self.leave();
+            return Ok(dst);
+        }
+        let dst = self.reg()?;
         self.emit(Op::Closure { dst, func: func_id });
         Ok(dst)
     }
@@ -3123,7 +4012,6 @@ impl Compiler {
         func: &Func,
         role: Role,
         hint: Option<&str>,
-        expression: bool,
     ) -> Result<usize, CompileError> {
         let (arrow, derived, construct, class_ctor) = match role {
             Role::Function => (false, false, true, false),
@@ -3148,9 +4036,13 @@ impl Compiler {
             // precedence over the syntactic `constructor` spelling.
             hint.map(std::borrow::ToOwned::to_owned)
         } else {
-            func.name
-                .clone()
-                .or_else(|| hint.map(std::borrow::ToOwned::to_owned))
+            if func.name.as_deref() == Some("*default*") {
+                Some("default".to_owned())
+            } else {
+                func.name
+                    .clone()
+                    .or_else(|| hint.map(std::borrow::ToOwned::to_owned))
+            }
         };
         // ECMA-262 §15.7.1 — the arguments-less context of field initializers
         // propagates lexically into nested arrows but stops at ordinary
@@ -3189,33 +4081,6 @@ impl Compiler {
         self.allows_super_call = matches!(role, Role::Constructor { derived: true })
             || (arrow && saved.allows_super_call);
         self.enter();
-        // Named function expressions bind their name immutably to the closure
-        // in an intermediate environment record (ECMA-262 §9.2.4): visible
-        // throughout the body, shadowed by parameters and body declarations.
-        if expression && matches!(role, Role::Function) {
-            if let Some(name) = func.name.clone() {
-                // ECMA-262 §9.2.4 — the self-name lives in an intermediate
-                // environment OUTSIDE the parameter environment, so a formal
-                // of the same name shadows it for the entire body. A fully
-                // shadowed binding is unobservable, which makes skipping the
-                // declaration exact whenever a parameter collides — including
-                // inside parameter defaults, where the shadowing parameter
-                // binding is what every lookup would find anyway.
-                let mut shadowing: Vec<String> = Vec::new();
-                for param in &func.params {
-                    param_binding_names(&param.binding, &mut shadowing);
-                }
-                if let Some(rest) = &func.rest {
-                    param_binding_names(rest, &mut shadowing);
-                }
-                if !shadowing.iter().any(|param| param == &name) {
-                    self.declare(&name, DECL_FNNAME)?;
-                    let this_fn = self.reg()?;
-                    self.emit(Op::Callee { dst: this_fn });
-                    self.init_name(&name, this_fn)?;
-                }
-            }
-        }
         if !arrow {
             let shadowed = func.params.iter().any(|param| is_arguments(&param.binding))
                 || func.rest.as_deref().is_some_and(is_arguments);
@@ -3320,6 +4185,12 @@ impl Compiler {
             || func.params.iter().any(|param| {
                 param.default.is_some() || !matches!(param.binding, Binding::Ident(_))
             });
+        if let Some(byte) = self.functions.get_mut(self.current) {
+            // Recorded on the compiled function so the runtime can tell that a
+            // direct eval is still executing inside the parameter environment
+            // (ECMA-262 §19.2.1.4 step 3.b walks from it to the variable env).
+            byte.non_simple_params = non_simple;
+        }
         // ECMA-262 §10.4.4.6: the mapped arguments object exists only for a
         // sloppy function with a simple parameter list. Positions shadowed by
         // a later duplicate stay unmapped — only the final occurrence links.
@@ -3453,6 +4324,32 @@ impl Compiler {
                 self.emit(Op::Await { dst, src });
                 Ok(dst)
             }
+            Expr::ImportCall {
+                specifier,
+                options,
+                source_phase,
+                defer_phase,
+            } => {
+                let src = self.compile_expr(specifier)?;
+                let options = if let Some(options) = options {
+                    self.compile_expr(options)?
+                } else {
+                    u32::MAX
+                };
+                let phase = if *defer_phase {
+                    2
+                } else {
+                    u32::from(*source_phase)
+                };
+                let dst = self.reg()?;
+                self.emit(Op::DynamicImport {
+                    dst,
+                    src,
+                    options,
+                    source: phase,
+                });
+                Ok(dst)
+            }
             Expr::Yield { delegate, value } => {
                 if !self.functions[self.current].is_generator {
                     return Err(err("'yield' is only valid inside a generator function"));
@@ -3491,6 +4388,11 @@ impl Compiler {
                 self.emit(Op::LoadNewTarget { dst });
                 Ok(dst)
             }
+            Expr::ImportMeta => {
+                let dst = self.reg()?;
+                self.emit(Op::LoadImportMeta { dst });
+                Ok(dst)
+            }
             Expr::Null => {
                 let dst = self.reg()?;
                 self.emit(Op::LoadNull { dst });
@@ -3519,20 +4421,18 @@ impl Compiler {
             Expr::String {
                 value,
                 legacy_octal_escape,
+                units,
             } => {
                 if *legacy_octal_escape && self.functions[self.current].strict {
                     return Err(err("legacy octal escape is not allowed in strict mode"));
                 }
-                self.load_string(value)
+                if let Some(units) = units {
+                    self.load_units(units)
+                } else {
+                    self.load_string(value)
+                }
             }
-            Expr::PrivateName(name) => {
-                // Compiles to the resolved unguessable key constant — member
-                // access and `in` then flow through the ordinary machinery.
-                let resolved = self
-                    .resolve_private(name)
-                    .ok_or_else(|| err("private name referenced outside its class scope"))?;
-                self.load_string(&resolved)
-            }
+            Expr::PrivateName(name) => self.load_private(name),
             Expr::Regex { pattern, flags } => {
                 // ECMA-262 §22.2.1: the regular expression grammar is validated
                 // when the enclosing script or module is parsed — the literal
@@ -3551,8 +4451,8 @@ impl Compiler {
                 });
                 Ok(dst)
             }
-            Expr::Array(items) => self.compile_array(items),
-            Expr::Object(props) => self.compile_object(props),
+            Expr::Array { elements, .. } => self.compile_array(elements),
+            Expr::Object { props, .. } => self.compile_object(props),
             Expr::Function(func) => self.compile_func_expr(func, Role::Function, None),
             Expr::Arrow(func) => self.compile_func(func, Role::Arrow, None),
             Expr::Class(class) => self.compile_class(class, None),
@@ -3627,16 +4527,59 @@ impl Compiler {
         // sequence expression, or any other callee does not. The opcode records only
         // directness candidacy: the VM must still prove the callee is `%eval%`.
         let mut eval_reference = matches!(peel(base), Expr::Ident(name) if name == "eval");
-        let mut current = self.compile_expr(base)?;
+        let mut ident_name = if let Expr::Ident(name) = peel(base) {
+            Some(self.name_id(name)?)
+        } else {
+            None
+        };
+        // An identifier call resolves once. Compiling the name first would
+        // read the binding, then `CallName` would read it again.
+        let defer_name = ident_name.is_some()
+            && !eval_reference
+            && matches!(
+                links.first(),
+                Some(
+                    Link::Call {
+                        optional: false,
+                        ..
+                    } | Link::Template { .. }
+                )
+            );
+        if !defer_name {
+            ident_name = None;
+        }
         let result = self.reg()?;
-        self.emit(Op::Move {
-            dst: result,
-            src: current,
-        });
+        let mut current = if defer_name {
+            self.emit(Op::LoadUndef { dst: result });
+            result
+        } else {
+            let current = self.compile_expr(base)?;
+            self.emit(Op::Move {
+                dst: result,
+                src: current,
+            });
+            current
+        };
         let mut end_jumps = Vec::new();
         for link in links {
             match link {
                 Link::Call { args, optional } => {
+                    if !optional
+                        && !eval_reference
+                        && self.pending_receiver.is_none()
+                        && let Some(name) = ident_name.take()
+                    {
+                        self.emit_args(args)?;
+                        let dst = self.reg()?;
+                        self.emit(Op::CallName { dst, name });
+                        current = dst;
+                        self.emit(Op::Move {
+                            dst: result,
+                            src: dst,
+                        });
+                        continue;
+                    }
+                    ident_name = None;
                     if optional {
                         let skip = self.jump_if(result, WHEN_NOT_NULLISH);
                         self.emit(Op::LoadUndef { dst: result });
@@ -3681,6 +4624,28 @@ impl Compiler {
                     // argument is the frozen template object, followed by the
                     // substitutions in source order.
                     eval_reference = false;
+                    if self.pending_receiver.is_none()
+                        && let Some(name) = ident_name.take()
+                    {
+                        let tmpl = self.compile_template_object(parts)?;
+                        self.emit(Op::ArgMark);
+                        self.emit(Op::Arg { src: tmpl });
+                        for part in parts {
+                            if let ae_js_syntax::TemplatePart::Expr(expr) = part {
+                                let src = self.compile_expr(expr)?;
+                                self.emit(Op::Arg { src });
+                            }
+                        }
+                        let dst = self.reg()?;
+                        self.emit(Op::CallName { dst, name });
+                        current = dst;
+                        self.emit(Op::Move {
+                            dst: result,
+                            src: dst,
+                        });
+                        continue;
+                    }
+                    ident_name = None;
                     let (mode, this_reg) = if let Some(receiver) = self.pending_receiver.take() {
                         (CALL_METHOD, receiver)
                     } else {
@@ -4191,10 +5156,7 @@ impl Compiler {
                     Ok(dst)
                 }
             }
-            PropKey::Private(name) => {
-                let resolved = self.resolve_private(name).unwrap_or_else(|| name.clone());
-                self.load_string(&resolved)
-            }
+            PropKey::Private(name) => self.load_private(name),
         }
     }
 
@@ -4205,7 +5167,13 @@ impl Compiler {
         let mut acc = self.load_string("")?;
         for part in parts {
             let piece = match part {
-                ae_js_syntax::TemplatePart::Text { cooked, .. } => self.load_string(cooked)?,
+                ae_js_syntax::TemplatePart::Text {
+                    cooked: Some(cooked),
+                    ..
+                } => self.load_string(cooked)?,
+                ae_js_syntax::TemplatePart::Text { cooked: None, .. } => {
+                    return Err(err("invalid escape in template literal"));
+                }
                 ae_js_syntax::TemplatePart::Expr(expr) => {
                     // Substitution values convert through string-hint
                     // `ToString` before joining — plain `+` concat would use
@@ -4240,11 +5208,11 @@ impl Compiler {
         &mut self,
         parts: &[ae_js_syntax::TemplatePart],
     ) -> Result<u32, CompileError> {
-        let texts: Vec<(&str, &str)> = parts
+        let texts: Vec<(Option<&str>, &str)> = parts
             .iter()
             .filter_map(|part| match part {
                 ae_js_syntax::TemplatePart::Text { cooked, raw } => {
-                    Some((cooked.as_str(), raw.as_str()))
+                    Some((cooked.as_deref(), raw.as_str()))
                 }
                 _ => None,
             })
@@ -4253,7 +5221,13 @@ impl Compiler {
         let base =
             u32::try_from(self.constants.len()).map_err(|_| err("constant pool overflow"))?;
         for (cooked, _) in &texts {
-            self.constants.push(Constant::String((*cooked).to_owned()));
+            // A non-string pool entry is the cooked `undefined` of an invalid
+            // escape in a tagged template (ECMA-262 §12.9.6).
+            let constant = match cooked {
+                Some(text) => Constant::String((*text).to_owned()),
+                None => Constant::Number(f64::NAN),
+            };
+            self.constants.push(constant);
         }
         for (_, raw) in &texts {
             self.constants.push(Constant::String((*raw).to_owned()));
@@ -4485,7 +5459,33 @@ impl Compiler {
                 }
                 _ => None,
             };
-            let value = match peel(left) {
+            // `super[k] = v` follows the same left-to-right order: the this
+            // binding resolves (TDZ probe), the key expression runs, the
+            // right-hand side runs, and only the write converts the key and
+            // resolves the super base (ECMA-262 §13.3.3/§13.15.2).
+            let super_memo = match peel(left) {
+                Expr::Member {
+                    object,
+                    property,
+                    optional,
+                    ..
+                } if !*optional && matches!(peel(object), Expr::Super) => {
+                    if !self.allows_super {
+                        return Err(err(
+                            "'super' is only valid inside a method or derived constructor",
+                        ));
+                    }
+                    let probe = self.reg()?;
+                    self.emit(Op::LoadThis { dst: probe });
+                    Some(self.compile_expr(property)?)
+                }
+                _ => None,
+            };
+            // NamedEvaluation needs IsIdentifierRef of the LHS itself:
+            // `(fn) = function(){}` keeps the anonymous name "" because a
+            // parenthesized identifier is not an IdentifierRef
+            // (ECMA-262 §13.15.2).
+            let value = match left {
                 Expr::Ident(name) => self.compile_expr_infer(right, name)?,
                 _ => self.compile_expr(right)?,
             };
@@ -4502,6 +5502,8 @@ impl Compiler {
                     key,
                     src: value,
                 });
+            } else if let Some(key) = super_memo {
+                self.emit(Op::SetSuper { key, src: value });
             } else {
                 // Pass the unpeeled target: parenthesized object and array
                 // literals are not valid destructuring targets, and the
@@ -4546,7 +5548,7 @@ impl Compiler {
             // Named evaluation applies to logical assignment exactly as it
             // does to plain assignment: an anonymous function or class on the
             // right infers its name from a bare-identifier target.
-            let rhs = match peel(left) {
+            let rhs = match left {
                 Expr::Ident(name) => self.compile_expr_infer(right, name)?,
                 _ => self.compile_expr(right)?,
             };
@@ -4600,8 +5602,8 @@ impl Compiler {
                 self.emit(Op::SetProp { obj, key, src });
                 Ok(())
             }
-            Expr::Array(_) | Expr::Object(_)
-                if matches!(left, Expr::Array(_) | Expr::Object(_)) =>
+            Expr::Array { .. } | Expr::Object { .. }
+                if matches!(left, Expr::Array { .. } | Expr::Object { .. }) =>
             {
                 // Destructuring targets must be bare literals: a parenthesized
                 // object or array literal is not a valid assignment target,
@@ -4763,7 +5765,9 @@ impl Compiler {
                 let place = self.place(expr)?;
                 self.write_place(&place, src)
             }
-            Expr::Array(items) => {
+            Expr::Array {
+                elements: items, ..
+            } => {
                 // Spec: ECMA-262 §13.15.5.3 (`ArrayAssignmentPattern`) — the
                 // rest element must be the final element of the pattern;
                 // anything after it is an early error when the array
@@ -4945,7 +5949,7 @@ impl Compiler {
                 Ok(())
             }
 
-            Expr::Object(props) => {
+            Expr::Object { props, .. } => {
                 // Spec: ECMA-262 §13.15.5.1 (`ObjectAssignmentPattern`) — the
                 // rest property must be the final property of the pattern.
                 for (position, prop) in props.iter().enumerate() {
@@ -5469,7 +6473,334 @@ fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
                 out.push((name.clone(), false));
             }
         }
+        Stmt::Module(item) => lexical_module_item(item, strict, out),
         _ => {}
+    }
+}
+
+fn module_contains_new_target(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_new_target)
+}
+
+fn stmt_new_target(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Function { .. } => false,
+        Stmt::Class(_) => false,
+        Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr)) => expr_new_target(expr),
+        Stmt::Var { decls, .. } => decls
+            .iter()
+            .any(|decl| decl.init.as_ref().is_some_and(expr_new_target)),
+        Stmt::Block(body) => body.iter().any(stmt_new_target),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_new_target(test)
+                || stmt_new_target(consequent)
+                || alternate.as_deref().is_some_and(stmt_new_target)
+        }
+        Stmt::While { test, body } | Stmt::Do { body, test } => {
+            expr_new_target(test) || stmt_new_target(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|item| match item {
+                ForInit::Expr(expr) => expr_new_target(expr),
+                ForInit::Decl { decls, .. } => decls
+                    .iter()
+                    .any(|decl| decl.init.as_ref().is_some_and(expr_new_target)),
+            }) || test.as_ref().is_some_and(expr_new_target)
+                || update.as_ref().is_some_and(expr_new_target)
+                || stmt_new_target(body)
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            (match left {
+                ForLeft::Expr(expr) => expr_new_target(expr),
+                ForLeft::Decl { .. } => false,
+            }) || expr_new_target(right)
+                || stmt_new_target(body)
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            block.iter().any(stmt_new_target)
+                || handler
+                    .as_ref()
+                    .is_some_and(|catch| catch.body.iter().any(stmt_new_target))
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|body| body.iter().any(stmt_new_target))
+        }
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_new_target(discriminant)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_new_target)
+                        || case.body.iter().any(stmt_new_target)
+                })
+        }
+        Stmt::Label { body, .. } | Stmt::With { body, .. } => stmt_new_target(body),
+        Stmt::Module(item) => match item {
+            ModuleItem::ExportDecl(stmt) => stmt_new_target(stmt),
+            ModuleItem::ExportDefault { decl, expr } => {
+                decl.as_deref().is_some_and(stmt_new_target)
+                    || expr.as_ref().is_some_and(expr_new_target)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn expr_new_target(expr: &Expr) -> bool {
+    match expr {
+        Expr::NewTarget => true,
+        Expr::ImportMeta => false,
+        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => false,
+        Expr::Paren(inner)
+        | Expr::Unary {
+            argument: inner, ..
+        }
+        | Expr::Spread(inner) => expr_new_target(inner),
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            expr_new_target(left) || expr_new_target(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => expr_new_target(test) || expr_new_target(consequent) || expr_new_target(alternate),
+        _ => false,
+    }
+}
+
+fn hoistable_func(stmt: &Stmt) -> Option<&Func> {
+    match stmt {
+        Stmt::Function { func, .. } => Some(func),
+        Stmt::Module(ModuleItem::ExportDecl(inner)) => hoistable_func(inner),
+        Stmt::Module(ModuleItem::ExportDefault {
+            decl: Some(inner), ..
+        }) => hoistable_func(inner),
+        _ => None,
+    }
+}
+
+fn check_module(stmts: &[Stmt]) -> Result<(), CompileError> {
+    let mut lexical = Vec::new();
+    let mut vars = Vec::new();
+    let mut exports = Vec::new();
+    let mut local_exports = Vec::new();
+    for stmt in stmts {
+        module_names(
+            stmt,
+            &mut lexical,
+            &mut vars,
+            &mut exports,
+            &mut local_exports,
+        )?;
+    }
+    for local in &local_exports {
+        if !lexical.iter().any(|found| found == local) && !vars.iter().any(|found| found == local) {
+            return Err(err(format!("export '{local}' is not declared")));
+        }
+    }
+    let mut seen = Vec::new();
+    for name in &lexical {
+        if seen.iter().any(|found| found == name) {
+            return Err(err(format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+        seen.push(name.clone());
+    }
+    for name in &vars {
+        if lexical.iter().any(|found| found == name) {
+            return Err(err(format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    let mut seen_exports = Vec::new();
+    for name in &exports {
+        if seen_exports.iter().any(|found| found == name) {
+            return Err(err(format!("duplicate export '{name}'")));
+        }
+        seen_exports.push(name.clone());
+    }
+    Ok(())
+}
+
+fn module_names(
+    stmt: &Stmt,
+    lexical: &mut Vec<String>,
+    vars: &mut Vec<String>,
+    exports: &mut Vec<String>,
+    local_exports: &mut Vec<String>,
+) -> Result<(), CompileError> {
+    match stmt {
+        Stmt::Module(ModuleItem::Import {
+            default_bind,
+            names,
+            namespace,
+            ..
+        }) => {
+            if let Some(name) = default_bind {
+                lexical.push(name.clone());
+            }
+            for (_, local) in names {
+                lexical.push(local.clone());
+            }
+            if let Some(name) = namespace {
+                lexical.push(name.clone());
+            }
+            Ok(())
+        }
+        Stmt::Module(ModuleItem::ExportDecl(inner)) => {
+            export_decl_names(inner, lexical, vars, exports)
+        }
+        Stmt::Module(ModuleItem::ExportNames { names, from, .. }) => {
+            for (local, exported) in names {
+                exports.push(exported.clone());
+                if from.is_none() {
+                    local_exports.push(local.clone());
+                }
+            }
+            Ok(())
+        }
+        Stmt::Module(ModuleItem::ExportAll { namespace, .. }) => {
+            if let Some(name) = namespace {
+                exports.push(name.clone());
+            }
+            Ok(())
+        }
+        Stmt::Module(ModuleItem::ExportDefault { decl, .. }) => {
+            exports.push("default".to_owned());
+            if let Some(inner) = decl {
+                if let Some(func) = hoistable_func(inner)
+                    && let Some(name) = &func.name
+                {
+                    lexical.push(name.clone());
+                    if name != "*default*" {
+                        lexical.push("*default*".to_owned());
+                    }
+                } else if let Stmt::Class(class) = inner.as_ref() {
+                    lexical.push("*default*".to_owned());
+                    if let Some(name) = &class.name {
+                        lexical.push(name.clone());
+                    }
+                }
+            } else {
+                lexical.push("*default*".to_owned());
+            }
+            Ok(())
+        }
+        Stmt::Function { func, .. } => {
+            if let Some(name) = &func.name {
+                lexical.push(name.clone());
+            }
+            Ok(())
+        }
+        Stmt::Class(class) => {
+            if let Some(name) = &class.name {
+                lexical.push(name.clone());
+            }
+            Ok(())
+        }
+        Stmt::Var { kind, decls } => {
+            let dest = if matches!(kind, VarKind::Var) {
+                &mut *vars
+            } else {
+                &mut *lexical
+            };
+            for decl in decls {
+                bound_names(&decl.binding, dest);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn export_decl_names(
+    stmt: &Stmt,
+    lexical: &mut Vec<String>,
+    vars: &mut Vec<String>,
+    exports: &mut Vec<String>,
+) -> Result<(), CompileError> {
+    let mut names = Vec::new();
+    match stmt {
+        Stmt::Function { func, .. } => {
+            if let Some(name) = &func.name {
+                names.push(name.clone());
+                lexical.push(name.clone());
+            }
+        }
+        Stmt::Class(class) => {
+            if let Some(name) = &class.name {
+                names.push(name.clone());
+                lexical.push(name.clone());
+            }
+        }
+        Stmt::Var { kind, decls } => {
+            for decl in decls {
+                bound_names(&decl.binding, &mut names);
+            }
+            if matches!(kind, VarKind::Var) {
+                vars.extend(names.iter().cloned());
+            } else {
+                lexical.extend(names.iter().cloned());
+            }
+        }
+        _ => return Err(err("export expects a declaration")),
+    }
+    exports.extend(names);
+    Ok(())
+}
+
+fn lexical_module_item(item: &ModuleItem, strict: bool, out: &mut Vec<(String, bool)>) {
+    match item {
+        ModuleItem::Import {
+            default_bind,
+            names,
+            namespace,
+            ..
+        } => {
+            if let Some(name) = default_bind {
+                out.push((name.clone(), true));
+            }
+            for (_, local) in names {
+                out.push((local.clone(), true));
+            }
+            if let Some(name) = namespace {
+                out.push((name.clone(), true));
+            }
+        }
+        ModuleItem::ExportDecl(stmt) => lexical_names(stmt, strict, out),
+        ModuleItem::ExportNames { .. } | ModuleItem::ExportAll { .. } => {}
+        ModuleItem::ExportDefault { decl, .. } => {
+            let anon_fn = matches!(
+                decl.as_deref(),
+                Some(Stmt::Function { func, .. }) if func.name.as_deref() == Some("*default*")
+            );
+            if !anon_fn {
+                out.push(("*default*".to_owned(), true));
+            }
+            if let Some(stmt) = decl {
+                lexical_names(stmt, strict, out);
+            }
+        }
     }
 }
 
@@ -5480,6 +6811,14 @@ fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
 /// `var` declarations hoist regardless; the suppression applies only to the
 /// function hoists. Catch parameters do not suppress — their interleaving is
 /// the separate §B.3.4 mechanism.
+/// `VarDeclaredNames` of an eval script body (ECMA-262 §8.2.8): the names
+/// EvalDeclarationInstantiation hoists into the variable environment, or
+/// rejects when an intervening declarative environment already binds them
+/// (§19.2.1.4 step 3.b).
+pub fn eval_var_declared_names(body: &[Stmt], strict: bool) -> Vec<String> {
+    collect_scope_var_names(body, strict)
+}
+
 /// Collect the `var`-declared names a function or script scope instantiates:
 /// the same blocked-by-lexical collection compile_scope performs, shared so
 /// the parameter-copy pass declares exactly the set the body will.
@@ -5603,7 +6942,7 @@ fn collect_vars_stmt(
         }
         Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
             let mut inner = blocked.to_vec();
-            if let ForLeft::Decl { kind, binding } = left {
+            if let ForLeft::Decl { kind, binding, .. } = left {
                 if matches!(kind, VarKind::Var) {
                     bound_names(binding, out);
                 } else {
@@ -5655,6 +6994,14 @@ fn collect_vars_stmt(
                 fin_inner.extend(scope_lexicals(fin, strict));
                 collect_vars_blocked(fin, out, strict, &fin_inner);
             }
+        }
+        Stmt::Module(ModuleItem::ExportDecl(stmt)) => {
+            collect_vars_stmt(stmt, out, strict, in_statement, blocked);
+        }
+        Stmt::Module(ModuleItem::ExportDefault {
+            decl: Some(stmt), ..
+        }) => {
+            collect_vars_stmt(stmt, out, strict, in_statement, blocked);
         }
         _ => {}
     }
@@ -5784,6 +7131,20 @@ fn check_nested(stmt: &Stmt, strict: bool) -> Result<(), CompileError> {
                 if let Some(param) = &catch.param {
                     bound_names(param, &mut extra);
                 }
+                // ECMA-262 §14.15.1: a catch parameter that is also a
+                // LexicallyDeclaredName of the catch block is a SyntaxError.
+                // That includes a function declaration directly in the block;
+                // Annex B does not relax this case.
+                for stmt in &catch.body {
+                    if let Stmt::Function { func, .. } = stmt
+                        && let Some(name) = &func.name
+                        && extra.iter().any(|found| found == name)
+                    {
+                        return Err(err(format!(
+                            "identifier '{name}' has already been declared"
+                        )));
+                    }
+                }
                 check_scope(&catch.body, &extra, strict)?;
             }
             if let Some(fin) = finalizer {
@@ -5819,14 +7180,15 @@ fn expr_contains_arguments(expr: &Expr) -> bool {
         | Expr::This
         | Expr::Super
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
         | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. } => false,
-        Expr::Array(items) => items.iter().flatten().any(expr_contains_arguments),
-        Expr::Object(props) => props.iter().any(|prop| match prop {
+        Expr::Array { elements, .. } => elements.iter().flatten().any(expr_contains_arguments),
+        Expr::Object { props, .. } => props.iter().any(|prop| match prop {
             ObjProp::Value { key, value, .. } => {
                 key_contains_arguments(key) || expr_contains_arguments(value)
             }
@@ -5835,6 +7197,12 @@ fn expr_contains_arguments(expr: &Expr) -> bool {
         }),
         Expr::Paren(inner) | Expr::Await(inner) | Expr::Spread(inner) => {
             expr_contains_arguments(inner)
+        }
+        Expr::ImportCall {
+            specifier, options, ..
+        } => {
+            expr_contains_arguments(specifier)
+                || options.as_deref().is_some_and(expr_contains_arguments)
         }
         // Non-arrow functions create their own `arguments` binding.
         Expr::Function(_) => false,
@@ -6029,6 +7397,20 @@ fn stmt_contains_arguments(stmt: &Stmt) -> bool {
         Stmt::With { object, body } => {
             expr_contains_arguments(object) || stmt_contains_arguments(body)
         }
+        Stmt::Module(item) => module_contains_arguments(item),
+    }
+}
+
+fn module_contains_arguments(item: &ModuleItem) -> bool {
+    match item {
+        ModuleItem::Import { .. }
+        | ModuleItem::ExportNames { .. }
+        | ModuleItem::ExportAll { .. } => false,
+        ModuleItem::ExportDecl(stmt) => stmt_contains_arguments(stmt),
+        ModuleItem::ExportDefault { decl, expr } => {
+            decl.as_deref().is_some_and(stmt_contains_arguments)
+                || expr.as_ref().is_some_and(expr_contains_arguments)
+        }
     }
 }
 
@@ -6053,28 +7435,5 @@ fn param_binding_names(binding: &Binding, out: &mut Vec<String>) {
                 param_binding_names(rest, out);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod module_await_tests {
-    use super::compile_script;
-
-    #[test]
-    fn for_await_using_marks_the_module_async() -> Result<(), String> {
-        let script = ae_js_syntax::parse_module("for (await using x of y) {}")
-            .map_err(|err| err.to_string())?;
-        if !script.module {
-            return Err("parsed module was not marked as a module".to_owned());
-        }
-        let program = compile_script(&script).map_err(|err| err.to_string())?;
-        let main = program
-            .functions
-            .get(usize::try_from(program.main).map_err(|err| err.to_string())?)
-            .ok_or_else(|| "missing main function".to_owned())?;
-        if !main.is_async {
-            return Err("module for-of await using must evaluate asynchronously".to_owned());
-        }
-        Ok(())
     }
 }

@@ -399,7 +399,109 @@ impl<'gc> Interp<'gc> {
             debugger_hits: 0,
             microtasks: std::collections::VecDeque::new(),
             web_storage_host: None,
+            module_loader: None,
+            script_referrer: String::new(),
+            module_parent: None,
+            module_import_waiters: Vec::new(),
             fuel: u64::MAX,
+            prefix_stop: None,
+            module_this: false,
+            module_graph: Vec::new(),
+            module_envs: Vec::new(),
+            module_mains: Vec::new(),
+            module_eval_pcs: Vec::new(),
+            module_progress: Vec::new(),
+            module_async_counter: 0,
+            module_entry: 0,
+            module_entry_completion: None,
+        })
+    }
+
+    /// Runs `main` from `start` until `stop`, or until the function returns
+    /// when `stop` is `None`. The module linker uses this to instantiate every
+    /// module before evaluating any body.
+    ///
+    /// The returned promise is the async function's result promise when this
+    /// span evaluates an async module. Instantiation stops before evaluation
+    /// and does not publish that promise (ECMA-262 §16.2.1.5 vs §16.2.1.6).
+    pub(crate) fn run_span(
+        &mut self,
+        main: u32,
+        start: u32,
+        stop: Option<u32>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        // A deferred module can evaluate while an outer call is still
+        // collecting arguments. `push_script` clears these stacks for the
+        // nested body; the caller's pending `ArgMark` has to come back.
+        let saved_marks = std::mem::take(&mut self.marks);
+        let saved_args = std::mem::take(&mut self.arg_stack);
+        let outcome = self.run_span_body(main, start, stop);
+        self.marks = saved_marks;
+        self.arg_stack = saved_args;
+        outcome
+    }
+
+    fn run_span_body(
+        &mut self,
+        main: u32,
+        start: u32,
+        stop: Option<u32>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        self.prefix_stop = stop;
+        let depth = self.frames.len();
+        let promise = self.push_script(main)?;
+        if stop.is_some()
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.async_promise = None;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.pc = usize::try_from(start).unwrap_or(usize::MAX);
+        }
+        // Stop when the span's own frame returns. A deferred module evaluated
+        // from a namespace read must not resume the importer's frame.
+        let result = self.run_until(depth);
+        self.prefix_stop = None;
+        result?;
+        if stop.is_some() {
+            Ok(None)
+        } else {
+            Ok(promise)
+        }
+    }
+
+    pub(crate) fn module_outcome(&mut self) -> Result<EvalOutcome, VmError> {
+        let entry = self.module_entry;
+        let promise = self
+            .module_progress
+            .get(entry)
+            .and_then(|module| module.body);
+        let error = self
+            .module_progress
+            .get(entry)
+            .and_then(|module| module.error);
+        let value = if let Some(promise) = promise {
+            match self.async_evaluation_value(promise) {
+                Ok(value) => value,
+                Err(fail) => return Err(self.fail_to_vm(fail)),
+            }
+        } else if let Some(error) = error {
+            return Err(self.fail_to_vm(Fail::Throw(error)));
+        } else if let Some(value) = self.module_entry_completion {
+            value
+        } else {
+            self.returned.unwrap_or_else(Val::undef)
+        };
+        let type_of = self
+            .type_name(value)
+            .map_err(|fail| self.fail_to_vm(fail))?;
+        let text = match self.display(value) {
+            Ok(text) => text,
+            Err(_) => format!("[unprintable {type_of}]"),
+        };
+        Ok(EvalOutcome {
+            value: text,
+            type_of,
         })
     }
 
@@ -455,6 +557,14 @@ impl<'gc> Interp<'gc> {
         };
         self.envs.clear();
         self.envs.push(self.lexical);
+        let (this_bits, this_cell) = if self.module_this {
+            (value::undef(), None)
+        } else {
+            (
+                value::heap_bits(self.global.compressed().raw()),
+                Some(self.global),
+            )
+        };
         self.arg_stack.clear();
         self.marks.clear();
         self.frames.push(Frame {
@@ -463,8 +573,8 @@ impl<'gc> Interp<'gc> {
             regs: vec![Val::undef(); value::u32_as_usize(meta.registers)],
             env_base: 0,
             entry_envs: 1,
-            this_bits: value::heap_bits(self.global.compressed().raw()),
-            this_cell: Some(self.global),
+            this_bits,
+            this_cell,
             this_uninit: false,
             new_target: Val::undef(),
             callee: Val::undef(),
@@ -479,6 +589,7 @@ impl<'gc> Interp<'gc> {
             constructing: false,
             args: Vec::new(),
             var_env: VariableEnv::Global,
+            param_phase: false,
             eval_frame: false,
             this_owner: None,
             in_function: false,
@@ -489,6 +600,7 @@ impl<'gc> Interp<'gc> {
             async_suspended: false,
             arg_base: 0,
             mark_base: 0,
+            native_depth: self.native_callees.len(),
         });
         self.returned = None;
         self.throw_floor = 0;
@@ -510,6 +622,16 @@ impl<'gc> Interp<'gc> {
     fn drive(&mut self, depth: usize) -> Result<(), Fail<'gc>> {
         loop {
             if self.frames.len() <= depth {
+                return Ok(());
+            }
+            if let Some(stop) = self.prefix_stop
+                && self.frames.len() == depth + 1
+                && self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.pc >= usize::try_from(stop).unwrap_or(usize::MAX))
+            {
+                self.frames.pop();
                 return Ok(());
             }
             if self.fuel == 0 {
@@ -639,6 +761,7 @@ impl<'gc> Interp<'gc> {
                 let value = match constant {
                     Constant::Number(number) => Val::number(number),
                     Constant::String(text) => self.new_string(&text)?,
+                    Constant::Wtf16(units) => self.new_string_units(&units)?,
                     // Spec: ECMA-262 §12.8.3.2 (`NumericValue` of a literal).
                     Constant::BigInt(text) => {
                         let parsed = crate::bigint::BigInt::parse_literal(&text)
@@ -649,12 +772,22 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, value)
             }
             Op::LoadUndef { dst } => self.write_reg(dst, Val::undef()),
+            Op::FreshPrivate { dst } => {
+                // ECMA-262 §9.2: one new Private Name per class evaluation.
+                // The shape matches `compiled_private_key`.
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let text = format!("\u{0}#p#{id}");
+                let value = self.new_string(&text)?;
+                self.write_reg(dst, value)
+            }
             Op::LoadNull { dst } => self.write_reg(dst, Val::null()),
             Op::LoadBool { dst, value } => self.write_reg(dst, Val::bool(value)),
             Op::LoadThis { dst } => {
                 let value = self.current_this()?;
                 self.write_reg(dst, value)
             }
+            Op::LoadImportMeta { dst } => self.op_load_import_meta(dst),
             Op::LoadNewTarget { dst } => {
                 let value = self.frame_new_target()?;
                 self.write_reg(dst, value)
@@ -733,18 +866,28 @@ impl<'gc> Interp<'gc> {
                     self.write_reg(dst, existing)?;
                     return Ok(());
                 }
-                let mut pairs = Vec::with_capacity(count as usize);
+                let mut raws = Vec::with_capacity(count as usize);
                 for i in 0..count {
-                    let cooked = self.const_str(base + i)?;
-                    let raw = self.const_str(base + count + i)?;
-                    pairs.push((cooked, raw));
+                    raws.push(self.const_str(base + count + i)?);
                 }
                 let cooked_arr = self.new_array()?;
                 let raw_arr = self.new_array()?;
-                for (index, (cooked, raw)) in pairs.iter().enumerate() {
+                for (index, raw) in raws.iter().enumerate() {
                     let idx =
                         u32::try_from(index).map_err(|_| self.type_error("template too large"))?;
-                    let cv = self.new_string(cooked)?;
+                    let cooked_text = match self.program.constants.get(value::u32_as_usize(
+                        base + u32::try_from(index).unwrap_or(0),
+                    )) {
+                        Some(ae_js_bytecode::Constant::String(text)) => Some(text.clone()),
+                        Some(ae_js_bytecode::Constant::Wtf16(units)) => {
+                            Some(String::from_utf16_lossy(units))
+                        }
+                        _ => None,
+                    };
+                    let cv = match cooked_text {
+                        Some(text) => self.new_string(&text)?,
+                        None => Val::undef(),
+                    };
                     self.create_data_index(cooked_arr, idx, cv)?;
                     let rv = self.new_string(raw)?;
                     self.create_data_index(raw_arr, idx, rv)?;
@@ -938,10 +1081,22 @@ impl<'gc> Interp<'gc> {
                 // only sees genuine assignments.
                 let private =
                     matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
-                if private && !self.has(obj, &key)? {
-                    return Err(self.type_error(
-                        "cannot write private member to an object whose class did not declare it",
-                    ));
+                // PrivateSet brand-checks the receiver itself. `HasProperty`
+                // walks the prototype chain, so a subclass constructor would
+                // see the base class's static auto-accessor slot and the
+                // write would land on the base (proposal-decorators, and
+                // ECMA-262 §15.7.1 PrivateSet).
+                if private {
+                    let own = obj
+                        .cell
+                        .map(|cell| self.prop_at(cell, &key))
+                        .transpose()?
+                        .flatten();
+                    if own.is_none() {
+                        return Err(self.type_error(
+                            "cannot write private member to an object whose class did not declare it",
+                        ));
+                    }
                 }
                 // ECMA-262 §15.7.1 PrivateSet: writes to a private method or a
                 // setter-less private accessor throw unconditionally — unlike
@@ -1071,6 +1226,10 @@ impl<'gc> Interp<'gc> {
                 this_reg,
                 mode,
             } => self.op_call(dst, callee, this_reg, mode),
+            Op::CallName { dst, name } => {
+                let name = self.const_str(name)?;
+                self.call_name(dst, &name)
+            }
             Op::Return { src } => {
                 let value = self.read_reg(src)?;
                 self.do_return(value)
@@ -1180,6 +1339,9 @@ impl<'gc> Interp<'gc> {
             Op::GetIterator { dst, next, src } => {
                 let src = self.read_reg(src)?;
                 let iter = self.get_iterator(src)?;
+                // GetIteratorFromMethod (ECMA-262 §7.4.2) only performs
+                // Get(iterator, "next") here — callability is checked when
+                // IteratorStep actually calls the method, never eagerly.
                 let next_fn = self.iter_next_method(iter)?;
                 self.write_reg(next, next_fn)?;
                 self.write_reg(dst, iter)
@@ -1412,6 +1574,12 @@ impl<'gc> Interp<'gc> {
                 Ok(())
             }
             Op::Await { dst, src } => self.op_await(dst, src),
+            Op::DynamicImport {
+                dst,
+                src,
+                options,
+                source,
+            } => self.op_dynamic_import(dst, src, options, source),
             Op::Yield { dst, src, delegate } => self.op_yield(dst, src, delegate != 0),
             Op::GeneratorStart => self.op_generator_start(),
             Op::Callee { dst } => {

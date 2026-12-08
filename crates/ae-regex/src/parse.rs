@@ -27,8 +27,10 @@ struct Parser {
     name_indices: HashMap<String, u16>,
     /// Metadata in capture-opening order.
     named_groups: Vec<NamedCapture>,
-    /// Names already opened by this parse, used to reject duplicates explicitly.
-    seen_names: HashSet<String>,
+    /// Name sets of the alternatives currently open, innermost last. A name
+    /// may repeat across alternatives of one disjunction and must be unique
+    /// inside a single alternative (ECMA-262 duplicate named groups).
+    alt_names: Vec<HashSet<String>>,
     next_id: u32,
     has_backref: bool,
 }
@@ -45,7 +47,7 @@ impl Parser {
             next_group: 0,
             name_indices: prescan.names,
             named_groups: Vec::new(),
-            seen_names: HashSet::new(),
+            alt_names: vec![HashSet::new()],
             next_id: 1,
             has_backref: false,
         }
@@ -101,10 +103,37 @@ impl Parser {
     }
 
     fn disjunction(&mut self) -> Result<Node, RegexError> {
+        self.alt_names.push(HashSet::new());
         let mut alts = vec![self.alternative()?];
+        let mut branch_names = vec![
+            self.alt_names
+                .pop()
+                .ok_or_else(|| self.err("missing capture-name frame"))?,
+        ];
         while self.peek() == Some(u32::from('|')) {
             self.eat();
+            self.alt_names.push(HashSet::new());
             alts.push(self.alternative()?);
+            branch_names.push(
+                self.alt_names
+                    .pop()
+                    .ok_or_else(|| self.err("missing capture-name frame"))?,
+            );
+        }
+        let mut union = HashSet::new();
+        for names in branch_names {
+            union.extend(names);
+        }
+        let Some(parent) = self.alt_names.last_mut() else {
+            return Err(RegexError {
+                message: "missing capture-name frame".to_owned(),
+                offset: None,
+            });
+        };
+        for name in union {
+            if !parent.insert(name.clone()) {
+                return Err(self.err(format!("duplicate capture group name '{name}'")));
+            }
         }
         if alts.len() == 1 {
             let node = alts.pop().ok_or_else(|| self.err("empty alternative"))?;
@@ -189,7 +218,10 @@ impl Parser {
             // closing brace never errors in either position there either.
             let lax_brace =
                 matches!(char::from_u32(cp), Some('{' | '}')) && !self.flags.unicode_mode();
-            if !lax_brace {
+            // Annex B.1.4: a bare `]` is an ExtendedPatternCharacter outside
+            // unicode mode. Inside a class the class parser consumes it.
+            let legacy_bracket = cp == u32::from(']') && !self.flags.unicode_mode();
+            if !lax_brace && !legacy_bracket {
                 return Err(self.err(format!(
                     "unexpected '{}'",
                     char::from_u32(cp).unwrap_or('?')
@@ -353,14 +385,18 @@ impl Parser {
     }
 
     /// Parses the body of a `(?<name>...)` capture after scanning its ECMA-262
-    /// §22.2.1 `GroupName`. Duplicate names are rejected explicitly. The current
-    /// duplicate-across-disjunctions relaxation is not yet modelled; no duplicate
-    /// is silently accepted.
+    /// §22.2.1 `GroupName`. The same name may occur in different alternatives.
     fn named_capture(&mut self, open: usize) -> Result<Node, RegexError> {
         let scanned = scan_group_name(&self.units, open)
             .map_err(|error| self.err_at(error.index, error.message))?;
         self.i = scanned.end;
-        if !self.seen_names.insert(scanned.name.clone()) {
+        let Some(frame) = self.alt_names.last_mut() else {
+            return Err(RegexError {
+                message: "missing capture-name frame".to_owned(),
+                offset: None,
+            });
+        };
+        if !frame.insert(scanned.name.clone()) {
             return Err(self.err_at(
                 open,
                 format!("duplicate capture group name '{}'", scanned.name),

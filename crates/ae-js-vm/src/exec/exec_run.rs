@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::cell::{JsCell, Key, Slot};
 use crate::value;
-use ae_gc::{Gc, GcBarrierToken, GcError, GcScope};
+use ae_gc::{Gc, GcBarrierToken, GcError, GcField, GcScope};
 use ae_js_bytecode::{Constant, Op, Program};
 
 use super::{
@@ -22,6 +22,29 @@ pub(crate) fn write_slot<'a>(token: &GcBarrierToken<'a>, slot: &mut Slot, val: V
         slot.edge = token.field_option(None);
         slot.imm = val.bits;
     }
+}
+
+/// The GC edge of one environment binding slot, or a null edge when the index
+/// is absent. [`ae_gc::GcScope::mutate_cell_field`] barriers only that edge, so
+/// an assignment to one binding never traces the whole environment.
+pub(crate) fn binding_edge(object: &JsCell, index: usize) -> &GcField<JsCell> {
+    static ABSENT_BINDING: GcField<JsCell> = GcField::null();
+    object
+        .bindings
+        .get(index)
+        .map_or(&ABSENT_BINDING, |binding| &binding.slot.edge)
+}
+
+/// The GC edge of one stored array element, or a null edge when the index is
+/// absent. [`ae_gc::GcScope::mutate_cell_field`] reads it before and after a
+/// single-element store so the barrier costs O(1) rather than tracing the
+/// whole element table.
+pub(crate) fn element_edge(object: &JsCell, index: u32) -> &GcField<JsCell> {
+    static ABSENT_ELEMENT: GcField<JsCell> = GcField::null();
+    object
+        .elements
+        .get(&index)
+        .map_or(&ABSENT_ELEMENT, |element| &element.slot.edge)
 }
 
 fn canonical_index(text: &str) -> Option<u32> {
@@ -48,10 +71,92 @@ pub(crate) fn parse_key(text: &str) -> PKey {
 pub(crate) fn prop_matches(key: &Key, want: &PKey) -> bool {
     match (key, want) {
         (Key::Str(text), PKey::Str(want)) => text == want,
-        (Key::Str(text), PKey::Index(index)) => text == &index.to_string(),
+        (Key::Str(text), PKey::Index(index)) => index_spelled(text, *index),
         (Key::Sym(id), PKey::Sym(want)) => id == want,
         _ => false,
     }
+}
+
+/// True when `text` is exactly the canonical decimal spelling of `index` — the
+/// form [`stored_key`] gives an indexed property.
+///
+/// Allocation-free on purpose: property lookup compares a key against every
+/// name on the receiver and its prototype chain, so formatting the index into
+/// a fresh `String` here would allocate several times per property access.
+fn index_spelled(text: &str, index: u32) -> bool {
+    let bytes = text.as_bytes();
+    // ECMA-262 §7.1.21 `ToString` of a non-negative integer: digits only, no
+    // sign, and no leading zero except for the value zero itself.
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return false;
+    }
+    let mut value: u32 = 0;
+    for &digit in bytes {
+        if !digit.is_ascii_digit() {
+            return false;
+        }
+        let Some(next) = value
+            .checked_mul(10)
+            .and_then(|partial| partial.checked_add(u32::from(digit - b'0')))
+        else {
+            return false;
+        };
+        value = next;
+    }
+    value == index
+}
+
+/// Cycle guard for the environment and prototype chain walks.
+///
+/// A chain is a handful of links deep, so the visited set keeps its first
+/// links inline: identifier and property access runs one of these walks per
+/// operation, and a per-call heap allocation would dominate an otherwise
+/// cheap read. Only a pathologically long chain reaches the overflow buffer.
+pub(crate) struct ChainSeen {
+    inline: [u32; 8],
+    len: usize,
+    overflow: Vec<u32>,
+}
+
+impl ChainSeen {
+    pub(crate) fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Records `raw` and reports whether the walk already visited it.
+    pub(crate) fn visit(&mut self, raw: u32) -> bool {
+        if self.inline[..self.len].contains(&raw) || self.overflow.contains(&raw) {
+            return true;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = raw;
+            self.len += 1;
+        } else {
+            self.overflow.push(raw);
+        }
+        false
+    }
+}
+
+/// The array-index property key a Number value denotes, when it has one.
+///
+/// A canonical numeric index is the decimal spelling of an integer in
+/// `0..=2^32 - 2` (ECMA-262 §7.1.21, §10.4.2.2); deliberate non-indices such
+/// as `"-0"` or `"1e21"` are not produced by `ToString` of a Number in that
+/// range, so a Number here converts without formatting a string at all.
+pub(crate) fn numeric_index(val: Val<'_>) -> Option<u32> {
+    let number = value::as_f64(val.bits)?;
+    if !(0.0..0xFFFF_FFFFu64 as f64).contains(&number) || number.fract() != 0.0 {
+        return None;
+    }
+    // `-0.0` converts to the string `"0"`, which is the index zero.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let index = number as u32;
+    Some(index)
 }
 
 pub(crate) fn stored_key(key: &PKey) -> Key {
@@ -395,6 +500,7 @@ impl<'gc> Interp<'gc> {
             symbol_registry,
             bigints,
             regexp_statics,
+            regex_cache: crate::regex_cache::RegexCache::new(),
             prng,
             global,
             lexical,

@@ -44,8 +44,8 @@ fn private_keyed(key: &PKey) -> bool {
 }
 
 use super::super::exec_run::{
-    fail_gc, json_escape, json_escape_units, parse_key, prop_matches, slice_units, stored_key,
-    utf16_units, write_slot,
+    ChainSeen, binding_edge, element_edge, fail_gc, json_escape, json_escape_units, parse_key,
+    prop_matches, slice_units, stored_key, utf16_units, write_slot,
 };
 use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
@@ -80,11 +80,13 @@ struct ElementView {
     edge: u32,
 }
 
+/// Boundary marker and parent edge of one environment record.
+///
+/// Identifier lookup reads the flags and bindings it needs from the same
+/// verified cell, so only the fields that survive a partial read live here.
 struct EnvSnap<'gc> {
     derived: bool,
-    with_obj: bool,
     parent: Option<Gc<'gc, JsCell>>,
-    target: Option<Gc<'gc, JsCell>>,
 }
 
 struct BindingView {
@@ -1370,13 +1372,10 @@ impl<'gc> Interp<'gc> {
         }
 
         if kind == KIND_STRING {
-            let (text, stored_units) = {
-                let object = self.scope.get(cell).map_err(fail_gc)?;
-                (object.text.clone(), object.code_units.clone())
-            };
             if is_length(key) {
+                let length = self.with_string_units(Val::from_cell(cell), <[u16]>::len)?;
                 return Ok(Some(OwnProperty {
-                    value: Val::number(string_length(&text)),
+                    value: Val::number(length as f64),
                     getter: None,
                     setter: None,
                     writable: false,
@@ -1387,13 +1386,10 @@ impl<'gc> Interp<'gc> {
             }
             // A string index reads one UTF-16 code unit; a surrogate pair
             // therefore surfaces as two lone-surrogate strings.
-            let units: Vec<u16> = if stored_units.is_empty() {
-                text.encode_utf16().collect()
-            } else {
-                stored_units
-            };
             if let PKey::Index(index) = key
-                && let Some(unit) = units.get(value::u32_as_usize(*index)).copied()
+                && let Some(unit) = self.with_string_units(Val::from_cell(cell), |units| {
+                    units.get(value::u32_as_usize(*index)).copied()
+                })?
             {
                 return Ok(Some(OwnProperty {
                     value: self.new_string_units(&[unit])?,
@@ -1543,13 +1539,12 @@ impl<'gc> Interp<'gc> {
         // its trap result — including an abrupt completion, which the legacy
         // lookup methods must propagate (ECMA-262 §B.2.2.4-5 step 4.c).
         let mut current = obj;
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(cell) = current.cell {
             let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 break;
             }
-            seen.push(raw);
             if let Some(desc) = self.own_property(current, key)? {
                 if !desc.accessor {
                     return Ok(Val::undef());
@@ -1951,7 +1946,7 @@ impl<'gc> Interp<'gc> {
                 return Err(host("array length is not numeric"));
             };
             self.scope
-                .mutate_cell(cell, |object, _| {
+                .mutate_cell_payload(cell, |object| {
                     object.length = number;
                     object.length_writable = writable;
                 })
@@ -1974,10 +1969,10 @@ impl<'gc> Interp<'gc> {
             // descriptor against the current attributes, so the bit arriving
             // here is the correct end state.
             self.scope
-                .mutate_cell(cell, |object, _| object.regexp_li_writable = writable)
-                .map_err(fail_gc)?;
-            self.scope
-                .mutate_cell(cell, |object, _| object.number = number)
+                .mutate_cell_payload(cell, |object| {
+                    object.regexp_li_writable = writable;
+                    object.number = number;
+                })
                 .map_err(fail_gc)?;
             return Ok(());
         }
@@ -2008,22 +2003,40 @@ impl<'gc> Interp<'gc> {
                     })
                     .map_err(fail_gc)?;
             } else {
-                self.scope
-                    .mutate_cell(cell, |object, token| {
-                        if let Some(pos) = object
-                            .props
-                            .iter()
-                            .position(|prop| prop_matches(&prop.key, key))
-                        {
-                            object.props.remove(pos);
-                        }
-                        let element = object.elements.entry(*index).or_default();
-                        write_slot(token, &mut element.slot, value);
-                        element.writable = writable;
-                        element.enumerable = enumerable;
-                        element.configurable = configurable;
-                    })
-                    .map_err(fail_gc)?;
+                // A same-named string property has to disappear, which rewrites
+                // a second edge; only that rare shape needs the whole-object
+                // transaction.
+                let shadowed = {
+                    let object = self.scope.get(cell).map_err(fail_gc)?;
+                    object.props.iter().any(|prop| prop_matches(&prop.key, key))
+                };
+                if shadowed {
+                    self.scope
+                        .mutate_cell(cell, |object, token| {
+                            object.props.retain(|prop| !prop_matches(&prop.key, key));
+                            let element = object.elements.entry(*index).or_default();
+                            write_slot(token, &mut element.slot, value);
+                            element.writable = writable;
+                            element.enumerable = enumerable;
+                            element.configurable = configurable;
+                        })
+                        .map_err(fail_gc)?;
+                } else {
+                    // One-element store: barrier only the element's own edge.
+                    self.scope
+                        .mutate_cell_field(
+                            cell,
+                            |object| element_edge(object, *index),
+                            |object, token| {
+                                let element = object.elements.entry(*index).or_default();
+                                write_slot(token, &mut element.slot, value);
+                                element.writable = writable;
+                                element.enumerable = enumerable;
+                                element.configurable = configurable;
+                            },
+                        )
+                        .map_err(fail_gc)?;
+                }
             }
             return Ok(());
         }
@@ -2120,22 +2133,57 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         }
         let indexes = self.array_index_keys(cell)?;
-        for index in indexes.into_iter().rev() {
-            if index < new_length {
-                continue;
+        // ECMA-262 §10.4.2.4 step 15 deletes the truncated indices from the
+        // highest down and stops at the first one it cannot delete. The
+        // receiver is a real array, so no proxy trap or user code runs
+        // between those deletions: every removable tail index is dropped in
+        // one barrier transaction instead of one full-object trace each.
+        let mut removable = Vec::new();
+        let mut pinned = None;
+        {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            for index in indexes.into_iter().rev() {
+                if index < new_length {
+                    continue;
+                }
+                let blocked = object
+                    .props
+                    .iter()
+                    .find(|prop| prop_matches(&prop.key, &PKey::Index(index)))
+                    .is_some_and(|prop| !prop.configurable)
+                    || object
+                        .elements
+                        .get(&index)
+                        .is_some_and(|element| !element.configurable);
+                if blocked {
+                    pinned = Some(index);
+                    break;
+                }
+                removable.push(index);
             }
-            let deleted = self.delete(Val::from_cell(cell), PKey::Index(index), false)?;
-            if !deleted {
-                self.scope
-                    .mutate_cell(cell, |object, _| {
-                        object.length = f64::from(index) + 1.0;
-                        if !new_writable {
-                            object.length_writable = false;
-                        }
-                    })
-                    .map_err(fail_gc)?;
-                return Ok(false);
-            }
+        }
+        if !removable.is_empty() {
+            self.scope
+                .mutate_cell(cell, |object, _| {
+                    for index in &removable {
+                        object.elements.remove(index);
+                        object
+                            .props
+                            .retain(|prop| !prop_matches(&prop.key, &PKey::Index(*index)));
+                    }
+                })
+                .map_err(fail_gc)?;
+        }
+        if let Some(index) = pinned {
+            self.scope
+                .mutate_cell(cell, |object, _| {
+                    object.length = f64::from(index) + 1.0;
+                    if !new_writable {
+                        object.length_writable = false;
+                    }
+                })
+                .map_err(fail_gc)?;
+            return Ok(false);
         }
         if !new_writable {
             let mut readonly = PropertyDesc::empty();
@@ -3525,13 +3573,12 @@ impl<'gc> Interp<'gc> {
     /// copy is a no-op rather than an assignment.
     pub(crate) fn set_var_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
         let mut current = self.envs.last().copied();
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(env) = current {
             let raw = env.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 break;
             }
-            seen.push(raw);
             if let Some(index) = self.find_binding(env, name)? {
                 let kind = self
                     .scope
@@ -4510,16 +4557,15 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         };
         let mut current = Some(Val::from_cell(start));
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(cursor) = current {
             let Some(cursor_cell) = cursor.cell else {
                 break;
             };
             let raw = cursor_cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 break;
             }
-            seen.push(raw);
             let pkey = parse_key(key);
             if let Some(own) = self.own_property(cursor, &pkey)? {
                 return Ok(own.enumerable);
@@ -6989,27 +7035,33 @@ impl<'gc> Interp<'gc> {
         };
         let target_val = Val::from_cell(target);
         if self.kind(target)? == KIND_STRING {
-            let units = self.string_units(target_val)?;
-            let Some(unit) = units.get(value::u32_as_usize(index)).copied() else {
-                self.finish_iter(cell)?;
-                return self.iter_result(Val::undef(), true);
-            };
+            let index = value::u32_as_usize(index);
             // String iteration yields code points, not code units: a lead
             // surrogate followed by a trail surrogate forms one iteration
             // value and consumes both units (ECMA-262 §22.1.5.1 — the same
-            // stepping `%StringIteratorPrototype%.next` performs).
-            let pair = units.get(value::u32_as_usize(index) + 1).copied();
-            let width = if (0xD800..=0xDBFF).contains(&unit)
-                && pair.is_some_and(|trail| (0xDC00..=0xDFFF).contains(&trail))
-            {
-                2
-            } else {
-                1
+            // stepping `%StringIteratorPrototype%.next` performs). The units
+            // are read in place; copying the whole string per step would make
+            // iteration quadratic.
+            let stepped = self.with_string_units(target_val, |units| {
+                let unit = *units.get(index)?;
+                let trail = units.get(index + 1).copied();
+                let width = if (0xD800..=0xDBFF).contains(&unit)
+                    && trail.is_some_and(|value| (0xDC00..=0xDFFF).contains(&value))
+                {
+                    2
+                } else {
+                    1
+                };
+                Some((units[index..index + width].to_vec(), width))
+            })?;
+            let Some((units, width)) = stepped else {
+                self.finish_iter(cell)?;
+                return self.iter_result(Val::undef(), true);
             };
             for _ in 0..width {
                 self.bump_iter(cell)?;
             }
-            let value = self.new_string_units(&units[value::u32_as_usize(index)..][..width])?;
+            let value = self.new_string_units(&units)?;
             return self.iter_result(value, false);
         }
         let len = if self.kind(target)? == KIND_TYPED_ARRAY {
@@ -8323,7 +8375,9 @@ impl<'gc> Interp<'gc> {
             };
             (source, flag_text)
         };
-        RegExp::compile(&source, &flag_text).map_err(|err| self.syntax_error(&err.to_string()))?;
+        self.regex_cache
+            .get(&source, &flag_text)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
         let Some(cell) = this.cell else {
             return Err(host("regexp missing"));
         };
@@ -8351,9 +8405,7 @@ impl<'gc> Interp<'gc> {
         re: Val<'gc>,
         text: &str,
     ) -> Result<Option<ReMatch>, Fail<'gc>> {
-        let (source, flags, last) = self.regexp_parts(re)?;
-        let compiled =
-            RegExp::compile(&source, &flags).map_err(|err| self.syntax_error(&err.to_string()))?;
+        let (compiled, last) = self.compiled_regexp(re)?;
         let flag = compiled.flags();
         let units = utf16_units(text);
         let from = if flag.global || flag.sticky {
@@ -8390,13 +8442,35 @@ impl<'gc> Interp<'gc> {
         from: usize,
         _force_sticky: bool,
     ) -> Result<Option<ReMatch>, Fail<'gc>> {
-        let (source, flags, _) = self.regexp_parts(re)?;
-        let compiled =
-            RegExp::compile(&source, &flags).map_err(|err| self.syntax_error(&err.to_string()))?;
+        let (compiled, _) = self.compiled_regexp(re)?;
         let found = compiled
             .exec_units(units, from, false)
             .map_err(|err| host(err.to_string()))?;
         Ok(found.as_ref().map(|item| to_rematch(item, &compiled)))
+    }
+
+    /// The compiled program for a RegExp receiver, plus its `lastIndex`.
+    ///
+    /// `[[OriginalSource]]` and `[[OriginalFlags]]` only change through
+    /// construction and `RegExp.prototype.compile`, which both compile
+    /// eagerly; execution therefore reuses the cached automaton for the
+    /// receiver's current text instead of rebuilding it per call.
+    fn compiled_regexp(&mut self, re: Val<'gc>) -> Result<(std::rc::Rc<RegExp>, f64), Fail<'gc>> {
+        if !self.is_regexp(re)? {
+            return Err(self.type_error("Not a RegExp"));
+        }
+        let Some(cell) = re.cell else {
+            return Err(host("regexp missing"));
+        };
+        let (lookup, last) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (
+                self.regex_cache.get(&object.text, &object.flags),
+                object.number,
+            )
+        };
+        let compiled = lookup.map_err(|err| self.syntax_error(&err.to_string()))?;
+        Ok((compiled, last))
     }
 
     pub(crate) fn regexp_source(&mut self, re: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
@@ -9796,13 +9870,12 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 return Ok(Val::undef());
             }
-            seen.push(raw);
             if let Some(value) = self.own_get(cell, key, receiver)? {
                 return Ok(value);
             }
@@ -9853,20 +9926,14 @@ impl<'gc> Interp<'gc> {
             }
         }
         if kind == KIND_STRING {
-            let (text, stored_units) = {
-                let object = self.scope.get(cell).map_err(fail_gc)?;
-                (object.text.clone(), object.code_units.clone())
-            };
             if is_length(key) {
-                return Ok(Some(Val::number(string_length(&text))));
+                let length = self.with_string_units(Val::from_cell(cell), <[u16]>::len)?;
+                return Ok(Some(Val::number(length as f64)));
             }
-            let units: Vec<u16> = if stored_units.is_empty() {
-                text.encode_utf16().collect()
-            } else {
-                stored_units
-            };
             if let PKey::Index(index) = key
-                && let Some(unit) = units.get(value::u32_as_usize(*index)).copied()
+                && let Some(unit) = self.with_string_units(Val::from_cell(cell), |units| {
+                    units.get(value::u32_as_usize(*index)).copied()
+                })?
             {
                 return Ok(Some(self.new_string_units(&[unit])?));
             }
@@ -9946,13 +10013,12 @@ impl<'gc> Interp<'gc> {
             }
         }
         let mut current = Some(start);
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 return Ok(false);
             }
-            seen.push(raw);
             let kind = self.kind(cell)?;
             if kind == KIND_PROXY && !private_keyed(key) {
                 return self.proxy_set(cell, key, value, receiver);
@@ -10084,13 +10150,12 @@ impl<'gc> Interp<'gc> {
         mut current: Option<Gc<'gc, JsCell>>,
         key: &PKey,
     ) -> Result<bool, Fail<'gc>> {
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 return Ok(false);
             }
-            seen.push(raw);
             if self.kind(cell)? == crate::cell::KIND_MODULE_NS
                 && let Some(name) = module_runtime::namespace_name(key)
             {
@@ -10248,7 +10313,7 @@ impl<'gc> Interp<'gc> {
 
     fn set_array_length_min(&mut self, cell: Gc<'gc, JsCell>, min: u32) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(cell, |object, _| {
+            .mutate_cell_payload(cell, |object| {
                 if object.length < f64::from(min) {
                     object.length = f64::from(min);
                 }
@@ -10358,16 +10423,15 @@ impl<'gc> Interp<'gc> {
     ) -> Result<bool, Fail<'gc>> {
         let target = cell.compressed().raw();
         let mut current = Some(start);
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(item) = current {
             let raw = item.compressed().raw();
             if raw == target {
                 return Ok(true);
             }
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 return Ok(false);
             }
-            seen.push(raw);
             current = self.proto_of(item)?;
         }
         Ok(false)
@@ -11314,21 +11378,12 @@ impl<'gc> Interp<'gc> {
     }
 
     fn env_snap(&self, env: Gc<'gc, JsCell>) -> Result<EnvSnap<'gc>, Fail<'gc>> {
-        let (derived, with_obj) = {
-            let object = self.scope.get(env).map_err(fail_gc)?;
-            (object.derived, object.with_obj)
-        };
+        // One owner verification for the whole record; the parent and target
+        // edges are validated individually by `resolve_field`.
+        let object = self.scope.get(env).map_err(fail_gc)?;
         Ok(EnvSnap {
-            derived,
-            with_obj,
-            parent: self
-                .scope
-                .read_field(env, |cell| &cell.parent)
-                .map_err(fail_gc)?,
-            target: self
-                .scope
-                .read_field(env, |cell| &cell.target)
-                .map_err(fail_gc)?,
+            derived: object.derived,
+            parent: self.scope.resolve_field(&object.parent).map_err(fail_gc)?,
         })
     }
 
@@ -11338,13 +11393,12 @@ impl<'gc> Interp<'gc> {
 
     fn var_env(&self) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         let mut current = self.envs.last().copied();
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(env) = current {
             let raw = env.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 break;
             }
-            seen.push(raw);
             let snap = self.env_snap(env)?;
             if self.kind(env)? == KIND_ENV && snap.derived {
                 return Ok(Some(env));
@@ -11356,31 +11410,56 @@ impl<'gc> Interp<'gc> {
 
     fn lookup(&mut self, name: &str) -> Result<Option<Found<'gc>>, Fail<'gc>> {
         let mut current = self.envs.last().copied();
-        let mut seen = Vec::new();
-        let key = parse_key(name);
+        let mut seen = ChainSeen::new();
+        // Only an object environment consults a property key, so the key is
+        // built on first use instead of on every identifier read.
+        let mut object_key: Option<PKey> = None;
         while let Some(env) = current {
             let raw = env.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 break;
             }
-            seen.push(raw);
-            let snap = self.env_snap(env)?;
-            if snap.with_obj {
-                if let Some(target) = snap.target {
-                    let target_val = Val::from_cell(target);
-                    // Object-environment HasBinding order (ECMA-262 §8.1.1.2.1):
-                    // the property-existence check runs first and a miss ends
-                    // the lookup without ever reading `Symbol.unscopables` —
-                    // only a present binding consults the exclusion list.
-                    if self.has(target_val, &key)? && !self.unscopable(target_val, name)? {
-                        return Ok(Some(Found::Object(target_val)));
-                    }
+            // One verified read supplies the environment's flags, its parent
+            // edge, and its binding table. Snapshotting the cell and then
+            // reading it again for the binding index would validate the same
+            // environment twice per level, and an identifier read walks this
+            // loop once per enclosing scope.
+            let (with_obj, binding, parent, target) = {
+                let object = self.scope.get(env).map_err(fail_gc)?;
+                let binding = object
+                    .bindings
+                    .iter()
+                    .position(|binding| binding.name == name);
+                let parent = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
+                // The target edge backs a `with` object environment only;
+                // resolving it elsewhere would validate a null edge per level.
+                let target = if object.with_obj {
+                    self.scope.resolve_field(&object.target).map_err(fail_gc)?
+                } else {
+                    None
+                };
+                (object.with_obj, binding, parent, target)
+            };
+            if with_obj && let Some(target) = target {
+                let target_val = Val::from_cell(target);
+                let key = match object_key.take() {
+                    Some(key) => key,
+                    None => parse_key(name),
+                };
+                // Object-environment HasBinding order (ECMA-262 §8.1.1.2.1):
+                // the property-existence check runs first and a miss ends
+                // the lookup without ever reading `Symbol.unscopables` —
+                // only a present binding consults the exclusion list.
+                let found = self.has(target_val, &key)? && !self.unscopable(target_val, name)?;
+                object_key = Some(key);
+                if found {
+                    return Ok(Some(Found::Object(target_val)));
                 }
             }
-            if let Some(index) = self.find_binding(env, name)? {
+            if let Some(index) = binding {
                 return Ok(Some(Found::Binding { env, index }));
             }
-            current = snap.parent;
+            current = parent;
         }
         Ok(None)
     }
@@ -11499,16 +11578,20 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let ok = self
             .scope
-            .mutate_cell(env, |cell, token| {
-                let Some(binding) = cell.bindings.get_mut(index) else {
-                    return false;
-                };
-                write_slot(token, &mut binding.slot, value);
-                if init {
-                    binding.initialized = true;
-                }
-                true
-            })
+            .mutate_cell_field(
+                env,
+                |cell| binding_edge(cell, index),
+                |cell, token| {
+                    let Some(binding) = cell.bindings.get_mut(index) else {
+                        return false;
+                    };
+                    write_slot(token, &mut binding.slot, value);
+                    if init {
+                        binding.initialized = true;
+                    }
+                    true
+                },
+            )
             .map_err(fail_gc)?;
         if ok { Ok(()) } else { Err(host("bad binding")) }
     }
@@ -12239,7 +12322,7 @@ impl<'gc> Interp<'gc> {
 
     fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
         let mut keys = Vec::new();
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         let mut seen_names: Vec<String> = Vec::new();
         let start = if self.is_object(obj)? {
             obj
@@ -12252,10 +12335,9 @@ impl<'gc> Interp<'gc> {
                 break;
             };
             let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 break;
             }
-            seen.push(raw);
             // EnumerateObjectProperties (ECMA-262 §14.7.5.11) reads each
             // chain object's full `[[OwnPropertyKeys]]` and tests enumerability
             // through `[[GetOwnProperty]]` — both of which fire traps for
@@ -12350,13 +12432,13 @@ impl<'gc> Interp<'gc> {
     /// count (ECMA-262 §23.1.5.1 step 11).
     fn set_iter_index(&mut self, cell: Gc<'gc, JsCell>, index: u32) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(cell, |object, _| object.iter_index = index)
+            .mutate_cell_payload(cell, |object| object.iter_index = index)
             .map_err(fail_gc)?;
         Ok(())
     }
     fn bump_iter(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
         self.scope
-            .mutate_cell(cell, |object, _| {
+            .mutate_cell_payload(cell, |object| {
                 object.iter_index = object.iter_index.saturating_add(1)
             })
             .map_err(fail_gc)?;
@@ -12369,7 +12451,7 @@ impl<'gc> Interp<'gc> {
             self.closed_iters.push(raw);
         }
         self.scope
-            .mutate_cell(cell, |object, _| {
+            .mutate_cell_payload(cell, |object| {
                 if object.kind == KIND_ITER {
                     object.iter_done = true;
                 }
@@ -12399,7 +12481,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("regexp missing"));
         };
         self.scope
-            .mutate_cell(cell, |object, _| object.number = number)
+            .mutate_cell_payload(cell, |object| object.number = number)
             .map_err(fail_gc)?;
         Ok(())
     }
@@ -12801,13 +12883,12 @@ impl<'gc> Interp<'gc> {
         };
         let proto_raw = proto_cell.compressed().raw();
         let mut current = value.cell;
-        let mut seen = Vec::new();
+        let mut seen = ChainSeen::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
-            if seen.contains(&raw) {
+            if seen.visit(raw) {
                 return Ok(false);
             }
-            seen.push(raw);
             // OrdinaryHasInstance reads the full `[[GetPrototypeOf]]` chain
             // (ECMA-262 §20.3.3.2 step 5) — for proxies in the chain the trap
             // decides the reported parent rather than the stored field.

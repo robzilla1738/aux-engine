@@ -10,7 +10,7 @@
 //! - Out-of-cage hidden-class / shape descriptor slots (`ShapeDescriptor`)
 
 use std::any::{TypeId, type_name};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -24,6 +24,65 @@ use crate::rooting::{PointerUpdater, Trace, Tracer};
 const MARK_SEGMENT_LEN: usize = 4096;
 const MARK_SEGMENT_COUNT: usize = 2048; // 8,388,608 concurrent live cell slots
 const DIR_SHARDS: usize = 64;
+
+/// Multiplicative hasher for cage-relative cell addresses.
+///
+/// The trusted-space tables below are keyed by [`CompressedPtr`] — an allocator
+/// produced cage offset, never attacker-chosen text — and are probed on every
+/// validated cell access, several times per property operation. The default
+/// `RandomState` (SipHash-1-3, keyed per map) spends more time hashing eight
+/// bytes than the probe that follows. A multiplicative mix of the offset
+/// matches the collision resistance actually needed here: `CompressedPtr`
+/// values are dense and sequential, which this scrambles across buckets.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct CellHasher(u64);
+
+impl CellHasher {
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::MIX);
+    }
+}
+
+impl std::hash::Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(u64::try_from(value).unwrap_or(u64::MAX));
+    }
+}
+
+/// [`CellHasher`] as a [`std::hash::BuildHasher`] for the hot metadata maps.
+pub(crate) type CellBuildHasher = std::hash::BuildHasherDefault<CellHasher>;
+/// Cell metadata map keyed by cage offset.
+pub(crate) type CellMap<V> = HashMap<CompressedPtr, V, CellBuildHasher>;
 
 /// Tri-color SATB marking state for a GC cell (stored out-of-cage in Trusted Space).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +206,10 @@ pub(crate) struct CellRecord {
     pub(crate) align: usize,
     pub(crate) region: CellRegion,
     pub(crate) dom_slot: Option<NodeSlot>,
+    /// Set when Final Remark declares the cell irrevocably dead. The tombstone
+    /// rides on the record so a validated access costs one map probe instead
+    /// of two; the record itself stays until sweep frees the metadata.
+    pub(crate) pending_death: bool,
 }
 
 /// Lock-free epoch-stamped tri-color mark slab living in Trusted Space.
@@ -287,7 +350,7 @@ impl fmt::Debug for ConcurrentCellInfo {
 /// Sharded concurrent cell lookup directory enabling lock-free/low-contention background
 /// marking alongside mutator allocations.
 pub(crate) struct ConcurrentCellDirectory {
-    shards: Vec<RwLock<HashMap<CompressedPtr, ConcurrentCellInfo>>>,
+    shards: Vec<RwLock<CellMap<ConcurrentCellInfo>>>,
 }
 
 impl fmt::Debug for ConcurrentCellDirectory {
@@ -302,7 +365,7 @@ impl ConcurrentCellDirectory {
     pub(crate) fn new() -> Self {
         let mut shards = Vec::with_capacity(DIR_SHARDS);
         for _ in 0..DIR_SHARDS {
-            shards.push(RwLock::new(HashMap::new()));
+            shards.push(RwLock::new(CellMap::default()));
         }
         Self { shards }
     }
@@ -338,12 +401,11 @@ impl ConcurrentCellDirectory {
 pub struct TrustedSpace {
     descriptors: Vec<TypeDescriptor>,
     type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
-    cells: HashMap<CompressedPtr, CellRecord>,
+    cells: CellMap<CellRecord>,
     /// Disjoint half-open byte extents `[start_offset, end_offset)` for every cell in `cells`
     /// (including `pending_death` cells until sweep removes them). Enforces O(log N) non-overlap
     /// before any raw `ptr::write` or relocation into the cage.
     live_extents: BTreeMap<usize, usize>,
-    pending_death: HashSet<CompressedPtr>,
     next_mark_slot: u32,
     free_mark_slots: Vec<u32>,
     mark_slab: Arc<MarkSlab>,
@@ -358,9 +420,8 @@ impl TrustedSpace {
         Self {
             descriptors: Vec::new(),
             type_id_to_desc: HashMap::new(),
-            cells: HashMap::new(),
+            cells: CellMap::default(),
             live_extents: BTreeMap::new(),
-            pending_death: HashSet::new(),
             next_mark_slot: 0,
             free_mark_slots: Vec::new(),
             mark_slab: Arc::new(MarkSlab::new()),
@@ -508,11 +569,11 @@ impl TrustedSpace {
         ptr: CompressedPtr,
         size: usize,
     ) -> Result<(usize, usize), GcError> {
-        if self.cells.contains_key(&ptr) {
+        if let Some(record) = self.cells.get(&ptr) {
+            if record.pending_death {
+                return Err(GcError::InvalidPointer(ptr));
+            }
             return Err(GcError::DuplicateCell(ptr));
-        }
-        if self.pending_death.contains(&ptr) {
-            return Err(GcError::InvalidPointer(ptr));
         }
         let start = ptr.offset().ok_or(GcError::InvalidPointer(ptr))?;
         let eff_size = size.max(CAGE_ALIGNMENT);
@@ -559,6 +620,7 @@ impl TrustedSpace {
             align,
             region,
             dom_slot,
+            pending_death: false,
         };
         self.cells.insert(ptr, record);
         self.live_extents.insert(start, end);
@@ -679,17 +741,26 @@ impl TrustedSpace {
     /// Marks Final-Remark-white objects as irrevocably pending death. Even if their metadata
     /// briefly remains visible for lazy sweep, they must never validate as capabilities again.
     pub(crate) fn mark_pending_death(&mut self, ptrs: impl IntoIterator<Item = CompressedPtr>) {
-        self.pending_death.extend(ptrs);
+        for ptr in ptrs {
+            if let Some(record) = self.cells.get_mut(&ptr) {
+                record.pending_death = true;
+            }
+        }
     }
 
-    /// Clears one pending-death tombstone after sweep removes its cell metadata.
+    /// Clears one pending-death tombstone. Sweeping the record drops the flag
+    /// with it, so this only serves callers that reuse an address in place.
     pub(crate) fn clear_pending_death(&mut self, ptr: CompressedPtr) {
-        self.pending_death.remove(&ptr);
+        if let Some(record) = self.cells.get_mut(&ptr) {
+            record.pending_death = false;
+        }
     }
 
     /// Returns `true` if `ptr` has been marked pending death by Final Remark.
     pub(crate) fn is_pending_death(&self, ptr: CompressedPtr) -> bool {
-        self.pending_death.contains(&ptr)
+        self.cells
+            .get(&ptr)
+            .is_some_and(|record| record.pending_death)
     }
 
     /// Validates that `ptr` is a live cell of concrete Rust type `T`, minting a [`VerifiedCell<T>`].
@@ -697,10 +768,10 @@ impl TrustedSpace {
         &self,
         ptr: CompressedPtr,
     ) -> Result<VerifiedCell<T>, GcError> {
-        if self.pending_death.contains(&ptr) {
+        let record = self.cells.get(&ptr).ok_or(GcError::InvalidPointer(ptr))?;
+        if record.pending_death {
             return Err(GcError::InvalidPointer(ptr));
         }
-        let record = self.cells.get(&ptr).ok_or(GcError::InvalidPointer(ptr))?;
         let desc = self
             .descriptors
             .get(record.descriptor_id.0 as usize)
@@ -724,13 +795,9 @@ impl TrustedSpace {
 
     /// Validates that `ptr` is any live cell (for type-erased `Gc<'gc, ()>`).
     pub(crate) fn verify_any_live(&self, ptr: CompressedPtr) -> Result<(), GcError> {
-        if self.pending_death.contains(&ptr) {
-            return Err(GcError::InvalidPointer(ptr));
-        }
-        if self.cells.contains_key(&ptr) {
-            Ok(())
-        } else {
-            Err(GcError::InvalidPointer(ptr))
+        match self.cells.get(&ptr) {
+            Some(record) if !record.pending_death => Ok(()),
+            _ => Err(GcError::InvalidPointer(ptr)),
         }
     }
 }

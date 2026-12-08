@@ -1333,6 +1333,8 @@ pub(crate) struct Interp<'gc> {
     symbol_registry: Vec<(String, u32)>,
     bigints: Vec<BigInt>,
     regexp_statics: [String; 14],
+    /// Compiled patterns reused by `exec`/`test` (ECMA-262 §22.2.7.2).
+    regex_cache: crate::regex_cache::RegexCache,
     prng: u64,
     pub(crate) global: Gc<'gc, JsCell>,
     lexical: Gc<'gc, JsCell>,

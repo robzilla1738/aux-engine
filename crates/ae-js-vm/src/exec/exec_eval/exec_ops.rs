@@ -7342,7 +7342,7 @@ impl<'gc> Interp<'gc> {
     /// One iteration step with the next method already captured — the spec's
     /// iterator record reads `next` a single time at acquisition, so loops
     /// must not re-read it (and re-trigger its getter) on every step.
-    fn iter_step_with(
+    pub(crate) fn iter_step_with(
         &mut self,
         iter: Val<'gc>,
         next: Val<'gc>,

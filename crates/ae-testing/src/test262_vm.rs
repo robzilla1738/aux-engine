@@ -758,14 +758,12 @@ fn canonical_successful_completion(completion: &JsCompletion) -> JsCompletion {
 /// metadata, and negative parse tests must not pass merely because the parser rejects an entire
 /// unimplemented production.
 fn unsupported_feature(feature: &str) -> Option<&'static str> {
-    if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
-        return Some("ECMA-402 Intl is absent from ae-js-vm");
-    }
     // `import-attributes`, `import-defer`, and `import-text` are implemented.
     if feature.starts_with("import-")
         && feature != "import-attributes"
         && feature != "import-defer"
         && feature != "import-text"
+
     {
         return Some("module loading and import/export evaluation are absent from ae-js-vm");
     }
@@ -793,7 +791,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
-        "Intl" => Some("Intl"),
         "ShadowRealm" => Some("ShadowRealm"),
         "Temporal" => Some("Temporal"),
         _ => None,

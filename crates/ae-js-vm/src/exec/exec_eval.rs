@@ -227,7 +227,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn as_bool(&self, val: Val<'gc>) -> Option<bool> {
+    pub(crate) fn as_bool(&self, val: Val<'gc>) -> Option<bool> {
         if val.cell.is_some() {
             return None;
         }

@@ -1327,7 +1327,7 @@ pub(crate) enum Microtask<'gc> {
 
 /// Mutable interpreter state for one mutation epoch.
 pub(crate) struct Interp<'gc> {
-    scope: GcScope<'gc>,
+    pub(crate) scope: GcScope<'gc>,
     program: Program,
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
@@ -1448,4 +1448,5 @@ mod exec_run;
 mod promise;
 mod web_storage;
 
+pub(crate) use exec_run::fail_gc;
 pub(crate) use promise::CombinatorKind;

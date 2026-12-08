@@ -173,7 +173,12 @@ pub(crate) fn layout_block(
         | Display::InlineBlock
         | Display::InlineFlex
         | Display::InlineGrid
-        | Display::InlineTable => {
+        | Display::InlineTable
+        | Display::Ruby
+        | Display::RubyBase
+        | Display::RubyText
+        | Display::RubyBaseContainer
+        | Display::RubyTextContainer => {
             layout_block_container(element, &env, flow_exclusions, &mut state)?;
         }
         Display::None
@@ -770,7 +775,12 @@ fn classify<'a>(
                 | Display::InlineBlock
                 | Display::InlineFlex
                 | Display::InlineGrid
-                | Display::InlineTable => Ok(ChildKind::Inline(element)),
+                | Display::InlineTable
+                | Display::Ruby
+                | Display::RubyBase
+                | Display::RubyText
+                | Display::RubyBaseContainer
+                | Display::RubyTextContainer => Ok(ChildKind::Inline(element)),
             }
         }
     }
@@ -802,6 +812,18 @@ fn push_inline<'a>(
     }
     if used.float_side.is_some() {
         items.push(InlineItem::new(origin, InlineBody::Float(element)));
+        return Ok(());
+    }
+    if used.display == Display::Ruby {
+        let mut item = InlineItem::new(
+            origin,
+            InlineBody::Ruby {
+                element,
+                inherited: *inherited,
+            },
+        );
+        item.edges.extend_from_slice(emit.ancestors);
+        items.push(item);
         return Ok(());
     }
     if is_atomic_inline(used.display) {
@@ -861,6 +883,26 @@ fn push_inline<'a>(
         stamp_rel_ends(items, before, origin, path, &used, emit.basis, &edges);
     }
     Ok(())
+}
+
+/// Collects the in-flow inline items below one element.
+///
+/// Used by ruby layout, which lays out its base and annotation subtrees
+/// separately before composing them into one box.
+pub(crate) fn collect_inline_items<'a>(
+    element: &'a ElementNode<'a>,
+    inherited: &Inherited,
+    items: &mut Vec<InlineItem<'a>>,
+    fonts: &FontSet,
+    basis: f64,
+) -> Result<(), LayoutError> {
+    let origin = items.len();
+    let emit = InlineEmit {
+        fonts,
+        basis,
+        ancestors: &[],
+    };
+    push_inline(element, origin, inherited, items, &[], &emit)
 }
 
 fn rel_edge(path: &[usize], used: &UsedStyle, fonts: &FontSet, basis: f64) -> RelEdge {
@@ -1702,7 +1744,12 @@ fn laid_out_as_box(parent: Display, used: &UsedStyle) -> bool {
         | Display::TableCell
         | Display::TableCaption
         | Display::TableColumn
-        | Display::TableColumnGroup => is_block_level(used.display),
+        | Display::TableColumnGroup
+        | Display::Ruby
+        | Display::RubyBase
+        | Display::RubyText
+        | Display::RubyBaseContainer
+        | Display::RubyTextContainer => is_block_level(used.display),
     }
 }
 
@@ -2027,7 +2074,12 @@ fn absolute_block_content(
         | Display::TableCell
         | Display::TableCaption
         | Display::TableColumn
-        | Display::TableColumnGroup => Ok(None),
+        | Display::TableColumnGroup
+        | Display::Ruby
+        | Display::RubyBase
+        | Display::RubyText
+        | Display::RubyBaseContainer
+        | Display::RubyTextContainer => Ok(None),
     }
 }
 
@@ -2261,7 +2313,12 @@ fn fragment_kind(style: &UsedStyle, role: Role) -> FragmentKind {
         | Display::TableCell
         | Display::TableCaption
         | Display::TableColumn
-        | Display::TableColumnGroup => match role {
+        | Display::TableColumnGroup
+        | Display::Ruby
+        | Display::RubyBase
+        | Display::RubyText
+        | Display::RubyBaseContainer
+        | Display::RubyTextContainer => match role {
             Role::Anonymous => FragmentKind::AnonymousBlock,
             Role::Float => FragmentKind::Float {
                 side: style

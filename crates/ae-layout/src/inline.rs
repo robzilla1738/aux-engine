@@ -12,17 +12,17 @@
 use ae_style::ComputedStyle;
 use ae_text::{Cluster, FontSet, shape_text};
 
-use crate::block::{BlockContext, layout_block};
+use crate::block::{BlockContext, collect_inline_items, layout_block};
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::ExclusionSpace;
 use crate::flow::{EPS, near, shift_fragment};
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph};
+use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, translate};
 use crate::token::BreakToken;
-use crate::tree::ElementNode;
+use crate::tree::{ElementNode, Node};
 use crate::used::{
-    Inherited, OverflowWrap, Role, TextAlign, UsedStyle, WhiteSpace, WordBreak, margin_px, resolve,
-    resolve_length,
+    Display, Inherited, OverflowWrap, Role, TextAlign, UsedStyle, WhiteSpace, WordBreak, margin_px,
+    resolve, resolve_length,
 };
 
 pub(crate) struct InlineItem<'a> {
@@ -70,6 +70,12 @@ pub(crate) enum InlineBody<'a> {
     },
     Float(&'a ElementNode<'a>),
     Atomic {
+        element: &'a ElementNode<'a>,
+        inherited: Inherited,
+    },
+    /// A ruby container: its bases sit on the line and its annotations
+    /// are stacked above them.
+    Ruby {
         element: &'a ElementNode<'a>,
         inherited: Inherited,
     },
@@ -290,6 +296,18 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 element: Some(index),
                 shaped: None,
                 atomic: Some(layout_atomic(element, *inherited, ctx)?),
+                lead,
+                tail,
+                edges: item.edges.clone(),
+                marker_ascent: 0.0,
+                marker_descent: 0.0,
+            }),
+            InlineBody::Ruby { element, inherited } => runs.push(Run {
+                is_float: false,
+                is_marker: false,
+                element: Some(index),
+                shaped: None,
+                atomic: Some(layout_ruby(element, *inherited, ctx)?),
                 lead,
                 tail,
                 edges: item.edges.clone(),
@@ -992,6 +1010,149 @@ fn layout_atomic(
         baseline,
         fragment: laid.fragment,
     })
+}
+
+/// Lays out a ruby container as one box: bases on the line, annotations
+/// stacked above them.
+///
+/// Basic CSS Ruby: each annotation set is centered over the base run and
+/// the box baseline is the base baseline. Ruby bases do not wrap inside
+/// the box, so the whole container is one unbreakable inline. Line names,
+/// inter-character ruby alignment, and `ruby-position` stay unsupported.
+fn layout_ruby(
+    element: &ElementNode<'_>,
+    inherited: Inherited,
+    ctx: &LineContext<'_>,
+) -> Result<AtomicBox, LayoutError> {
+    let used = resolve(element.style, &inherited)?;
+    let child_inherited = inherited.child(&used);
+    let mut base_items = Vec::new();
+    let mut annotation_items = Vec::new();
+    let mut annotation_style: Option<UsedStyle> = None;
+    for (index, child) in element.children.iter().enumerate() {
+        match child {
+            Node::Text(text) => base_items.push(InlineItem::new(
+                index,
+                InlineBody::Text {
+                    text,
+                    style: element.style,
+                    inherited: child_inherited,
+                },
+            )),
+            Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &child_inherited)?;
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
+                    continue;
+                }
+                match nested_used.display {
+                    Display::RubyText | Display::RubyTextContainer => {
+                        if annotation_style.is_none() {
+                            annotation_style = Some(resolve(nested.style, &child_inherited)?);
+                        }
+                        collect_inline_items(
+                            nested,
+                            &child_inherited,
+                            &mut annotation_items,
+                            ctx.fonts,
+                            ctx.content_width,
+                        )?;
+                    }
+                    _ => collect_inline_items(
+                        nested,
+                        &child_inherited,
+                        &mut base_items,
+                        ctx.fonts,
+                        ctx.content_width,
+                    )?,
+                }
+            }
+        }
+    }
+    let base = layout_ruby_part(&base_items, &used, ctx)?;
+    let annotation = layout_ruby_part(
+        &annotation_items,
+        annotation_style.as_ref().unwrap_or(&used),
+        ctx,
+    )?;
+    let (base_min, base_width, base_height, base_ascent) = ruby_ink(&base.lines);
+    let (annotation_min, annotation_width, annotation_height, _) = ruby_ink(&annotation.lines);
+    let width = base_width.max(annotation_width);
+    let height = annotation_height + base_height;
+    let ascent = annotation_height
+        + if base_ascent > 0.0 {
+            base_ascent
+        } else {
+            base_height
+        };
+    let mut fragment = Fragment::new(
+        FragmentKind::InlineBlock,
+        PhysicalRect::new(0.0, 0.0, width, height),
+    );
+    for mut line in annotation.lines {
+        translate(
+            &mut line,
+            (width - annotation_width) / 2.0 - annotation_min,
+            0.0,
+        );
+        fragment.children.push(line);
+    }
+    for mut line in base.lines {
+        translate(
+            &mut line,
+            (width - base_width) / 2.0 - base_min,
+            annotation_height,
+        );
+        fragment.children.push(line);
+    }
+    Ok(AtomicBox {
+        margin_width: width,
+        margin_left: 0.0,
+        above: ascent,
+        below: height - ascent,
+        baseline: ascent,
+        fragment,
+    })
+}
+
+fn layout_ruby_part(
+    items: &[InlineItem<'_>],
+    used: &UsedStyle,
+    ctx: &LineContext<'_>,
+) -> Result<LineLayout, LayoutError> {
+    // 1e6 px removes wrapping inside the ruby box; the composed box reports
+    // its ink width, not the probe width.
+    let part = LineContext {
+        block: used,
+        constraint: ctx.constraint,
+        fonts: ctx.fonts,
+        inherited: ctx.inherited,
+        content_width: 1_000_000.0,
+        content_x: 0.0,
+        content_y: 0.0,
+    };
+    layout_lines(items, &part, &mut ExclusionSpace::new(), None)
+}
+
+/// Ink origin, width, height, and first baseline of a laid-out part.
+fn ruby_ink(lines: &[Fragment]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut height = 0.0_f64;
+    let mut ascent = 0.0_f64;
+    for line in lines {
+        for child in &line.children {
+            min_x = min_x.min(child.rect.x);
+            max_x = max_x.max(child.rect.x + child.rect.width);
+            height = height.max(child.rect.y + child.rect.height - line.rect.y);
+            if let Some(glyph) = child.glyphs.last() {
+                ascent = ascent.max(glyph.y - line.rect.y);
+            }
+        }
+    }
+    if !min_x.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    (min_x, (max_x - min_x).max(0.0), height, ascent)
 }
 
 fn text_baseline(fragment: &Fragment) -> Option<f64> {

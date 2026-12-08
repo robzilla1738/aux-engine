@@ -173,6 +173,8 @@ const DISPLAY_KEYWORDS: &[&str] = &[
     "ruby",
     "ruby-base",
     "ruby-text",
+    "ruby-base-container",
+    "ruby-text-container",
 ];
 
 const BORDER_STYLE_KEYWORDS: &[&str] = &[

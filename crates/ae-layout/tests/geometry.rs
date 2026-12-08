@@ -7011,3 +7011,49 @@ fn multicol_width_percentage_is_unsupported() -> Result<(), String> {
         "50%",
     )
 }
+
+#[test]
+fn ruby_stacks_its_annotation_above_the_base() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let ruby_style = styles(&[
+        ("display", "ruby"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let rt_style = styles(&[
+        ("display", "ruby-text"),
+        ("font-size", "10px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let ruby = element(
+        &ruby_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&rt_style, vec![Node::Text("CD")])),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(ruby)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let ruby_box = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing ruby box")?;
+    near("ruby width", ruby_box.rect.width, 40.0)?;
+    near("ruby height", ruby_box.rect.height, 30.0)?;
+    near("ruby y", ruby_box.rect.y, 0.0)?;
+    if ruby_box.children.len() != 2 {
+        return Err(format!("{} ruby lines", ruby_box.children.len()));
+    }
+    near("annotation y", ruby_box.children[0].rect.y, 0.0)?;
+    near("base y", ruby_box.children[1].rect.y, 10.0)?;
+    let base_text = ruby_box.children[1]
+        .children
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing base text")?;
+    near("base baseline", base_text.glyphs[0].y, 26.0)?;
+    Ok(())
+}

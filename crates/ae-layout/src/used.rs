@@ -80,6 +80,12 @@ pub(crate) enum Display {
     TableCaption,
     TableColumn,
     TableColumnGroup,
+    /// A ruby container. Its bases and annotations are laid out as one box.
+    Ruby,
+    RubyBase,
+    RubyText,
+    RubyBaseContainer,
+    RubyTextContainer,
 }
 
 /// `container-type` values that establish a size query container.
@@ -376,7 +382,12 @@ pub(crate) fn blockify(display: Display, role: Role) -> Display {
         | Display::TableCell
         | Display::TableCaption
         | Display::TableColumn
-        | Display::TableColumnGroup => Display::Block,
+        | Display::TableColumnGroup
+        | Display::Ruby
+        | Display::RubyBase
+        | Display::RubyText
+        | Display::RubyBaseContainer
+        | Display::RubyTextContainer => Display::Block,
         other => other,
     }
 }
@@ -779,6 +790,11 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
             "table-caption",
             "table-column",
             "table-column-group",
+            "ruby",
+            "ruby-base",
+            "ruby-text",
+            "ruby-base-container",
+            "ruby-text-container",
         ],
     )?;
     Ok(match value.as_str() {
@@ -800,6 +816,11 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
         "table-caption" => Display::TableCaption,
         "table-column" => Display::TableColumn,
         "table-column-group" => Display::TableColumnGroup,
+        "ruby" => Display::Ruby,
+        "ruby-base" => Display::RubyBase,
+        "ruby-text" => Display::RubyText,
+        "ruby-base-container" => Display::RubyBaseContainer,
+        "ruby-text-container" => Display::RubyTextContainer,
         _ => Display::Inline,
     })
 }

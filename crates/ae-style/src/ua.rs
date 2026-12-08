@@ -50,6 +50,13 @@ br { display: inline; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
 
+/* WHATWG HTML §15.3.4: ruby annotations */
+ruby { display: ruby; }
+rb { display: ruby-base; }
+rt { display: ruby-text; font-size: 50%; }
+rtc { display: ruby-text-container; }
+rp { display: none; }
+
 /* WHATWG HTML §15.3.5: lists */
 ul, menu, dir { display: block; list-style-type: disc; margin-block: 1em; padding-inline-start: 40px; }
 ol { display: block; list-style-type: decimal; margin-block: 1em; padding-inline-start: 40px; }

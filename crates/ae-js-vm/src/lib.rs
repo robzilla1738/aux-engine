@@ -207,6 +207,17 @@ mod tests {
     }
 
     #[test]
+    fn for_of_string_yields_lone_surrogates_by_code_unit() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var out = []; for (var c of 'a\\ud801b') out.push(c.charCodeAt(0)); out.join(',')",
+        )?;
+        assert_eq!(value, "97,55297,98");
+        Ok(())
+    }
+
+    #[test]
     fn star_reexport_of_one_binding_is_not_ambiguous() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = realm.eval_modules(

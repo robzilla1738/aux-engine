@@ -6962,8 +6962,7 @@ impl<'gc> Interp<'gc> {
         };
         let target_val = Val::from_cell(target);
         if self.kind(target)? == KIND_STRING {
-            let text = self.string_text(target_val)?;
-            let units = utf16_units(&text);
+            let units = self.string_units(target_val)?;
             let Some(unit) = units.get(value::u32_as_usize(index)).copied() else {
                 self.finish_iter(cell)?;
                 return self.iter_result(Val::undef(), true);
@@ -6983,8 +6982,8 @@ impl<'gc> Interp<'gc> {
             for _ in 0..width {
                 self.bump_iter(cell)?;
             }
-            let text = String::from_utf16_lossy(&units[value::u32_as_usize(index)..][..width]);
-            let value = self.new_string(&text)?;
+            let value =
+                self.new_string_units(&units[value::u32_as_usize(index)..][..width])?;
             return self.iter_result(value, false);
         }
         if self.kind(target)? == KIND_TYPED_ARRAY {

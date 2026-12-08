@@ -665,8 +665,9 @@ impl<'gc> Interp<'gc> {
         if self.is_object(val)? {
             return Ok(val);
         }
-        if let Some(text) = self.primitive_string(val)? {
-            return self.new_string_box(&text);
+        if self.primitive_string(val)?.is_some() {
+            let units = self.string_units(val)?;
+            return self.new_string_box_units(&units);
         }
         if let Some(number) = self.as_number(val) {
             return self.new_number_box(number);
@@ -1730,6 +1731,26 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         Ok(Val::from_cell(cell))
+    }
+
+    /// A String wrapper around exact UTF-16 code units. Unpaired surrogates
+    /// keep their units beside the lossy display copy.
+    pub(crate) fn new_string_box_units(&mut self, units: &[u16]) -> Result<Val<'gc>, Fail<'gc>> {
+        let Ok(text) = String::from_utf16(units) else {
+            let proto = self.string_proto;
+            let text = String::from_utf16_lossy(units);
+            let owned = units.to_vec();
+            let cell = self.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_STRING);
+                cell.derived = true;
+                cell.text = text;
+                cell.code_units = owned;
+                cell.proto = token.field(proto);
+                cell
+            })?;
+            return Ok(Val::from_cell(cell));
+        };
+        self.new_string_box(&text)
     }
 
     pub(crate) fn new_number_box(&mut self, number: f64) -> Result<Val<'gc>, Fail<'gc>> {

@@ -596,9 +596,9 @@ pub(crate) const N_ASYNC_ITER_DISPOSE: u32 = 865;
 /// `SharedArrayBuffer.prototype.grow`.
 pub(crate) const N_SAB_GROW: u32 = 820;
 /// `SharedArrayBuffer.prototype.maxByteLength` accessor.
-pub(crate) const N_SAB_MAX_BYTE_LENGTH: u32 = 868;
+pub(crate) const N_SAB_MAX_BYTE_LENGTH: u32 = 870;
 /// `SharedArrayBuffer.prototype.growable` accessor.
-pub(crate) const N_SAB_GROWABLE: u32 = 869;
+pub(crate) const N_SAB_GROWABLE: u32 = 871;
 /// `Atomics.pause`.
 pub(crate) const N_ATOMICS_PAUSE: u32 = 821;
 /// `String.prototype.concat`.

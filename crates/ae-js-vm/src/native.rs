@@ -6323,8 +6323,8 @@ fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, 
                     vm.set_index64(this, upper_index, lower_value)?;
                 }
                 (true, false) => {
-                    vm.set_index64(this, upper_index, lower_value)?;
                     vm.delete_index64(this, lower_index)?;
+                    vm.set_index64(this, upper_index, lower_value)?;
                 }
                 (false, true) => {
                     vm.set_index64(this, lower_index, upper_value)?;
@@ -6383,8 +6383,8 @@ fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, 
                 vm.set_index(this, upper, lower_value)?;
             }
             (true, false) => {
-                vm.set_index(this, upper, lower_value)?;
                 vm.delete_index(this, lower)?;
+                vm.set_index(this, upper, lower_value)?;
             }
             (false, true) => {
                 vm.set_index(this, lower, upper_value)?;

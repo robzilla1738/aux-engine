@@ -105,6 +105,8 @@ pub struct Realm {
     /// Reads a resolved module id when `import()` asks for a module that is
     /// not already in the active graph.
     module_loader: Option<ModuleSourceLoader>,
+    /// Reads the raw file bytes of a `type: "bytes"` module.
+    module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     /// Path `import()` resolves against when the running code is a script.
     script_referrer: String,
     instruction_fuel: u64,
@@ -181,6 +183,7 @@ impl Realm {
             buffer_registry,
             web_storage_host: None,
             module_loader: None,
+            module_byte_loader: None,
             script_referrer: String::new(),
             instruction_fuel: u64::MAX,
         })
@@ -192,6 +195,16 @@ impl Realm {
         loader: impl Fn(&str) -> Result<String, String> + Send + 'static,
     ) {
         self.module_loader = Some(Box::new(loader));
+    }
+
+    /// Installs the host that reads the raw file bytes of a `type: "bytes"`
+    /// module. Bytes modules cannot use [`Realm::set_module_loader`] because
+    /// their contents need not be valid UTF-8.
+    pub fn set_module_byte_loader(
+        &mut self,
+        loader: impl Fn(&str) -> Result<Vec<u8>, String> + Send + 'static,
+    ) {
+        self.module_byte_loader = Some(Box::new(loader));
     }
 
     /// Sets the script path `import()` resolves relative specifiers against.
@@ -274,15 +287,22 @@ impl Realm {
                 parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
             compile_module(&entry_script).map_err(|err| VmError::Compile(err.to_string()))?;
         }
-        let prepared = crate::module_rec::prepare_graph(modules, entry).map_err(|err| {
-            let entry_syntax = err.message.starts_with(&format!("{entry}:"))
-                && err.message.contains("syntax error");
-            if entry_syntax {
-                VmError::Syntax(err.message)
-            } else {
-                VmError::Resolution(err.message)
-            }
-        })?;
+        let prepared = {
+            // The byte loader is borrowed only for graph construction; dynamic
+            // `import()` needs it again from inside the interpreter.
+            let byte_loader = self.module_byte_loader.take();
+            let graph = crate::module_rec::prepare_graph(modules, entry, byte_loader.as_ref());
+            self.module_byte_loader = byte_loader;
+            graph.map_err(|err| {
+                let entry_syntax = err.message.starts_with(&format!("{entry}:"))
+                    && err.message.contains("syntax error");
+                if entry_syntax {
+                    VmError::Syntax(err.message)
+                } else {
+                    VmError::Resolution(err.message)
+                }
+            })?
+        };
         let entry_index = prepared
             .iter()
             .position(|module| module.id == entry)
@@ -312,6 +332,7 @@ impl Realm {
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
         let mut module_loader = self.module_loader.take();
+        let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
         let packed = self.heap.mutate(|scope| {
@@ -327,6 +348,7 @@ impl Realm {
             )?;
             vm.web_storage_host = web_storage_host.take();
             vm.module_loader = module_loader.take();
+            vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
@@ -362,6 +384,7 @@ impl Realm {
                 vm.prng,
                 vm.web_storage_host.take(),
                 vm.module_loader.take(),
+                vm.module_byte_loader.take(),
             ))
         });
         match packed {
@@ -375,6 +398,7 @@ impl Realm {
                 prng,
                 host,
                 loader,
+                byte_loader,
             )) => {
                 self.program = program;
                 self.symbols = symbols;
@@ -384,11 +408,13 @@ impl Realm {
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
                 self.module_loader = loader.or(module_loader);
+                self.module_byte_loader = byte_loader.or(module_byte_loader);
                 result
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
                 self.module_loader = module_loader;
+                self.module_byte_loader = module_byte_loader;
                 Err(error)
             }
         }
@@ -406,6 +432,7 @@ impl Realm {
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
         let mut module_loader = self.module_loader.take();
+        let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
         let packed = self.heap.mutate(|scope| {
@@ -424,6 +451,7 @@ impl Realm {
             };
             vm.web_storage_host = web_storage_host.take();
             vm.module_loader = module_loader.take();
+            vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
@@ -446,6 +474,7 @@ impl Realm {
                 vm.prng,
                 vm.web_storage_host.take(),
                 vm.module_loader.take(),
+                vm.module_byte_loader.take(),
             ))
         });
         match packed {
@@ -459,6 +488,7 @@ impl Realm {
                 prng,
                 host,
                 loader,
+                byte_loader,
             )) => {
                 self.program = program;
                 self.symbols = symbols;
@@ -468,11 +498,13 @@ impl Realm {
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
                 self.module_loader = loader.or(module_loader);
+                self.module_byte_loader = byte_loader.or(module_byte_loader);
                 result
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
                 self.module_loader = module_loader;
+                self.module_byte_loader = module_byte_loader;
                 Err(error)
             }
         }
@@ -1330,10 +1362,8 @@ pub(crate) enum Microtask<'gc> {
         specifier: String,
         /// `0` evaluates, `1` is `import.source`, `2` is `import.defer`.
         phase: u8,
-        /// The module request's `type` attribute is `"json"`.
-        json: bool,
-        /// The module request's `type` attribute is `"text"`.
-        text: bool,
+        /// Module type selected by the request's `type` attribute.
+        kind: crate::module_rec::ModuleType,
     },
 }
 
@@ -1421,6 +1451,7 @@ pub(crate) struct Interp<'gc> {
     microtasks: VecDeque<Microtask<'gc>>,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
     pub(crate) module_loader: Option<ModuleSourceLoader>,
+    pub(crate) module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     pub(crate) script_referrer: String,
     /// Environment parent shared by module environments.
     pub(crate) module_parent: Option<Gc<'gc, JsCell>>,

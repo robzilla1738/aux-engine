@@ -80,7 +80,18 @@ pub(crate) struct PreparedModule {
     /// `CreateTextModule` exports this string as `default`. The same path can
     /// also have a source-text record; the two are different modules.
     pub text: Option<String>,
+    /// File bytes of a bytes module. `None` unless this record is
+    /// `type: "bytes"`.
+    ///
+    /// `CreateBytesModule` copies these bytes into an immutable `ArrayBuffer`
+    /// and exports a `Uint8Array` view over it as `default`. The same path can
+    /// also have a source-text, text, or JSON record; each is a different
+    /// module because the requested type is part of module identity.
+    pub bytes: Option<Vec<u8>>,
 }
+
+/// Reads the raw bytes of a resolved `type: "bytes"` module id.
+pub(crate) type ModuleBytesLoader = Box<dyn Fn(&str) -> Result<Vec<u8>, String> + Send>;
 
 /// How a module record was requested. The path alone is not the identity:
 /// one file may be both a JavaScript module and a text or JSON module.
@@ -92,14 +103,18 @@ pub(crate) enum ModuleType {
     Json,
     /// `type: "text"`.
     Text,
+    /// `type: "bytes"`.
+    Bytes,
 }
 
 /// One module discovered by dynamic `import()`.
 pub(crate) struct NewModule {
     /// Resolved module id.
     pub id: String,
-    /// File source.
+    /// File source. Empty for a bytes module.
     pub source: String,
+    /// File bytes. `None` unless `kind` is [`ModuleType::Bytes`].
+    pub bytes: Option<Vec<u8>>,
     /// Requested module type.
     pub kind: ModuleType,
 }
@@ -120,13 +135,49 @@ pub(crate) struct ResolveError {
     pub message: String,
 }
 
+/// A module whose record was discovered but not yet linked.
+struct DiscoveredModule {
+    id: String,
+    script: Script,
+    json: Option<String>,
+    text: Option<String>,
+    bytes: Option<Vec<u8>>,
+    kind: ModuleType,
+}
+
+impl DiscoveredModule {
+    fn into_prepared(
+        self,
+        imports: Vec<ImportRec>,
+        exports: Vec<ExportRec>,
+        deps: Vec<usize>,
+        edges: Vec<(usize, bool)>,
+    ) -> PreparedModule {
+        PreparedModule {
+            id: self.id,
+            script: self.script,
+            imports,
+            exports,
+            deps,
+            edges,
+            json: self.json,
+            text: self.text,
+            bytes: self.bytes,
+        }
+    }
+}
+
 /// Parses `units` and resolves every specifier against `entry`.
+///
+/// `byte_loader` supplies the raw file bytes of `type: "bytes"` modules; text
+/// modules cannot carry them because the bytes need not be valid UTF-8.
 ///
 /// # Errors
 /// A missing module, a parse error, or a failed export resolution.
 pub(crate) fn prepare_graph(
     units: &[(String, String)],
     entry: &str,
+    byte_loader: Option<&ModuleBytesLoader>,
 ) -> Result<Vec<PreparedModule>, ResolveError> {
     let mut pending = vec![(entry.to_owned(), ModuleType::Source)];
     let mut order = Vec::new();
@@ -135,45 +186,75 @@ pub(crate) fn prepare_graph(
         if !seen.insert((id.clone(), kind)) {
             continue;
         }
-        let source = provided_source(units, &id)?;
-        let (script, json_source, text_source) = match kind {
+        let discovered = match kind {
             ModuleType::Json => {
+                let source = provided_source(units, &id)?;
                 if !crate::native::json_source_is_valid(&source) {
                     return Err(ResolveError {
                         message: format!("{id}: invalid JSON"),
                     });
                 }
-                (synthetic_default_script()?, Some(source), None)
+                DiscoveredModule {
+                    id,
+                    script: synthetic_default_script()?,
+                    json: Some(source),
+                    text: None,
+                    bytes: None,
+                    kind,
+                }
             }
-            ModuleType::Text => (synthetic_default_script()?, None, Some(source)),
+            ModuleType::Text => {
+                let source = provided_source(units, &id)?;
+                DiscoveredModule {
+                    id,
+                    script: synthetic_default_script()?,
+                    json: None,
+                    text: Some(source),
+                    bytes: None,
+                    kind,
+                }
+            }
+            ModuleType::Bytes => {
+                let loader = byte_loader.ok_or_else(|| ResolveError {
+                    message: format!("module '{id}' needs a byte loader"),
+                })?;
+                let bytes = loader(&id).map_err(|message| ResolveError { message })?;
+                DiscoveredModule {
+                    id,
+                    script: synthetic_default_script()?,
+                    json: None,
+                    text: None,
+                    bytes: Some(bytes),
+                    kind,
+                }
+            }
             ModuleType::Source => {
+                let source = provided_source(units, &id)?;
                 let script = ae_js_syntax::parse_module(&source).map_err(|err| ResolveError {
                     message: format!("{id}: {err}"),
                 })?;
                 for (request, request_kind) in typed_requests(&script, &id)? {
                     pending.push((request, request_kind));
                 }
-                (script, None, None)
+                DiscoveredModule {
+                    id,
+                    script,
+                    json: None,
+                    text: None,
+                    bytes: None,
+                    kind,
+                }
             }
         };
-        order.push((id, script, json_source, text_source, kind));
+        order.push(discovered);
     }
-    let ids: Vec<String> = order.iter().map(|(id, _, _, _, _)| id.clone()).collect();
-    let kinds: Vec<ModuleType> = order.iter().map(|(_, _, _, _, kind)| *kind).collect();
+    let ids: Vec<String> = order.iter().map(|module| module.id.clone()).collect();
+    let kinds: Vec<ModuleType> = order.iter().map(|module| module.kind).collect();
     let mut prepared = Vec::new();
-    for (id, script, json, text, _) in order {
-        let (imports, exports) = link_entries(&script, &id, &ids, &kinds)?;
-        let RequestEdges { deps, edges } = request_edges(&script, &id, &ids, &kinds)?;
-        prepared.push(PreparedModule {
-            id,
-            script,
-            imports,
-            exports,
-            deps,
-            edges,
-            json,
-            text,
-        });
+    for module in order {
+        let (imports, exports) = link_entries(&module.script, &module.id, &ids, &kinds)?;
+        let RequestEdges { deps, edges } = request_edges(&module.script, &module.id, &ids, &kinds)?;
+        prepared.push(module.into_prepared(imports, exports, deps, edges));
     }
     resolve_imports(&prepared)?;
     Ok(prepared)
@@ -191,7 +272,7 @@ pub(crate) fn extend_graph(
     let mut graph = existing.to_vec();
     let base = graph.len();
     for module in new_modules {
-        let (script, json_source, text_source) = match module.kind {
+        let (script, json_source, text_source, byte_source) = match module.kind {
             ModuleType::Json => {
                 if !crate::native::json_source_is_valid(&module.source) {
                     return Err(ResolveError {
@@ -202,19 +283,29 @@ pub(crate) fn extend_graph(
                     synthetic_default_script()?,
                     Some(module.source.clone()),
                     None,
+                    None,
                 )
             }
             ModuleType::Text => (
                 synthetic_default_script()?,
                 None,
                 Some(module.source.clone()),
+                None,
             ),
+            ModuleType::Bytes => {
+                let Some(bytes) = module.bytes.clone() else {
+                    return Err(ResolveError {
+                        message: format!("{}: byte loader returned no bytes", module.id),
+                    });
+                };
+                (synthetic_default_script()?, None, None, Some(bytes))
+            }
             ModuleType::Source => {
                 let script =
                     ae_js_syntax::parse_module(&module.source).map_err(|err| ResolveError {
                         message: format!("{}: {err}", module.id),
                     })?;
-                (script, None, None)
+                (script, None, None, None)
             }
         };
         graph.push(PreparedModule {
@@ -226,6 +317,7 @@ pub(crate) fn extend_graph(
             edges: Vec::new(),
             json: json_source,
             text: text_source,
+            bytes: byte_source,
         });
     }
     let ids: Vec<String> = graph.iter().map(|module| module.id.clone()).collect();
@@ -255,12 +347,15 @@ pub(crate) fn module_record_type(module: &PreparedModule) -> ModuleType {
         ModuleType::Json
     } else if module.text.is_some() {
         ModuleType::Text
+    } else if module.bytes.is_some() {
+        ModuleType::Bytes
     } else {
         ModuleType::Source
     }
 }
 
-fn module_type(attributes: &[(String, String)]) -> ModuleType {
+/// The module type a request selects with its `type` attribute.
+pub(crate) fn module_type(attributes: &[(String, String)]) -> ModuleType {
     match attributes
         .iter()
         .find(|(key, _)| key == "type")
@@ -268,6 +363,7 @@ fn module_type(attributes: &[(String, String)]) -> ModuleType {
     {
         Some("json") => ModuleType::Json,
         Some("text") => ModuleType::Text,
+        Some("bytes") => ModuleType::Bytes,
         _ => ModuleType::Source,
     }
 }

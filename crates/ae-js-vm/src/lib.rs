@@ -1062,6 +1062,119 @@ mod tests {
     }
 
     #[test]
+    fn bytes_module_default_is_an_immutable_uint8_array() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_module_byte_loader(|id| match id {
+            "/data.bin" => Ok(vec![0, 1, 2, 255]),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "import value from './data.bin' with { type: 'bytes' }; import * as ns from './data.bin' with { type: 'bytes' }; (value instanceof Uint8Array) + ':' + value.length + ':' + value.buffer.byteLength + ':' + value.buffer.immutable + ':' + Array.from(value).join(',') + ':' + (value.buffer instanceof ArrayBuffer) + ':' + (ns.default === value) + ':' + Object.getOwnPropertyNames(ns).length".to_owned(),
+            )],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:4:4:true:0,1,2,255:true:true:1");
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_module_buffer_rejects_resize_and_transfer() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_module_byte_loader(|id| match id {
+            "/data.bin" => Ok(vec![1, 2, 3]),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "import value from './data.bin' with { type: 'bytes' }; let resized = '', transferred = '', sliced = ''; try { value.buffer.resize(0); } catch (e) { resized = e.name; } try { value.buffer.transfer(); } catch (e) { transferred = e.name; } try { value.buffer.sliceToImmutable(0, 1).byteLength; } catch (e) { sliced = e.name; } resized + ':' + transferred + ':' + sliced + ':' + value.length".to_owned(),
+            )],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "TypeError:TypeError::3");
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_module_is_distinct_from_the_source_module_of_one_specifier() -> Result<(), VmError> {
+        let source = "export default 1;";
+        let mut realm = realm()?;
+        realm.set_module_byte_loader(|id| match id {
+            "/m.js" => Ok(source.as_bytes().to_vec()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[
+                (
+                    "/entry.js".to_owned(),
+                    "import raw from './m.js' with { type: 'bytes' }; import code from './m.js'; (raw instanceof Uint8Array) + ':' + raw.length + ':' + code".to_owned(),
+                ),
+                ("/m.js".to_owned(), source.to_owned()),
+            ],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, format!("true:{}:1", source.len()));
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_module_without_a_byte_loader_is_a_resolution_error() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let result = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "import value from './data.bin' with { type: 'bytes' }; value".to_owned(),
+            )],
+            "/entry.js",
+        );
+        assert!(
+            matches!(&result, Err(VmError::Resolution(message)) if message.contains("byte loader")),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_module_dynamic_import_reuses_the_same_view() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_script_referrer("/entry.js");
+        realm.set_module_byte_loader(|id| match id {
+            "/data.bin" => Ok(vec![7, 8]),
+            "/only.bin" => Ok(vec![42]),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "import value from './data.bin' with { type: 'bytes' }; const again = await import('./data.bin', { with: { type: 'bytes' } }); const only = await import('./only.bin', { with: { type: 'bytes' } }); (again.default === value) + ':' + again.default.length + ':' + only.default[0]".to_owned(),
+            )],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "true:2:42");
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_module_exports_only_default() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.set_module_byte_loader(|id| match id {
+            "/data.bin" => Ok(vec![0]),
+            other => Err(format!("missing module {other}")),
+        });
+        let result = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "import { length } from './data.bin' with { type: 'bytes' }; length".to_owned(),
+            )],
+            "/entry.js",
+        );
+        assert!(matches!(result, Err(VmError::Resolution(_))), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
     fn json_module_invalid_text_and_named_imports_are_resolution_errors() -> Result<(), VmError> {
         {
             let mut realm = realm()?;

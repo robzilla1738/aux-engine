@@ -651,6 +651,7 @@ impl Test262Executor for AeJsVmTest262Executor {
 fn install_module_loader(realm: &mut Realm, case: &Test262Case) {
     realm.set_script_referrer(case.path.display().to_string());
     realm.set_module_loader(|id| fs::read_to_string(id).map_err(|err| err.to_string()));
+    realm.set_module_byte_loader(|id| fs::read(id).map_err(|err| err.to_string()));
 }
 
 fn load_module_graph(realm: &mut Realm, case: &Test262Case) -> Result<EvalOutcome, VmError> {
@@ -969,11 +970,13 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
     if feature == "Intl.Era-monthcode" {
         return None;
     }
-    // `import-attributes`, `import-defer`, and `import-text` are implemented.
+    // `import-attributes`, `import-defer`, `import-text`, and `import-bytes`
+    // are implemented.
     if feature.starts_with("import-")
         && feature != "import-attributes"
         && feature != "import-defer"
         && feature != "import-text"
+        && feature != "import-bytes"
     {
         return Some("module loading and import/export evaluation are absent from ae-js-vm");
     }
@@ -1528,6 +1531,27 @@ mod tests {
             let outcome = execute(&executor, source)??;
             assert_eq!(outcome, JsCompletion::Normal);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_module_loads_raw_file_bytes_through_the_host_loader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("bytes-module")?;
+        let executor = fixture.executor()?;
+        let fixture_bytes = [0u8, 159, 146, 150];
+        fs::write(fixture.root.join("test/data.bin"), fixture_bytes)?;
+        let source = "/*---\ndescription: bytes module\nflags: [module]\nfeatures: [import-attributes, import-bytes]\n---*/\nimport value from './data.bin' with { type: 'bytes' };\nassert(value instanceof Uint8Array);\nassert.sameValue(value.length, 4);\nassert.sameValue(value[1], 159);\nassert.sameValue(value.buffer.immutable, true);\n";
+        let path = fixture.root.join("test/case.js");
+        fs::write(&path, source)?;
+        let case = Test262Case {
+            test_id: "test/case.js".to_owned(),
+            path,
+            source: source.to_owned(),
+            metadata: parse_test262_frontmatter(source)?,
+        };
+        let completion = executor.execute(Test262Tier::Tier0Interpreter, &case)?;
+        assert_eq!(completion, JsCompletion::Normal);
         Ok(())
     }
 

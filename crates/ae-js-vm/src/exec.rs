@@ -1233,6 +1233,10 @@ struct Frame<'gc> {
     param_phase: bool,
     /// True only for an eval script execution frame.
     eval_frame: bool,
+    /// Eval frame created by the test262 `$262.evalScript` host hook, which
+    /// evaluates as a classic script: unlike eval code, its global bindings
+    /// are non-configurable (ECMA-262 §16.1.7 vs §19.2.1.1).
+    classic_script: bool,
     /// Frame that owns the function `this` binding for direct eval. Eval has no
     /// function environment of its own; `this` and derived-constructor initialization
     /// delegate to the calling frame (ECMA-262 §9.1.1.3, §19.2.1.1).
@@ -1262,6 +1266,9 @@ struct Meta {
     registers: u32,
     strict: bool,
     arrow: bool,
+    /// The body may evaluate `new.target`, and eval code it contains inherits
+    /// that capability (ECMA-262 §19.2.1.1 step 11.5).
+    new_target: bool,
     derived: bool,
     class_ctor: bool,
     construct: bool,

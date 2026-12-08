@@ -82,6 +82,10 @@ pub(crate) enum Tok {
         /// UTF-16 code units when `value` cannot hold them: the literal
         /// contains an unpaired surrogate. `None` means `value` is exact.
         units: Option<Vec<u16>>,
+        /// The literal spelled at least one escape sequence. A directive
+        /// whose StringLiteral contains an escape is not a Directive
+        /// (ECMA-262 §11.8.4).
+        escaped: bool,
     },
     Regex {
         pattern: String,
@@ -689,6 +693,9 @@ impl<'a> Lexer<'a> {
         legacy: NumericLegacy,
         _dummy: bool,
     ) -> Result<Tok, SyntaxError> {
+        // The leading dot is already consumed, so the literal starts one
+        // byte back; the raw span still has to pass separator validation.
+        let start = self.i.saturating_sub(1);
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() || c == '_' {
                 if c != '_' {
@@ -719,6 +726,10 @@ impl<'a> Lexer<'a> {
             return Err(self.error("BigInt literal must be an integer"));
         }
         self.reject_ident_suffix()?;
+        let span = self.src.get(start..self.i).unwrap_or("");
+        if span.contains('_') && !numeric_separators_valid(span) {
+            return Err(self.error("numeric separator is not allowed here"));
+        }
         Ok(Tok::Number {
             value: parse_decimal(&text)?,
             legacy,
@@ -755,21 +766,19 @@ impl<'a> Lexer<'a> {
 
     fn read_string(&mut self, quote: char) -> Result<Tok, SyntaxError> {
         self.bump();
-        let (value, legacy, units) = self.scan_quoted(quote, false)?;
+        let (value, legacy, units, escaped) = self.scan_quoted(quote, false)?;
         Ok(Tok::String {
             value,
             legacy_octal_escape: legacy,
             units,
+            escaped,
         })
     }
 
-    fn scan_quoted(
-        &mut self,
-        quote: char,
-        template: bool,
-    ) -> Result<(String, bool, Option<Vec<u16>>), SyntaxError> {
+    fn scan_quoted(&mut self, quote: char, template: bool) -> Result<ScannedString, SyntaxError> {
         let mut units = Vec::new();
         let mut legacy = false;
+        let mut escaped = false;
         loop {
             let Some(ch) = self.bump() else {
                 return Err(self.error(if template {
@@ -782,6 +791,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
             if ch == '\\' {
+                escaped = true;
                 let Some(esc) = self.bump() else {
                     return Err(self.error("unterminated escape"));
                 };
@@ -811,17 +821,28 @@ impl<'a> Lexer<'a> {
                             return Err(self.error("octal escape in template literal"));
                         }
                         legacy = true;
-                        push_scalar(&mut units, self.octal_escape(c)?);
+                        if c == '8' || c == '9' {
+                            // `NonOctalDecimalEscapeSequence :: 8 | 9` is the
+                            // digit itself, and consumes no further digits
+                            // (ECMA-262 §B.1.2).
+                            push_scalar(&mut units, c);
+                        } else {
+                            push_scalar(&mut units, self.octal_escape(c)?);
+                        }
                     }
                     other => push_scalar(&mut units, other),
                 }
-            } else if is_line_terminator(ch) && !template {
+            } else if matches!(ch, '\n' | '\r') && !template {
+                // Since the JSON superset change, U+2028 and U+2029 may
+                // appear literally inside string literals; only CR and LF
+                // remain terminators there (ECMA-262 §12.9.4).
                 return Err(self.error("unterminated string"));
             } else {
                 push_scalar(&mut units, ch);
             }
         }
-        Ok(finish_string_units(units, legacy))
+        let (text, legacy_octal_escape, units) = finish_string_units(units, legacy);
+        Ok((text, legacy_octal_escape, units, escaped))
     }
 
     /// One `\u` escape inside a string: a braced form is a Unicode scalar,
@@ -1136,9 +1157,11 @@ impl<'a> Lexer<'a> {
 
     fn skip_ws_and_comments(&mut self) -> Result<bool, SyntaxError> {
         if self.i == 0 && self.src.starts_with("#!") {
+            // A hashbang comment ends at the first LineTerminator of any
+            // kind — CR, LF, LS, or PS (ECMA-262 §12.5 `SingleLineCommentChar`).
             while let Some(ch) = self.peek() {
                 self.bump();
-                if ch == '\n' {
+                if is_line_terminator(ch) {
                     break;
                 }
             }
@@ -1239,12 +1262,40 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// A scanned string literal: its scalar text, whether it contains a legacy
+/// octal or `\8`/`\9` escape, its UTF-16 units when it holds an unpaired
+/// surrogate, and whether it spelled any escape at all.
+type ScannedString = (String, bool, Option<Vec<u16>>, bool);
+
 fn is_ident_start(ch: char) -> bool {
-    ch == '$' || ch == '_' || is_xid_start(ch)
+    ch == '$' || ch == '_' || is_xid_start(ch) || is_other_id_start(ch)
 }
 
 fn is_ident_continue(ch: char) -> bool {
-    ch == '$' || ch == '\u{200c}' || ch == '\u{200d}' || is_xid_continue(ch)
+    ch == '$'
+        || ch == '\u{200c}'
+        || ch == '\u{200d}'
+        || is_xid_continue(ch)
+        || is_other_id_start(ch)
+        || is_other_id_continue(ch)
+}
+
+/// Grandfathered `Other_ID_Start` code points (Unicode 4.0 and 9.0) that the
+/// XID properties do not cover (ECMA-262 §12.7.1, Table 61).
+fn is_other_id_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212e}' | '\u{309b}' | '\u{309c}'
+    )
+}
+
+/// `Other_ID_Continue` code points (Unicode 4.1, 5.1, and 6.0) that
+/// `XID_Continue` does not already include (ECMA-262 §12.7.1, Table 62).
+fn is_other_id_continue(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00b7}' | '\u{0387}' | '\u{1369}'..='\u{1371}' | '\u{19da}'
+    )
 }
 
 fn push_scalar(units: &mut Vec<u16>, ch: char) {

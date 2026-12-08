@@ -612,6 +612,9 @@ pub enum Expr {
         legacy_octal_escape: bool,
         /// UTF-16 code units when the literal contains an unpaired surrogate.
         units: Option<Vec<u16>>,
+        /// The literal spelled at least one escape sequence, so it cannot be
+        /// a Directive (ECMA-262 §11.8.4).
+        escaped: bool,
     },
     /// Regular expression literal.
     Regex {

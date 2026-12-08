@@ -691,6 +691,56 @@ mod tests {
     }
 
     #[test]
+    fn pattern_early_errors_follow_the_unicode_flag() -> Result<(), RegexError> {
+        // Annex B permits these shapes in BMP patterns only.
+        for (pattern, flags) in [
+            (r"{2}", ""),
+            (r"{2,}", ""),
+            (r"{2,3}", ""),
+            (r"(?<=.)?", ""),
+            (r"(?<!.)?", ""),
+        ] {
+            error_from(RegExp::compile(pattern, flags), pattern)?;
+        }
+        for (pattern, flags) in [
+            (r"(?=.)?", "u"),
+            (r"(?!.)*", "u"),
+            (r"(?<=.){2,3}", "u"),
+            (r"(?<!.)+", "u"),
+            (r"[\d-a]", "u"),
+            (r"[\s-\d]", "u"),
+            (r"[%-\d]", "u"),
+            (r"[--\d]", "u"),
+            (r"(?<a>.)\k", ""),
+            (r"\k(?<a>.)", ""),
+        ] {
+            error_from(RegExp::compile(pattern, flags), pattern)?;
+        }
+        // Quantifiable lookahead stays legal outside Unicode mode, and `\k`
+        // without a `<` is an identity escape when no GroupName exists.
+        RegExp::compile(r"(?=a)?a", "")?;
+        RegExp::compile(r"\k", "")?;
+        Ok(())
+    }
+
+    #[test]
+    fn nul_and_unbounded_unicode_escapes() -> Result<(), RegexError> {
+        // `\0` is the NUL escape in Unicode mode (no backreference exists).
+        assert_eq!(matched(r"^\0a$", "u", "\0a")?.as_deref(), Some("\0a"));
+        // Leading zeros do not count against the six significant hex digits.
+        assert_eq!(
+            matched(r"^\u{000000003f}$", "u", "?")?.as_deref(),
+            Some("?")
+        );
+        assert_eq!(
+            matched(r"^\u{10ffff}$", "u", "\u{10ffff}")?.as_deref(),
+            Some("\u{10ffff}")
+        );
+        error_from(RegExp::compile(r"\u{110000}", "u"), "out of range")?;
+        Ok(())
+    }
+
+    #[test]
     fn catastrophic_nested_quantifier_is_linear() -> Result<(), RegexError> {
         let re = RegExp::compile(r"^(?:a+)+$", "")?;
         assert_eq!(re.engine_kind(), EngineKind::Linear);

@@ -2872,6 +2872,7 @@ impl<'gc> Interp<'gc> {
             var_env,
             param_phase: false,
             eval_frame: false,
+            classic_script: false,
             this_owner: None,
             in_function: true,
             super_property: callee

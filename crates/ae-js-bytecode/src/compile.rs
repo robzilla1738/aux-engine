@@ -47,7 +47,7 @@ fn err(message: impl Into<String>) -> CompileError {
 /// Returns [`CompileError`] for a statement or expression that cannot be lowered.
 /// The compiler does not skip statements.
 pub fn compile_script(script: &Script) -> Result<Program, CompileError> {
-    compile_script_with_super(script, false, false, false)
+    compile_script_with_super(script, false, false, false, false)
 }
 
 /// Compiles eval source with the direct caller's `super` availability.
@@ -65,12 +65,14 @@ pub fn compile_script_with_super(
     allow_super_property: bool,
     allow_super_call: bool,
     no_arguments: bool,
+    new_target_allowed: bool,
 ) -> Result<Program, CompileError> {
     compile_script_eval(
         script,
         allow_super_property,
         allow_super_call,
         no_arguments,
+        new_target_allowed,
         &[],
     )
 }
@@ -84,6 +86,7 @@ pub fn compile_script_eval(
     allow_super_property: bool,
     allow_super_call: bool,
     no_arguments: bool,
+    new_target_allowed: bool,
     private_names: &[(String, String)],
 ) -> Result<Program, CompileError> {
     Ok(compile_script_parts(
@@ -91,6 +94,7 @@ pub fn compile_script_eval(
         allow_super_property,
         allow_super_call,
         no_arguments,
+        new_target_allowed,
         private_names,
     )?
     .0)
@@ -101,6 +105,7 @@ fn compile_script_parts(
     allow_super_property: bool,
     allow_super_call: bool,
     no_arguments: bool,
+    new_target_allowed: bool,
     private_names: &[(String, String)],
 ) -> Result<(Program, u32), CompileError> {
     // ECMA-262 §14.3.3 early error: using declarations require an enclosing
@@ -142,6 +147,7 @@ fn compile_script_parts(
         length: 0,
         strict: script.strict,
         arrow: false,
+        new_target: new_target_allowed,
         is_async: script.module && module_body_awaits(&script.body),
         is_generator: false,
         derived: false,
@@ -153,6 +159,7 @@ fn compile_script_parts(
     compiler.current = 0;
     compiler.env_depth = 1;
     compiler.completing = true;
+    compiler.new_target = new_target_allowed;
     let kind = if script.module {
         ScopeKind::Module
     } else {
@@ -194,7 +201,7 @@ pub fn compile_module(script: &Script) -> Result<CompiledModule, CompileError> {
     if !script.module {
         return Err(err("compile_module requires a module goal script"));
     }
-    let (program, eval_pc) = compile_script_parts(script, false, false, false, &[])?;
+    let (program, eval_pc) = compile_script_parts(script, false, false, false, false, &[])?;
     Ok(CompiledModule { program, eval_pc })
 }
 
@@ -493,6 +500,12 @@ struct FuncMeta {
     length: u32,
     strict: bool,
     arrow: bool,
+    /// The function body may evaluate `new.target`: true for every ordinary
+    /// function, method, or constructor body and for class field initializers
+    /// and static blocks (where it is `undefined`), inherited by arrows, and
+    /// false only at script/module/eval top level (ECMA-262 §13.3, Script
+    /// early errors).
+    new_target: bool,
     is_async: bool,
     is_generator: bool,
     derived: bool,
@@ -513,6 +526,8 @@ struct Compiler {
     allows_super: bool,
     allows_super_call: bool,
     no_arguments: bool,
+    /// `new.target` is in scope in the function body currently compiled.
+    new_target: bool,
     /// Function names already initialized for the active body.
     skip_fn: Vec<String>,
     /// Sloppy annex-B block functions instantiated at block entry — their
@@ -584,6 +599,7 @@ impl Compiler {
             registers: 0,
             strict: meta.strict,
             arrow: meta.arrow,
+            new_target: meta.new_target,
             is_async: meta.is_async,
             is_generator: meta.is_generator,
             derived: meta.derived,
@@ -3287,6 +3303,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived: false,
@@ -3297,6 +3314,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.no_arguments = true;
         self.loops.clear();
@@ -3613,6 +3631,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived: false,
@@ -3623,6 +3642,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.no_arguments = false;
         self.loops.clear();
@@ -3649,6 +3669,7 @@ impl Compiler {
             length: 1,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived: false,
@@ -3659,6 +3680,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.no_arguments = false;
         self.loops.clear();
@@ -3703,6 +3725,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived: false,
@@ -3713,6 +3736,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.no_arguments = true;
         self.loops.clear();
@@ -3796,6 +3820,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived: false,
@@ -3806,6 +3831,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.no_arguments = true;
         self.loops.clear();
@@ -3881,6 +3907,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived: false,
@@ -3891,6 +3918,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.no_arguments = true;
         self.loops.clear();
@@ -3916,6 +3944,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            new_target: true,
             is_async: false,
             is_generator: false,
             derived,
@@ -3926,6 +3955,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.completing = false;
         self.allows_super = derived;
@@ -4062,6 +4092,7 @@ impl Compiler {
             length,
             strict: func.strict || inherited_strict,
             arrow,
+            new_target: if arrow { self.new_target } else { true },
             is_async: func.is_async,
             is_generator: func.is_generator,
             derived,
@@ -4072,6 +4103,7 @@ impl Compiler {
         });
         let saved = self.snapshot();
         self.current = idx;
+        self.new_target = self.functions[idx].new_target;
         self.env_depth = 0;
         self.loops.clear();
         self.completing = false;
@@ -4384,6 +4416,12 @@ impl Compiler {
             }
             Expr::Super => Err(err("'super' is only valid in a call or member expression")),
             Expr::NewTarget => {
+                // Script early error: `new.target` is only legal where a
+                // function body (or an arrow inheriting one) supplies the
+                // binding (ECMA-262 §13.3).
+                if !self.new_target {
+                    return Err(err("new.target is not allowed outside a function body"));
+                }
                 let dst = self.reg()?;
                 self.emit(Op::LoadNewTarget { dst });
                 Ok(dst)
@@ -4422,6 +4460,7 @@ impl Compiler {
                 value,
                 legacy_octal_escape,
                 units,
+                ..
             } => {
                 if *legacy_octal_escape && self.functions[self.current].strict {
                     return Err(err("legacy octal escape is not allowed in strict mode"));
@@ -4969,6 +5008,7 @@ impl Compiler {
             allows_super: self.allows_super,
             allows_super_call: self.allows_super_call,
             no_arguments: self.no_arguments,
+            new_target: self.new_target,
             skip_len: self.skip_fn.len(),
             pending_receiver: self.pending_receiver,
         }
@@ -4982,6 +5022,7 @@ impl Compiler {
         self.allows_super = snap.allows_super;
         self.allows_super_call = snap.allows_super_call;
         self.no_arguments = snap.no_arguments;
+        self.new_target = snap.new_target;
         self.skip_fn.truncate(snap.skip_len);
         self.pending_receiver = snap.pending_receiver;
     }
@@ -7158,6 +7199,7 @@ fn check_nested(stmt: &Stmt, strict: bool) -> Result<(), CompileError> {
 
 struct Snap {
     no_arguments: bool,
+    new_target: bool,
     current: usize,
     env_depth: u32,
     loops: Vec<Loop>,

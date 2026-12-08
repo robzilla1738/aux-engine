@@ -2987,7 +2987,7 @@ impl<'gc> Interp<'gc> {
         typed_array: Val<'gc>,
         index: Val<'gc>,
     ) -> Result<(View<'gc>, u64), Fail<'gc>> {
-        self.atomic_view_waitable(typed_array, index, false)
+        self.atomic_view_waitable(typed_array, index, false, false)
     }
     /// Write-mode validation — immutable backing rejects the operation
     /// inside ValidateTypedArray, before index conversion runs user code
@@ -3004,17 +3004,23 @@ impl<'gc> Interp<'gc> {
         if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
             return Err(self.type_error("Atomics cannot write an immutable ArrayBuffer"));
         }
-        self.atomic_view_waitable(typed_array, index, false)
+        self.atomic_view_waitable(typed_array, index, false, false)
     }
 
     /// Spec: ECMA-262 §25.4.3.1/§25.4.3.2 — element-kind validation precedes
-    /// index conversion, and `wait`/`notify` further restrict the kinds to
+    /// index conversion, and `wait`/`waitAsync` further restrict the kinds to
     /// the waitable pair before any user code can run.
+    ///
+    /// `require_shared` distinguishes `ValidateSharedIntegerTypedArray`
+    /// (`wait`/`waitAsync`, which reject a non-shared buffer before index
+    /// coercion) from `ValidateIntegerTypedArray` (`notify`, which accepts a
+    /// non-shared buffer and reports zero waiters).
     fn atomic_view_waitable(
         &mut self,
         typed_array: Val<'gc>,
         index: Val<'gc>,
         waitable: bool,
+        require_shared: bool,
     ) -> Result<(View<'gc>, u64), Fail<'gc>> {
         let Some(cell) = self.kind_cell(typed_array, KIND_TYPED_ARRAY)? else {
             return Err(self.type_error("Atomics operations expect a typed array"));
@@ -3031,7 +3037,7 @@ impl<'gc> Interp<'gc> {
         }
         let view = self.typed_view(cell)?;
         self.require_attached(view.buffer)?;
-        if waitable
+        if require_shared
             && self.cell_kind(Val::from_cell(view.buffer))? != Some(KIND_SHARED_ARRAY_BUFFER)
         {
             // ValidateSharedIntegerTypedArray rejects a non-shared buffer
@@ -3186,9 +3192,11 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(matches!(number, 1.0 | 2.0 | 4.0 | 8.0)))
     }
 
-    /// Spec: ECMA-262 §25.4.11 — a single-threaded agent can never be woken,
-    /// so a matching wait is `timed-out` rather than a deadlock. Validation
-    /// and the `not-equal` fast path follow the specification exactly.
+    /// Spec: ECMA-262 §25.4.11 — a single-threaded agent can never be woken.
+    /// Argument coercion follows spec order: view, index, value, then timeout.
+    /// A mismatched value and a zero timeout return without suspending, so the
+    /// host can still probe shareability and observe `not-equal`; any longer,
+    /// matching wait is rejected because this agent may not block.
     fn atomics_wait(
         &mut self,
         typed_array: Val<'gc>,
@@ -3197,11 +3205,7 @@ impl<'gc> Interp<'gc> {
         timeout: Val<'gc>,
         has_timeout: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view_waitable(typed_array, index, true)?;
-        let shared = self.cell_kind(Val::from_cell(view.buffer))? == Some(KIND_SHARED_ARRAY_BUFFER);
-        if !shared {
-            return Err(self.type_error("Atomics.wait requires a shared buffer"));
-        }
+        let (view, position) = self.atomic_view_waitable(typed_array, index, true, true)?;
         let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
         let width = element_size(view.kind);
         let mask = mask_for_width(width);
@@ -3210,22 +3214,31 @@ impl<'gc> Interp<'gc> {
         } else {
             f64::INFINITY
         };
+        // §25.4.11 step 5: NaN becomes +∞; otherwise the timeout clamps at +0.
+        let t = if ms.is_nan() {
+            f64::INFINITY
+        } else {
+            ms.max(0.0)
+        };
+        // A mismatched value returns before any suspension decision; the
+        // harness relies on this to probe shareability without blocking.
         let prior = self.atomic_bits_read(&view, position)?;
         if prior & mask != expect_bits & mask {
-            // §25.4.11 step 10: a mismatched value returns before CanBlock.
             return self.new_string("not-equal");
         }
-        if ms == 0.0 {
-            // §25.4.11 step 11: a zero timeout also returns before CanBlock.
+        if t == 0.0 {
+            // §25.4.11 step 14: a zero timeout still compares the value first.
             return self.new_string("timed-out");
         }
-        // §25.4.11 step 12: this shell is not an agent that may block.
+        // §25.4.11 step 7: this shell is not an agent that may block.
         Err(self.type_error("Atomics.wait cannot block on the main agent"))
     }
 
-    /// §25.4.12 `Atomics.waitAsync`: the shape of the result object is real;
-    /// without a second agent there is no waiter queue to wake, so a value
-    /// match resolves as timed out.
+    /// Spec: ECMA-262 §25.4.12 `Atomics.waitAsync`: argument validation mirrors
+    /// `wait`, but a matching wait is legal without suspension. The host layer
+    /// replaces the pending promise with a waiter that a matching `notify` (or a
+    /// deterministic host timeout) resolves; this fallback resolves it as timed
+    /// out so the result shape is always a real promise.
     fn atomics_wait_async(
         &mut self,
         typed_array: Val<'gc>,
@@ -3234,25 +3247,29 @@ impl<'gc> Interp<'gc> {
         timeout: Val<'gc>,
         has_timeout: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view_waitable(typed_array, index, true)?;
-        if self.cell_kind(Val::from_cell(view.buffer))? != Some(KIND_SHARED_ARRAY_BUFFER) {
-            return Err(self.type_error("Atomics.waitAsync requires a shared buffer"));
-        }
+        let (view, position) = self.atomic_view_waitable(typed_array, index, true, true)?;
         let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
         let width = element_size(view.kind);
         let mask = mask_for_width(width);
+        let ms = if has_timeout {
+            self.to_number(timeout)?
+        } else {
+            f64::INFINITY
+        };
+        let t = if ms.is_nan() {
+            f64::INFINITY
+        } else {
+            ms.max(0.0)
+        };
         let prior = self.atomic_bits_read(&view, position)?;
         let result = self.new_object()?;
         let same = prior & mask == expect_bits & mask;
         let immediate = if !same {
             Some("not-equal")
+        } else if t == 0.0 {
+            Some("timed-out")
         } else {
-            let ms = if has_timeout {
-                self.to_number(timeout)?
-            } else {
-                f64::INFINITY
-            };
-            (ms == 0.0 || ms.is_nan()).then_some("timed-out")
+            None
         };
         if let Some(word) = immediate {
             self.create_data_str(result, "async", Val::bool(false))?;
@@ -3261,6 +3278,8 @@ impl<'gc> Interp<'gc> {
             return Ok(result);
         }
         let intrinsic = Val::from_cell(self.promise_ctor);
+        // The host replaces this placeholder promise; resolving it keeps the
+        // observable shape valid for embedders without an agent host.
         let word = self.new_string("timed-out")?;
         let promise = self.promise_resolve_op(intrinsic, word)?;
         self.create_data_str(result, "async", Val::bool(true))?;
@@ -3268,10 +3287,12 @@ impl<'gc> Interp<'gc> {
         Ok(result)
     }
 
-    /// Spec: ECMA-262 §25.4.12 — with no waiter queue there is nothing to wake;
-    /// validation still applies and the count of awoken agents is zero.
-    /// Spec: ECMA-262 §25.4.14 — non-shared memory has no waiter queue, so
-    /// notification validates and then reports zero rather than throwing.
+    /// Spec: ECMA-262 §25.4.14 — `notify` validates the integer typed array,
+    /// the index (length snapshot first), then `count`, and only afterwards
+    /// observes that a non-shared buffer has no waiter list and reports zero.
+    /// A shared buffer has no native waiters in this single-threaded shell, so
+    /// the native count is also zero; the Test262 host layer adds its own
+    /// registered waiters.
     fn atomics_notify(
         &mut self,
         typed_array: Val<'gc>,
@@ -3279,16 +3300,12 @@ impl<'gc> Interp<'gc> {
         count: Val<'gc>,
         has_count: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view_waitable(typed_array, index, true)?;
-        let _ = position;
-        let _ = view;
+        let (_view, _position) = self.atomic_view_waitable(typed_array, index, true, false)?;
         if has_count && !self.is_undefined(count) {
-            let n = self.to_integer(count)?;
-            if n < 0.0 {
-                // A negative count clamps to zero rather than throwing; the
-                // waiter queue is empty either way in this implementation.
-            }
+            // §25.4.14 step 4: the count conversion can run user code and throw.
+            let _ = self.to_integer(count)?;
         }
+        // §25.4.14 step 7: non-shared memory has no blockers to wake.
         Ok(Val::number(0.0))
     }
 

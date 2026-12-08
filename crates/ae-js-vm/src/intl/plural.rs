@@ -4,10 +4,12 @@
 use ae_gc::{Gc, GcError};
 use fixed_decimal::Decimal;
 use icu_locale::Locale;
-use icu_plurals::{PluralCategory, PluralRuleType, PluralRules, PluralRulesWithRanges};
+use icu_plurals::{
+    PluralCategory, PluralOperands, PluralRuleType, PluralRules, PluralRulesWithRanges,
+};
 
 use super::digits::Dec;
-use super::number::{DigitOptions, define_resolved, set_digit_options};
+use super::number::{Formatter, define_resolved, set_digit_options};
 use super::{
     Boot, Call, N_INTL_BASE, Slots, array_from_strings, canonicalize_locale_list,
     coerce_options_to_object, create_instance, get_locale_matcher, get_string_option,
@@ -61,18 +63,43 @@ fn data_locale(slots: &Slots) -> Locale {
         .unwrap_or(Locale::UNKNOWN)
 }
 
-/// The formatted digits of `value` as plural operands source.
-///
-/// Spec: ECMA-402 §17.5.2 ResolvePlural steps 4–6 (FormatNumericToString,
-/// then PluralRuleSelect over the formatted string).
-pub(crate) fn operand_decimal(slots: &Slots, value: f64) -> Decimal {
-    let rounded = DigitOptions::from_slots(slots).round(&Dec::from_f64(value.abs()));
+/// The rounded digits of `value` under the digit options, and the notation
+/// exponent that scaled it.
+fn significant_decimal(slots: &Slots, value: f64) -> (Decimal, i32) {
+    let (rounded, exponent) = Formatter::new(slots).significand(&Dec::from_f64(value.abs()));
     let text = if rounded.fraction.is_empty() {
         rounded.integer
     } else {
         format!("{}.{}", rounded.integer, rounded.fraction)
     };
-    text.parse::<Decimal>().unwrap_or_else(|_| Decimal::from(0))
+    (
+        text.parse::<Decimal>().unwrap_or_else(|_| Decimal::from(0)),
+        exponent,
+    )
+}
+
+/// The formatted digits of `value` as plural operands source.
+///
+/// Spec: ECMA-402 §17.5.2 ResolvePlural steps 4–6 (FormatNumericToString,
+/// then PluralRuleSelect over the formatted string).
+pub(crate) fn operand_decimal(slots: &Slots, value: f64) -> Decimal {
+    significant_decimal(slots, value).0
+}
+
+/// The plural operands of `value`, including the compact exponent operand
+/// `c` of CLDR plurals (ECMA-402 §17.5.1 PluralRuleSelect). Compact notation
+/// selects the plural form of the compact significand, e.g. `1.5` at
+/// exponent `6` for 1,500,000.
+fn operands(slots: &Slots, value: f64) -> PluralOperands {
+    let (decimal, exponent) = significant_decimal(slots, value);
+    if slot(slots, "notation") == "compact"
+        && let Ok(exponent) = u8::try_from(exponent)
+        && exponent > 0
+    {
+        // The operands constructor that carries the compact exponent.
+        return PluralOperands::from_significand_and_exponent(&decimal.absolute, exponent);
+    }
+    PluralOperands::from(&decimal)
 }
 
 pub(super) fn call<'gc>(
@@ -131,7 +158,7 @@ pub(super) fn call<'gc>(
                 else {
                     return Err(crate::exec::host("plural rules data is unavailable"));
                 };
-                category_name(rules.category_for(&operand_decimal(&slots, number)))
+                category_name(rules.category_for(operands(&slots, number)))
             } else {
                 "other"
             };
@@ -162,7 +189,7 @@ pub(super) fn call<'gc>(
             };
             let category = |value: f64| {
                 if value.is_finite() {
-                    rules.rules().category_for(&operand_decimal(&slots, value))
+                    rules.rules().category_for(operands(&slots, value))
                 } else {
                     PluralCategory::Other
                 }
@@ -231,5 +258,41 @@ pub(super) fn call<'gc>(
         _ => Err(crate::exec::host(format!(
             "unknown Intl.PluralRules native {id}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slots(notation: &str) -> Slots {
+        let mut slots = Slots::new();
+        slots.insert("dataLocale".to_owned(), "fr".to_owned());
+        slots.insert("notation".to_owned(), notation.to_owned());
+        slots.insert("compactDisplay".to_owned(), "short".to_owned());
+        slots.insert("roundingPriority".to_owned(), "auto".to_owned());
+        slots.insert("roundingType".to_owned(), "morePrecision".to_owned());
+        slots.insert("minimumFractionDigits".to_owned(), "0".to_owned());
+        slots.insert("maximumFractionDigits".to_owned(), "0".to_owned());
+        slots.insert("minimumSignificantDigits".to_owned(), "1".to_owned());
+        slots.insert("maximumSignificantDigits".to_owned(), "2".to_owned());
+        slots
+    }
+
+    #[test]
+    fn compact_notation_supplies_the_compact_exponent() {
+        // 1,500,000 is the compact significand 1.5 at exponent 6.
+        let mut significand = Decimal::from(15);
+        significand.multiply_pow10(-1);
+        assert_eq!(
+            operands(&slots("compact"), 1.5e6),
+            PluralOperands::from_significand_and_exponent(&significand.absolute, 6)
+        );
+        // Standard notation keeps the whole number and no compact exponent.
+        let whole = Decimal::from(1_500_000);
+        assert_eq!(
+            operands(&slots("standard"), 1.5e6),
+            PluralOperands::from(&whole)
+        );
     }
 }

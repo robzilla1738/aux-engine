@@ -5,6 +5,9 @@
 //! separators, grouping, signs, currency/percent/compact/unit affixes come
 //! from ICU4X (`icu_decimal`, `icu_experimental::dimension`).
 
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
 use ae_gc::{Gc, GcError};
 use fixed_decimal::{Decimal, Sign};
 use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
@@ -818,12 +821,169 @@ enum SignKind {
     Plus,
 }
 
+/// CLDR `numberingSystems.xml` simple digit mappings (CLDR 49) for the
+/// numbering systems that ICU4X's compiled `DecimalDigitsV1` payload does not
+/// carry: that data is deduplicated to the systems reachable as a locale
+/// default, while ECMA-402 §6.7.1 enumerates every system with a simple digit
+/// mapping. A formatter for one of these numbering systems falls back to
+/// transliterating the ASCII digits the decimal formatter produced.
+const CLDR_DIGITS: &[(&str, &str)] = &[
+    ("ahom", "𑜰𑜱𑜲𑜳𑜴𑜵𑜶𑜷𑜸𑜹"),
+    ("bali", "᭐᭑᭒᭓᭔᭕᭖᭗᭘᭙"),
+    ("bhks", "𑱐𑱑𑱒𑱓𑱔𑱕𑱖𑱗𑱘𑱙"),
+    ("brah", "𑁦𑁧𑁨𑁩𑁪𑁫𑁬𑁭𑁮𑁯"),
+    ("cham", "꩐꩑꩒꩓꩔꩕꩖꩗꩘꩙"),
+    ("diak", "𑥐𑥑𑥒𑥓𑥔𑥕𑥖𑥗𑥘𑥙"),
+    ("fullwide", "０１２３４５６７８９"),
+    ("gara", "𐵀𐵁𐵂𐵃𐵄𐵅𐵆𐵇𐵈𐵉"),
+    ("gong", "𑶠𑶡𑶢𑶣𑶤𑶥𑶦𑶧𑶨𑶩"),
+    ("gonm", "𑵐𑵑𑵒𑵓𑵔𑵕𑵖𑵗𑵘𑵙"),
+    ("gukh", "𖄰𖄱𖄲𖄳𖄴𖄵𖄶𖄷𖄸𖄹"),
+    ("hmng", "𖭐𖭑𖭒𖭓𖭔𖭕𖭖𖭗𖭘𖭙"),
+    ("hmnp", "𞅀𞅁𞅂𞅃𞅄𞅅𞅆𞅇𞅈𞅉"),
+    ("java", "꧐꧑꧒꧓꧔꧕꧖꧗꧘꧙"),
+    ("kali", "꤀꤁꤂꤃꤄꤅꤆꤇꤈꤉"),
+    ("kawi", "𑽐𑽑𑽒𑽓𑽔𑽕𑽖𑽗𑽘𑽙"),
+    ("krai", "𖵰𖵱𖵲𖵳𖵴𖵵𖵶𖵷𖵸𖵹"),
+    ("lana", "᪀᪁᪂᪃᪄᪅᪆᪇᪈᪉"),
+    ("lanatham", "᪐᪑᪒᪓᪔᪕᪖᪗᪘᪙"),
+    ("lepc", "᱀᱁᱂᱃᱄᱅᱆᱇᱈᱉"),
+    ("limb", "᥆᥇᥈᥉᥊᥋᥌᥍᥎᥏"),
+    ("mathbold", "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"),
+    ("mathdbl", "𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡"),
+    ("mathmono", "𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿"),
+    ("mathsanb", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵"),
+    ("mathsans", "𝟢𝟣𝟤𝟥𝟦𝟧𝟨𝟩𝟪𝟫"),
+    ("modi", "𑙐𑙑𑙒𑙓𑙔𑙕𑙖𑙗𑙘𑙙"),
+    ("mong", "᠐᠑᠒᠓᠔᠕᠖᠗᠘᠙"),
+    ("mroo", "𖩠𖩡𖩢𖩣𖩤𖩥𖩦𖩧𖩨𖩩"),
+    ("mtei", "꯰꯱꯲꯳꯴꯵꯶꯷꯸꯹"),
+    ("mymrepka", "𑛚𑛛𑛜𑛝𑛞𑛟𑛠𑛡𑛢𑛣"),
+    ("mymrpao", "𑛐𑛑𑛒𑛓𑛔𑛕𑛖𑛗𑛘𑛙"),
+    ("mymrshan", "႐႑႒႓႔႕႖႗႘႙"),
+    ("mymrtlng", "꧰꧱꧲꧳꧴꧵꧶꧷꧸꧹"),
+    ("nagm", "𞓰𞓱𞓲𞓳𞓴𞓵𞓶𞓷𞓸𞓹"),
+    ("newa", "𑑐𑑑𑑒𑑓𑑔𑑕𑑖𑑗𑑘𑑙"),
+    ("onao", "𞗱𞗲𞗳𞗴𞗵𞗶𞗷𞗸𞗹𞗺"),
+    ("osma", "𐒠𐒡𐒢𐒣𐒤𐒥𐒦𐒧𐒨𐒩"),
+    ("outlined", "𜳰𜳱𜳲𜳳𜳴𜳵𜳶𜳷𜳸𜳹"),
+    ("rohg", "𐴰𐴱𐴲𐴳𐴴𐴵𐴶𐴷𐴸𐴹"),
+    ("saur", "꣐꣑꣒꣓꣔꣕꣖꣗꣘꣙"),
+    ("segment", "🯰🯱🯲🯳🯴🯵🯶🯷🯸🯹"),
+    ("shrd", "𑇐𑇑𑇒𑇓𑇔𑇕𑇖𑇗𑇘𑇙"),
+    ("sind", "𑋰𑋱𑋲𑋳𑋴𑋵𑋶𑋷𑋸𑋹"),
+    ("sinh", "෦෧෨෩෪෫෬෭෮෯"),
+    ("sora", "𑃰𑃱𑃲𑃳𑃴𑃵𑃶𑃷𑃸𑃹"),
+    ("sund", "᮰᮱᮲᮳᮴᮵᮶᮷᮸᮹"),
+    ("sunu", "𑯰𑯱𑯲𑯳𑯴𑯵𑯶𑯷𑯸𑯹"),
+    ("takr", "𑛀𑛁𑛂𑛃𑛄𑛅𑛆𑛇𑛈𑛉"),
+    ("talu", "᧐᧑᧒᧓᧔᧕᧖᧗᧘᧙"),
+    ("tirh", "𑓐𑓑𑓒𑓓𑓔𑓕𑓖𑓗𑓘𑓙"),
+    ("tnsa", "𖫀𖫁𖫂𖫃𖫄𖫅𖫆𖫇𖫈𖫉"),
+    ("tols", "𑷠𑷡𑷢𑷣𑷤𑷥𑷦𑷧𑷨𑷩"),
+    ("wara", "𑣠𑣡𑣢𑣣𑣤𑣥𑣦𑣧𑣨𑣩"),
+    ("wcho", "𞋰𞋱𞋲𞋳𞋴𞋵𞋶𞋷𞋸𞋹"),
+];
+
+/// Whether ICU4X ships digit data for `numbering_system`, computed once.
+fn has_native_digits(numbering_system: &str) -> bool {
+    static NATIVE: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    NATIVE
+        .get_or_init(|| {
+            super::NUMBERING_SYSTEMS
+                .iter()
+                .copied()
+                .filter(|name| {
+                    icu_locale::subtags::Subtag::try_from_str(name).is_ok_and(|subtag| {
+                        let mut metadata = DataRequestMetadata::default();
+                        metadata.silent = true;
+                        DataProvider::<icu_decimal::provider::DecimalDigitsV1>::load(
+                            &icu_decimal::provider::Baked,
+                            DataRequest {
+                                id: DataIdentifierBorrowed::for_marker_attributes_and_locale(
+                                    icu_decimal::provider::DecimalSymbolsV1::make_attributes(
+                                        &subtag,
+                                    ),
+                                    &DataLocale::default(),
+                                ),
+                                metadata,
+                            },
+                        )
+                        .is_ok()
+                    })
+                })
+                .collect()
+        })
+        .contains(numbering_system)
+}
+
+/// The CLDR digit mapping for a numbering system ICU4X has no digits for.
+fn fallback_digits(numbering_system: &str) -> Option<&'static str> {
+    if has_native_digits(numbering_system) {
+        return None;
+    }
+    CLDR_DIGITS
+        .iter()
+        .find(|(name, _)| *name == numbering_system)
+        .map(|(_, digits)| *digits)
+}
+
 /// CLDR root symbols for values ICU4X carries no locale data for.
 const NAN_SYMBOL: &str = "NaN";
 const INFINITY_SYMBOL: &str = "∞";
 const EXPONENT_SEPARATOR: &str = "E";
 const APPROXIMATELY_SIGN: &str = "~";
 const RANGE_SEPARATOR: &str = "–";
+
+/// CLDR `numbers` `symbols` `nan` overrides (CLDR 49 `cldr-numbers-full`,
+/// `common/main/*/numbers.json`). ICU4X's `DecimalSymbolsV1` payload carries
+/// only the sign affixes and separators, so the localized NaN word is read
+/// from this table along the locale fallback chain; every locale not listed
+/// here inherits the root value `NaN`.
+const CLDR_NAN_SYMBOLS: &[(&str, &str)] = &[
+    ("am", "በቁጥር\u{a0}ሊገለጽ\u{a0}የማይችል"),
+    ("ar", "ليس\u{a0}رقمًا"),
+    ("ast", "ND"),
+    ("ce", "Терхьаш\u{a0}дац"),
+    ("dz", "ཨང་མད"),
+    ("ee", "mnn"),
+    ("fa", "ناعدد"),
+    ("fi", "epäluku"),
+    ("ga", "Nuimh"),
+    ("ka", "არ\u{a0}არის\u{a0}რიცხვი"),
+    ("kk", "сан\u{a0}емес"),
+    ("lo", "ບໍ່\u{200b}ແມ່ນ\u{200b}ໂຕ\u{200b}ເລກ"),
+    ("lv", "NS"),
+    ("my", "ဂဏန်းမဟုတ်သော"),
+    ("os", "НН"),
+    ("sah", "чыыһыла\u{a0}буотах"),
+    ("smn", "epiloho"),
+    ("so", "MaL"),
+    ("tk", "san\u{a0}däl"),
+    ("to", "TF"),
+    ("uz", "son\u{a0}emas"),
+    ("uz-Cyrl", "ҳақиқий\u{a0}сон\u{a0}эмас"),
+    ("yue", "非數值"),
+    ("zh-Hant", "非數值"),
+];
+
+/// The localized `nan` symbol of `locale`, resolved along the ICU4X data
+/// fallback chain (so `zh-TW` reaches the `zh-Hant` entry through likely
+/// subtags).
+fn nan_symbol(locale: &Locale) -> &'static str {
+    let fallbacker = icu_locale::LocaleFallbacker::new();
+    let mut iterator = fallbacker
+        .for_config(icu_locale::fallback::LocaleFallbackConfig::default())
+        .fallback_for(DataLocale::from(&locale.id));
+    while !iterator.get().is_unknown() {
+        let candidate = iterator.get().to_string();
+        if let Some((_, symbol)) = CLDR_NAN_SYMBOLS.iter().find(|(name, _)| *name == candidate) {
+            return symbol;
+        }
+        iterator.step();
+    }
+    NAN_SYMBOL
+}
 
 /// CLDR root short unit patterns for the sanctioned units outside the ICU4X
 /// unit-name categories (digital, temperature, angle).
@@ -1005,12 +1165,48 @@ impl<'a> Formatter<'a> {
     /// Localizes an unsigned positional number into integer/group/decimal/
     /// fraction parts.
     fn number_parts(&self, decimal: &Decimal, grouping: GroupingStrategy, out: &mut Vec<FPart>) {
-        let Some(formatter) = self.decimal_formatter(grouping) else {
-            out.push(FPart::new("integer", decimal.to_string()));
+        let start = out.len();
+        match self.decimal_formatter(grouping) {
+            Some(formatter) => {
+                let (text, spans) = write_parts(&formatter.format(decimal));
+                push_number_spans(&text, &spans, out);
+            }
+            None => out.push(FPart::new("integer", decimal.to_string())),
+        }
+        self.transliterate_digits(&mut out[start..]);
+    }
+
+    /// Applies the CLDR digit mapping of a numbering system ICU4X has no
+    /// digit data for (see [`CLDR_DIGITS`]).
+    fn transliterate_digits(&self, parts: &mut [FPart]) {
+        let Some(digits) = fallback_digits(self.opt("numberingSystem")) else {
             return;
         };
-        let (text, spans) = write_parts(&formatter.format(decimal));
-        push_number_spans(&text, &spans, out);
+        let table: Vec<char> = digits.chars().collect();
+        for part in parts {
+            if !matches!(part.kind, "integer" | "fraction") {
+                continue;
+            }
+            part.text = part
+                .text
+                .chars()
+                .map(|ch| match ch {
+                    '0'..='9' => table[ch as usize - '0' as usize],
+                    _ => ch,
+                })
+                .collect();
+        }
+    }
+
+    /// Spec: ECMA-402 §16.5.12 ComputeExponent together with the digit
+    /// selection of §16.5.2 FormatNumericToString: the notation's exponent of
+    /// `x` and the rounded significand it applies to. `Intl.PluralRules`
+    /// consumes the same pair for the compact exponent operand (§17.5.1).
+    pub(crate) fn significand(&self, x: &Dec) -> (Rounded, i32) {
+        let exponent = self.compute_exponent(x);
+        let mut scaled = x.clone();
+        scaled.scale(-exponent);
+        (self.digits.round(&scaled), exponent)
     }
 
     /// Spec: ECMA-402 §16.5.4 PartitionNumberPattern.
@@ -1026,7 +1222,7 @@ impl<'a> Formatter<'a> {
         let mut probe = Decimal::from(0);
         let (negative, is_zero, is_nan) = match &x {
             Numeric::NaN => {
-                number.push(FPart::new("nan", NAN_SYMBOL));
+                number.push(FPart::new("nan", nan_symbol(&self.locale)));
                 (false, false, true)
             }
             Numeric::Infinity { negative } => {
@@ -1034,10 +1230,7 @@ impl<'a> Formatter<'a> {
                 (*negative, false, false)
             }
             Numeric::Finite(dec) => {
-                let exponent = self.compute_exponent(dec);
-                let mut scaled = dec.clone();
-                scaled.scale(-exponent);
-                let rounded = self.digits.round(&scaled);
+                let (rounded, exponent) = self.significand(dec);
                 let text = if rounded.fraction.is_empty() {
                     rounded.integer.clone()
                 } else {
@@ -1117,7 +1310,9 @@ impl<'a> Formatter<'a> {
                     Some((text, spans)) => match numeric_span(&spans) {
                         Some((start, end)) => {
                             classify(&text[..start], "compact", out);
+                            let digits = out.len();
                             push_number_spans(&text, &spans, out);
+                            self.transliterate_digits(&mut out[digits..]);
                             classify(&text[end..], "compact", out);
                         }
                         None => classify(&text, "compact", out),
@@ -1353,6 +1548,13 @@ impl<'a> Formatter<'a> {
             out.extend(first);
             return out;
         }
+        // Spec: ECMA-402 §16.5.20 CollapseNumberRange (implementation-
+        // defined). When the sign is displayed explicitly and both ends share
+        // it, the sign is shown once and the duplicated style affixes are
+        // removed, as in "+$2.90–3.10".
+        if matches!(self.opt("signDisplay"), "always" | "exceptZero") {
+            collapse_explicit_sign(&mut first, &mut second);
+        }
         for part in &mut first {
             part.source = Some("startRange");
         }
@@ -1378,6 +1580,39 @@ impl<'a> Formatter<'a> {
         });
         out.extend(second);
         out
+    }
+}
+
+/// Removes the repeated sign and style affixes that a range with an explicit
+/// sign shares between its two ends.
+fn collapse_explicit_sign(first: &mut Vec<FPart>, second: &mut Vec<FPart>) {
+    let sign_kind = |parts: &[FPart]| {
+        parts
+            .first()
+            .map(|part| part.kind)
+            .filter(|kind| matches!(*kind, "plusSign" | "minusSign"))
+    };
+    let Some(kind) = sign_kind(first) else {
+        return;
+    };
+    if sign_kind(second) != Some(kind) {
+        return;
+    }
+    second.remove(0);
+    // A shared prefix affix stays with the start of the range; a shared suffix
+    // affix stays with its end.
+    let is_affix = |part: &FPart| matches!(part.kind, "currency" | "percent" | "unit");
+    if second.first().is_some_and(is_affix) {
+        second.remove(0);
+        if second.first().is_some_and(|part| part.kind == "literal") {
+            second.remove(0);
+        }
+    }
+    if first.last().is_some_and(is_affix) {
+        first.pop();
+        if first.last().is_some_and(|part| part.kind == "literal") {
+            first.pop();
+        }
     }
 }
 
@@ -1529,5 +1764,99 @@ mod units {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_localized_nan_symbols() {
+        assert_eq!(nan_symbol(&icu_locale::locale!("en-US")), "NaN");
+        assert_eq!(nan_symbol(&icu_locale::locale!("zh-CN")), "NaN");
+        // Reached through the likely-subtag fallback chain (zh-Hant-TW).
+        assert_eq!(nan_symbol(&icu_locale::locale!("zh-TW")), "非數值");
+        assert_eq!(nan_symbol(&icu_locale::locale!("zh-Hant-HK")), "非數值");
+        assert_eq!(nan_symbol(&icu_locale::locale!("ar-EG")), "ليس\u{a0}رقمًا");
+        assert_eq!(
+            nan_symbol(&icu_locale::locale!("uz-Cyrl-UZ")),
+            "ҳақиқий\u{a0}сон\u{a0}эмас"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_cldr_digits_only_where_icu_has_none() {
+        assert_eq!(fallback_digits("latn"), None);
+        assert_eq!(fallback_digits("arab"), None);
+        assert_eq!(fallback_digits("ahom"), Some("𑜰𑜱𑜲𑜳𑜴𑜵𑜶𑜷𑜸𑜹"));
+        assert_eq!(fallback_digits("fullwide"), Some("０１２３４５６７８９"));
+        assert_eq!(
+            fallback_digits("tols"),
+            Some(
+                "\u{11de0}\u{11de1}\u{11de2}\u{11de3}\u{11de4}\u{11de5}\u{11de6}\u{11de7}\u{11de8}\u{11de9}"
+            )
+        );
+        assert_eq!(fallback_digits("unknown"), None);
+    }
+
+    fn parts(items: &[(&'static str, &str)]) -> Vec<FPart> {
+        items
+            .iter()
+            .map(|(kind, text)| FPart::new(kind, *text))
+            .collect()
+    }
+
+    fn texts(parts: &[FPart]) -> Vec<&str> {
+        parts.iter().map(|part| part.text.as_str()).collect()
+    }
+
+    #[test]
+    fn collapses_a_shared_sign_and_prefix_affix() {
+        let mut first = parts(&[
+            ("plusSign", "+"),
+            ("currency", "$"),
+            ("integer", "2"),
+            ("decimal", "."),
+            ("fraction", "90"),
+        ]);
+        let mut second = parts(&[
+            ("plusSign", "+"),
+            ("currency", "$"),
+            ("integer", "3"),
+            ("decimal", "."),
+            ("fraction", "10"),
+        ]);
+        collapse_explicit_sign(&mut first, &mut second);
+        assert_eq!(texts(&first), ["+", "$", "2", ".", "90"]);
+        assert_eq!(texts(&second), ["3", ".", "10"]);
+    }
+
+    #[test]
+    fn collapses_a_shared_suffix_affix_onto_the_end() {
+        let mut first = parts(&[
+            ("plusSign", "+"),
+            ("integer", "2"),
+            ("literal", "\u{a0}"),
+            ("currency", "€"),
+        ]);
+        let mut second = parts(&[
+            ("plusSign", "+"),
+            ("integer", "3"),
+            ("literal", "\u{a0}"),
+            ("currency", "€"),
+        ]);
+        collapse_explicit_sign(&mut first, &mut second);
+        assert_eq!(texts(&first), ["+", "2"]);
+        assert_eq!(texts(&second), ["3", "\u{a0}", "€"]);
+    }
+
+    #[test]
+    fn leaves_mixed_signs_alone() {
+        let mut first = parts(&[("plusSign", "+"), ("integer", "2")]);
+        let mut second = parts(&[("minusSign", "-"), ("integer", "3")]);
+        collapse_explicit_sign(&mut first, &mut second);
+        assert_eq!(texts(&first), ["+", "2"]);
+        assert_eq!(texts(&second), ["-", "3"]);
     }
 }

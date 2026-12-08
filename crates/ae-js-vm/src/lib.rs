@@ -458,6 +458,99 @@ mod tests {
     }
 
     #[test]
+    fn string_normalize_covers_all_four_forms() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var s = '\\u1E9B\\u0323';
+             [s.normalize('NFC'), s.normalize('NFD'), s.normalize('NFKC'), s.normalize('NFKD')]
+               .map(function (text) {
+                 return Array.prototype.map.call(text, function (ch) {
+                   return ch.charCodeAt(0).toString(16);
+                 }).join(' ');
+               }).join('|')",
+        )?;
+        assert_eq!(value, "1e9b 323|17f 323 307|1e69|73 323 307");
+        let value = eval(
+            &mut realm,
+            "var s = '\\u00C5\\u2ADC\\u0958\\u2126\\u0344';
+             s.normalize() === '\\xC5\\u2ADD\\u0338\\u0915\\u093C\\u03A9\\u0308\\u0301' &&
+               s.normalize(undefined) === s.normalize('NFC')",
+        )?;
+        assert_eq!(value, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn string_normalize_rejects_invalid_forms_with_range_error() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var results = ['nfc', 'NFC1', 'bar', null, 'NFKC '].map(function (form) {
+               try { 'a'.normalize(form); return 'no throw'; }
+               catch (e) { return e instanceof RangeError ? 'range' : 'other'; }
+             });
+             results.join(',')",
+        )?;
+        assert_eq!(value, "range,range,range,range,range");
+        Ok(())
+    }
+
+    #[test]
+    fn string_normalize_coerces_this_then_form_and_propagates_abrupt() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var order = [];
+             var receiver = { toString: function () { order.push('this'); return 'a'; } };
+             var form = { toString: function () { order.push('form'); return 'NFC'; } };
+             String.prototype.normalize.call(receiver, form);
+             var abrupt = false;
+             try {
+               'a'.normalize({ toString: function () { throw new SyntaxError('boom'); } });
+             } catch (e) { abrupt = e instanceof SyntaxError; }
+             var symbol = false;
+             try { 'a'.normalize(Symbol('form')); } catch (e) { symbol = e instanceof TypeError; }
+             [order.join(','), abrupt, symbol].join('|')",
+        )?;
+        assert_eq!(value, "this,form|true|true");
+        Ok(())
+    }
+
+    #[test]
+    fn string_normalize_keeps_lone_surrogates() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var s = 'a\\uD800e\\u0301';
+             var nfc = s.normalize('NFC');
+             var nfd = s.normalize('NFD');
+             var units = function (text) {
+               return Array.prototype.map.call(text, function (ch) {
+                 return ch.charCodeAt(0);
+               }).join(',');
+             };
+             [units(nfc), units(nfd)].join('|')",
+        )?;
+        assert_eq!(value, "97,55296,233|97,55296,101,769");
+        Ok(())
+    }
+
+    #[test]
+    fn string_normalize_property_shape() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var d = Object.getOwnPropertyDescriptor(String.prototype, 'normalize');
+             [typeof String.prototype.normalize, d.writable, d.enumerable, d.configurable,
+              String.prototype.normalize.length, String.prototype.normalize.name,
+              String.prototype.normalize.prototype === undefined].join(',')",
+        )?;
+        assert_eq!(value, "function,true,false,true,0,normalize,true");
+        Ok(())
+    }
+
+    #[test]
     fn star_reexport_of_one_binding_is_not_ambiguous() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = realm.eval_modules(

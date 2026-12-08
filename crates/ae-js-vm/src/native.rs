@@ -536,6 +536,7 @@ pub(crate) const N_NUM_TO_LOCALE_STRING: u32 = 830;
 pub(crate) const N_FN_HAS_INSTANCE: u32 = 831;
 pub(crate) const N_AFS_NEXT: u32 = 866;
 pub(crate) const N_AFS_RETURN: u32 = 867;
+pub(crate) const N_STR_NORMALIZE: u32 = 868;
 pub(crate) const N_AFS_THROW: u32 = 847;
 pub(crate) const N_AFS_FULFILL: u32 = 848;
 pub(crate) const N_AFS_VALUE_REJECT: u32 = 849;
@@ -1716,6 +1717,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "replaceAll",
                 id: N_STR_REPLACE_ALL,
                 length: 2,
+            },
+            Method {
+                name: "normalize",
+                id: N_STR_NORMALIZE,
+                length: 0,
             },
             Method {
                 name: "isWellFormed",
@@ -3622,6 +3628,7 @@ pub(crate) fn call<'gc>(
         N_ERROR_IS_ERROR => vm.error_is_error(arg(0)),
         N_STR_IS_WELL_FORMED => vm.str_well_formed(this, false),
         N_STR_TO_WELL_FORMED => vm.str_well_formed(this, true),
+        N_STR_NORMALIZE => vm.str_normalize(this, arg(0)),
         N_STR_REPLACE_ALL => str_replace_all(vm, this, arg(0), arg(1)),
         N_OBJ_TO_STRING => {
             let text = object_tag(vm, this)?;

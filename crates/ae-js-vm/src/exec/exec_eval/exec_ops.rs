@@ -19,6 +19,7 @@ use ae_js_bytecode::{
     compile_script_with_super,
 };
 use ae_regex::RegExp;
+use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
@@ -128,6 +129,66 @@ enum Invoke<'gc> {
 /// dispose finally.
 fn unwind_exits_try(env_len: usize, end_pc: u32, target: usize, pc: u32) -> bool {
     env_len > target || (env_len == target && pc >= end_pc)
+}
+
+/// The four Unicode normalization forms of UAX #15.
+#[derive(Clone, Copy, Debug)]
+enum NormalizeForm {
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
+}
+
+impl NormalizeForm {
+    /// Normalize UTF-16 code units, keeping unpaired surrogates verbatim.
+    ///
+    /// ICU4X normalizers accept `&str`, so ill-formed runs are split out and
+    /// copied through unchanged. A lone surrogate can neither decompose nor
+    /// compose, so treating it as a boundary matches the normalization of a
+    /// code-point stream that still contains it.
+    fn normalize_units(self, units: &[u16]) -> Vec<u16> {
+        let mut out = Vec::with_capacity(units.len());
+        let mut index = 0;
+        while index < units.len() {
+            let start = index;
+            while index < units.len() {
+                let unit = units[index];
+                if (0xD800..0xDC00).contains(&unit) {
+                    if index + 1 < units.len() && (0xDC00..0xE000).contains(&units[index + 1]) {
+                        index += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if (0xDC00..0xE000).contains(&unit) {
+                    break;
+                }
+                index += 1;
+            }
+            if start < index {
+                let run: String = char::decode_utf16(units[start..index].iter().copied())
+                    .map(|decoded| decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect();
+                out.extend(self.normalize_str(&run).encode_utf16());
+            }
+            if index < units.len() {
+                out.push(units[index]);
+                index += 1;
+            }
+        }
+        out
+    }
+
+    fn normalize_str(self, text: &str) -> String {
+        let normalized = match self {
+            Self::Nfc => ComposingNormalizer::new_nfc().normalize(text),
+            Self::Nfd => DecomposingNormalizer::new_nfd().normalize(text),
+            Self::Nfkc => ComposingNormalizer::new_nfkc().normalize(text),
+            Self::Nfkd => DecomposingNormalizer::new_nfkd().normalize(text),
+        };
+        normalized.into_owned()
+    }
 }
 
 impl<'gc> Interp<'gc> {
@@ -5325,6 +5386,34 @@ impl<'gc> Interp<'gc> {
             index += 1;
         }
         self.new_string(&out)
+    }
+
+    /// `String.prototype.normalize` (ECMA-262 §22.1.3.13). Accepts only the
+    /// four Unicode normalization forms, case-sensitively; the receiver is
+    /// coerced before the form, and the form before any normalization work.
+    pub(crate) fn str_normalize(
+        &mut self,
+        this: Val<'gc>,
+        form: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(this) {
+            return Err(self.type_error("String.prototype.normalize called on null or undefined"));
+        }
+        let units = self.string_units(this)?;
+        let form = if self.is_undefined(form) {
+            NormalizeForm::Nfc
+        } else {
+            let form_units = self.string_units(form)?;
+            match form_units.as_slice() {
+                [0x004E, 0x0046, 0x0043] => NormalizeForm::Nfc,
+                [0x004E, 0x0046, 0x0044] => NormalizeForm::Nfd,
+                [0x004E, 0x0046, 0x004B, 0x0043] => NormalizeForm::Nfkc,
+                [0x004E, 0x0046, 0x004B, 0x0044] => NormalizeForm::Nfkd,
+                _ => return Err(self.range_error("invalid normalization form")),
+            }
+        };
+        let normalized = form.normalize_units(&units);
+        self.new_string_units(&normalized)
     }
 
     pub(crate) fn regexp_escape(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

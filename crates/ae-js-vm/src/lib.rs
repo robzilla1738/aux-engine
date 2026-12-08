@@ -2789,6 +2789,139 @@ probe(function() {
     }
 
     #[test]
+    fn shared_array_buffer_growable_and_species_semantics() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §25.2.5.4-5 — `growable` and `maxByteLength` report
+        // the construction-time ceiling of a shared block; a fixed block
+        // reports its byte length for both and can never grow.
+        for source in [
+            "var grown = new SharedArrayBuffer(4, { maxByteLength: 8 }); grown.growable === true && grown.maxByteLength === 8 && grown.byteLength === 4",
+            "var fixed = new SharedArrayBuffer(4); fixed.growable === false && fixed.maxByteLength === 4",
+            "var grown = new SharedArrayBuffer(4, { maxByteLength: 8 }); grown.grow(8); grown.byteLength === 8 && grown.maxByteLength === 8 && grown.growable === true",
+            "var tracking = new Uint8Array(new SharedArrayBuffer(4, { maxByteLength: 8 })); tracking.buffer.grow(8); tracking.length === 8 && tracking.byteLength === 8",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        // Both accessors brand-check before reading shared metadata, so an
+        // ArrayBuffer or plain object receiver is a TypeError
+        // (ECMA-262 §25.2.5.4 step 3).
+        assert_throws(
+            &mut realm,
+            "SharedArrayBuffer.prototype.growable.call(new ArrayBuffer(4))",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'maxByteLength').get.call({})",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "SharedArrayBuffer.prototype.maxByteLength.call(new ArrayBuffer(4))",
+            "TypeError",
+        )?;
+        // Spec: §25.2.5.6 — a fixed block fails the resizable-slot check
+        // before the new length is even converted, and a growable block
+        // rejects shrink and over-ceiling requests with a RangeError.
+        assert_throws(&mut realm, "new SharedArrayBuffer(4).grow(4)", "TypeError")?;
+        assert_throws(
+            &mut realm,
+            "var growable = new SharedArrayBuffer(4, { maxByteLength: 8 }); growable.grow(9)",
+            "RangeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var growable = new SharedArrayBuffer(4, { maxByteLength: 8 }); growable.grow(2)",
+            "RangeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var growable = new SharedArrayBuffer(4, { maxByteLength: 8 }); growable.grow(-1)",
+            "RangeError",
+        )?;
+        // Spec: §25.2.5.3 — slice negotiates SpeciesConstructor and copies
+        // `[first, final)` into the produced shared block.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var source = new SharedArrayBuffer(8); var made = null; var ctor = {}; ctor[Symbol.species] = function(length) { return made = new SharedArrayBuffer(length); }; source.constructor = ctor; source.slice() === made && made.byteLength === 8"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var source = new SharedArrayBuffer(8); var seen = 0; var ctor = {}; ctor[Symbol.species] = function(length) { seen = length; return new SharedArrayBuffer(10); }; source.constructor = ctor; var out = source.slice(2, 6); seen === 4 && out.byteLength === 10"
+            )?,
+            "true"
+        );
+        // An explicit undefined end defaults to the byte length
+        // (ECMA-262 §25.2.5.3 ResolveBounds).
+        assert_eq!(
+            eval(
+                &mut realm,
+                "new SharedArrayBuffer(8).slice(6, undefined).byteLength"
+            )?,
+            "2"
+        );
+        // The produced block must be a distinct, large-enough shared block:
+        // an ArrayBuffer, the receiver itself, or a short block is a
+        // TypeError after the species constructor ran.
+        let species = |body: &str| {
+            format!(
+                "var source = new SharedArrayBuffer(8); var ctor = {{}}; ctor[Symbol.species] = function(length) {{ {body} }}; source.constructor = ctor; source.slice()"
+            )
+        };
+        assert_throws(
+            &mut realm,
+            &species("return new ArrayBuffer(length);"),
+            "TypeError",
+        )?;
+        assert_throws(&mut realm, &species("return source;"), "TypeError")?;
+        assert_throws(
+            &mut realm,
+            &species("return new SharedArrayBuffer(length - 1);"),
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var source = new SharedArrayBuffer(8); source.constructor = null; source.slice()",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var source = new SharedArrayBuffer(8); var ctor = {}; ctor[Symbol.species] = {}; source.constructor = ctor; source.slice()",
+            "TypeError",
+        )?;
+        // Spec: §23.2.5.1 step 3 — initializing a typed array from an
+        // out-of-bounds fixed-length view is a TypeError, while a
+        // length-tracking source copies only what the buffer still exposes.
+        assert_throws(
+            &mut realm,
+            "var buffer = new ArrayBuffer(8, { maxByteLength: 16 }); var fixed = new Uint8Array(buffer, 0, 4); buffer.resize(2); new Uint8Array(fixed)",
+            "TypeError",
+        )?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var buffer = new ArrayBuffer(8, { maxByteLength: 16 }); var track = new Uint8Array(buffer); buffer.resize(12); var copy = new Uint8Array(track); copy.length === 12 && copy.buffer.byteLength === 12"
+            )?,
+            "true"
+        );
+        // Spec: §25.2.2.1.1 — OrdinaryCreateFromConstructor runs before the
+        // data block exists, so a NewTarget prototype getter throws ahead of
+        // the allocation-limit RangeError.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var boom = new Error('boom'); var nt = function() {}.bind(null); Object.defineProperty(nt, 'prototype', { get: function() { throw boom; } }); try { Reflect.construct(SharedArrayBuffer, [7 * 1125899906842624], nt); false } catch (e) { e === boom }"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn array_buffer_snapshot_and_collection() -> Result<(), VmError> {
         let mut realm = realm()?;
         let before = realm.snapshot()?;

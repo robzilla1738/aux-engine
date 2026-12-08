@@ -101,6 +101,8 @@ impl<'gc> Interp<'gc> {
                 self.shared_buffer_ctor(arg(0), arg(1), args.len() >= 2, new_target, construct)
             }
             native::N_SAB_BYTE_LENGTH => self.sab_byte_length(this),
+            native::N_SAB_MAX_BYTE_LENGTH => self.sab_max_byte_length(this),
+            native::N_SAB_GROWABLE => self.sab_growable(this),
             native::N_SAB_SLICE => self.sab_slice(this, arg(0), arg(1), args.len() >= 2),
             native::N_SAB_GROW => self.sab_grow(this, arg(0)),
             native::N_ATOMICS_PAUSE => self.atomics_pause(),
@@ -532,8 +534,11 @@ impl<'gc> Interp<'gc> {
             );
         }
         let src_view = self.typed_view(src)?;
-        self.require_attached(src_view.buffer)?;
-        let len = self.exposed_count(&src_view)?;
+        // InitializeTypedArrayFromTypedArray validates with the strict
+        // TypedArrayLength: a detached backing is a TypeError, and so is a
+        // view whose extent the current buffer length no longer covers
+        // (ECMA-262 §23.2.5.1 step 3, §10.4.5.9).
+        let len = self.element_count(src)?;
         let dest = self.alloc_typed_len(kind, len, new_target)?;
         let Some(dest_cell) = dest.cell else {
             return Ok(dest);
@@ -2912,6 +2917,12 @@ impl<'gc> Interp<'gc> {
                 max = Some(limit);
             }
         }
+        // AllocateSharedArrayBuffer runs OrdinaryCreateFromConstructor before
+        // CreateSharedByteDataBlock, so a NewTarget `prototype` getter throws
+        // ahead of any allocation-limit RangeError (ECMA-262 §25.2.2.1.1).
+        if self.is_object(new_target)? {
+            let _ = self.get_str(new_target, "prototype")?;
+        }
         let cell = self.alloc_shared_buffer(byte_len, max, None)?;
         native::apply_new_target(self, Val::from_cell(cell), new_target)
     }
@@ -2927,7 +2938,30 @@ impl<'gc> Interp<'gc> {
         Ok(Val::number(info.len as f64))
     }
 
-    /// Spec: ECMA-262 §25.2.5.3 — the copy is itself a shared buffer.
+    /// `get SharedArrayBuffer.prototype.maxByteLength` — a growable block
+    /// reports its construction-time ceiling, a fixed one its byte length
+    /// (ECMA-262 §25.2.5.5).
+    fn sab_max_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.shared_cell(this)?;
+        let info = self.buf_of(cell)?;
+        Ok(Val::number(
+            if info.resizable { info.max } else { info.len } as f64,
+        ))
+    }
+
+    /// `get SharedArrayBuffer.prototype.growable` — the `maxByteLength`
+    /// slot's presence, which survives every grow because the ceiling never
+    /// changes after construction (ECMA-262 §25.2.5.4).
+    fn sab_growable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.shared_cell(this)?;
+        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.strict))
+    }
+
+    /// Spec: ECMA-262 §25.2.5.3 — a copy of `[first, final)` negotiated
+    /// through `SpeciesConstructor` on the receiver, restricted to shared
+    /// blocks. A nullish species is the `%SharedArrayBuffer%` default and is
+    /// allocated directly; any user constructor runs before the identity and
+    /// length validations so their side effects are observable.
     fn sab_slice(
         &mut self,
         this: Val<'gc>,
@@ -2938,15 +2972,43 @@ impl<'gc> Interp<'gc> {
         let cell = self.shared_cell(this)?;
         let info = self.buf_of(cell)?;
         let from = clamp_byte(info.len, self.to_integer(start)?);
-        let final_at = if has_end {
+        // An explicit undefined end is the same as no end at all
+        // (ResolveBounds treats both as the byte length).
+        let final_at = if has_end && !self.is_undefined(end) {
             clamp_byte(info.len, self.to_integer(end)?)
         } else {
             info.len
         };
         let count = final_at.saturating_sub(from);
+        // SpeciesConstructor: the default %SharedArrayBuffer% is signalled by
+        // `None` and allocates the copy directly, exactly like the intrinsic
+        // constructor would (ECMA-262 §7.3.23, §25.2.5.3 step 14).
+        let produced = match self.buffer_species_constructor(this)? {
+            None => self.alloc_shared_buffer(count, None, None)?,
+            Some(species) => {
+                let out = self.construct(species, vec![Val::number(count as f64)])?;
+                let Some(out_cell) = self.kind_cell(out, KIND_SHARED_ARRAY_BUFFER)? else {
+                    return Err(self.type_error("slice species result is not a SharedArrayBuffer"));
+                };
+                // The species result cannot be the receiver itself and cannot
+                // be shorter than the slice; both checks run after the user
+                // constructor (ECMA-262 §25.2.5.3 steps 16-19).
+                if out_cell == cell {
+                    return Err(
+                        self.type_error("slice species result is the same SharedArrayBuffer")
+                    );
+                }
+                let out_info = self.buf_of(out_cell)?;
+                if out_info.len < count {
+                    return Err(self.type_error("slice species result is smaller than the slice"));
+                }
+                out_cell
+            }
+        };
         let bytes = self.read_span(info.handle, from, count)?;
-        let fresh = self.alloc_shared_buffer(count, None, Some(bytes))?;
-        Ok(Val::from_cell(fresh))
+        let dest = self.buf_of(produced)?;
+        self.write_span(dest.handle, 0, &bytes)?;
+        Ok(Val::from_cell(produced))
     }
 
     /// Spec: ECMA-262 §25.2.5.4 — growing extends the backing store in place
@@ -3550,6 +3612,31 @@ impl<'gc> Interp<'gc> {
             self.typed_array_set(cell, index as f64, value)?;
         }
         Ok(())
+    }
+
+    /// Spec: ECMA-262 §7.3.23 (`SpeciesConstructor`) for the buffer
+    /// prototypes, where the intrinsic default has no reusable object handle:
+    /// `Ok(None)` means the species resolved to `%ArrayBuffer%` /
+    /// `%SharedArrayBuffer%` and the caller allocates the copy directly.
+    fn buffer_species_constructor(
+        &mut self,
+        exemplar: Val<'gc>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let ctor = self.get_str(exemplar, "constructor")?;
+        if self.is_undefined(ctor) {
+            return Ok(None);
+        }
+        if !self.is_object(ctor)? {
+            return Err(self.type_error("constructor is not an object"));
+        }
+        let species = self.get(ctor, PKey::Sym(crate::native::SYM_SPECIES), ctor)?;
+        if self.is_nullish(species) {
+            return Ok(None);
+        }
+        if !self.is_constructor(species)? {
+            return Err(self.type_error("species is not a constructor"));
+        }
+        Ok(Some(species))
     }
 
     /// Spec: ECMA-262 §23.2.4.3 (`TypedArraySpeciesCreate`).

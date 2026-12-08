@@ -409,6 +409,8 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_TA_TAG_GET
         || (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
         || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
+        || id == N_SAB_MAX_BYTE_LENGTH
+        || id == N_SAB_GROWABLE
         || id == N_ATOMICS_WAIT_ASYNC
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
         || id == N_TA_ABSTRACT
@@ -592,6 +594,10 @@ pub(crate) const N_ATOMICS_WAIT_ASYNC: u32 = 864;
 pub(crate) const N_ASYNC_ITER_DISPOSE: u32 = 865;
 /// `SharedArrayBuffer.prototype.grow`.
 pub(crate) const N_SAB_GROW: u32 = 820;
+/// `SharedArrayBuffer.prototype.maxByteLength` accessor.
+pub(crate) const N_SAB_MAX_BYTE_LENGTH: u32 = 868;
+/// `SharedArrayBuffer.prototype.growable` accessor.
+pub(crate) const N_SAB_GROWABLE: u32 = 869;
 /// `Atomics.pause`.
 pub(crate) const N_ATOMICS_PAUSE: u32 = 821;
 /// `String.prototype.concat`.
@@ -10351,6 +10357,20 @@ fn install_buffers<'gc>(
         shared_array_buffer_proto,
         "byteLength",
         N_SAB_BYTE_LENGTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        shared_array_buffer_proto,
+        "maxByteLength",
+        N_SAB_MAX_BYTE_LENGTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        shared_array_buffer_proto,
+        "growable",
+        N_SAB_GROWABLE,
         function_proto,
     )?;
     install(

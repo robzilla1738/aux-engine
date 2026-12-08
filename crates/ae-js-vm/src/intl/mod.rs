@@ -1010,7 +1010,7 @@ fn locale_list_element<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Str
     }
     let text = vm.to_string(value)?;
     match tag::canonicalize(&text) {
-        Some(locale) => Ok(locale.to_string()),
+        Some(locale) => Ok(locale.text),
         None => Err(vm.range_error(&format!("invalid language tag: {text}"))),
     }
 }
@@ -1157,6 +1157,8 @@ fn supported_values_of<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
+        "timeZone" => datetime::supported_time_zones(),
+
         _ => {
             return Err(
                 vm.range_error(&format!("invalid key \"{key}\" for Intl.supportedValuesOf"))

@@ -37,9 +37,9 @@ pub(super) const N_END: u32 = N_BASE + 100;
 const SEGMENTS_PROTO: &str = "%SegmentsPrototype%";
 const SEGMENT_ITERATOR_PROTO: &str = "%SegmentIteratorPrototype%";
 
-/// Width of one boundary record: byte offset, UTF-16 offset (8 hex digits
-/// each) and the word-like flag of the segment that starts there.
-const RECORD: usize = 17;
+/// Width of one boundary record: the UTF-16 offset (8 hex digits) and the
+/// word-like flag of the segment that starts there.
+const RECORD: usize = 9;
 
 /// Installs `Intl.Segmenter`, %SegmentsPrototype% and
 /// %SegmentIteratorPrototype% (ECMA-402 §19.2–§19.6).
@@ -141,18 +141,13 @@ fn boundaries(locale: &str, granularity: &str, text: &str) -> Result<String, &'s
             .map_or(0, |gap| gap.encode_utf16().count());
         byte = start;
         use std::fmt::Write as _;
-        let _ = write!(
-            table,
-            "{byte:08x}{unit:08x}{}",
-            if word_like { '1' } else { '0' }
-        );
+        let _ = write!(table, "{unit:08x}{}", if word_like { '1' } else { '0' });
     }
     Ok(table)
 }
 
 /// One decoded boundary record.
 struct Record {
-    byte: usize,
     unit: usize,
     word_like: bool,
 }
@@ -161,9 +156,8 @@ fn record(table: &str, ordinal: usize) -> Option<Record> {
     let raw =
         table.get(ordinal.checked_mul(RECORD)?..ordinal.checked_add(1)?.checked_mul(RECORD)?)?;
     Some(Record {
-        byte: usize::from_str_radix(raw.get(0..8)?, 16).ok()?,
-        unit: usize::from_str_radix(raw.get(8..16)?, 16).ok()?,
-        word_like: raw.get(16..17)? == "1",
+        unit: usize::from_str_radix(raw.get(0..8)?, 16).ok()?,
+        word_like: raw.get(8..9)? == "1",
     })
 }
 
@@ -212,27 +206,24 @@ fn segment_data<'gc>(
     segments: &Segments<'gc>,
     ordinal: usize,
 ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-    let Some(string_cell) = segments.string.cell() else {
-        return Err(crate::exec::host("Segments string is not a cell"));
-    };
     let found = {
         let table = &vm.scope.get(segments.cell).map_err(fail_gc)?.flags;
         record(table, ordinal)
-            .map(|start| (record(table, ordinal + 1).map(|next| next.byte), start))
+            .map(|start| (record(table, ordinal + 1).map(|next| next.unit), start))
     };
     let Some((end, start)) = found else {
         return Ok(None);
     };
-    let segment = {
-        let text = &vm.scope.get(string_cell).map_err(fail_gc)?.text;
-        text.get(start.byte..end.unwrap_or(text.len()))
-            .map(str::to_owned)
-    };
-    let Some(segment) = segment else {
+    // Extract the segment by UTF-16 code unit, so an unpaired surrogate is
+    // still reported as itself (ECMA-402 §19.7.1).
+    let units = vm.string_units(segments.string)?;
+    let end = end.unwrap_or(units.len());
+    let Some(segment) = units.get(start.unit..end) else {
         return Err(crate::exec::host("Segments boundary table is inconsistent"));
     };
+    let segment = vm.new_string_units(segment)?;
     let object = vm.new_object()?;
-    set_string(vm, object, "segment", &segment)?;
+    vm.create_data_str(object, "segment", segment)?;
     #[expect(
         clippy::cast_precision_loss,
         reason = "string offsets are far below 2^53"
@@ -305,14 +296,16 @@ pub(super) fn call<'gc>(
                 SVC_SEGMENTER,
                 "Intl.Segmenter.prototype.segment",
             )?;
-            let text = vm.to_string(c.arg(0))?;
+            let units = vm.string_units(c.arg(0))?;
+            let text = String::from_utf16_lossy(&units);
             let table = boundaries(
                 slot(&slots, "dataLocale"),
                 slot(&slots, "granularity"),
                 &text,
             )
             .map_err(crate::exec::host)?;
-            let string = vm.new_string(&text)?;
+            // Keep the original code units, unpaired surrogates included.
+            let string = vm.new_string_units(&units)?;
             let segments = branded(vm, c.callee, SEGMENTS_PROTO, SVC_SEGMENTS)?;
             let (Some(cell), Some(string_cell)) = (segments.cell(), string.cell()) else {
                 return Err(crate::exec::host("Segments allocation produced a non-cell"));

@@ -263,18 +263,79 @@ fn canonicalize_keywords(locale: &mut Locale) {
     }
 }
 
+/// A canonicalized locale identifier.
+///
+/// ICU4X stores a language subtag of two or three letters only, while UTS #35
+/// admits five to eight (`unicode_language_subtag`). The canonical tag keeps
+/// such a language in `text`; `locale` then carries the unknown language, which
+/// selects the same (root) locale data.
+pub(crate) struct Canonical {
+    /// The canonical tag, in BCP 47 case-canonical form.
+    pub(crate) text: String,
+    /// The ICU4X representation of the tag.
+    pub(crate) locale: Locale,
+    /// The five-to-eight letter language subtag, when ICU4X cannot store it.
+    pub(crate) long_language: Option<String>,
+}
+
+impl Canonical {
+    /// The tag without any extension sequence.
+    pub(crate) fn base_name(&self) -> String {
+        let base = self.locale.id.to_string();
+        match &self.long_language {
+            Some(language) => format!("{language}{}", base.strip_prefix("und").unwrap_or(&base)),
+            None => base,
+        }
+    }
+}
+
+/// The `unicode_language_subtag` ICU4X cannot represent: `alpha{5,8}`.
+pub(crate) fn is_long_language(subtag: &str) -> bool {
+    is_alpha(subtag) && matches!(subtag.len(), 5..=8)
+}
+
 /// Parses and canonicalizes a structurally valid tag.
 ///
 /// Spec: ECMA-402 §6.2.2 CanonicalizeUnicodeLocaleId. Returns `None` for tags
 /// rejected by §6.2.1.
-pub(crate) fn canonicalize(tag: &str) -> Option<Locale> {
+pub(crate) fn canonicalize(tag: &str) -> Option<Canonical> {
     if !is_structurally_valid(tag) {
         return None;
     }
-    let mut locale: Locale = tag.parse().ok()?;
-    LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
+    if let Ok(mut locale) = tag.parse::<Locale>() {
+        LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
+        canonicalize_keywords(&mut locale);
+        return Some(Canonical {
+            text: locale.to_string(),
+            locale,
+            long_language: None,
+        });
+    }
+    // A five-to-eight letter language is structurally valid but outside the
+    // subtags ICU4X stores. Replace it with `und` for the data locale and keep
+    // the canonical subtag for serialization; no language alias names one.
+    let (language, rest) = tag.split_once('-').map_or((tag, ""), |(a, b)| (a, b));
+    if !is_long_language(language) {
+        return None;
+    }
+    let language = language.to_ascii_lowercase();
+    let replaced = if rest.is_empty() {
+        "und".to_owned()
+    } else {
+        format!("und-{rest}")
+    };
+    let mut locale: Locale = replaced.parse().ok()?;
     canonicalize_keywords(&mut locale);
-    Some(locale)
+    let serialized = locale.to_string();
+    let text = format!(
+        "{language}{}",
+        serialized.strip_prefix("und").unwrap_or(&serialized)
+    );
+    Some(Canonical {
+        text,
+        locale,
+        long_language: Some(language),
+    })
 }
 
 /// The `-u-` keyword value for `key`, if present. A keyword present with the
@@ -307,11 +368,6 @@ pub(crate) fn parse_key(name: &str) -> Option<Key> {
     Key::try_from_str(name).ok()
 }
 
-/// The locale with every extension sequence removed (`[[BaseName]]`-style).
-pub(crate) fn base_name(locale: &Locale) -> String {
-    locale.id.to_string()
-}
-
 pub(crate) const KEY_CA: Key = key!("ca");
 pub(crate) const KEY_CO: Key = key!("co");
 pub(crate) const KEY_HC: Key = key!("hc");
@@ -325,7 +381,7 @@ mod tests {
     use super::*;
 
     fn canon(tag: &str) -> Option<String> {
-        canonicalize(tag).map(|l| l.to_string())
+        canonicalize(tag).map(|c| c.text)
     }
 
     #[test]
@@ -351,6 +407,30 @@ mod tests {
         ] {
             assert_eq!(canon(tag), None, "{tag}");
         }
+    }
+
+    #[test]
+    fn keeps_five_to_eight_letter_languages() {
+        let Some(long) = canonicalize("abcdefgh") else {
+            assert_eq!(canon("abcdefgh"), None);
+            return;
+        };
+        assert_eq!(long.text, "abcdefgh");
+        assert_eq!(long.long_language.as_deref(), Some("abcdefgh"));
+        assert_eq!(long.base_name(), "abcdefgh");
+
+        let Some(tagged) = canonicalize("abcdefgh-Arab-u-co-phonebk") else {
+            return;
+        };
+        assert_eq!(tagged.text, "abcdefgh-Arab-u-co-phonebk");
+        assert_eq!(tagged.base_name(), "abcdefgh-Arab");
+        assert_eq!(
+            tagged.locale.id.script.map(|s| s.to_string()).as_deref(),
+            Some("Arab")
+        );
+
+        // Only five-to-eight letter languages take the fallback path.
+        assert!(canonicalize("abcd").is_none());
     }
 
     #[test]

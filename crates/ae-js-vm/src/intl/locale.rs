@@ -84,9 +84,10 @@ pub(super) fn call<'gc>(
     }
     let slots = require_slots(vm, c.this, SVC_LOCALE, "Intl.Locale.prototype method")?;
     let text = slot(&slots, "locale");
-    let Ok(locale) = text.parse::<Locale>() else {
+    let Some(canonical) = tag::canonicalize(text) else {
         return Err(crate::exec::host("Intl.Locale holds a non-canonical tag"));
     };
+    let locale = canonical.locale.clone();
     let keyword = |vm: &mut Interp<'gc>, key| match tag::keyword(&locale, key) {
         Some(value) => vm.new_string(&value),
         None => Ok(Val::undef()),
@@ -95,12 +96,19 @@ pub(super) fn call<'gc>(
         // Spec: ECMA-402 §15.3.3 Intl.Locale.prototype.maximize (UTS #35
         // "Add Likely Subtags") and §15.3.4 minimize ("Remove Likely Subtags").
         N_MAXIMIZE | N_MINIMIZE => {
-            let expander = LocaleExpander::new_extended();
-            let mut updated = locale.clone();
-            add_likely_subtags(&expander, &mut updated.id);
-            if id == N_MINIMIZE {
-                expander.minimize(&mut updated.id);
-            }
+            // No language alias or likely-subtags data names a five-to-eight
+            // letter language, so the tag is already minimal and maximal.
+            let updated = if canonical.long_language.is_some() {
+                canonical.text.clone()
+            } else {
+                let expander = LocaleExpander::new_extended();
+                let mut updated = locale.clone();
+                add_likely_subtags(&expander, &mut updated.id);
+                if id == N_MINIMIZE {
+                    expander.minimize(&mut updated.id);
+                }
+                updated.to_string()
+            };
             let proto = super::intrinsic(vm, c.callee, "Locale.prototype")?;
             let Some(proto_cell) = proto.cell() else {
                 return Err(crate::exec::host(
@@ -115,12 +123,12 @@ pub(super) fn call<'gc>(
             })?;
             let object = Val::from_cell(cell);
             let mut slots = Slots::new();
-            slots.insert("locale".to_owned(), updated.to_string());
+            slots.insert("locale".to_owned(), updated);
             set_slots(vm, object, &slots)?;
             Ok(object)
         }
-        N_TO_STRING => vm.new_string(text),
-        N_GET_BASE_NAME => vm.new_string(&tag::base_name(&locale)),
+        N_TO_STRING => vm.new_string(&canonical.text),
+        N_GET_BASE_NAME => vm.new_string(&canonical.base_name()),
         N_GET_CALENDAR => keyword(vm, tag::KEY_CA),
         N_GET_CASE_FIRST => keyword(vm, tag::KEY_KF),
         N_GET_COLLATION => keyword(vm, tag::KEY_CO),
@@ -131,7 +139,12 @@ pub(super) fn call<'gc>(
         N_GET_NUMERIC => Ok(Val::bool(
             tag::keyword(&locale, tag::KEY_KN).is_some_and(|v| v.is_empty() || v == "true"),
         )),
-        N_GET_LANGUAGE => vm.new_string(locale.id.language.as_str()),
+        N_GET_LANGUAGE => vm.new_string(
+            canonical
+                .long_language
+                .as_deref()
+                .unwrap_or(locale.id.language.as_str()),
+        ),
         N_GET_SCRIPT => match locale.id.script {
             Some(script) => vm.new_string(script.as_str()),
             None => Ok(Val::undef()),
@@ -171,13 +184,15 @@ pub(super) fn call<'gc>(
             let list = match tag::keyword(&locale, tag::KEY_CO) {
                 Some(collation) => vec![collation],
                 None => {
-                    let data_locale = super::best_available(&locale.id.to_string());
-                    let data_locale = data_locale.as_deref().unwrap_or("und");
+                    // An unavailable locale (including a five-to-eight letter
+                    // language) uses the default locale's data.
+                    let data_locale = super::best_available(&locale.id.to_string())
+                        .unwrap_or_else(|| super::DEFAULT_LOCALE.to_owned());
                     let mut list: Vec<String> = super::COLLATIONS
                         .iter()
                         .filter(|name| {
                             !matches!(**name, "standard" | "search")
-                                && super::collator::has_tailoring(data_locale, name)
+                                && super::collator::has_tailoring(&data_locale, name)
                         })
                         .map(|name| (*name).to_owned())
                         .collect();
@@ -215,7 +230,10 @@ pub(super) fn call<'gc>(
                 .is_some_and(|script| script.as_str() == "Zzzz");
             let mut maximal = locale.id.clone();
             add_likely_subtags(&LocaleExpander::new_extended(), &mut maximal);
-            let known = if unknown_script {
+            // A five-to-eight letter language is not registered, so it has no
+            // likely script; an explicit script still fixes the direction.
+            let unregistered = canonical.long_language.is_some() && locale.id.script.is_none();
+            let known = if unknown_script || unregistered {
                 None
             } else {
                 LocaleDirectionality::new_extended().get(&maximal)
@@ -313,6 +331,19 @@ fn info_locale(locale: &Locale) -> Locale {
     result
 }
 
+/// The canonical serialization of a tag, restoring a five-to-eight letter
+/// language subtag ICU4X stored as `und`.
+fn serialize(locale: &Locale, long_language: Option<&str>) -> String {
+    let text = locale.to_string();
+    match long_language {
+        Some(language) => {
+            let rest = text.strip_prefix("und").unwrap_or(&text);
+            format!("{language}{rest}")
+        }
+        None => text,
+    }
+}
+
 /// Spec: ECMA-402 §15.1.1 Intl.Locale ( tag [ , options ] ).
 fn construct<'gc>(vm: &mut Interp<'gc>, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     if !c.construct {
@@ -328,16 +359,27 @@ fn construct<'gc>(vm: &mut Interp<'gc>, c: &Call<'_, 'gc>) -> Result<Val<'gc>, F
         None => vm.to_string(tag_arg)?,
     };
     let options = coerce_options_to_object(vm, c.arg(1))?;
-    let Some(mut locale) = tag::canonicalize(&text) else {
+    let Some(canonical) = tag::canonicalize(&text) else {
         return Err(vm.range_error(&format!("invalid language tag: {text}")));
     };
+    let mut locale = canonical.locale;
+    let mut long_language = canonical.long_language;
 
     // Spec: §15.1.2 UpdateLanguageId.
     let language = get_string_option(vm, options, "language", &[])?;
     if let Some(language) = &language {
-        match Language::try_from_str(language) {
-            Ok(parsed) if tag::is_language_subtag(language) => locale.id.language = parsed,
-            _ => return Err(vm.range_error(&format!("invalid language subtag: {language}"))),
+        let lower = language.to_ascii_lowercase();
+        if let Ok(parsed) = Language::try_from_str(&lower) {
+            if !tag::is_language_subtag(&lower) {
+                return Err(vm.range_error(&format!("invalid language subtag: {language}")));
+            }
+            locale.id.language = parsed;
+            long_language = None;
+        } else if tag::is_long_language(&lower) {
+            locale.id.language = Language::UNKNOWN;
+            long_language = Some(lower);
+        } else {
+            return Err(vm.range_error(&format!("invalid language subtag: {language}")));
         }
     }
     let script = get_string_option(vm, options, "script", &[])?;
@@ -370,9 +412,11 @@ fn construct<'gc>(vm: &mut Interp<'gc>, c: &Call<'_, 'gc>) -> Result<Val<'gc>, F
     }
     // The updated identifier is canonicalized again (alias replacement can
     // depend on the new subtag combination).
-    let Some(mut locale) = tag::canonicalize(&locale.to_string()) else {
+    let Some(canonical) = tag::canonicalize(&serialize(&locale, long_language.as_deref())) else {
         return Err(vm.range_error("options produce an invalid language tag"));
     };
+    let mut locale = canonical.locale;
+    let long_language = canonical.long_language;
 
     // Steps 13–29: the `-u-` keyword options, in specified property order.
     let mut keywords: Vec<(icu_locale::extensions::unicode::Key, String)> = Vec::new();
@@ -425,7 +469,10 @@ fn construct<'gc>(vm: &mut Interp<'gc>, c: &Call<'_, 'gc>) -> Result<Val<'gc>, F
         tag::set_keyword(&mut locale, key, Some(&canonical));
     }
     let mut slots = Slots::new();
-    slots.insert("locale".to_owned(), locale.to_string());
+    slots.insert(
+        "locale".to_owned(),
+        serialize(&locale, long_language.as_deref()),
+    );
     set_slots(vm, object, &slots)?;
     Ok(object)
 }

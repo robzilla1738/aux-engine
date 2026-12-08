@@ -260,6 +260,87 @@ impl TemporalSlot {
     }
 }
 
+/// The ECMA-402 Temporal bridge view of a Temporal value: the epoch
+/// milliseconds of its ISO date-time — at noon for the date-only kinds, on the
+/// Unix epoch for `PlainTime` — and the value's calendar.
+#[derive(Clone, Copy)]
+pub(crate) struct DateTimeFormatValue {
+    pub(crate) kind: Class,
+    pub(crate) epoch_ms: f64,
+    /// The value's calendar identifier; absent for values without a calendar.
+    pub(crate) calendar: Option<&'static str>,
+}
+
+impl DateTimeFormatValue {
+    /// Whether the value is a Temporal plain type, whose components are
+    /// formatted without time-zone conversion (`[[IsPlain]]`).
+    pub(crate) fn is_plain(self) -> bool {
+        !matches!(self.kind, Class::Instant | Class::ZonedDateTime)
+    }
+
+    fn new(kind: Class, nanoseconds: i128, calendar: Option<&'static str>) -> Self {
+        Self {
+            kind,
+            epoch_ms: nanoseconds_to_milliseconds(nanoseconds),
+            calendar,
+        }
+    }
+}
+
+/// Epoch nanoseconds to epoch milliseconds, flooring like the Temporal
+/// bridge's `epochNsToMs(..., floor)` so the fractional sub-millisecond part
+/// never rounds into the next day. The result is far below 2^53.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "epoch milliseconds stay within the Temporal instant range, below 2^53"
+)]
+fn nanoseconds_to_milliseconds(nanoseconds: i128) -> f64 {
+    (nanoseconds.div_euclid(1_000_000)) as f64
+}
+
+impl TemporalSlot {
+    /// The `Intl.DateTimeFormat` view of this value, or `None` for a
+    /// `Temporal.Duration`, which is not formattable.
+    pub(crate) fn date_time_format_value(&self) -> Option<DateTimeFormatValue> {
+        let calendar = |calendar: &temporal_rs::Calendar| Some(calendar.identifier());
+        let value = match self {
+            Self::Instant(instant) => {
+                DateTimeFormatValue::new(Class::Instant, instant.as_i128(), None)
+            }
+            Self::ZonedDateTime(zoned) => DateTimeFormatValue::new(
+                Class::ZonedDateTime,
+                zoned.epoch_nanoseconds().as_i128(),
+                calendar(zoned.calendar()),
+            ),
+            Self::PlainDate(date) => DateTimeFormatValue::new(
+                Class::PlainDate,
+                date.epoch_ns_for_utc().as_i128(),
+                calendar(date.calendar()),
+            ),
+            Self::PlainTime(time) => {
+                DateTimeFormatValue::new(Class::PlainTime, time.epoch_ns_for_utc().as_i128(), None)
+            }
+            Self::PlainDateTime(date_time) => DateTimeFormatValue::new(
+                Class::PlainDateTime,
+                date_time.epoch_ns_for_utc().as_i128(),
+                calendar(date_time.calendar()),
+            ),
+            Self::PlainYearMonth(year_month) => DateTimeFormatValue::new(
+                Class::PlainYearMonth,
+                year_month.epoch_ns_for_utc().as_i128(),
+                Some(year_month.calendar_id()),
+            ),
+            Self::PlainMonthDay(month_day) => DateTimeFormatValue::new(
+                Class::PlainMonthDay,
+                month_day.epoch_ns_for_utc().as_i128(),
+                Some(month_day.calendar_id()),
+            ),
+            Self::Duration(_) => return None,
+        };
+        Some(value)
+    }
+}
+
 /// The Temporal object a native belongs to. The discriminants of the value
 /// classes double as snapshot tags, so they are part of the image format.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

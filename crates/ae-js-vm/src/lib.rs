@@ -334,6 +334,18 @@ mod tests {
 
         let value = eval(
             &mut realm,
+            "var buffer = new ArrayBuffer(4, { maxByteLength: 8 });
+             var view = new Int32Array(buffer, 0, 1);
+             var iterator = Array.prototype.values.call(view);
+             buffer.resize(0);
+             var caught = false;
+             try { iterator.next(); } catch (e) { caught = e instanceof TypeError; }
+             caught",
+        )?;
+        assert_eq!(value, "true");
+
+        let value = eval(
+            &mut realm,
             "var growing = [1, 2, 3];
              var separator = { toString: function () { growing.push(4); return ','; } };
              growing.join(separator)",

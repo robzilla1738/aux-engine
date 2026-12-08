@@ -7006,12 +7006,14 @@ impl<'gc> Interp<'gc> {
             let value = self.new_string_units(&units[value::u32_as_usize(index)..][..width])?;
             return self.iter_result(value, false);
         }
-        if self.kind(target)? == KIND_TYPED_ARRAY {
-            if self.typed_backing_detached(target)? {
-                return Err(self.type_error("TypedArray iterator backing buffer is detached"));
-            }
-        }
-        let len = value::to_uint32(self.length_of(target_val)?);
+        let len = if self.kind(target)? == KIND_TYPED_ARRAY {
+            // §23.2.5.1: iteration revalidates a typed-array view on every
+            // step; a detached or out-of-bounds view throws rather than
+            // reporting the accessor's lenient +0.
+            value::to_uint32(self.strict_typed_length(target)?)
+        } else {
+            value::to_uint32(self.length_of(target_val)?)
+        };
         if index >= len {
             self.finish_iter(cell)?;
             return self.iter_result(Val::undef(), true);

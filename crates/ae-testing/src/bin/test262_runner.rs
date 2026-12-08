@@ -45,6 +45,7 @@ struct RunnerOptions {
     limit: Option<usize>,
     skip: usize,
     filter: Option<String>,
+    exclude: Option<String>,
     jobs: usize,
 }
 
@@ -56,6 +57,7 @@ impl RunnerOptions {
         let mut limit = None;
         let mut skip = 0usize;
         let mut filter = None;
+        let mut exclude = None;
         let mut jobs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let mut index = 1;
         while index < args.len() {
@@ -82,6 +84,7 @@ impl RunnerOptions {
                         .map_err(|_| "--skip must be a non-negative integer".to_owned())?;
                 }
                 "--filter" => filter = Some(value.clone()),
+                "--exclude" => exclude = Some(value.clone()),
                 "--jobs" => {
                     let parsed = value
                         .parse::<usize>()
@@ -97,7 +100,7 @@ impl RunnerOptions {
             index += 2;
         }
         let usage = || {
-            "usage: test262_runner --tests PATH --harness PATH --out FILE [--limit N] [--filter TEXT] [--jobs N]"
+            "usage: test262_runner --tests PATH --harness PATH --out FILE [--limit N] [--filter TEXT] [--exclude TEXT] [--jobs N]"
                 .to_owned()
         };
         Ok(Self {
@@ -107,6 +110,7 @@ impl RunnerOptions {
             limit,
             skip,
             filter,
+            exclude,
             jobs,
         })
     }
@@ -126,6 +130,10 @@ fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, Stri
             .filter
             .as_ref()
             .is_some_and(|filter| !case.test_id.contains(filter))
+            || options
+                .exclude
+                .as_ref()
+                .is_some_and(|exclude| case.test_id.contains(exclude))
         {
             return Ok(Vec::new());
         }
@@ -153,6 +161,10 @@ fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, Stri
             .filter
             .as_ref()
             .is_some_and(|filter| !test_id.contains(filter))
+            || options
+                .exclude
+                .as_ref()
+                .is_some_and(|exclude| test_id.contains(exclude))
         {
             continue;
         }
@@ -265,6 +277,7 @@ mod tests {
             limit: Some(1),
             skip: 0,
             filter: Some("z/".to_owned()),
+            exclude: None,
             jobs: 1,
         };
         let cases = load_selected_cases(&options)?;
@@ -288,6 +301,30 @@ mod tests {
             limit: None,
             skip: 0,
             filter: None,
+            exclude: None,
+            jobs: 1,
+        };
+        let cases = load_selected_cases(&options)?;
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].test_id, "language/pass.js");
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_substrings_are_outside_the_selected_corpus()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new()?;
+        let body = "/*---\ndescription: case\n---*/\n1;\n";
+        fixture.write("tests/language/pass.js", body)?;
+        fixture.write("tests/language/slow/generated.js", body)?;
+        let options = RunnerOptions {
+            tests: fixture.root.join("tests"),
+            harness: fixture.root.join("harness"),
+            out: fixture.root.join("out.json"),
+            limit: None,
+            skip: 0,
+            filter: None,
+            exclude: Some("slow/".to_owned()),
             jobs: 1,
         };
         let cases = load_selected_cases(&options)?;

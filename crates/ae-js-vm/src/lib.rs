@@ -207,6 +207,25 @@ mod tests {
     }
 
     #[test]
+    fn array_from_async_constructs_this_and_closes_on_define_failure() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var closed = false, rejected = false;
+             function C() { Object.defineProperty(this, 0, { value: 0, configurable: false, writable: true, enumerable: true }); }
+             var it = {
+               next() { return { value: 1, done: false }; },
+               return() { closed = true; return { done: true }; },
+               [Symbol.iterator]() { return this; }
+             };
+             Array.fromAsync.call(C, it).then(null, function(e) { rejected = e instanceof TypeError; });",
+        )?;
+        let value = eval(&mut realm, "closed + ',' + rejected")?;
+        assert_eq!(value, "true,true");
+        Ok(())
+    }
+
+    #[test]
     fn locale_compare_treats_canonically_equivalent_strings_as_equal() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

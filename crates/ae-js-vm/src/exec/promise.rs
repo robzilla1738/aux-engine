@@ -3668,6 +3668,7 @@ impl<'gc> Interp<'gc> {
     /// optional mapper-settlement natives carrying the state object.
     pub(crate) fn array_from_async(
         &mut self,
+        this: Val<'gc>,
         items: Val<'gc>,
         mapfn: Val<'gc>,
         this_arg: Val<'gc>,
@@ -3682,7 +3683,13 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("capability missing its promise"))?;
         let state = self.new_object()?;
         self.fa_state_write(state, "cap", Val::from_cell(capability))?;
-        let initial_out = self.new_array()?;
+        // §22.1.2.1: construct the receiver when it is a constructor;
+        // otherwise the result is an ordinary Array.
+        let initial_out = if self.is_constructor(this)? {
+            self.construct(this, Vec::new())?
+        } else {
+            self.new_array()?
+        };
         self.fa_state_write(state, "out", initial_out)?;
         self.fa_state_write(state, "idx", Val::number(0.0))?;
         self.fa_state_write(state, "mapfn", mapfn)?;
@@ -3880,8 +3887,7 @@ impl<'gc> Interp<'gc> {
             let len_raw = self.fa_state(state, "len")?;
             let len = self.to_number(len_raw)? as u64;
             if idx >= len {
-                let out = self.fa_state(state, "out")?;
-                self.fa_settle(state, Ok(out))?;
+                self.fa_finish(state)?;
                 return Ok(());
             }
             let src = self.fa_state(state, "src")?;
@@ -3916,8 +3922,7 @@ impl<'gc> Interp<'gc> {
         }
         let (done, value) = self.iterator_result_pair(result)?;
         if done {
-            let out = self.fa_state(state, "out")?;
-            self.fa_settle(state, Ok(out))?;
+            self.fa_finish(state)?;
             return Ok(());
         }
         self.fa_await_value(state, value)
@@ -4000,12 +4005,45 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let state = self.fa_state_of(callee)?;
         let out = self.fa_state(state, "out")?;
-        self.array_push_val(out, value)?;
         let idx_raw = self.fa_state(state, "idx")?;
         let idx = self.to_number(idx_raw)?;
+        // CreateDataPropertyOrThrow can fail on a non-configurable element
+        // of a custom receiver; the iterator must close before rejection.
+        let index = value::to_uint32(idx);
+        match self.create_data_index(out, index, value) {
+            Ok(()) => {}
+            Err(Fail::Throw(reason)) => {
+                self.fa_close_iter(state);
+                self.fa_settle(state, Err(reason))?;
+                return Ok(Val::undef());
+            }
+            Err(fail) => return Err(fail),
+        }
         self.fa_state_write(state, "idx", Val::number(idx + 1.0))?;
         self.fa_kick(state)?;
         Ok(Val::undef())
+    }
+
+    /// Set the result length and settle the output promise.
+    fn fa_finish(&mut self, state: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let out = self.fa_state(state, "out")?;
+        let idx_raw = self.fa_state(state, "idx")?;
+        let idx = self.to_number(idx_raw)?;
+        let length = self.set(
+            out,
+            crate::exec::PKey::Str("length".to_owned()),
+            Val::number(idx),
+            out,
+            true,
+        );
+        match length {
+            Ok(()) => self.fa_settle(state, Ok(out)),
+            Err(Fail::Throw(reason)) => {
+                self.fa_close_iter(state);
+                self.fa_settle(state, Err(reason))
+            }
+            Err(fail) => Err(fail),
+        }
     }
 
     /// Promise-aware delegation continuation (ECMA-262 §27.6.3.6): the

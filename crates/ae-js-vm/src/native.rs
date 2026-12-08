@@ -3519,7 +3519,7 @@ pub(crate) fn call<'gc>(
         N_U8_TO_HEX => vm.u8_to_encoded(this, arg(0), false),
         N_U8_SET_FROM_BASE64 => vm.u8_set_from_encoded(this, arg(0), arg(1), true),
         N_U8_SET_FROM_HEX => vm.u8_set_from_encoded(this, arg(0), arg(1), false),
-        N_ARRAY_FROM_ASYNC => vm.array_from_async(arg(0), arg(1), arg(2), args.len() >= 2),
+        N_ARRAY_FROM_ASYNC => vm.array_from_async(this, arg(0), arg(1), arg(2), args.len() >= 2),
         N_FA_STEP => vm.fa_step(callee),
         N_FA_RESULT => vm.fa_result(callee, arg(0)),
         N_FA_VALUE => vm.fa_value(callee, arg(0)),

@@ -2447,11 +2447,12 @@ impl<'gc> Interp<'gc> {
             .iter()
             .map(|mark| mark.saturating_sub(arg_base))
             .collect();
-        let tries: Vec<(u32, u32, u32, usize, u32)> = frame
+        let tries: Vec<(u32, u32, u32, u32, usize, u32)> = frame
             .tries
             .iter()
             .map(|rec| {
                 (
+                    rec.start_pc,
                     rec.catch_pc,
                     rec.finally_pc,
                     rec.end_pc,
@@ -2518,7 +2519,8 @@ impl<'gc> Interp<'gc> {
                     cont_put(&mut cell, token, &mut index, cont_num(mark));
                 }
                 cont_put(&mut cell, token, &mut index, cont_num(tries.len()));
-                for (catch_pc, finally_pc, end_pc, env_len, phase) in tries {
+                for (start_pc, catch_pc, finally_pc, end_pc, env_len, phase) in tries {
+                    cont_put(&mut cell, token, &mut index, cont_u32(start_pc));
                     cont_put(&mut cell, token, &mut index, cont_u32(catch_pc));
                     cont_put(&mut cell, token, &mut index, cont_u32(finally_pc));
                     cont_put(&mut cell, token, &mut index, cont_u32(end_pc));
@@ -2774,6 +2776,7 @@ impl<'gc> Interp<'gc> {
         let try_count = self.continuation_usize(take(values, &mut index)?)?;
         let mut tries = Vec::with_capacity(try_count);
         for _ in 0..try_count {
+            let start_pc = self.continuation_u32(take(values, &mut index)?)?;
             let catch_pc = self.continuation_u32(take(values, &mut index)?)?;
             let finally_pc = self.continuation_u32(take(values, &mut index)?)?;
             let end_pc = self.continuation_u32(take(values, &mut index)?)?;
@@ -2784,7 +2787,7 @@ impl<'gc> Interp<'gc> {
                 2 => Phase::InFinally,
                 _ => return Err(host("bad async continuation try phase")),
             };
-            tries.push((catch_pc, finally_pc, end_pc, env_len, phase));
+            tries.push((start_pc, catch_pc, finally_pc, end_pc, env_len, phase));
         }
         let pending_tag = self.continuation_u32(take(values, &mut index)?)?;
         let pending_a = take(values, &mut index)?;
@@ -2855,13 +2858,16 @@ impl<'gc> Interp<'gc> {
             return_dst: super::NO_DST,
             tries: tries
                 .into_iter()
-                .map(|(catch_pc, finally_pc, end_pc, env_len, phase)| TryRec {
-                    catch_pc,
-                    finally_pc,
-                    end_pc,
-                    env_len: env_len.saturating_add(env_base),
-                    phase,
-                })
+                .map(
+                    |(start_pc, catch_pc, finally_pc, end_pc, env_len, phase)| TryRec {
+                        start_pc,
+                        catch_pc,
+                        finally_pc,
+                        end_pc,
+                        env_len: env_len.saturating_add(env_base),
+                        phase,
+                    },
+                )
                 .collect(),
             pending,
             completion,

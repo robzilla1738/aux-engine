@@ -1177,6 +1177,10 @@ enum Pending<'gc> {
 }
 
 struct TryRec {
+    /// Program counter of the `Try` instruction that opened the region. A
+    /// jump landing at or before it leaves the region even when the
+    /// environment depth matches (a loop head before the `try`).
+    start_pc: u32,
     catch_pc: u32,
     finally_pc: u32,
     end_pc: u32,
@@ -1185,6 +1189,7 @@ struct TryRec {
 }
 
 struct TryView {
+    start_pc: u32,
     catch_pc: u32,
     finally_pc: u32,
     end_pc: u32,

@@ -1874,6 +1874,41 @@ impl<'gc> Interp<'gc> {
         self.scope.alloc_with(construct).map_err(fail_gc)
     }
 
+    /// A clone of the Temporal internal slots of `cell`, if it has any.
+    pub(crate) fn temporal_slot(
+        &self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<crate::temporal::TemporalSlot>, Fail<'gc>> {
+        let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(cell_ref.temporal.as_deref().cloned())
+    }
+
+    /// The `%Temporal.X.prototype%` intrinsic of the realm `function` belongs
+    /// to (GetFunctionRealm, ECMA-262 §7.3.24), falling back to the running
+    /// realm. Each realm-global keeps its Temporal prototypes in a hidden
+    /// list on its `home` edge, keyed by class name.
+    pub(crate) fn temporal_intrinsic(
+        &mut self,
+        function: Val<'gc>,
+        class_name: &str,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let realm = match function.cell {
+            Some(cell) => self.scope.read_field(cell, |c| &c.realm).map_err(fail_gc)?,
+            None => None,
+        };
+        let global = realm.unwrap_or(self.global);
+        let holder = self
+            .scope
+            .read_field(global, |c| &c.home)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("realm has no Temporal intrinsics"))?;
+        let holder = Val::from_cell(holder);
+        let proto = self.get_str(holder, class_name)?;
+        proto
+            .cell
+            .ok_or_else(|| host("Temporal intrinsic prototype is missing"))
+    }
+
     pub(in crate::exec) fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.kind)
     }

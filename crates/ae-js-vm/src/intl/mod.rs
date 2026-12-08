@@ -1154,7 +1154,9 @@ fn supported_values_of<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'
         "collation" => COLLATIONS.iter().map(|s| (*s).to_owned()).collect(),
         "numberingSystem" => NUMBERING_SYSTEMS.iter().map(|s| (*s).to_owned()).collect(),
         _ => {
-            return Err(vm.range_error(&format!("invalid key \"{key}\" for Intl.supportedValuesOf")));
+            return Err(
+                vm.range_error(&format!("invalid key \"{key}\" for Intl.supportedValuesOf"))
+            );
         }
     };
     list.sort();

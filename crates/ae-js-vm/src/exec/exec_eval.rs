@@ -943,11 +943,18 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn array_species_create(
         &mut self,
         exemplar: Val<'gc>,
-        len: u32,
+        len: f64,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // ToLength first; the 2^32-1 ArrayCreate limit applies only to the
+        // default-array fallback, not to a user species constructor.
+        let len = if len.is_nan() || len <= 0.0 {
+            0.0
+        } else {
+            len.min(9_007_199_254_740_991.0).trunc()
+        };
         let is_arr = self.is_array(exemplar)?;
         if !is_arr {
-            return self.new_array();
+            return self.array_create_len(len);
         }
         let mut ctor = self.get_str(exemplar, "constructor")?;
         // ECMA-262 §10.4.2.3 step 6: a constructor from a different realm
@@ -978,17 +985,28 @@ impl<'gc> Interp<'gc> {
             // Null species normalizes to undefined per step 4.b, and undefined
             // means the default `ArrayCreate` — the branches therefore merge.
             if self.is_nullish(sp) {
-                return self.new_array();
+                return self.array_create_len(len);
             }
-            return self.construct(sp, vec![Val::number(f64::from(len))]);
+            return self.construct(sp, vec![Val::number(len)]);
         }
         // Steps 5-6: undefined falls back to the default array, while any
         // other non-object constructor value is a TypeError — a null or
         // primitive constructor never silently degrades to ArrayCreate.
         if self.is_undefined(ctor) {
-            return self.new_array();
+            return self.array_create_len(len);
         }
         Err(self.type_error("Array species constructor is neither an object nor undefined"))
+    }
+
+    /// ArrayCreate(length): a sparse Array exotic object whose length is
+    /// set without materializing elements.
+    fn array_create_len(&mut self, len: f64) -> Result<Val<'gc>, Fail<'gc>> {
+        if len > 4_294_967_295.0 {
+            return Err(self.range_error("Invalid array length"));
+        }
+        let out = self.new_array()?;
+        self.set_length(out, len)?;
+        Ok(out)
     }
 
     /// Empty Map exotic object (ECMA-262 §24.1.1).

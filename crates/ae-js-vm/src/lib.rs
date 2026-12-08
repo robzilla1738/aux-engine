@@ -251,6 +251,50 @@ mod tests {
     }
 
     #[test]
+    fn array_species_and_slice_splice_handle_extended_lengths() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var mapped = 0, range = false;
+             var proxy = new Proxy([], {
+               get(t, k) { return k === 'length' ? Math.pow(2, 32) : t[k]; }
+             });
+             try {
+               Array.prototype.map.call(proxy, function () { mapped++; });
+             } catch (e) {
+               range = e instanceof RangeError;
+             }
+             range + ',' + mapped",
+        )?;
+        assert_eq!(value, "true,0");
+
+        let value = eval(
+            &mut realm,
+            "var source = { '9007199254740989': 'a', '9007199254740990': 'b', length: Math.pow(2, 53) + 2 };
+             var cut = Array.prototype.slice.call(source, 9007199254740989);
+             [cut.length, cut[0], cut[1]].join(',')",
+        )?;
+        assert_eq!(value, "2,a,b");
+
+        let value = eval(
+            &mut realm,
+            "var source = { '9007199254740987': 'x', '9007199254740988': 'y', length: Math.pow(2, 53) + 2 };
+             var removed = Array.prototype.splice.call(source, 9007199254740987, 1);
+             [removed.length, removed[0], source.length, source['9007199254740987']].join(',')",
+        )?;
+        assert_eq!(value, "1,x,9007199254740990,y");
+
+        let value = eval(
+            &mut realm,
+            "var source = { '9007199254740989': 'a', '9007199254740990': 'b', length: Math.pow(2, 53) + 20 };
+             var copy = Array.prototype.toSpliced.call(source, 0, Math.pow(2, 53) - 3);
+             [copy.length, copy[0], copy[1]].join(',')",
+        )?;
+        assert_eq!(value, "2,a,b");
+        Ok(())
+    }
+
+    #[test]
     fn locale_compare_treats_canonically_equivalent_strings_as_equal() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

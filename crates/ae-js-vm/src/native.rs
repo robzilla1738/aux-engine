@@ -5448,6 +5448,107 @@ fn array_unshift<'gc>(
     Ok(Val::number(n))
 }
 
+/// Splice over the extended u64 index domain, where materializing every
+/// index is impossible. Only present keys are read, moved, or removed; the
+/// result and receiver lengths still take the exact spec value.
+fn sparse_splice<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    len: f64,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let start_n = if args.is_empty() {
+        0.0
+    } else {
+        vm.to_integer(args[0])?
+    };
+    let start = clamp_index_f64(len, start_n);
+    let delete = match args.len() {
+        0 => 0.0,
+        1 => len - start,
+        _ => vm.to_integer(args[1])?.max(0.0).min((len - start).max(0.0)),
+    };
+    let insert = args.len().saturating_sub(2);
+    let new_len = (len - delete).max(0.0) + insert as f64;
+    // §23.1.3.30 step 8: the new length may not exceed 2^53-1.
+    if new_len > 9_007_199_254_740_991.0 {
+        return Err(vm.type_error("Invalid array length"));
+    }
+    let keys = vm.own_property_keys(this)?;
+    let removed = vm.new_array()?;
+    let mut destinations = Vec::new();
+    let mut indexes = Vec::new();
+    for key in &keys {
+        if let Some(index) = numeric_key_index(key)
+            && index >= start
+            && index < start + delete
+        {
+            indexes.push((index, key.clone()));
+        }
+    }
+    indexes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (index, key) in indexes {
+        let value = vm.get(this, key, this)?;
+        vm.create_data_property_or_throw(
+            removed,
+            &crate::exec::PKey::Str(format!("{}", index - start)),
+            value,
+        )?;
+    }
+    vm.set_length(removed, delete)?;
+    let mut tail = Vec::new();
+    for key in &keys {
+        if let Some(index) = numeric_key_index(key)
+            && index >= start + delete
+            && index < len
+        {
+            tail.push((index, key.clone()));
+        }
+    }
+    if insert as f64 > delete {
+        tail.sort_by(|a, b| b.0.total_cmp(&a.0));
+    } else {
+        tail.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    for (index, key) in tail {
+        let value = vm.get(this, key.clone(), this)?;
+        vm.delete(this, key, true)?;
+        let destination = index - delete + insert as f64;
+        destinations.push(destination);
+        vm.create_data_property_or_throw(
+            this,
+            &crate::exec::PKey::Str(format!("{destination}")),
+            value,
+        )?;
+    }
+    for (offset, value) in args.iter().skip(2).enumerate() {
+        let destination = start + offset as f64;
+        destinations.push(destination);
+        vm.create_data_property_or_throw(
+            this,
+            &crate::exec::PKey::Str(format!("{destination}")),
+            *value,
+        )?;
+    }
+    // Destinations with no source value become holes, and the tail above the
+    // new length is removed. Both classes still exist as stale own keys.
+    for key in vm.own_property_keys(this)? {
+        let Some(index) = numeric_key_index(&key) else {
+            continue;
+        };
+        let stale = if index >= new_len {
+            index < len
+        } else {
+            index >= start && !destinations.contains(&index)
+        };
+        if stale {
+            vm.delete(this, key, true)?;
+        }
+    }
+    vm.set_length(this, new_len)?;
+    Ok(removed)
+}
+
 /// `Array.prototype.toString` (ECMA-262 §23.1.3.33): delegates to the
 /// receiver's own-or-inherited `join` when callable, falling back to the
 /// generic object tag conversion otherwise — so overridden joins and
@@ -5524,7 +5625,8 @@ fn array_map<'gc>(
 
     // ECMA-262 §23.1.3.21 step 3: the species constructor receives the
     // receiver length.
-    let out = vm.array_species_create(this, len)?;
+    let raw_len = vm.length_of(this)?;
+    let out = vm.array_species_create(this, raw_len)?;
     let mut index = 0u32;
     while index < len {
         if let Some(jumped) = vm.sparse_jump(this, index, len)? {
@@ -5561,7 +5663,7 @@ fn array_filter<'gc>(
         return Err(vm.type_error("Array.prototype.filter callback is not a function"));
     }
 
-    let out = vm.array_species_create(this, 0)?;
+    let out = vm.array_species_create(this, 0.0)?;
     let mut next = 0u32;
     let mut index = 0u32;
     while index < len {
@@ -5669,17 +5771,52 @@ fn array_slice<'gc>(
     has_end: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
+    let raw_len = vm.length_of(this)?;
     let len = array_len(vm, this)?;
-    let from = clamp_index(len, vm.to_integer(start)?);
+    let start_n = vm.to_integer(start)?;
+    let end_n = if has_end && !vm.is_undefined(end) {
+        vm.to_integer(end)?
+    } else {
+        raw_len
+    };
+    // ECMA-262 §23.1.3.26 step 9: the species constructor receives the
+    // copied-element count computed from LengthOfArrayLike before any
+    // index clamping, so an over-long length still throws in ArrayCreate.
+    let clamped_len = if raw_len.is_nan() || raw_len <= 0.0 {
+        0.0
+    } else {
+        raw_len.min(9_007_199_254_740_991.0)
+    };
+    let start_f = clamp_index_f64(clamped_len, start_n);
+    let end_f = clamp_index_f64(clamped_len, end_n);
+    let count = (end_f - start_f).max(0.0);
+    if raw_len > f64::from(u32::MAX) {
+        let out = vm.array_species_create(this, count)?;
+        for key in vm.own_property_keys(this)? {
+            let Some(index) = numeric_key_index(&key) else {
+                continue;
+            };
+            if index < start_f || index >= end_f {
+                continue;
+            }
+            let value = vm.get(this, key, this)?;
+            vm.create_data_property_or_throw(
+                out,
+                &crate::exec::PKey::Str(format!("{}", index - start_f)),
+                value,
+            )?;
+        }
+        vm.set_length(out, count)?;
+        return Ok(out);
+    }
+    let from = clamp_index(len, start_n);
     let to = if has_end {
-        clamp_index(len, vm.to_integer(end)?)
+        clamp_index(len, end_n)
     } else {
         len
     };
     let to = to.max(from);
-    // ECMA-262 §23.1.3.26 step 9: the species constructor receives the
-    // copied-element count.
-    let out = vm.array_species_create(this, to - from)?;
+    let out = vm.array_species_create(this, count)?;
     let mut next = 0u32;
     let mut index = from;
     while index < to {
@@ -5789,7 +5926,7 @@ fn array_flat<'gc>(
         let number = vm.to_integer(depth)?;
         if number < 0.0 { 0.0 } else { number }
     };
-    let out = vm.array_species_create(this, 0)?;
+    let out = vm.array_species_create(this, 0.0)?;
     flatten_into(vm, out, this, len, depth, None, Val::undef())?;
     Ok(out)
 }
@@ -5806,7 +5943,7 @@ fn array_flat_map<'gc>(
     if !vm.is_callable(mapper)? {
         return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
     }
-    let out = vm.array_species_create(this, 0)?;
+    let out = vm.array_species_create(this, 0.0)?;
     flatten_into(vm, out, this, len, 1.0, Some(mapper), this_arg)?;
     Ok(out)
 }
@@ -5990,14 +6127,17 @@ fn array_len64<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u64, Fail<'g
 }
 
 fn array_len<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u32, Fail<'gc>> {
-    let n = vm.length_of(this)?;
+    Ok(u32_len(vm.length_of(this)?))
+}
+
+fn u32_len(n: f64) -> u32 {
     if n.is_nan() || n <= 0.0 {
-        return Ok(0);
+        return 0;
     }
     if !n.is_finite() || n >= f64::from(u32::MAX) {
-        return Ok(u32::MAX);
+        return u32::MAX;
     }
-    Ok(n.trunc() as u32)
+    n.trunc() as u32
 }
 
 fn array_last_index_of<'gc>(
@@ -6264,16 +6404,24 @@ fn array_splice<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::undef);
-    let actual_start = clamp_index(
-        len,
-        if args.is_empty() {
+    let raw_len = vm.length_of(this)?;
+    if raw_len > f64::from(u32::MAX) && vm.sparse_scan_eligible(this)? {
+        let len = if raw_len.is_nan() || raw_len <= 0.0 {
             0.0
         } else {
-            vm.to_integer(arg(0))?
-        },
-    );
+            raw_len.min(9_007_199_254_740_991.0)
+        };
+        return sparse_splice(vm, this, len, args);
+    }
+    let len = u32_len(raw_len);
+    let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::undef);
+    let start_n = if args.is_empty() {
+        0.0
+    } else {
+        vm.to_integer(arg(0))?
+    };
+    let actual_start = clamp_index(len, start_n);
+    let raw_start = clamp_index_f64(raw_len, start_n);
     let (insert_count, delete_count) = match args.len() {
         0 => (0u32, 0u32),
         1 => (0, len - actual_start),
@@ -6287,16 +6435,37 @@ fn array_splice<'gc>(
         }
     };
     // ECMA-262 §23.1.3.30 step 9: the species constructor receives the
-    // actual delete count, not zero.
-    let removed = vm.array_species_create(this, delete_count)?;
+    // actual delete count computed from LengthOfArrayLike, so an over-long
+    // length still throws in ArrayCreate.
+    let raw_delete = match args.len() {
+        0 => 0.0,
+        1 => (raw_len - raw_start).max(0.0),
+        _ => vm
+            .to_integer(arg(1))?
+            .max(0.0)
+            .min((raw_len - raw_start).max(0.0)),
+    };
+    let removed = vm.array_species_create(this, raw_delete)?;
     // Hole positions copy nothing, so the extraction scan walks present keys
     // exactly rather than every position in the deleted range.
     let extract_lo = u64::from(actual_start);
     let extract_hi = extract_lo + u64::from(delete_count);
-    for key in vm.numeric_keys_in_range(this, extract_lo, extract_hi)? {
-        if vm.has_index64(this, key)? {
-            let value = vm.get_index64(this, key)?;
-            vm.create_data_index(removed, (key - extract_lo) as u32, value)?;
+    if vm.sparse_scan_eligible(this)? {
+        for key in vm.numeric_keys_in_range(this, extract_lo, extract_hi)? {
+            if vm.has_index64(this, key)? {
+                let value = vm.get_index64(this, key)?;
+                vm.create_data_index(removed, (key - extract_lo) as u32, value)?;
+            }
+        }
+    } else {
+        // A proxy observes Has/Get for every position, holes included. The
+        // spec loop stops only when a trap throws, which these tests do.
+        for offset in 0..delete_count {
+            let key = extract_lo + u64::from(offset);
+            if vm.has_index64(this, key)? {
+                let value = vm.get_index64(this, key)?;
+                vm.create_data_index(removed, offset, value)?;
+            }
         }
     }
     vm.set_length(removed, f64::from(delete_count))?;
@@ -6584,10 +6753,81 @@ fn array_to_spliced<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
+    let raw_len = vm.length_of(this)?;
+    let clamped = if raw_len.is_nan() || raw_len <= 0.0 {
+        0.0
+    } else {
+        raw_len.min(9_007_199_254_740_991.0)
+    };
+    // Materializing every index is impossible above the array-index domain.
+    // Copy only present keys and let the result's length stay sparse.
+    if clamped > f64::from(u32::MAX) {
+        return sparse_to_spliced(vm, this, clamped, args);
+    }
     let len = array_len(vm, this)?;
     let copy = dense_copy(vm, this, len)?;
     array_splice(vm, copy, args)?;
     Ok(copy)
+}
+
+fn sparse_to_spliced<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    len: f64,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let start_n = if args.is_empty() {
+        0.0
+    } else {
+        vm.to_integer(args[0])?
+    };
+    let start = clamp_index_f64(len, start_n);
+    let delete = match args.len() {
+        0 => 0.0,
+        1 => len - start,
+        _ => vm.to_integer(args[1])?.max(0.0).min((len - start).max(0.0)),
+    };
+    let insert = args.len().saturating_sub(2);
+    let new_len = (len - delete).max(0.0) + insert as f64;
+    let out = vm.new_array()?;
+    for key in vm.own_property_keys(this)? {
+        let index = match &key {
+            crate::exec::PKey::Index(index) => f64::from(*index),
+            crate::exec::PKey::Str(text) => {
+                let Ok(value) = text.parse::<f64>() else {
+                    continue;
+                };
+                if value < 0.0 || value.fract() != 0.0 || format!("{value}") != *text {
+                    continue;
+                }
+                value
+            }
+            crate::exec::PKey::Sym(_) => continue,
+        };
+        let destination = if index < start {
+            index
+        } else if index >= start + delete && index < len {
+            index - delete + insert as f64
+        } else {
+            continue;
+        };
+        let value = vm.get(this, key, this)?;
+        vm.create_data_property_or_throw(
+            out,
+            &crate::exec::PKey::Str(format!("{destination}")),
+            value,
+        )?;
+    }
+    for (offset, value) in args.iter().skip(2).enumerate() {
+        let destination = start + offset as f64;
+        vm.create_data_property_or_throw(
+            out,
+            &crate::exec::PKey::Str(format!("{destination}")),
+            *value,
+        )?;
+    }
+    vm.set_length(out, new_len)?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -7514,7 +7754,7 @@ fn array_concat<'gc>(
     // before anything else — a primitive this contributes its wrapper as
     // the first element and species resolution reads the wrapper.
     let o = vm.to_object(this)?;
-    let out = vm.array_species_create(o, 0)?;
+    let out = vm.array_species_create(o, 0.0)?;
     let mut next = 0u32;
     let mut parts = vec![o];
     parts.extend_from_slice(args);
@@ -8690,6 +8930,25 @@ fn round_half_up(n: f64) -> f64 {
 /// negative values count back from the end. Using `ToUint32` here would be a spec
 /// bug: its modulo arithmetic maps `Infinity` to 0 and restarts scans from the
 /// first element.
+fn numeric_key_index(key: &crate::exec::PKey) -> Option<f64> {
+    match key {
+        crate::exec::PKey::Index(index) => Some(f64::from(*index)),
+        crate::exec::PKey::Str(text) => {
+            let value = text.parse::<f64>().ok()?;
+            (value >= 0.0 && value.fract() == 0.0 && format!("{value}") == *text).then_some(value)
+        }
+        crate::exec::PKey::Sym(_) => None,
+    }
+}
+
+fn clamp_index_f64(len: f64, n: f64) -> f64 {
+    if n.is_nan() {
+        return 0.0;
+    }
+    let n = if n < 0.0 { (len + n).max(0.0) } else { n };
+    n.min(len).max(0.0)
+}
+
 fn clamp_index(len: u32, n: f64) -> u32 {
     let len_f = f64::from(len);
     if n.is_nan() {

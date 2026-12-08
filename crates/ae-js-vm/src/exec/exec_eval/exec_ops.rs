@@ -618,7 +618,7 @@ impl<'gc> Interp<'gc> {
     /// element storage with no numeric props of its own and an ordinary
     /// prototype chain carrying no indexed properties anywhere. When this
     /// holds, holes are unobservable except through their absence.
-    fn sparse_scan_eligible(&mut self, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
+    pub(crate) fn sparse_scan_eligible(&mut self, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Ok(false);
         };

@@ -1004,6 +1004,7 @@ mod tests {
     fn two_arg(op: u8) -> ByteFunc {
         ByteFunc {
             name: None,
+            new_target: false,
             length: 2,
             ops: vec![
                 Op::LoadArg { dst: 0, index: 0 },
@@ -1205,6 +1206,7 @@ mod tests {
     fn chained_add_mul_sub_executes() -> Result<(), BaselineError> {
         let func = ByteFunc {
             name: None,
+            new_target: false,
             length: 2,
             ops: vec![
                 Op::LoadArg { dst: 0, index: 0 },
@@ -1301,6 +1303,7 @@ mod tests {
         // the wide constant itself must be materialized, blinded.
         let func = ByteFunc {
             name: None,
+            new_target: false,
             length: 1,
             ops: vec![
                 Op::LoadArg { dst: 0, index: 0 },
@@ -1875,6 +1878,7 @@ mod tests {
     fn unary_bitnot_arg() -> ByteFunc {
         ByteFunc {
             name: None,
+            new_target: false,
             length: 1,
             ops: vec![
                 Op::LoadArg { dst: 0, index: 0 },
@@ -1905,6 +1909,7 @@ mod tests {
     fn unary_plus_arg() -> ByteFunc {
         ByteFunc {
             name: None,
+            new_target: false,
             length: 1,
             ops: vec![
                 Op::LoadArg { dst: 0, index: 0 },

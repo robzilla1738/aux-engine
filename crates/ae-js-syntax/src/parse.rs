@@ -444,6 +444,7 @@ impl<'a> Parser<'a> {
             value,
             legacy_octal_escape,
             units,
+            ..
         } = &self.cur.kind
         {
             if *legacy_octal_escape {
@@ -1125,12 +1126,21 @@ impl<'a> Parser<'a> {
 
     fn parse_braced_statements(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.expect(Tok::LBrace, "'{'")?;
+        // The matching `}` closes a Block, which is a statement: the token
+        // after it starts a StatementListItem, so `/` there opens a
+        // RegularExpressionLiteral rather than dividing the block's value
+        // (ECMA-262 §12.9.5). Object literals keep the lexer's original
+        // classification, where a closing brace ends an expression.
+        if let Some(top) = self.brace_stack.last_mut() {
+            *top = false;
+        }
         let mut body = Vec::new();
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
             let annex = self.at_function_decl()?;
             body.push(self.parse_stmt(depth + 1, annex)?);
         }
         self.expect(Tok::RBrace, "'}'")?;
+        check_block_declarations(&body)?;
         Ok(Stmt::Block(body))
     }
 
@@ -2300,6 +2310,7 @@ impl<'a> Parser<'a> {
                 value: name,
                 legacy_octal_escape: false,
                 units: None,
+                escaped: false,
             });
         }
         if let Some(name) = self.ident_text() {
@@ -2308,6 +2319,7 @@ impl<'a> Parser<'a> {
                 value: name,
                 legacy_octal_escape: false,
                 units: None,
+                escaped: false,
             });
         }
         if let Tok::Kw(kw) = self.cur.kind {
@@ -2319,6 +2331,7 @@ impl<'a> Parser<'a> {
                 value: name.to_owned(),
                 legacy_octal_escape: false,
                 units: None,
+                escaped: false,
             });
         }
         Err(self.err("expected property name"))
@@ -2506,12 +2519,14 @@ impl<'a> Parser<'a> {
                 value,
                 legacy_octal_escape,
                 units,
+                escaped,
             } => {
                 self.advance()?;
                 Ok(Expr::String {
                     value,
                     legacy_octal_escape,
                     units,
+                    escaped,
                 })
             }
             Tok::Regex { pattern, flags } => {
@@ -2700,6 +2715,11 @@ impl<'a> Parser<'a> {
         let parsed = (|| {
             if self.cur.kind == Tok::LBrace {
                 self.advance()?;
+                // An arrow function is an expression, so its closing brace
+                // ends a value rather than a statement.
+                if let Some(top) = self.brace_stack.last_mut() {
+                    *top = true;
+                }
                 let stmts = self.parse_stmt_list(depth + 1, false)?;
                 self.expect(Tok::RBrace, "'}'")?;
                 let strict = has_use_strict(&stmts);
@@ -2994,6 +3014,7 @@ impl<'a> Parser<'a> {
                 value,
                 legacy_octal_escape: _,
                 units: _,
+                escaped: _,
             } => {
                 self.advance()?;
                 Ok((PropKey::String(value), None))
@@ -3164,6 +3185,12 @@ impl<'a> Parser<'a> {
         }
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
+        // A function *expression* or method is a value, so `/` after its
+        // closing brace divides; a declaration ends at statement position,
+        // where `/` opens a RegularExpressionLiteral (ECMA-262 §12.9.5).
+        if let Some(top) = self.brace_stack.last_mut() {
+            *top = expression || method;
+        }
         self.in_async = is_async;
         let outer_generator = self.in_generator;
         self.in_generator = is_generator;
@@ -3738,6 +3765,11 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect(Tok::LBrace, "'{'")?;
+        // As with function bodies, a class *expression* is a value while a
+        // class declaration leaves the parser at statement position.
+        if let Some(top) = self.brace_stack.last_mut() {
+            *top = expression;
+        }
         let mut elements = Vec::new();
         let mut seen_constructor = false;
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
@@ -4626,7 +4658,11 @@ fn propagate_strict_expr(expr: &mut Expr) {
 fn has_use_strict(body: &[Stmt]) -> bool {
     for stmt in body {
         match stmt {
-            Stmt::Expr(Expr::String { value, .. }) if value == "use strict" => return true,
+            Stmt::Expr(Expr::String { value, escaped, .. })
+                if value == "use strict" && !escaped =>
+            {
+                return true;
+            }
             Stmt::Expr(Expr::String { .. }) => {}
             _ => return false,
         }
@@ -4744,6 +4780,131 @@ fn reject_formals_body_duplicates(
         }
     }
     Ok(())
+}
+
+/// Implements the Block early error: no element of the StatementList's
+/// `LexicallyDeclaredNames` may occur in its `VarDeclaredNames`
+/// (ECMA-262 §14.2.1). Function-body top level is a different production and
+/// keeps its Annex B allowance for `var` rebinding a function declaration.
+fn check_block_declarations(body: &[Stmt]) -> Result<(), SyntaxError> {
+    let mut lexical = Vec::new();
+    for stmt in body {
+        match stmt {
+            Stmt::Var { kind, decls } if !matches!(kind, VarKind::Var) => {
+                for decl in decls {
+                    binding_names(&decl.binding, &mut lexical);
+                }
+            }
+            Stmt::Function { func, .. } => {
+                lexical.extend(func.name.iter().cloned());
+            }
+            Stmt::Class(class) => {
+                lexical.extend(class.name.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    if lexical.is_empty() {
+        return Ok(());
+    }
+    let mut vars = Vec::new();
+    collect_var_names(body, &mut vars);
+    for name in &vars {
+        if lexical.iter().any(|have| have == name) {
+            return Err(SyntaxError {
+                message: format!(
+                    "var declaration '{name}' redeclares a lexically declared name in this block"
+                ),
+                line: 1,
+                column: 1,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `VarDeclaredNames` of a StatementList: every `var` binding reachable
+/// without crossing a function or class boundary (ECMA-262 §8.2.8).
+fn collect_var_names(body: &[Stmt], names: &mut Vec<String>) {
+    for stmt in body {
+        match stmt {
+            Stmt::Var {
+                kind: VarKind::Var,
+                decls,
+            } => {
+                for decl in decls {
+                    binding_names(&decl.binding, names);
+                }
+            }
+            Stmt::Var { .. }
+            | Stmt::Expr(_)
+            | Stmt::Empty
+            | Stmt::Continue(_)
+            | Stmt::Break(_)
+            | Stmt::Return(_)
+            | Stmt::Throw(_)
+            | Stmt::Debugger
+            | Stmt::Function { .. }
+            | Stmt::Class(_)
+            | Stmt::Module(_) => {}
+            Stmt::Block(body) => collect_var_names(body, names),
+            Stmt::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                collect_var_names(core::slice::from_ref(consequent.as_ref()), names);
+                if let Some(alternate) = alternate {
+                    collect_var_names(core::slice::from_ref(alternate.as_ref()), names);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::With { body, .. } => {
+                collect_var_names(core::slice::from_ref(body.as_ref()), names);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Decl { kind, decls }) = init
+                    && matches!(kind, VarKind::Var)
+                {
+                    for decl in decls {
+                        binding_names(&decl.binding, names);
+                    }
+                }
+                collect_var_names(core::slice::from_ref(body.as_ref()), names);
+            }
+            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+                if let ForLeft::Decl {
+                    kind: VarKind::Var,
+                    binding,
+                    ..
+                } = left
+                {
+                    binding_names(binding, names);
+                }
+                collect_var_names(core::slice::from_ref(body.as_ref()), names);
+            }
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                collect_var_names(block, names);
+                if let Some(handler) = handler {
+                    collect_var_names(&handler.body, names);
+                }
+                if let Some(finalizer) = finalizer {
+                    collect_var_names(finalizer, names);
+                }
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    collect_var_names(&case.body, names);
+                }
+            }
+            Stmt::Label { body, .. } => {
+                collect_var_names(core::slice::from_ref(body.as_ref()), names);
+            }
+        }
+    }
 }
 
 fn binding_names(binding: &Binding, names: &mut Vec<String>) {

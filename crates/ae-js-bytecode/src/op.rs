@@ -35,6 +35,10 @@ pub struct ByteFunc {
     pub strict: bool,
     /// Arrow function. Captures `this` and `new.target`; not constructable.
     pub arrow: bool,
+    /// The body may evaluate `new.target` (ECMA-262 §13.3): true for ordinary
+    /// function bodies and class initializers, inherited by arrows, false only
+    /// at script/module/eval top level.
+    pub new_target: bool,
     /// Async function, method, or arrow (ECMA-262 §25.7).
     pub is_async: bool,
     /// Generator function or method (ECMA-262 §27.3).
@@ -950,6 +954,7 @@ impl Program {
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
             out.push(u8::from(func.no_arguments));
+            out.push(u8::from(func.new_target));
             out.push(u8::from(func.non_simple_params));
             write_u32(&mut out, u32_len(func.private_names.len()));
             for (textual, compiled) in &func.private_names {
@@ -1028,6 +1033,7 @@ impl Program {
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
             let no_arguments = read_u8(bytes, &mut i)? == 1;
+            let new_target = read_u8(bytes, &mut i)? == 1;
             let non_simple_params = read_u8(bytes, &mut i)? == 1;
             let private_len = read_u32(bytes, &mut i)?;
             let mut private_names = Vec::new();
@@ -1058,6 +1064,7 @@ impl Program {
                 registers,
                 strict,
                 arrow,
+                new_target,
                 is_async,
                 is_generator,
                 derived,

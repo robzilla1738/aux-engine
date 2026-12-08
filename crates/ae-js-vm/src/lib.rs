@@ -4217,3 +4217,92 @@ probe(function() {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod language_edge_tests {
+    use super::{Realm, VmError, test_config};
+
+    fn realm() -> Result<Realm, VmError> {
+        Realm::with_config(test_config())
+    }
+
+    #[test]
+    fn new_target_is_rejected_outside_a_function_body() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        assert!(realm.eval("new.target;").is_err());
+        assert!(realm.eval("() => new.target;").is_err());
+        // A function body, an arrow inside one, and class initializers all
+        // supply the binding (evaluating to undefined without `new`).
+        assert_eq!(
+            realm
+                .eval("function f() { return (() => new.target)(); } typeof f()")?
+                .value,
+            "undefined"
+        );
+        assert_eq!(
+            realm.eval("class C { x = new.target } new C().x")?.value,
+            "undefined"
+        );
+        assert_eq!(
+            realm
+                .eval("class D { static { globalThis.t = new.target } } new D(); typeof t")?
+                .value,
+            "undefined"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn string_relational_order_uses_utf16_code_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // U+10000 encodes as D800 DC00, so it sorts before U+FFFF.
+        assert_eq!(realm.eval(r#""\u{10000}" >= "\uFFFF""#)?.value, "false");
+        assert_eq!(realm.eval(r#""\u{10000}" < "\uFFFF""#)?.value, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn script_and_eval_global_binding_attributes() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Classic script declarations are non-configurable data properties.
+        assert_eq!(
+            realm
+                .eval("var scriptVar; Object.getOwnPropertyDescriptor(globalThis, 'scriptVar').configurable")?
+                .value,
+            "false"
+        );
+        // Eval-instantiated globals are configurable.
+        assert_eq!(
+            realm
+                .eval("eval('var evalVar;'); Object.getOwnPropertyDescriptor(globalThis, 'evalVar').configurable")?
+                .value,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eval_declarations_are_checked_before_any_binding_is_created() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // An existing non-configurable, non-enumerable data property is not a
+        // declarable global function, and no earlier declaration is created.
+        let result = realm.eval(
+            "Object.defineProperty(globalThis, 'locked', {
+               value: 0, writable: true, enumerable: false, configurable: false });
+             try { eval('var early; function locked() {}'); } catch (e) { e.name }",
+        )?;
+        assert_eq!(result.value, "TypeError");
+        assert_eq!(
+            realm.eval("typeof early + ',' + typeof locked")?.value,
+            "undefined,number"
+        );
+        // A non-extensible global rejects a brand-new var binding.
+        let result = realm.eval(
+            "Object.preventExtensions(globalThis);
+             try { eval('var late;'); } catch (e) { e.name }",
+        )?;
+        assert_eq!(result.value, "TypeError");
+        assert_eq!(realm.eval("typeof late")?.value, "undefined");
+        Ok(())
+    }
+}

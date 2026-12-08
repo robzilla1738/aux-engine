@@ -214,10 +214,14 @@ impl Parser {
             Some(')' | '*' | '+' | '?' | '{' | '|' | ']')
         ) {
             // Non-unicode braces never error in atom position — they are
-            // PatternCharacters exactly like letters (ECMA-262 §B.1.4); the
-            // closing brace never errors in either position there either.
+            // PatternCharacters exactly like letters (ECMA-262 §B.1.4) — with
+            // the exception of a well-formed braced quantifier, which Annex B
+            // reserves as the `InvalidBracedQuantifier` early error.
             let lax_brace =
                 matches!(char::from_u32(cp), Some('{' | '}')) && !self.flags.unicode_mode();
+            if cp == u32::from('{') && lax_brace && self.braced_quantifier_shape() {
+                return Err(self.err("nothing to repeat"));
+            }
             // Annex B.1.4: a bare `]` is an ExtendedPatternCharacter outside
             // unicode mode. Inside a class the class parser consumes it.
             let legacy_bracket = cp == u32::from(']') && !self.flags.unicode_mode();
@@ -229,6 +233,31 @@ impl Parser {
             }
         }
         Ok(self.node(Kind::Char(cp)))
+    }
+
+    /// Whether the tokens at the cursor complete an `InvalidBracedQuantifier`
+    /// production (`{n}`, `{n,}`, or `{n,m}`) after its opening brace was
+    /// consumed (ECMA-262 §B.1.4).
+    fn braced_quantifier_shape(&self) -> bool {
+        let mut i = self.i;
+        let digit = |cp: Option<&u32>| cp.is_some_and(|c| crate::text::is_ascii_digit_cp(*c));
+        if !digit(self.units.get(i)) {
+            return false;
+        }
+        while digit(self.units.get(i)) {
+            i += 1;
+        }
+        match self.units.get(i).copied().map(char::from_u32) {
+            Some(Some('}')) => true,
+            Some(Some(',')) => {
+                i += 1;
+                while digit(self.units.get(i)) {
+                    i += 1;
+                }
+                self.units.get(i).copied() == Some(u32::from('}'))
+            }
+            _ => false,
+        }
     }
 
     fn group(&mut self) -> Result<Node, RegexError> {
@@ -468,12 +497,21 @@ impl Parser {
                     continue;
                 }
                 if let ClassAtom::Shorthand(s) = start {
+                    // A shorthand is a set, not the single character a
+                    // CharacterRange needs. Annex B.1.4 relaxes this outside
+                    // Unicode mode only (ECMA-262 §22.2.2 NonemptyClassRanges).
+                    if self.flags.unicode_mode() {
+                        return Err(self.err("invalid class range"));
+                    }
                     self.apply_shorthand(&mut class, s);
                     self.push_class_char(&mut class, u32::from('-'));
                     let _ = dash;
                     continue;
                 }
                 if let ClassAtom::Property(ranges) = start {
+                    if self.flags.unicode_mode() {
+                        return Err(self.err("invalid class range"));
+                    }
                     self.apply_property(&mut class, &ranges);
                     self.push_class_char(&mut class, u32::from('-'));
                     let _ = dash;
@@ -488,11 +526,17 @@ impl Parser {
                         self.push_range(&mut class, a, b);
                     }
                     (ClassAtom::Char(a), ClassAtom::Shorthand(shorthand)) => {
+                        if self.flags.unicode_mode() {
+                            return Err(self.err("invalid class range"));
+                        }
                         self.push_class_char(&mut class, a);
                         self.push_class_char(&mut class, u32::from('-'));
                         self.apply_shorthand(&mut class, shorthand);
                     }
                     (ClassAtom::Char(a), ClassAtom::Property(ranges)) => {
+                        if self.flags.unicode_mode() {
+                            return Err(self.err("invalid class range"));
+                        }
                         self.push_class_char(&mut class, a);
                         self.push_class_char(&mut class, u32::from('-'));
                         self.apply_property(&mut class, &ranges);
@@ -1170,6 +1214,15 @@ impl Parser {
             return self.backref_or_octal();
         }
         if self.peek() == Some(u32::from('k'))
+            && !self.name_indices.is_empty()
+            && self.units.get(self.i.saturating_add(1)).copied() != Some(u32::from('<'))
+        {
+            // A pattern that declares any GroupName may not contain a bare
+            // `\k`: the reference production is `\k<name>` in that case
+            // (ECMA-262 §B.1.4, named backreference early errors).
+            return Err(self.err("invalid named capture referenced"));
+        }
+        if self.peek() == Some(u32::from('k'))
             && self.units.get(self.i.saturating_add(1)).copied() == Some(u32::from('<'))
         {
             // ECMA-262 B.1.4 — in non-unicode mode `\k<name>` is a named
@@ -1243,6 +1296,12 @@ impl Parser {
             return Ok(self.node(Kind::BackRef(group)));
         }
         if self.flags.unicode_mode() {
+            // `\0` not followed by a decimal digit is the NUL character
+            // escape in Unicode mode; a longer run has no production at all
+            // (ECMA-262 §22.2.1 CharacterEscape / DecimalEscape).
+            if raw[0] == u32::from('0') && raw.len() == 1 {
+                return Ok(self.node(Kind::Char(0)));
+            }
             self.i = start;
             return Err(self.err("backreference to a missing group"));
         }
@@ -1341,7 +1400,21 @@ impl Parser {
                         return Err(self.err("\\u{...} requires a unicode flag"));
                     }
                     self.eat();
-                    let cp = self.hex_run(1, 6)?;
+                    // Any number of hexadecimal digits is allowed as long as
+                    // the value fits a Unicode code point; leading zeros are
+                    // not limited to the six significant digits.
+                    let mut cp = 0u32;
+                    let mut any = false;
+                    while let Some(digit) = self.peek().and_then(hex_val) {
+                        any = true;
+                        if cp <= 0x10_ffff {
+                            cp = cp.saturating_mul(16).saturating_add(digit);
+                        }
+                        self.eat();
+                    }
+                    if !any {
+                        return Err(self.err("bad hex escape"));
+                    }
                     self.expect('}')?;
                     if cp > 0x10_ffff {
                         return Err(self.err("code point out of range"));
@@ -1505,6 +1578,14 @@ impl Parser {
                 }
                 _ => return Ok(body),
             };
+        // `QuantifiableAssertion` is a lookahead in annex-B patterns only: in
+        // Unicode mode no assertion is quantifiable, and a lookbehind never is
+        // (ECMA-262 §22.2.1 Term, §B.1.4).
+        if let Kind::Look { ahead, .. } = &body.kind
+            && (self.flags.unicode_mode() || !ahead)
+        {
+            return Err(self.err("nothing to repeat"));
+        }
         let lazy = if self.peek() == Some(u32::from('?')) {
             self.eat();
             true

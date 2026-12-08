@@ -417,3 +417,96 @@ mod keyprobe {
         }
     }
 }
+
+#[cfg(test)]
+mod lexlangprobe {
+    use super::*;
+
+    fn script(source: &str) -> Result<Script, SyntaxError> {
+        parse_script(source)
+    }
+
+    #[test]
+    fn grandfathered_identifier_code_points() -> Result<(), SyntaxError> {
+        // Other_ID_Start / Other_ID_Continue are identifiers even though the
+        // XID properties do not cover them (ECMA-262 §12.7.1).
+        script("var \u{2118}; var \u{212e}; var \u{309b}; var \u{309c};")?;
+        script("var a\u{2118}; var a\u{1369}; var a\u{00b7}; var a\u{19da};")?;
+        Ok(())
+    }
+
+    #[test]
+    fn every_line_terminator_ends_a_hashbang() -> Result<(), SyntaxError> {
+        for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+            let source = format!("#! comment{terminator}{{}}");
+            script(&source)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn string_literals_hold_ls_ps_and_non_octal_escapes() -> Result<(), SyntaxError> {
+        // U+2028/U+2029 are ordinary code points inside string literals
+        // (Annex B "JSON superset").
+        script("\"a\u{2028}b\";")?;
+        script("\"a\u{2029}b\";")?;
+        let parsed = script(r"'\8\9';")?;
+        let Some(Stmt::Expr(Expr::String { value, escaped, .. })) = parsed.body.first() else {
+            return Err(SyntaxError {
+                message: "expected string literal".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        assert_eq!(value, "89");
+        assert!(escaped);
+        Ok(())
+    }
+
+    #[test]
+    fn directives_require_unescaped_spelling() -> Result<(), SyntaxError> {
+        // A StringLiteral containing an escape is not a Directive, so the
+        // function stays sloppy and `with` is legal (ECMA-262 §11.8.4).
+        script("function f() { 'use str\\ict'; with ({}) {} }")?;
+        script("function f() { 'use\\u0020strict'; with ({}) {} }")?;
+        assert!(script("function f() { 'use strict'; with ({}) {} }").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_literal_follows_a_block_statement() -> Result<(), SyntaxError> {
+        // A block is a statement: `/` after its closing brace opens a
+        // RegularExpressionLiteral, while a function expression divides.
+        script("{}/1/;")?;
+        script("if (true) {} /1/.test('1');")?;
+        script("var x = function(){} / 2;")?;
+        script("var y = (class {}) / 2;")?;
+        Ok(())
+    }
+
+    #[test]
+    fn block_var_may_not_redeclare_a_lexical_name() -> Result<(), SyntaxError> {
+        for source in [
+            "{ function f() {} var f; }",
+            "{ var f; function f() {} }",
+            "{ { var f; } function f() {} }",
+            "function g() { { function f() {} { var f; } } }",
+            "{ class C {} var C; }",
+        ] {
+            assert!(script(source).is_err(), "accepted: {source}");
+        }
+        // Function-body top level keeps the Annex B var/function allowance.
+        script("function h() { function f() {} var f; }")?;
+        script("{ function f() {} } var f;")?;
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_separator_must_sit_between_digits() -> Result<(), SyntaxError> {
+        script(".0_1e1;")?;
+        script("1_0.0_1e1_0;")?;
+        assert!(script(".0_e1;").is_err());
+        assert!(script(".0e_1;").is_err());
+        Ok(())
+    }
+}

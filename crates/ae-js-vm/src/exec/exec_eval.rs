@@ -1955,6 +1955,7 @@ impl<'gc> Interp<'gc> {
             registers: func.registers,
             strict: func.strict,
             arrow: func.arrow,
+            new_target: func.new_target,
             derived: func.derived,
             class_ctor: func.class_ctor,
             construct: func.construct,

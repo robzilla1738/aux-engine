@@ -51,7 +51,7 @@ use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
     PropertyDesc, ReMatch, TryRec, Val, VariableEnv, host, link,
 };
-use ae_js_syntax::{parse_dynamic_function, parse_script_with_strict};
+use ae_js_syntax::{Stmt, parse_dynamic_function, parse_script_with_strict};
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
 enum Numeric {
@@ -205,7 +205,18 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Cannot set properties of null or undefined"));
         }
         if !self.is_object(obj)? {
-            return self.strict_fail(strict, "Cannot assign to a primitive");
+            // PutValue on a property reference with a primitive base boxes the
+            // base and runs [[Set]] with the primitive as the receiver, so an
+            // inherited setter still fires (ECMA-262 §7.3.3, §10.1.9.2).
+            let boxed = self.to_object(obj)?;
+            let Some(cell) = boxed.cell else {
+                return self.strict_fail(strict, "Cannot assign to a primitive");
+            };
+            return if self.walk_set(cell, &key, value, obj)? {
+                Ok(())
+            } else {
+                self.strict_fail(strict, "Cannot assign to property")
+            };
         }
         let Some(cell) = obj.cell else {
             return self.strict_fail(strict, "Cannot assign to a primitive");
@@ -3478,12 +3489,49 @@ impl<'gc> Interp<'gc> {
         }
         let global = self.global;
         let key = PKey::Str(name.to_owned());
-        if self.prop_at(global, &key)?.is_none() {
-            // CreateGlobalVarBinding is non-configurable for script-level
-            // declarations, but eval-instantiated globals are configurable
-            // (ECMA-262 §19.2.1.3 step 13.b.ii.4 — the attribute depends on
-            // the instantiation, not the name).
-            let in_eval = self.frames.last().is_some_and(|frame| frame.eval_frame);
+        // CreateGlobalVarBinding is non-configurable for script-level
+        // declarations, but eval-instantiated globals are configurable
+        // (ECMA-262 §19.2.1.1 steps 13-14 — the attribute depends on the
+        // instantiation, not the name). `$262.evalScript` is a classic
+        // script, so its bindings stay non-configurable.
+        let in_eval = self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.eval_frame && !frame.classic_script);
+        let existing = self.prop_at(global, &key)?;
+        if kind == DECL_FUNCTION {
+            // CreateGlobalFunctionBinding: a configurable property is
+            // redefined with the function-binding attributes, while a
+            // non-configurable writable data property only receives the new
+            // value; anything else is a TypeError (ECMA-262 §9.1.1.4.16).
+            match existing {
+                None => {
+                    if !self.extensible(self.global_val())? {
+                        return Err(
+                            self.type_error(&format!("cannot declare global function '{name}'"))
+                        );
+                    }
+                    self.def_val(global, &key, Val::undef(), true, true, in_eval)?;
+                }
+                Some(view) => {
+                    if view.configurable {
+                        self.def_val(global, &key, Val::undef(), true, true, in_eval)?;
+                    } else if view.accessor || !view.writable || !view.enumerable {
+                        // CanDeclareGlobalFunction requires an existing
+                        // non-configurable property to be a writable *and
+                        // enumerable* data property (ECMA-262 §9.1.1.4.16).
+                        return Err(
+                            self.type_error(&format!("cannot declare global function '{name}'"))
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if existing.is_none() {
+            if !self.extensible(self.global_val())? {
+                return Err(self.type_error(&format!("cannot declare global variable '{name}'")));
+            }
             self.def_val(global, &key, Val::undef(), true, true, in_eval)?;
         }
         Ok(())
@@ -10448,7 +10496,7 @@ impl<'gc> Interp<'gc> {
             strict: false,
             module: false,
         };
-        let compiled = compile_script_with_super(&script, false, false, false)
+        let compiled = compile_script_with_super(&script, false, false, false, false)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
 
@@ -10949,7 +10997,7 @@ impl<'gc> Interp<'gc> {
             (
                 frame.var_env,
                 frame.this_owner.unwrap_or(caller_index),
-                frame.in_function,
+                self.meta(frame.func).is_ok_and(|meta| meta.new_target),
                 frame.super_property,
                 frame.super_call,
             )
@@ -10958,9 +11006,18 @@ impl<'gc> Interp<'gc> {
         let script = parse_script_with_strict(&source, inherited_strict)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         let strict_eval = script.strict;
+        if !strict_eval {
+            let declared_in = if direct {
+                caller_var_env
+            } else {
+                VariableEnv::Global
+            };
+            self.precheck_declarations(&script.body, script.strict, declared_in)?;
+        }
         let in_function = direct && caller_in_function;
         // Spec: ECMA-262 §19.2.1.1 step 11.5. `new.target` is valid in eval
-        // code only when the direct caller is inside a function. The scan does
+        // code only when the direct caller's own code can evaluate it — an
+        // ordinary function body, or an arrow inheriting one. The scan does
         // not enter ordinary nested functions, which have their own binding.
         if !in_function && ast_contains_new_target(&script.body) {
             return Err(self.syntax_error("new.target is not valid in this eval code"));
@@ -10997,6 +11054,7 @@ impl<'gc> Interp<'gc> {
             allow_super_property,
             allow_super_call,
             caller_no_arguments,
+            in_function,
             &caller_private,
         )
         .map_err(|err| self.syntax_error(&err.to_string()))?;
@@ -11155,7 +11213,7 @@ impl<'gc> Interp<'gc> {
             (
                 frame.var_env,
                 frame.this_owner.unwrap_or(caller_index),
-                frame.in_function,
+                self.meta(frame.func).is_ok_and(|meta| meta.new_target),
                 frame.super_property,
                 frame.super_call,
             )
@@ -11164,9 +11222,13 @@ impl<'gc> Interp<'gc> {
         let script = parse_script_with_strict(&source, inherited_strict)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         let strict_eval = script.strict;
+        // `$262.evalScript` evaluates a classic script, so global declaration
+        // instantiation validates every name before creating any binding.
+        self.precheck_declarations(&script.body, script.strict, VariableEnv::Global)?;
         let in_function = direct && caller_in_function;
         // Spec: ECMA-262 §19.2.1.1 step 11.5. `new.target` is valid in eval
-        // code only when the direct caller is inside a function. The scan does
+        // code only when the direct caller's own code can evaluate it — an
+        // ordinary function body, or an arrow inheriting one. The scan does
         // not enter ordinary nested functions, which have their own binding.
         if !in_function && ast_contains_new_target(&script.body) {
             return Err(self.syntax_error("new.target is not valid in this eval code"));
@@ -11190,6 +11252,7 @@ impl<'gc> Interp<'gc> {
             allow_super_property,
             allow_super_call,
             caller_no_arguments,
+            in_function,
         )
         .map_err(|err| self.syntax_error(&err.to_string()))?;
         let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
@@ -11279,6 +11342,7 @@ impl<'gc> Interp<'gc> {
             frame.first_env_done = true;
             frame.var_env = var_env;
             frame.eval_frame = true;
+            frame.classic_script = true;
             frame.this_owner = this_owner;
             frame.in_function = in_function;
             frame.super_property = super_property;
@@ -11294,6 +11358,98 @@ impl<'gc> Interp<'gc> {
     /// lexical declarations, exactly like a concatenated `<script>`.
     pub(crate) fn eval_script(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.eval_script_impl(input, false, false)
+    }
+
+    /// Validates every declaration an eval or classic script introduces before
+    /// any binding is created, so a rejected program leaves the global object
+    /// and the enclosing environment untouched (ECMA-262 §16.1.7 steps 9-10,
+    /// §19.2.1.1 steps 9-13).
+    fn precheck_declarations(
+        &mut self,
+        body: &[Stmt],
+        strict: bool,
+        var_env: VariableEnv<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let var_names = ae_js_bytecode::eval_var_declared_names(body, strict);
+        let mut fn_names: Vec<String> = Vec::new();
+        for stmt in body {
+            if let Stmt::Function { func, .. } = stmt
+                && let Some(name) = &func.name
+                && !fn_names.iter().any(|seen| seen == name)
+            {
+                fn_names.push(name.clone());
+            }
+        }
+        if let VariableEnv::Declarative(target) = var_env {
+            // A var name may not hoist over a lexical binding in any block
+            // between the eval and its variable environment.
+            for name in &var_names {
+                let mut current = self.envs.last().copied();
+                let mut seen = Vec::new();
+                while let Some(env) = current {
+                    if env.compressed().raw() == target.compressed().raw() {
+                        break;
+                    }
+                    let raw = env.compressed().raw();
+                    if seen.contains(&raw) {
+                        break;
+                    }
+                    seen.push(raw);
+                    if let Some(index) = self.find_binding(env, name)? {
+                        let kind = self
+                            .scope
+                            .get(env)
+                            .map_err(fail_gc)?
+                            .bindings
+                            .get(index)
+                            .map(|binding| binding.kind)
+                            .unwrap_or(BIND_VAR);
+                        if kind != BIND_VAR {
+                            return Err(self.syntax_error(&format!(
+                                "Identifier '{name}' has already been declared"
+                            )));
+                        }
+                    }
+                    current = self.env_snap(env)?.parent;
+                }
+            }
+            return Ok(());
+        }
+        let global = self.global;
+        for name in var_names.iter().chain(fn_names.iter()) {
+            if self.find_binding(self.lexical, name)?.is_some() {
+                return Err(
+                    self.syntax_error(&format!("Identifier '{name}' has already been declared"))
+                );
+            }
+        }
+        let extensible = self.extensible(self.global_val())?;
+        for name in &var_names {
+            let key = PKey::Str(name.clone());
+            if self.prop_at(global, &key)?.is_none() && !extensible {
+                return Err(self.type_error(&format!("cannot declare global variable '{name}'")));
+            }
+        }
+        for name in &fn_names {
+            let key = PKey::Str(name.clone());
+            match self.prop_at(global, &key)? {
+                None => {
+                    if !extensible {
+                        return Err(
+                            self.type_error(&format!("cannot declare global function '{name}'"))
+                        );
+                    }
+                }
+                Some(view) => {
+                    if !view.configurable && (view.accessor || !view.writable || !view.enumerable) {
+                        return Err(
+                            self.type_error(&format!("cannot declare global function '{name}'"))
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn alloc_env(
@@ -11973,6 +12129,7 @@ impl<'gc> Interp<'gc> {
             var_env: VariableEnv::Global,
             param_phase: meta.non_simple_params,
             eval_frame: false,
+            classic_script: false,
             this_owner: None,
             in_function,
             super_property,
@@ -12709,7 +12866,14 @@ impl<'gc> Interp<'gc> {
         // `BigInt`).
         let left = self.to_primitive(left, Hint::Number)?;
         let right = self.to_primitive(right, Hint::Number)?;
-        if let (Some(l), Some(r)) = (self.primitive_string(left)?, self.primitive_string(right)?) {
+        // Abstract Relational Comparison compares Strings by UTF-16 code
+        // units, not by Unicode scalar values, so an astral character sorts
+        // below every BMP code point at or above U+D800 (ECMA-262 §7.2.13).
+        let left_is_string = self.primitive_string(left)?.is_some();
+        let right_is_string = self.primitive_string(right)?.is_some();
+        if left_is_string && right_is_string {
+            let l = self.string_units(left)?;
+            let r = self.string_units(right)?;
             return Ok(Some(l < r));
         }
         if let Some(bigint) = self.as_bigint(left) {

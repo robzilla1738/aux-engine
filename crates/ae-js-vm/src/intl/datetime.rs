@@ -39,6 +39,7 @@ use super::{
 use crate::cell::JsCell;
 use crate::date::{TzZone, time_clip};
 use crate::exec::{Fail, Interp, Val};
+use crate::temporal::{self, Class, DateTimeFormatValue};
 
 pub(crate) const SVC_DATE_TIME_FORMAT: u32 = 9;
 const N_BASE: u32 = N_INTL_BASE + 900;
@@ -210,6 +211,27 @@ pub(crate) fn system_time_zone() -> String {
         .and_then(|name| named_time_zone(&name))
         .filter(|(normalized, canonical, _)| zone_is_usable(normalized, canonical))
         .map_or_else(|| "UTC".to_owned(), |(_, canonical, _)| canonical)
+}
+
+/// Spec: ECMA-402 §6.5.3 AvailablePrimaryTimeZoneIdentifiers — every IANA
+/// primary identifier the host can format with, plus the historical `UTC`
+/// primary name.
+pub(super) fn supported_time_zones() -> Vec<String> {
+    let parser = IanaParserExtended::new();
+    let mut zones: Vec<String> = parser
+        .iter_all()
+        .filter(|record| record.time_zone != TimeZone::UNKNOWN)
+        .filter(|record| record.canonical == record.normalized)
+        .map(|record| record.canonical)
+        // `Etc/UTC` and `Etc/GMT` are non-primary links to `UTC`.
+        .filter(|zone| !matches!(*zone, "Etc/UTC" | "Etc/GMT"))
+        .filter(|zone| zone_is_usable(zone, zone))
+        .map(str::to_owned)
+        .collect();
+    zones.push("UTC".to_owned());
+    zones.sort();
+    zones.dedup();
+    zones
 }
 
 /// The ICU4X zone and UTC offset (seconds) of `[[TimeZone]]` at epoch
@@ -766,6 +788,26 @@ fn component_pattern(
     if shape.date.is_none() && shape.time.is_none() && shape.zone.is_none() {
         return Ok(Vec::new());
     }
+    // ICU4X composes a calendar-period date (month, year, year-month) with a
+    // time or a zone only through a full date skeleton; the extra fields are
+    // dropped after selection.
+    if shape.time.is_some() || shape.zone.is_some() {
+        match shape.date {
+            Some(DateFields::M) => {
+                shape.date = Some(DateFields::MD);
+                dropped.push('d');
+            }
+            Some(DateFields::YM) => {
+                shape.date = Some(DateFields::YMD);
+                dropped.push('d');
+            }
+            Some(DateFields::Y) => {
+                shape.date = Some(DateFields::YMD);
+                dropped.push_str("Md");
+            }
+            _ => {}
+        }
+    }
     let mut tokens = select_pattern(locale, &shape)?;
     if !dropped.is_empty() {
         strip_fields(&mut tokens, &|ch| dropped.contains(ch));
@@ -882,6 +924,268 @@ fn style_pattern(
     select_pattern(locale, &shape)
 }
 
+/// Builds the pattern of a resolved format: the CLDR pattern of `fields` (or
+/// of `date_style`/`time_style`), narrowed to the requested widths and hour
+/// cycle.
+fn resolve_pattern(
+    data_locale: &str,
+    calendar: &str,
+    numbering: &str,
+    hour_cycle: &str,
+    fields: &HashMap<&'static str, String>,
+    date_style: Option<&str>,
+    time_style: Option<&str>,
+) -> Result<Vec<Token>, String> {
+    let styled = date_style.is_some() || time_style.is_some();
+    // A day period without an hour is selected through the 12-hour pattern.
+    let selection_cycle =
+        if !styled && fields.contains_key("dayPeriod") && !fields.contains_key("hour") {
+            "h12"
+        } else {
+            hour_cycle
+        };
+    let Some(locale) = preference_locale(data_locale, calendar, numbering, Some(selection_cycle))
+    else {
+        return Err("resolved Intl locale is not a valid language tag".to_owned());
+    };
+    let built = if styled {
+        style_pattern(&locale, date_style, time_style)
+    } else {
+        component_pattern(&locale, fields, hour_cycle)
+    };
+    let mut tokens = built?;
+    // The lunisolar calendars have no eras; their patterns carry none.
+    if matches!(calendar, "chinese" | "dangi") {
+        strip_fields(&mut tokens, &|ch| ch == 'G');
+    }
+    // CLDR pads some CJK day fields with a long run; ECMA-402 knows only
+    // `numeric` and `2-digit`.
+    for token in &mut tokens {
+        if let Token::Field('d' | 'y', count) = token
+            && *count > 2
+        {
+            *count = 1;
+        }
+    }
+    let symbol = match hour_cycle {
+        "h11" => 'K',
+        "h12" => 'h',
+        "h24" => 'k',
+        _ => 'H',
+    };
+    for token in &mut tokens {
+        if let Token::Field(ch @ ('h' | 'H' | 'K' | 'k'), _) = token {
+            *ch = symbol;
+        }
+    }
+    Ok(tokens)
+}
+
+/// The format options a Temporal value type formats with.
+struct Amended {
+    fields: HashMap<&'static str, String>,
+    date_style: Option<String>,
+    time_style: Option<String>,
+}
+
+fn has_date_options(fields: &HashMap<&'static str, String>, date_style: Option<&str>) -> bool {
+    date_style.is_some()
+        || ["weekday", "year", "month", "day"]
+            .iter()
+            .any(|name| fields.contains_key(name))
+}
+
+fn has_time_options(fields: &HashMap<&'static str, String>, time_style: Option<&str>) -> bool {
+    time_style.is_some()
+        || [
+            "hour",
+            "minute",
+            "second",
+            "dayPeriod",
+            "fractionalSecondDigits",
+        ]
+        .iter()
+        .any(|name| fields.contains_key(name))
+}
+
+fn with_default(fields: &mut HashMap<&'static str, String>, names: &[&'static str], value: &str) {
+    for name in names {
+        fields.insert(name, value.to_owned());
+    }
+}
+
+/// The Temporal bridge's per-type option amendment: a copy of the explicitly
+/// requested components with the fields a value type cannot supply removed,
+/// and the default numeric fields added when the request named none. `None` is
+/// the TypeError outcome of the amendment.
+fn amended_format(
+    explicit: &HashMap<&'static str, String>,
+    date_style: Option<&str>,
+    time_style: Option<&str>,
+    kind: Class,
+) -> Option<Amended> {
+    let any = has_date_options(explicit, date_style) || has_time_options(explicit, time_style);
+    let mut fields = explicit.clone();
+    let mut date_style = date_style.map(str::to_owned);
+    let mut time_style = time_style.map(str::to_owned);
+    let remove = |fields: &mut HashMap<&'static str, String>, names: &[&'static str]| {
+        for name in names {
+            fields.remove(name);
+        }
+    };
+    match kind {
+        Class::PlainTime => {
+            remove(
+                &mut fields,
+                &["era", "year", "month", "day", "weekday", "timeZoneName"],
+            );
+            date_style = None;
+            if matches!(time_style.as_deref(), Some("long" | "full")) {
+                time_style = None;
+                for (name, value) in [
+                    ("hour", "numeric"),
+                    ("minute", "2-digit"),
+                    ("second", "2-digit"),
+                ] {
+                    fields.insert(name, value.to_owned());
+                }
+            }
+            if !has_time_options(&fields, time_style.as_deref()) {
+                if any {
+                    return None;
+                }
+                with_default(&mut fields, &["hour", "minute", "second"], "numeric");
+            }
+        }
+        Class::PlainDate => {
+            remove(
+                &mut fields,
+                &["hour", "minute", "second", "dayPeriod", "timeZoneName"],
+            );
+            time_style = None;
+            if !has_date_options(&fields, date_style.as_deref()) {
+                if any {
+                    return None;
+                }
+                with_default(&mut fields, &["year", "month", "day"], "numeric");
+            }
+        }
+        Class::PlainYearMonth => {
+            remove(
+                &mut fields,
+                &[
+                    "day",
+                    "hour",
+                    "minute",
+                    "second",
+                    "weekday",
+                    "dayPeriod",
+                    "timeZoneName",
+                ],
+            );
+            time_style = None;
+            if let Some(style) = date_style.take() {
+                let (year, month) = match style.as_str() {
+                    "short" => ("2-digit", "numeric"),
+                    "medium" => ("numeric", "short"),
+                    _ => ("numeric", "long"),
+                };
+                fields.insert("year", year.to_owned());
+                fields.insert("month", month.to_owned());
+            }
+            if !fields.contains_key("year") && !fields.contains_key("month") {
+                if any {
+                    return None;
+                }
+                fields.insert("year", "numeric".to_owned());
+                fields.insert("month", "numeric".to_owned());
+            }
+        }
+        Class::PlainMonthDay => {
+            remove(
+                &mut fields,
+                &[
+                    "era",
+                    "year",
+                    "hour",
+                    "minute",
+                    "second",
+                    "weekday",
+                    "dayPeriod",
+                    "timeZoneName",
+                ],
+            );
+            time_style = None;
+            if let Some(style) = date_style.take() {
+                let month = match style.as_str() {
+                    "short" => "numeric",
+                    "medium" => "short",
+                    _ => "long",
+                };
+                fields.insert("month", month.to_owned());
+                fields.insert("day", "numeric".to_owned());
+            }
+            if !fields.contains_key("month") && !fields.contains_key("day") {
+                if any {
+                    return None;
+                }
+                fields.insert("month", "numeric".to_owned());
+                fields.insert("day", "numeric".to_owned());
+            }
+        }
+        Class::PlainDateTime => {
+            fields.remove("timeZoneName");
+            if matches!(time_style.as_deref(), Some("long" | "full")) {
+                time_style = None;
+                for (name, value) in [
+                    ("hour", "numeric"),
+                    ("minute", "2-digit"),
+                    ("second", "2-digit"),
+                ] {
+                    fields.insert(name, value.to_owned());
+                }
+                if let Some(style) = date_style.take() {
+                    let (year, month, day, weekday) = match style.as_str() {
+                        "short" => ("numeric", "numeric", "numeric", None),
+                        "medium" => ("numeric", "short", "numeric", None),
+                        "long" => ("numeric", "long", "numeric", None),
+                        _ => ("numeric", "long", "numeric", Some("long")),
+                    };
+                    fields.insert("year", year.to_owned());
+                    fields.insert("month", month.to_owned());
+                    fields.insert("day", day.to_owned());
+                    if let Some(weekday) = weekday {
+                        fields.insert("weekday", weekday.to_owned());
+                    }
+                }
+            }
+            if !has_time_options(&fields, time_style.as_deref())
+                && !has_date_options(&fields, date_style.as_deref())
+            {
+                if any {
+                    return None;
+                }
+                with_default(&mut fields, &["year", "month", "day"], "numeric");
+                with_default(&mut fields, &["hour", "minute", "second"], "numeric");
+            }
+        }
+        _ => {
+            // Instant.
+            if !has_time_options(&fields, time_style.as_deref())
+                && !has_date_options(&fields, date_style.as_deref())
+            {
+                with_default(&mut fields, &["year", "month", "day"], "numeric");
+                with_default(&mut fields, &["hour", "minute", "second"], "numeric");
+            }
+        }
+    }
+    Some(Amended {
+        fields,
+        date_style,
+        time_style,
+    })
+}
+
 /// Spec: ECMA-402 §11.1.2 CreateDateTimeFormat, steps 2–52 (the object is
 /// allocated by the caller).
 pub(crate) fn initialize<'gc>(
@@ -961,6 +1265,7 @@ pub(crate) fn initialize<'gc>(
         "timeStyle",
         &["full", "long", "medium", "short"],
     )?;
+    let explicit = fields.clone();
     let styled = date_style.is_some() || time_style.is_some();
     if styled {
         // Step 43.
@@ -1018,53 +1323,16 @@ pub(crate) fn initialize<'gc>(
     };
     let calendar = resolved.value("ca").unwrap_or("gregory").to_owned();
     let numbering = resolved.value("nu").unwrap_or("latn").to_owned();
-    // A day period without an hour is selected through the 12-hour pattern.
-    let selection_cycle =
-        if !styled && fields.contains_key("dayPeriod") && !fields.contains_key("hour") {
-            "h12"
-        } else {
-            hour_cycle.as_str()
-        };
-    let Some(locale) = preference_locale(
+    let tokens = resolve_pattern(
         &resolved.data_locale,
         &calendar,
         &numbering,
-        Some(selection_cycle),
-    ) else {
-        return Err(crate::exec::host(
-            "resolved Intl locale is not a valid language tag",
-        ));
-    };
-    let built = if styled {
-        style_pattern(&locale, date_style.as_deref(), time_style.as_deref())
-    } else {
-        component_pattern(&locale, &fields, &hour_cycle)
-    };
-    let mut tokens = built.map_err(crate::exec::host)?;
-    // The lunisolar calendars have no eras; their patterns carry none.
-    if matches!(calendar.as_str(), "chinese" | "dangi") {
-        strip_fields(&mut tokens, &|ch| ch == 'G');
-    }
-    // CLDR pads some CJK day fields with a long run; ECMA-402 knows only
-    // `numeric` and `2-digit`.
-    for token in &mut tokens {
-        if let Token::Field('d' | 'y', count) = token
-            && *count > 2
-        {
-            *count = 1;
-        }
-    }
-    let symbol = match hour_cycle.as_str() {
-        "h11" => 'K',
-        "h12" => 'h',
-        "h24" => 'k',
-        _ => 'H',
-    };
-    for token in &mut tokens {
-        if let Token::Field(ch @ ('h' | 'H' | 'K' | 'k'), _) = token {
-            *ch = symbol;
-        }
-    }
+        &hour_cycle,
+        &fields,
+        date_style.as_deref(),
+        time_style.as_deref(),
+    )
+    .map_err(crate::exec::host)?;
     let mut slots = Slots::new();
     let mut put = |key: &str, value: &str| {
         slots.insert(key.to_owned(), value.to_owned());
@@ -1092,6 +1360,39 @@ pub(crate) fn initialize<'gc>(
     }
     if let Some(style) = &time_style {
         put("timeStyle", style);
+    }
+    // The Temporal bridge formats each Temporal type with its own amended
+    // copy of the user's options. A type the request cannot express is an
+    // error at format time (ECMA-402 Temporal integration).
+    for kind in [
+        Class::PlainDate,
+        Class::PlainTime,
+        Class::PlainDateTime,
+        Class::PlainYearMonth,
+        Class::PlainMonthDay,
+        Class::Instant,
+    ] {
+        let name = kind.name();
+        let Some(amended) = amended_format(
+            &explicit,
+            date_style.as_deref(),
+            time_style.as_deref(),
+            kind,
+        ) else {
+            put(&format!("temporal.{name}.error"), "type");
+            continue;
+        };
+        let tokens = resolve_pattern(
+            &resolved.data_locale,
+            &calendar,
+            &numbering,
+            &hour_cycle,
+            &amended.fields,
+            amended.date_style.as_deref(),
+            amended.time_style.as_deref(),
+        )
+        .map_err(crate::exec::host)?;
+        put(&format!("temporal.{name}.pattern"), &serialize(&tokens));
     }
     Ok(slots)
 }
@@ -1156,8 +1457,19 @@ macro_rules! format_in {
 
 /// Spec: ECMA-402 §11.5.5 FormatDateTimePattern / §11.5.6
 /// PartitionDateTimePattern — formats the time value `t` (already clipped).
-pub(crate) fn format_parts(slots: &Slots, t: f64) -> Result<Vec<FPart>, String> {
-    let (zone, offset_seconds) = zone_at(slot(slots, "timeZone"), t)?;
+/// `temporal` overrides the pattern and forces UTC for a Temporal plain value,
+/// whose amended format has no time-zone conversion.
+pub(crate) fn format_parts(
+    slots: &Slots,
+    t: f64,
+    temporal: Option<(&str, bool)>,
+) -> Result<Vec<FPart>, String> {
+    let plain = temporal.is_some_and(|(_, plain)| plain);
+    let (zone, offset_seconds) = if plain {
+        (TimeZone::UNKNOWN, 0)
+    } else {
+        zone_at(slot(slots, "timeZone"), t)?
+    };
     let local = t as i64 + i64::from(offset_seconds) * 1000;
     let date = Date::from_rata_die(
         RataDie::new(UNIX_EPOCH_RATA_DIE + local.div_euclid(MS_PER_DAY)),
@@ -1187,8 +1499,25 @@ pub(crate) fn format_parts(slots: &Slots, t: f64) -> Result<Vec<FPart>, String> 
     };
     // ICU4X formats no `k` field: an `h24` pattern is formatted as `h23`
     // and midnight's hour replaced by the locale's digits for 24.
-    let source = slot(slots, "pattern");
+    let source = temporal.map_or_else(|| slot(slots, "pattern"), |(pattern, _)| pattern);
     let mut tokens = tokenize(source);
+    // CLDR date-time patterns spell the fraction separator as `.`; the
+    // formatted number uses the locale's decimal separator.
+    if has_field(&tokens, "S") {
+        let separator = super::number::decimal_separator(
+            slot(slots, "dataLocale"),
+            slot(slots, "numberingSystem"),
+        );
+        for index in 0..tokens.len() {
+            if matches!(tokens[index], Token::Field('S', _))
+                && let Some(Token::Literal(text)) =
+                    index.checked_sub(1).and_then(|at| tokens.get_mut(at))
+                && let Some(prefix) = text.strip_suffix('.').map(str::to_owned)
+            {
+                *text = format!("{prefix}{separator}");
+            }
+        }
+    }
     let midnight_as_24 = has_field(&tokens, "k") && of_day < 3_600_000;
     for token in &mut tokens {
         if let Token::Field(ch @ 'k', _) = token {
@@ -1379,6 +1708,11 @@ fn parts_from_spans(sink: &Sink) -> Vec<FPart> {
     parts
 }
 
+/// The pattern override and plain flag of a prepared Temporal argument.
+fn temporal_source(view: Option<&(String, bool)>) -> Option<(&str, bool)> {
+    view.map(|(pattern, plain)| (pattern.as_str(), *plain))
+}
+
 /// Spec: ECMA-402 §11.5.9 PartitionDateTimeRangePattern. ICU4X exposes no
 /// interval patterns for arbitrary field sets, so every range uses the
 /// specification's fallback range pattern `{0} – {1}`; a range whose two
@@ -1386,10 +1720,12 @@ fn parts_from_spans(sink: &Sink) -> Vec<FPart> {
 pub(crate) fn format_range_parts(
     slots: &Slots,
     start: f64,
+    start_source: Option<(&str, bool)>,
     end: f64,
+    end_source: Option<(&str, bool)>,
 ) -> Result<Vec<FPart>, String> {
-    let mut first = format_parts(slots, start)?;
-    let mut second = format_parts(slots, end)?;
+    let mut first = format_parts(slots, start, start_source)?;
+    let mut second = format_parts(slots, end, end_source)?;
     if first == second {
         for part in &mut first {
             part.source = Some("shared");
@@ -1426,15 +1762,69 @@ fn now_ms() -> f64 {
     now.as_secs() as f64 * 1000.0 + f64::from(now.subsec_millis())
 }
 
-/// The time value of a `format`/`formatToParts` argument: the current time
-/// for undefined, otherwise ToNumber (ECMA-402 §11.5.2 step 3–4).
-fn date_argument<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<f64, Fail<'gc>> {
+/// A format argument after ToDateTimeFormattable (ECMA-402 §11.5.3): Temporal
+/// objects are passed through, every other value is converted to a Number.
+enum FormattableArg {
+    Number(f64),
+    Temporal(DateTimeFormatValue),
+}
+
+fn formattable_argument<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+) -> Result<FormattableArg, Fail<'gc>> {
+    if let Some(slot) = temporal::slot_of(vm, value)? {
+        return match slot.date_time_format_value() {
+            Some(view) => Ok(FormattableArg::Temporal(view)),
+            None => Err(vm.type_error("a Temporal.Duration value cannot be formatted")),
+        };
+    }
     let time = if vm.is_undefined(value) {
         now_ms()
     } else {
         vm.to_number(value)?
     };
-    clip(vm, time)
+    Ok(FormattableArg::Number(time))
+}
+
+/// Applies the specification's value checks and reduction to a format
+/// argument: TimeClip for Numbers, and the Temporal bridge's calendar check
+/// for Temporal values. The result carries the amended pattern of a Temporal
+/// value and whether it is a plain value (no time-zone conversion).
+fn prepare_argument<'gc>(
+    vm: &mut Interp<'gc>,
+    slots: &Slots,
+    argument: FormattableArg,
+) -> Result<(f64, Option<(String, bool)>), Fail<'gc>> {
+    match argument {
+        FormattableArg::Number(time) => Ok((clip(vm, time)?, None)),
+        FormattableArg::Temporal(view) => {
+            if view.kind == Class::ZonedDateTime {
+                return Err(vm.type_error(
+                    "Temporal.ZonedDateTime is not supported by Intl.DateTimeFormat methods",
+                ));
+            }
+            let kind = view.kind.name();
+            if slots.contains_key(&format!("temporal.{kind}.error")) {
+                return Err(vm.type_error(&format!(
+                    "cannot format a Temporal.{kind} value with this format"
+                )));
+            }
+            if let Some(calendar) = view.calendar
+                && calendar != "iso8601"
+                && calendar != slot(slots, "calendar")
+            {
+                return Err(vm.range_error(&format!(
+                    "cannot format a Temporal value with calendar {calendar} in locale with calendar {}",
+                    slot(slots, "calendar")
+                )));
+            }
+            let Some(pattern) = slots.get(&format!("temporal.{kind}.pattern")) else {
+                return Err(crate::exec::host("missing Temporal format pattern"));
+            };
+            Ok((view.epoch_ms, Some((pattern.clone(), view.is_plain()))))
+        }
+    }
 }
 
 /// Spec: ECMA-262 §21.4.4.38–40 as redefined by ECMA-402 §20.4.1–3
@@ -1452,7 +1842,7 @@ pub(crate) fn date_to_locale_string<'gc>(
         return vm.new_string("Invalid Date");
     }
     let slots = initialize(vm, locales, options, required, defaults)?;
-    let parts = format_parts(&slots, time).map_err(crate::exec::host)?;
+    let parts = format_parts(&slots, time, None).map_err(crate::exec::host)?;
     vm.new_string(&parts_text(&parts))
 }
 
@@ -1531,8 +1921,10 @@ pub(super) fn call<'gc>(
                 SVC_DATE_TIME_FORMAT,
                 "Intl.DateTimeFormat format function",
             )?;
-            let time = date_argument(vm, c.arg(0))?;
-            let parts = format_parts(&slots, time).map_err(crate::exec::host)?;
+            let argument = formattable_argument(vm, c.arg(0))?;
+            let (time, view) = prepare_argument(vm, &slots, argument)?;
+            let parts = format_parts(&slots, time, temporal_source(view.as_ref()))
+                .map_err(crate::exec::host)?;
             vm.new_string(&parts_text(&parts))
         }
         // Spec: §11.3.4 Intl.DateTimeFormat.prototype.formatToParts.
@@ -1543,8 +1935,10 @@ pub(super) fn call<'gc>(
                 SVC_DATE_TIME_FORMAT,
                 "Intl.DateTimeFormat.prototype.formatToParts",
             )?;
-            let time = date_argument(vm, c.arg(0))?;
-            let parts = format_parts(&slots, time).map_err(crate::exec::host)?;
+            let argument = formattable_argument(vm, c.arg(0))?;
+            let (time, view) = prepare_argument(vm, &slots, argument)?;
+            let parts = format_parts(&slots, time, temporal_source(view.as_ref()))
+                .map_err(crate::exec::host)?;
             parts_array(vm, &parts, None)
         }
         // Spec: §11.3.5 formatRange / §11.3.6 formatRangeToParts.
@@ -1558,11 +1952,36 @@ pub(super) fn call<'gc>(
             if vm.is_undefined(c.arg(0)) || vm.is_undefined(c.arg(1)) {
                 return Err(vm.type_error("formatRange requires a start and an end date"));
             }
-            let start = vm.to_number(c.arg(0))?;
-            let end = vm.to_number(c.arg(1))?;
-            let start = clip(vm, start)?;
-            let end = clip(vm, end)?;
-            let parts = format_range_parts(&slots, start, end).map_err(crate::exec::host)?;
+            let start_argument = formattable_argument(vm, c.arg(0))?;
+            let end_argument = formattable_argument(vm, c.arg(1))?;
+            // Spec: §11.5.9 PartitionDateTimeRangePattern step 5 — both ends
+            // must be the same Temporal class, or both plain Numbers.
+            match (&start_argument, &end_argument) {
+                (FormattableArg::Temporal(start), FormattableArg::Temporal(end))
+                    if start.kind != end.kind =>
+                {
+                    return Err(
+                        vm.type_error("formatRange requires two Temporal values of the same type")
+                    );
+                }
+                (FormattableArg::Temporal(_), FormattableArg::Number(_))
+                | (FormattableArg::Number(_), FormattableArg::Temporal(_)) => {
+                    return Err(
+                        vm.type_error("formatRange requires two Temporal values or two Numbers")
+                    );
+                }
+                _ => {}
+            }
+            let (start, start_view) = prepare_argument(vm, &slots, start_argument)?;
+            let (end, end_view) = prepare_argument(vm, &slots, end_argument)?;
+            let parts = format_range_parts(
+                &slots,
+                start,
+                temporal_source(start_view.as_ref()),
+                end,
+                temporal_source(end_view.as_ref()),
+            )
+            .map_err(crate::exec::host)?;
             if id == N_FORMAT_RANGE {
                 vm.new_string(&parts_text(&parts))
             } else {
@@ -1582,5 +2001,108 @@ pub(super) fn call<'gc>(
         _ => Err(crate::exec::host(format!(
             "unknown Intl.DateTimeFormat native {id}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn amended(
+        explicit: &HashMap<&'static str, String>,
+        date_style: Option<&str>,
+        time_style: Option<&str>,
+        kind: Class,
+    ) -> Amended {
+        amended_format(explicit, date_style, time_style, kind).unwrap_or_else(|| Amended {
+            fields: HashMap::new(),
+            date_style: None,
+            time_style: None,
+        })
+    }
+
+    fn explicit(pairs: &[(&'static str, &str)]) -> HashMap<&'static str, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn temporal_amendment_removes_and_defaults_components() {
+        // `era` alone leaves the default date components, but a plain time
+        // request drops it and takes the time defaults.
+        let era = explicit(&[("era", "narrow")]);
+        let time = amended(&era, None, None, Class::PlainTime);
+        assert!(!time.fields.contains_key("era"));
+        for name in ["hour", "minute", "second"] {
+            assert_eq!(time.fields.get(name).map(String::as_str), Some("numeric"));
+        }
+        let date = amended(&era, None, None, Class::PlainDate);
+        assert_eq!(date.fields.get("era").map(String::as_str), Some("narrow"));
+        for name in ["year", "month", "day"] {
+            assert_eq!(date.fields.get(name).map(String::as_str), Some("numeric"));
+        }
+        // Month-day keeps the era only when it still has a component.
+        let month_day = amended(&era, None, None, Class::PlainMonthDay);
+        assert!(!month_day.fields.contains_key("era"));
+        assert!(month_day.fields.contains_key("month"));
+
+        // A request naming only a component the value cannot supply is an
+        // error, not a default.
+        assert!(
+            amended_format(
+                &explicit(&[("hour", "2-digit")]),
+                None,
+                None,
+                Class::PlainDate
+            )
+            .is_none()
+        );
+        assert!(
+            amended_format(
+                &explicit(&[("day", "2-digit")]),
+                None,
+                None,
+                Class::PlainYearMonth
+            )
+            .is_none()
+        );
+        assert!(
+            amended_format(
+                &explicit(&[("year", "numeric")]),
+                None,
+                None,
+                Class::PlainMonthDay
+            )
+            .is_none()
+        );
+        assert!(amended_format(&era, None, None, Class::PlainTime).is_some());
+
+        // Styles are narrowed to the components a partial date can show.
+        let year_month = amended(&HashMap::new(), Some("short"), None, Class::PlainYearMonth);
+        assert_eq!(
+            year_month.fields.get("year").map(String::as_str),
+            Some("2-digit")
+        );
+        assert_eq!(
+            year_month.fields.get("month").map(String::as_str),
+            Some("numeric")
+        );
+        assert!(year_month.date_style.is_none());
+
+        // A long time style loses its time-zone name but keeps the time.
+        let date_time = amended(&HashMap::new(), None, Some("long"), Class::PlainDateTime);
+        assert!(!date_time.fields.contains_key("timeZoneName"));
+        assert!(date_time.fields.contains_key("hour"));
+    }
+
+    #[test]
+    fn supported_time_zones_are_primary_and_sorted() {
+        let zones = supported_time_zones();
+        assert!(zones.iter().any(|zone| zone == "UTC"));
+        assert!(zones.iter().any(|zone| zone == "Etc/GMT+1"));
+        assert!(!zones.iter().any(|zone| zone == "Etc/UTC"));
+        assert!(zones.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }

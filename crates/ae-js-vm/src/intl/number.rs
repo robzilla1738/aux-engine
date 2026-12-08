@@ -169,6 +169,31 @@ pub(crate) fn default_numbering_system(locale: &str) -> String {
     )
 }
 
+/// The locale's decimal separator for `numbering`, from the ICU4X decimal
+/// symbols. Date-time patterns write `.` for the fraction; the formatter
+/// substitutes the locale's separator.
+pub(crate) fn decimal_separator(locale: &str, numbering: &str) -> String {
+    let (Ok(parsed), Ok(numbering)) = (
+        locale.parse::<Locale>(),
+        icu_locale::subtags::Subtag::try_from_str(numbering),
+    ) else {
+        return ".".to_owned();
+    };
+    let data_locale = DataLocale::from(&parsed.id);
+    let attributes = icu_decimal::provider::DecimalSymbolsV1::make_attributes(&numbering);
+    DataProvider::<icu_decimal::provider::DecimalSymbolsV1>::load(
+        &icu_decimal::provider::Baked,
+        DataRequest {
+            id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, &data_locale),
+            ..Default::default()
+        },
+    )
+    .map_or_else(
+        |_| ".".to_owned(),
+        |response| response.payload.get().decimal_separator().to_owned(),
+    )
+}
+
 /// `[[LocaleData]].[[<locale>]].[[nu]]`: the locale default first, then
 /// every numbering system with ICU4X digit data.
 pub(crate) fn numbering_system_data(locale: &str) -> Vec<Option<String>> {
@@ -1529,5 +1554,17 @@ mod units {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod separator_tests {
+    use super::decimal_separator;
+
+    #[test]
+    fn decimal_separator_follows_the_numbering_system() {
+        assert_eq!(decimal_separator("en-US", "latn"), ".");
+        assert_eq!(decimal_separator("ar-SA", "arab"), "\u{066B}");
+        assert_eq!(decimal_separator("en-US", "deva"), ".");
     }
 }

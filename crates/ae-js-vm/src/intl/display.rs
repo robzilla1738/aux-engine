@@ -104,7 +104,7 @@ fn canonical_code(kind: &str, code: &str) -> Option<String> {
             // CanonicalizeUnicodeLocaleId applies the CLDR alias data; a
             // well-formed id unknown to that data keeps its case-canonical
             // spelling.
-            Some(tag::canonicalize(code).map_or(fallback, |locale| locale.to_string()))
+            Some(tag::canonicalize(code).map_or(fallback, |canonical| canonical.text))
         }
         "region" => (is_alpha(code, 2..=2)
             || (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())))

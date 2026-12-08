@@ -704,7 +704,12 @@ fn extract_frontmatter(source: &str) -> Result<String, Test262Error> {
         .find("---*/")
         .ok_or_else(|| Test262Error::Frontmatter("missing closing ---*/ delimiter".to_owned()))?;
     let body_end = body_start + close_offset;
-    Ok(source[body_start..body_end].to_owned())
+    // Classic Mac CR line endings are valid Test262 input (the CR-preserving
+    // Function.prototype.toString tests use them); normalize only the YAML
+    // block, never the test source itself.
+    Ok(source[body_start..body_end]
+        .replace("\r\n", "\n")
+        .replace('\r', "\n"))
 }
 
 fn frontmatter_from_yaml(value: YamlValue) -> Result<Test262FrontMatter, Test262Error> {
@@ -1486,6 +1491,16 @@ custom-field: preserved
 ---*/
 throw new TypeError("x");
 "#;
+
+    #[test]
+    fn parses_classic_mac_cr_frontmatter() -> Result<(), Test262Error> {
+        let metadata = parse_test262_frontmatter(
+            "/*---\rdescription: CR metadata\rincludes: [a.js, b.js]\r---*/\r1;\r",
+        )?;
+        assert_eq!(metadata.description.as_deref(), Some("CR metadata"));
+        assert_eq!(metadata.includes, vec!["a.js", "b.js"]);
+        Ok(())
+    }
 
     #[test]
     fn parses_test262_frontmatter_yaml() -> Result<(), Test262Error> {

@@ -344,6 +344,14 @@ mod tests {
     }
 
     #[test]
+    fn json_stringify_escapes_lone_surrogates() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(&mut realm, r#"JSON.stringify("\uD834")"#)?;
+        assert_eq!(value, r#""\ud834""#);
+        Ok(())
+    }
+
+    #[test]
     fn async_iterator_async_dispose_awaits_return() -> Result<(), VmError> {
         let mut realm = realm()?;
         eval(

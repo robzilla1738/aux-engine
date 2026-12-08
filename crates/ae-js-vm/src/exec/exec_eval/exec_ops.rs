@@ -44,7 +44,8 @@ fn private_keyed(key: &PKey) -> bool {
 }
 
 use super::super::exec_run::{
-    fail_gc, json_escape, parse_key, prop_matches, slice_units, stored_key, utf16_units, write_slot,
+    fail_gc, json_escape, json_escape_units, parse_key, prop_matches, slice_units, stored_key,
+    utf16_units, write_slot,
 };
 use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
@@ -12543,8 +12544,9 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(Some(self.to_string(value)?));
         }
-        if let Some(text) = self.primitive_string(value)? {
-            return Ok(Some(json_escape(&text)));
+        if self.primitive_string(value)?.is_some() {
+            let units = self.string_units(value)?;
+            return Ok(Some(json_escape_units(&units)));
         }
         if let Some(bit) = self.as_bool(value) {
             return Ok(Some(if bit {

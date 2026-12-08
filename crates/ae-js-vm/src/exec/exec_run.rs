@@ -181,6 +181,58 @@ pub(crate) fn json_escape(text: &str) -> String {
     out
 }
 
+/// QuoteJSONString over exact UTF-16 units: a lone surrogate must be
+/// written as `\uXXXX`, while a well-formed pair stays one character.
+pub(crate) fn json_escape_units(units: &[u16]) -> String {
+    let mut out = String::from('"');
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..0xDC00).contains(&unit)
+            && units
+                .get(index + 1)
+                .is_some_and(|next| (0xDC00..0xE000).contains(next))
+        {
+            let low = units[index + 1];
+            let code = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+            if let Some(ch) = char::from_u32(code) {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    ch if u32::from(ch) < 0x20 => {
+                        let _ = write!(out, "\\u{code:04x}", code = u32::from(ch));
+                    }
+                    ch => out.push(ch),
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if (0xD800..0xE000).contains(&unit) {
+            let _ = write!(out, "\\u{unit:04x}");
+            index += 1;
+            continue;
+        }
+        let ch = char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}');
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if u32::from(ch) < 0x20 => {
+                let _ = write!(out, "\\u{code:04x}", code = u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+        index += 1;
+    }
+    out.push('"');
+    out
+}
+
 impl<'gc> Interp<'gc> {
     pub(crate) fn boot(
         scope: GcScope<'gc>,

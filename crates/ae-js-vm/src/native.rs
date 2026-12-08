@@ -5426,18 +5426,33 @@ fn array_unshift<'gc>(
     let this = vm.to_object(this)?;
     let len = array_len64(vm, this)?;
     let add = args.len() as u64;
-    // The spec scan descends k from len; a position is observable only when
-    // the source key exists (move) or the destination key exists (delete has
-    // an effect). Both families are sparse, so the scan processes exactly the
-    // union of the two event streams in descending order — every other
-    // position is a provable no-op (ECMA-262 §23.1.3.36).
-    let mut events = vm.scan_events_rev(this, len, add)?;
-    for index in events.drain(..) {
-        if vm.has_index64(this, index)? {
-            let value = vm.get_index64(this, index)?;
-            vm.set_index64(this, index + add, value)?;
-        } else {
-            vm.delete_index64(this, index + add)?;
+    // §23.1.3.36 step 4.a: the new length may not exceed 2^53-1.
+    if len as f64 + add as f64 > 9_007_199_254_740_991.0 {
+        return Err(vm.type_error("Invalid array length"));
+    }
+    if vm.sparse_scan_eligible(this)? {
+        // The spec scan descends k from len; a position is observable only when
+        // the source key exists (move) or the destination key exists (delete has
+        // an effect). Both families are sparse, so the scan processes exactly the
+        // union of the two event streams in descending order — every other
+        // position is a provable no-op (ECMA-262 §23.1.3.36).
+        let mut events = vm.scan_events_rev(this, len, add)?;
+        for index in events.drain(..) {
+            if vm.has_index64(this, index)? {
+                let value = vm.get_index64(this, index)?;
+                vm.set_index64(this, index + add, value)?;
+            } else {
+                vm.delete_index64(this, index + add)?;
+            }
+        }
+    } else {
+        for index in (0..len).rev() {
+            if vm.has_index64(this, index)? {
+                let value = vm.get_index64(this, index)?;
+                vm.set_index64(this, index + add, value)?;
+            } else {
+                vm.delete_index64(this, index + add)?;
+            }
         }
     }
     for (offset, value) in args.iter().copied().enumerate() {
@@ -6260,7 +6275,50 @@ fn array_scan_rev<'gc>(
 /// code can observe plain-data intermediate states.
 fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+    let raw_len = vm.length_of(this)?;
+    if raw_len > f64::from(u32::MAX) {
+        let len = if raw_len.is_nan() || raw_len <= 0.0 {
+            0.0
+        } else {
+            raw_len.min(9_007_199_254_740_991.0).trunc()
+        };
+        let mut lower = 0.0_f64;
+        while lower < len / 2.0 {
+            let upper = len - 1.0 - lower;
+            let lower_index = lower as u64;
+            let upper_index = upper as u64;
+            let lower_exists = vm.has_index64(this, lower_index)?;
+            let lower_value = if lower_exists {
+                vm.get_index64(this, lower_index)?
+            } else {
+                Val::undef()
+            };
+            let upper_exists = vm.has_index64(this, upper_index)?;
+            let upper_value = if upper_exists {
+                vm.get_index64(this, upper_index)?
+            } else {
+                Val::undef()
+            };
+            match (lower_exists, upper_exists) {
+                (true, true) => {
+                    vm.set_index64(this, lower_index, upper_value)?;
+                    vm.set_index64(this, upper_index, lower_value)?;
+                }
+                (true, false) => {
+                    vm.set_index64(this, upper_index, lower_value)?;
+                    vm.delete_index64(this, lower_index)?;
+                }
+                (false, true) => {
+                    vm.set_index64(this, lower_index, upper_value)?;
+                    vm.delete_index64(this, upper_index)?;
+                }
+                (false, false) => {}
+            }
+            lower += 1.0;
+        }
+        return Ok(this);
+    }
+    let len = u32_len(raw_len);
     if len > 65536 && vm.sparse_jump(this, 0, len)?.is_some() {
         let mut present = Vec::new();
         let mut index = 0u32;
@@ -6288,12 +6346,14 @@ fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, 
     while lower < len / 2 {
         let upper = len - lower - 1;
         let lower_exists = vm.has_index(this, lower)?;
-        let upper_exists = vm.has_index(this, upper)?;
+        // §23.1.3.20 step 7.f: the lower Get happens before the upper Has,
+        // so a lower getter that truncates the array changes upperExists.
         let lower_value = if lower_exists {
             vm.get_index(this, lower)?
         } else {
             Val::undef()
         };
+        let upper_exists = vm.has_index(this, upper)?;
         let upper_value = if upper_exists {
             vm.get_index(this, upper)?
         } else {
@@ -7739,7 +7799,42 @@ fn array_includes<'gc>(
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+    let raw_len = vm.length_of(this)?;
+    if raw_len > f64::from(u32::MAX) && vm.sparse_scan_eligible(this)? {
+        let len = if raw_len.is_nan() || raw_len <= 0.0 {
+            0.0
+        } else {
+            raw_len.min(9_007_199_254_740_991.0)
+        };
+        let from_n = if vm.is_undefined(from) {
+            0.0
+        } else {
+            vm.to_integer(from)?
+        };
+        let start = clamp_index_f64(len, from_n);
+        if start >= len {
+            return Ok(Val::bool(false));
+        }
+        // An enormous range necessarily contains holes, which match an
+        // undefined search value.
+        if vm.is_undefined(search) {
+            return Ok(Val::bool(true));
+        }
+        for key in vm.own_property_keys(this)? {
+            let Some(index) = numeric_key_index(&key) else {
+                continue;
+            };
+            if index < start || index >= len {
+                continue;
+            }
+            let value = vm.get(this, key, this)?;
+            if vm.same_value_zero(value, search)? {
+                return Ok(Val::bool(true));
+            }
+        }
+        return Ok(Val::bool(false));
+    }
+    let len = u32_len(raw_len);
     if len == 0 {
         return Ok(Val::bool(false));
     }

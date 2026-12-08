@@ -307,6 +307,30 @@ mod tests {
              Array.prototype.toSpliced.call(source, 2, 1).join(',')",
         )?;
         assert_eq!(value, "a,b,c");
+
+        let value = eval(
+            &mut realm,
+            "var array = ['first', 'second'];
+             Object.defineProperty(array, 0, { get: function () { array.length = 0; return 'first'; } });
+             array.reverse();
+             [(0 in array), (1 in array), array[1]].join(',')",
+        )?;
+        assert_eq!(value, "false,true,first");
+
+        let value = eval(
+            &mut realm,
+            "var source = { 0: 'a', 1: 'b', '9007199254740990': 'c', '9007199254740991': 'd', length: Infinity };
+             [].includes.call(source, 'c', 9007199254740990) + ',' + [].includes.call(source, 'd', 9007199254740990)",
+        )?;
+        assert_eq!(value, "true,false");
+
+        let value = eval(
+            &mut realm,
+            "var source = { length: Math.pow(2, 53) - 1 }, thrown = false;
+             try { Array.prototype.unshift.call(source, null); } catch (e) { thrown = e instanceof TypeError; }
+             thrown",
+        )?;
+        assert_eq!(value, "true");
         Ok(())
     }
 

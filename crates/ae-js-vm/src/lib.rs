@@ -344,6 +344,23 @@ mod tests {
     }
 
     #[test]
+    fn atomics_wait_async_reports_not_equal_and_timed_out() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var buffer = new SharedArrayBuffer(4), view = new Int32Array(buffer);
+             var mismatch = Atomics.waitAsync(view, 0, 1, 0);
+             Atomics.store(view, 0, 1);
+             var timeout = Atomics.waitAsync(view, 0, 1, 0);
+             var thrown = false;
+             try { Atomics.wait(view, 0, 1, 0); } catch (e) { thrown = e instanceof TypeError; }
+             [mismatch.async, mismatch.value, timeout.async, timeout.value, thrown].join(',')",
+        )?;
+        assert_eq!(value, "false,not-equal,false,timed-out,true");
+        Ok(())
+    }
+
+    #[test]
     fn locale_compare_treats_canonically_equivalent_strings_as_equal() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

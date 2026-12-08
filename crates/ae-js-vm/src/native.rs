@@ -406,6 +406,7 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_TA_TAG_GET
         || (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
         || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
+        || id == N_ATOMICS_WAIT_ASYNC
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
         || id == N_TA_ABSTRACT
         || id == N_TA_LOCALE_STR
@@ -580,6 +581,8 @@ pub(crate) const N_ATOMICS_IS_LOCK_FREE: u32 = 817;
 pub(crate) const N_ATOMICS_WAIT: u32 = 818;
 /// `Atomics.notify`.
 pub(crate) const N_ATOMICS_NOTIFY: u32 = 819;
+/// `Atomics.waitAsync`.
+pub(crate) const N_ATOMICS_WAIT_ASYNC: u32 = 864;
 /// `SharedArrayBuffer.prototype.grow`.
 pub(crate) const N_SAB_GROW: u32 = 820;
 /// `Atomics.pause`.
@@ -10377,6 +10380,11 @@ fn install_buffers<'gc>(
                 name: "notify",
                 id: N_ATOMICS_NOTIFY,
                 length: 3,
+            },
+            Method {
+                name: "waitAsync",
+                id: N_ATOMICS_WAIT_ASYNC,
+                length: 4,
             },
             Method {
                 name: "pause",

@@ -124,6 +124,9 @@ impl<'gc> Interp<'gc> {
             native::N_ATOMICS_NOTIFY => {
                 self.atomics_notify(arg(0), arg(1), arg(2), args.len() >= 3)
             }
+            native::N_ATOMICS_WAIT_ASYNC => {
+                self.atomics_wait_async(arg(0), arg(1), arg(2), arg(3), args.len() >= 4)
+            }
             native::N_AB_BYTE_LENGTH => self.ab_byte_length(this),
             native::N_AB_MAX_BYTE_LENGTH => self.ab_max_byte_length(this),
             native::N_AB_RESIZABLE => self.ab_resizable(this),
@@ -3192,12 +3195,55 @@ impl<'gc> Interp<'gc> {
             f64::INFINITY
         };
         let prior = self.atomic_bits_read(&view, position)?;
-        let word = if prior & mask == expect_bits & mask {
-            "timed-out"
+        let _ = (prior, expect_bits, mask);
+        // ECMA-262 §25.4.11 step 11: the shell is not an agent that may
+        // block, so a call from this realm can never suspend.
+        Err(self.type_error("Atomics.wait cannot block on the main agent"))
+    }
+
+    /// §25.4.12 `Atomics.waitAsync`: the shape of the result object is real;
+    /// without a second agent there is no waiter queue to wake, so a value
+    /// match resolves as timed out.
+    fn atomics_wait_async(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        value: Val<'gc>,
+        timeout: Val<'gc>,
+        has_timeout: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view_waitable(typed_array, index, true)?;
+        if self.cell_kind(Val::from_cell(view.buffer))? != Some(KIND_SHARED_ARRAY_BUFFER) {
+            return Err(self.type_error("Atomics.waitAsync requires a shared buffer"));
+        }
+        let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
+        let width = element_size(view.kind);
+        let mask = mask_for_width(width);
+        let prior = self.atomic_bits_read(&view, position)?;
+        let result = self.new_object()?;
+        let same = prior & mask == expect_bits & mask;
+        let immediate = if !same {
+            Some("not-equal")
         } else {
-            "not-equal"
+            let ms = if has_timeout {
+                self.to_number(timeout)?
+            } else {
+                f64::INFINITY
+            };
+            (ms == 0.0 || ms.is_nan()).then_some("timed-out")
         };
-        self.new_string(word)
+        if let Some(word) = immediate {
+            self.create_data_str(result, "async", Val::bool(false))?;
+            let text = self.new_string(word)?;
+            self.create_data_str(result, "value", text)?;
+            return Ok(result);
+        }
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let word = self.new_string("timed-out")?;
+        let promise = self.promise_resolve_op(intrinsic, word)?;
+        self.create_data_str(result, "async", Val::bool(true))?;
+        self.create_data_str(result, "value", promise)?;
+        Ok(result)
     }
 
     /// Spec: ECMA-262 §25.4.12 — with no waiter queue there is nothing to wake;

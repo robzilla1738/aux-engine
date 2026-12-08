@@ -152,6 +152,12 @@ pub fn parse_dynamic_function(
     if is_async && async_params_are_invalid(&params, rest.as_deref()) {
         return Err(parameter_parser.err("'await' is not valid in async function parameters"));
     }
+    if is_generator && generator_params_are_invalid(&params, rest.as_deref()) {
+        // ECMA-262 §20.2.1.1.1 step 28: a dynamic generator or async
+        // generator rejects `yield` anywhere in its formal parameters, while
+        // the body remains a generator context.
+        return Err(parameter_parser.err("'yield' is not valid in generator function parameters"));
+    }
 
     let wrapped_body = format!(
         "{{

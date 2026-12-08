@@ -294,9 +294,15 @@ impl<'gc> Interp<'gc> {
                 self.call_value(resolve, Val::undef(), &[done], CallMode::Call)?;
                 return Ok(promise);
             }
-            let error = match self.type_error("sync iterator method is missing") {
-                Fail::Throw(error) => error,
-                fail => return Err(fail),
+            // No sync `throw` method: close the sync iterator with a normal
+            // completion first so it can clean up — a close failure replaces
+            // the mandated TypeError (ECMA-262 §27.1.4.2.3 steps 7.a–7.g).
+            let error = match self.afs_close_normal(iterator)? {
+                Some(close_error) => close_error,
+                None => match self.type_error("sync iterator method is missing") {
+                    Fail::Throw(error) => error,
+                    fail => return Err(fail),
+                },
             };
             self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
             return Ok(promise);
@@ -309,13 +315,79 @@ impl<'gc> Interp<'gc> {
             self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
             return Ok(promise);
         }
+        let close_on_rejection = method_name != "return";
         let result = self.call_value(method, iterator, args, CallMode::Call);
         match result {
-            Ok(result) => self.afs_continuation(result, capability),
+            Ok(result) => self.afs_continuation(result, capability, iterator, close_on_rejection),
             Err(Fail::Throw(error)) => {
                 self.call_value(reject, Val::undef(), &[error], CallMode::Call)?;
                 Ok(promise)
             }
+            Err(fail) => Err(fail),
+        }
+    }
+
+    /// `IteratorClose` (ECMA-262 §7.4.6) driven by a normal completion: the
+    /// method is looked up once, an abrupt lookup or call is returned to the
+    /// caller, and a non-object close result is the mandated `TypeError`.
+    /// `Ok(None)` means the close itself succeeded.
+    fn afs_close_normal(&mut self, iterator: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let method = match self.get_str(iterator, "return") {
+            Ok(method) => method,
+            Err(Fail::Throw(error)) => return Ok(Some(error)),
+            Err(fail) => return Err(fail),
+        };
+        if self.is_nullish(method) {
+            return Ok(None);
+        }
+        if !self.is_callable(method)? {
+            let error = match self.type_error("iterator return method is not callable") {
+                Fail::Throw(error) => error,
+                fail => return Err(fail),
+            };
+            return Ok(Some(error));
+        }
+        let result = match self.call_value(method, iterator, &[], CallMode::Call) {
+            Ok(result) => result,
+            Err(Fail::Throw(error)) => return Ok(Some(error)),
+            Err(fail) => return Err(fail),
+        };
+        if !self.is_object(result)? {
+            let error = match self.type_error("Iterator close returned a non-object") {
+                Fail::Throw(error) => error,
+                fail => return Err(fail),
+            };
+            return Ok(Some(error));
+        }
+        Ok(None)
+    }
+
+    /// `IteratorClose` (ECMA-262 §7.4.6) driven by an existing throw
+    /// completion: the incoming reason is never masked by a protocol
+    /// violation, but an abrupt `return` lookup or call replaces it.
+    fn afs_close_throw(
+        &mut self,
+        iterator: Val<'gc>,
+        reason: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let method = match self.get_str(iterator, "return") {
+            Ok(method) => method,
+            Err(Fail::Throw(error)) => return Ok(error),
+            Err(fail) => return Err(fail),
+        };
+        if self.is_nullish(method) {
+            return Ok(reason);
+        }
+        if !self.is_callable(method)? {
+            let error = match self.type_error("iterator return method is not callable") {
+                Fail::Throw(error) => error,
+                fail => return Err(fail),
+            };
+            return Ok(error);
+        }
+        match self.call_value(method, iterator, &[], CallMode::Call) {
+            Ok(_) => Ok(reason),
+            Err(Fail::Throw(error)) => Ok(error),
             Err(fail) => Err(fail),
         }
     }
@@ -337,6 +409,8 @@ impl<'gc> Interp<'gc> {
         &mut self,
         result: Val<'gc>,
         capability: Gc<'gc, JsCell>,
+        iterator: Val<'gc>,
+        close_on_rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (promise, _, reject) = self.capability_parts(capability)?;
         let reject_now = |vm: &mut Self, error: Val<'gc>| -> Result<Val<'gc>, Fail<'gc>> {
@@ -362,9 +436,18 @@ impl<'gc> Interp<'gc> {
             Err(fail) => return Err(fail),
         };
         let intrinsic = Val::from_cell(self.promise_ctor);
+        // An abrupt `PromiseResolve` on an unfinished result still closes the
+        // sync iterator before rejecting (step 6).
         let wrapper = match self.promise_resolve_op(intrinsic, value) {
             Ok(wrapper) => wrapper,
-            Err(Fail::Throw(error)) => return reject_now(self, error),
+            Err(Fail::Throw(error)) => {
+                let error = if done || !close_on_rejection {
+                    error
+                } else {
+                    self.afs_close_throw(iterator, error)?
+                };
+                return reject_now(self, error);
+            }
             Err(fail) => return Err(fail),
         };
         let fulfill = self.native_promise_function(crate::native::N_AFS_FULFILL, 1, capability)?;
@@ -377,6 +460,21 @@ impl<'gc> Interp<'gc> {
         }
         let value_reject =
             self.native_promise_function(crate::native::N_AFS_VALUE_REJECT, 1, capability)?;
+        // `closeOnRejection` is captured by the rejection handler: an
+        // unfinished result whose value promise rejects closes the sync
+        // iterator with a throw completion before the rejection propagates
+        // (steps 12–13).
+        let close = !done && close_on_rejection;
+        if let Some(cell) = value_reject.cell {
+            self.scope
+                .mutate_cell(cell, |object, token| {
+                    object.primitive_id = u32::from(close);
+                    if let Some(iter_cell) = iterator.cell {
+                        object.home = token.field(iter_cell);
+                    }
+                })
+                .map_err(fail_gc)?;
+        }
         self.perform_promise_then(wrapper, fulfill, value_reject, capability)?;
         let _ = reject;
         Ok(promise)
@@ -396,7 +494,23 @@ impl<'gc> Interp<'gc> {
         self.iter_result(value, done)
     }
 
-    pub(crate) fn afs_value_reject(&mut self, reason: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn afs_value_reject(
+        &mut self,
+        callee: Val<'gc>,
+        reason: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(Fail::Throw(reason));
+        };
+        let close = self.scope.get(function).map_err(fail_gc)?.primitive_id != 0;
+        let iterator = self
+            .scope
+            .read_field(function, |cell| &cell.home)
+            .map_err(fail_gc)?;
+        let Some(iterator) = iterator.filter(|_| close) else {
+            return Err(Fail::Throw(reason));
+        };
+        let reason = self.afs_close_throw(Val::from_cell(iterator), reason)?;
         Err(Fail::Throw(reason))
     }
 
@@ -4188,6 +4302,16 @@ impl<'gc> Interp<'gc> {
             Err(fail) => return Err(fail),
         };
         let outcome = if mode == 2 && done {
+            if self.is_async_generator(generator)? && !self.delegate_async {
+                // A delegated return completion awaits the inner result's
+                // value before the return completion resumes the generator
+                // (ECMA-262 §14.4.4 YieldDelegate return branch, async kind).
+                // The delegation itself is finished, so it is cleared before
+                // the awaited value resumes the frame.
+                self.delegate_clear(generator)?;
+                self.agen_await_return(generator, value)?;
+                return Ok(Val::undef());
+            }
             self.delegate_return(generator, value, 0)
         } else if mode == 2 {
             // Forwarded-return with a non-done result: re-yield and stay
@@ -4203,15 +4327,103 @@ impl<'gc> Interp<'gc> {
                     if self.delegate_async {
                         self.agen_settle(generator, Ok((value, false)))
                     } else {
-                        self.agen_yield_settle(generator, value)
+                        // `return` forwarded through the async-from-sync
+                        // wrapper never closes on a rejected value promise
+                        // (`closeOnRejection` is false for `return`).
+                        self.agen_delegate_yield_settle(generator, value, false)
                     }
                 }
                 Err(fail) => Err(fail),
             }
         } else {
-            self.delegate_result_core(generator, done, value, 0)
+            self.delegate_result_core(generator, done, value, 0, true)
         };
         self.agen_delegate_settle_escape(generator, outcome)?;
+        Ok(Val::undef())
+    }
+
+    /// Await a delegated value exactly like [`Self::agen_yield_settle`], but
+    /// close the sync iterator when the value promise rejects. `yield*` over a
+    /// sync iterable goes through the async-from-sync wrapper, whose
+    /// `next`/`throw` continuations close the sync iterator on an unfinished
+    /// rejected value (`closeOnRejection` in ECMA-262 §27.1.4.4); this engine
+    /// inlines the wrapper, so the delegation end has to reproduce it.
+    fn agen_delegate_yield_settle(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+        close_on_rejection: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = match self.promise_resolve_op(intrinsic, value) {
+            Ok(resolved) => resolved,
+            Err(Fail::Throw(reason)) => {
+                let reason = if close_on_rejection {
+                    self.agen_delegate_close(generator, reason)?
+                } else {
+                    reason
+                };
+                self.agen_settle(generator, Err(reason))?;
+                return Ok(());
+            }
+            Err(fail) => return Err(fail),
+        };
+        let fulfill = self.native_promise_function(N_AGEN_YIELD_FULFILL, 1, generator)?;
+        let reject = self.native_promise_function(
+            crate::native::N_AGEN_DELEGATE_YIELD_REJECT,
+            1,
+            generator,
+        )?;
+        if let Some(cell) = reject.cell {
+            self.scope
+                .mutate_cell(cell, |object, _| {
+                    object.primitive_id = u32::from(close_on_rejection);
+                })
+                .map_err(fail_gc)?;
+        }
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)
+    }
+
+    /// Close the sync iterator a suspended delegation is iterating, letting
+    /// the close's own abrupt completion replace `reason` (ECMA-262 §7.4.6).
+    fn agen_delegate_close(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        reason: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let iterator = self
+            .scope
+            .read_field(generator, |cell| &cell.home)
+            .map_err(fail_gc)?;
+        let Some(iterator) = iterator else {
+            return Ok(reason);
+        };
+        self.afs_close_throw(Val::from_cell(iterator), reason)
+    }
+
+    /// Rejection continuation for a delegated value promise: close the sync
+    /// iterator when the completion calls for it, then reject the queue head.
+    pub(crate) fn agen_delegate_yield_reject(
+        &mut self,
+        callee: Val<'gc>,
+        reason: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("delegated yield rejection without a cell"));
+        };
+        let generator = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("delegated yield rejection missing its generator"))?;
+        let close = self.scope.get(function).map_err(fail_gc)?.primitive_id != 0;
+        let reason = if close {
+            self.agen_delegate_close(generator, reason)?
+        } else {
+            reason
+        };
+        self.agen_settle(generator, Err(reason))?;
         Ok(Val::undef())
     }
 
@@ -4243,15 +4455,17 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    /// Continuation for the awaited close result of the `yield*` throw path:
-    /// whatever the close produced (value or rejection), the mandated fresh
-    /// TypeError is injected at the delegation point (ECMA-262 §15.5.5
-    /// YieldDelegate step b.iii with §7.4.13 AsyncIteratorClose).
+    /// Continuation for the awaited close result of the `yield*` throw path.
+    /// `AsyncIteratorClose` with a *normal* completion (the pre-close
+    /// completion of the missing-`throw` branch) propagates an abrupt close
+    /// as the injected error, and only a clean close raises the mandated
+    /// fresh TypeError (ECMA-262 §14.4.4 YieldDelegate step b.ii with
+    /// §7.4.13).
     pub(crate) fn agen_throw_close_continue(
         &mut self,
         callee: Val<'gc>,
-        _argument: Val<'gc>,
-        _rejection: bool,
+        argument: Val<'gc>,
+        rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(function) = callee.cell else {
             return Err(host("throw-close continuation without a cell"));
@@ -4261,12 +4475,16 @@ impl<'gc> Interp<'gc> {
             .read_field(function, |cell| &cell.target)
             .map_err(fail_gc)?
             .ok_or_else(|| host("throw-close continuation missing its generator"))?;
-        let proto = self.type_error_proto;
-        let error = self.make_error(
-            proto,
-            "TypeError",
-            "The iterator does not provide a 'throw' method",
-        )?;
+        let error = if rejection {
+            argument
+        } else {
+            let proto = self.type_error_proto;
+            self.make_error(
+                proto,
+                "TypeError",
+                "The iterator does not provide a 'throw' method",
+            )?
+        };
         let outcome = self.delegate_inject(generator, error, 0);
         self.agen_delegate_settle_escape(generator, outcome)?;
         Ok(Val::undef())
@@ -4372,53 +4590,67 @@ impl<'gc> Interp<'gc> {
                     if self.is_callable(throw_method)? {
                         self.call_value(throw_method, iterator, &[argument], CallMode::Call)
                     } else {
-                        // No inner `throw`: AsyncIteratorClose runs first, and
-                        // its failures are swallowed by the throw completion
-                        // while its awaited result still ticks; then a FRESH
-                        // TypeError is raised at the delegation point
-                        // (ECMA-262 §15.5.5 YieldDelegate step b.iii).
+                        // No inner `throw`: AsyncIteratorClose with a normal
+                        // completion runs first so the iterator can clean up.
+                        // An abrupt close replaces the mandated fresh
+                        // TypeError; only a clean close raises it
+                        // (ECMA-262 §14.4.4 YieldDelegate step b.ii with
+                        // §7.4.13 AsyncIteratorClose).
                         let return_method = match self.get_str(iterator, "return") {
                             Ok(method) => method,
-                            Err(Fail::Throw(_)) => Val::undef(),
+                            Err(Fail::Throw(error)) => {
+                                return self.delegate_inject(gen_obj, error, depth);
+                            }
                             Err(fail) => return Err(fail),
                         };
-                        if self.is_callable(return_method)? {
-                            match self.call_value(return_method, iterator, &[], CallMode::Call) {
-                                Ok(value) => {
-                                    let intrinsic = Val::from_cell(self.promise_ctor);
-                                    match self.promise_resolve_op(intrinsic, value) {
-                                        Ok(resolved) => {
-                                            let fulfill = self.native_promise_function(
-                                                crate::native::N_AGEN_THROW_CLOSE_FULFILL,
-                                                1,
-                                                gen_obj,
-                                            )?;
-                                            let reject = self.native_promise_function(
-                                                crate::native::N_AGEN_THROW_CLOSE_REJECT,
-                                                1,
-                                                gen_obj,
-                                            )?;
-                                            let capability =
-                                                self.new_promise_capability(intrinsic)?;
-                                            return self.perform_promise_then(
-                                                resolved, fulfill, reject, capability,
-                                            );
-                                        }
-                                        Err(Fail::Throw(_)) => {}
-                                        Err(fail) => return Err(fail),
-                                    }
-                                }
-                                Err(Fail::Throw(_)) => {}
-                                Err(fail) => return Err(fail),
-                            }
+                        if self.is_nullish(return_method) {
+                            let proto = self.type_error_proto;
+                            let error = self.make_error(
+                                proto,
+                                "TypeError",
+                                "The iterator does not provide a 'throw' method",
+                            )?;
+                            return self.delegate_inject(gen_obj, error, depth);
                         }
-                        let proto = self.type_error_proto;
-                        let error = self.make_error(
-                            proto,
-                            "TypeError",
-                            "The iterator does not provide a 'throw' method",
-                        )?;
-                        return self.delegate_inject(gen_obj, error, depth);
+                        if !self.is_callable(return_method)? {
+                            let error =
+                                match self.type_error("iterator return method is not callable") {
+                                    Fail::Throw(error) => error,
+                                    fail => return Err(fail),
+                                };
+                            return self.delegate_inject(gen_obj, error, depth);
+                        }
+                        match self.call_value(return_method, iterator, &[], CallMode::Call) {
+                            Ok(value) => {
+                                let intrinsic = Val::from_cell(self.promise_ctor);
+                                match self.promise_resolve_op(intrinsic, value) {
+                                    Ok(resolved) => {
+                                        let fulfill = self.native_promise_function(
+                                            crate::native::N_AGEN_THROW_CLOSE_FULFILL,
+                                            1,
+                                            gen_obj,
+                                        )?;
+                                        let reject = self.native_promise_function(
+                                            crate::native::N_AGEN_THROW_CLOSE_REJECT,
+                                            1,
+                                            gen_obj,
+                                        )?;
+                                        let capability = self.new_promise_capability(intrinsic)?;
+                                        return self.perform_promise_then(
+                                            resolved, fulfill, reject, capability,
+                                        );
+                                    }
+                                    Err(Fail::Throw(error)) => {
+                                        return self.delegate_inject(gen_obj, error, depth);
+                                    }
+                                    Err(fail) => return Err(fail),
+                                }
+                            }
+                            Err(Fail::Throw(error)) => {
+                                return self.delegate_inject(gen_obj, error, depth);
+                            }
+                            Err(fail) => return Err(fail),
+                        }
                     }
                 }
                 _ => {
@@ -4651,7 +4883,7 @@ impl<'gc> Interp<'gc> {
             Err(Fail::Throw(error)) => return self.delegate_inject(gen_obj, error, depth),
             Err(fail) => return Err(fail),
         };
-        self.delegate_result_core(gen_obj, done, value, depth)
+        self.delegate_result_core(gen_obj, done, value, depth, false)
     }
 
     /// Post-read delegation result handling shared by the synchronous drive
@@ -4664,6 +4896,7 @@ impl<'gc> Interp<'gc> {
         done: bool,
         value: Val<'gc>,
         depth: usize,
+        close_on_rejection: bool,
     ) -> Result<(), Fail<'gc>> {
         if done {
             // Delegation complete: restore the frame with the final value in
@@ -4693,7 +4926,7 @@ impl<'gc> Interp<'gc> {
                     // objects, so the queue head settles without unwrapping.
                     self.agen_settle(gen_obj, Ok((value, false)))?;
                 } else {
-                    self.agen_yield_settle(gen_obj, value)?;
+                    self.agen_delegate_yield_settle(gen_obj, value, close_on_rejection)?;
                 }
             }
             Ok(())

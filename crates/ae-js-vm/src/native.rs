@@ -1508,7 +1508,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "toSorted",
         "toSpliced",
         "values",
-        "with",
     ] {
         def_num(
             scope,
@@ -1520,7 +1519,17 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             true,
         )?;
     }
-    def_sym(scope, array_proto, SYM_UNSCOPABLES, unscopables)?;
+    // §23.1.3.32: { [[Writable]]: false, [[Enumerable]]: false,
+    // [[Configurable]]: true }.
+    def_gc_key(
+        scope,
+        array_proto,
+        Key::Sym(SYM_UNSCOPABLES),
+        unscopables,
+        false,
+        false,
+        true,
+    )?;
     install(
         scope,
         string_proto,

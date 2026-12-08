@@ -331,6 +331,15 @@ mod tests {
              thrown",
         )?;
         assert_eq!(value, "true");
+
+        let value = eval(
+            &mut realm,
+            "var unscopables = Array.prototype[Symbol.unscopables];
+             var descriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables);
+             [descriptor.writable, descriptor.enumerable, descriptor.configurable,
+              Object.prototype.hasOwnProperty.call(unscopables, 'with')].join(',')",
+        )?;
+        assert_eq!(value, "false,false,true,false");
         Ok(())
     }
 

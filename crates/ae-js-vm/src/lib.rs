@@ -380,6 +380,17 @@ mod tests {
     }
 
     #[test]
+    fn from_code_point_keeps_lone_surrogate_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "String.fromCodePoint(0xD800).charCodeAt(0) + ',' + String.fromCodePoint(0x1F4A9).length",
+        )?;
+        assert_eq!(value, "55296,2");
+        Ok(())
+    }
+
+    #[test]
     fn json_stringify_escapes_lone_surrogates() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(&mut realm, r#"JSON.stringify("\uD834")"#)?;

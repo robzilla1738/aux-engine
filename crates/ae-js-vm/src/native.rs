@@ -9316,7 +9316,7 @@ fn str_from_code_point<'gc>(
             units.push(0xDC00 | ((rest & 0x3FF) as u16));
         }
     }
-    vm.new_string(&String::from_utf16_lossy(&units))
+    vm.new_string_units(&units)
 }
 
 /// `String.fromCharCode` (ECMA-262 §22.1.2.1). Each argument truncates to a

@@ -11,8 +11,9 @@ use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
 use icu_decimal::{CompactDecimalFormatter, DecimalFormatter};
 use icu_experimental::dimension::currency::CurrencyType;
 use icu_experimental::dimension::currency::formatter::CurrencyFormatter;
-use icu_experimental::dimension::currency::options::CurrencyUsage;
+use icu_experimental::dimension::currency::options::{CurrencyFormatterOptions, CurrencyUsage};
 use icu_experimental::dimension::percent::formatter::PercentFormatter;
+use icu_experimental::dimension::percent::options::PercentFormatterOptions;
 use icu_locale::Locale;
 use icu_provider::prelude::*;
 
@@ -526,9 +527,7 @@ pub(crate) fn initialize<'gc>(
         default_grouping.to_owned()
     } else if vm.as_bool(grouping_value) == Some(true) {
         "always".to_owned()
-    } else if vm.as_bool(grouping_value) == Some(false) {
-        "false".to_owned()
-    } else if !vm.to_boolean(grouping_value)? {
+    } else if vm.as_bool(grouping_value) == Some(false) || !vm.to_boolean(grouping_value)? {
         "false".to_owned()
     } else {
         let text = vm.to_string(grouping_value)?;
@@ -1161,9 +1160,12 @@ impl<'a> Formatter<'a> {
                 // located around a one-digit probe.
                 let mut one = Decimal::from(1);
                 one.set_sign(signed_probe.sign());
-                let pattern = PercentFormatter::try_new((&self.locale).into(), Default::default())
-                    .ok()
-                    .map(|formatter| formatter.format(&one).to_string());
+                let pattern = PercentFormatter::try_new(
+                    (&self.locale).into(),
+                    PercentFormatterOptions::default(),
+                )
+                .ok()
+                .map(|formatter| formatter.format(&one).to_string());
                 let mut digit = Vec::new();
                 self.number_parts(&Decimal::from(1), GroupingStrategy::Never, &mut digit);
                 let digit = parts_text(&digit);
@@ -1231,7 +1233,7 @@ impl<'a> Formatter<'a> {
         let options = if self.opt("currencySign") == "accounting" {
             CurrencyUsage::Accounting.into()
         } else {
-            Default::default()
+            CurrencyFormatterOptions::default()
         };
         match self.opt("currencyDisplay") {
             "code" => CurrencyFormatter::try_new_code(prefs, currency, options).ok(),
@@ -1305,9 +1307,12 @@ impl<'a> Formatter<'a> {
     fn single_unit_affixes(&self, unit: &str, width: &str, probe: &Decimal) -> (String, String) {
         const PLACEHOLDER: &str = "\u{fffc}";
         if unit == "percent" {
-            let pattern = PercentFormatter::try_new((&self.locale).into(), Default::default())
-                .ok()
-                .map(|formatter| formatter.format(&Decimal::from(1)).to_string());
+            let pattern = PercentFormatter::try_new(
+                (&self.locale).into(),
+                PercentFormatterOptions::default(),
+            )
+            .ok()
+            .map(|formatter| formatter.format(&Decimal::from(1)).to_string());
             let mut digit = Vec::new();
             self.number_parts(&Decimal::from(1), GroupingStrategy::Never, &mut digit);
             let digit = parts_text(&digit);

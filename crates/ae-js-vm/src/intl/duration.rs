@@ -157,7 +157,7 @@ fn unit_options<'gc>(
         }
     };
     if style == "numeric" && index >= MILLISECONDS {
-        style = "fractional".to_owned();
+        "fractional".clone_into(&mut style);
         display_default = "auto";
     }
     let display = get_string_option(vm, options, unit.display, &["auto", "always"])?
@@ -184,7 +184,7 @@ fn unit_options<'gc>(
         )));
     }
     if (index == MINUTES || index == SECONDS) && matches!(previous, "numeric" | "2-digit") {
-        style = "2-digit".to_owned();
+        "2-digit".clone_into(&mut style);
     }
     Ok((style, display))
 }

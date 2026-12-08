@@ -166,8 +166,7 @@ fn display_name<'gc>(
             // A name exists only when CLDR names the language subtag; the
             // formatter then composes script/region/variant qualifiers.
             let known = LanguageDisplayNames::try_new(prefs, options)
-                .ok()
-                .is_some_and(|names| names.of(target.id.language).is_some());
+                .is_ok_and(|names| names.of(target.id.language).is_some());
             if known {
                 LocaleDisplayNamesFormatter::try_new(prefs, options)
                     .ok()

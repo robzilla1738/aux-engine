@@ -706,7 +706,7 @@ pub(crate) fn slots_of<'gc>(
         return Ok(None);
     }
     let mut slots = Slots::new();
-    for pair in cell_ref.keys.chunks_exact(2) {
+    for pair in cell_ref.keys.as_chunks::<2>().0 {
         slots.insert(pair[0].clone(), pair[1].clone());
     }
     Ok(Some(slots))

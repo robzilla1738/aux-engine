@@ -193,7 +193,7 @@ impl Dec {
         };
         // Parity of the lower multiple, for halfEven.
         sub_small(&mut quotient, remainder);
-        let lower_even = (div_small(&quotient, increment) % 2) == 0;
+        let lower_even = div_small(&quotient, increment).is_multiple_of(2);
         let away = match mode {
             RoundingMode::Expand => true,
             RoundingMode::Trunc => false,
@@ -271,7 +271,7 @@ impl Dec {
 
 /// Subtracts a small value from a big-endian digit vector (no underflow:
 /// callers subtract a remainder of the same number).
-fn sub_small(digits: &mut Vec<u8>, mut value: u64) {
+fn sub_small(digits: &mut [u8], mut value: u64) {
     let mut index = digits.len();
     let mut borrow = 0u64;
     while (value > 0 || borrow > 0) && index > 0 {

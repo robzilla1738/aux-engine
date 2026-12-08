@@ -140,10 +140,12 @@ fn boundaries(locale: &str, granularity: &str, text: &str) -> Result<String, &'s
             .get(byte..start)
             .map_or(0, |gap| gap.encode_utf16().count());
         byte = start;
-        table.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            table,
             "{byte:08x}{unit:08x}{}",
             if word_like { '1' } else { '0' }
-        ));
+        );
     }
     Ok(table)
 }

@@ -258,6 +258,15 @@ fn is_valid_duration(fields: &[f64; 10]) -> bool {
 /// properties in alphabetical order.
 fn to_duration_record<'gc>(vm: &mut Interp<'gc>, input: Val<'gc>) -> Result<Duration, Fail<'gc>> {
     let duration = crate::temporal::to_duration(vm, input)?;
+    duration_record(vm, &duration)
+}
+
+/// The ECMA-402 record of a `Temporal.Duration`, re-checked against the
+/// format's bounds.
+fn duration_record<'gc>(
+    vm: &mut Interp<'gc>,
+    duration: &temporal_rs::Duration,
+) -> Result<Duration, Fail<'gc>> {
     // Every component is integral and within the Temporal bounds that
     // `is_valid_duration` re-checks against the ECMA-402 limits.
     #[expect(
@@ -564,6 +573,68 @@ fn partition<'gc>(
     Ok(out)
 }
 
+/// Spec: ECMA-402 §13.1.2 InitializeDurationFormat (the object is allocated
+/// by the caller).
+fn initialize<'gc>(
+    vm: &mut Interp<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Slots, Fail<'gc>> {
+    let requested = canonicalize_locale_list(vm, locales)?;
+    let options = get_options_object(vm, options)?;
+    get_locale_matcher(vm, options)?;
+    let numbering_system = numbering_system_option(vm, options)?;
+    let resolved = resolve_locale(
+        &requested,
+        &[("nu", numbering_system)],
+        &["nu"],
+        &|_, locale| numbering_system_data(locale),
+    );
+    let style = get_string_option(
+        vm,
+        options,
+        "style",
+        &["long", "short", "narrow", "digital"],
+    )?
+    .unwrap_or_else(|| "short".to_owned());
+    let mut slots = Slots::new();
+    slots.insert(
+        "numberingSystem".to_owned(),
+        resolved.value("nu").unwrap_or("latn").to_owned(),
+    );
+    slots.insert("locale".to_owned(), resolved.locale);
+    slots.insert("dataLocale".to_owned(), resolved.data_locale);
+    let mut previous = String::new();
+    for (index, unit) in UNITS.iter().enumerate() {
+        let (unit_style, display) = unit_options(vm, options, index, &style, &previous)?;
+        if (HOURS..UNITS.len() - 1).contains(&index) {
+            previous.clone_from(&unit_style);
+        }
+        slots.insert(unit.name.to_owned(), unit_style);
+        slots.insert(unit.display.to_owned(), display);
+    }
+    slots.insert("style".to_owned(), style);
+    if let Some(digits) = get_number_option(vm, options, "fractionalDigits", 0.0, 9.0, None)? {
+        slots.insert("fractionalDigits".to_owned(), digits.to_string());
+    }
+    Ok(slots)
+}
+
+/// Spec: `Temporal.Duration.prototype.toLocaleString` (ECMA-402 Temporal
+/// integration): the value formats as an `Intl.DurationFormat` of the given
+/// locale and options, over its own record.
+pub(super) fn duration_to_locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    duration: &temporal_rs::Duration,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let slots = initialize(vm, locales, options)?;
+    let record = duration_record(vm, duration)?;
+    let parts = partition(vm, &slots, &record)?;
+    vm.new_string(&parts_text(&parts))
+}
+
 pub(super) fn call<'gc>(
     vm: &mut Interp<'gc>,
     id: u32,
@@ -576,45 +647,7 @@ pub(super) fn call<'gc>(
                 return Err(vm.type_error("Intl.DurationFormat constructor requires 'new'"));
             }
             let object = create_instance(vm, c, SVC_DURATION_FORMAT, "DurationFormat")?;
-            let requested = canonicalize_locale_list(vm, c.arg(0))?;
-            let options = get_options_object(vm, c.arg(1))?;
-            get_locale_matcher(vm, options)?;
-            let numbering_system = numbering_system_option(vm, options)?;
-            let resolved = resolve_locale(
-                &requested,
-                &[("nu", numbering_system)],
-                &["nu"],
-                &|_, locale| numbering_system_data(locale),
-            );
-            let style = get_string_option(
-                vm,
-                options,
-                "style",
-                &["long", "short", "narrow", "digital"],
-            )?
-            .unwrap_or_else(|| "short".to_owned());
-            let mut slots = Slots::new();
-            slots.insert(
-                "numberingSystem".to_owned(),
-                resolved.value("nu").unwrap_or("latn").to_owned(),
-            );
-            slots.insert("locale".to_owned(), resolved.locale);
-            slots.insert("dataLocale".to_owned(), resolved.data_locale);
-            let mut previous = String::new();
-            for (index, unit) in UNITS.iter().enumerate() {
-                let (unit_style, display) = unit_options(vm, options, index, &style, &previous)?;
-                if (HOURS..UNITS.len() - 1).contains(&index) {
-                    previous.clone_from(&unit_style);
-                }
-                slots.insert(unit.name.to_owned(), unit_style);
-                slots.insert(unit.display.to_owned(), display);
-            }
-            slots.insert("style".to_owned(), style);
-            if let Some(digits) =
-                get_number_option(vm, options, "fractionalDigits", 0.0, 9.0, None)?
-            {
-                slots.insert("fractionalDigits".to_owned(), digits.to_string());
-            }
+            let slots = initialize(vm, c.arg(0), c.arg(1))?;
             set_slots(vm, object, &slots)?;
             Ok(object)
         }

@@ -271,6 +271,20 @@ pub(crate) struct DateTimeFormatValue {
     pub(crate) calendar: Option<&'static str>,
 }
 
+impl TemporalSlot {
+    /// The canonical identifier of the value's time zone, for the `Intl`
+    /// integration's `[[TimeZone]]`; `None` for values without a zone.
+    pub(crate) fn time_zone_identifier(&self) -> Option<String> {
+        match self {
+            Self::ZonedDateTime(zoned) => zoned
+                .time_zone()
+                .identifier_with_provider(&*COMPILED_TZ_PROVIDER)
+                .ok(),
+            _ => None,
+        }
+    }
+}
+
 impl DateTimeFormatValue {
     /// Whether the value is a Temporal plain type, whose components are
     /// formatted without time-zone conversion (`[[IsPlain]]`).
@@ -368,6 +382,17 @@ impl Class {
         Self::Duration,
         Self::ZonedDateTime,
     ];
+
+    /// Whether `iso8601` is an alias of the format's calendar for this type:
+    /// the types whose ISO fields map unambiguously onto any calendar. A
+    /// `PlainYearMonth` or `PlainMonthDay` has no such mapping, so its
+    /// calendar must match the format's exactly.
+    pub(crate) fn has_iso_alias(self) -> bool {
+        matches!(
+            self,
+            Self::PlainDate | Self::PlainDateTime | Self::ZonedDateTime
+        )
+    }
 
     /// The constructor name, also the tail of the `@@toStringTag`.
     pub(crate) fn name(self) -> &'static str {
@@ -600,6 +625,18 @@ pub(crate) fn require_new<'gc>(
     } else {
         Err(vm.type_error(&format!("Temporal.{name} constructor requires 'new'")))
     }
+}
+
+/// The shared `toLocaleString` body of the Temporal value types (ECMA-402
+/// Temporal integration): the value formats through `Intl.DateTimeFormat`,
+/// or through `Intl.DurationFormat` for a duration.
+pub(crate) fn locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    value: TemporalSlot,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    crate::intl::datetime::temporal_to_locale_string(vm, &value, locales, options)
 }
 
 /// The shared `valueOf` body: Temporal objects never convert to primitives

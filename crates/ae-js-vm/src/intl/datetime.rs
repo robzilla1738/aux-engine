@@ -106,6 +106,21 @@ fn offset_zone_name(minutes: i32) -> String {
     format!("{sign}{:02}:{:02}", magnitude / 60, magnitude % 60)
 }
 
+/// Spec: ECMA-402 §11.1.2 step 31 — the canonical identifier of the
+/// `timeZone` option value, either an offset or a named zone.
+fn time_zone_from_option<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<String, Fail<'gc>> {
+    let text = vm.to_string(value)?;
+    if let Some(minutes) = parse_offset_zone(&text) {
+        return Ok(offset_zone_name(minutes));
+    }
+    match named_time_zone(&text) {
+        Some((normalized, canonical, _)) if zone_is_usable(&normalized, &canonical) => {
+            Ok(normalized)
+        }
+        _ => Err(vm.range_error(&format!("invalid time zone: {text}"))),
+    }
+}
+
 /// Spec: ECMA-262 §21.4.1.20 GetAvailableNamedTimeZoneIdentifier — the
 /// case-normalized identifier and its primary (canonical) identifier from
 /// the IANA table shipped with ICU4X.
@@ -238,6 +253,14 @@ pub(super) fn supported_time_zones() -> Vec<String> {
 /// millisecond `t` (ECMA-262 §21.4.1.21 GetNamedTimeZoneOffsetNanoseconds).
 fn zone_at(time_zone: &str, t: f64) -> Result<(TimeZone, i32), String> {
     if let Some(minutes) = parse_offset_zone(time_zone) {
+        // A zero offset formats through the GMT zone, whose name is CLDR's
+        // zero-offset text ("GMT"); other offsets have no zone identifier and
+        // use the fixed-offset name.
+        if minutes == 0
+            && let Some((_, _, zone)) = named_time_zone("Etc/GMT")
+        {
+            return Ok((zone, 0));
+        }
         return Ok((TimeZone::UNKNOWN, minutes * 60));
     }
     let Some((normalized, canonical, zone)) = named_time_zone(time_zone) else {
@@ -691,6 +714,16 @@ pub(crate) enum Defaults {
     All,
 }
 
+/// Where `CreateDateTimeFormat` takes `[[TimeZone]]` from (ECMA-402 §11.1.2
+/// steps 27–33, and the Temporal integration's `ZonedDateTime` override).
+pub(crate) enum ZoneRequest<'a> {
+    /// The `timeZone` option, or the host zone when it is undefined.
+    Option,
+    /// `Temporal.ZonedDateTime.prototype.toLocaleString`: the `timeZone`
+    /// option is not allowed, and the value's own zone is the format's zone.
+    Instance(&'a str),
+}
+
 /// Builds the pattern for explicit format components: ICU4X selects the
 /// locale pattern of the smallest semantic field set covering the request,
 /// fields outside the request are dropped, and the requested widths applied.
@@ -837,7 +870,13 @@ fn component_pattern(
         set_width(&mut tokens, "d", numeric_width(value));
     }
     if let Some(value) = get("hour") {
-        set_width(&mut tokens, "hHKk", numeric_width(value));
+        // UTS #35 gives the 24-hour cycles a two-digit hour; the h11 and h12
+        // cycles keep the requested width.
+        let width = match hour_cycle {
+            "h23" | "h24" => 2,
+            _ => numeric_width(value),
+        };
+        set_width(&mut tokens, "hHKk", width);
     }
     // CLDR keeps minutes and seconds two-digit after a larger field.
     if let Some(value) = get("minute")
@@ -879,7 +918,6 @@ fn component_pattern(
             }
         }
     }
-    let _ = hour_cycle;
     Ok(tokens)
 }
 
@@ -1169,6 +1207,19 @@ fn amended_format(
                 with_default(&mut fields, &["hour", "minute", "second"], "numeric");
             }
         }
+        Class::ZonedDateTime => {
+            // A zoned value names its own zone, so the default format carries
+            // a short time-zone name (ECMA-402 Temporal integration).
+            if !has_time_options(&fields, time_style.as_deref())
+                && !has_date_options(&fields, date_style.as_deref())
+            {
+                with_default(&mut fields, &["year", "month", "day"], "numeric");
+                with_default(&mut fields, &["hour", "minute", "second"], "numeric");
+                fields
+                    .entry("timeZoneName")
+                    .or_insert_with(|| "short".to_owned());
+            }
+        }
         _ => {
             // Instant.
             if !has_time_options(&fields, time_style.as_deref())
@@ -1194,6 +1245,7 @@ pub(crate) fn initialize<'gc>(
     options: Val<'gc>,
     required: Required,
     defaults: Defaults,
+    zone: ZoneRequest<'_>,
 ) -> Result<Slots, Fail<'gc>> {
     let requested = canonicalize_locale_list(vm, locales)?;
     let options = coerce_options_to_object(vm, options)?;
@@ -1223,19 +1275,21 @@ pub(crate) fn initialize<'gc>(
     );
     // Steps 27–33: the time zone.
     let zone_value = option_value(vm, options, "timeZone")?;
-    let time_zone = if vm.is_undefined(zone_value) {
-        system_time_zone()
-    } else {
-        let text = vm.to_string(zone_value)?;
-        if let Some(minutes) = parse_offset_zone(&text) {
-            offset_zone_name(minutes)
-        } else {
-            match named_time_zone(&text) {
-                Some((normalized, canonical, _)) if zone_is_usable(&normalized, &canonical) => {
-                    normalized
-                }
-                _ => return Err(vm.range_error(&format!("invalid time zone: {text}"))),
+    let time_zone = match zone {
+        ZoneRequest::Option => {
+            if vm.is_undefined(zone_value) {
+                system_time_zone()
+            } else {
+                time_zone_from_option(vm, zone_value)?
             }
+        }
+        ZoneRequest::Instance(zone) => {
+            if !vm.is_undefined(zone_value) {
+                return Err(vm.type_error(
+                    "timeZone is not allowed for Temporal.ZonedDateTime.toLocaleString",
+                ));
+            }
+            zone.to_owned()
         }
     };
     // Steps 36–37: Table 16 components, in table order.
@@ -1371,6 +1425,7 @@ pub(crate) fn initialize<'gc>(
         Class::PlainYearMonth,
         Class::PlainMonthDay,
         Class::Instant,
+        Class::ZonedDateTime,
     ] {
         let name = kind.name();
         let Some(amended) = amended_format(
@@ -1804,27 +1859,80 @@ fn prepare_argument<'gc>(
                     "Temporal.ZonedDateTime is not supported by Intl.DateTimeFormat methods",
                 ));
             }
-            let kind = view.kind.name();
-            if slots.contains_key(&format!("temporal.{kind}.error")) {
-                return Err(vm.type_error(&format!(
-                    "cannot format a Temporal.{kind} value with this format"
-                )));
-            }
-            if let Some(calendar) = view.calendar
-                && calendar != "iso8601"
-                && calendar != slot(slots, "calendar")
-            {
-                return Err(vm.range_error(&format!(
-                    "cannot format a Temporal value with calendar {calendar} in locale with calendar {}",
-                    slot(slots, "calendar")
-                )));
-            }
-            let Some(pattern) = slots.get(&format!("temporal.{kind}.pattern")) else {
-                return Err(crate::exec::host("missing Temporal format pattern"));
-            };
-            Ok((view.epoch_ms, Some((pattern.clone(), view.is_plain()))))
+            let pattern = temporal_pattern(vm, slots, view)?;
+            Ok((view.epoch_ms, Some((pattern, view.is_plain()))))
         }
     }
+}
+
+/// The specification's value checks for a Temporal format argument, returning
+/// the amended pattern the value formats with: the type's amended format must
+/// exist, and the value's calendar must be the format's calendar (ISO is an
+/// alias wherever the ISO fields are unambiguous).
+fn temporal_pattern<'gc>(
+    vm: &mut Interp<'gc>,
+    slots: &Slots,
+    view: DateTimeFormatValue,
+) -> Result<String, Fail<'gc>> {
+    let kind = view.kind.name();
+    if slots.contains_key(&format!("temporal.{kind}.error")) {
+        return Err(vm.type_error(&format!(
+            "cannot format a Temporal.{kind} value with this format"
+        )));
+    }
+    if let Some(calendar) = view.calendar
+        && calendar != slot(slots, "calendar")
+        && !(calendar == "iso8601" && view.kind.has_iso_alias())
+    {
+        return Err(vm.range_error(&format!(
+            "cannot format a Temporal value with calendar {calendar} in locale with calendar {}",
+            slot(slots, "calendar")
+        )));
+    }
+    match slots.get(&format!("temporal.{kind}.pattern")) {
+        Some(pattern) => Ok(pattern.clone()),
+        None => Err(crate::exec::host("missing Temporal format pattern")),
+    }
+}
+
+/// Spec: the `toLocaleString` methods of the Temporal value types (ECMA-402
+/// Temporal integration): `CreateDateTimeFormat` with the type's `required`
+/// and `defaults`, then `FormatDateTime`. A `Temporal.Duration` formats
+/// through `Intl.DurationFormat` instead.
+pub(crate) fn temporal_to_locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    slot: &temporal::TemporalSlot,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if let temporal::TemporalSlot::Duration(duration) = slot {
+        return super::duration::duration_to_locale_string(vm, duration, locales, options);
+    }
+    let Some(view) = slot.date_time_format_value() else {
+        return Err(vm.type_error("a Temporal.Duration value cannot be formatted"));
+    };
+    let (required, defaults) = match view.kind {
+        Class::PlainDate | Class::PlainYearMonth | Class::PlainMonthDay => {
+            (Required::Date, Defaults::Date)
+        }
+        Class::PlainTime => (Required::Time, Defaults::Time),
+        _ => (Required::Any, Defaults::All),
+    };
+    let identifier = slot.time_zone_identifier();
+    let zone = match &identifier {
+        Some(identifier) => ZoneRequest::Instance(identifier),
+        None if view.kind == Class::ZonedDateTime => {
+            return Err(crate::exec::host(
+                "a ZonedDateTime value lost its time zone",
+            ));
+        }
+        None => ZoneRequest::Option,
+    };
+    let slots = initialize(vm, locales, options, required, defaults, zone)?;
+    let pattern = temporal_pattern(vm, &slots, view)?;
+    let parts = format_parts(&slots, view.epoch_ms, Some((&pattern, view.is_plain())))
+        .map_err(crate::exec::host)?;
+    vm.new_string(&parts_text(&parts))
 }
 
 /// Spec: ECMA-262 §21.4.4.38–40 as redefined by ECMA-402 §20.4.1–3
@@ -1841,7 +1949,14 @@ pub(crate) fn date_to_locale_string<'gc>(
     if time.is_nan() {
         return vm.new_string("Invalid Date");
     }
-    let slots = initialize(vm, locales, options, required, defaults)?;
+    let slots = initialize(
+        vm,
+        locales,
+        options,
+        required,
+        defaults,
+        ZoneRequest::Option,
+    )?;
     let parts = format_parts(&slots, time, None).map_err(crate::exec::host)?;
     vm.new_string(&parts_text(&parts))
 }
@@ -1887,7 +2002,14 @@ pub(super) fn call<'gc>(
         // Spec: §11.1.1 Intl.DateTimeFormat ( [ locales [ , options ] ] ).
         N_CTOR => {
             let object = create_instance(vm, c, SVC_DATE_TIME_FORMAT, "DateTimeFormat")?;
-            let slots = initialize(vm, c.arg(0), c.arg(1), Required::Any, Defaults::Date)?;
+            let slots = initialize(
+                vm,
+                c.arg(0),
+                c.arg(1),
+                Required::Any,
+                Defaults::Date,
+                ZoneRequest::Option,
+            )?;
             set_slots(vm, object, &slots)?;
             chain_legacy(vm, c, "DateTimeFormat", object)
         }
@@ -2095,6 +2217,78 @@ mod tests {
         let date_time = amended(&HashMap::new(), None, Some("long"), Class::PlainDateTime);
         assert!(!date_time.fields.contains_key("timeZoneName"));
         assert!(date_time.fields.contains_key("hour"));
+    }
+
+    #[test]
+    fn zoned_date_time_amendment_names_the_zone() {
+        // No explicit components: the value's own zone is part of the format.
+        let empty = HashMap::new();
+        let zoned = amended(&empty, None, None, Class::ZonedDateTime);
+        for name in ["year", "month", "day", "hour", "minute", "second"] {
+            assert_eq!(zoned.fields.get(name).map(String::as_str), Some("numeric"));
+        }
+        assert_eq!(
+            zoned.fields.get("timeZoneName").map(String::as_str),
+            Some("short")
+        );
+
+        // An explicit component is the whole request: no defaults, no zone.
+        let hour = amended(
+            &explicit(&[("hour", "numeric")]),
+            None,
+            None,
+            Class::ZonedDateTime,
+        );
+        assert_eq!(hour.fields.len(), 1);
+        assert!(hour.fields.contains_key("hour"));
+
+        // An explicit zone name keeps its requested width.
+        let named = amended(
+            &explicit(&[("timeZoneName", "long")]),
+            None,
+            None,
+            Class::ZonedDateTime,
+        );
+        assert_eq!(
+            named.fields.get("timeZoneName").map(String::as_str),
+            Some("long")
+        );
+    }
+
+    /// The hour field width of the `hour` + `minute` pattern in `hour_cycle`.
+    fn hour_width(hour_cycle: &str) -> Option<usize> {
+        let fields = explicit(&[("hour", "numeric"), ("minute", "numeric")]);
+        let tokens =
+            resolve_pattern("en", "gregory", "latn", hour_cycle, &fields, None, None).ok()?;
+        tokens.iter().find_map(|token| match token {
+            Token::Field('h' | 'H' | 'K' | 'k', count) => Some(*count),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn twenty_four_hour_cycles_use_two_hour_digits() {
+        // UTS #35 writes the 24-hour cycles with a two-digit hour, and the
+        // h11/h12 cycles keep the requested width.
+        assert_eq!(hour_width("h23"), Some(2));
+        assert_eq!(hour_width("h24"), Some(2));
+        assert_eq!(hour_width("h11"), Some(1));
+        assert_eq!(hour_width("h12"), Some(1));
+    }
+
+    #[test]
+    fn a_zero_offset_formats_as_gmt() {
+        // The zero offset has no zone identifier: it formats through the GMT
+        // zone, whose name is CLDR's zero-offset text. Other offsets keep the
+        // fixed-offset fallback.
+        // (has a zone identifier, offset in seconds).
+        let resolved = |text: &str| {
+            zone_at(text, 0.0)
+                .ok()
+                .map(|(zone, offset)| (zone != TimeZone::UNKNOWN, offset))
+        };
+        assert_eq!(resolved("+00:00"), Some((true, 0)));
+        assert_eq!(resolved("+05:30"), Some((false, 19_800)));
     }
 
     #[test]

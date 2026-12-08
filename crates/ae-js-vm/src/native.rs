@@ -6130,6 +6130,21 @@ fn array_len<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u32, Fail<'gc>
     Ok(u32_len(vm.length_of(this)?))
 }
 
+/// ArrayCreate length for the change-array-by-copy methods: ToLength, then
+/// the 2^32-1 array-index ceiling.
+fn checked_array_len<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u32, Fail<'gc>> {
+    let n = vm.length_of(this)?;
+    let n = if n.is_nan() || n <= 0.0 {
+        0.0
+    } else {
+        n.min(9_007_199_254_740_991.0).trunc()
+    };
+    if n > 4_294_967_295.0 {
+        return Err(vm.range_error("Invalid array length"));
+    }
+    Ok(n as u32)
+}
+
 fn u32_len(n: f64) -> u32 {
     if n.is_nan() || n <= 0.0 {
         return 0;
@@ -6690,7 +6705,7 @@ fn array_with<'gc>(
     value: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+    let len = checked_array_len(vm, this)?;
     let n = vm.to_integer(index)?;
     let len_f = f64::from(len);
     let actual = if n >= 0.0 {
@@ -6705,8 +6720,18 @@ fn array_with<'gc>(
         }
         value::to_uint32(back)
     };
-    let out = dense_copy(vm, this, len)?;
-    vm.create_data_index(out, actual, value)?;
+    // §23.1.3.39 step 5.b: the replaced index yields the argument, so its
+    // source property is never read.
+    let out = vm.new_array()?;
+    for k in 0..len {
+        let element = if k == actual {
+            value
+        } else {
+            vm.get_index(this, k)?
+        };
+        vm.create_data_index(out, k, element)?;
+    }
+    vm.set_length(out, f64::from(len))?;
     Ok(out)
 }
 
@@ -6714,12 +6739,15 @@ fn array_with<'gc>(
 /// holes reverse into `undefined` values, not holes.
 fn array_to_reversed<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+    let len = checked_array_len(vm, this)?;
     let out = vm.new_array()?;
     let mut index = 0u32;
+    // §23.1.3.34 reads the source from the last element to the first, which
+    // is observable when a getter mutates the array.
     while index < len {
-        let value = vm.get_index(this, index)?;
-        vm.create_data_index(out, len - 1 - index, value)?;
+        let from = len - 1 - index;
+        let value = vm.get_index(this, from)?;
+        vm.create_data_index(out, index, value)?;
         index = index.saturating_add(1);
     }
     vm.set_length(out, f64::from(len))?;
@@ -6739,7 +6767,7 @@ fn array_to_sorted<'gc>(
         return Err(vm.type_error("Array.prototype.toSorted comparator is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+    let len = checked_array_len(vm, this)?;
     let out = dense_copy(vm, this, len)?;
     let sorted = array_sort(vm, out, comparator)?;
     Ok(sorted)
@@ -6754,28 +6782,11 @@ fn array_to_spliced<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
     let raw_len = vm.length_of(this)?;
-    let clamped = if raw_len.is_nan() || raw_len <= 0.0 {
+    let len = if raw_len.is_nan() || raw_len <= 0.0 {
         0.0
     } else {
         raw_len.min(9_007_199_254_740_991.0)
     };
-    // Materializing every index is impossible above the array-index domain.
-    // Copy only present keys and let the result's length stay sparse.
-    if clamped > f64::from(u32::MAX) {
-        return sparse_to_spliced(vm, this, clamped, args);
-    }
-    let len = array_len(vm, this)?;
-    let copy = dense_copy(vm, this, len)?;
-    array_splice(vm, copy, args)?;
-    Ok(copy)
-}
-
-fn sparse_to_spliced<'gc>(
-    vm: &mut Interp<'gc>,
-    this: Val<'gc>,
-    len: f64,
-    args: &[Val<'gc>],
-) -> Result<Val<'gc>, Fail<'gc>> {
     let start_n = if args.is_empty() {
         0.0
     } else {
@@ -6789,42 +6800,61 @@ fn sparse_to_spliced<'gc>(
     };
     let insert = args.len().saturating_sub(2);
     let new_len = (len - delete).max(0.0) + insert as f64;
-    let out = vm.new_array()?;
-    for key in vm.own_property_keys(this)? {
-        let index = match &key {
-            crate::exec::PKey::Index(index) => f64::from(*index),
-            crate::exec::PKey::Str(text) => {
-                let Ok(value) = text.parse::<f64>() else {
-                    continue;
-                };
-                if value < 0.0 || value.fract() != 0.0 || format!("{value}") != *text {
-                    continue;
-                }
-                value
-            }
-            crate::exec::PKey::Sym(_) => continue,
-        };
-        let destination = if index < start {
-            index
-        } else if index >= start + delete && index < len {
-            index - delete + insert as f64
-        } else {
-            continue;
-        };
-        let value = vm.get(this, key, this)?;
-        vm.create_data_property_or_throw(
-            out,
-            &crate::exec::PKey::Str(format!("{destination}")),
-            value,
-        )?;
+    // §23.1.3.36 step 13: a new length above 2^53-1 is a TypeError; only
+    // then does ArrayCreate's 2^32-1 ceiling produce a RangeError.
+    if new_len > 9_007_199_254_740_991.0 {
+        return Err(vm.type_error("Invalid array length"));
     }
-    for (offset, value) in args.iter().skip(2).enumerate() {
-        let destination = start + offset as f64;
-        vm.create_data_property_or_throw(
-            out,
-            &crate::exec::PKey::Str(format!("{destination}")),
-            *value,
-        )?;
+    if new_len > 4_294_967_295.0 {
+        return Err(vm.range_error("Invalid array length"));
+    }
+    let out = vm.new_array()?;
+    if len <= f64::from(u32::MAX) {
+        let len_u = len as u32;
+        let start_u = start as u32;
+        let delete_u = delete as u32;
+        for k in 0..start_u {
+            let value = vm.get_index(this, k)?;
+            vm.create_data_index(out, k, value)?;
+        }
+        for (offset, value) in args.iter().skip(2).enumerate() {
+            vm.create_data_index(out, start_u + offset as u32, *value)?;
+        }
+        let end = start_u.saturating_add(delete_u);
+        for k in end..len_u {
+            let value = vm.get_index(this, k)?;
+            vm.create_data_index(out, start_u + insert as u32 + (k - end), value)?;
+        }
+    } else {
+        // Above the array-index domain only own keys can be read; discarded
+        // positions are never visited.
+        for key in vm.own_property_keys(this)? {
+            let Some(index) = numeric_key_index(&key) else {
+                continue;
+            };
+            let destination = if index < start {
+                Some(index)
+            } else if index >= start + delete && index < len {
+                Some(index - delete + insert as f64)
+            } else {
+                None
+            };
+            if let Some(destination) = destination {
+                let value = vm.get(this, key, this)?;
+                vm.create_data_property_or_throw(
+                    out,
+                    &crate::exec::PKey::Str(format!("{destination}")),
+                    value,
+                )?;
+            }
+        }
+        for (offset, value) in args.iter().skip(2).enumerate() {
+            vm.create_data_property_or_throw(
+                out,
+                &crate::exec::PKey::Str(format!("{}", start + offset as f64)),
+                *value,
+            )?;
+        }
     }
     vm.set_length(out, new_len)?;
     Ok(out)

@@ -291,6 +291,22 @@ mod tests {
              [copy.length, copy[0], copy[1]].join(',')",
         )?;
         assert_eq!(value, "2,a,b");
+
+        let value = eval(
+            &mut realm,
+            "var order = [];
+             var source = { length: 3, get 0() { order.push(0); }, get 1() { order.push(1); }, get 2() { order.push(2); } };
+             Array.prototype.toReversed.call(source);
+             order.join(',')",
+        )?;
+        assert_eq!(value, "2,1,0");
+
+        let value = eval(
+            &mut realm,
+            "var source = { 0: 'a', 1: 'b', get 2() { throw new Error('discarded'); }, 3: 'c', length: 4 };
+             Array.prototype.toSpliced.call(source, 2, 1).join(',')",
+        )?;
+        assert_eq!(value, "a,b,c");
         Ok(())
     }
 

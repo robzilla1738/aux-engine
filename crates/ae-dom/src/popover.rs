@@ -138,8 +138,18 @@ impl Document {
         &self.popover_log
     }
 
-    pub(crate) fn popover_attribute_changed(&mut self, element: NodeSlot) -> Result<(), DomError> {
-        if self.popover_kind(element)?.is_none() && self.popover_open(element)? {
+    pub(crate) fn popover_attribute_changed(
+        &mut self,
+        element: NodeSlot,
+        old_value: Option<&str>,
+        new_value: Option<&str>,
+    ) -> Result<(), DomError> {
+        if !self.popover_open(element)? {
+            return Ok(());
+        }
+        let old_state = old_value.map(popover_kind_from_value);
+        let new_state = new_value.map(popover_kind_from_value);
+        if old_state != new_state {
             self.close_one(element)?;
         }
         Ok(())
@@ -235,6 +245,19 @@ impl Document {
         }
         if self.popover_open(element)? != expect_showing {
             return Err(DomError::InvalidState);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hide_popovers_until(
+        &mut self,
+        endpoint: Option<NodeSlot>,
+    ) -> Result<(), DomError> {
+        while let Some(top) = self.popover_showing.last().copied() {
+            if Some(top) == endpoint {
+                break;
+            }
+            self.close_one(top)?;
         }
         Ok(())
     }

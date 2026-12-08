@@ -122,6 +122,68 @@ pub struct ListenerOptions {
     pub effect: ListenerEffect,
 }
 
+/// Computed `closedby` state of a dialog.
+///
+/// Spec: WHATWG HTML, dialog closed-by. The attribute's auto state is resolved
+/// before this value is returned: a modal dialog is [`ClosedBy::CloseRequest`]
+/// and any other dialog is [`ClosedBy::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedBy {
+    /// Clicks outside the dialog and close requests both close it.
+    Any,
+    /// Escape and other close requests close it. Outside clicks do not.
+    CloseRequest,
+    /// No user action closes it. `requestClose()` still can.
+    None,
+}
+
+/// A dialog `beforetoggle`, `toggle`, `cancel`, or `close` event.
+///
+/// `beforetoggle` and `cancel` are dispatched immediately. `toggle` and `close`
+/// wait for [`crate::Document::flush_dialog_tasks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogEvent {
+    /// The dialog element.
+    pub element: NodeSlot,
+    /// `"beforetoggle"`, `"toggle"`, `"cancel"`, or `"close"`.
+    pub name: &'static str,
+    /// Toggle old state. `None` for `cancel` and `close`.
+    pub old_state: Option<&'static str>,
+    /// Toggle new state. `None` for `cancel` and `close`.
+    pub new_state: Option<&'static str>,
+    /// `ToggleEvent.source`, when the command or request named one.
+    pub source: Option<NodeSlot>,
+    /// Whether `preventDefault` can cancel the event.
+    pub cancelable: bool,
+    /// `defaultPrevented` after dispatch.
+    pub default_prevented: bool,
+}
+
+/// One `toggle` event fired for a `details` element.
+///
+/// Spec: WHATWG HTML, queue a details toggle event task. The event does not
+/// bubble and is not cancelable. It waits for [`crate::Document::flush_details_toggles`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailsToggle {
+    /// The details element.
+    pub element: NodeSlot,
+    /// `"open"` or `"closed"`.
+    pub old_state: &'static str,
+    /// `"open"` or `"closed"`.
+    pub new_state: &'static str,
+    /// `defaultPrevented`. Details toggle events are not cancelable, so this stays false.
+    pub default_prevented: bool,
+}
+
+/// Which trusted pointer event is running dialog light dismiss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogPointer {
+    /// `pointerdown`. Stores the nearest clicked dialog.
+    Down,
+    /// `pointerup`. Closes the top dialog when both events hit the same outside target.
+    Up,
+}
+
 /// Popover kind from the `popover` attribute.
 ///
 /// Spec: WHATWG HTML, the popover attribute. A missing attribute is not a
@@ -316,8 +378,8 @@ pub struct ObserverId(pub(crate) u32);
 
 /// `MutationObserverInit` fields implemented here.
 ///
-/// `characterData` is not a field. An observation that asks for neither `childList`
-/// nor `attributes` fails.
+/// An observation that asks for none of `childList`, `attributes`, or
+/// `characterData` fails.
 ///
 /// Spec: WHATWG DOM §4.3.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +395,10 @@ pub struct ObserveOptions {
     pub attribute_old_value: bool,
     /// When set, `attributes` is treated as true and other names are ignored.
     pub attribute_filter: Option<Vec<String>>,
+    /// Record character data mutations.
+    pub character_data: bool,
+    /// Include the previous character data.
+    pub character_data_old_value: bool,
 }
 
 /// `MutationRecord` fields this DOM stores.
@@ -340,7 +406,7 @@ pub struct ObserveOptions {
 /// Spec: WHATWG DOM §4.3.3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationRecord {
-    /// `childList` or `attributes`.
+    /// `childList`, `attributes`, or `characterData`.
     pub kind: MutationKind,
     /// Node the record was queued on.
     pub target: NodeSlot,
@@ -354,7 +420,7 @@ pub struct MutationRecord {
     pub next_sibling: Option<NodeSlot>,
     /// Attribute local name.
     pub attribute_name: Option<String>,
-    /// Previous attribute value when `attributeOldValue` applied.
+    /// Previous attribute or character data when the matching old-value flag applied.
     pub old_value: Option<String>,
 }
 
@@ -365,4 +431,6 @@ pub enum MutationKind {
     ChildList,
     /// `attributes`.
     Attributes,
+    /// `characterData`.
+    CharacterData,
 }

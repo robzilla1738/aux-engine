@@ -5,13 +5,21 @@
 //! document-owned. The existing [`Range`] value remains a snapshot type, while
 //! the document selection's stored points track insertion and removal.
 //! Offsets are UTF-16 code units. An offset that would split a supplementary
-//! scalar is [`crate::DomError::IndexSize`]. Character-data mutation,
-//! `normalize()`, `split()`, `moveBefore()`, composed selection, and the
-//! content-affecting `Range` methods are absent.
+//! scalar is [`crate::DomError::IndexSize`]. Character data replacement and
+//! `deleteContents` update live ranges. `normalize()`, `split()`, `moveBefore()`,
+//! `execCommand`, `designMode`, and `EditContext` are absent.
 
+mod clipboard;
+mod data;
+mod drag;
+mod find;
+mod host;
 mod live;
 mod utf16;
 
+pub(crate) use drag::DragState;
+pub use drag::{DragOperation, EffectAllowed};
+pub use host::ContentEditableState;
 pub use live::LiveRangeId;
 pub(crate) use live::LiveRangeRegistry;
 

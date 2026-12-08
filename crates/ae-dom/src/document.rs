@@ -140,8 +140,8 @@ impl Columns {
 /// The tree is pinned `SoA` columns. Each live node has one [`DomNodeCell`] rooted for
 /// the document's lifetime, so a get clones that root instead of allocating another cell.
 ///
-/// Dialog, slot distribution, and declarative shadow adoption are absent.
-/// Popover showing does not move focus: this document has no focus state.
+/// Slot distribution and declarative shadow adoption are absent.
+/// Popover showing does not move focus. Dialog focusing writes [`Self::focused_element`].
 /// Form control state, live ranges, and the document selection live beside the tree.
 #[derive(Debug)]
 pub struct Document {
@@ -165,6 +165,16 @@ pub struct Document {
     pub(crate) popover_pending: Vec<crate::popover::PendingToggle>,
     pub(crate) popover_log: Vec<crate::types::PopoverToggle>,
     pub(crate) popover_busy: bool,
+    pub(crate) dialog_host: crate::dialog::DialogHost,
+    pub(crate) details_host: crate::details::DetailsHost,
+    pub(crate) html_hooks: crate::html_steps::HtmlHooks,
+    pub(crate) focused_element: Option<NodeSlot>,
+    pub(crate) user_activation: bool,
+    pub(crate) page_clipboard: String,
+    pub(crate) drag: Option<crate::editing::DragState>,
+    pub(crate) find_matches: Vec<crate::editing::Range>,
+    pub(crate) find_active: Option<u32>,
+    pub(crate) find_tasks: Vec<NodeSlot>,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -222,6 +232,16 @@ impl Document {
             popover_pending: Vec::new(),
             popover_log: Vec::new(),
             popover_busy: false,
+            dialog_host: crate::dialog::DialogHost::default(),
+            details_host: crate::details::DetailsHost::default(),
+            html_hooks: crate::html_steps::HtmlHooks::default(),
+            focused_element: None,
+            user_activation: false,
+            page_clipboard: String::new(),
+            drag: None,
+            find_matches: Vec::new(),
+            find_active: None,
+            find_tasks: Vec::new(),
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };
@@ -433,8 +453,15 @@ impl Document {
         self.note_attribute(element, &stored, old.clone(), Some(value.to_owned()));
         self.forms_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
         if stored == "popover" {
-            self.popover_attribute_changed(element)?;
+            self.popover_attribute_changed(element, old.as_deref(), Some(value))?;
         }
+        if stored == "open" {
+            self.dialog_open_attribute_changed(element, old.as_deref(), Some(value))?;
+        }
+        if stored == "open" || stored == "name" {
+            self.details_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
+        }
+        self.html_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
         Ok(())
     }
 
@@ -454,8 +481,15 @@ impl Document {
         self.note_attribute(element, &stored, Some(old.clone()), None);
         self.forms_attribute_changed(element, &stored, Some(&old), None)?;
         if stored == "popover" {
-            self.popover_attribute_changed(element)?;
+            self.popover_attribute_changed(element, Some(&old), None)?;
         }
+        if stored == "open" {
+            self.dialog_open_attribute_changed(element, Some(&old), None)?;
+        }
+        if stored == "open" || stored == "name" {
+            self.details_attribute_changed(element, &stored, Some(&old), None)?;
+        }
+        self.html_attribute_changed(element, &stored, Some(&old), None)?;
         Ok(())
     }
 
@@ -978,6 +1012,22 @@ impl Document {
             return Ok(node);
         }
         Err(DomError::InvalidNode)
+    }
+
+    pub(crate) fn html_local_name(&self, node: NodeSlot) -> Result<Option<&str>, DomError> {
+        let index = self.must(node)?;
+        if self.columns.kind[index] != NodeKind::Element
+            || self.columns.namespace[index] != Some(Namespace::Html)
+        {
+            return Ok(None);
+        }
+        Ok(self.columns.local_name[index].as_deref())
+    }
+
+    pub(crate) fn node_slot(&self, index: usize) -> Option<NodeSlot> {
+        let generation = *self.columns.generation.get(index)?;
+        let index = u32::try_from(index).ok()?;
+        Some(NodeSlot::new(index, generation))
     }
 
     pub(crate) fn require_element(&self, element: NodeSlot) -> Result<usize, DomError> {

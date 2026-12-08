@@ -2,9 +2,10 @@ use ae_base::NodeSlot;
 use ae_html::{ShadowRootMode, SlotAssignmentMode};
 
 use crate::{
-    CustomElementDefinition, CustomElementState, Document, DomError, EventInit, EventPhase,
-    ListenerEffect, ListenerOptions, MutationKind, ObserveOptions, PopoverKind, PopoverToggle,
-    Reaction, ShadowOptions, StorageEvent, StorageEventInit,
+    ClosedBy, CustomElementDefinition, CustomElementState, DialogPointer, Document, DomError,
+    EventInit, EventPhase, ListenerEffect, ListenerOptions, MutationKind, ObserveOptions,
+    PopoverKind, PopoverToggle, Reaction, ShadowOptions, StorageEvent, StorageEventInit,
+    dialog_command_valid,
 };
 
 fn document() -> Result<Document, DomError> {
@@ -37,6 +38,8 @@ fn child_list() -> ObserveOptions {
         attributes: false,
         attribute_old_value: false,
         attribute_filter: None,
+        character_data: false,
+        character_data_old_value: false,
     }
 }
 
@@ -115,6 +118,8 @@ fn attribute_records_keep_old_values_and_honor_filters() -> Result<(), DomError>
             attributes: true,
             attribute_old_value: true,
             attribute_filter: Some(vec!["id".to_owned()]),
+            character_data: false,
+            character_data_old_value: false,
         },
     )?;
     doc.set_attribute(element, "ID", "a")?;
@@ -621,5 +626,450 @@ fn popover_toggle_coalesces_and_removal_hides() -> Result<(), DomError> {
     doc.show_popover(coalesced)?;
     doc.remove_child(html, coalesced)?;
     assert!(!doc.popover_open(coalesced)?);
+    Ok(())
+}
+
+fn connected_dialog(doc: &mut Document) -> Result<(NodeSlot, NodeSlot), DomError> {
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let dialog = doc.create_element("dialog")?;
+    doc.append_child(html, dialog)?;
+    Ok((html, dialog))
+}
+
+fn dialog_names(doc: &Document) -> Vec<&'static str> {
+    doc.dialog_events().iter().map(|event| event.name).collect()
+}
+
+#[test]
+fn dialog_show_close_focus_and_return_value() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let (html, dialog) = connected_dialog(&mut doc)?;
+    let outside = doc.create_element("button")?;
+    doc.append_child(html, outside)?;
+    doc.focus_element(outside)?;
+    assert!(dialog_command_valid("Show-Modal"));
+    assert!(!dialog_command_valid("hide"));
+
+    doc.show_dialog(dialog)?;
+    assert!(doc.dialog_open(dialog)?);
+    assert!(!doc.dialog_is_modal(dialog)?);
+    assert_eq!(doc.dialog_closed_by(dialog)?, ClosedBy::None);
+    assert_eq!(doc.focused_element(), Some(dialog));
+    assert_eq!(doc.open_dialogs(), &[dialog]);
+    doc.show_dialog(dialog)?;
+    doc.flush_dialog_tasks()?;
+    assert_eq!(dialog_names(&doc), vec!["beforetoggle", "toggle"]);
+    assert_eq!(doc.dialog_events()[1].old_state, Some("closed"));
+    assert_eq!(doc.dialog_events()[1].new_state, Some("open"));
+
+    doc.set_dialog_return_value(dialog, "kept")?;
+    doc.close_dialog(dialog, None)?;
+    assert!(!doc.dialog_open(dialog)?);
+    assert_eq!(doc.dialog_return_value(dialog)?, "kept");
+    assert_eq!(doc.focused_element(), Some(outside));
+    doc.flush_dialog_tasks()?;
+    assert!(
+        doc.dialog_events()
+            .iter()
+            .any(|event| event.name == "close")
+    );
+    assert_eq!(doc.open_dialogs(), []);
+    doc.close_dialog(dialog, Some("ignored"))?;
+    assert_eq!(doc.dialog_return_value(dialog)?, "kept");
+    Ok(())
+}
+
+#[test]
+fn dialog_modal_blocks_restores_focus_and_hides_popovers() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let (html, dialog) = connected_dialog(&mut doc)?;
+    let pop = doc.create_element("div")?;
+    doc.append_child(html, pop)?;
+    doc.set_attribute(pop, "popover", "auto")?;
+    doc.show_popover(pop)?;
+    let field = doc.create_element("input")?;
+    doc.append_child(dialog, field)?;
+    doc.set_attribute(field, "autofocus", "")?;
+    let anchor = doc.create_element("button")?;
+    doc.append_child(html, anchor)?;
+    doc.focus_element(anchor)?;
+
+    doc.show_modal_dialog(dialog)?;
+    assert!(doc.dialog_is_modal(dialog)?);
+    assert_eq!(doc.dialog_closed_by(dialog)?, ClosedBy::CloseRequest);
+    assert_eq!(doc.blocked_by_modal(), Some(dialog));
+    assert_eq!(doc.top_layer(), &[dialog]);
+    assert_eq!(doc.focused_element(), Some(field));
+    assert!(!doc.popover_open(pop)?);
+    doc.show_modal_dialog(dialog)?;
+    assert_eq!(
+        doc.dialog_events()
+            .iter()
+            .filter(|event| event.name == "beforetoggle")
+            .count(),
+        1
+    );
+
+    let loose = doc.create_element("dialog")?;
+    assert_eq!(doc.show_modal_dialog(loose), Err(DomError::InvalidState));
+    doc.append_child(html, loose)?;
+    doc.set_attribute(loose, "popover", "manual")?;
+    doc.show_popover(loose)?;
+    assert_eq!(doc.show_modal_dialog(loose), Err(DomError::InvalidState));
+    doc.hide_popover(loose)?;
+    assert_eq!(doc.show_dialog(dialog), Err(DomError::InvalidState));
+
+    doc.close_dialog(dialog, Some("ok"))?;
+    assert_eq!(doc.dialog_return_value(dialog)?, "ok");
+    assert!(!doc.dialog_is_modal(dialog)?);
+    assert_eq!(doc.blocked_by_modal(), None);
+    assert_eq!(doc.top_layer(), &[dialog]);
+    let update = doc.update_rendering()?;
+    assert_eq!(update.top_layer_removed, vec![dialog]);
+    assert_eq!(doc.top_layer(), []);
+    assert_eq!(doc.focused_element(), Some(anchor));
+    Ok(())
+}
+
+#[test]
+fn dialog_request_close_honors_cancel_and_closed_by() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let (html, first) = connected_dialog(&mut doc)?;
+    doc.show_modal_dialog(first)?;
+    doc.add_listener(first, "cancel", prevent_default())?;
+    doc.request_close_dialog(first, Some("no"))?;
+    assert!(doc.dialog_open(first)?);
+    assert_eq!(doc.dialog_return_value(first)?, "");
+    let cancel = doc
+        .dialog_events()
+        .iter()
+        .find(|event| event.name == "cancel")
+        .map(|event| (event.cancelable, event.default_prevented));
+    assert_eq!(cancel, Some((true, true)));
+
+    let second = doc.create_element("dialog")?;
+    doc.append_child(html, second)?;
+    doc.show_modal_dialog(second)?;
+    doc.add_listener(second, "cancel", prevent_default())?;
+    doc.request_close_dialog(second, Some("forced"))?;
+    assert!(!doc.dialog_open(second)?);
+    assert_eq!(doc.dialog_return_value(second)?, "forced");
+    let forced = doc
+        .dialog_events()
+        .iter()
+        .rev()
+        .find(|event| event.element == second && event.name == "cancel")
+        .map(|event| (event.cancelable, event.default_prevented));
+    assert_eq!(forced, Some((false, false)));
+    assert_eq!(doc.blocked_by_modal(), Some(first));
+    assert_eq!(doc.top_layer(), &[first, second]);
+    let update = doc.update_rendering()?;
+    assert_eq!(update.top_layer_removed, vec![second]);
+    assert_eq!(doc.top_layer(), &[first]);
+
+    doc.set_close_watcher_activation(true);
+    let third = doc.create_element("dialog")?;
+    doc.append_child(html, third)?;
+    doc.show_modal_dialog(third)?;
+    doc.add_listener(third, "cancel", prevent_default())?;
+    doc.send_close_request()?;
+    assert!(doc.dialog_open(third)?);
+
+    doc.set_attribute(third, "closedby", "none")?;
+    doc.send_close_request()?;
+    assert!(doc.dialog_open(third)?);
+    doc.request_close_dialog(third, None)?;
+    assert!(doc.dialog_open(third)?);
+
+    let fourth = doc.create_element("dialog")?;
+    doc.append_child(html, fourth)?;
+    doc.set_attribute(fourth, "closedby", "none")?;
+    doc.show_modal_dialog(fourth)?;
+    doc.request_close_dialog(fourth, Some("script"))?;
+    assert!(!doc.dialog_open(fourth)?);
+    assert_eq!(doc.dialog_return_value(fourth)?, "script");
+    Ok(())
+}
+
+#[test]
+fn dialog_attribute_open_insertion_and_light_dismiss() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let marked = doc.create_element("dialog")?;
+    doc.set_attribute(marked, "open", "")?;
+    assert_eq!(doc.open_dialogs(), []);
+    doc.append_child(html, marked)?;
+    assert_eq!(doc.open_dialogs(), &[marked]);
+    assert!(!doc.dialog_is_modal(marked)?);
+    assert_eq!(doc.dialog_closed_by(marked)?, ClosedBy::None);
+    doc.remove_attribute(marked, "open")?;
+    assert_eq!(doc.open_dialogs(), []);
+    assert!(
+        doc.dialog_events()
+            .iter()
+            .all(|event| event.name != "close")
+    );
+
+    let modal = doc.create_element("dialog")?;
+    doc.append_child(html, modal)?;
+    doc.set_attribute(modal, "closedby", "any")?;
+    doc.show_modal_dialog(modal)?;
+    assert_eq!(doc.dialog_closed_by(modal)?, ClosedBy::Any);
+    doc.remove_attribute(modal, "open")?;
+    assert!(doc.dialog_is_modal(modal)?);
+    assert_eq!(doc.blocked_by_modal(), Some(modal));
+    assert_eq!(doc.top_layer(), &[modal]);
+    doc.remove_child(html, modal)?;
+    assert!(!doc.dialog_is_modal(modal)?);
+    assert_eq!(doc.blocked_by_modal(), None);
+    assert_eq!(doc.top_layer(), []);
+
+    let live = doc.create_element("dialog")?;
+    doc.append_child(html, live)?;
+    doc.set_attribute(live, "closedby", "ANY")?;
+    doc.show_dialog(live)?;
+    let child = doc.create_element("span")?;
+    doc.append_child(live, child)?;
+    doc.light_dismiss_dialog(DialogPointer::Down, child, false)?;
+    doc.light_dismiss_dialog(DialogPointer::Up, html, false)?;
+    assert!(doc.dialog_open(live)?);
+    doc.light_dismiss_dialog(DialogPointer::Down, html, false)?;
+    doc.light_dismiss_dialog(DialogPointer::Up, html, false)?;
+    assert!(!doc.dialog_open(live)?);
+
+    doc.set_attribute(live, "closedby", "closerequest")?;
+    doc.show_dialog(live)?;
+    doc.light_dismiss_dialog(DialogPointer::Down, html, false)?;
+    doc.light_dismiss_dialog(DialogPointer::Up, html, false)?;
+    assert!(doc.dialog_open(live)?);
+    doc.send_close_request()?;
+    assert!(!doc.dialog_open(live)?);
+
+    doc.set_attribute(live, "closedby", "nope")?;
+    doc.show_dialog(live)?;
+    assert_eq!(doc.dialog_closed_by(live)?, ClosedBy::None);
+    let box_node = doc.create_element("div")?;
+    assert_eq!(doc.show_dialog(box_node), Err(DomError::TypeMismatch));
+    Ok(())
+}
+
+#[test]
+fn dialog_commands_and_coalesced_toggle() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let (html, dialog) = connected_dialog(&mut doc)?;
+    let opener = doc.create_element("button")?;
+    doc.set_attribute(opener, "value", "yes")?;
+    doc.append_child(html, opener)?;
+    doc.run_dialog_command(dialog, opener, "show-modal")?;
+    assert!(doc.dialog_is_modal(dialog)?);
+    assert_eq!(doc.dialog_events()[0].source, Some(opener));
+    doc.run_dialog_command(dialog, opener, "request-close")?;
+    assert!(!doc.dialog_open(dialog)?);
+    assert_eq!(doc.dialog_return_value(dialog)?, "yes");
+    doc.run_dialog_command(dialog, opener, "not-a-command")?;
+    assert!(!doc.dialog_open(dialog)?);
+
+    doc.show_dialog(dialog)?;
+    doc.close_dialog(dialog, Some("round"))?;
+    doc.flush_dialog_tasks()?;
+    let toggles: Vec<_> = doc
+        .dialog_events()
+        .iter()
+        .filter(|event| event.element == dialog && event.name == "toggle")
+        .collect();
+    assert_eq!(toggles.len(), 1);
+    assert_eq!(toggles[0].old_state, Some("closed"));
+    assert_eq!(toggles[0].new_state, Some("closed"));
+    assert!(
+        doc.dialog_events()
+            .iter()
+            .any(|event| event.name == "close" && event.element == dialog)
+    );
+
+    doc.add_listener(dialog, "beforetoggle", prevent_default())?;
+    let before = doc.dialog_events().len();
+    doc.show_dialog(dialog)?;
+    assert!(!doc.dialog_open(dialog)?);
+    doc.flush_dialog_tasks()?;
+    assert_eq!(doc.dialog_events().len(), before + 1);
+    assert!(doc.dialog_events()[before].default_prevented);
+    Ok(())
+}
+
+#[test]
+fn details_summary_toggles_and_name_group_is_exclusive() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let details = doc.create_element("details")?;
+    doc.append_child(html, details)?;
+    let summary = doc.create_element("summary")?;
+    let extra = doc.create_element("summary")?;
+    doc.append_child(details, summary)?;
+    doc.append_child(details, extra)?;
+    let nested = doc.create_element("div")?;
+    doc.append_child(details, nested)?;
+    let buried = doc.create_element("summary")?;
+    doc.append_child(nested, buried)?;
+
+    doc.activate_summary(summary)?;
+    assert!(doc.details_open(details)?);
+    doc.activate_summary(extra)?;
+    doc.activate_summary(buried)?;
+    assert!(doc.details_open(details)?);
+    doc.activate_summary(summary)?;
+    assert!(!doc.details_open(details)?);
+    doc.flush_details_toggles()?;
+    let states: Vec<_> = doc
+        .details_toggles()
+        .iter()
+        .map(|event| (event.old_state, event.new_state))
+        .collect();
+    assert_eq!(states, vec![("closed", "closed")]);
+    assert!(
+        doc.details_toggles()
+            .iter()
+            .all(|event| !event.default_prevented)
+    );
+
+    let first = doc.create_element("details")?;
+    let second = doc.create_element("details")?;
+    doc.set_attribute(first, "name", "group")?;
+    doc.set_attribute(second, "name", "group")?;
+    doc.set_attribute(first, "open", "")?;
+    doc.append_child(html, first)?;
+    doc.append_child(html, second)?;
+    doc.set_attribute(second, "open", "")?;
+    assert!(doc.details_open(second)?);
+    assert!(!doc.details_open(first)?);
+
+    let outsider = doc.create_element("details")?;
+    doc.set_attribute(outsider, "name", "group")?;
+    doc.set_attribute(outsider, "open", "")?;
+    doc.append_child(html, outsider)?;
+    assert!(!doc.details_open(outsider)?);
+    assert!(doc.details_open(second)?);
+
+    let named = doc.create_element("details")?;
+    doc.set_attribute(named, "name", "")?;
+    doc.set_attribute(named, "open", "")?;
+    doc.append_child(html, named)?;
+    assert!(doc.details_open(named)?);
+    assert!(doc.details_open(second)?);
+
+    let other = doc.create_element("div")?;
+    assert_eq!(doc.details_open(other), Err(DomError::TypeMismatch));
+    assert_eq!(doc.activate_summary(other), Err(DomError::TypeMismatch));
+    Ok(())
+}
+
+#[test]
+fn html_steps_and_rendering_update_follow_the_event_loop() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+
+    let script = doc.create_element("script")?;
+    doc.set_attribute(script, "nonce", "secret")?;
+    doc.set_attribute(script, "accesskey", "save")?;
+    assert_eq!(doc.cryptographic_nonce(script)?, "secret");
+    assert_eq!(doc.assigned_access_key(script)?, Some('s'));
+    doc.append_child(html, script)?;
+    assert_eq!(doc.cryptographic_nonce(script)?, "secret");
+    assert_eq!(doc.attribute(script, "nonce")?, Some(""));
+    doc.set_attribute(script, "nonce", "next")?;
+    assert_eq!(doc.cryptographic_nonce(script)?, "next");
+    assert_eq!(doc.attribute(script, "nonce")?, Some("next"));
+    doc.remove_attribute(script, "nonce")?;
+    assert_eq!(doc.cryptographic_nonce(script)?, "");
+    doc.set_attribute(script, "accesskey", " x")?;
+    assert_eq!(doc.assigned_access_key(script)?, None);
+
+    let style = doc.create_element("style")?;
+    doc.set_attribute(style, "blocking", "Render extra")?;
+    doc.append_child(html, style)?;
+    assert!(doc.rendering_blocked());
+    let held = doc.request_animation_frame();
+    let blocked = doc.update_rendering()?;
+    assert!(blocked.blocked);
+    assert_eq!(blocked.animation_frames, Vec::<u32>::new());
+    assert_eq!(blocked.top_layer_removed, Vec::<NodeSlot>::new());
+    doc.remove_attribute(style, "blocking")?;
+    assert!(!doc.rendering_blocked());
+
+    let late = doc.create_element("style")?;
+    doc.append_child(html, late)?;
+    doc.set_attribute(late, "blocking", "render")?;
+    assert!(!doc.rendering_blocked());
+
+    let author = doc.create_element("link")?;
+    doc.set_attribute(author, "rel", "author")?;
+    doc.set_attribute(author, "blocking", "render")?;
+    doc.append_child(html, author)?;
+    assert!(!doc.rendering_blocked());
+    let sheet = doc.create_element("link")?;
+    doc.set_attribute(sheet, "rel", "stylesheet")?;
+    doc.set_attribute(sheet, "blocking", "render")?;
+    doc.append_child(html, sheet)?;
+    assert!(doc.rendering_blocked());
+    doc.remove_child(html, sheet)?;
+    assert!(!doc.rendering_blocked());
+
+    let skipped = doc.request_animation_frame();
+    let kept = doc.request_animation_frame();
+    doc.cancel_animation_frame(skipped);
+    doc.cancel_animation_frame(0);
+    doc.set_scroll_offset(1, 2);
+    doc.set_scroll_offset(4, 5);
+    let rendered = doc.update_rendering()?;
+    assert!(!rendered.blocked);
+    assert_eq!(rendered.animation_frames, vec![held, kept]);
+    assert!(rendered.scroll_fired);
+    assert_eq!(doc.scroll_offset(), (4, 5));
+    let quiet = doc.update_rendering()?;
+    assert!(!quiet.scroll_fired);
+    assert_eq!(quiet.animation_frames, Vec::<u32>::new());
+
+    doc.set_url_fragment(Some("chapter"))?;
+    assert_eq!(doc.target_element(), None);
+    let section = doc.create_element("section")?;
+    doc.set_attribute(section, "id", "chapter")?;
+    doc.append_child(html, section)?;
+    assert_eq!(doc.target_element(), Some(section));
+    let anchor = doc.create_element("a")?;
+    doc.set_attribute(anchor, "name", "named")?;
+    doc.append_child(html, anchor)?;
+    doc.set_url_fragment(Some("named"))?;
+    assert_eq!(doc.target_element(), Some(anchor));
+    doc.set_attribute(section, "id", "named")?;
+    assert_eq!(doc.target_element(), Some(section));
+    doc.remove_child(html, section)?;
+    assert_eq!(doc.target_element(), Some(anchor));
+
+    let wrap = doc.create_element("div")?;
+    let button = doc.create_element("button")?;
+    doc.append_child(html, wrap)?;
+    doc.append_child(wrap, button)?;
+    doc.focus_element(button)?;
+    doc.remove_child(html, wrap)?;
+    assert_eq!(doc.focused_element(), None);
+    let again = doc.create_element("button")?;
+    doc.append_child(html, again)?;
+    doc.focus_element(again)?;
+    doc.set_attribute(again, "disabled", "")?;
+    let fixup = doc.update_rendering()?;
+    assert!(fixup.focus_fixed_up);
+    assert_eq!(doc.focused_element(), None);
+
+    let pop = doc.create_element("div")?;
+    doc.append_child(html, pop)?;
+    doc.set_attribute(pop, "popover", "auto")?;
+    doc.show_popover(pop)?;
+    doc.set_attribute(pop, "popover", "")?;
+    assert!(doc.popover_open(pop)?);
+    doc.set_attribute(pop, "popover", "manual")?;
+    assert!(!doc.popover_open(pop)?);
     Ok(())
 }

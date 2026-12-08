@@ -8,37 +8,46 @@
 //! [`core_member_offset`]. Each node has one `GC` cell ([`ae_gc::DomNodeCell`]) rooted
 //! for the life of the [`Document`].
 //!
-//! Not implemented, and not stubbed: dialog, `document.all`, slot distribution,
+//! Not implemented, and not stubbed: `document.all`, slot distribution,
 //! declarative shadow adoption, focus delegation, node iterators, namespaced
-//! attributes, `AbortSignal` listeners, `characterData` records, trusted-event legacy
-//! aliases, and running a custom element constructor as JavaScript `this`.
+//! attributes, `AbortSignal` listeners, trusted-event legacy aliases, and running
+//! a custom element constructor as JavaScript `this`.
 //!
 //! [`forms`], [`editing`], and [`ime`] cover form controls, live ranges and
-//! selection, and an edit session. Contenteditable, `EditContext`, constraint
-//! validation, and the `AppKit` `NSTextInputClient` binding are absent.
+//! selection, contenteditable insertion, the document copy payload, drag and
+//! drop, find-in-page, and an edit session. `EditContext`, `execCommand`,
+//! `designMode`, and the `AppKit` `NSTextInputClient` binding are absent.
 
 mod custom;
+mod details;
+mod dialog;
 mod document;
 mod editing;
 mod error;
 mod event;
 mod forms;
+mod html_steps;
 mod ime;
 mod name;
 mod observe;
 mod popover;
 mod types;
 
+pub use dialog::dialog_command_valid;
 pub use document::Document;
-pub use editing::{BoundaryPoint, CollapseTo, LiveRangeId, Range, Selection};
+pub use editing::{
+    BoundaryPoint, CollapseTo, ContentEditableState, DragOperation, EffectAllowed, LiveRangeId,
+    Range, Selection,
+};
 pub use error::DomError;
 pub use forms::{FormEntry, SelectPhase, SelectPopup, ValidationReport, ValidityState};
+pub use html_steps::RenderingUpdate;
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
 pub use types::{
-    CustomElementDefinition, CustomElementState, DispatchOutcome, DispatchRecord, EventInit,
-    EventPhase, ListenerEffect, ListenerOptions, MutationKind, MutationRecord, ObserveOptions,
-    ObserverId, PopoverKind, PopoverToggle, Reaction, ShadowOptions, StorageEvent,
-    StorageEventInit,
+    ClosedBy, CustomElementDefinition, CustomElementState, DetailsToggle, DialogEvent,
+    DialogPointer, DispatchOutcome, DispatchRecord, EventInit, EventPhase, ListenerEffect,
+    ListenerOptions, MutationKind, MutationRecord, ObserveOptions, ObserverId, PopoverKind,
+    PopoverToggle, Reaction, ShadowOptions, StorageEvent, StorageEventInit,
 };
 
 pub use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};

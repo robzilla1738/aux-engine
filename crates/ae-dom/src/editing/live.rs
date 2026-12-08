@@ -209,6 +209,24 @@ impl Document {
         largest.checked_add(count).ok_or(DomError::Capacity)?;
         Ok(())
     }
+
+    pub(crate) fn adjust_boundaries_for_replace(
+        &mut self,
+        node: NodeSlot,
+        offset: u32,
+        count: u32,
+        inserted: u32,
+    ) -> Result<(), DomError> {
+        for entry in &mut self.live_ranges.entries {
+            if let Some(range) = &mut entry.range {
+                adjust_replaced_range(range, node, offset, count, inserted)?;
+            }
+        }
+        if let Some(range) = &mut self.selection.range {
+            adjust_replaced_range(range, node, offset, count, inserted)?;
+        }
+        Ok(())
+    }
 }
 
 fn note_parent_offset(range: &Range, parent: NodeSlot, largest: &mut u32) {
@@ -274,6 +292,44 @@ fn point_after_remove(
         });
     }
     Ok(point)
+}
+
+fn adjust_replaced_range(
+    range: &mut Range,
+    node: NodeSlot,
+    offset: u32,
+    count: u32,
+    inserted: u32,
+) -> Result<(), DomError> {
+    adjust_replaced_point(&mut range.start, node, offset, count, inserted)?;
+    adjust_replaced_point(&mut range.end, node, offset, count, inserted)?;
+    Ok(())
+}
+
+fn adjust_replaced_point(
+    point: &mut BoundaryPoint,
+    node: NodeSlot,
+    offset: u32,
+    count: u32,
+    inserted: u32,
+) -> Result<(), DomError> {
+    if point.node != node {
+        return Ok(());
+    }
+    let end = offset.checked_add(count).ok_or(DomError::Capacity)?;
+    if point.offset > offset && point.offset <= end {
+        point.offset = offset;
+        return Ok(());
+    }
+    if point.offset > end {
+        point.offset = point
+            .offset
+            .checked_add(inserted)
+            .ok_or(DomError::Capacity)?
+            .checked_sub(count)
+            .ok_or(DomError::Capacity)?;
+    }
+    Ok(())
 }
 
 fn inclusive_descendant(

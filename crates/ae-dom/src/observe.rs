@@ -49,10 +49,13 @@ impl Document {
         if options.attribute_filter.is_some() {
             options.attributes = true;
         }
-        if !options.child_list && !options.attributes {
+        if !options.child_list && !options.attributes && !options.character_data {
             return Err(DomError::NotSupported);
         }
         if options.attribute_old_value && !options.attributes {
+            return Err(DomError::NotSupported);
+        }
+        if options.character_data_old_value && !options.character_data {
             return Err(DomError::NotSupported);
         }
         let index = self.must(target)?;
@@ -122,6 +125,19 @@ impl Document {
         });
     }
 
+    pub(crate) fn queue_character_data(&mut self, target: NodeSlot, old_value: String) {
+        self.queue_record(&MutationRecord {
+            kind: MutationKind::CharacterData,
+            target,
+            added: Vec::new(),
+            removed: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
+            attribute_name: None,
+            old_value: Some(old_value),
+        });
+    }
+
     fn queue_record(&mut self, record: &MutationRecord) {
         let Ok(nodes) = self.inclusive_ancestors(record.target) else {
             return;
@@ -150,7 +166,10 @@ impl Document {
         }
         for (observer, old_value) in interested {
             let mut queued = record.clone();
-            if queued.kind == MutationKind::Attributes {
+            if matches!(
+                queued.kind,
+                MutationKind::Attributes | MutationKind::CharacterData
+            ) {
                 queued.old_value = old_value;
             }
             let Ok(slot) = usize::try_from(observer) else {
@@ -213,13 +232,15 @@ fn excluded(registration: &Registration, is_target: bool, record: &MutationRecor
             }
             false
         }
+        MutationKind::CharacterData => !options.character_data,
     }
 }
 
 fn mapped_old_value(registration: &Registration, record: &MutationRecord) -> Option<String> {
-    if record.kind == MutationKind::Attributes && registration.options.attribute_old_value {
-        record.old_value.clone()
-    } else {
-        None
-    }
+    let keep = match record.kind {
+        MutationKind::Attributes => registration.options.attribute_old_value,
+        MutationKind::CharacterData => registration.options.character_data_old_value,
+        MutationKind::ChildList => false,
+    };
+    if keep { record.old_value.clone() } else { None }
 }

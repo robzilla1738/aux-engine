@@ -109,6 +109,9 @@ impl Document {
                 | CustomElementState::Failed => {}
             }
         }
+        self.dialog_inserted(node)?;
+        self.details_inserted(node)?;
+        self.html_inserted(node)?;
         Ok(())
     }
 
@@ -117,6 +120,8 @@ impl Document {
         node: NodeSlot,
         parent_connected: bool,
     ) -> Result<(), DomError> {
+        self.dialog_removed_subtree(node)?;
+        self.html_removed(node)?;
         if !parent_connected {
             return Ok(());
         }

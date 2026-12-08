@@ -1041,10 +1041,16 @@ impl<'gc> Interp<'gc> {
                 // LengthOfArrayLike is Get(O, "length"): an own data property
                 // created with defineProperty shadows the typed-array length
                 // accessor on the prototype.
-                if let Some(desc) = self.own_property(obj, &PKey::Str("length".to_owned()))?
-                    && !desc.accessor
-                {
-                    return self.to_number(desc.value);
+                if let Some(desc) = self.own_property(obj, &PKey::Str("length".to_owned()))? {
+                    if !desc.accessor {
+                        return self.to_number(desc.value);
+                    }
+                    if let Some(getter) = desc.getter
+                        && self.is_callable(getter)?
+                    {
+                        let value = self.call_value(getter, obj, &[], CallMode::Call)?;
+                        return self.to_number(value);
+                    }
                 }
                 return self.typed_array_length_value(cell);
             }

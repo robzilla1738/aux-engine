@@ -3706,9 +3706,16 @@ pub(crate) fn call<'gc>(
             if vm.is_nullish(this) {
                 return Err(vm.type_error("String.prototype method called on null or undefined"));
             }
-            let text = vm.string_of(this)?;
-            let piece = char_at(&text, arg(0), vm)?;
-            vm.new_string(&piece)
+            let units = vm.string_units(this)?;
+            let n = vm.to_integer(arg(0))?;
+            if n < 0.0 || n >= f64::from(u32::try_from(units.len()).unwrap_or(u32::MAX)) {
+                return vm.new_string("");
+            }
+            let i = value::u32_as_usize(value::to_uint32(n));
+            let Some(unit) = units.get(i).copied() else {
+                return vm.new_string("");
+            };
+            vm.new_string_units(&[unit])
         }
         N_STR_CHAR_CODE_AT => char_code_at(vm, this, arg(0)),
         N_STR_ANCHOR => create_html(vm, this, arg(0), "a", Some("name")),
@@ -3798,7 +3805,7 @@ pub(crate) fn call<'gc>(
             }
             // Spec: ECMA-262 §22.1.3.1. Negative indices count back from the
             // UTF-16 length; out-of-range positions yield undefined.
-            let units = utf16(&vm.string_of(this)?);
+            let units = vm.string_units(this)?;
             let n = vm.to_integer(arg(0))?;
             let len = units.len() as f64;
             let pos = if n < 0.0 { n + len } else { n };
@@ -3808,7 +3815,7 @@ pub(crate) fn call<'gc>(
             let Some(unit) = units.get(pos as usize).copied() else {
                 return Ok(Val::undef());
             };
-            vm.new_string(&String::from_utf16_lossy(&[unit]))
+            vm.new_string_units(&[unit])
         }
         N_STR_FROM_CODE_POINT => str_from_code_point(vm, args),
         N_STR_FROM_CHAR_CODE => str_from_char_code(vm, args),
@@ -7587,19 +7594,6 @@ fn make_iterator_entries<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Va
 
 fn iter_next<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     vm.iterator_next(this)
-}
-
-fn char_at<'gc>(text: &str, index: Val<'gc>, vm: &mut Interp<'gc>) -> Result<String, Fail<'gc>> {
-    let units = utf16(text);
-    let n = vm.to_integer(index)?;
-    if n < 0.0 || n >= f64::from(u32::try_from(units.len()).unwrap_or(u32::MAX)) {
-        return Ok(String::new());
-    }
-    let i = value::to_uint32(n);
-    let Some(unit) = units.get(value::u32_as_usize(i)).copied() else {
-        return Ok(String::new());
-    };
-    Ok(String::from_utf16_lossy(&[unit]))
 }
 
 fn char_code_at<'gc>(

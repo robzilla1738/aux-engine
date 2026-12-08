@@ -207,6 +207,17 @@ mod tests {
     }
 
     #[test]
+    fn string_at_and_char_at_keep_lone_surrogate_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var s = '12\\ud80034'; [s.at(2).charCodeAt(0), s.charAt(2).charCodeAt(0)].join(',')",
+        )?;
+        assert_eq!(value, "55296,55296");
+        Ok(())
+    }
+
+    #[test]
     fn for_of_string_yields_lone_surrogates_by_code_unit() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

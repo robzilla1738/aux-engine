@@ -334,6 +334,14 @@ mod tests {
 
         let value = eval(
             &mut realm,
+            "var growing = [1, 2, 3];
+             var separator = { toString: function () { growing.push(4); return ','; } };
+             growing.join(separator)",
+        )?;
+        assert_eq!(value, "1,2,3");
+
+        let value = eval(
+            &mut realm,
             "var unscopables = Array.prototype[Symbol.unscopables];
              var descriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables);
              [descriptor.writable, descriptor.enumerable, descriptor.configurable,

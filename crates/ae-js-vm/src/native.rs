@@ -5600,12 +5600,15 @@ fn array_join<'gc>(
     sep: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
+    // §23.1.3.13 step 3 reads LengthOfArrayLike before the separator is
+    // converted; a separator that resizes a typed-array receiver therefore
+    // cannot change the number of visited indices.
+    let len = array_len(vm, this)?;
     let sep = if vm.is_undefined(sep) {
         ",".to_owned()
     } else {
         vm.to_string(sep)?
     };
-    let len = array_len(vm, this)?;
     let mut out = String::new();
     // Separators depend only on index, never on presence: exactly `index`
     // separators precede the content at `index`, and `len - 1` total exist.

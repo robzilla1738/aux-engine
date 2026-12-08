@@ -11,8 +11,8 @@ use super::fields::{
 };
 use super::options::{calendar_name, difference_settings, options_object, overflow};
 use super::{
-    Call, Class, Entry, Place, TemporalSlot, bad_receiver, create, create_from_ctor, ok,
-    require_new, slot_of, unknown, value_of,
+    Call, Class, Entry, Place, TemporalSlot, bad_receiver, create, create_from_ctor, locale_string,
+    ok, require_new, slot_of, unknown, value_of,
 };
 use crate::exec::{Fail, Interp, Val};
 
@@ -159,9 +159,18 @@ pub(crate) fn call<'gc>(
             let year_month = this_year_month(vm, entry, call)?;
             to_string(vm, &year_month, call.arg(0))
         }
-        (Place::Method, "toJSON" | "toLocaleString") => {
+        (Place::Method, "toJSON") => {
             let year_month = this_year_month(vm, entry, call)?;
             to_string(vm, &year_month, Val::undef())
+        }
+        (Place::Method, "toLocaleString") => {
+            let year_month = this_year_month(vm, entry, call)?;
+            locale_string(
+                vm,
+                TemporalSlot::PlainYearMonth(year_month),
+                call.arg(0),
+                call.arg(1),
+            )
         }
         (Place::Method, "valueOf") => Err(value_of(vm, Class::PlainYearMonth)),
         // Temporal §9.3.23 Temporal.PlainYearMonth.prototype.toPlainDate ( item )

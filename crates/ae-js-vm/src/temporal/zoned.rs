@@ -18,8 +18,8 @@ use super::options::{
     time_zone_name, unit,
 };
 use super::{
-    Call, Class, Entry, Place, TemporalSlot, bad_receiver, create, create_from_ctor, ok,
-    require_new, slot_of, unknown, value_of,
+    Call, Class, Entry, Place, TemporalSlot, bad_receiver, create, create_from_ctor, locale_string,
+    ok, require_new, slot_of, unknown, value_of,
 };
 use crate::exec::{Fail, Interp, Val};
 
@@ -249,9 +249,18 @@ pub(crate) fn call<'gc>(
             let zoned = this_zoned(vm, entry, call)?;
             to_string(vm, &zoned, call.arg(0))
         }
-        (Place::Method, "toJSON" | "toLocaleString") => {
+        (Place::Method, "toJSON") => {
             let zoned = this_zoned(vm, entry, call)?;
             to_string(vm, &zoned, Val::undef())
+        }
+        (Place::Method, "toLocaleString") => {
+            let zoned = this_zoned(vm, entry, call)?;
+            locale_string(
+                vm,
+                TemporalSlot::ZonedDateTime(Box::new(zoned)),
+                call.arg(0),
+                call.arg(1),
+            )
         }
         (Place::Method, "valueOf") => Err(value_of(vm, Class::ZonedDateTime)),
         (Place::Method, "startOfDay") => {

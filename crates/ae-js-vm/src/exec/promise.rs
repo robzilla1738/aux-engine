@@ -2962,6 +2962,14 @@ impl<'gc> Interp<'gc> {
         } else {
             self.generator_proto
         };
+        // GetPrototypeFromConstructor resolution: when `g.prototype` is not an
+        // object the intrinsic comes from the generator function's own realm
+        // (ECMA-262 §10.1.10 step 3, §27.3.1.1 step 2), not from the realm
+        // that happens to be calling `g()`.
+        let fallback = match self.realm_twin_proto(fallback, callee)? {
+            Some(twin) => twin,
+            None => fallback,
+        };
         let generator = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_GENERATOR);
             cell.proto = match proto_cell {

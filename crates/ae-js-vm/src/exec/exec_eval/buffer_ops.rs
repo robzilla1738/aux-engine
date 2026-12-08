@@ -302,6 +302,17 @@ impl<'gc> Interp<'gc> {
         Ok(self.exposed_count(&view)? as f64)
     }
 
+    /// `IsImmutableBuffer(O.[[ViewedArrayBuffer]])` for a typed array
+    /// (immutable-arraybuffer proposal, `[[Set]]`/`[[GetOwnProperty]]`/
+    /// `[[DefineOwnProperty]]` all consult it).
+    pub(crate) fn typed_array_immutable(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<bool, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        Ok(self.scope.get(view.buffer).map_err(fail_gc)?.immutable)
+    }
+
     /// Index count for `[[OwnPropertyKeys]]`. Detached and out-of-bounds views contribute none.
     pub(crate) fn typed_array_key_count(
         &mut self,
@@ -318,17 +329,27 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn define_typed_index(
         &mut self,
         cell: Gc<'gc, JsCell>,
+        key: &PKey,
         index: f64,
         desc: crate::exec::PropertyDesc<'gc>,
     ) -> Result<bool, Fail<'gc>> {
+        if !self.typed_array_has_index(cell, index)? {
+            return Ok(false);
+        }
+        if self.typed_array_immutable(cell)? {
+            // Immutable-arraybuffer proposal: an in-bounds element is a
+            // value-preserving data property that is both non-writable and
+            // non-configurable, so a redefinition succeeds exactly when
+            // `ValidateAndApplyPropertyDescriptor` accepts it (the current
+            // descriptor is never replaced).
+            let current = self.own_property(Val::from_cell(cell), key)?;
+            return self.validate_apply_property_descriptor(cell, key, false, desc, current);
+        }
         if desc.configurable == Some(false)
             || desc.enumerable == Some(false)
             || desc.is_accessor()
             || desc.writable == Some(false)
         {
-            return Ok(false);
-        }
-        if !self.typed_array_has_index(cell, index)? {
             return Ok(false);
         }
         if let Some(value) = desc.value {

@@ -4452,6 +4452,17 @@ mod language_edge_tests {
         Realm::with_config(test_config())
     }
 
+    /// A roomier cage for the cross-realm tests: `$262.createRealm` bootstraps
+    /// a complete second intrinsic graph, which the narrow shared test cage
+    /// cannot hold.
+    fn cross_realm() -> Result<Realm, VmError> {
+        Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 512 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            nursery_semi_space_bytes: 8 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            tenure_age: 2,
+        })
+    }
+
     #[test]
     fn new_target_is_rejected_outside_a_function_body() -> Result<(), VmError> {
         let mut realm = realm()?;
@@ -4504,6 +4515,108 @@ mod language_edge_tests {
                 .value,
             "true"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cross_realm_regexp_prototype_brand_is_realm_relative() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        let value = realm
+            .eval(
+                "var other = $262.createRealm().global;
+                 var get = Object.getOwnPropertyDescriptor(RegExp.prototype, 'global').get;
+                 var otherGet = Object.getOwnPropertyDescriptor(other.RegExp.prototype, 'global').get;
+                 var own = false;
+                 var foreignGetter = false;
+                 try { get.call(other.RegExp.prototype); } catch (e) { own = e instanceof TypeError; }
+                 try { otherGet.call(RegExp.prototype); }
+                 catch (e) { foreignGetter = e instanceof other.TypeError; }
+                 [own, foreignGetter, other.RegExp.prototype.source,
+                  String(get.call(RegExp.prototype))].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,(?:),undefined");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_realm_eval_installs_the_callee_realm_intrinsics() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        // Object literals, arrays, and dynamic functions created by another
+        // realm's eval chain through that realm's intrinsics.
+        let value = realm
+            .eval(
+                "var other = $262.createRealm().global;
+                 var gen = other.eval('(function* () {})');
+                 var array = other.eval('[]');
+                 [
+                   array instanceof other.Array,
+                   other.eval('({})') instanceof other.Object,
+                   Object.getPrototypeOf(gen) === Object.getPrototypeOf(other.eval('(function* () {})'))
+                 ].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_realm_function_constructor_uses_new_target_realm_prototype() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        let value = realm
+            .eval(
+                "var a = $262.createRealm().global;
+                 a.calls = 0;
+                 var b = $262.createRealm().global;
+                 var newTarget = new b.Function();
+                 newTarget.prototype = null;
+                 var fn = Reflect.construct(a.Function, ['calls += 1;'], newTarget);
+                 new fn();
+                 [
+                   Object.getPrototypeOf(fn) === b.Function.prototype,
+                   Object.getPrototypeOf(fn.prototype) === a.Object.prototype,
+                   a.calls
+                 ].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,1");
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_buffer_typed_array_elements_are_frozen() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm
+            .eval(
+                "var ta = new Uint8Array(new ArrayBuffer(4).transferToImmutable());
+                 var desc = Object.getOwnPropertyDescriptor(ta, '0');
+                 [
+                   desc.writable,
+                   desc.configurable,
+                   desc.enumerable,
+                   Reflect.set(ta, '0', 1),
+                   ta[0]
+                 ].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "false,false,true,false,0");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_realm_bigint_wrapper_serializes_through_its_own_realm() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        let value = realm
+            .eval(
+                "var other = $262.createRealm().global;
+                 var wrapped = other.Object(other.BigInt(7));
+                 var threw = false;
+                 try { JSON.stringify(wrapped); } catch (e) { threw = e instanceof TypeError; }
+                 other.BigInt.prototype.toJSON = function () { return this.toString(); };
+                 [threw, JSON.stringify(wrapped)].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,\"7\"");
         Ok(())
     }
 

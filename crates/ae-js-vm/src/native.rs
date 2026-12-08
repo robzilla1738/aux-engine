@@ -694,6 +694,10 @@ pub(crate) const N_STR_MATCHALL: u32 = 473;
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
 
+/// Canonical size of a realm's intrinsic table: the 40 realm intrinsics
+/// `$262.createRealm` swaps, followed by the 11 typed array prototypes.
+pub(crate) const REALM_INTRINSIC_SLOTS: u32 = 51;
+
 pub(crate) const SYM_ITERATOR: u32 = 1;
 pub(crate) const SYM_UNSCOPABLES: u32 = 2;
 pub(crate) const SYM_TO_PRIMITIVE: u32 = 3;
@@ -2970,6 +2974,19 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
 
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
+    // Cross-realm brand identity for the RegExp prototype accessors: each
+    // realm marks its `%RegExp.prototype%` with the realm-global on the unused
+    // `target` edge, so a getter invoked on another realm's prototype is a
+    // brand failure rather than a silent slot read
+    // (ECMA-262 §22.2.6.5/§22.2.6.13). `%Function.prototype%` carries the same
+    // mark because every callable inherits through it — the GetFunctionRealm
+    // fallback for a builtin that has no explicit realm capture.
+    mutate(scope, regexp_proto, |cell, token| {
+        cell.target = token.field(global);
+    })?;
+    mutate(scope, function_proto, |cell, token| {
+        cell.target = token.field(global);
+    })?;
     // Spec: ECMA-402 §8 — the `Intl` namespace and its service constructors.
     let intl = crate::intl::install(
         scope,
@@ -3269,7 +3286,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             )?;
         }
     }
-    Ok(Boot {
+    let boot = Boot {
         global: scope.root(global)?,
         lexical: scope.root(lexical)?,
         object_proto: scope.root(object_proto)?,
@@ -3320,7 +3337,90 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
-    })
+    };
+    // A realm's canonical intrinsic table: `$262.createRealm` eval and every
+    // realm-relative intrinsic lookup (GetFunctionRealm twins) read the same
+    // slots. The table hangs off the realm-global's `target` edge, which the
+    // global marks as itself through `realm`, so a marker can be validated
+    // without trusting an arbitrary `target` reference.
+    let handles = intrinsic_slot_handles(scope, &boot)?;
+    let slots = ordinary(scope)?;
+    for (index, handle) in handles.iter().enumerate() {
+        def_gc(
+            scope,
+            slots,
+            &index.to_string(),
+            *handle,
+            false,
+            false,
+            false,
+        )?;
+    }
+    mutate(scope, global, |cell, token| {
+        cell.target = token.field(slots);
+        cell.realm = token.field(global);
+    })?;
+    Ok(boot)
+}
+
+/// The realm's intrinsic slot order: the canonical list `$262.createRealm`'s
+/// eval entry reads to swap a child realm's intrinsics, followed by the typed
+/// array prototypes. Expansion must stay in lockstep with
+/// `Interp::realm_eval`'s field mapping.
+fn intrinsic_slot_handles<'gc>(
+    scope: &mut GcScope<'gc>,
+    boot: &Boot,
+) -> Result<Vec<Gc<'gc, JsCell>>, GcError> {
+    let roots = [
+        &boot.global,
+        &boot.lexical,
+        &boot.object_proto,
+        &boot.function_proto,
+        &boot.async_function_proto,
+        &boot.generator_proto,
+        &boot.iterator_helper_proto,
+        &boot.generator_function_proto,
+        &boot.generator_function_ctor,
+        &boot.iterator_proto,
+        &boot.async_generator_proto,
+        &boot.async_generator_function_proto,
+        &boot.async_generator_function_ctor,
+        &boot.async_function_ctor,
+        &boot.array_proto,
+        &boot.string_proto,
+        &boot.number_proto,
+        &boot.boolean_proto,
+        &boot.symbol_proto,
+        &boot.bigint_proto,
+        &boot.error_proto,
+        &boot.type_error_proto,
+        &boot.reference_error_proto,
+        &boot.syntax_error_proto,
+        &boot.range_error_proto,
+        &boot.eval_error_proto,
+        &boot.uri_error_proto,
+        &boot.regexp_proto,
+        &boot.iter_proto,
+        &boot.map_proto,
+        &boot.set_proto,
+        &boot.weak_map_proto,
+        &boot.weak_set_proto,
+        &boot.array_buffer_proto,
+        &boot.data_view_proto,
+        &boot.promise_proto,
+        &boot.date_proto,
+        &boot.promise_ctor,
+        &boot.aggregate_error_proto,
+        &boot.typed_array_proto,
+    ];
+    let mut handles = Vec::with_capacity(roots.len() + boot.typed_protos.len());
+    for root in roots {
+        handles.push(scope.handle_from_root::<JsCell>(root)?);
+    }
+    for typed in &boot.typed_protos {
+        handles.push(scope.handle_from_root::<JsCell>(typed)?);
+    }
+    Ok(handles)
 }
 
 /// `new Proxy(target, handler)` (ECMA-262 §28.2.1.1): both arguments must be

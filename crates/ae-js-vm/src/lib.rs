@@ -393,10 +393,11 @@ mod tests {
              Atomics.store(view, 0, 1);
              var timeout = Atomics.waitAsync(view, 0, 1, 0);
              var thrown = false;
-             try { Atomics.wait(view, 0, 1, 0); } catch (e) { thrown = e instanceof TypeError; }
-             [mismatch.async, mismatch.value, timeout.async, timeout.value, thrown].join(',')",
+             try { Atomics.wait(view, 0, 1, 10); } catch (e) { thrown = e instanceof TypeError; }
+             var zero = Atomics.wait(view, 0, 1, 0);
+             [mismatch.async, mismatch.value, timeout.async, timeout.value, thrown, zero].join(',')",
         )?;
-        assert_eq!(value, "false,not-equal,false,timed-out,true");
+        assert_eq!(value, "false,not-equal,false,timed-out,true,timed-out");
         Ok(())
     }
 

@@ -344,6 +344,18 @@ mod tests {
     }
 
     #[test]
+    fn string_wrapper_indexing_keeps_utf16_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var text = new String('a\\u{1F4A9}');
+             [text[1].charCodeAt(0), text[2].charCodeAt(0)].join(',')",
+        )?;
+        assert_eq!(value, "55357,56489");
+        Ok(())
+    }
+
+    #[test]
     fn json_stringify_escapes_lone_surrogates() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(&mut realm, r#"JSON.stringify("\uD834")"#)?;

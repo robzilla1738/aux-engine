@@ -1038,6 +1038,14 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = obj.cell {
             let kind = self.kind(cell)?;
             if kind == KIND_TYPED_ARRAY {
+                // LengthOfArrayLike is Get(O, "length"): an own data property
+                // created with defineProperty shadows the typed-array length
+                // accessor on the prototype.
+                if let Some(desc) = self.own_property(obj, &PKey::Str("length".to_owned()))?
+                    && !desc.accessor
+                {
+                    return self.to_number(desc.value);
+                }
                 return self.typed_array_length_value(cell);
             }
             if kind == KIND_ARRAY {
@@ -1356,7 +1364,10 @@ impl<'gc> Interp<'gc> {
         }
 
         if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            let (text, stored_units) = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                (object.text.clone(), object.code_units.clone())
+            };
             if is_length(key) {
                 return Ok(Some(OwnProperty {
                     value: Val::number(string_length(&text)),
@@ -1368,9 +1379,18 @@ impl<'gc> Interp<'gc> {
                     accessor: false,
                 }));
             }
-            if let Some(ch) = index_char(&text, key) {
+            // A string index reads one UTF-16 code unit; a surrogate pair
+            // therefore surfaces as two lone-surrogate strings.
+            let units: Vec<u16> = if stored_units.is_empty() {
+                text.encode_utf16().collect()
+            } else {
+                stored_units
+            };
+            if let PKey::Index(index) = key
+                && let Some(unit) = units.get(value::u32_as_usize(*index)).copied()
+            {
                 return Ok(Some(OwnProperty {
-                    value: self.new_string(&ch)?,
+                    value: self.new_string_units(&[unit])?,
                     getter: None,
                     setter: None,
                     writable: false,
@@ -9825,12 +9845,22 @@ impl<'gc> Interp<'gc> {
             }
         }
         if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            let (text, stored_units) = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                (object.text.clone(), object.code_units.clone())
+            };
             if is_length(key) {
                 return Ok(Some(Val::number(string_length(&text))));
             }
-            if let Some(ch) = index_char(&text, key) {
-                return Ok(Some(self.new_string(&ch)?));
+            let units: Vec<u16> = if stored_units.is_empty() {
+                text.encode_utf16().collect()
+            } else {
+                stored_units
+            };
+            if let PKey::Index(index) = key
+                && let Some(unit) = units.get(value::u32_as_usize(*index)).copied()
+            {
+                return Ok(Some(self.new_string_units(&[unit])?));
             }
         }
         if let Some(view) = self.prop_at(cell, key)? {

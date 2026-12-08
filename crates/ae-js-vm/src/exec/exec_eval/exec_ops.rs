@@ -129,8 +129,17 @@ enum Invoke<'gc> {
 /// break lands at or past `end_pc`. `for (using …) break` has that same
 /// depth but lands before `TryEnd`, and that `TryEnd` is what enters the
 /// dispose finally.
-fn unwind_exits_try(env_len: usize, end_pc: u32, target: usize, pc: u32) -> bool {
-    env_len > target || (env_len == target && pc >= end_pc)
+///
+/// A `while`, `for-in`, or `for-of` body block that declares no lexical
+/// binding runs in the enclosing environment, so a `try` written directly in
+/// such a body records the very depth its loop's `continue` unwinds to. The
+/// only remaining evidence that the jump left the region is where it lands:
+/// those loop heads sit *before* the `try` instruction, so a destination at
+/// or before `start_pc` is always outside the region. In-region jumps — a
+/// nested loop's own `continue`, a labelled `break` within the region — land
+/// strictly inside `(start_pc, end_pc)`.
+fn unwind_exits_try(start_pc: u32, env_len: usize, end_pc: u32, target: usize, pc: u32) -> bool {
+    env_len > target || (env_len == target && (pc >= end_pc || pc <= start_pc))
 }
 
 /// The four Unicode normalization forms of UAX #15.
@@ -4505,17 +4514,17 @@ impl<'gc> Interp<'gc> {
         end_pc: u32,
     ) -> Result<(), Fail<'gc>> {
         let env_len = self.envs.len();
-        self.frames
-            .last_mut()
-            .ok_or_else(|| host("no frame"))?
-            .tries
-            .push(TryRec {
-                catch_pc,
-                finally_pc,
-                end_pc,
-                env_len,
-                phase: Phase::Trying,
-            });
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        // `fetch` already advanced the pc past this instruction.
+        let start_pc = u32::try_from(frame.pc.saturating_sub(1)).unwrap_or(u32::MAX);
+        frame.tries.push(TryRec {
+            start_pc,
+            catch_pc,
+            finally_pc,
+            end_pc,
+            env_len,
+            phase: Phase::Trying,
+        });
         Ok(())
     }
 
@@ -4575,11 +4584,9 @@ impl<'gc> Interp<'gc> {
         // restore past the live stack.
         {
             let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
-            while frame
-                .tries
-                .last()
-                .is_some_and(|rec| unwind_exits_try(rec.env_len, rec.end_pc, target, pc))
-            {
+            while frame.tries.last().is_some_and(|rec| {
+                unwind_exits_try(rec.start_pc, rec.env_len, rec.end_pc, target, pc)
+            }) {
                 frame.tries.pop();
             }
         }
@@ -12558,7 +12565,7 @@ impl<'gc> Interp<'gc> {
             let info = self.try_info(index)?;
             if info.finally_pc != ABSENT
                 && info.phase != Phase::InFinally
-                && unwind_exits_try(info.env_len, info.end_pc, target, pc)
+                && unwind_exits_try(info.start_pc, info.env_len, info.end_pc, target, pc)
             {
                 return Ok(Some(index));
             }

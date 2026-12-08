@@ -2167,6 +2167,7 @@ impl<'gc> Interp<'gc> {
         let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
         let rec = frame.tries.get(index).ok_or_else(|| host("bad try"))?;
         Ok(TryView {
+            start_pc: rec.start_pc,
             catch_pc: rec.catch_pc,
             finally_pc: rec.finally_pc,
             end_pc: rec.end_pc,

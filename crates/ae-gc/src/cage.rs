@@ -8,7 +8,7 @@
 //! type-identity checks). Outside this module, `rooting.rs` and `weak.rs` hold
 //! only the `unsafe trait Trace` proof boundary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
@@ -340,10 +340,63 @@ impl fmt::Debug for CageMapping {
 /// reservation. Chunk commits use `mprotect(PROT_READ | PROT_WRITE)` and empty block
 /// reclamation returns physical pages to the OS via `madvise(MADV_FREE | MADV_DONTNEED)`
 /// followed by `mprotect(PROT_NONE)`.
+/// Committed-chunk bitmap for the cage.
+///
+/// [`HeapCage::is_range_committed`] is the innermost check of every cage
+/// access — several per property operation — so membership must be one bit
+/// test rather than a tree walk: a 32 GiB cage has a million possible chunks,
+/// which is a 128 KiB bitmap, and the page holding the tested bit is almost
+/// always the one already in cache.
+#[derive(Debug, Default)]
+struct ChunkBitmap {
+    words: Vec<u64>,
+    count: usize,
+}
+
+impl ChunkBitmap {
+    fn contains(&self, chunk: u32) -> bool {
+        let word = chunk as usize / u64::BITS as usize;
+        let bit = chunk % u64::BITS;
+        self.words
+            .get(word)
+            .is_some_and(|bits| bits & (1 << bit) != 0)
+    }
+
+    /// Sets the bit for `chunk`, extending the bitmap only when the chunk is
+    /// beyond every chunk touched so far.
+    fn insert(&mut self, chunk: u32) {
+        let word = chunk as usize / u64::BITS as usize;
+        let bit = chunk % u64::BITS;
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
+        }
+        let bits = &mut self.words[word];
+        if *bits & (1 << bit) == 0 {
+            *bits |= 1 << bit;
+            self.count += 1;
+        }
+    }
+
+    fn remove(&mut self, chunk: u32) {
+        let word = chunk as usize / u64::BITS as usize;
+        let bit = chunk % u64::BITS;
+        if let Some(bits) = self.words.get_mut(word)
+            && *bits & (1 << bit) != 0
+        {
+            *bits &= !(1 << bit);
+            self.count -= 1;
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.count
+    }
+}
+
 #[derive(Debug)]
 pub struct HeapCage {
     mapping: Arc<CageMapping>,
-    committed_chunks: BTreeSet<u32>,
+    committed_chunks: ChunkBitmap,
     reservations: BTreeMap<usize, CageRegionReservation>,
     pages_released_bytes: u64,
 }
@@ -387,7 +440,7 @@ impl HeapCage {
         );
         Ok(Self {
             mapping,
-            committed_chunks: BTreeSet::new(),
+            committed_chunks: ChunkBitmap::default(),
             reservations,
             pages_released_bytes: 0,
         })
@@ -407,19 +460,34 @@ impl HeapCage {
     /// Total bytes currently committed (`PROT_READ | PROT_WRITE`).
     #[must_use]
     pub fn committed_bytes(&self) -> usize {
-        self.committed_chunks.len() * CAGE_CHUNK_SIZE
+        self.committed_chunks.count() * CAGE_CHUNK_SIZE
     }
 
     /// Number of currently committed 32 KiB chunks.
     #[must_use]
     pub fn committed_chunk_count(&self) -> usize {
-        self.committed_chunks.len()
+        self.committed_chunks.count()
     }
 
     /// Cumulative physical bytes advised back to the OS via `madvise`.
     #[must_use]
     pub const fn pages_released_bytes(&self) -> u64 {
         self.pages_released_bytes
+    }
+
+    /// Reports whether `chunk` is committed.
+    fn chunk_is_committed(&self, chunk: u32) -> bool {
+        self.committed_chunks.contains(chunk)
+    }
+
+    /// Marks `chunk` committed.
+    fn commit_chunk(&mut self, chunk: u32) {
+        self.committed_chunks.insert(chunk);
+    }
+
+    /// Marks `chunk` uncommitted.
+    fn decommit_chunk(&mut self, chunk: u32) {
+        self.committed_chunks.remove(chunk);
     }
 
     /// Returns `true` if every 32 KiB chunk overlapping `[offset, offset + len)` is committed.
@@ -436,7 +504,7 @@ impl HeapCage {
         }
         if len == 0 {
             let chunk = offset / CAGE_CHUNK_SIZE;
-            return u32::try_from(chunk).is_ok_and(|id| self.committed_chunks.contains(&id));
+            return u32::try_from(chunk).is_ok_and(|id| self.chunk_is_committed(id));
         }
         let first_chunk = offset / CAGE_CHUNK_SIZE;
         let last_chunk = (end - 1) / CAGE_CHUNK_SIZE;
@@ -444,7 +512,7 @@ impl HeapCage {
             let Ok(chunk_id) = u32::try_from(chunk) else {
                 return false;
             };
-            if !self.committed_chunks.contains(&chunk_id) {
+            if !self.chunk_is_committed(chunk_id) {
                 return false;
             }
         }
@@ -716,13 +784,13 @@ impl HeapCage {
                 len,
                 limit: self.mapping.reserved_len(),
             })?;
-            if self.committed_chunks.contains(&chunk_id) {
+            if self.chunk_is_committed(chunk_id) {
                 continue;
             }
             let chunk_offset = chunk * CAGE_CHUNK_SIZE;
             let chunk_ptr = self.mapping.ptr_at(chunk_offset, CAGE_CHUNK_SIZE)?;
             protect_raw(chunk_ptr, CAGE_CHUNK_SIZE, PROT_READ | PROT_WRITE)?;
-            self.committed_chunks.insert(chunk_id);
+            self.commit_chunk(chunk_id);
         }
         Ok(())
     }
@@ -779,14 +847,14 @@ impl HeapCage {
                 len,
                 limit: self.mapping.reserved_len(),
             })?;
-            if !self.committed_chunks.contains(&chunk_id) {
+            if !self.chunk_is_committed(chunk_id) {
                 continue;
             }
             let chunk_offset = chunk * CAGE_CHUNK_SIZE;
             let chunk_ptr = self.mapping.ptr_at(chunk_offset, CAGE_CHUNK_SIZE)?;
             advise_free_raw(chunk_ptr, CAGE_CHUNK_SIZE)?;
             protect_raw(chunk_ptr, CAGE_CHUNK_SIZE, PROT_NONE)?;
-            self.committed_chunks.remove(&chunk_id);
+            self.decommit_chunk(chunk_id);
             self.pages_released_bytes = self
                 .pages_released_bytes
                 .saturating_add(CAGE_CHUNK_SIZE as u64);

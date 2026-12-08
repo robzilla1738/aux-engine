@@ -11914,7 +11914,11 @@ impl<'gc> Interp<'gc> {
                 && value::tag_of(snap.this_val.bits) == Some(TAG_UNINIT);
             (snap.this_val, snap.target_val, uninit)
         } else {
-            (self.coerce_this(this, snap.strict)?, Val::undef(), false)
+            (
+                self.coerce_this_for_callee(callee, this, snap.strict)?,
+                Val::undef(),
+                false,
+            )
         };
         self.push_frame(
             snap.func_id,
@@ -12070,6 +12074,37 @@ impl<'gc> Interp<'gc> {
                 self.run_until(depth)?;
                 Ok(self.returned.take().unwrap_or_else(Val::undef))
             }
+        }
+    }
+
+    /// `OrdinaryCallBindThis` (ECMA-262 §9.2.1.2) for a function whose realm
+    /// may differ from the caller's: a non-strict call binds the callee
+    /// realm's global for a nullish `this` (step 6.a.i) and boxes primitives
+    /// with the callee realm's wrapper prototypes (step 7's ToObject).
+    fn coerce_this_for_callee(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        strict: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if strict || self.is_object(this)? {
+            return Ok(this);
+        }
+        let Some(cell) = callee.cell else {
+            return self.coerce_this(this, strict);
+        };
+        let Some(global) = self.realm_global_of(cell)? else {
+            return self.coerce_this(this, strict);
+        };
+        if global == self.global {
+            return self.coerce_this(this, strict);
+        }
+        if self.is_nullish(this) {
+            return Ok(Val::from_cell(global));
+        }
+        match self.realm_slots_of(cell)? {
+            Some(slots) => self.with_realm_slots(slots, |vm| vm.to_object(this)),
+            None => self.coerce_this(this, strict),
         }
     }
 

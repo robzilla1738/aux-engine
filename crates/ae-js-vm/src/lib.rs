@@ -4604,6 +4604,25 @@ mod language_edge_tests {
     }
 
     #[test]
+    fn cross_realm_call_binds_this_in_the_callee_realm() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        // OrdinaryCallBindThis: a non-strict cross-realm function binds the
+        // callee realm's global for a nullish `this` and boxes primitives with
+        // the callee realm's wrapper prototypes.
+        let value = realm
+            .eval(
+                "var other = $262.createRealm().global;
+                 var fn = new other.Function('return this;');
+                 var boxed = fn.call(true);
+                 [fn() === other, fn.call(null) === other, boxed instanceof other.Boolean,
+                  boxed.constructor === other.Boolean].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
     fn cross_realm_bigint_wrapper_serializes_through_its_own_realm() -> Result<(), VmError> {
         let mut realm = cross_realm()?;
         let value = realm

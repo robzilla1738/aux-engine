@@ -75,6 +75,10 @@ pub enum FragmentKind {
     TableRow,
     /// A table cell.
     TableCell,
+    /// A `MathML` layout box (`display: math`).
+    Math,
+    /// A fraction bar or radical rule inside a `MathML` box.
+    MathRule,
 }
 
 /// One box, line, or text run. Children are in the same coordinate space.

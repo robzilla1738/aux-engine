@@ -168,6 +168,8 @@ pub(crate) fn layout_block(
         Display::Flex => crate::flex::layout(element, &env, &mut state)?,
         Display::Grid => crate::grid::layout(element, &env, &mut state)?,
         Display::Table => crate::table::layout(element, &env, &mut state)?,
+        // Spec: MathML Core §2.2 and §3. The math row is the block's content.
+        Display::BlockMath => crate::math::layout_block(element, &env, &mut state)?,
         Display::Block
         | Display::FlowRoot
         | Display::InlineBlock
@@ -181,9 +183,10 @@ pub(crate) fn layout_block(
         | Display::RubyTextContainer => {
             layout_block_container(element, &env, flow_exclusions, &mut state)?;
         }
-        Display::None
-        | Display::Inline
-        | Display::TableRow
+        Display::None | Display::Inline | Display::Math => {
+            return Err(LayoutError::unsupported("display", "inline"));
+        }
+        Display::TableRow
         | Display::TableRowGroup
         | Display::TableHeaderGroup
         | Display::TableFooterGroup
@@ -721,6 +724,7 @@ fn place_anonymous_table_run(
     }
     let table_style = anonymous_table_style(element.style);
     let table = ElementNode {
+        name: "",
         style: &table_style,
         children: run
             .nodes
@@ -763,6 +767,7 @@ fn classify<'a>(
                 | Display::Flex
                 | Display::Grid
                 | Display::Table
+                | Display::BlockMath
                 | Display::TableRow
                 | Display::TableRowGroup
                 | Display::TableHeaderGroup
@@ -776,6 +781,7 @@ fn classify<'a>(
                 | Display::InlineFlex
                 | Display::InlineGrid
                 | Display::InlineTable
+                | Display::Math
                 | Display::Ruby
                 | Display::RubyBase
                 | Display::RubyText
@@ -1054,6 +1060,7 @@ fn flush_run(
     let (children, origins) = anonymous_run_children(element, &items);
     let anon_style = anonymous_style(element.style);
     let anon = ElementNode {
+        name: "",
         style: &anon_style,
         children,
     };
@@ -1749,7 +1756,9 @@ fn laid_out_as_box(parent: Display, used: &UsedStyle) -> bool {
         | Display::RubyBase
         | Display::RubyText
         | Display::RubyBaseContainer
-        | Display::RubyTextContainer => is_block_level(used.display),
+        | Display::RubyTextContainer
+        | Display::Math
+        | Display::BlockMath => is_block_level(used.display),
     }
 }
 
@@ -2079,7 +2088,9 @@ fn absolute_block_content(
         | Display::RubyBase
         | Display::RubyText
         | Display::RubyBaseContainer
-        | Display::RubyTextContainer => Ok(None),
+        | Display::RubyTextContainer
+        | Display::Math
+        | Display::BlockMath => Ok(None),
     }
 }
 
@@ -2318,7 +2329,9 @@ fn fragment_kind(style: &UsedStyle, role: Role) -> FragmentKind {
         | Display::RubyBase
         | Display::RubyText
         | Display::RubyBaseContainer
-        | Display::RubyTextContainer => match role {
+        | Display::RubyTextContainer
+        | Display::Math
+        | Display::BlockMath => match role {
             Role::Anonymous => FragmentKind::AnonymousBlock,
             Role::Float => FragmentKind::Float {
                 side: style

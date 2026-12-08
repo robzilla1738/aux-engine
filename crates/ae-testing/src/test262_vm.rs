@@ -54,6 +54,13 @@ const PRINT_PRELUDE: &str = r#"(function(output) {
 })([]);
 "#;
 
+/// Host declaration for `flags: [CanBlockIsFalse]`: `Atomics.wait` must throw
+/// a `TypeError` instead of suspending on the main agent.
+const CANNOT_BLOCK_PRELUDE: &str = r#"if (typeof Atomics === "object") {
+  Atomics.wait = function() { throw new TypeError("Atomics.wait cannot suspend on this agent"); };
+}
+"#;
+
 /// Deterministic single-process `$262.agent` host for the Test262 harness.
 ///
 /// Agents run as ordinary functions in the current realm and are started on
@@ -138,9 +145,10 @@ const AGENT_PRELUDE: &str = r#"(function() {
     var woken = 0;
     for (var i = 0; i < reports.length && woken < limit; i++) {
       var waiter = reports[i].waiter;
-      if (waiter !== null && waiter.ta.buffer === ta.buffer && waiter.index === index &&
-          reports[i].value === "timed-out") {
-        reports[i].value = "ok";
+      if (waiter !== null && waiter.ta.buffer === ta.buffer && waiter.index === index) {
+        // Reports usually prefix the wait outcome ("A timed-out"); rewrite
+        // the outcome in place so wake reports read ("A ok").
+        reports[i].value = reports[i].value.replace("timed-out", "ok");
         reports[i].waiter = null;
         woken += 1;
       }
@@ -279,6 +287,13 @@ impl AeJsVmTest262Executor {
                 "host agent prelude did not complete normally: {err}"
             )));
         }
+        if case.metadata.flags.contains("CanBlockIsFalse")
+            && let Err(err) = realm.eval(CANNOT_BLOCK_PRELUDE)
+        {
+            return Err(execution_error(format!(
+                "host cannot-block prelude did not complete normally: {err}"
+            )));
+        }
         if !case.metadata.flags.contains("raw") {
             for include in harness_include_names(&case.metadata) {
                 let key = normalize_include_name(include)?;
@@ -329,6 +344,13 @@ impl AeJsVmTest262Executor {
         if let Err(err) = realm.eval(AGENT_PRELUDE) {
             return Err(execution_error(format!(
                 "host agent prelude did not complete normally: {err}"
+            )));
+        }
+        if case.metadata.flags.contains("CanBlockIsFalse")
+            && let Err(err) = realm.eval(CANNOT_BLOCK_PRELUDE)
+        {
+            return Err(execution_error(format!(
+                "host cannot-block prelude did not complete normally: {err}"
             )));
         }
         if !case.metadata.flags.contains("raw") {

@@ -3025,6 +3025,13 @@ impl<'gc> Interp<'gc> {
         }
         let view = self.typed_view(cell)?;
         self.require_attached(view.buffer)?;
+        if waitable
+            && self.cell_kind(Val::from_cell(view.buffer))? != Some(KIND_SHARED_ARRAY_BUFFER)
+        {
+            // ValidateSharedIntegerTypedArray rejects a non-shared buffer
+            // before index or value coercion (the poisoned-value tests).
+            return Err(self.type_error("Atomics.wait requires a shared buffer"));
+        }
         // Spec: ECMA-262 §25.4.3.1 — the length snapshot precedes index
         // coercion, so a grow inside valueOf cannot rescue the access.
         let len = self.exposed_count(&view)?;
@@ -3074,7 +3081,10 @@ impl<'gc> Interp<'gc> {
             let shown = self.new_bigint(bigint);
             Ok((bits, shown))
         } else {
-            let number = self.to_number(value)?;
+            // ToIntegerOrInfinity: the returned value is the converted
+            // integer, so store(3.14) answers 3 and store(-0) answers +0.
+            let number = self.to_integer(value)?;
+            let number = if number == 0.0 { 0.0 } else { number };
             Ok((buffer::bits_from_number(kind, number), Val::number(number)))
         }
     }

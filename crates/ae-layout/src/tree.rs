@@ -27,6 +27,9 @@ pub struct LaidQueryContainer {
 /// One element and the computed style the formatters read.
 #[derive(Debug, Clone)]
 pub struct ElementNode<'a> {
+    /// Element local name, lowercase for HTML and `MathML`. Empty when the caller
+    /// has no name (for example an anonymous box).
+    pub name: &'a str,
     /// Computed style. Layout does not invent a parallel property bag.
     pub style: &'a ComputedStyle,
     /// Child nodes in source order.

@@ -57,6 +57,14 @@ rt { display: ruby-text; font-size: 50%; }
 rtc { display: ruby-text-container; }
 rp { display: none; }
 
+/* MathML Core §2.2: display types. `math` is a block-level math container and
+   every other MathML element is an inline-level math container. Token elements
+   stay inline math; `mi` is italic per the MathML user-agent defaults. */
+math { display: block math; }
+mrow, mi, mn, mo, mtext, ms, msup, msub, msubsup, mfrac, msqrt, mroot, mspace,
+mphantom, merror, mtable, mtr, mtd { display: math; }
+mi { font-style: italic; }
+
 /* WHATWG HTML §15.3.5: lists */
 ul, menu, dir { display: block; list-style-type: disc; margin-block: 1em; padding-inline-start: 40px; }
 ol { display: block; list-style-type: decimal; margin-block: 1em; padding-inline-start: 40px; }
@@ -112,5 +120,21 @@ mod tests {
                 .iter()
                 .any(|rule| rule.selector_text.contains("body"))
         );
+    }
+
+    #[test]
+    fn ua_sheet_declares_mathml_containers() {
+        // Spec: MathML Core §2.2. `math` is block-level; token and layout
+        // elements share the inline-level internal `math` display type.
+        let sheet = ua_stylesheet();
+        for element in ["math", "mrow", "mi", "mfrac", "mtable"] {
+            assert!(
+                sheet.style_rules.iter().any(|rule| rule
+                    .selector_text
+                    .split(',')
+                    .any(|part| part.trim() == element)),
+                "missing UA rule for {element}"
+            );
+        }
     }
 }

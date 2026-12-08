@@ -175,6 +175,9 @@ const DISPLAY_KEYWORDS: &[&str] = &[
     "ruby-text",
     "ruby-base-container",
     "ruby-text-container",
+    // Spec: MathML Core §2.2 — the internal `math` display type. `block math`
+    // and `inline math` are accepted as two-keyword combinations.
+    "math",
 ];
 
 const BORDER_STYLE_KEYWORDS: &[&str] = &[
@@ -958,7 +961,9 @@ fn validate_display(values: &[ComponentValue]) -> bool {
             for ident in &refs {
                 match *ident {
                     "block" | "inline" | "run-in" => outside += 1,
-                    "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" => inside += 1,
+                    "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math" => {
+                        inside += 1;
+                    }
                     "list-item" => list_item += 1,
                     _ => return false,
                 }
@@ -1389,6 +1394,10 @@ mod tests {
     fn keyword_properties_enforce_keyword_sets() {
         assert!(valid("display", "grid"));
         assert!(valid("display", "inline-block"));
+        assert!(valid("display", "math"));
+        assert!(valid("display", "block math"));
+        assert!(valid("display", "inline math"));
+        assert!(!valid("display", "block inline"));
         assert!(!valid("display", "not-a-display"));
         assert!(valid("position", "absolute"));
         assert!(!valid("border-top-style", "rotating"));

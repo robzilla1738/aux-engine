@@ -86,6 +86,10 @@ pub(crate) enum Display {
     RubyText,
     RubyBaseContainer,
     RubyTextContainer,
+    /// An inline-level `MathML` container (`display: math`). Atomic on a line.
+    Math,
+    /// A block-level `MathML` container (`display: block math` / `inline math` blockified).
+    BlockMath,
 }
 
 /// `container-type` values that establish a size query container.
@@ -373,6 +377,9 @@ pub(crate) fn blockify(display: Display, role: Role) -> Display {
         Display::InlineFlex => Display::Flex,
         Display::InlineGrid => Display::Grid,
         Display::InlineTable => Display::Table,
+        // Spec: MathML Core §2.2 — an inline-level math container blockifies to
+        // `block math` in every block-level role.
+        Display::Math => Display::BlockMath,
         Display::Inline
         | Display::InlineBlock
         | Display::TableRow
@@ -408,13 +415,18 @@ pub(crate) fn is_block_level(display: Display) -> bool {
             | Display::TableCaption
             | Display::TableColumn
             | Display::TableColumnGroup
+            | Display::BlockMath
     )
 }
 
 pub(crate) fn is_atomic_inline(display: Display) -> bool {
     matches!(
         display,
-        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        Display::InlineBlock
+            | Display::InlineFlex
+            | Display::InlineGrid
+            | Display::InlineTable
+            | Display::Math
     )
 }
 
@@ -795,6 +807,9 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
             "ruby-text",
             "ruby-base-container",
             "ruby-text-container",
+            "math",
+            "block math",
+            "inline math",
         ],
     )?;
     Ok(match value.as_str() {
@@ -821,6 +836,8 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
         "ruby-text" => Display::RubyText,
         "ruby-base-container" => Display::RubyBaseContainer,
         "ruby-text-container" => Display::RubyTextContainer,
+        "math" | "inline math" => Display::Math,
+        "block math" => Display::BlockMath,
         _ => Display::Inline,
     })
 }

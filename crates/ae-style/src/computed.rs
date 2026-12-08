@@ -582,6 +582,14 @@ fn substitute_fallback(
 #[must_use]
 pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     let trimmed = trim_whitespace_slice(values);
+    // Spec: CSS Display 3 §2 and MathML Core §2.2. Multi-keyword display values
+    // (`block math`, `inline flow-root`) compute to one canonical keyword string
+    // so the cascade stores a single comparable value.
+    if name.eq_ignore_ascii_case("display")
+        && let Some(keyword) = display_keyword(trimmed)
+    {
+        return PropertyValue::Keyword(keyword);
+    }
     if trimmed.len() == 1 {
         match &trimmed[0] {
             ComponentValue::PreservedToken(Token::Ident(ident)) => {
@@ -618,6 +626,27 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
         return PropertyValue::LengthPercentage(lp);
     }
     PropertyValue::Tokens(trimmed.to_vec())
+}
+
+/// Canonical keyword form of a `display` value made only of idents.
+///
+/// Spec: CSS Display 3 §2 and `MathML` Core §2.2. Returns `None` for a value that
+/// contains a non-ident token, leaving the typed-value path to handle it.
+fn display_keyword(values: &[ComponentValue]) -> Option<String> {
+    let mut keyword = String::new();
+    for value in values {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                if !keyword.is_empty() {
+                    keyword.push(' ');
+                }
+                keyword.push_str(&ident.to_ascii_lowercase());
+            }
+            _ => return None,
+        }
+    }
+    (!keyword.is_empty()).then_some(keyword)
 }
 
 fn is_color_property(name: &str) -> bool {
@@ -781,5 +810,12 @@ mod tests {
         assert!(matches!(len, PropertyValue::LengthPercentage(_)));
         let kw = compute_value("display", &parse_component_values_str("GRID"));
         assert_eq!(kw, PropertyValue::Keyword("grid".to_owned()));
+        let math = compute_value("display", &parse_component_values_str("block math"));
+        assert_eq!(math, PropertyValue::Keyword("block math".to_owned()));
+        let inline_math = compute_value("display", &parse_component_values_str("INLINE MATH"));
+        assert_eq!(
+            inline_math,
+            PropertyValue::Keyword("inline math".to_owned())
+        );
     }
 }

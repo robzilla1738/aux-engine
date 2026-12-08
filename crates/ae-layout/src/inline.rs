@@ -975,6 +975,23 @@ fn layout_atomic(
     inherited: Inherited,
     ctx: &LineContext<'_>,
 ) -> Result<AtomicBox, LayoutError> {
+    let used = resolve(element.style, &inherited)?;
+    // Spec: MathML Core §2.2 and §3. A `display: math` box is one unbreakable
+    // inline whose baseline is the math container baseline.
+    if used.display == Display::Math {
+        let math = crate::math::layout_inline(element, ctx.fonts, &inherited)?;
+        let baseline = math.ascent();
+        let below = math.descent();
+        let margin_width = math.width();
+        return Ok(AtomicBox {
+            fragment: math.into_fragment(FragmentKind::Math),
+            margin_width,
+            margin_left: 0.0,
+            above: baseline,
+            below,
+            baseline,
+        });
+    }
     let constraint = ConstraintSpace {
         available_inline: ctx.content_width,
         available_block: None,
@@ -989,7 +1006,6 @@ fn layout_atomic(
     let block_ctx = BlockContext::new(ctx.fonts, &constraint, Role::Atomic, None, inherited);
     let mut exclusions = ExclusionSpace::new();
     let laid = layout_block(element, &block_ctx, &mut exclusions)?;
-    let used = resolve(element.style, &inherited)?;
     let basis = ctx.content_width;
     let margin_top =
         margin_px(&used.margin.top, used.font_size, used.root_font_size, basis).unwrap_or(0.0);

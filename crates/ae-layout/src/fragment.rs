@@ -88,6 +88,34 @@ pub struct Fragment {
     pub children: Vec<Fragment>,
     /// Glyphs for [`FragmentKind::Text`]. Empty otherwise.
     pub glyphs: Vec<PositionedGlyph>,
+    /// Resolved sticky insets, when this box is `position: sticky`.
+    pub(crate) sticky: Option<StickyInsets>,
+    /// Border widths. The padding edge is the border box inset by these.
+    pub(crate) border: SideEdges,
+    /// `overflow` other than `visible` on a non-root box. It is the sticky scrollport.
+    pub(crate) scrollport: bool,
+}
+
+/// Physical border widths. Zero is the initial value.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct SideEdges {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+/// Sticky insets and margins, in CSS pixels. `None` is `auto`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StickyInsets {
+    pub top: Option<f64>,
+    pub right: Option<f64>,
+    pub bottom: Option<f64>,
+    pub left: Option<f64>,
+    pub margin_top: f64,
+    pub margin_right: f64,
+    pub margin_bottom: f64,
+    pub margin_left: f64,
 }
 
 impl Fragment {
@@ -97,6 +125,9 @@ impl Fragment {
             rect,
             children: Vec::new(),
             glyphs: Vec::new(),
+            sticky: None,
+            border: SideEdges::default(),
+            scrollport: false,
         }
     }
 }

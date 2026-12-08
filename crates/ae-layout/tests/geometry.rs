@@ -1516,7 +1516,7 @@ fn relative_shift_keeps_static_flow_position() -> Result<(), String> {
 }
 
 #[test]
-fn sticky_position_is_unsupported() -> Result<(), String> {
+fn sticky_inline_is_unsupported() -> Result<(), String> {
     let root_style = styles(&[("display", "block")]);
     let child_style = styles(&[("position", "sticky"), ("top", "0px"), ("left", "0px")]);
     let root = element(
@@ -1528,6 +1528,171 @@ fn sticky_position_is_unsupported() -> Result<(), String> {
         "position",
         "sticky",
     )
+}
+
+fn scrolled(width: f64, height: f64, scroll_block: f64, scroll_inline: f64) -> ConstraintSpace {
+    ConstraintSpace {
+        available_inline: width,
+        available_block: Some(height),
+        percentage_inline_basis: width,
+        percentage_block_basis: Some(height),
+        bfc_inline_offset: 0.0,
+        bfc_block_offset: 0.0,
+        fragmentainer_block_size: None,
+        scroll_inline,
+        scroll_block,
+    }
+}
+
+#[test]
+fn sticky_stays_until_scroll_and_then_clamps_to_the_containing_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let before = styles(&[("display", "block"), ("height", "80px")]);
+    let sticky = styles(&[
+        ("display", "block"),
+        ("position", "sticky"),
+        ("top", "0px"),
+        ("height", "20px"),
+        ("width", "40px"),
+    ]);
+    let after = styles(&[("display", "block"), ("height", "400px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&before, Vec::new())),
+            Node::Element(element(&sticky, Vec::new())),
+            Node::Element(element(&after, Vec::new())),
+        ],
+    );
+    let fonts = fonts()?;
+    let at_rest =
+        layout(&root, &fonts, &scrolled(200.0, 100.0, 0.0, 0.0)).map_err(|err| err.to_string())?;
+    near("rest height", at_rest.fragment_tree.root.rect.height, 500.0)?;
+    let rested = find_box(&at_rest.fragment_tree.root, 40.0, 20.0)?;
+    near("rest y", rested.rect.y, 80.0)?;
+    let stuck = layout(&root, &fonts, &scrolled(200.0, 100.0, 100.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let moved = find_box(&stuck.fragment_tree.root, 40.0, 20.0)?;
+    near("stuck y", moved.rect.y, 100.0)?;
+    near("flow y", stuck.fragment_tree.root.children[2].rect.y, 100.0)?;
+    let clamped = layout(&root, &fonts, &scrolled(200.0, 100.0, 1000.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let limited = find_box(&clamped.fragment_tree.root, 40.0, 20.0)?;
+    near("clamped y", limited.rect.y, 480.0)?;
+    Ok(())
+}
+
+#[test]
+fn sticky_top_inset_offsets_the_scrollport_edge() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let before = styles(&[("display", "block"), ("height", "80px")]);
+    let sticky = styles(&[
+        ("display", "block"),
+        ("position", "sticky"),
+        ("top", "10px"),
+        ("height", "20px"),
+        ("width", "30px"),
+    ]);
+    let after = styles(&[("display", "block"), ("height", "400px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&before, Vec::new())),
+            Node::Element(element(&sticky, Vec::new())),
+            Node::Element(element(&after, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &scrolled(200.0, 100.0, 100.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let stuck = find_box(&laid.fragment_tree.root, 30.0, 20.0)?;
+    near("stuck y", stuck.rect.y, 110.0)?;
+    Ok(())
+}
+
+#[test]
+fn sticky_left_follows_inline_scroll() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "80px")]);
+    let sticky = styles(&[
+        ("display", "block"),
+        ("position", "sticky"),
+        ("left", "0px"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&sticky, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &scrolled(200.0, 100.0, 0.0, 30.0))
+        .map_err(|err| err.to_string())?;
+    let stuck = find_box(&laid.fragment_tree.root, 40.0, 20.0)?;
+    near("stuck x", stuck.rect.x, 30.0)?;
+    near("stuck y", stuck.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn sticky_bottom_pulls_a_box_below_the_viewport() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let before = styles(&[("display", "block"), ("height", "200px")]);
+    let sticky = styles(&[
+        ("display", "block"),
+        ("position", "sticky"),
+        ("bottom", "10px"),
+        ("height", "20px"),
+        ("width", "25px"),
+    ]);
+    let after = styles(&[("display", "block"), ("height", "100px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&before, Vec::new())),
+            Node::Element(element(&sticky, Vec::new())),
+            Node::Element(element(&after, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &scrolled(200.0, 100.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let stuck = find_box(&laid.fragment_tree.root, 25.0, 20.0)?;
+    near("stuck y", stuck.rect.y, 70.0)?;
+    Ok(())
+}
+
+#[test]
+fn nested_scrollport_keeps_sticky_off_the_viewport_scroll() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let scroller = styles(&[
+        ("display", "block"),
+        ("overflow-x", "hidden"),
+        ("overflow-y", "hidden"),
+        ("height", "200px"),
+        ("width", "180px"),
+    ]);
+    let before = styles(&[("display", "block"), ("height", "40px")]);
+    let sticky = styles(&[
+        ("display", "block"),
+        ("position", "sticky"),
+        ("top", "0px"),
+        ("height", "20px"),
+        ("width", "30px"),
+    ]);
+    let after = styles(&[("display", "block"), ("height", "300px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(
+            &scroller,
+            vec![
+                Node::Element(element(&before, Vec::new())),
+                Node::Element(element(&sticky, Vec::new())),
+                Node::Element(element(&after, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &scrolled(200.0, 100.0, 100.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let stuck = find_box(&laid.fragment_tree.root, 30.0, 20.0)?;
+    near("static y", stuck.rect.y, 40.0)?;
+    Ok(())
 }
 
 #[test]
@@ -1699,26 +1864,36 @@ fn fixed_static_follows_previous_block() -> Result<(), String> {
 }
 
 #[test]
-fn fixed_in_relative_inline_is_unsupported() -> Result<(), String> {
-    let root_style = styles(&[("display", "block")]);
-    let inline_style = styles(&[("position", "relative")]);
+fn fixed_in_relative_inline_uses_the_viewport() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block"), ("padding-top", "40px")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
     let fixed_style = styles(&[
         ("position", "fixed"),
-        ("top", "0px"),
-        ("left", "0px"),
+        ("top", "5px"),
+        ("left", "2px"),
         ("width", "10px"),
-        ("height", "10px"),
+        ("height", "8px"),
     ]);
     let inline = element(
         &inline_style,
-        vec![Node::Element(element(&fixed_style, Vec::new()))],
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&fixed_style, Vec::new())),
+        ],
     );
     let root = element(&root_style, vec![Node::Element(inline)]);
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "position",
-        "fixed",
-    )
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let fixed = find_box(&laid.fragment_tree.root, 10.0, 8.0)?;
+    near("fixed x", fixed.rect.x, 2.0)?;
+    near("fixed y", fixed.rect.y, 5.0)?;
+    let mut all = Vec::new();
+    collect(&laid.fragment_tree.root, &mut all);
+    let text = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing text")?;
+    near("line y", text.rect.y, 40.0)
 }
 
 #[test]
@@ -1749,27 +1924,149 @@ fn fixed_static_uses_the_flow_position_inside_a_static_parent() -> Result<(), St
 }
 
 #[test]
-fn fixed_root_is_unsupported() -> Result<(), String> {
+fn fixed_root_is_positioned_against_the_viewport() -> Result<(), String> {
     let root_style = styles(&[
         ("display", "block"),
         ("position", "fixed"),
-        ("top", "0px"),
-        ("left", "0px"),
-        ("width", "100px"),
-        ("height", "40px"),
+        ("top", "4px"),
+        ("left", "6px"),
+        ("width", "50px"),
+        ("height", "30px"),
     ]);
     let root = element(&root_style, Vec::new());
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "position",
-        "fixed",
-    )
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("fixed root x", tree.fragment_tree.root.rect.x, 6.0)?;
+    near("fixed root y", tree.fragment_tree.root.rect.y, 4.0)?;
+    near("fixed root width", tree.fragment_tree.root.rect.width, 50.0)?;
+    near(
+        "fixed root height",
+        tree.fragment_tree.root.rect.height,
+        30.0,
+    )?;
+    Ok(())
 }
 
 #[test]
-fn absolute_in_relative_inline_is_unsupported() -> Result<(), String> {
-    let root_style = styles(&[("display", "block")]);
-    let inline_style = styles(&[("position", "relative")]);
+fn absolute_in_relative_inline_uses_the_padding_edge() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "2px"),
+        ("left", "4px"),
+        ("width", "10px"),
+        ("height", "6px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 10.0, 6.0)?;
+    near("abs x", abs.rect.x, 4.0)?;
+    near("abs y", abs.rect.y, 2.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_after_preceding_text_uses_the_inline_offset() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "8px"),
+        ("height", "5px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Text("X"), Node::Element(inline)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 8.0, 5.0)?;
+    near("abs x", abs.rect.x, 16.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn padded_relative_inline_shifts_content_and_keeps_the_padding_edge() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_style = mono_styles(&[
+        ("position", "relative"),
+        ("padding-left", "10px"),
+        ("padding-top", "5px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "9px"),
+        ("height", "4px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 9.0, 4.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, -5.0)?;
+    let mut all = Vec::new();
+    collect(&laid.fragment_tree.root, &mut all);
+    let text = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing text")?;
+    near("glyph x", text.rect.x, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn empty_relative_inline_places_the_absolute_at_the_line_start() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "3px"),
+        ("left", "7px"),
+        ("width", "11px"),
+        ("height", "5px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 11.0, 5.0)?;
+    near("abs x", abs.rect.x, 7.0)?;
+    near("abs y", abs.rect.y, 3.0)?;
+    Ok(())
+}
+
+#[test]
+fn split_relative_inline_containing_block_stays_unsupported() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block"), ("word-break", "break-all")]);
+    let inline_style = mono_styles(&[("position", "relative"), ("word-break", "break-all")]);
     let abs_style = styles(&[
         ("position", "absolute"),
         ("top", "0px"),
@@ -1779,17 +2076,17 @@ fn absolute_in_relative_inline_is_unsupported() -> Result<(), String> {
     ]);
     let inline = element(
         &inline_style,
-        vec![Node::Element(element(&abs_style, Vec::new()))],
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
     );
     let root = element(&root_style, vec![Node::Element(inline)]);
-    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
-        Err(LayoutError::Unsupported { property, value })
-            if property == "position" && value == "absolute" =>
-        {
-            Ok(())
-        }
-        other => Err(format!("{other:?}")),
-    }
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0)),
+        "position",
+        "absolute",
+    )
 }
 
 #[test]
@@ -1870,7 +2167,7 @@ fn absolute_in_relative_table_cell_uses_the_cell() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_in_relative_table_row_is_unsupported() -> Result<(), String> {
+fn absolute_in_relative_table_row_uses_the_row_border_box() -> Result<(), String> {
     let table = styles(&[
         ("display", "table"),
         ("table-layout", "fixed"),
@@ -1885,10 +2182,10 @@ fn absolute_in_relative_table_row_is_unsupported() -> Result<(), String> {
     ]);
     let abs_style = styles(&[
         ("position", "absolute"),
-        ("top", "0px"),
-        ("left", "0px"),
+        ("top", "3px"),
+        ("left", "5px"),
         ("width", "10px"),
-        ("height", "10px"),
+        ("height", "8px"),
     ]);
     let root = element(
         &table,
@@ -1900,35 +2197,291 @@ fn absolute_in_relative_table_row_is_unsupported() -> Result<(), String> {
             ],
         ))],
     );
-    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
-        Err(LayoutError::Unsupported { property, value })
-            if property == "position" && value == "absolute" =>
-        {
-            Ok(())
-        }
-        other => Err(format!("{other:?}")),
-    }
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 10.0, 8.0)?;
+    near("abs x", abs.rect.x, 5.0)?;
+    near("abs y", abs.rect.y, 3.0)?;
+    Ok(())
 }
 
 #[test]
-fn absolute_root_is_unsupported() -> Result<(), String> {
+fn absolute_in_second_relative_row_uses_that_row() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let plain = styles(&[("display", "table-row")]);
+    let row = styles(&[("display", "table-row"), ("position", "relative")]);
+    let first_cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let second_cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "30px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "4px"),
+        ("left", "6px"),
+        ("width", "9px"),
+        ("height", "7px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &plain,
+                vec![Node::Element(element(&first_cell, Vec::new()))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&second_cell, Vec::new())),
+                    Node::Element(element(&abs_style, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 9.0, 7.0)?;
+    near("abs x", abs.rect.x, 6.0)?;
+    near("abs y", abs.rect.y, 24.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_inside_static_cell_uses_the_relative_row() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row"), ("position", "relative")]);
+    let first = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "1px"),
+        ("left", "0px"),
+        ("width", "11px"),
+        ("height", "6px"),
+    ]);
+    let second = styles(&[("display", "table-cell"), ("height", "20px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(&first, Vec::new())),
+                Node::Element(element(
+                    &second,
+                    vec![Node::Element(element(&abs_style, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("second cell x", cells[1].rect.x, 40.0)?;
+    let abs = find_box(&laid.fragment_tree.root, 11.0, 6.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 1.0)?;
+    Ok(())
+}
+
+#[test]
+fn nested_table_row_absolute_includes_the_table_offset() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let spacer = styles(&[("display", "block"), ("height", "30px")]);
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row"), ("position", "relative")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "2px"),
+        ("left", "4px"),
+        ("width", "12px"),
+        ("height", "5px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&spacer, Vec::new())),
+            Node::Element(element(
+                &table,
+                vec![Node::Element(element(
+                    &row,
+                    vec![
+                        Node::Element(element(&cell, Vec::new())),
+                        Node::Element(element(&abs_style, Vec::new())),
+                    ],
+                ))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 12.0, 5.0)?;
+    near("abs x", abs.rect.x, 4.0)?;
+    near("abs y", abs.rect.y, 32.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_in_relative_table_row_uses_the_viewport() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let plain = styles(&[("display", "table-row")]);
+    let row = styles(&[("display", "table-row"), ("position", "relative")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("top", "1px"),
+        ("left", "2px"),
+        ("width", "13px"),
+        ("height", "4px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &plain,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&fixed_style, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let fixed = find_box(&laid.fragment_tree.root, 13.0, 4.0)?;
+    near("fixed x", fixed.rect.x, 2.0)?;
+    near("fixed y", fixed.rect.y, 1.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_root_uses_the_initial_containing_block() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "100px"),
+        ("height", "40px"),
+    ]);
+    let child_style = styles(&[("display", "block"), ("height", "15px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "5px"),
+        ("height", "5px"),
+    ]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "8px"),
+        ("height", "8px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&child_style, Vec::new())),
+            Node::Element(element(&abs_style, Vec::new())),
+            Node::Element(element(&fixed_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root x", tree.fragment_tree.root.rect.x, 20.0)?;
+    near("root y", tree.fragment_tree.root.rect.y, 10.0)?;
+    near("root width", tree.fragment_tree.root.rect.width, 100.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    let child = find_box(&tree.fragment_tree.root, 100.0, 15.0)?;
+    near("child x", child.rect.x, 20.0)?;
+    near("child y", child.rect.y, 10.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 5.0, 5.0)?;
+    near("abs x", abs.rect.x, 20.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    let fixed = find_box(&tree.fragment_tree.root, 8.0, 8.0)?;
+    near("fixed x", fixed.rect.x, 0.0)?;
+    near("fixed y", fixed.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_root_stretches_to_a_definite_viewport_height() -> Result<(), String> {
     let root_style = styles(&[
         ("display", "block"),
         ("position", "absolute"),
         ("top", "0px"),
+        ("bottom", "0px"),
         ("left", "0px"),
-        ("width", "100px"),
-        ("height", "40px"),
+        ("right", "0px"),
     ]);
     let root = element(&root_style, Vec::new());
-    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
-        Err(LayoutError::Unsupported { property, value })
-            if property == "position" && value == "absolute" =>
-        {
-            Ok(())
-        }
-        other => Err(format!("{other:?}")),
-    }
+    let mut space = ConstraintSpace::horizontal(200.0);
+    space.available_block = Some(80.0);
+    let tree = layout(&root, &fonts()?, &space).map_err(|err| err.to_string())?;
+    near("stretch width", tree.fragment_tree.root.rect.width, 200.0)?;
+    near("stretch height", tree.fragment_tree.root.rect.height, 80.0)?;
+    near("stretch x", tree.fragment_tree.root.rect.x, 0.0)?;
+    near("stretch y", tree.fragment_tree.root.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_root_does_not_stretch_without_a_viewport_height() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("bottom", "0px"),
+        ("left", "0px"),
+        ("width", "100px"),
+    ]);
+    let root = element(&root_style, Vec::new());
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "height",
+        "%",
+    )
 }
 
 #[test]
@@ -3130,5 +3683,3331 @@ fn absolute_block_shrink_flex_stays_unsupported() -> Result<(), String> {
         layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
         "height",
         "auto",
+    )
+}
+
+#[test]
+fn inline_block_sits_on_the_line_and_wraps_when_it_does_not_fit() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "16px"), ("font-family", "Aux Mono")]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("margin-left", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&box_style, Vec::new())),
+            Node::Text("B"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let atomic = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing inline-block")?;
+    near("atomic x", atomic.rect.x, 26.0)?;
+    near("atomic y", atomic.rect.y, 0.0)?;
+    near("atomic width", atomic.rect.width, 40.0)?;
+    near("atomic height", atomic.rect.height, 20.0)?;
+    let bee = all
+        .iter()
+        .find(|fragment| {
+            matches!(fragment.kind, FragmentKind::Text) && (fragment.rect.x - 66.0).abs() <= 0.01
+        })
+        .ok_or("missing B")?;
+    near("B width", bee.rect.width, 16.0)?;
+    near("line height", tree.fragment_tree.root.rect.height, 23.2)?;
+
+    let narrow_style = styles(&[
+        ("font-size", "16px"),
+        ("font-family", "Aux Mono"),
+        ("width", "50px"),
+    ]);
+    let narrow = element(
+        &narrow_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let wrapped = layout(&narrow, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    let mut wrapped_nodes = Vec::new();
+    collect(&wrapped.fragment_tree.root, &mut wrapped_nodes);
+    let wrapped_box = wrapped_nodes
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing wrapped inline-block")?;
+    near("wrapped x", wrapped_box.rect.x, 10.0)?;
+    near("wrapped y", wrapped_box.rect.y, 16.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_block_width_auto_is_shrink_to_fit() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "16px"), ("font-family", "Aux Mono")]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("font-size", "16px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&box_style, vec![Node::Text("AB")]))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let atomic = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::InlineBlock))
+        .ok_or("missing inline-block")?;
+    near("shrink width", atomic.rect.width, 32.0)?;
+    near("shrink x", atomic.rect.x, 0.0)?;
+    let mut inside = Vec::new();
+    collect(atomic, &mut inside);
+    let inner = inside
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing inner text")?;
+    near("inner width", inner.rect.width, 32.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_flex_uses_the_atomic_line_slot() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "16px"), ("font-family", "Aux Mono")]);
+    let flex_style = styles(&[
+        ("display", "inline-flex"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let item_style = styles(&[("width", "10px"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(
+                &flex_style,
+                vec![Node::Element(element(&item_style, Vec::new()))],
+            )),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let flex = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Flex))
+        .ok_or("missing inline-flex")?;
+    near("flex x", flex.rect.x, 16.0)?;
+    near("flex width", flex.rect.width, 40.0)?;
+    near("flex height", flex.rect.height, 20.0)?;
+    let grid_style = styles(&[
+        ("display", "inline-grid"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("grid-template-columns", "40px"),
+    ]);
+    let grid_root = element(
+        &root_style,
+        vec![Node::Element(element(&grid_style, Vec::new()))],
+    );
+    let grid_tree = layout(&grid_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut grid_nodes = Vec::new();
+    collect(&grid_tree.fragment_tree.root, &mut grid_nodes);
+    let grid = grid_nodes
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Grid))
+        .ok_or("missing inline-grid")?;
+    near("grid width", grid.rect.width, 40.0)?;
+    near("grid height", grid.rect.height, 20.0)?;
+    let table_style = styles(&[
+        ("display", "inline-table"),
+        ("table-layout", "fixed"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let table_root = element(
+        &root_style,
+        vec![Node::Element(element(&table_style, Vec::new()))],
+    );
+    let table_tree = layout(&table_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut table_nodes = Vec::new();
+    collect(&table_tree.fragment_tree.root, &mut table_nodes);
+    let table = table_nodes
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Table))
+        .ok_or("missing inline-table")?;
+    near("table width", table.rect.width, 40.0)?;
+    near("table height", table.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn wide_column_span_adds_a_definite_implicit_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "240px"),
+        ("grid-template-columns", "1fr 1fr"),
+        ("grid-auto-columns", "40px"),
+    ]);
+    let spanned = styles(&[
+        ("display", "block"),
+        ("grid-column", "span 3"),
+        ("height", "20px"),
+    ]);
+    let next = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&spanned, Vec::new())),
+            Node::Element(element(&next, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(240.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("span width", kids[0].rect.width, 240.0)?;
+    near("span x", kids[0].rect.x, 0.0)?;
+    near("next x", kids[1].rect.x, 0.0)?;
+    near("next y", kids[1].rect.y, 20.0)?;
+    near("next width", kids[1].rect.width, 100.0)?;
+
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1 / span 3"),
+        ("height", "20px"),
+    ]);
+    let definite_root = element(
+        &root_style,
+        vec![Node::Element(element(&definite, Vec::new()))],
+    );
+    let definite_laid = layout(
+        &definite_root,
+        &fonts()?,
+        &ConstraintSpace::horizontal(240.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "definite span",
+        definite_laid.fragment_tree.root.children[0].rect.width,
+        240.0,
+    )?;
+
+    let narrow = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "300px"),
+        ("grid-template-columns", "100px 100px"),
+    ]);
+    let narrow_root = element(&narrow, vec![Node::Element(element(&spanned, Vec::new()))]);
+    let narrow_laid = layout(&narrow_root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "implicit auto span",
+        narrow_laid.fragment_tree.root.children[0].rect.width,
+        200.0,
+    )?;
+    Ok(())
+}
+
+fn kinds<'a>(root: &'a Fragment, kind: &FragmentKind) -> Vec<&'a Fragment> {
+    let mut all = Vec::new();
+    collect(root, &mut all);
+    all.into_iter()
+        .filter(|fragment| &fragment.kind == kind)
+        .collect()
+}
+
+#[test]
+fn misparented_cells_share_an_anonymous_table() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let narrow = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let wide = styles(&[
+        ("display", "table-cell"),
+        ("width", "60px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&narrow, Vec::new())),
+            Node::Element(element(&wide, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root width", laid.fragment_tree.root.rect.width, 200.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 24.0)?;
+    let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
+    if tables.len() != 1 {
+        return Err(format!("{} tables", tables.len()));
+    }
+    near("table width", tables[0].rect.width, 106.0)?;
+    near("table height", tables[0].rect.height, 24.0)?;
+    near("table x", tables[0].rect.x, 0.0)?;
+    near("table y", tables[0].rect.y, 0.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 2 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("first x", cells[0].rect.x, 2.0)?;
+    near("first y", cells[0].rect.y, 2.0)?;
+    near("first width", cells[0].rect.width, 40.0)?;
+    near("first height", cells[0].rect.height, 20.0)?;
+    near("second x", cells[1].rect.x, 44.0)?;
+    near("second y", cells[1].rect.y, 2.0)?;
+    near("second width", cells[1].rect.width, 60.0)?;
+    near("second height", cells[1].rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn misparented_cells_split_around_a_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let block = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&cell, Vec::new())),
+            Node::Element(element(&block, Vec::new())),
+            Node::Element(element(&cell, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", laid.fragment_tree.root.rect.height, 58.0)?;
+    let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
+    if tables.len() != 2 {
+        return Err(format!("{} tables", tables.len()));
+    }
+    near("first table y", tables[0].rect.y, 0.0)?;
+    near("first table width", tables[0].rect.width, 44.0)?;
+    near("first table height", tables[0].rect.height, 24.0)?;
+    near("second table y", tables[1].rect.y, 34.0)?;
+    near("second table width", tables[1].rect.width, 44.0)?;
+    near("second table height", tables[1].rect.height, 24.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("first cell y", cells[0].rect.y, 2.0)?;
+    near("second cell y", cells[1].rect.y, 36.0)?;
+    near("cell width", cells[0].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn display_none_between_cells_does_not_split_the_anonymous_table() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let narrow = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let gone = styles(&[
+        ("display", "none"),
+        ("width", "1000px"),
+        ("height", "1000px"),
+    ]);
+    let wide = styles(&[
+        ("display", "table-cell"),
+        ("width", "60px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&narrow, Vec::new())),
+            Node::Element(element(&gone, Vec::new())),
+            Node::Element(element(&wide, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
+    if tables.len() != 1 {
+        return Err(format!("{} tables", tables.len()));
+    }
+    near("table width", tables[0].rect.width, 106.0)?;
+    near("table height", tables[0].rect.height, 24.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 24.0)?;
+    Ok(())
+}
+
+#[test]
+fn misparented_row_and_cell_share_an_anonymous_table() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let row = styles(&[("display", "table-row")]);
+    let narrow = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let wide = styles(&[
+        ("display", "table-cell"),
+        ("width", "60px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&narrow, Vec::new()))],
+            )),
+            Node::Element(element(&wide, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
+    if tables.len() != 1 {
+        return Err(format!("{} tables", tables.len()));
+    }
+    near("table width", tables[0].rect.width, 64.0)?;
+    near("table height", tables[0].rect.height, 46.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 2 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("first x", cells[0].rect.x, 2.0)?;
+    near("first y", cells[0].rect.y, 2.0)?;
+    near("first width", cells[0].rect.width, 60.0)?;
+    near("second x", cells[1].rect.x, 2.0)?;
+    near("second y", cells[1].rect.y, 24.0)?;
+    near("second width", cells[1].rect.width, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn misparented_column_generates_an_anonymous_table() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let column = styles(&[("display", "table-column"), ("width", "40px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&column, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
+    if tables.len() != 1 {
+        return Err(format!("{} tables", tables.len()));
+    }
+    near("table width", tables[0].rect.width, 44.0)?;
+    near("table height", tables[0].rect.height, 0.0)?;
+    if !kinds(&laid.fragment_tree.root, &FragmentKind::TableCell).is_empty() {
+        return Err("column generated a cell".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn root_table_cell_blockifies_to_a_block() -> Result<(), String> {
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(&cell, Vec::new());
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    if !matches!(laid.fragment_tree.root.kind, FragmentKind::Block) {
+        return Err(format!("{:?}", laid.fragment_tree.root.kind));
+    }
+    near("width", laid.fragment_tree.root.rect.width, 40.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 20.0)?;
+    if !kinds(&laid.fragment_tree.root, &FragmentKind::Table).is_empty() {
+        return Err("root table-cell generated a table".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn block_child_table_is_not_wrapped_again() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(
+            &table,
+            vec![Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            ))],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
+    if tables.len() != 1 {
+        return Err(format!("{} tables", tables.len()));
+    }
+    near("table width", tables[0].rect.width, 40.0)?;
+    near("table height", tables[0].rect.height, 20.0)?;
+    near("table x", tables[0].rect.x, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn table_caption_sits_above_the_grid_and_outside_the_border() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+        ("border-top-width", "4px"),
+        ("border-top-style", "solid"),
+        ("border-bottom-width", "4px"),
+        ("border-bottom-style", "solid"),
+    ]);
+    let caption = styles(&[("display", "table-caption"), ("height", "15px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&caption, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 200.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 43.0)?;
+    let caption_box = find_box(&laid.fragment_tree.root, 200.0, 15.0)?;
+    near("caption x", caption_box.rect.x, 0.0)?;
+    near("caption y", caption_box.rect.y, 0.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell x", cells[0].rect.x, 0.0)?;
+    near("cell y", cells[0].rect.y, 19.0)?;
+    Ok(())
+}
+
+#[test]
+fn table_caption_on_the_bottom_follows_the_grid_border() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+        ("border-bottom-width", "4px"),
+        ("border-bottom-style", "solid"),
+    ]);
+    let caption = styles(&[
+        ("display", "table-caption"),
+        ("caption-side", "bottom"),
+        ("height", "15px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+            Node::Element(element(&caption, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 39.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell y", cells[0].rect.y, 0.0)?;
+    let caption_box = find_box(&laid.fragment_tree.root, 200.0, 15.0)?;
+    near("caption y", caption_box.rect.y, 24.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_table_grows_to_the_caption_min_content() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let inner = styles(&[("display", "block"), ("width", "120px"), ("height", "15px")]);
+    let caption = styles(&[("display", "table-caption")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &caption,
+                vec![Node::Element(element(&inner, Vec::new()))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 120.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 35.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell y", cells[0].rect.y, 15.0)?;
+    near("cell width", cells[0].rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn caption_side_left_is_unsupported() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let caption = styles(&[
+        ("display", "table-caption"),
+        ("caption-side", "left"),
+        ("height", "10px"),
+    ]);
+    let root = element(&table, vec![Node::Element(element(&caption, Vec::new()))]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "caption-side",
+        "left",
+    )
+}
+
+#[test]
+fn fixed_column_width_beats_the_first_cell() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+    ]);
+    let column = styles(&[("display", "table-column"), ("width", "80px")]);
+    let row = styles(&[("display", "table-row")]);
+    let narrow = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "10px"),
+    ]);
+    let rest = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&narrow, Vec::new())),
+                    Node::Element(element(&rest, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("first width", cells[0].rect.width, 80.0)?;
+    near("second x", cells[1].rect.x, 80.0)?;
+    near("second width", cells[1].rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_table_grows_to_the_column_minimum() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let column = styles(&[("display", "table-column"), ("width", "100px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "20px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 100.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell width", cells[0].rect.width, 100.0)?;
+    near("cell height", cells[0].rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_minimum_does_not_shrink_cell_content() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let column = styles(&[("display", "table-column"), ("width", "40px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell")]);
+    let inner = styles(&[("display", "block"), ("width", "120px"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(
+                    &cell,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                ))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 120.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell width", cells[0].rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_group_width_is_a_minimum_over_its_columns() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let group = styles(&[("display", "table-column-group"), ("width", "150px")]);
+    let column = styles(&[("display", "table-column")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "20px"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &group,
+                vec![
+                    Node::Element(element(&column, Vec::new())),
+                    Node::Element(element(&column, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 150.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("first width", cells[0].rect.width, 75.0)?;
+    near("second x", cells[1].rect.x, 75.0)?;
+    near("second width", cells[1].rect.width, 75.0)?;
+    Ok(())
+}
+
+#[test]
+fn empty_column_group_is_one_column() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+    ]);
+    let group = styles(&[("display", "table-column-group"), ("width", "50px")]);
+    let auto = styles(&[("display", "table-column")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&group, Vec::new())),
+            Node::Element(element(&auto, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("first width", cells[0].rect.width, 50.0)?;
+    near("second x", cells[1].rect.x, 50.0)?;
+    near("second width", cells[1].rect.width, 150.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_layout_ignores_a_group_width_when_columns_exist() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+    ]);
+    let group = styles(&[("display", "table-column-group"), ("width", "180px")]);
+    let fixed = styles(&[("display", "table-column"), ("width", "40px")]);
+    let auto = styles(&[("display", "table-column")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &group,
+                vec![
+                    Node::Element(element(&fixed, Vec::new())),
+                    Node::Element(element(&auto, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("first width", cells[0].rect.width, 40.0)?;
+    near("second width", cells[1].rect.width, 160.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_percentage_column_uses_the_table_width() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+    ]);
+    let column = styles(&[("display", "table-column"), ("width", "25%")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("first width", cells[0].rect.width, 50.0)?;
+    near("second width", cells[1].rect.width, 150.0)?;
+    Ok(())
+}
+
+#[test]
+fn display_none_column_does_not_take_a_slot() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let first = styles(&[("display", "table-column"), ("width", "30px")]);
+    let hidden = styles(&[("display", "none"), ("width", "100px")]);
+    let second = styles(&[("display", "table-column"), ("width", "50px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&hidden, Vec::new())),
+            Node::Element(element(&second, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 80.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 2 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("first width", cells[0].rect.width, 30.0)?;
+    near("second x", cells[1].rect.x, 30.0)?;
+    near("second width", cells[1].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_group_ignores_a_non_column_child() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let group = styles(&[("display", "table-column-group")]);
+    let ignored = styles(&[("display", "block"), ("width", "80px"), ("height", "40px")]);
+    let column = styles(&[("display", "table-column"), ("width", "20px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &group,
+                vec![
+                    Node::Element(element(&ignored, Vec::new())),
+                    Node::Element(element(&column, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 20.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 10.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 1 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("cell width", cells[0].rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_layout_drops_cells_past_the_column_count() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "40px"),
+        ("border-spacing", "0px"),
+    ]);
+    let column = styles(&[("display", "table-column"), ("width", "40px")]);
+    let row = styles(&[("display", "table-row")]);
+    let first = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let kept = styles(&[("display", "table-cell"), ("height", "12px")]);
+    let dropped = styles(&[
+        ("display", "table-cell"),
+        ("width", "30px"),
+        ("height", "12px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&first, Vec::new()))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&kept, Vec::new())),
+                    Node::Element(element(&dropped, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(40.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 22.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 2 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("second width", cells[1].rect.width, 40.0)?;
+    near("second y", cells[1].rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_inside_a_row_stays_unsupported() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let row = styles(&[("display", "table-row")]);
+    let column = styles(&[("display", "table-column"), ("width", "40px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![Node::Element(element(&column, Vec::new()))],
+        ))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "display",
+        "table-internal",
+    )
+}
+
+#[test]
+fn collapsed_column_shrinks_the_table_and_keeps_the_other_width() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+    ]);
+    let collapsed = styles(&[
+        ("display", "table-column"),
+        ("width", "80px"),
+        ("visibility", "collapse"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&collapsed, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 120.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 1 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("cell x", cells[0].rect.x, 0.0)?;
+    near("cell width", cells[0].rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_auto_column_does_not_redistribute_the_rest() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let collapsed = styles(&[
+        ("display", "table-column"),
+        ("width", "100px"),
+        ("visibility", "collapse"),
+    ]);
+    let kept = styles(&[("display", "table-column"), ("width", "40px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&collapsed, Vec::new())),
+            Node::Element(element(&kept, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 40.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 1 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("cell width", cells[0].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn hidden_column_keeps_its_width() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "0px"),
+    ]);
+    let hidden = styles(&[
+        ("display", "table-column"),
+        ("width", "80px"),
+        ("visibility", "hidden"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&hidden, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 200.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 2 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("first width", cells[0].rect.width, 80.0)?;
+    near("second width", cells[1].rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_column_group_removes_only_its_columns() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let group = styles(&[
+        ("display", "table-column-group"),
+        ("visibility", "collapse"),
+    ]);
+    let first = styles(&[("display", "table-column"), ("width", "30px")]);
+    let second = styles(&[("display", "table-column"), ("width", "50px")]);
+    let kept = styles(&[("display", "table-column"), ("width", "20px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "8px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &group,
+                vec![
+                    Node::Element(element(&first, Vec::new())),
+                    Node::Element(element(&second, Vec::new())),
+                ],
+            )),
+            Node::Element(element(&kept, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 20.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 1 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("cell width", cells[0].rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_row_is_omitted_and_the_next_row_moves_up() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let collapsed = styles(&[("display", "table-row"), ("visibility", "collapse")]);
+    let row = styles(&[("display", "table-row")]);
+    let tall = styles(&[("display", "table-cell"), ("height", "30px")]);
+    let short = styles(&[("display", "table-cell"), ("height", "14px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &collapsed,
+                vec![Node::Element(element(&tall, Vec::new()))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&short, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 14.0)?;
+    let rows = kinds(&laid.fragment_tree.root, &FragmentKind::TableRow);
+    if rows.len() != 1 {
+        return Err(format!("{} rows", rows.len()));
+    }
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 1 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("cell y", cells[0].rect.y, 0.0)?;
+    near("cell height", cells[0].rect.height, 14.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_row_group_omits_its_rows() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let group = styles(&[("display", "table-row-group"), ("visibility", "collapse")]);
+    let row = styles(&[("display", "table-row")]);
+    let hidden = styles(&[("display", "table-cell"), ("height", "18px")]);
+    let shown = styles(&[("display", "table-cell"), ("height", "9px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &group,
+                vec![Node::Element(element(
+                    &row,
+                    vec![Node::Element(element(&hidden, Vec::new()))],
+                ))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&shown, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 9.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 1 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("cell y", cells[0].rect.y, 0.0)?;
+    near("cell height", cells[0].rect.height, 9.0)?;
+    Ok(())
+}
+
+#[test]
+fn percentage_column_on_an_auto_table_is_unsupported() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let column = styles(&[("display", "table-column"), ("width", "50%")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "width",
+        "%",
+    )
+}
+
+#[test]
+fn floated_column_is_unsupported() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let column = styles(&[
+        ("display", "table-column"),
+        ("float", "left"),
+        ("width", "40px"),
+    ]);
+    let root = element(&table, vec![Node::Element(element(&column, Vec::new()))]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "float",
+        "table-column",
+    )
+}
+
+#[test]
+fn relative_inline_before_a_block_keeps_its_padding_edge() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "2px"),
+        ("left", "4px"),
+        ("width", "10px"),
+        ("height", "6px"),
+    ]);
+    let block = styles(&[("display", "block"), ("height", "20px")]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(inline),
+            Node::Element(element(&block, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 10.0, 6.0)?;
+    near("abs x", abs.rect.x, 4.0)?;
+    near("abs y", abs.rect.y, 2.0)?;
+    let blocks = kinds(&laid.fragment_tree.root, &FragmentKind::Block);
+    let sibling = blocks
+        .iter()
+        .find(|fragment| (fragment.rect.height - 20.0).abs() <= 0.01)
+        .ok_or("missing block sibling")?;
+    near("sibling y", sibling.rect.y, 16.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 36.0)?;
+    Ok(())
+}
+
+#[test]
+fn relative_inline_after_a_block_uses_that_offset() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let block = styles(&[("display", "block"), ("height", "30px")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "2px"),
+        ("left", "4px"),
+        ("width", "10px"),
+        ("height", "6px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&block, Vec::new())),
+            Node::Element(inline),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 10.0, 6.0)?;
+    near("abs x", abs.rect.x, 4.0)?;
+    near("abs y", abs.rect.y, 32.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 46.0)?;
+    Ok(())
+}
+
+#[test]
+fn anonymous_block_keeps_a_preceding_run_and_skips_display_none() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let hidden = styles(&[("display", "none")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "8px"),
+        ("height", "5px"),
+    ]);
+    let block = styles(&[("display", "block"), ("height", "10px")]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("X"),
+            Node::Element(element(&hidden, Vec::new())),
+            Node::Element(inline),
+            Node::Element(element(&block, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 8.0, 5.0)?;
+    near("abs x", abs.rect.x, 16.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn empty_relative_inline_before_a_block_keeps_its_box() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "3px"),
+        ("left", "7px"),
+        ("width", "11px"),
+        ("height", "5px"),
+    ]);
+    let block = styles(&[("display", "block"), ("height", "12px")]);
+    let inline = element(
+        &inline_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(inline),
+            Node::Element(element(&block, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&laid.fragment_tree.root, 11.0, 5.0)?;
+    near("abs x", abs.rect.x, 7.0)?;
+    near("abs y", abs.rect.y, 3.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_in_relative_inline_before_a_block_stays_on_the_viewport() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block"), ("padding-top", "40px")]);
+    let inline_style = mono_styles(&[("position", "relative")]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("top", "5px"),
+        ("left", "2px"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let block = styles(&[("display", "block"), ("height", "10px")]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&fixed_style, Vec::new())),
+        ],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(inline),
+            Node::Element(element(&block, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let fixed = find_box(&laid.fragment_tree.root, 10.0, 8.0)?;
+    near("fixed x", fixed.rect.x, 2.0)?;
+    near("fixed y", fixed.rect.y, 5.0)?;
+    let mut all = Vec::new();
+    collect(&laid.fragment_tree.root, &mut all);
+    let text = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .ok_or("missing text")?;
+    near("text y", text.rect.y, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn split_relative_inline_before_a_block_stays_unsupported() -> Result<(), String> {
+    let root_style = mono_styles(&[("display", "block"), ("word-break", "break-all")]);
+    let inline_style = mono_styles(&[("position", "relative"), ("word-break", "break-all")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let block = styles(&[("display", "block"), ("height", "8px")]);
+    let inline = element(
+        &inline_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(inline),
+            Node::Element(element(&block, Vec::new())),
+        ],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(20.0)),
+        "position",
+        "absolute",
+    )
+}
+
+fn grid_items(columns: &str, count: usize, width: f64) -> Result<ae_layout::LayoutResult, String> {
+    let width_label = format!("{width}px");
+    let pairs = [
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", width_label.as_str()),
+        ("grid-template-columns", columns),
+    ];
+    let root_style = styles(&pairs);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let mut children = Vec::new();
+    for _ in 0..count {
+        children.push(Node::Element(element(&item, Vec::new())));
+    }
+    let root = element(&root_style, children);
+    layout(&root, &fonts()?, &ConstraintSpace::horizontal(width)).map_err(|err| err.to_string())
+}
+
+#[test]
+fn repeat_expands_a_fixed_count() -> Result<(), String> {
+    let laid = grid_items("repeat(3, 40px)", 3, 120.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first", kids[0].rect.width, 40.0)?;
+    near("second x", kids[1].rect.x, 40.0)?;
+    near("second", kids[1].rect.width, 40.0)?;
+    near("third x", kids[2].rect.x, 80.0)?;
+    near("third", kids[2].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn repeat_expands_each_track_in_the_list() -> Result<(), String> {
+    let laid = grid_items("repeat(2, 40px 20px)", 4, 120.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 40.0)?;
+    near("b x", kids[1].rect.x, 40.0)?;
+    near("b", kids[1].rect.width, 20.0)?;
+    near("c x", kids[2].rect.x, 60.0)?;
+    near("c", kids[2].rect.width, 40.0)?;
+    near("d x", kids[3].rect.x, 100.0)?;
+    near("d", kids[3].rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn repeat_of_flexible_tracks_shares_the_free_space() -> Result<(), String> {
+    let laid = grid_items("repeat(2, 1fr)", 2, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 100.0)?;
+    near("b x", kids[1].rect.x, 100.0)?;
+    near("b", kids[1].rect.width, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn repeat_rows_stack_definite_heights() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "80px"),
+        ("grid-template-columns", "80px"),
+        ("grid-template-rows", "repeat(2, 30px)"),
+    ]);
+    let item = styles(&[("display", "block")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first height", kids[0].rect.height, 30.0)?;
+    near("second y", kids[1].rect.y, 30.0)?;
+    near("second height", kids[1].rect.height, 30.0)?;
+    near("grid height", laid.fragment_tree.root.rect.height, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_grows_toward_its_maximum() -> Result<(), String> {
+    let laid = grid_items("minmax(40px, 100px) minmax(40px, 100px)", 2, 120.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 60.0)?;
+    near("b x", kids[1].rect.x, 60.0)?;
+    near("b", kids[1].rect.width, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_stops_at_its_maximum() -> Result<(), String> {
+    let laid = grid_items("minmax(40px, 100px) minmax(40px, 100px)", 2, 300.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 100.0)?;
+    near("b x", kids[1].rect.x, 100.0)?;
+    near("b", kids[1].rect.width, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_freezes_a_track_that_hits_its_maximum() -> Result<(), String> {
+    let laid = grid_items("minmax(20px, 40px) minmax(20px, 200px)", 2, 300.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 40.0)?;
+    near("b x", kids[1].rect.x, 40.0)?;
+    near("b", kids[1].rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_maximum_below_the_minimum_uses_the_minimum() -> Result<(), String> {
+    let laid = grid_items("minmax(100px, 40px)", 1, 200.0)?;
+    near(
+        "width",
+        laid.fragment_tree.root.children[0].rect.width,
+        100.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn minmax_with_a_flexible_maximum_keeps_the_minimum() -> Result<(), String> {
+    let laid = grid_items("minmax(40px, 1fr) minmax(40px, 1fr)", 2, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 100.0)?;
+    near("b x", kids[1].rect.x, 100.0)?;
+    near("b", kids[1].rect.width, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_does_not_shrink_below_its_minimum() -> Result<(), String> {
+    let laid = grid_items("minmax(40px, 100px) minmax(40px, 100px)", 2, 50.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a", kids[0].rect.width, 40.0)?;
+    near("b x", kids[1].rect.x, 40.0)?;
+    near("b", kids[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_fill_creates_as_many_tracks_as_fit() -> Result<(), String> {
+    let laid = grid_items("repeat(auto-fill, 40px)", 5, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first", kids[0].rect.width, 40.0)?;
+    near("second x", kids[1].rect.x, 40.0)?;
+    near("fifth x", kids[4].rect.x, 160.0)?;
+    near("fifth", kids[4].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_fill_counts_the_gap() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("column-gap", "10px"),
+        ("grid-template-columns", "repeat(auto-fill, 40px)"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        children.push(Node::Element(element(&item, Vec::new())));
+    }
+    let root = element(&root_style, children);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 4 {
+        return Err(format!("{} items", kids.len()));
+    }
+    near("second x", kids[1].rect.x, 50.0)?;
+    near("fourth x", kids[3].rect.x, 150.0)?;
+    near("width", kids[3].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_fit_collapses_empty_tracks() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "repeat(auto-fit, 40px)"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("height", "10px"),
+    ]);
+    let third = styles(&[
+        ("display", "block"),
+        ("grid-column", "3"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&third, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first", kids[0].rect.width, 40.0)?;
+    near("third x", kids[1].rect.x, 40.0)?;
+    near("third", kids[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn indefinite_auto_fill_rows_repeat_once() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "40px"),
+        ("grid-template-columns", "40px"),
+        ("grid-template-rows", "repeat(auto-fill, 30px)"),
+    ]);
+    let item = styles(&[("display", "block")]);
+    let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(40.0))
+        .map_err(|err| err.to_string())?;
+    near("height", laid.fragment_tree.root.rect.height, 30.0)?;
+    near(
+        "item",
+        laid.fragment_tree.root.children[0].rect.height,
+        30.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn fit_content_clamps_max_content_and_does_not_stretch() -> Result<(), String> {
+    let fonts = fonts()?;
+    let clamped = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("font-size", "16px"),
+        ("font-family", "Aux Mono"),
+        ("grid-template-columns", "fit-content(50px)"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let laid = layout(
+        &element(
+            &clamped,
+            vec![Node::Element(element(&item, vec![Node::Text("aa bb")]))],
+        ),
+        &fonts,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "clamped",
+        laid.fragment_tree.root.children[0].rect.width,
+        50.0,
+    )?;
+
+    let smaller = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("grid-template-columns", "fit-content(50px)"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "30px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(&smaller, vec![grid_child(&definite), grid_child(&stretch)]),
+        &fonts,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "content",
+        laid.fragment_tree.root.children[1].rect.width,
+        30.0,
+    )?;
+
+    let minimum = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "fit-content(50px)"),
+    ]);
+    let wide = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "80px"),
+        ("height", "10px"),
+    ]);
+    let laid = layout(
+        &element(&minimum, vec![grid_child(&wide), grid_child(&stretch)]),
+        &fonts,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "minimum",
+        laid.fragment_tree.root.children[1].rect.width,
+        80.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn fit_content_auto_fill_uses_the_argument() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        (
+            "grid-template-columns",
+            "repeat(auto-fill, fit-content(40px))",
+        ),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "5"),
+        ("width", "40px"),
+        ("height", "10px"),
+    ]);
+    let laid = layout(
+        &element(&root_style, vec![grid_child(&item)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near("x", laid.fragment_tree.root.children[0].rect.x, 0.0)?;
+    near(
+        "width",
+        laid.fragment_tree.root.children[0].rect.width,
+        40.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn named_lines_place_the_span_between_them() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "[a] 100px [b] 100px [c]"),
+    ]);
+    let span = styles(&[
+        ("display", "block"),
+        ("grid-column", "a / c"),
+        ("height", "12px"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("grid-column", "b"),
+        ("grid-row", "1"),
+        ("height", "8px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&span, Vec::new())),
+            Node::Element(element(&second, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("span x", kids[0].rect.x, 0.0)?;
+    near("span width", kids[0].rect.width, 200.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("second width", kids[1].rect.width, 100.0)?;
+    near("second y", kids[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn repeated_line_name_uses_the_requested_occurrence() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "80px"),
+        ("grid-template-columns", "[a] 40px [a] 40px"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("grid-column", "a 2"),
+        ("height", "10px"),
+    ]);
+    let last = styles(&[
+        ("display", "block"),
+        ("grid-column", "a -1"),
+        ("height", "6px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&second, Vec::new())),
+            Node::Element(element(&last, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("second x", kids[0].rect.x, 40.0)?;
+    near("second width", kids[0].rect.width, 40.0)?;
+    near("last x", kids[1].rect.x, 40.0)?;
+    near("last width", kids[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn repeat_repeats_the_line_name() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "80px"),
+        ("grid-template-columns", "repeat(2, [a] 40px)"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "a 2"),
+        ("height", "10px"),
+    ]);
+    let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    near("x", laid.fragment_tree.root.children[0].rect.x, 40.0)?;
+    near(
+        "width",
+        laid.fragment_tree.root.children[0].rect.width,
+        40.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn unknown_line_name_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "80px"),
+        ("grid-template-columns", "[a] 40px [b] 40px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "missing"),
+        ("height", "10px"),
+    ]);
+    let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0)),
+        "grid-line",
+        "name",
+    )
+}
+
+fn grid_child(style: &ComputedStyle) -> Node<'_> {
+    Node::Element(element(style, Vec::new()))
+}
+
+#[test]
+fn minmax_auto_keeps_a_definite_item_when_space_is_short() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "50px"),
+        ("grid-template-columns", "minmax(auto, 120px)"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "80px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(50.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("item", kids[0].rect.width, 80.0)?;
+    near("track", kids[1].rect.width, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_auto_grows_to_its_fixed_max() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "300px"),
+        ("grid-template-columns", "minmax(auto, 100px)"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "40px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(300.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "track",
+        laid.fragment_tree.root.children[1].rect.width,
+        100.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn minmax_fixed_auto_stops_at_max_content() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "minmax(40px, auto)"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "80px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "track",
+        laid.fragment_tree.root.children[1].rect.width,
+        80.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn auto_column_stretches_to_the_container() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("grid-template-columns", "auto"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "80px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "track",
+        laid.fragment_tree.root.children[1].rect.width,
+        200.0,
+    )?;
+    near("item", laid.fragment_tree.root.children[0].rect.width, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn min_content_and_max_content_use_different_contributions() -> Result<(), String> {
+    let fonts = fonts()?;
+    let min_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("font-size", "16px"),
+        ("font-family", "Aux Mono"),
+        ("grid-template-columns", "min-content"),
+    ]);
+    let max_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("font-size", "16px"),
+        ("font-family", "Aux Mono"),
+        ("grid-template-columns", "max-content"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let child = Node::Element(element(&item, vec![Node::Text("aa bb")]));
+    let min_laid = layout(
+        &element(&min_style, vec![child]),
+        &fonts,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let child = Node::Element(element(&item, vec![Node::Text("aa bb")]));
+    let max_laid = layout(
+        &element(&max_style, vec![child]),
+        &fonts,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "min",
+        min_laid.fragment_tree.root.children[0].rect.width,
+        32.0,
+    )?;
+    near(
+        "max",
+        max_laid.fragment_tree.root.children[0].rect.width,
+        80.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn margins_and_min_width_change_the_auto_track() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "auto"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "30px"),
+        ("height", "10px"),
+        ("margin-left", "10px"),
+        ("margin-right", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "margins",
+        laid.fragment_tree.root.children[1].rect.width,
+        50.0,
+    )?;
+
+    let floored = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "40px"),
+        ("min-width", "70px"),
+        ("height", "10px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&floored), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "min-width",
+        laid.fragment_tree.root.children[1].rect.width,
+        70.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn implicit_auto_column_uses_the_item() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "40px"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("grid-row", "1"),
+        ("width", "30px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("x", kids[0].rect.x, 40.0)?;
+    near("item", kids[0].rect.width, 30.0)?;
+    near("track", kids[1].rect.width, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn spanned_item_sizes_the_auto_track() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "400px"),
+        ("grid-template-columns", "100px auto"),
+    ]);
+    let child = styles(&[("display", "block"), ("width", "180px"), ("height", "10px")]);
+    let span = styles(&[("display", "block"), ("grid-column", "1 / span 2")]);
+    let item = Node::Element(element(&span, vec![grid_child(&child)]));
+    let laid = layout(
+        &element(&root_style, vec![item]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "span",
+        laid.fragment_tree.root.children[0].rect.width,
+        180.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn spanned_max_content_leaves_the_occupied_track() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "400px"),
+        ("grid-template-columns", "auto auto"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let fill = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let child = styles(&[("display", "block"), ("width", "100px"), ("height", "8px")]);
+    let span = styles(&[
+        ("display", "block"),
+        ("grid-column", "1 / span 2"),
+        ("grid-row", "1"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![
+                grid_child(&first),
+                grid_child(&fill),
+                Node::Element(element(&span, vec![grid_child(&child)])),
+            ],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("occupied", kids[1].rect.width, 10.0)?;
+    near("span", kids[2].rect.width, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_row_uses_the_item_then_stretches() -> Result<(), String> {
+    let start = styles(&[
+        ("display", "grid"),
+        ("align-content", "start"),
+        ("width", "80px"),
+        ("height", "200px"),
+        ("grid-template-columns", "80px"),
+        ("grid-template-rows", "auto"),
+    ]);
+    let packed = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "40px"),
+    ]);
+    let fill = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+    ]);
+    let laid = layout(
+        &element(&start, vec![grid_child(&packed), grid_child(&fill)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(80.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "packed",
+        laid.fragment_tree.root.children[1].rect.height,
+        40.0,
+    )?;
+
+    let stretch = styles(&[
+        ("display", "grid"),
+        ("width", "80px"),
+        ("height", "200px"),
+        ("grid-template-columns", "80px"),
+        ("grid-template-rows", "auto"),
+    ]);
+    let laid = layout(
+        &element(&stretch, vec![grid_child(&packed), grid_child(&fill)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(80.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "stretched",
+        laid.fragment_tree.root.children[1].rect.height,
+        200.0,
+    )?;
+    near(
+        "fixed",
+        laid.fragment_tree.root.children[0].rect.height,
+        40.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn auto_beside_a_flexible_track_keeps_its_max_content() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("grid-template-columns", "auto 1fr"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("width", "80px"),
+        ("height", "10px"),
+    ]);
+    let flex = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("height", "10px"),
+    ]);
+    let laid = layout(
+        &element(&root_style, vec![grid_child(&definite), grid_child(&flex)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("auto", kids[0].rect.width, 80.0)?;
+    near("fr x", kids[1].rect.x, 80.0)?;
+    near("fr", kids[1].rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn indefinite_auto_fill_repeats_once() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("grid-template-columns", "repeat(auto-fill, auto)"),
+    ]);
+    let definite = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("width", "40px"),
+        ("height", "10px"),
+    ]);
+    let stretch = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("grid-row", "1"),
+        ("height", "6px"),
+    ]);
+    let laid = layout(
+        &element(
+            &root_style,
+            vec![grid_child(&definite), grid_child(&stretch)],
+        ),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "track",
+        laid.fragment_tree.root.children[1].rect.width,
+        200.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn auto_fill_counts_a_definite_minmax_max() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        (
+            "grid-template-columns",
+            "repeat(auto-fill, minmax(auto, 40px))",
+        ),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "5"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let laid = layout(
+        &element(&root_style, vec![grid_child(&item)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near("x", laid.fragment_tree.root.children[0].rect.x, 160.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_item_uses_the_parent_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid"),
+        ("width", "20px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("width", "20px"),
+        ("height", "10px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let sub_frag = &laid.fragment_tree.root.children[0];
+    near("sub", sub_frag.rect.width, 200.0)?;
+    near("x", sub_frag.children[0].rect.x, 100.0)?;
+    near("item", sub_frag.children[0].rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_items_size_parent_auto_columns() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "400px"),
+        ("grid-template-columns", "auto auto"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("width", "40px"),
+        ("height", "10px"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("width", "70px"),
+        ("height", "10px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&first), grid_child(&second)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(400.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children[0].children;
+    near("first", kids[0].rect.width, 40.0)?;
+    near("second x", kids[1].rect.x, 40.0)?;
+    near("second", kids[1].rect.width, 70.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_row_uses_the_parent_row() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("align-content", "start"),
+        ("width", "80px"),
+        ("grid-template-columns", "80px"),
+        ("grid-template-rows", "30px 20px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1"),
+        ("grid-row", "1 / span 2"),
+        ("grid-template-columns", "subgrid"),
+        ("grid-template-rows", "subgrid"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-row", "2"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(80.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "y",
+        laid.fragment_tree.root.children[0].children[0].rect.y,
+        30.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_keeps_the_parent_gap() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("column-gap", "10px"),
+        ("grid-template-columns", "40px 40px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "x",
+        laid.fragment_tree.root.children[0].children[0].rect.x,
+        50.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_padding_inflates_the_auto_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "auto"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1"),
+        ("grid-template-columns", "subgrid"),
+        ("padding-left", "8px"),
+    ]);
+    let item = styles(&[("display", "block"), ("width", "20px"), ("height", "10px")]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let sub_frag = &laid.fragment_tree.root.children[0];
+    near("track", sub_frag.rect.width, 28.0)?;
+    near("x", sub_frag.children[0].rect.x, 8.0)?;
+    near("item", sub_frag.children[0].rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_zero_gap_pulls_items_across_the_parent_gutter() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("column-gap", "10px"),
+        ("grid-template-columns", "40px 40px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid"),
+        ("column-gap", "0px"),
+    ]);
+    let left = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("height", "10px"),
+    ]);
+    let right = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("height", "10px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&left), grid_child(&right)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children[0].children;
+    near("left", kids[0].rect.width, 45.0)?;
+    near("right x", kids[1].rect.x, 45.0)?;
+    near("right", kids[1].rect.width, 45.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_clamps_a_line_past_its_explicit_grid() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "80px"),
+        ("grid-template-columns", "80px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(80.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "x",
+        laid.fragment_tree.root.children[0].children[0].rect.x,
+        0.0,
+    )?;
+    near(
+        "width",
+        laid.fragment_tree.root.children[0].children[0].rect.width,
+        10.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_on_the_root_computes_to_none() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "100px"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    expect_unsupported(
+        layout(
+            &element(&root_style, vec![grid_child(&item)]),
+            &fonts()?,
+            &ConstraintSpace::horizontal(100.0),
+        ),
+        "grid-template-columns",
+        "missing",
+    )
+}
+
+#[test]
+fn nested_subgrid_maps_to_the_grandparent_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "300px"),
+        ("grid-template-columns", "100px 100px 100px"),
+    ]);
+    let middle = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 3"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let inner = styles(&[
+        ("display", "grid"),
+        ("grid-column", "2 / span 2"),
+        ("grid-template-columns", "subgrid"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "1"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let inner_box = element(&inner, vec![grid_child(&item)]);
+    let middle_box = element(&middle, vec![Node::Element(inner_box)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(middle_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(300.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let middle_frag = &laid.fragment_tree.root.children[0];
+    let inner_frag = &middle_frag.children[0];
+    near("inner", inner_frag.rect.x, 100.0)?;
+    near("item", inner_frag.children[0].rect.x, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_local_names_place_the_second_track() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "[main] 100px [side] 100px [end]"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid [label] [field]"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("grid-column", "main"),
+        ("grid-row", "1"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("grid-column", "field"),
+        ("grid-row", "1"),
+        ("width", "12px"),
+        ("height", "6px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&first), grid_child(&second)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children[0].children;
+    near("main", kids[0].rect.x, 0.0)?;
+    near("field", kids[1].rect.x, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_ignores_names_past_its_lines() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid [a] [b] [c] [d]"),
+    ]);
+    let kept = styles(&[
+        ("display", "block"),
+        ("grid-column", "c"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&kept)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "c",
+        laid.fragment_tree.root.children[0].children[0].rect.x,
+        100.0,
+    )?;
+
+    let dropped = styles(&[
+        ("display", "block"),
+        ("grid-column", "d"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&dropped)]);
+    expect_unsupported(
+        layout(
+            &element(&root_style, vec![Node::Element(sub_box)]),
+            &fonts()?,
+            &ConstraintSpace::horizontal(200.0),
+        ),
+        "grid-line",
+        "name",
+    )
+}
+
+#[test]
+fn subgrid_repeat_names_the_requested_occurrence() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid repeat(2, [a])"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "a 2"),
+        ("width", "10px"),
+        ("height", "8px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "x",
+        laid.fragment_tree.root.children[0].children[0].rect.x,
+        100.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_auto_fill_names_every_line() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+    ]);
+    let sub = styles(&[
+        ("display", "grid"),
+        ("grid-column", "1 / span 2"),
+        ("grid-template-columns", "subgrid repeat(auto-fill, [x])"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("grid-column", "x 1 / x 3"),
+        ("height", "10px"),
+    ]);
+    let sub_box = element(&sub, vec![grid_child(&item)]);
+    let laid = layout(
+        &element(&root_style, vec![Node::Element(sub_box)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    near(
+        "span",
+        laid.fragment_tree.root.children[0].children[0].rect.width,
+        200.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn subgrid_rejects_a_track_size_after_the_keyword() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "100px"),
+        ("grid-template-columns", "subgrid 10px"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    expect_unsupported(
+        layout(
+            &element(&root_style, vec![grid_child(&item)]),
+            &fonts()?,
+            &ConstraintSpace::horizontal(100.0),
+        ),
+        "grid-template-columns",
+        "subgrid",
+    )
+}
+
+fn column_child(height: &str) -> ComputedStyle {
+    styles(&[("display", "block"), ("height", height)])
+}
+
+fn repeated(style: &ComputedStyle, count: usize) -> Vec<Node<'_>> {
+    (0..count)
+        .map(|_| Node::Element(element(style, Vec::new())))
+        .collect()
+}
+
+fn lay_columns(root: &ElementNode<'_>, width: f64) -> Result<ae_layout::LayoutResult, String> {
+    layout(root, &fonts()?, &ConstraintSpace::horizontal(width)).map_err(|err| err.to_string())
+}
+
+#[test]
+fn multicol_count_balances_three_blocks() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 3));
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 80.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 3 {
+        return Err(format!("{} children", kids.len()));
+    }
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("first width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 0.0)?;
+    near("second y", kids[1].rect.y, 40.0)?;
+    near("third x", kids[2].rect.x, 100.0)?;
+    near("third y", kids[2].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_gap_separates_the_columns() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "220px"),
+        ("column-count", "2"),
+        ("column-gap", "20px"),
+    ]);
+    let child = column_child("30px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 220.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 120.0)?;
+    near("second width", kids[1].rect.width, 100.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_width_stretches_to_fill() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-width", "80px"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_count_and_width_keep_the_fitted_count() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "4"),
+        ("column-width", "80px"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("20px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_normal_gap_is_one_em() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("width", "220px"),
+        ("column-count", "2"),
+    ]);
+    let child = column_child("16px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 220.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_percentage_width_uses_the_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let child = styles(&[("display", "block"), ("width", "50%"), ("height", "20px")]);
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("width", kids[0].rect.width, 50.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("second width", kids[1].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_fill_auto_fills_the_first_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "300px"),
+        ("height", "200px"),
+        ("column-count", "3"),
+        ("column-gap", "0px"),
+        ("column-fill", "auto"),
+    ]);
+    let child = column_child("50px");
+    let root = element(&root_style, repeated(&child, 6));
+    let laid = lay_columns(&root, 300.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 6 {
+        return Err(format!("{} children", kids.len()));
+    }
+    near("fourth x", kids[3].rect.x, 0.0)?;
+    near("fourth y", kids[3].rect.y, 150.0)?;
+    near("fifth x", kids[4].rect.x, 100.0)?;
+    near("fifth y", kids[4].rect.y, 0.0)?;
+    near("sixth x", kids[5].rect.x, 100.0)?;
+    near("sixth y", kids[5].rect.y, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_fill_balance_shares_a_fixed_height() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "300px"),
+        ("height", "200px"),
+        ("column-count", "3"),
+        ("column-gap", "0px"),
+        ("column-fill", "balance"),
+    ]);
+    let child = column_child("50px");
+    let root = element(&root_style, repeated(&child, 6));
+    let laid = lay_columns(&root, 300.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("second y", kids[1].rect.y, 50.0)?;
+    near("third x", kids[2].rect.x, 100.0)?;
+    near("fifth x", kids[4].rect.x, 200.0)?;
+    near("fifth y", kids[4].rect.y, 0.0)?;
+    near("sixth y", kids[5].rect.y, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_count_one_stays_one_block() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "1"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("width", kids[0].rect.width, 200.0)?;
+    near("second x", kids[1].rect.x, 0.0)?;
+    near("second y", kids[1].rect.y, 40.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_width_that_fits_once_stays_one_block() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-width", "150px"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 1));
+    let laid = lay_columns(&root, 200.0)?;
+    near(
+        "width",
+        laid.fragment_tree.root.children[0].rect.width,
+        200.0,
+    )?;
+    near("height", laid.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_break_before_moves_the_next_block() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let plain = column_child("40px");
+    let broken = styles(&[
+        ("display", "block"),
+        ("height", "40px"),
+        ("break-before", "column"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&plain, Vec::new())),
+            Node::Element(element(&broken, Vec::new())),
+            Node::Element(element(&plain, Vec::new())),
+        ],
+    );
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 80.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("second y", kids[1].rect.y, 0.0)?;
+    near("third x", kids[2].rect.x, 100.0)?;
+    near("third y", kids[2].rect.y, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_margins_stay_in_their_column() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let first = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "30px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&second, Vec::new())),
+        ],
+    );
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 50.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("second y", kids[1].rect.y, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_padding_offsets_both_columns() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-left", "10px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 200.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 10.0)?;
+    near("first width", kids[0].rect.width, 95.0)?;
+    near("second x", kids[1].rect.x, 105.0)?;
+    near("second width", kids[1].rect.width, 95.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_splits_a_nested_block() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let outer_style = styles(&[("display", "block")]);
+    let inner = column_child("40px");
+    let outer = element(&outer_style, repeated(&inner, 2));
+    let root = element(&root_style, vec![Node::Element(outer)]);
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 2 {
+        return Err(format!("{} fragments", kids.len()));
+    }
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("first height", kids[0].rect.height, 40.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("second height", kids[1].rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_span_all_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-span", "all"),
+    ]);
+    let child = column_child("10px");
+    expect_unsupported(
+        layout(
+            &element(&root_style, repeated(&child, 1)),
+            &fonts()?,
+            &ConstraintSpace::horizontal(200.0),
+        ),
+        "column-span",
+        "all",
+    )
+}
+
+#[test]
+fn multicol_width_percentage_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-width", "50%"),
+    ]);
+    let child = column_child("10px");
+    expect_unsupported(
+        layout(
+            &element(&root_style, repeated(&child, 1)),
+            &fonts()?,
+            &ConstraintSpace::horizontal(200.0),
+        ),
+        "column-width",
+        "50%",
     )
 }

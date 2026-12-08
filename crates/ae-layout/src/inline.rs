@@ -2,28 +2,64 @@
 
 //! Inline formatting context.
 //!
-//! Spec: CSS 2.2 §9.4.2 (inline formatting) and §9.5 (floats shorten line boxes);
+//! Spec: CSS 2.2 §9.2.2 and §9.4.2 (atomic inlines and inline formatting),
+//! §10.3.9 (inline-block shrink-to-fit), §9.5 (floats shorten line boxes);
 //! CSS Text 3 §4.1 (white space) and §5 (line breaking and alignment).
 //! Wrapping is greedy over UAX #14 opportunities, plus `word-break: break-all`
-//! and `overflow-wrap`. Missing glyphs stay in the line.
+//! and `overflow-wrap`. An atomic inline is one unbreakable margin box.
+//! Missing glyphs stay in the line.
 
 use ae_style::ComputedStyle;
 use ae_text::{Cluster, FontSet, shape_text};
 
+use crate::block::{BlockContext, layout_block};
 use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::ExclusionSpace;
-use crate::flow::{EPS, near};
+use crate::flow::{EPS, near, shift_fragment};
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph};
 use crate::token::BreakToken;
 use crate::tree::ElementNode;
 use crate::used::{
-    Inherited, OverflowWrap, TextAlign, UsedStyle, WhiteSpace, WordBreak, resolve, resolve_length,
+    Inherited, OverflowWrap, Role, TextAlign, UsedStyle, WhiteSpace, WordBreak, margin_px, resolve,
+    resolve_length,
 };
 
 pub(crate) struct InlineItem<'a> {
     pub origin: usize,
+    /// Relative inline ancestors, outer to inner. `lead` and `tail` are set on
+    /// the first and last in-flow item of that inline.
+    pub edges: Vec<RelEdge>,
     pub body: InlineBody<'a>,
+}
+
+impl<'a> InlineItem<'a> {
+    pub(crate) fn new(origin: usize, body: InlineBody<'a>) -> Self {
+        Self {
+            origin,
+            edges: Vec::new(),
+            body,
+        }
+    }
+}
+
+/// One `position: relative` inline ancestor of an in-flow item.
+///
+/// Spec: CSS 2.2 §10.1.4. The padding edge is the absolute containing block
+/// when this inline generates a single box.
+#[derive(Clone)]
+pub(crate) struct RelEdge {
+    pub path: Vec<usize>,
+    pub lead: f64,
+    pub tail: f64,
+    pub margin_left: f64,
+    pub pad_left: f64,
+    pub pad_right: f64,
+    pub pad_top: f64,
+    pub pad_bottom: f64,
+    pub border_left: f64,
+    pub ascent: f64,
+    pub descent: f64,
 }
 
 pub(crate) enum InlineBody<'a> {
@@ -33,7 +69,12 @@ pub(crate) enum InlineBody<'a> {
         inherited: Inherited,
     },
     Float(&'a ElementNode<'a>),
-    Atomic(&'a ElementNode<'a>),
+    Atomic {
+        element: &'a ElementNode<'a>,
+        inherited: Inherited,
+    },
+    /// A relative inline with no in-flow content. It still generates a box.
+    Marker,
 }
 
 pub(crate) struct LineContext<'a> {
@@ -51,6 +92,8 @@ pub(crate) struct LineLayout {
     pub floats: Vec<Fragment>,
     pub end_y: f64,
     pub break_token: Option<BreakToken>,
+    /// Padding edges of relative inlines that generated one box.
+    pub inline_bounds: Vec<(Vec<usize>, PhysicalRect)>,
 }
 
 struct ShapedRun {
@@ -60,6 +103,15 @@ struct ShapedRun {
     word_break: WordBreak,
     overflow_wrap: OverflowWrap,
     wraps: bool,
+}
+
+struct AtomicBox {
+    fragment: Fragment,
+    margin_width: f64,
+    margin_left: f64,
+    above: f64,
+    below: f64,
+    baseline: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +132,7 @@ pub(crate) fn layout_lines(
     let mut local_y = ctx.content_y;
     let mut lines = Vec::new();
     let mut floats = Vec::new();
+    let mut spans = Vec::new();
     let mut first_line = resume.is_none();
     loop {
         if cursor.item >= runs.len() {
@@ -93,11 +146,12 @@ pub(crate) fn layout_lines(
             cursor.cluster = 0;
             continue;
         }
-        if runs[cursor.item]
-            .shaped
-            .as_ref()
-            .is_none_or(|run| cursor.cluster >= run.clusters.len())
-            && !runs[cursor.item].is_float
+        if !runs[cursor.item].is_marker
+            && runs[cursor.item].atomic.is_none()
+            && runs[cursor.item]
+                .shaped
+                .as_ref()
+                .is_none_or(|run| cursor.cluster >= run.clusters.len())
         {
             cursor.item += 1;
             cursor.cluster = 0;
@@ -127,6 +181,7 @@ pub(crate) fn layout_lines(
                 floats,
                 end_y: local_y,
                 break_token: Some(token_at(&runs, cursor)),
+                inline_bounds: single_line_bounds(spans),
             });
         }
         let height = fitted.height.max(strut_height);
@@ -139,7 +194,8 @@ pub(crate) fn layout_lines(
             ascent,
             ctx,
         };
-        let fragment = build_line(&runs, cursor, &fitted, &frame);
+        let (fragment, line_spans) = build_line(&runs, cursor, &fitted, &frame);
+        spans.extend(line_spans);
         lines.push(fragment);
         local_y += height;
         cursor = fitted.end;
@@ -153,13 +209,34 @@ pub(crate) fn layout_lines(
         floats,
         end_y: local_y,
         break_token: None,
+        inline_bounds: single_line_bounds(spans),
     })
+}
+
+fn single_line_bounds(spans: Vec<(Vec<usize>, PhysicalRect)>) -> Vec<(Vec<usize>, PhysicalRect)> {
+    let mut counts = std::collections::BTreeMap::<Vec<usize>, (usize, PhysicalRect)>::new();
+    for (path, rect) in spans {
+        let entry = counts.entry(path).or_insert((0, rect));
+        entry.0 += 1;
+        entry.1 = rect;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(path, (count, rect))| (count == 1).then_some((path, rect)))
+        .collect()
 }
 
 struct Run {
     is_float: bool,
+    is_marker: bool,
     element: Option<usize>,
     shaped: Option<ShapedRun>,
+    atomic: Option<AtomicBox>,
+    lead: f64,
+    tail: f64,
+    edges: Vec<RelEdge>,
+    marker_ascent: f64,
+    marker_descent: f64,
 }
 
 struct Band {
@@ -178,15 +255,47 @@ struct Fit {
 fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Run>, LayoutError> {
     let mut runs = Vec::new();
     for (index, item) in items.iter().enumerate() {
+        let (lead, tail) = edge_gaps(&item.edges);
         match &item.body {
             InlineBody::Float(_) => runs.push(Run {
                 is_float: true,
+                is_marker: false,
                 element: Some(index),
                 shaped: None,
+                atomic: None,
+                lead: 0.0,
+                tail: 0.0,
+                edges: Vec::new(),
+                marker_ascent: 0.0,
+                marker_descent: 0.0,
             }),
-            InlineBody::Atomic(_) => {
-                return Err(LayoutError::unsupported("display", "inline-block"));
+            InlineBody::Marker => {
+                let (ascent, descent) = edge_font(&item.edges);
+                runs.push(Run {
+                    is_float: false,
+                    is_marker: true,
+                    element: None,
+                    shaped: None,
+                    atomic: None,
+                    lead,
+                    tail,
+                    edges: item.edges.clone(),
+                    marker_ascent: ascent,
+                    marker_descent: descent,
+                });
             }
+            InlineBody::Atomic { element, inherited } => runs.push(Run {
+                is_float: false,
+                is_marker: false,
+                element: Some(index),
+                shaped: None,
+                atomic: Some(layout_atomic(element, *inherited, ctx)?),
+                lead,
+                tail,
+                edges: item.edges.clone(),
+                marker_ascent: 0.0,
+                marker_descent: 0.0,
+            }),
             InlineBody::Text {
                 text,
                 style,
@@ -200,7 +309,14 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 let shaped = shape_text(&prepared, &used.font, ctx.fonts)?;
                 runs.push(Run {
                     is_float: false,
+                    is_marker: false,
                     element: None,
+                    atomic: None,
+                    lead,
+                    tail,
+                    edges: item.edges.clone(),
+                    marker_ascent: 0.0,
+                    marker_descent: 0.0,
                     shaped: Some(ShapedRun {
                         clusters: shaped.clusters,
                         letter_spacing: used.letter_spacing,
@@ -214,6 +330,18 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
         }
     }
     Ok(runs)
+}
+
+fn edge_gaps(edges: &[RelEdge]) -> (f64, f64) {
+    let lead = edges.iter().map(|edge| edge.lead).sum();
+    let tail = edges.iter().map(|edge| edge.tail).sum();
+    (lead, tail)
+}
+
+fn edge_font(edges: &[RelEdge]) -> (f64, f64) {
+    let ascent = edges.iter().map(|edge| edge.ascent).fold(0.0, f64::max);
+    let descent = edges.iter().map(|edge| edge.descent).fold(0.0, f64::max);
+    (ascent, descent)
 }
 
 fn place_item_float(
@@ -313,77 +441,65 @@ fn line_band(
     }
 }
 
+struct LineInk {
+    end: Cursor,
+    ink: f64,
+    ascent: f64,
+    descent: f64,
+    last_break: Option<(Cursor, f64)>,
+    progressed: bool,
+}
+
 fn fit_line(runs: &[Run], start: Cursor, available: f64) -> Fit {
-    let mut end = Cursor {
-        item: start.item,
-        cluster: start.cluster,
+    let mut line = LineInk {
+        end: start,
+        ink: 0.0,
+        ascent: 0.0,
+        descent: 0.0,
+        last_break: None,
+        progressed: false,
     };
-    let mut ink = 0.0_f64;
-    let mut ascent = 0.0_f64;
-    let mut descent = 0.0_f64;
-    let mut last_break: Option<(Cursor, f64)> = None;
-    let mut progressed = false;
-    while let Some(cluster) = cluster_of(runs, &end) {
-        let Some(shaped) = runs[end.item].shaped.as_ref() else {
-            break;
-        };
-        let at_start = !progressed;
-        if !at_start && (cluster.is_newline || cluster.mandatory_break && cluster.advance <= EPS) {
+    while line.end.item < runs.len() {
+        if runs[line.end.item].is_float {
             break;
         }
-        if !at_start && can_break(cluster, shaped) {
-            last_break = Some((
-                Cursor {
-                    item: end.item,
-                    cluster: end.cluster,
-                },
-                ink,
-            ));
-        }
-        let spacing = extra_spacing(cluster, shaped, ink);
-        let next = if cluster.is_space || cluster.is_newline {
-            ink
-        } else {
-            ink + cluster.advance + spacing
-        };
-        if !cluster.is_space && !cluster.is_newline && next > available + EPS && !at_start {
-            if let Some((cursor, broken_ink)) = last_break {
-                end = cursor;
-                ink = broken_ink;
+        if runs[line.end.item].is_marker {
+            let extra = runs[line.end.item].lead + runs[line.end.item].tail;
+            if line.progressed && line.ink + extra > available + EPS {
                 break;
             }
-            if emergency(shaped) {
+            line.ink += extra;
+            line.progressed = true;
+            line.ascent = line.ascent.max(runs[line.end.item].marker_ascent);
+            line.descent = line.descent.max(runs[line.end.item].marker_descent);
+            line.end.item += 1;
+            line.end.cluster = 0;
+            continue;
+        }
+        if let Some(atomic) = runs[line.end.item].atomic.as_ref() {
+            let lead = runs[line.end.item].lead;
+            let tail = runs[line.end.item].tail;
+            let Some(next_ink) = absorb_atomic(
+                atomic,
+                line.progressed,
+                line.ink + lead,
+                available,
+                &mut line.ascent,
+                &mut line.descent,
+            ) else {
                 break;
-            }
+            };
+            line.ink = next_ink + tail;
+            line.progressed = true;
+            line.end.item += 1;
+            line.end.cluster = 0;
+            continue;
         }
-        if !cluster.is_newline {
-            progressed = true;
-            if !cluster.is_space {
-                ink = next;
-                ascent = ascent.max(cluster.ascent);
-                descent = descent.max(cluster.descent);
-            }
-        }
-        end.cluster += 1;
-        if cluster.is_newline {
+        if !consume_text(runs, &mut line, available) {
             break;
-        }
-        if cluster_of(runs, &end).is_none() {
-            let next_item = end.item + 1;
-            if runs
-                .get(next_item)
-                .is_some_and(|run| !run.is_float && run.shaped.is_some())
-            {
-                end = Cursor {
-                    item: next_item,
-                    cluster: 0,
-                };
-            } else {
-                break;
-            }
         }
     }
-    if !progressed && cluster_of(runs, &start).is_none() {
+    if !line.progressed && cluster_of(runs, &start).is_none() {
         return Fit {
             end: start,
             ink: 0.0,
@@ -393,12 +509,94 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64) -> Fit {
         };
     }
     Fit {
-        end,
-        ink,
-        ascent,
-        height: ascent + descent,
+        end: line.end,
+        ink: line.ink,
+        ascent: line.ascent,
+        height: line.ascent + line.descent,
         stuck: false,
     }
+}
+
+fn consume_text(runs: &[Run], line: &mut LineInk, available: f64) -> bool {
+    let Some(cluster) = cluster_of(runs, &line.end) else {
+        return false;
+    };
+    let Some(shaped) = runs[line.end.item].shaped.as_ref() else {
+        return false;
+    };
+    let at_start = !line.progressed;
+    if !at_start && (cluster.is_newline || cluster.mandatory_break && cluster.advance <= EPS) {
+        return false;
+    }
+    if !at_start && can_break(cluster, shaped) {
+        line.last_break = Some((line.end, line.ink));
+    }
+    let lead = if line.end.cluster == 0 {
+        runs[line.end.item].lead
+    } else {
+        0.0
+    };
+    let spacing = extra_spacing(cluster, shaped, line.ink + lead);
+    let next = if cluster.is_space || cluster.is_newline {
+        line.ink + lead
+    } else {
+        line.ink + lead + cluster.advance + spacing
+    };
+    if !cluster.is_space && !cluster.is_newline && next > available + EPS && !at_start {
+        if let Some((cursor, broken_ink)) = line.last_break {
+            line.end = cursor;
+            line.ink = broken_ink;
+            return false;
+        }
+        if emergency(shaped) {
+            return false;
+        }
+    }
+    if !cluster.is_newline {
+        line.progressed = true;
+        if !cluster.is_space {
+            line.ink = next;
+            line.ascent = line.ascent.max(cluster.ascent);
+            line.descent = line.descent.max(cluster.descent);
+        } else if lead > 0.0 {
+            line.ink += lead;
+        }
+    }
+    line.end.cluster += 1;
+    if cluster.is_newline {
+        return false;
+    }
+    if cluster_of(runs, &line.end).is_some() {
+        return true;
+    }
+    line.ink += runs[line.end.item].tail;
+    let next_item = line.end.item + 1;
+    if runs.get(next_item).is_some_and(|run| {
+        !run.is_float && (run.shaped.is_some() || run.atomic.is_some() || run.is_marker)
+    }) {
+        line.end = Cursor {
+            item: next_item,
+            cluster: 0,
+        };
+        return true;
+    }
+    false
+}
+
+fn absorb_atomic(
+    atomic: &AtomicBox,
+    progressed: bool,
+    ink: f64,
+    available: f64,
+    ascent: &mut f64,
+    descent: &mut f64,
+) -> Option<f64> {
+    if progressed && ink + atomic.margin_width > available + EPS {
+        return None;
+    }
+    *ascent = ascent.max(atomic.above);
+    *descent = descent.max(atomic.below);
+    Some(ink + atomic.margin_width)
 }
 
 fn cluster_of<'a>(runs: &'a [Run], cursor: &Cursor) -> Option<&'a Cluster> {
@@ -450,12 +648,18 @@ struct LineFrame<'a> {
     ctx: &'a LineContext<'a>,
 }
 
-fn build_line(runs: &[Run], start: Cursor, fitted: &Fit, frame: &LineFrame<'_>) -> Fragment {
+fn build_line(
+    runs: &[Run],
+    start: Cursor,
+    fitted: &Fit,
+    frame: &LineFrame<'_>,
+) -> (Fragment, Vec<(Vec<usize>, PhysicalRect)>) {
     let free = (frame.band.width - frame.indent - fitted.ink).max(0.0);
     let align = align_offset(frame.ctx.block.text_align, frame.ctx.block, free);
     let mut pen = frame.band.x + frame.indent + align;
     let baseline = frame.y + frame.ascent;
     let mut children = Vec::new();
+    let mut open = std::collections::BTreeMap::<Vec<usize>, OpenInline>::new();
     let mut cursor = Cursor {
         item: start.item,
         cluster: start.cluster,
@@ -463,7 +667,32 @@ fn build_line(runs: &[Run], start: Cursor, fitted: &Fit, frame: &LineFrame<'_>) 
     while cursor.item < fitted.end.item
         || (cursor.item == fitted.end.item && cursor.cluster < fitted.end.cluster)
     {
-        let Some(shaped) = runs.get(cursor.item).and_then(|run| run.shaped.as_ref()) else {
+        let Some(run) = runs.get(cursor.item) else {
+            break;
+        };
+        if run.is_marker {
+            pen = open_edges(pen, &run.edges, &mut open);
+            pen = close_edges(pen, &run.edges, &mut open);
+            cursor.item += 1;
+            cursor.cluster = 0;
+            continue;
+        }
+        if let Some(atomic) = run.atomic.as_ref() {
+            pen = open_edges(pen, &run.edges, &mut open);
+            let mut placed = atomic.fragment.clone();
+            shift_fragment(
+                &mut placed,
+                pen + atomic.margin_left,
+                baseline - atomic.baseline,
+            );
+            children.push(placed);
+            pen += atomic.margin_width;
+            pen = close_edges(pen, &run.edges, &mut open);
+            cursor.item += 1;
+            cursor.cluster = 0;
+            continue;
+        }
+        let Some(shaped) = run.shaped.as_ref() else {
             break;
         };
         let stop = if cursor.item == fitted.end.item {
@@ -471,11 +700,21 @@ fn build_line(runs: &[Run], start: Cursor, fitted: &Fit, frame: &LineFrame<'_>) 
         } else {
             shaped.clusters.len()
         };
+        let at_item_start = cursor.cluster == 0;
+        if at_item_start {
+            pen = open_edges(pen, &run.edges, &mut open);
+        } else {
+            note_open_edges(&run.edges, pen, &mut open);
+        }
         let (glyphs, advance) = paint_clusters(shaped, cursor.cluster, stop, pen, baseline);
         if !glyphs.is_empty() {
             children.push(text_fragment(pen, frame.y, advance, frame.height, glyphs));
         }
         pen += advance;
+        let finished = cursor.item != fitted.end.item || stop >= shaped.clusters.len();
+        if finished {
+            pen = close_edges(pen, &run.edges, &mut open);
+        }
         if cursor.item == fitted.end.item {
             break;
         }
@@ -487,7 +726,78 @@ fn build_line(runs: &[Run], start: Cursor, fitted: &Fit, frame: &LineFrame<'_>) 
         PhysicalRect::new(frame.band.x, frame.y, frame.band.width, frame.height),
     );
     line.children = children;
-    line
+    let spans = open
+        .into_iter()
+        .map(|(path, span)| (path, inline_padding_box(&span, baseline)))
+        .collect();
+    (line, spans)
+}
+
+struct OpenInline {
+    start_pen: f64,
+    content_end: f64,
+    edge: RelEdge,
+}
+
+fn note_open_edges(
+    edges: &[RelEdge],
+    pen: f64,
+    open: &mut std::collections::BTreeMap<Vec<usize>, OpenInline>,
+) {
+    for edge in edges {
+        open.entry(edge.path.clone()).or_insert_with(|| OpenInline {
+            start_pen: pen,
+            content_end: pen,
+            edge: edge.clone(),
+        });
+    }
+}
+
+fn open_edges(
+    mut pen: f64,
+    edges: &[RelEdge],
+    open: &mut std::collections::BTreeMap<Vec<usize>, OpenInline>,
+) -> f64 {
+    for edge in edges {
+        if !open.contains_key(&edge.path) {
+            open.insert(
+                edge.path.clone(),
+                OpenInline {
+                    start_pen: pen,
+                    content_end: pen,
+                    edge: edge.clone(),
+                },
+            );
+        }
+        pen += edge.lead;
+    }
+    pen
+}
+
+fn close_edges(
+    mut pen: f64,
+    edges: &[RelEdge],
+    open: &mut std::collections::BTreeMap<Vec<usize>, OpenInline>,
+) -> f64 {
+    for edge in edges.iter().rev() {
+        if let Some(span) = open.get_mut(&edge.path) {
+            span.content_end = pen;
+        }
+        pen += edge.tail;
+    }
+    pen
+}
+
+fn inline_padding_box(span: &OpenInline, baseline: f64) -> PhysicalRect {
+    let edge = &span.edge;
+    let left = span.start_pen + edge.margin_left + edge.border_left;
+    let content = (span.content_end - (left + edge.pad_left)).max(0.0);
+    PhysicalRect::new(
+        left,
+        baseline - edge.ascent - edge.pad_top,
+        edge.pad_left + content + edge.pad_right,
+        (edge.pad_top + edge.ascent + edge.descent + edge.pad_bottom).max(0.0),
+    )
 }
 
 fn paint_clusters(
@@ -640,6 +950,63 @@ fn finite_stops(tab_size: f64) -> usize {
         return 0;
     }
     format!("{:.0}", tab_size.round()).parse().unwrap_or(8)
+}
+
+fn layout_atomic(
+    element: &ElementNode<'_>,
+    inherited: Inherited,
+    ctx: &LineContext<'_>,
+) -> Result<AtomicBox, LayoutError> {
+    let constraint = ConstraintSpace {
+        available_inline: ctx.content_width,
+        available_block: None,
+        percentage_inline_basis: ctx.content_width,
+        percentage_block_basis: ctx.constraint.percentage_block_basis,
+        bfc_inline_offset: 0.0,
+        bfc_block_offset: 0.0,
+        fragmentainer_block_size: None,
+        scroll_inline: 0.0,
+        scroll_block: 0.0,
+    };
+    let block_ctx = BlockContext::new(ctx.fonts, &constraint, Role::Atomic, None, inherited);
+    let mut exclusions = ExclusionSpace::new();
+    let laid = layout_block(element, &block_ctx, &mut exclusions)?;
+    let used = resolve(element.style, &inherited)?;
+    let basis = ctx.content_width;
+    let margin_top =
+        margin_px(&used.margin.top, used.font_size, used.root_font_size, basis).unwrap_or(0.0);
+    let margin_bottom = margin_px(
+        &used.margin.bottom,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    )
+    .unwrap_or(0.0);
+    let border_height = laid.fragment.rect.height;
+    let baseline = text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom);
+    Ok(AtomicBox {
+        margin_width: laid.margin_left + laid.fragment.rect.width + laid.margin_right,
+        margin_left: laid.margin_left,
+        above: margin_top + baseline,
+        below: margin_bottom + border_height - baseline,
+        baseline,
+        fragment: laid.fragment,
+    })
+}
+
+fn text_baseline(fragment: &Fragment) -> Option<f64> {
+    let mut baseline = None;
+    note_baseline(fragment, &mut baseline);
+    baseline
+}
+
+fn note_baseline(fragment: &Fragment, baseline: &mut Option<f64>) {
+    if let Some(glyph) = fragment.glyphs.last() {
+        *baseline = Some(glyph.y);
+    }
+    for child in &fragment.children {
+        note_baseline(child, baseline);
+    }
 }
 
 pub(crate) fn measure_text(

@@ -7,9 +7,10 @@
 //! §10.3.7 and §10.6.4 (absolute non-replaced sizes), §10.4 and §10.7
 //! (min and max on a solved absolute).
 
+use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
-use crate::fragment::{Fragment, translate};
+use crate::fragment::{Fragment, PhysicalRect, StickyInsets, translate};
 use crate::used::{
     BoxSizing, Edges, Position, Specified, SpecifiedPx, UsedStyle, padding_px, resolve_length,
 };
@@ -295,6 +296,154 @@ fn inset_px(spec: &crate::used::Specified, style: &UsedStyle, basis: Option<f64>
     crate::used::resolve_specified(spec, style.font_size, style.root_font_size, basis).px()
 }
 
+pub(crate) fn sticky_insets(
+    style: &UsedStyle,
+    inline_basis: f64,
+    block_basis: Option<f64>,
+) -> StickyInsets {
+    let margin = |spec: &Specified| {
+        crate::used::margin_px(spec, style.font_size, style.root_font_size, inline_basis)
+            .unwrap_or(0.0)
+    };
+    StickyInsets {
+        top: inset_px(&style.inset.top, style, block_basis),
+        right: inset_px(&style.inset.right, style, Some(inline_basis)),
+        bottom: inset_px(&style.inset.bottom, style, block_basis),
+        left: inset_px(&style.inset.left, style, Some(inline_basis)),
+        margin_top: margin(&style.margin.top),
+        margin_right: margin(&style.margin.right),
+        margin_bottom: margin(&style.margin.bottom),
+        margin_left: margin(&style.margin.left),
+    }
+}
+
+struct StickyPort {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: Option<f64>,
+}
+
+/// Shifts sticky boxes against the viewport scroll, then against nested scrollports.
+///
+/// Spec: CSS Position 3 sticky positioning. A sticky box stays in flow. Its
+/// margin box is pulled to the scrollport inset and clamped inside the
+/// containing block's padding edge. A non-visible `overflow` ancestor is that
+/// scrollport at scroll 0. An indefinite viewport block size ignores `bottom`.
+pub(crate) fn apply_sticky(fragment: &mut Fragment, constraint: &ConstraintSpace) {
+    let port = StickyPort {
+        x: constraint.scroll_inline,
+        y: constraint.scroll_block,
+        width: constraint.available_inline,
+        height: constraint.available_block,
+    };
+    apply_sticky_node(fragment, &port, None);
+}
+
+fn apply_sticky_node(fragment: &mut Fragment, port: &StickyPort, cb: Option<PhysicalRect>) {
+    if let Some(cb) = cb
+        && let Some(insets) = fragment.sticky
+    {
+        let (dx, dy) = sticky_delta(fragment.rect, insets, cb, port);
+        shift_fragment(fragment, dx, dy);
+    }
+    let child_cb = padding_rect(fragment);
+    let child_port = if fragment.scrollport {
+        StickyPort {
+            x: child_cb.x,
+            y: child_cb.y,
+            width: child_cb.width,
+            height: Some(child_cb.height),
+        }
+    } else {
+        StickyPort {
+            x: port.x,
+            y: port.y,
+            width: port.width,
+            height: port.height,
+        }
+    };
+    for child in &mut fragment.children {
+        apply_sticky_node(child, &child_port, Some(child_cb));
+    }
+}
+
+fn padding_rect(fragment: &Fragment) -> PhysicalRect {
+    let border = fragment.border;
+    PhysicalRect::new(
+        fragment.rect.x + border.left,
+        fragment.rect.y + border.top,
+        (fragment.rect.width - border.left - border.right).max(0.0),
+        (fragment.rect.height - border.top - border.bottom).max(0.0),
+    )
+}
+
+fn sticky_delta(
+    rect: PhysicalRect,
+    insets: StickyInsets,
+    cb: PhysicalRect,
+    port: &StickyPort,
+) -> (f64, f64) {
+    let x = sticky_axis(&AxisSticky {
+        start: rect.x,
+        size: rect.width,
+        start_inset: insets.left,
+        end_inset: insets.right,
+        margin_start: insets.margin_left,
+        margin_end: insets.margin_right,
+        cb_start: cb.x,
+        cb_size: cb.width,
+        port_start: port.x,
+        port_size: Some(port.width),
+    });
+    let y = sticky_axis(&AxisSticky {
+        start: rect.y,
+        size: rect.height,
+        start_inset: insets.top,
+        end_inset: insets.bottom,
+        margin_start: insets.margin_top,
+        margin_end: insets.margin_bottom,
+        cb_start: cb.y,
+        cb_size: cb.height,
+        port_start: port.y,
+        port_size: port.height,
+    });
+    (x - rect.x, y - rect.y)
+}
+
+struct AxisSticky {
+    start: f64,
+    size: f64,
+    start_inset: Option<f64>,
+    end_inset: Option<f64>,
+    margin_start: f64,
+    margin_end: f64,
+    cb_start: f64,
+    cb_size: f64,
+    port_start: f64,
+    port_size: Option<f64>,
+}
+
+fn sticky_axis(axis: &AxisSticky) -> f64 {
+    let mut next = axis.start;
+    if let Some(inset) = axis.start_inset {
+        next = next.max(axis.port_start + inset);
+    }
+    if let (Some(end), Some(visible)) = (axis.end_inset, axis.port_size) {
+        next = next.min(axis.port_start + visible - end - axis.size);
+        if let Some(inset) = axis.start_inset {
+            next = next.max(axis.port_start + inset);
+        }
+    }
+    let min = axis.cb_start + axis.margin_start;
+    let max = axis.cb_start + axis.cb_size - axis.margin_end - axis.size;
+    if max >= min {
+        next.clamp(min, max)
+    } else {
+        min
+    }
+}
+
 pub(crate) fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
     translate(fragment, dx, dy);
 }
@@ -360,10 +509,27 @@ pub(crate) fn solve_absolute(
     inline_content: (f64, f64),
     block_content: Option<f64>,
 ) -> Result<AbsUsed, LayoutError> {
+    solve_absolute_basis(
+        style,
+        cb,
+        static_pos,
+        inline_content,
+        block_content,
+        Some(cb.height),
+    )
+}
+
+pub(crate) fn solve_absolute_basis(
+    style: &UsedStyle,
+    cb: AbsContaining,
+    static_pos: Option<AbsStatic>,
+    inline_content: (f64, f64),
+    block_content: Option<f64>,
+    height_basis: Option<f64>,
+) -> Result<AbsUsed, LayoutError> {
     let font = style.font_size;
     let root = style.root_font_size;
     let width_basis = Some(cb.width);
-    let height_basis = Some(cb.height);
     let extra_x = style.border.horizontal()
         + padding_px(&style.padding.left, font, root, cb.width)
         + padding_px(&style.padding.right, font, root, cb.width);

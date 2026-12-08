@@ -53,6 +53,10 @@ pub(crate) enum Role {
     FlexItem,
     GridItem,
     TableCell,
+    /// A table caption laid out as a block box outside the table grid border.
+    Caption,
+    /// An atomic inline: `inline-block`, `inline-flex`, `inline-grid`, or `inline-table`.
+    Atomic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +140,33 @@ pub(crate) enum OverflowAxes {
     NotVisible,
 }
 
+/// `column-fill` for a multicol container.
+///
+/// Spec: CSS Multicol 1 §4. Initial value is `balance`. `balance-all` is rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnFill {
+    Balance,
+    Auto,
+}
+
+/// Specified `column-count` and `column-width`.
+///
+/// `None` means `auto`. A container is a multicol when either is set.
+/// Spec: CSS Multicol 1 §3.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnSpec {
+    pub count: Option<u32>,
+    pub width: Option<f64>,
+    pub fill: ColumnFill,
+}
+
+impl ColumnSpec {
+    /// Either longhand is not `auto`, so the box is a multicol container.
+    pub(crate) fn is_container(self) -> bool {
+        self.count.is_some() || self.width.is_some()
+    }
+}
+
 /// A length that still needs a percentage basis, or a keyword.
 #[derive(Debug, Clone)]
 pub(crate) enum Specified {
@@ -181,13 +212,15 @@ impl UsedMargin {
 
 /// CSS `position` values this formatter lays out.
 ///
-/// Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `sticky` is rejected.
+/// Spec: CSS 2.2 §9.3.1, §9.6, §9.7 and CSS Position 3 sticky offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Position {
     Static,
     Relative,
     Absolute,
     Fixed,
+    /// In-flow, then shifted against the nearest scrollport and clamped to the containing block.
+    Sticky,
 }
 
 impl Position {
@@ -236,6 +269,7 @@ pub(crate) struct UsedStyle {
     pub tab_size: f64,
     pub container: Option<ContainerKind>,
     pub container_names: Vec<String>,
+    pub columns: ColumnSpec,
 }
 
 pub(crate) fn resolve(
@@ -308,6 +342,7 @@ pub(crate) fn resolve(
         tab_size: tab_size_of(style, font_size, inherited.root_font_size)?,
         container: container_kind_of(style)?,
         container_names: container_names_of(style)?,
+        columns: columns_of(style, font_size, inherited.root_font_size)?,
         font,
         font_size,
         root_font_size: inherited.root_font_size,
@@ -317,7 +352,13 @@ pub(crate) fn resolve(
 pub(crate) fn blockify(display: Display, role: Role) -> Display {
     let forced = matches!(
         role,
-        Role::Root | Role::Float | Role::FlexItem | Role::GridItem | Role::TableCell
+        Role::Root
+            | Role::Float
+            | Role::FlexItem
+            | Role::GridItem
+            | Role::TableCell
+            | Role::Caption
+            | Role::Atomic
     );
     if !forced {
         return display;
@@ -383,17 +424,36 @@ pub(crate) fn is_table_internal(display: Display) -> bool {
 pub(crate) fn establishes_bfc(style: &UsedStyle, role: Role) -> bool {
     matches!(
         role,
-        Role::Root | Role::Float | Role::FlexItem | Role::GridItem | Role::TableCell
+        Role::Root
+            | Role::Float
+            | Role::FlexItem
+            | Role::GridItem
+            | Role::TableCell
+            | Role::Caption
+            | Role::Atomic
     ) || matches!(
         style.display,
         Display::FlowRoot | Display::InlineBlock | Display::Flex | Display::Grid | Display::Table
     ) || style.float_side.is_some()
         || style.position.is_out_of_flow()
         || style.overflow == OverflowAxes::NotVisible
+        || style.columns.is_container()
 }
 
 /// Anonymous block (CSS 2.2 §9.2.1.1): inherited longhands, initial box edges.
 pub(crate) fn anonymous_style(parent: &ComputedStyle) -> ComputedStyle {
+    anonymous_box(parent, "block")
+}
+
+/// Anonymous table (CSS 2.2 §17.2.1).
+///
+/// Inherited longhands come from the parent. `border-spacing` is left unset when
+/// the parent has none, so table layout keeps its 2px initial spacing.
+pub(crate) fn anonymous_table_style(parent: &ComputedStyle) -> ComputedStyle {
+    anonymous_box(parent, "table")
+}
+
+fn anonymous_box(parent: &ComputedStyle, display: &str) -> ComputedStyle {
     let mut properties = std::collections::HashMap::new();
     for (name, value) in &parent.properties {
         if is_inherited_property(name) {
@@ -404,7 +464,7 @@ pub(crate) fn anonymous_style(parent: &ComputedStyle) -> ComputedStyle {
         |map: &mut std::collections::HashMap<String, PropertyValue>, name: &str, value: &str| {
             map.insert(name.to_owned(), PropertyValue::Keyword(value.to_owned()));
         };
-    keyword(&mut properties, "display", "block");
+    keyword(&mut properties, "display", display);
     keyword(&mut properties, "float", "none");
     keyword(&mut properties, "clear", "none");
     keyword(&mut properties, "position", "static");
@@ -788,7 +848,7 @@ fn container_names_of(style: &ComputedStyle) -> Result<Vec<String>, LayoutError>
 }
 
 fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
-    // Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `sticky` is not absolute.
+    // Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `sticky` stays in flow.
     let value = one_keyword(
         style,
         "position",
@@ -799,7 +859,7 @@ fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
         "relative" => Ok(Position::Relative),
         "absolute" => Ok(Position::Absolute),
         "fixed" => Ok(Position::Fixed),
-        "sticky" => Err(LayoutError::unsupported("position", "sticky")),
+        "sticky" => Ok(Position::Sticky),
         _ => Ok(Position::Static),
     }
 }
@@ -980,14 +1040,111 @@ fn break_mode(style: &ComputedStyle, name: &str, alias: &str) -> Result<BreakMod
     })
 }
 
+fn columns_of(style: &ComputedStyle, font: f64, root: f64) -> Result<ColumnSpec, LayoutError> {
+    reject_column_extras(style)?;
+    Ok(ColumnSpec {
+        count: column_count_of(style)?,
+        width: column_width_of(style, font, root)?,
+        fill: column_fill_of(style)?,
+    })
+}
+
+fn reject_column_extras(style: &ComputedStyle) -> Result<(), LayoutError> {
+    reject_keyword(style, "column-span", &["none"])?;
+    reject_keyword(style, "column-rule-style", &["none"])?;
+    match style.get("column-rule") {
+        None => Ok(()),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(()),
+        Some(other) => Err(LayoutError::unsupported("column-rule", &other.serialize())),
+    }
+}
+
+fn reject_keyword(style: &ComputedStyle, name: &str, allowed: &[&str]) -> Result<(), LayoutError> {
+    match style.get(name) {
+        None => Ok(()),
+        Some(PropertyValue::Keyword(keyword)) if allowed.contains(&keyword.as_str()) => Ok(()),
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+fn column_fill_of(style: &ComputedStyle) -> Result<ColumnFill, LayoutError> {
+    match style.get("column-fill") {
+        None => Ok(ColumnFill::Balance),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "balance" => Ok(ColumnFill::Balance),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "auto" => Ok(ColumnFill::Auto),
+        Some(other) => Err(LayoutError::unsupported("column-fill", &other.serialize())),
+    }
+}
+
+fn column_count_of(style: &ComputedStyle) -> Result<Option<u32>, LayoutError> {
+    match style.get("column-count") {
+        None => Ok(None),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "auto" => Ok(None),
+        Some(PropertyValue::Number(value)) => column_count_number(*value),
+        Some(other) => Err(LayoutError::unsupported("column-count", &other.serialize())),
+    }
+}
+
+fn column_count_number(value: f64) -> Result<Option<u32>, LayoutError> {
+    let parsed = finite_integer(value)
+        .ok_or_else(|| LayoutError::unsupported("column-count", &value.to_string()))?;
+    if !(1..=10_000).contains(&parsed) {
+        return Err(LayoutError::unsupported("column-count", &value.to_string()));
+    }
+    u32::try_from(parsed)
+        .map(Some)
+        .map_err(|_| LayoutError::unsupported("column-count", &value.to_string()))
+}
+
+fn column_width_of(
+    style: &ComputedStyle,
+    font: f64,
+    root: f64,
+) -> Result<Option<f64>, LayoutError> {
+    match style.get("column-width") {
+        None => Ok(None),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "auto" => Ok(None),
+        Some(PropertyValue::Percentage(value)) => Err(LayoutError::unsupported(
+            "column-width",
+            &format!("{value}%"),
+        )),
+        Some(PropertyValue::LengthPercentage(length)) => definite_column_width(length, font, root),
+        Some(PropertyValue::Tokens(tokens)) => {
+            let length = LengthPercentage::parse(tokens).map_err(|_| {
+                LayoutError::unsupported(
+                    "column-width",
+                    &PropertyValue::Tokens(tokens.clone()).serialize(),
+                )
+            })?;
+            definite_column_width(&length, font, root)
+        }
+        Some(other) => Err(LayoutError::unsupported("column-width", &other.serialize())),
+    }
+}
+
+fn definite_column_width(
+    length: &LengthPercentage,
+    font: f64,
+    root: f64,
+) -> Result<Option<f64>, LayoutError> {
+    if let LengthPercentage::Percentage(value) = length {
+        return Err(LayoutError::unsupported(
+            "column-width",
+            &format!("{value}%"),
+        ));
+    }
+    match resolve_length(length, font, root, None) {
+        Some(px) if px >= 0.0 => Ok(Some(px)),
+        _ => Err(LayoutError::unsupported("column-width", "length")),
+    }
+}
+
 fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
     let keywords: &[(&str, &[&str])] = &[
         ("writing-mode", &["horizontal-tb"]),
         ("text-orientation", &["mixed"]),
         ("text-combine-upright", &["none"]),
         ("box-decoration-break", &["slice"]),
-        ("column-count", &["auto"]),
-        ("column-width", &["auto"]),
         ("font-kerning", &["auto", "normal"]),
         ("font-feature-settings", &["normal"]),
         ("font-variation-settings", &["normal"]),

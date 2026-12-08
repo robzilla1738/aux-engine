@@ -25,6 +25,10 @@ pub struct ConstraintSpace {
     pub bfc_block_offset: f64,
     /// Fragmentainer block size, when this box is being fragmented.
     pub fragmentainer_block_size: Option<f64>,
+    /// Viewport scroll on the inline axis, in the root border-box coordinate space.
+    pub scroll_inline: f64,
+    /// Viewport scroll on the block axis, in the root border-box coordinate space.
+    pub scroll_block: f64,
 }
 
 impl ConstraintSpace {
@@ -39,6 +43,8 @@ impl ConstraintSpace {
             bfc_inline_offset: 0.0,
             bfc_block_offset: 0.0,
             fragmentainer_block_size: None,
+            scroll_inline: 0.0,
+            scroll_block: 0.0,
         }
     }
 }

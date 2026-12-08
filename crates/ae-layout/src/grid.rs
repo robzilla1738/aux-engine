@@ -1,8 +1,16 @@
 //! Grid layout for explicit tracks in `horizontal-tb`.
 //!
-//! Spec: CSS Grid 1 §6.2, §6.4, §8–§9, and §10.2. Subgrid, `minmax`, `repeat`,
-//! named lines, and content tracks are rejected. Items are monolithic. Sparse
-//! auto-placement skips occupied cells; explicit areas may overlap.
+//! Spec: CSS Grid 1 §6.2, §6.4, §7.2, §8–§9, §10.2, and §11.4–§11.8. A column
+//! span that passes the explicit grid adds implicit columns from
+//! `grid-auto-columns` (the initial value is `auto`). A fixed `repeat()` count,
+//! a definite `minmax()`, `repeat(auto-fill)` / `repeat(auto-fit)`, named
+//! lines, and content-sized `auto`, `min-content`, `max-content`, `minmax()`,
+//! and `fit-content()` arguments are implemented. A grid item with `subgrid`
+//! adopts the parent tracks it spans and passes its items into that sizing.
+//! A `subgrid` line list adds local names on those lines; parent names remain.
+//! `subgrid` on a box that is not a grid item computes to `none`. Items are
+//! monolithic. Sparse auto-placement skips occupied cells;
+//! explicit areas may overlap.
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
@@ -10,7 +18,7 @@ use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{self, Role, UsedMargin, UsedStyle, resolve, resolve_specified};
-use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token};
+use ae_css::{BlockKind, ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 
 pub(crate) fn layout(
@@ -19,12 +27,20 @@ pub(crate) fn layout(
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     let ctx = GridCtx::new(element, env)?;
-    let columns = column_sizes(&ctx);
+    let explicit = ctx.columns.len();
     let mut row_count = ctx.rows.len();
-    let mut placed = place_items(element, &ctx, columns.len(), &mut row_count)?;
+    let mut placed = place_items(element, &ctx, explicit, &mut row_count)?;
     placed.sort_by_key(|item| item.index);
-    let measured = measure(&placed, &ctx, &columns, row_count)?;
-    let rows = row_sizes(&ctx, row_count, &measured);
+    let column_count = placed
+        .iter()
+        .fold(explicit, |count, item| count.max(item.col_end));
+    let mut columns = column_sizes(&ctx, column_count, &placed)?;
+    let col_collapsed = fit_mask(ctx.column_fit.clone(), columns.len(), &placed, true);
+    zero_collapsed(&mut columns, &col_collapsed);
+    let measured = measure(&placed, &ctx, &columns, &col_collapsed, row_count)?;
+    let mut rows = row_sizes(&ctx, row_count, &measured);
+    let row_collapsed = fit_mask(ctx.row_fit.clone(), rows.len(), &placed, false);
+    zero_collapsed(&mut rows, &row_collapsed);
     let mut fragments = Vec::new();
     let mut containers = Vec::new();
     put_items(
@@ -33,12 +49,14 @@ pub(crate) fn layout(
         &Tracks {
             columns: &columns,
             rows: &rows,
+            col_collapsed: &col_collapsed,
+            row_collapsed: &row_collapsed,
         },
         state.cursor,
         &mut fragments,
         &mut containers,
     )?;
-    let block = grid_block_size(&ctx, &rows);
+    let block = grid_block_size(&ctx, &rows, &row_collapsed);
     state.children = fragments;
     state.containers = containers;
     state.cursor += block;
@@ -53,11 +71,41 @@ struct GridCtx<'a> {
     content_width: f64,
     content_height: Option<f64>,
     columns: Vec<Track>,
+    auto_columns: Vec<Track>,
     rows: Vec<Track>,
+    /// Columns created by `repeat(auto-fit)` that collapse when empty.
+    column_fit: Option<std::ops::Range<usize>>,
+    /// Rows created by `repeat(auto-fit)` that collapse when empty.
+    row_fit: Option<std::ops::Range<usize>>,
+    /// Names on each column line, including the line after the last track.
+    column_lines: Vec<Vec<String>>,
+    /// Names on each row line, including the line after the last track.
+    row_lines: Vec<Vec<String>>,
     col_gap: f64,
     row_gap: f64,
     items: ItemAxes,
     tracks: StretchAxes,
+    /// Set when this axis is a subgrid adopted from the parent.
+    column_sub: SubgridFrame,
+    row_sub: SubgridFrame,
+}
+
+struct SubgridFrame {
+    lock: bool,
+    start: f64,
+    end: f64,
+    gutter: f64,
+}
+
+impl SubgridFrame {
+    fn open() -> Self {
+        Self {
+            lock: false,
+            start: 0.0,
+            end: 0.0,
+            gutter: 0.0,
+        }
+    }
 }
 
 struct ItemAxes {
@@ -77,24 +125,70 @@ impl<'a> GridCtx<'a> {
         let root = style.root_font_size;
         let content_width = env.metrics.solved.content;
         let content_height = env.metrics.content_height;
+        let adopted = env.ctx.adopted.as_ref();
+        let column_sub = subgrid_built(element, style, "grid-template-columns", adopted)?;
+        let row_sub = subgrid_built(element, style, "grid-template-rows", adopted)?;
+        let col_gap = column_sub.gap.unwrap_or(used::gap_px(
+            element.style,
+            "column-gap",
+            font,
+            root,
+            Some(content_width),
+        )?);
+        let row_gap = row_sub.gap.unwrap_or(used::gap_px(
+            element.style,
+            "row-gap",
+            font,
+            root,
+            content_height,
+        )?);
+        let columns = if establishes_subgrid(element.style, "grid-template-columns") {
+            let chunks = subgrid_chunks(element.style, "grid-template-columns")?;
+            adopted_tracks(adopted.and_then(|grid| grid.columns.as_ref()), &chunks)?
+        } else {
+            parse_tracks(&TrackParse {
+                style: element.style,
+                name: "grid-template-columns",
+                basis: Some(content_width),
+                font,
+                root,
+                allow_repeat: true,
+                gap: col_gap,
+                limit: Some(content_width),
+            })?
+        };
+        let rows = if establishes_subgrid(element.style, "grid-template-rows") {
+            let chunks = subgrid_chunks(element.style, "grid-template-rows")?;
+            adopted_tracks(adopted.and_then(|grid| grid.rows.as_ref()), &chunks)?
+        } else {
+            parse_tracks(&TrackParse {
+                style: element.style,
+                name: "grid-template-rows",
+                basis: content_height,
+                font,
+                root,
+                allow_repeat: true,
+                gap: row_gap,
+                limit: content_height,
+            })?
+        };
         Ok(Self {
             inherited: env.ctx.inherited.child(style),
-            columns: parse_tracks(
-                element.style,
-                "grid-template-columns",
-                Some(content_width),
-                font,
-                root,
-            )?,
-            rows: parse_tracks(
-                element.style,
-                "grid-template-rows",
-                content_height,
-                font,
-                root,
-            )?,
-            col_gap: used::gap_px(element.style, "column-gap", font, root, Some(content_width))?,
-            row_gap: used::gap_px(element.style, "row-gap", font, root, content_height)?,
+            columns: columns.tracks,
+            auto_columns: if column_sub.frame.lock {
+                Vec::new()
+            } else {
+                auto_column_tracks(element.style, Some(content_width), font, root)?
+            },
+            rows: rows.tracks,
+            column_fit: columns.fit,
+            row_fit: rows.fit,
+            column_lines: columns.lines,
+            row_lines: rows.lines,
+            col_gap,
+            row_gap,
+            column_sub: column_sub.frame,
+            row_sub: row_sub.frame,
             items: ItemAxes {
                 inline: axis_alignment(element.style, "justify-items")?,
                 block: axis_alignment(element.style, "align-items")?,
@@ -110,10 +204,410 @@ impl<'a> GridCtx<'a> {
     }
 }
 
+struct SubgridBuilt {
+    gap: Option<f64>,
+    frame: SubgridFrame,
+}
+
+fn is_grid_box(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("display"),
+        Some(PropertyValue::Keyword(display)) if display == "grid" || display == "inline-grid"
+    )
+}
+
+fn establishes_subgrid(style: &ComputedStyle, axis: &str) -> bool {
+    is_grid_box(style) && subgrid_value(style.get(axis)).is_some()
+}
+
+fn subgrid_value(value: Option<&PropertyValue>) -> Option<SubgridValue<'_>> {
+    match value? {
+        PropertyValue::Keyword(keyword) if keyword == "subgrid" => Some(SubgridValue::Bare),
+        PropertyValue::Tokens(tokens) if leading_ident_is(tokens, "subgrid") => {
+            Some(SubgridValue::Named(tokens))
+        }
+        _ => None,
+    }
+}
+
+enum SubgridValue<'a> {
+    Bare,
+    Named(&'a [ComponentValue]),
+}
+
+fn subgrid_built(
+    element: &ElementNode<'_>,
+    style: &UsedStyle,
+    axis: &str,
+    adopted: Option<&block::AdoptedGrid>,
+) -> Result<SubgridBuilt, LayoutError> {
+    if !establishes_subgrid(element.style, axis) {
+        return Ok(SubgridBuilt {
+            gap: None,
+            frame: SubgridFrame::open(),
+        });
+    }
+    let parent = if axis == "grid-template-rows" {
+        adopted.and_then(|grid| grid.rows.as_ref())
+    } else {
+        adopted.and_then(|grid| grid.columns.as_ref())
+    };
+    let Some(parent) = parent else {
+        return Ok(SubgridBuilt {
+            gap: None,
+            frame: SubgridFrame::open(),
+        });
+    };
+    let vertical = axis == "grid-template-rows";
+    let gap_name = if vertical { "row-gap" } else { "column-gap" };
+    Ok(SubgridBuilt {
+        gap: Some(parent.gap),
+        frame: SubgridFrame {
+            lock: true,
+            start: edge_extra(style, vertical, true),
+            end: edge_extra(style, vertical, false),
+            gutter: gutter_adjust(element.style, gap_name, parent.gap, style)?,
+        },
+    })
+}
+
+fn adopted_tracks(
+    axis: Option<&block::AdoptedAxis>,
+    chunks: &[NameChunk],
+) -> Result<ParsedTracks, LayoutError> {
+    let Some(axis) = axis else {
+        return Ok(plain_tracks(Vec::new()));
+    };
+    let tracks = axis
+        .sizes
+        .iter()
+        .copied()
+        .map(Track::Px)
+        .collect::<Vec<_>>();
+    let lines = merge_subgrid_names(&axis.lines, chunks, tracks.len() + 1)?;
+    Ok(ParsedTracks {
+        tracks,
+        lines,
+        fit: None,
+    })
+}
+
+enum NameChunk {
+    List(Vec<String>),
+    Repeat {
+        count: usize,
+        lists: Vec<Vec<String>>,
+    },
+    Fill(Vec<Vec<String>>),
+}
+
+fn subgrid_chunks(style: &ComputedStyle, axis: &str) -> Result<Vec<NameChunk>, LayoutError> {
+    match subgrid_value(style.get(axis)) {
+        Some(SubgridValue::Bare) | None => Ok(Vec::new()),
+        Some(SubgridValue::Named(tokens)) => parse_subgrid_names(tokens, axis),
+    }
+}
+
+fn merged_axis_lines(
+    style: &ComputedStyle,
+    axis: &str,
+    parent: &[Vec<String>],
+) -> Result<Vec<Vec<String>>, LayoutError> {
+    let chunks = subgrid_chunks(style, axis)?;
+    merge_subgrid_names(parent, &chunks, parent.len())
+}
+
+fn merge_subgrid_names(
+    parent: &[Vec<String>],
+    chunks: &[NameChunk],
+    line_count: usize,
+) -> Result<Vec<Vec<String>>, LayoutError> {
+    let mut lines = if parent.len() == line_count {
+        parent.to_vec()
+    } else {
+        vec![Vec::new(); line_count]
+    };
+    for (index, names) in expand_name_chunks(chunks, line_count)?
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(line) = lines.get_mut(index) {
+            line.extend(names);
+        }
+    }
+    Ok(lines)
+}
+
+/// Expands a subgrid line-name list to at most `line_count` entries.
+///
+/// Spec: CSS Grid 2 §7.2. Excess name lists are ignored. `repeat(auto-fill)`
+/// fills only the lines that the fixed lists have not already covered.
+fn expand_name_chunks(
+    chunks: &[NameChunk],
+    line_count: usize,
+) -> Result<Vec<Vec<String>>, LayoutError> {
+    let mut before = Vec::new();
+    let mut pattern: Option<&[Vec<String>]> = None;
+    let mut after = Vec::new();
+    for chunk in chunks {
+        match chunk {
+            NameChunk::List(names) if pattern.is_none() => before.push(names.clone()),
+            NameChunk::List(names) => after.push(names.clone()),
+            NameChunk::Repeat { count, lists } if pattern.is_none() => {
+                for _ in 0..*count {
+                    before.extend(lists.iter().cloned());
+                }
+            }
+            NameChunk::Repeat { count, lists } => {
+                for _ in 0..*count {
+                    after.extend(lists.iter().cloned());
+                }
+            }
+            NameChunk::Fill(lists) => {
+                if pattern.is_some() {
+                    return Err(LayoutError::unsupported(
+                        "grid-template-columns",
+                        "auto-fill",
+                    ));
+                }
+                pattern = Some(lists);
+            }
+        }
+    }
+    let mut names = before;
+    if let Some(pattern) = pattern.filter(|lists| !lists.is_empty()) {
+        let remaining = line_count.saturating_sub(names.len() + after.len());
+        let reps = remaining / pattern.len();
+        for _ in 0..reps {
+            names.extend(pattern.iter().cloned());
+        }
+    }
+    names.extend(after);
+    names.truncate(line_count);
+    Ok(names)
+}
+
+fn parse_subgrid_names(
+    tokens: &[ComponentValue],
+    axis: &str,
+) -> Result<Vec<NameChunk>, LayoutError> {
+    let mut index = skip_ident(tokens, "subgrid")?;
+    let mut chunks = Vec::new();
+    let mut filled = false;
+    while index < tokens.len() {
+        index = skip_ws(tokens, index);
+        if index >= tokens.len() {
+            break;
+        }
+        match &tokens[index] {
+            ComponentValue::SimpleBlock { kind, value } if *kind == BlockKind::Square => {
+                chunks.push(NameChunk::List(ident_list(value, axis)?));
+                index += 1;
+            }
+            ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("repeat") => {
+                let chunk = parse_name_repeat(value, axis)?;
+                if matches!(chunk, NameChunk::Fill(_)) {
+                    if filled {
+                        return Err(LayoutError::unsupported(axis, "auto-fill"));
+                    }
+                    filled = true;
+                }
+                chunks.push(chunk);
+                index += 1;
+            }
+            _ => return Err(LayoutError::unsupported(axis, "subgrid")),
+        }
+    }
+    Ok(chunks)
+}
+
+fn parse_name_repeat(args: &[ComponentValue], axis: &str) -> Result<NameChunk, LayoutError> {
+    let mut index = skip_ws(args, 0);
+    let Some(head) = args.get(index) else {
+        return Err(LayoutError::unsupported(axis, "repeat"));
+    };
+    index += 1;
+    match head {
+        ComponentValue::PreservedToken(Token::Ident(ident))
+            if ident.eq_ignore_ascii_case("auto-fill") =>
+        {
+            take_comma(args, &mut index, axis)?;
+            Ok(NameChunk::Fill(name_lists(args, index, axis)?))
+        }
+        ComponentValue::PreservedToken(Token::Ident(ident))
+            if ident.eq_ignore_ascii_case("auto-fit") =>
+        {
+            Err(LayoutError::unsupported(axis, "auto-fit"))
+        }
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => {
+            let count = positive_usize(*value)
+                .filter(|count| *count <= 10_000)
+                .ok_or_else(|| LayoutError::unsupported(axis, "repeat"))?;
+            take_comma(args, &mut index, axis)?;
+            Ok(NameChunk::Repeat {
+                count,
+                lists: name_lists(args, index, axis)?,
+            })
+        }
+        _ => Err(LayoutError::unsupported(axis, "repeat")),
+    }
+}
+
+fn name_lists(
+    args: &[ComponentValue],
+    mut index: usize,
+    axis: &str,
+) -> Result<Vec<Vec<String>>, LayoutError> {
+    let mut lists = Vec::new();
+    while index < args.len() {
+        index = skip_ws(args, index);
+        if index >= args.len() {
+            break;
+        }
+        match &args[index] {
+            ComponentValue::SimpleBlock { kind, value } if *kind == BlockKind::Square => {
+                lists.push(ident_list(value, axis)?);
+                index += 1;
+            }
+            _ => return Err(LayoutError::unsupported(axis, "repeat")),
+        }
+    }
+    if lists.is_empty() {
+        return Err(LayoutError::unsupported(axis, "repeat"));
+    }
+    Ok(lists)
+}
+
+fn take_comma(args: &[ComponentValue], index: &mut usize, axis: &str) -> Result<(), LayoutError> {
+    *index = skip_ws(args, *index);
+    match args.get(*index) {
+        Some(ComponentValue::PreservedToken(Token::Comma)) => {
+            *index += 1;
+            Ok(())
+        }
+        _ => Err(LayoutError::unsupported(axis, "repeat")),
+    }
+}
+
+fn ident_list(values: &[ComponentValue], axis: &str) -> Result<Vec<String>, LayoutError> {
+    let mut names = Vec::new();
+    for value in values {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Ident(ident))
+                if !ident.eq_ignore_ascii_case("span") && !ident.eq_ignore_ascii_case("auto") =>
+            {
+                names.push(ident.to_ascii_lowercase());
+            }
+            _ => return Err(LayoutError::unsupported(axis, "line-name")),
+        }
+    }
+    Ok(names)
+}
+
+fn leading_ident_is(tokens: &[ComponentValue], ident: &str) -> bool {
+    tokens
+        .iter()
+        .find(|token| !matches!(token, ComponentValue::PreservedToken(Token::Whitespace)))
+        .is_some_and(|token| match token {
+            ComponentValue::PreservedToken(Token::Ident(name)) => name.eq_ignore_ascii_case(ident),
+            _ => false,
+        })
+}
+
+fn skip_ident(tokens: &[ComponentValue], ident: &str) -> Result<usize, LayoutError> {
+    let index = skip_ws(tokens, 0);
+    match tokens.get(index) {
+        Some(ComponentValue::PreservedToken(Token::Ident(name)))
+            if name.eq_ignore_ascii_case(ident) =>
+        {
+            Ok(index + 1)
+        }
+        _ => Err(LayoutError::unsupported("grid-template-columns", "subgrid")),
+    }
+}
+
+fn edge_extra(style: &UsedStyle, vertical: bool, start: bool) -> f64 {
+    let border = match (vertical, start) {
+        (false, true) => style.border.left,
+        (false, false) => style.border.right,
+        (true, true) => style.border.top,
+        (true, false) => style.border.bottom,
+    };
+    let padding = match (vertical, start) {
+        (false, true) => &style.padding.left,
+        (false, false) => &style.padding.right,
+        (true, true) => &style.padding.top,
+        (true, false) => &style.padding.bottom,
+    };
+    let margin = match (vertical, start) {
+        (false, true) => &style.margin.left,
+        (false, false) => &style.margin.right,
+        (true, true) => &style.margin.top,
+        (true, false) => &style.margin.bottom,
+    };
+    let pad = used::padding_px(padding, style.font_size, style.root_font_size, 0.0);
+    let margin = used::margin_px(margin, style.font_size, style.root_font_size, 0.0).unwrap_or(0.0);
+    border + pad + margin.max(0.0)
+}
+
+fn gutter_adjust(
+    style: &ComputedStyle,
+    name: &str,
+    parent_gap: f64,
+    used: &UsedStyle,
+) -> Result<f64, LayoutError> {
+    let own = match style.get(name) {
+        None => return Ok(0.0),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => return Ok(0.0),
+        Some(PropertyValue::LengthPercentage(length)) => used::resolve_length(
+            length,
+            used.font_size,
+            used.root_font_size,
+            Some(parent_gap),
+        )
+        .unwrap_or(0.0)
+        .max(0.0),
+        Some(PropertyValue::Percentage(percent)) => (parent_gap * percent / 100.0).max(0.0),
+        Some(other) => return Err(LayoutError::unsupported(name, &other.serialize())),
+    };
+    Ok((own - parent_gap) / 2.0)
+}
+
+#[derive(Clone, Copy)]
+enum TrackSizing {
+    Fixed(f64),
+    /// `fit-content()` argument. Caps a max-content growth limit.
+    Limit(f64),
+    Auto,
+    MinContent,
+    MaxContent,
+}
+
 #[derive(Clone, Copy)]
 enum Track {
     Px(f64),
-    Fr(f64),
+    /// A flexible track. `min` is the definite minimum, or zero for a bare `fr`.
+    Fr {
+        min: f64,
+        share: f64,
+    },
+    /// A definite `minmax()`. `max` is at least `min`.
+    Fit {
+        min: f64,
+        max: f64,
+    },
+    /// A track with a content-sized min, max, or both.
+    Content {
+        min: TrackSizing,
+        max: TrackSizing,
+    },
+}
+
+impl Track {
+    fn is_content(self) -> bool {
+        matches!(self, Track::Content { .. })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,28 +635,110 @@ struct Placed<'a> {
     row_end: usize,
 }
 
-fn column_sizes(ctx: &GridCtx<'_>) -> Vec<f64> {
-    let mut sizes = resolve_tracks(&ctx.columns, Some(ctx.content_width), ctx.col_gap);
-    grow_tracks(
-        &mut sizes,
-        Some(ctx.content_width),
-        ctx.col_gap,
-        ctx.tracks.inline,
-    );
-    sizes
+fn column_sizes(
+    ctx: &GridCtx<'_>,
+    count: usize,
+    placed: &[Placed<'_>],
+) -> Result<Vec<f64>, LayoutError> {
+    if ctx.column_sub.lock {
+        let mut sizes = fixed_track_sizes(&ctx.columns);
+        sizes.resize(count, 0.0);
+        return Ok(sizes);
+    }
+    let tracks = tracks_with_implicit(&ctx.columns, &ctx.auto_columns, count)?;
+    let budget = AxisBudget {
+        limit: Some(ctx.content_width),
+        gap: ctx.col_gap,
+        stretch: ctx.tracks.inline,
+    };
+    if tracks.iter().any(|track| track.is_content()) {
+        let spans = inline_spans(placed, ctx)?;
+        return Ok(size_content_tracks(&tracks, &budget, &spans));
+    }
+    let mut sizes = resolve_tracks(&tracks, budget.limit, budget.gap);
+    grow_tracks(&mut sizes, budget.limit, budget.gap, budget.stretch);
+    Ok(sizes)
+}
+
+fn tracks_with_implicit(
+    explicit: &[Track],
+    pattern: &[Track],
+    count: usize,
+) -> Result<Vec<Track>, LayoutError> {
+    let mut tracks = explicit.to_vec();
+    if tracks.len() >= count {
+        return Ok(tracks);
+    }
+    if pattern.is_empty() {
+        return Err(LayoutError::unsupported("grid-auto-columns", "auto"));
+    }
+    let explicit_len = tracks.len();
+    while tracks.len() < count {
+        let index = tracks.len() - explicit_len;
+        tracks.push(pattern[index % pattern.len()]);
+    }
+    Ok(tracks)
+}
+
+fn auto_column_tracks(
+    style: &ComputedStyle,
+    basis: Option<f64>,
+    font: f64,
+    root: f64,
+) -> Result<Vec<Track>, LayoutError> {
+    // Spec: CSS Grid 1 §7.7. The initial value is `auto`.
+    match style.get("grid-auto-columns") {
+        None => Ok(vec![content_track(TrackSizing::Auto)]),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "auto" => {
+            Ok(vec![content_track(TrackSizing::Auto)])
+        }
+        _ => Ok(parse_tracks(&TrackParse {
+            style,
+            name: "grid-auto-columns",
+            basis,
+            font,
+            root,
+            allow_repeat: false,
+            gap: 0.0,
+            limit: basis,
+        })?
+        .tracks),
+    }
 }
 
 struct Tracks<'a> {
     columns: &'a [f64],
     rows: &'a [f64],
+    col_collapsed: &'a [bool],
+    row_collapsed: &'a [bool],
 }
 
-fn grid_block_size(ctx: &GridCtx<'_>, rows: &[f64]) -> f64 {
-    let spanned = span_size(rows, 0, rows.len(), ctx.row_gap);
+fn grid_block_size(ctx: &GridCtx<'_>, rows: &[f64], collapsed: &[bool]) -> f64 {
+    let spanned = span_size(rows, 0, rows.len(), ctx.row_gap, collapsed);
     ctx.content_height.unwrap_or(spanned)
 }
 
-fn row_sizes(ctx: &GridCtx<'_>, count: usize, bases: &[f64]) -> Vec<f64> {
+fn fixed_track_sizes(tracks: &[Track]) -> Vec<f64> {
+    tracks
+        .iter()
+        .map(|track| match *track {
+            Track::Px(px) => px.max(0.0),
+            Track::Fit { min, .. } | Track::Fr { min, .. } => min.max(0.0),
+            Track::Content { min, .. } => fixed_sizing(min).unwrap_or(0.0),
+        })
+        .collect()
+}
+
+fn row_sizes(ctx: &GridCtx<'_>, count: usize, measured: &Measured) -> Vec<f64> {
+    if ctx.row_sub.lock {
+        let mut sizes = fixed_track_sizes(&ctx.rows);
+        sizes.resize(count, 0.0);
+        return sizes;
+    }
+    if ctx.rows.iter().any(|track| track.is_content()) {
+        return row_sizes_content(ctx, count, measured);
+    }
+    let bases = &measured.bases;
     let gaps = ctx.row_gap * unit_px(count.saturating_sub(1));
     let implicit: f64 = bases.iter().skip(ctx.rows.len()).copied().sum();
     let budget = ctx
@@ -184,6 +760,30 @@ fn row_sizes(ctx: &GridCtx<'_>, count: usize, bases: &[f64]) -> Vec<f64> {
     sizes
 }
 
+fn row_sizes_content(ctx: &GridCtx<'_>, count: usize, measured: &Measured) -> Vec<f64> {
+    let mut tracks = ctx.rows.clone();
+    tracks.resize(count, content_track(TrackSizing::Auto));
+    let spans = measured
+        .blocks
+        .iter()
+        .map(|span| ItemSpan {
+            start: span.start,
+            end: span.end,
+            min: span.outer,
+            max: span.outer,
+        })
+        .collect::<Vec<_>>();
+    size_content_tracks(
+        &tracks,
+        &AxisBudget {
+            limit: ctx.content_height,
+            gap: ctx.row_gap,
+            stretch: ctx.tracks.block,
+        },
+        &spans,
+    )
+}
+
 fn grow_implicit(sizes: &mut [f64], explicit: usize, limit: Option<f64>, gap: f64) {
     let Some(limit) = limit else {
         return;
@@ -201,25 +801,82 @@ fn grow_implicit(sizes: &mut [f64], explicit: usize, limit: Option<f64>, gap: f6
 
 fn resolve_tracks(tracks: &[Track], limit: Option<f64>, gap: f64) -> Vec<f64> {
     let gaps = gap * unit_px(tracks.len().saturating_sub(1));
-    let mut fixed = 0.0;
+    let mut sizes = Vec::with_capacity(tracks.len());
     let mut fr = 0.0;
     for track in tracks {
-        match track {
-            Track::Px(px) => fixed += px.max(0.0),
-            Track::Fr(share) => fr += share.max(0.0),
+        match *track {
+            Track::Px(px) => sizes.push(px.max(0.0)),
+            Track::Fr { min, share } => {
+                sizes.push(min.max(0.0));
+                fr += share.max(0.0);
+            }
+            Track::Fit { min, .. } => sizes.push(min.max(0.0)),
+            Track::Content { min, .. } => sizes.push(fixed_sizing(min).unwrap_or(0.0)),
         }
     }
-    let each = match limit {
-        Some(limit) if fr > flow::EPS => (limit - gaps - fixed).max(0.0) / fr,
-        _ => 0.0,
+    let Some(limit) = limit else {
+        return sizes;
     };
-    tracks
-        .iter()
-        .map(|track| match track {
-            Track::Px(px) => px.max(0.0),
-            Track::Fr(share) => each * share.max(0.0),
-        })
-        .collect()
+    let free = (limit - gaps - sizes.iter().sum::<f64>()).max(0.0);
+    if fr > flow::EPS {
+        let each = free / fr;
+        for (size, track) in sizes.iter_mut().zip(tracks) {
+            if let Track::Fr { min, share } = *track {
+                *size = min.max(0.0) + each * share.max(0.0);
+            }
+        }
+        return sizes;
+    }
+    grow_minmax(&mut sizes, tracks, free);
+    sizes
+}
+
+fn grow_minmax(sizes: &mut [f64], tracks: &[Track], mut free: f64) {
+    if free <= flow::EPS {
+        return;
+    }
+    let mut open = vec![true; tracks.len()];
+    loop {
+        let mut count = 0_usize;
+        for (index, track) in tracks.iter().enumerate() {
+            let Track::Fit { max, .. } = *track else {
+                open[index] = false;
+                continue;
+            };
+            if sizes[index] + flow::EPS >= max.max(0.0) {
+                open[index] = false;
+            }
+            if open[index] {
+                count += 1;
+            }
+        }
+        if count == 0 || free <= flow::EPS {
+            return;
+        }
+        let share = free / unit_px(count);
+        let mut consumed = 0.0;
+        let mut frozen = false;
+        for (index, track) in tracks.iter().enumerate() {
+            if !open[index] {
+                continue;
+            }
+            let Track::Fit { max, .. } = *track else {
+                continue;
+            };
+            let room = (max.max(0.0) - sizes[index]).max(0.0);
+            let add = share.min(room);
+            sizes[index] += add;
+            consumed += add;
+            if add + flow::EPS < share {
+                frozen = true;
+                open[index] = false;
+            }
+        }
+        free -= consumed;
+        if consumed <= flow::EPS || !frozen {
+            return;
+        }
+    }
 }
 
 fn grow_tracks(sizes: &mut [f64], limit: Option<f64>, gap: f64, stretch: bool) {
@@ -239,19 +896,873 @@ fn grow_tracks(sizes: &mut [f64], limit: Option<f64>, gap: f64, stretch: bool) {
     }
 }
 
-fn place_items<'a>(
-    element: &'a ElementNode<'a>,
+/// Available space and alignment for one grid axis.
+struct AxisBudget {
+    limit: Option<f64>,
+    gap: f64,
+    stretch: bool,
+}
+
+struct ItemSpan {
+    start: usize,
+    end: usize,
+    min: f64,
+    max: f64,
+}
+
+struct TrackLimit {
+    base: f64,
+    growth: Option<f64>,
+    min: TrackSizing,
+    max: TrackSizing,
+    share: f64,
+}
+
+/// Sizes tracks that depend on item contributions.
+///
+/// Spec: CSS Grid 1 §11.4–§11.8. Infinite growth limits collapse to the base
+/// size, free space fills up to those limits, flexible tracks take what
+/// remains, and only an `auto` maximum stretches further.
+fn size_content_tracks(tracks: &[Track], budget: &AxisBudget, spans: &[ItemSpan]) -> Vec<f64> {
+    let mut limits = tracks.iter().copied().map(track_limit).collect::<Vec<_>>();
+    apply_spans(&mut limits, spans, budget.gap);
+    finish_sizes(&mut limits, budget)
+}
+
+fn track_limit(track: Track) -> TrackLimit {
+    match track {
+        Track::Px(px) => fixed_limit(px, px),
+        Track::Fit { min, max } => fixed_limit(min, max.max(min)),
+        Track::Fr { min, share } => TrackLimit {
+            base: min.max(0.0),
+            growth: None,
+            min: TrackSizing::Auto,
+            max: TrackSizing::Fixed(0.0),
+            share: share.max(0.0),
+        },
+        Track::Content { min, max } => TrackLimit {
+            base: fixed_sizing(min).unwrap_or(0.0),
+            growth: match max {
+                TrackSizing::Limit(_) => None,
+                other => fixed_sizing(other),
+            },
+            min,
+            max,
+            share: 0.0,
+        },
+    }
+}
+
+fn fixed_limit(min: f64, max: f64) -> TrackLimit {
+    let min = min.max(0.0);
+    let max = max.max(min);
+    TrackLimit {
+        base: min,
+        growth: Some(max),
+        min: TrackSizing::Fixed(min),
+        max: TrackSizing::Fixed(max),
+        share: 0.0,
+    }
+}
+
+fn apply_spans(limits: &mut [TrackLimit], spans: &[ItemSpan], gap: f64) {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|index| spans[*index].end.saturating_sub(spans[*index].start));
+    for index in order {
+        apply_span(limits, &spans[index], gap);
+    }
+}
+
+fn apply_span(limits: &mut [TrackLimit], span: &ItemSpan, gap: f64) {
+    if span.start >= limits.len() || span.end <= span.start {
+        return;
+    }
+    let start = span.start;
+    let end = span.end.min(limits.len());
+    if end <= start {
+        return;
+    }
+    if end == start + 1 {
+        apply_single(&mut limits[start], span.min, span.max);
+        return;
+    }
+    if (start..end).any(|index| limits[index].share > flow::EPS) {
+        add_flex_base(limits, start, end, gap, span.min);
+        return;
+    }
+    add_base(limits, start, end, gap, span.min, false);
+    add_base(limits, start, end, gap, span.max, true);
+    add_growth(limits, start, end, gap, span.min, false);
+    add_growth(limits, start, end, gap, span.max, true);
+}
+
+fn apply_single(limit: &mut TrackLimit, min_c: f64, max_c: f64) {
+    if let Some(amount) = sizing_amount(limit.max, min_c, max_c, true) {
+        let growth = limit.growth.unwrap_or(0.0).max(amount).max(limit.base);
+        limit.growth = Some(growth.max(0.0));
+    }
+    if let Some(amount) = sizing_amount(limit.min, min_c, max_c, false) {
+        let cap = limit.growth.unwrap_or(f64::MAX);
+        limit.base = cap.min(limit.base.max(amount.max(0.0)));
+    }
+    if let Some(growth) = limit.growth {
+        limit.growth = Some(growth.max(limit.base));
+    }
+}
+
+fn sizing_amount(sizing: TrackSizing, min_c: f64, max_c: f64, maximum: bool) -> Option<f64> {
+    match sizing {
+        TrackSizing::Fixed(_) => None,
+        TrackSizing::MaxContent | TrackSizing::Limit(_) => Some(max_c),
+        TrackSizing::Auto if maximum => Some(max_c),
+        TrackSizing::MinContent | TrackSizing::Auto => Some(min_c),
+    }
+}
+
+fn add_base(
+    limits: &mut [TrackLimit],
+    start: usize,
+    end: usize,
+    gap: f64,
+    contribution: f64,
+    want_max: bool,
+) {
+    let targets = growth_targets(limits, start, end, want_max, false);
+    let extra = span_extra(limits, start, end, gap, contribution, false);
+    if extra <= flow::EPS || targets.is_empty() {
+        return;
+    }
+    let share = extra / unit_px(targets.len());
+    for index in targets {
+        let cap = limits[index].growth.unwrap_or(f64::MAX);
+        limits[index].base = cap.min(limits[index].base + share);
+        if let Some(growth) = limits[index].growth {
+            limits[index].growth = Some(growth.max(limits[index].base));
+        }
+    }
+}
+
+fn add_growth(
+    limits: &mut [TrackLimit],
+    start: usize,
+    end: usize,
+    gap: f64,
+    contribution: f64,
+    want_max: bool,
+) {
+    let targets = growth_targets(limits, start, end, want_max, true);
+    if targets.is_empty() {
+        return;
+    }
+    let extra = span_extra(limits, start, end, gap, contribution, true);
+    if extra <= flow::EPS {
+        for index in targets {
+            if limits[index].growth.is_none() {
+                limits[index].growth = Some(limits[index].base);
+            }
+        }
+        return;
+    }
+    let infinite: Vec<usize> = targets
+        .iter()
+        .copied()
+        .filter(|index| limits[*index].growth.is_none())
+        .collect();
+    let chosen = if infinite.is_empty() {
+        targets
+    } else {
+        infinite
+    };
+    let share = extra / unit_px(chosen.len());
+    for index in chosen {
+        let base = limits[index].base;
+        let next = limits[index].growth.unwrap_or(base) + share;
+        limits[index].growth = Some(next.max(base));
+    }
+}
+
+fn growth_targets(
+    limits: &[TrackLimit],
+    start: usize,
+    end: usize,
+    want_max: bool,
+    maximum_side: bool,
+) -> Vec<usize> {
+    (start..end)
+        .filter(|index| {
+            let sizing = if maximum_side {
+                limits[*index].max
+            } else {
+                limits[*index].min
+            };
+            match sizing {
+                TrackSizing::Fixed(_) => false,
+                TrackSizing::MaxContent | TrackSizing::Limit(_) => want_max,
+                TrackSizing::Auto | TrackSizing::MinContent => !want_max,
+            }
+        })
+        .collect()
+}
+
+fn span_extra(
+    limits: &[TrackLimit],
+    start: usize,
+    end: usize,
+    gap: f64,
+    contribution: f64,
+    growth: bool,
+) -> f64 {
+    let gaps = gap * unit_px(end.saturating_sub(start).saturating_sub(1));
+    let sum: f64 = (start..end)
+        .map(|index| {
+            if growth {
+                limits[index].growth.unwrap_or(limits[index].base)
+            } else {
+                limits[index].base
+            }
+        })
+        .sum();
+    contribution - sum - gaps
+}
+
+fn add_flex_base(limits: &mut [TrackLimit], start: usize, end: usize, gap: f64, contribution: f64) {
+    let targets: Vec<usize> = (start..end)
+        .filter(|index| limits[*index].share > flow::EPS)
+        .collect();
+    let extra = span_extra(limits, start, end, gap, contribution, false);
+    if extra <= flow::EPS || targets.is_empty() {
+        return;
+    }
+    let factor = targets
+        .iter()
+        .map(|index| limits[*index].share)
+        .sum::<f64>()
+        .max(flow::EPS);
+    for index in targets {
+        limits[index].base += extra * (limits[index].share / factor);
+    }
+}
+
+fn finish_sizes(limits: &mut [TrackLimit], budget: &AxisBudget) -> Vec<f64> {
+    clamp_fit_content(limits);
+    for limit in limits.iter_mut() {
+        if limit.growth.is_none() {
+            limit.growth = Some(limit.base);
+        }
+    }
+    let mut sizes: Vec<f64> = limits.iter().map(|limit| limit.base.max(0.0)).collect();
+    let Some(space) = budget.limit else {
+        return sizes;
+    };
+    let free = axis_free(&sizes, space, budget.gap);
+    grow_finite(&mut sizes, limits, free);
+    expand_flexible(&mut sizes, limits, space, budget.gap);
+    if budget.stretch {
+        let leftover = axis_free(&sizes, space, budget.gap);
+        stretch_auto(&mut sizes, limits, leftover);
+    }
+    sizes
+}
+
+/// Caps a `fit-content()` growth limit without pulling the base below it.
+///
+/// Spec: CSS Grid 1 §7.2.1. The used size is `max(minimum, min(limit, max-content))`.
+fn clamp_fit_content(limits: &mut [TrackLimit]) {
+    for limit in limits.iter_mut() {
+        let TrackSizing::Limit(cap) = limit.max else {
+            continue;
+        };
+        let growth = limit
+            .growth
+            .unwrap_or(limit.base)
+            .min(cap.max(0.0))
+            .max(limit.base);
+        limit.growth = Some(growth);
+    }
+}
+
+fn axis_free(sizes: &[f64], space: f64, gap: f64) -> f64 {
+    let gaps = gap * unit_px(sizes.len().saturating_sub(1));
+    (space - gaps - sizes.iter().sum::<f64>()).max(0.0)
+}
+
+fn grow_finite(sizes: &mut [f64], limits: &[TrackLimit], mut free: f64) -> f64 {
+    if free <= flow::EPS {
+        return 0.0;
+    }
+    let mut open = vec![true; sizes.len()];
+    loop {
+        let mut count = 0_usize;
+        for (index, limit) in limits.iter().enumerate() {
+            let cap = limit.growth.unwrap_or(limit.base);
+            if sizes[index] + flow::EPS >= cap {
+                open[index] = false;
+            }
+            if open[index] {
+                count += 1;
+            }
+        }
+        if count == 0 || free <= flow::EPS {
+            return free.max(0.0);
+        }
+        let share = free / unit_px(count);
+        let mut consumed = 0.0;
+        let mut frozen = false;
+        for (index, limit) in limits.iter().enumerate() {
+            if !open[index] {
+                continue;
+            }
+            let cap = limit.growth.unwrap_or(limit.base);
+            let add = share.min((cap - sizes[index]).max(0.0));
+            sizes[index] += add;
+            consumed += add;
+            if add + flow::EPS < share {
+                frozen = true;
+                open[index] = false;
+            }
+        }
+        free -= consumed;
+        if consumed <= flow::EPS || !frozen {
+            return free.max(0.0);
+        }
+    }
+}
+
+fn expand_flexible(sizes: &mut [f64], limits: &[TrackLimit], space: f64, gap: f64) {
+    let mut flexible: Vec<bool> = limits.iter().map(|limit| limit.share > flow::EPS).collect();
+    loop {
+        if !flexible.iter().any(|open| *open) {
+            return;
+        }
+        let mut leftover = space - gap * unit_px(sizes.len().saturating_sub(1));
+        let mut factor = 0.0;
+        for (index, limit) in limits.iter().enumerate() {
+            if flexible[index] {
+                factor += limit.share.max(0.0);
+            } else {
+                leftover -= sizes[index];
+            }
+        }
+        if factor < 1.0 {
+            factor = 1.0;
+        }
+        let fr = leftover / factor;
+        let mut restart = false;
+        for (index, limit) in limits.iter().enumerate() {
+            if flexible[index] && fr * limit.share.max(0.0) + flow::EPS < sizes[index] {
+                flexible[index] = false;
+                restart = true;
+            }
+        }
+        if restart {
+            continue;
+        }
+        for (index, limit) in limits.iter().enumerate() {
+            if !flexible[index] {
+                continue;
+            }
+            let grown = fr * limit.share.max(0.0);
+            if grown > sizes[index] {
+                sizes[index] = grown.max(0.0);
+            }
+        }
+        return;
+    }
+}
+
+fn stretch_auto(sizes: &mut [f64], limits: &[TrackLimit], free: f64) {
+    if free <= flow::EPS {
+        return;
+    }
+    let count = limits
+        .iter()
+        .filter(|limit| matches!(limit.max, TrackSizing::Auto))
+        .count();
+    if count == 0 {
+        return;
+    }
+    let share = free / unit_px(count);
+    for (size, limit) in sizes.iter_mut().zip(limits) {
+        if matches!(limit.max, TrackSizing::Auto) {
+            *size += share;
+        }
+    }
+}
+
+fn inline_spans(placed: &[Placed<'_>], ctx: &GridCtx<'_>) -> Result<Vec<ItemSpan>, LayoutError> {
+    let mut spans = Vec::with_capacity(placed.len());
+    for item in placed {
+        if establishes_subgrid(item.element.style, "grid-template-columns") {
+            spans.extend(subgrid_column_spans(item, ctx)?);
+        } else {
+            let (min, max) = element_contribution(item.element, &ctx.inherited, ctx)?;
+            spans.push(ItemSpan {
+                start: item.col,
+                end: item.col_end,
+                min,
+                max,
+            });
+        }
+    }
+    Ok(spans)
+}
+
+fn element_contribution(
+    element: &ElementNode<'_>,
+    inherited: &crate::used::Inherited,
     ctx: &GridCtx<'_>,
+) -> Result<(f64, f64), LayoutError> {
+    let used = resolve(element.style, inherited)?;
+    let (min, max) = if let Some(content) = block::definite_content_width(&used, None) {
+        (content, content)
+    } else {
+        block::content_intrinsic(element, ctx.env.ctx.fonts, inherited)?
+    };
+    let min = clamp_inline(min, &used);
+    let max = clamp_inline(max, &used).max(min);
+    Ok(outer_inline(&used, min, max))
+}
+
+fn subgrid_column_spans(
+    item: &Placed<'_>,
+    ctx: &GridCtx<'_>,
+) -> Result<Vec<ItemSpan>, LayoutError> {
+    let count = item.col_end.saturating_sub(item.col);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let used = resolve(item.element.style, &ctx.inherited)?;
+    let inherited = ctx.inherited.child(&used);
+    let lines = merged_axis_lines(
+        item.element.style,
+        "grid-template-columns",
+        &slice_lines(&ctx.column_lines, item.col, item.col_end),
+    )?;
+    let places = place_children(item.element, &inherited, count, &lines, true)?;
+    let gutter = gutter_adjust(item.element.style, "column-gap", ctx.col_gap, &used)?;
+    let mut spans = Vec::new();
+    for place in places {
+        let lead = if place.col == 0 {
+            edge_extra(&used, false, true)
+        } else {
+            gutter
+        };
+        let tail = if place.col_end == count {
+            edge_extra(&used, false, false)
+        } else {
+            gutter
+        };
+        let origin = item.col + place.col;
+        let end = item.col + place.col_end;
+        if establishes_subgrid(place.element.style, "grid-template-columns") {
+            let nested = Placed {
+                index: place.index,
+                element: place.element,
+                col: origin,
+                row: place.row,
+                col_end: end,
+                row_end: place.row_end,
+            };
+            for mut span in subgrid_column_spans(&nested, ctx)? {
+                if span.start == item.col {
+                    span.min += lead;
+                    span.max += lead;
+                }
+                if span.end == item.col_end {
+                    span.min += tail;
+                    span.max += tail;
+                }
+                span.min = span.min.max(0.0);
+                span.max = span.max.max(0.0);
+                spans.push(span);
+            }
+        } else {
+            let (min, max) = element_contribution(place.element, &inherited, ctx)?;
+            spans.push(ItemSpan {
+                start: origin,
+                end,
+                min: (min + lead + tail).max(0.0),
+                max: (max + lead + tail).max(0.0),
+            });
+        }
+    }
+    Ok(spans)
+}
+
+fn place_children<'a>(
+    element: &'a ElementNode<'a>,
+    inherited: &crate::used::Inherited,
+    columns: usize,
+    column_lines: &[Vec<String>],
+    lock_columns: bool,
+) -> Result<Vec<Placed<'a>>, LayoutError> {
+    let mut needed = columns;
+    let mut specs = Vec::new();
+    for (index, child) in element.children.iter().enumerate() {
+        let Node::Element(child) = child else {
+            return Err(LayoutError::unsupported("display", "grid-text"));
+        };
+        let used = resolve(child.style, inherited)?;
+        if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
+            continue;
+        }
+        if used.float_side.is_some() {
+            return Err(LayoutError::unsupported("float", "grid-item"));
+        }
+        let (start, end) = bind_lines(
+            axis_lines(
+                child.style,
+                "grid-column",
+                "grid-column-start",
+                "grid-column-end",
+            )?,
+            column_lines,
+        )?;
+        let col = resolve_axis(
+            start,
+            end,
+            columns,
+            !lock_columns,
+            lock_columns,
+            &mut needed,
+        )?;
+        specs.push(Spec {
+            index,
+            order: used::integer_of(child.style, "order", 0)?,
+            element: child,
+            col,
+            row: AxisPos::Fixed(0, 1),
+        });
+    }
+    let width = if lock_columns {
+        columns
+    } else {
+        needed.max(columns)
+    };
+    let mut row_count = 1_usize;
+    place_specs(specs, width, &mut row_count)
+}
+
+fn place_specs<'a>(
+    specs: Vec<Spec<'a>>,
     columns: usize,
     row_count: &mut usize,
 ) -> Result<Vec<Placed<'a>>, LayoutError> {
-    let specs = collect(element, ctx, columns, row_count)?;
     if specs.is_empty() {
         return Ok(Vec::new());
     }
     if columns == 0 {
         return Err(LayoutError::unsupported("grid-template-columns", "missing"));
     }
+    let mut occupied = Vec::new();
+    let mut placed = Vec::new();
+    let mut autos = Vec::new();
+    for spec in specs {
+        let (col, row) = (spec.col, spec.row);
+        match (col, row) {
+            (AxisPos::Fixed(start, end), AxisPos::Fixed(row, row_end)) => {
+                mark(&mut occupied, start, end, row, row_end, columns);
+                placed.push(spec.placed(start, end, row, row_end));
+            }
+            _ => autos.push(spec),
+        }
+    }
+    autos.sort_by_key(|spec| (spec.order, spec.index));
+    for spec in autos {
+        let (col, col_end, row, row_end) = find_slot(&spec, &occupied, columns)?;
+        mark(&mut occupied, col, col_end, row, row_end, columns);
+        *row_count = (*row_count).max(row_end);
+        placed.push(spec.placed(col, col_end, row, row_end));
+    }
+    Ok(placed)
+}
+
+fn slice_lines(lines: &[Vec<String>], start: usize, end: usize) -> Vec<Vec<String>> {
+    if end >= start && lines.len() > end {
+        lines[start..=end].to_vec()
+    } else {
+        vec![Vec::new(); end.saturating_sub(start).saturating_add(1)]
+    }
+}
+
+fn axis_insets(frame: &SubgridFrame, start: usize, end: usize, count: usize) -> (f64, f64) {
+    if !frame.lock || count == 0 {
+        return (0.0, 0.0);
+    }
+    let lead = if start == 0 {
+        frame.start
+    } else {
+        frame.gutter
+    };
+    let tail = if end == count {
+        frame.end
+    } else {
+        frame.gutter
+    };
+    (lead, tail)
+}
+
+fn adopted_grid(
+    item: &Placed<'_>,
+    ctx: &GridCtx<'_>,
+    tracks: &Tracks<'_>,
+) -> Option<block::AdoptedGrid> {
+    let columns = establishes_subgrid(item.element.style, "grid-template-columns");
+    let rows = establishes_subgrid(item.element.style, "grid-template-rows");
+    if !columns && !rows {
+        return None;
+    }
+    Some(block::AdoptedGrid {
+        columns: columns.then(|| {
+            adopted_slice(
+                tracks.columns,
+                &ctx.column_lines,
+                item.col,
+                item.col_end,
+                ctx.col_gap,
+            )
+        }),
+        rows: rows.then(|| {
+            adopted_slice(
+                tracks.rows,
+                &ctx.row_lines,
+                item.row,
+                item.row_end,
+                ctx.row_gap,
+            )
+        }),
+    })
+}
+
+fn column_adopted(
+    item: &Placed<'_>,
+    ctx: &GridCtx<'_>,
+    columns: &[f64],
+    collapsed: &[bool],
+) -> Option<block::AdoptedGrid> {
+    if !establishes_subgrid(item.element.style, "grid-template-columns") {
+        return None;
+    }
+    let _ = collapsed;
+    Some(block::AdoptedGrid {
+        columns: Some(adopted_slice(
+            columns,
+            &ctx.column_lines,
+            item.col,
+            item.col_end,
+            ctx.col_gap,
+        )),
+        rows: None,
+    })
+}
+
+fn adopted_slice(
+    sizes: &[f64],
+    lines: &[Vec<String>],
+    start: usize,
+    end: usize,
+    gap: f64,
+) -> block::AdoptedAxis {
+    let end = end.min(sizes.len());
+    let start = start.min(end);
+    block::AdoptedAxis {
+        sizes: sizes[start..end].to_vec(),
+        gap,
+        lines: slice_lines(lines, start, end),
+    }
+}
+
+fn subgrid_row_blocks(
+    item: &Placed<'_>,
+    ctx: &GridCtx<'_>,
+    columns: &[f64],
+    collapsed: &[bool],
+) -> Result<Vec<BlockSpan>, LayoutError> {
+    let count = item.row_end.saturating_sub(item.row);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let used = resolve(item.element.style, &ctx.inherited)?;
+    let inherited = ctx.inherited.child(&used);
+    let local = if establishes_subgrid(item.element.style, "grid-template-columns") {
+        None
+    } else {
+        Some(parse_tracks(&TrackParse {
+            style: item.element.style,
+            name: "grid-template-columns",
+            basis: Some(span_size(
+                columns,
+                item.col,
+                item.col_end,
+                ctx.col_gap,
+                collapsed,
+            )),
+            font: used.font_size,
+            root: used.root_font_size,
+            allow_repeat: true,
+            gap: 0.0,
+            limit: None,
+        })?)
+    };
+    let column_count = local.as_ref().map_or_else(
+        || item.col_end.saturating_sub(item.col),
+        |parsed| parsed.tracks.len().max(1),
+    );
+    let parent_lines = slice_lines(&ctx.column_lines, item.col, item.col_end);
+    let lines = if local.is_some() {
+        local.map_or(parent_lines, |parsed| parsed.lines)
+    } else {
+        merged_axis_lines(item.element.style, "grid-template-columns", &parent_lines)?
+    };
+    let places = place_children(item.element, &inherited, column_count.max(1), &lines, true)?;
+    let gutter = gutter_adjust(item.element.style, "row-gap", ctx.row_gap, &used)?;
+    let mut blocks = Vec::new();
+    for place in places {
+        let row_lines = merged_axis_lines(
+            item.element.style,
+            "grid-template-rows",
+            &slice_lines(&ctx.row_lines, item.row, item.row_end),
+        )?;
+        let (row, row_end) = subgrid_rows(place.element, &row_lines)?;
+        let lead = if row == 0 {
+            edge_extra(&used, true, true)
+        } else {
+            gutter
+        };
+        let tail = if row_end == count {
+            edge_extra(&used, true, false)
+        } else {
+            gutter
+        };
+        let width = subgrid_child_width(item, &place, ctx, columns, collapsed, &used)?;
+        let outer = block_outer(place.element, &inherited, ctx, width)? + lead + tail;
+        blocks.push(BlockSpan {
+            start: item.row + row,
+            end: item.row + row_end,
+            outer: outer.max(0.0),
+        });
+    }
+    Ok(blocks)
+}
+
+fn subgrid_rows(
+    element: &ElementNode<'_>,
+    lines: &[Vec<String>],
+) -> Result<(usize, usize), LayoutError> {
+    let count = lines.len().saturating_sub(1);
+    let (start, end) = bind_lines(
+        axis_lines(element.style, "grid-row", "grid-row-start", "grid-row-end")?,
+        lines,
+    )?;
+    let mut needed = count;
+    match resolve_axis(start, end, count, false, true, &mut needed)? {
+        AxisPos::Fixed(start, end) => Ok((start, end)),
+        AxisPos::Auto(span) => Ok((0, span.min(count.max(1)))),
+    }
+}
+
+fn subgrid_child_width(
+    item: &Placed<'_>,
+    place: &Placed<'_>,
+    ctx: &GridCtx<'_>,
+    columns: &[f64],
+    collapsed: &[bool],
+    subgrid: &UsedStyle,
+) -> Result<f64, LayoutError> {
+    if !establishes_subgrid(item.element.style, "grid-template-columns") {
+        let area = span_size(columns, item.col, item.col_end, ctx.col_gap, collapsed);
+        return Ok(area.max(0.0));
+    }
+    let start = item.col + place.col;
+    let end = item.col + place.col_end;
+    let span = span_size(columns, start, end, ctx.col_gap, collapsed);
+    let gutter = gutter_adjust(item.element.style, "column-gap", ctx.col_gap, subgrid)?;
+    let count = item.col_end.saturating_sub(item.col);
+    let lead = if place.col == 0 {
+        edge_extra(subgrid, false, true)
+    } else {
+        gutter
+    };
+    let tail = if place.col_end == count {
+        edge_extra(subgrid, false, false)
+    } else {
+        gutter
+    };
+    Ok((span - lead - tail).max(0.0))
+}
+
+fn block_outer(
+    element: &ElementNode<'_>,
+    inherited: &crate::used::Inherited,
+    ctx: &GridCtx<'_>,
+    width: f64,
+) -> Result<f64, LayoutError> {
+    let used = resolve(element.style, inherited)?;
+    let extra = edge_sum(&used, true, width);
+    let margins = item_margins(&used, width);
+    let margin = margins.top.fixed + margins.bottom.fixed;
+    let spec = resolve_specified(&used.height, used.font_size, used.root_font_size, None);
+    if let Some(content) = content_width_spec(spec, used.box_sizing, extra) {
+        return Ok((content.max(0.0) + extra + margin).max(0.0));
+    }
+    let laid = block::layout_in_context_adopted(
+        element,
+        ctx.env,
+        inherited,
+        &block::ItemLayout {
+            role: Role::GridItem,
+            width: Some(width),
+            height: None,
+            percentage_inline_basis: width,
+            adopted: None,
+        },
+    )?;
+    Ok((laid.fragment.rect.height + margin).max(0.0))
+}
+
+fn clamp_inline(content: f64, used: &UsedStyle) -> f64 {
+    let font = used.font_size;
+    let root = used.root_font_size;
+    let min = match used::resolve_specified(&used.min_width, font, root, None) {
+        used::SpecifiedPx::Px(value) => value.max(0.0),
+        used::SpecifiedPx::Auto | used::SpecifiedPx::None => 0.0,
+    };
+    match used::resolve_specified(&used.max_width, font, root, None) {
+        used::SpecifiedPx::Px(max) => content.max(0.0).clamp(min, max.max(min)),
+        used::SpecifiedPx::Auto | used::SpecifiedPx::None => content.max(min),
+    }
+}
+
+fn outer_inline(used: &UsedStyle, min: f64, max: f64) -> (f64, f64) {
+    let margins = item_margins(used, 0.0);
+    let frame = edge_sum(used, false, 0.0) + margins.left.fixed + margins.right.fixed;
+    ((min + frame).max(0.0), (max + frame).max(0.0))
+}
+
+fn place_items<'a>(
+    element: &'a ElementNode<'a>,
+    ctx: &GridCtx<'_>,
+    columns: usize,
+    row_count: &mut usize,
+) -> Result<Vec<Placed<'a>>, LayoutError> {
+    let (specs, needed) = collect(element, ctx, columns, row_count)?;
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if columns == 0 {
+        return Err(LayoutError::unsupported("grid-template-columns", "missing"));
+    }
+    let columns = if needed > columns {
+        if ctx.column_sub.lock {
+            columns
+        } else if ctx.auto_columns.is_empty() {
+            return Err(LayoutError::unsupported("grid-auto-columns", "auto"));
+        } else {
+            needed
+        }
+    } else {
+        columns
+    };
     let mut occupied = Vec::new();
     let mut placed = Vec::new();
     let mut autos = Vec::new();
@@ -302,8 +1813,9 @@ fn collect<'a>(
     ctx: &GridCtx<'_>,
     columns: usize,
     row_count: &mut usize,
-) -> Result<Vec<Spec<'a>>, LayoutError> {
+) -> Result<(Vec<Spec<'a>>, usize), LayoutError> {
     let mut specs = Vec::new();
+    let mut needed = columns;
     for (index, child) in element.children.iter().enumerate() {
         let Node::Element(child) = child else {
             return Err(LayoutError::unsupported("display", "grid-text"));
@@ -315,24 +1827,50 @@ fn collect<'a>(
         if used.float_side.is_some() {
             return Err(LayoutError::unsupported("float", "grid-item"));
         }
-        let (col_start, col_end) = axis_lines(
-            child.style,
-            "grid-column",
-            "grid-column-start",
-            "grid-column-end",
+        let (col_start, col_end) = bind_lines(
+            axis_lines(
+                child.style,
+                "grid-column",
+                "grid-column-start",
+                "grid-column-end",
+            )?,
+            &ctx.column_lines,
         )?;
-        let (row_start, row_end) =
-            axis_lines(child.style, "grid-row", "grid-row-start", "grid-row-end")?;
-        let mut column_limit = columns;
+        let (row_start, row_end) = bind_lines(
+            axis_lines(child.style, "grid-row", "grid-row-start", "grid-row-end")?,
+            &ctx.row_lines,
+        )?;
+        let col = resolve_axis(
+            col_start,
+            col_end,
+            columns,
+            !ctx.column_sub.lock,
+            ctx.column_sub.lock,
+            &mut needed,
+        )?;
+        if let AxisPos::Auto(span) = col {
+            needed = if ctx.column_sub.lock {
+                needed.max(span.min(columns))
+            } else {
+                needed.max(span)
+            };
+        }
         specs.push(Spec {
             index,
             order: used::integer_of(child.style, "order", 0)?,
             element: child,
-            col: resolve_axis(col_start, col_end, columns, false, &mut column_limit)?,
-            row: resolve_axis(row_start, row_end, ctx.rows.len(), true, row_count)?,
+            col,
+            row: resolve_axis(
+                row_start,
+                row_end,
+                ctx.rows.len(),
+                !ctx.row_sub.lock,
+                ctx.row_sub.lock,
+                row_count,
+            )?,
         });
     }
-    Ok(specs)
+    Ok((specs, needed))
 }
 
 fn find_slot(
@@ -342,7 +1880,7 @@ fn find_slot(
 ) -> Result<(usize, usize, usize, usize), LayoutError> {
     let (col_span, col_fixed) = axis_query(&spec.col);
     let (row_span, row_fixed) = axis_query(&spec.row);
-    if col_span == 0 || col_span > columns {
+    if col_span == 0 {
         return Err(LayoutError::unsupported("grid-column", "span"));
     }
     let (col, row) = match (col_fixed, row_fixed) {
@@ -439,26 +1977,49 @@ fn mark(
     }
 }
 
+struct Measured {
+    bases: Vec<f64>,
+    blocks: Vec<BlockSpan>,
+}
+
+struct BlockSpan {
+    start: usize,
+    end: usize,
+    outer: f64,
+}
+
 fn measure(
     items: &[Placed<'_>],
     ctx: &GridCtx<'_>,
     columns: &[f64],
+    col_collapsed: &[bool],
     row_count: usize,
-) -> Result<Vec<f64>, LayoutError> {
+) -> Result<Measured, LayoutError> {
     let mut bases = vec![0.0; row_count];
+    let mut blocks = Vec::with_capacity(items.len());
     for item in items {
-        let area = span_size(columns, item.col, item.col_end, ctx.col_gap);
+        if establishes_subgrid(item.element.style, "grid-template-rows") {
+            blocks.extend(subgrid_row_blocks(item, ctx, columns, col_collapsed)?);
+            continue;
+        }
+        let area = span_size(columns, item.col, item.col_end, ctx.col_gap, col_collapsed);
         let used = resolve(item.element.style, &ctx.inherited)?;
         let margins = item_margins(&used, area);
         let align = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
         let width = force_width(item.element, &used, area, align, ctx, &margins)?;
-        let laid = layout_item(item, ctx, width, None, area)?;
+        let adopted = column_adopted(item, ctx, columns, col_collapsed);
+        let laid = layout_item(item, ctx, width, None, area, adopted)?;
         // Spec: CSS Grid 1 §10.2. Auto margins are zero while track sizes
         // are calculated; definite margins still contribute.
         let outer = laid.fragment.rect.height + margins.top.fixed + margins.bottom.fixed;
         add_content(&mut bases, ctx.rows.len(), item.row, item.row_end, outer);
+        blocks.push(BlockSpan {
+            start: item.row,
+            end: item.row_end,
+            outer,
+        });
     }
-    Ok(bases)
+    Ok(Measured { bases, blocks })
 }
 
 fn add_content(bases: &mut [f64], explicit: usize, start: usize, end: usize, outer: f64) {
@@ -482,19 +2043,50 @@ fn put_items(
     fragments: &mut Vec<Fragment>,
     containers: &mut Vec<LaidQueryContainer>,
 ) -> Result<(), LayoutError> {
-    let origin_x = ctx.env.style.border.left + ctx.env.metrics.padding.left;
+    let origin_x = if ctx.column_sub.lock {
+        0.0
+    } else {
+        ctx.env.style.border.left + ctx.env.metrics.padding.left
+    };
+    let origin_y = if ctx.row_sub.lock { 0.0 } else { origin_y };
     for item in items {
         let used = resolve(item.element.style, &ctx.inherited)?;
-        let area_w = span_size(tracks.columns, item.col, item.col_end, ctx.col_gap);
+        let span_w = span_size(
+            tracks.columns,
+            item.col,
+            item.col_end,
+            ctx.col_gap,
+            tracks.col_collapsed,
+        );
+        let (lead_x, tail_x) = axis_insets(
+            &ctx.column_sub,
+            item.col,
+            item.col_end,
+            tracks.columns.len(),
+        );
+        let area_w = (span_w - lead_x - tail_x).max(0.0);
         let margins = item_margins(&used, area_w);
-        let area_h = span_size(tracks.rows, item.row, item.row_end, ctx.row_gap);
+        let span_h = span_size(
+            tracks.rows,
+            item.row,
+            item.row_end,
+            ctx.row_gap,
+            tracks.row_collapsed,
+        );
+        let (lead_y, tail_y) = axis_insets(&ctx.row_sub, item.row, item.row_end, tracks.rows.len());
+        let area_h = (span_h - lead_y - tail_y).max(0.0);
         let align_w = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
         let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
         let width = force_width(item.element, &used, area_w, align_w, ctx, &margins)?;
-        let height = force_height(&used, area_h, align_h, &margins, area_w);
-        let mut laid = layout_item(item, ctx, width, height, area_w)?;
-        let area_x = origin_x + track_offset(tracks.columns, item.col, ctx.col_gap);
-        let area_y = origin_y + track_offset(tracks.rows, item.row, ctx.row_gap);
+        let height = force_height(item.element, &used, area_h, align_h, &margins, area_w);
+        let adopted = adopted_grid(item, ctx, tracks);
+        let mut laid = layout_item(item, ctx, width, height, area_w, adopted)?;
+        let area_x = origin_x
+            + track_offset(tracks.columns, item.col, ctx.col_gap, tracks.col_collapsed)
+            + lead_x;
+        let area_y = origin_y
+            + track_offset(tracks.rows, item.row, ctx.row_gap, tracks.row_collapsed)
+            + lead_y;
         let x = area_x
             + axis_border_offset(
                 area_w,
@@ -531,15 +2123,19 @@ fn layout_item(
     width: Option<f64>,
     height: Option<f64>,
     area_width: f64,
+    adopted: Option<block::AdoptedGrid>,
 ) -> Result<crate::block::LaidBox, LayoutError> {
-    block::layout_in_context_with_inline_basis(
+    block::layout_in_context_adopted(
         item.element,
         ctx.env,
         &ctx.inherited,
-        Role::GridItem,
-        width,
-        height,
-        area_width,
+        &block::ItemLayout {
+            role: Role::GridItem,
+            width,
+            height,
+            percentage_inline_basis: area_width,
+            adopted,
+        },
     )
 }
 
@@ -556,6 +2152,10 @@ fn force_width(
     ctx: &GridCtx<'_>,
     margins: &GridMargins,
 ) -> Result<Option<f64>, LayoutError> {
+    // Spec: CSS Grid 2 §9. A subgrid is stretched; its width is ignored.
+    if establishes_subgrid(element.style, "grid-template-columns") {
+        return Ok(Some(fill_content(area, used, area, false, margins)));
+    }
     if let Some(content) = block::definite_content_width(used, Some(area)) {
         return Ok(Some(content.max(0.0)));
     }
@@ -574,12 +2174,16 @@ fn force_width(
 /// Spec: CSS Grid 1 §6.2 and CSS Box Alignment 3 §6.2. As in the inline axis,
 /// an auto margin disables stretch sizing in this axis.
 fn force_height(
+    element: &ElementNode<'_>,
     used: &UsedStyle,
     area: f64,
     align: ItemAlign,
     margins: &GridMargins,
     inline_basis: f64,
 ) -> Option<f64> {
+    if establishes_subgrid(element.style, "grid-template-rows") {
+        return Some(fill_content(area, used, inline_basis, true, margins));
+    }
     let spec = resolve_specified(
         &used.height,
         used.font_size,
@@ -611,16 +2215,65 @@ fn fill_content(
     (area - margin - edge_sum(used, vertical, basis)).max(0.0)
 }
 
-fn span_size(tracks: &[f64], start: usize, end: usize, gap: f64) -> f64 {
+fn span_size(tracks: &[f64], start: usize, end: usize, gap: f64, collapsed: &[bool]) -> f64 {
     if end <= start {
         return 0.0;
     }
-    let sum: f64 = tracks.iter().skip(start).take(end - start).sum();
-    sum + gap * unit_px((end - start).saturating_sub(1))
+    let mut sum = 0.0;
+    let mut seen = false;
+    for (index, size) in tracks.iter().enumerate().take(end).skip(start) {
+        if collapsed.get(index) == Some(&true) {
+            continue;
+        }
+        if seen {
+            sum += gap;
+        }
+        sum += size;
+        seen = true;
+    }
+    sum
 }
 
-fn track_offset(tracks: &[f64], index: usize, gap: f64) -> f64 {
-    tracks.iter().take(index).sum::<f64>() + gap * unit_px(index)
+fn track_offset(tracks: &[f64], index: usize, gap: f64, collapsed: &[bool]) -> f64 {
+    let before = span_size(tracks, 0, index, gap, collapsed);
+    let lead = index < tracks.len()
+        && collapsed.get(index) != Some(&true)
+        && (0..index).any(|slot| collapsed.get(slot) != Some(&true) && slot < tracks.len());
+    if lead { before + gap } else { before }
+}
+
+fn fit_mask(
+    range: Option<std::ops::Range<usize>>,
+    len: usize,
+    placed: &[Placed<'_>],
+    columns: bool,
+) -> Vec<bool> {
+    let mut mask = vec![false; len];
+    let Some(range) = range else {
+        return mask;
+    };
+    for index in range {
+        if index >= len {
+            break;
+        }
+        let occupied = placed.iter().any(|item| {
+            if columns {
+                item.col <= index && index < item.col_end
+            } else {
+                item.row <= index && index < item.row_end
+            }
+        });
+        mask[index] = !occupied;
+    }
+    mask
+}
+
+fn zero_collapsed(sizes: &mut [f64], collapsed: &[bool]) {
+    for (size, empty) in sizes.iter_mut().zip(collapsed) {
+        if *empty {
+            *size = 0.0;
+        }
+    }
 }
 
 /// Resolves item margins against the grid area's inline size.
@@ -722,6 +2375,15 @@ fn self_alignment(
     item_align_keyword(name, keyword)
 }
 
+#[derive(Clone)]
+enum RawLine {
+    Auto,
+    Index(i32),
+    Span(usize),
+    Name { nth: i32, name: String },
+    SpanName { nth: i32, name: String },
+}
+
 #[derive(Clone, Copy)]
 enum GridLine {
     Auto,
@@ -740,7 +2402,7 @@ fn axis_lines(
     shorthand: &str,
     start: &str,
     end: &str,
-) -> Result<(GridLine, GridLine), LayoutError> {
+) -> Result<(RawLine, RawLine), LayoutError> {
     if let Some(value) = style.get(shorthand) {
         return parse_axis_value(value, shorthand);
     }
@@ -750,13 +2412,17 @@ fn axis_lines(
     ))
 }
 
-fn parse_single(value: Option<&PropertyValue>, name: &str) -> Result<GridLine, LayoutError> {
+fn parse_single(value: Option<&PropertyValue>, name: &str) -> Result<RawLine, LayoutError> {
     let Some(value) = value else {
-        return Ok(GridLine::Auto);
+        return Ok(RawLine::Auto);
     };
     match value {
-        PropertyValue::Keyword(keyword) if keyword == "auto" => Ok(GridLine::Auto),
-        PropertyValue::Number(number) => Ok(GridLine::Index(finite_i32(*number, name)?)),
+        PropertyValue::Keyword(keyword) if keyword == "auto" => Ok(RawLine::Auto),
+        PropertyValue::Keyword(keyword) => Ok(RawLine::Name {
+            nth: 1,
+            name: keyword.clone(),
+        }),
+        PropertyValue::Number(number) => Ok(RawLine::Index(finite_i32(*number, name)?)),
         PropertyValue::Tokens(tokens) => {
             let (line, next) = read_line(tokens, 0, name)?;
             if skip_ws(tokens, next) != tokens.len() {
@@ -768,16 +2434,18 @@ fn parse_single(value: Option<&PropertyValue>, name: &str) -> Result<GridLine, L
     }
 }
 
-fn parse_axis_value(
-    value: &PropertyValue,
-    name: &str,
-) -> Result<(GridLine, GridLine), LayoutError> {
+fn parse_axis_value(value: &PropertyValue, name: &str) -> Result<(RawLine, RawLine), LayoutError> {
     match value {
-        PropertyValue::Keyword(keyword) if keyword == "auto" => {
-            Ok((GridLine::Auto, GridLine::Auto))
-        }
+        PropertyValue::Keyword(keyword) if keyword == "auto" => Ok((RawLine::Auto, RawLine::Auto)),
+        PropertyValue::Keyword(keyword) => Ok((
+            RawLine::Name {
+                nth: 1,
+                name: keyword.clone(),
+            },
+            RawLine::Auto,
+        )),
         PropertyValue::Number(number) => {
-            Ok((GridLine::Index(finite_i32(*number, name)?), GridLine::Auto))
+            Ok((RawLine::Index(finite_i32(*number, name)?), RawLine::Auto))
         }
         PropertyValue::Tokens(tokens) => parse_axis_tokens(tokens, name),
         other => Err(LayoutError::unsupported(name, &other.serialize())),
@@ -787,11 +2455,11 @@ fn parse_axis_value(
 fn parse_axis_tokens(
     tokens: &[ComponentValue],
     name: &str,
-) -> Result<(GridLine, GridLine), LayoutError> {
+) -> Result<(RawLine, RawLine), LayoutError> {
     let (first, mut index) = read_line(tokens, 0, name)?;
     index = skip_ws(tokens, index);
     if index == tokens.len() {
-        return Ok((first, GridLine::Auto));
+        return Ok((first, RawLine::Auto));
     }
     if !matches!(
         tokens.get(index),
@@ -810,31 +2478,47 @@ fn read_line(
     tokens: &[ComponentValue],
     index: usize,
     name: &str,
-) -> Result<(GridLine, usize), LayoutError> {
+) -> Result<(RawLine, usize), LayoutError> {
     let index = skip_ws(tokens, index);
     let Some(value) = tokens.get(index) else {
         return Err(LayoutError::unsupported(name, "missing"));
     };
     match value {
         ComponentValue::PreservedToken(Token::Ident(ident)) if ident == "auto" => {
-            Ok((GridLine::Auto, index + 1))
+            Ok((RawLine::Auto, index + 1))
         }
         ComponentValue::PreservedToken(Token::Ident(ident)) if ident == "span" => {
-            let next = skip_ws(tokens, index + 1);
-            let Some(ComponentValue::PreservedToken(token)) = tokens.get(next) else {
-                return Err(bad(name, tokens));
-            };
-            let span = number_token(token)
-                .and_then(positive_usize)
-                .ok_or_else(|| bad(name, tokens))?;
-            Ok((GridLine::Span(span), next + 1))
+            read_span(tokens, index + 1, name)
+        }
+        ComponentValue::PreservedToken(Token::Ident(ident)) => {
+            let (nth, next) = trailing_nth(tokens, index + 1, name)?;
+            Ok((
+                RawLine::Name {
+                    nth,
+                    name: ident.to_ascii_lowercase(),
+                },
+                next,
+            ))
         }
         ComponentValue::PreservedToken(token) => {
             let line = number_token(token)
                 .map(|value| finite_i32(value, name))
                 .transpose()?
                 .ok_or_else(|| bad(name, tokens))?;
-            Ok((GridLine::Index(line), index + 1))
+            let next = skip_ws(tokens, index + 1);
+            if let Some(ComponentValue::PreservedToken(Token::Ident(ident))) = tokens.get(next)
+                && ident != "span"
+                && ident != "auto"
+            {
+                return Ok((
+                    RawLine::Name {
+                        nth: line,
+                        name: ident.to_ascii_lowercase(),
+                    },
+                    next + 1,
+                ));
+            }
+            Ok((RawLine::Index(line), index + 1))
         }
         _ => Err(bad(name, tokens)),
     }
@@ -850,11 +2534,142 @@ fn skip_ws(tokens: &[ComponentValue], mut index: usize) -> usize {
     index
 }
 
+fn read_span(
+    tokens: &[ComponentValue],
+    index: usize,
+    name: &str,
+) -> Result<(RawLine, usize), LayoutError> {
+    let index = skip_ws(tokens, index);
+    let Some(value) = tokens.get(index) else {
+        return Err(bad(name, tokens));
+    };
+    match value {
+        ComponentValue::PreservedToken(Token::Ident(ident))
+            if ident != "auto" && ident != "span" =>
+        {
+            let (nth, next) = trailing_nth(tokens, index + 1, name)?;
+            Ok((
+                RawLine::SpanName {
+                    nth,
+                    name: ident.to_ascii_lowercase(),
+                },
+                next,
+            ))
+        }
+        ComponentValue::PreservedToken(token) => {
+            let span = number_token(token)
+                .and_then(positive_usize)
+                .ok_or_else(|| bad(name, tokens))?;
+            let next = skip_ws(tokens, index + 1);
+            if let Some(ComponentValue::PreservedToken(Token::Ident(ident))) = tokens.get(next)
+                && ident != "auto"
+                && ident != "span"
+            {
+                return Ok((
+                    RawLine::SpanName {
+                        nth: i32::try_from(span)
+                            .map_err(|_| LayoutError::unsupported("grid-line", "range"))?,
+                        name: ident.to_ascii_lowercase(),
+                    },
+                    next + 1,
+                ));
+            }
+            Ok((RawLine::Span(span), index + 1))
+        }
+        _ => Err(bad(name, tokens)),
+    }
+}
+
+fn trailing_nth(
+    tokens: &[ComponentValue],
+    index: usize,
+    name: &str,
+) -> Result<(i32, usize), LayoutError> {
+    let index = skip_ws(tokens, index);
+    let Some(ComponentValue::PreservedToken(token)) = tokens.get(index) else {
+        return Ok((1, index));
+    };
+    let Some(value) = number_token(token) else {
+        return Ok((1, index));
+    };
+    Ok((finite_i32(value, name)?, index + 1))
+}
+
+fn bind_lines(
+    lines: (RawLine, RawLine),
+    names: &[Vec<String>],
+) -> Result<(GridLine, GridLine), LayoutError> {
+    let start = bind_line(lines.0, names, None)?;
+    let origin = match start {
+        GridLine::Index(index) if index > 0 => Some(usize_from_i32(index - 1)?),
+        _ => None,
+    };
+    let end = bind_line(lines.1, names, origin)?;
+    Ok((start, end))
+}
+
+fn bind_line(
+    line: RawLine,
+    names: &[Vec<String>],
+    after: Option<usize>,
+) -> Result<GridLine, LayoutError> {
+    match line {
+        RawLine::Auto => Ok(GridLine::Auto),
+        RawLine::Index(index) => Ok(GridLine::Index(index)),
+        RawLine::Span(span) => Ok(GridLine::Span(span)),
+        RawLine::Name { nth, name } => css_line(named_line(names, &name, nth, None)?),
+        RawLine::SpanName { nth, name } => {
+            let Some(after) = after else {
+                return Err(LayoutError::unsupported("grid-line", "name"));
+            };
+            css_line(named_line(names, &name, nth, Some(after))?)
+        }
+    }
+}
+
+fn css_line(index: usize) -> Result<GridLine, LayoutError> {
+    let number = i32::try_from(index.saturating_add(1))
+        .map_err(|_| LayoutError::unsupported("grid-line", "range"))?;
+    Ok(GridLine::Index(number))
+}
+
+fn named_line(
+    lines: &[Vec<String>],
+    name: &str,
+    nth: i32,
+    after: Option<usize>,
+) -> Result<usize, LayoutError> {
+    if nth == 0 {
+        return Err(LayoutError::unsupported("grid-line", "0"));
+    }
+    let hits: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, names)| {
+            after.is_none_or(|start| *index > start) && names.iter().any(|item| item == name)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let chosen = if nth > 0 {
+        let slot =
+            usize::try_from(nth - 1).map_err(|_| LayoutError::unsupported("grid-line", "name"))?;
+        hits.get(slot).copied()
+    } else {
+        let mag = usize::try_from(nth.unsigned_abs())
+            .map_err(|_| LayoutError::unsupported("grid-line", "name"))?;
+        hits.len()
+            .checked_sub(mag)
+            .and_then(|slot| hits.get(slot).copied())
+    };
+    chosen.ok_or_else(|| LayoutError::unsupported("grid-line", "name"))
+}
+
 fn resolve_axis(
     start: GridLine,
     end: GridLine,
     explicit: usize,
     grow: bool,
+    clamp: bool,
     count: &mut usize,
 ) -> Result<AxisPos, LayoutError> {
     match (start, end) {
@@ -863,13 +2678,18 @@ fn resolve_axis(
             if span == 0 {
                 return Err(LayoutError::unsupported("grid-line", "span"));
             }
+            let span = if clamp {
+                span.min(explicit.max(1))
+            } else {
+                span
+            };
             Ok(AxisPos::Auto(span))
         }
         (GridLine::Span(_), GridLine::Span(_)) => {
             Err(LayoutError::unsupported("grid-line", "span"))
         }
         (start, end) => {
-            let (start, end) = definite_span(start, end, explicit, grow, count)?;
+            let (start, end) = definite_span(start, end, explicit, grow, clamp, count)?;
             Ok(AxisPos::Fixed(start, end))
         }
     }
@@ -880,6 +2700,7 @@ fn definite_span(
     end: GridLine,
     explicit: usize,
     grow: bool,
+    clamp: bool,
     count: &mut usize,
 ) -> Result<(usize, usize), LayoutError> {
     let lines = explicit.saturating_add(1);
@@ -915,6 +2736,14 @@ fn definite_span(
     };
     let (start, end) = ordered(start, end)?;
     if end > *count {
+        if clamp {
+            if *count == 0 {
+                return Err(LayoutError::unsupported("grid-column", "missing"));
+            }
+            let end = (*count).min(end);
+            let start = start.min(end.saturating_sub(1));
+            return Ok((start, end));
+        }
         if !grow {
             return Err(LayoutError::unsupported("grid-column", "implicit"));
         }
@@ -955,71 +2784,601 @@ fn usize_from_i32(value: i32) -> Result<usize, LayoutError> {
     usize::try_from(value).map_err(|_| LayoutError::unsupported("grid-line", "range"))
 }
 
-fn parse_tracks(
-    style: &ComputedStyle,
-    name: &str,
+#[derive(Clone, Copy)]
+struct TrackParse<'a> {
+    style: &'a ComputedStyle,
+    name: &'a str,
     basis: Option<f64>,
     font: f64,
     root: f64,
-) -> Result<Vec<Track>, LayoutError> {
-    match style.get(name) {
-        None => Ok(Vec::new()),
-        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(Vec::new()),
-        Some(PropertyValue::Keyword(keyword)) => Err(LayoutError::unsupported(name, keyword)),
-        Some(PropertyValue::LengthPercentage(length)) => {
-            Ok(vec![Track::Px(length_px(length, font, root, basis))])
-        }
-        Some(PropertyValue::Percentage(percent)) => Ok(vec![Track::Px(
-            basis.map_or(0.0, |width| width * percent / 100.0).max(0.0),
-        )]),
+    allow_repeat: bool,
+    gap: f64,
+    limit: Option<f64>,
+}
+
+struct ParsedTracks {
+    tracks: Vec<Track>,
+    lines: Vec<Vec<String>>,
+    fit: Option<std::ops::Range<usize>>,
+}
+
+fn parse_tracks(parse: &TrackParse<'_>) -> Result<ParsedTracks, LayoutError> {
+    match parse.style.get(parse.name) {
+        None => Ok(plain_tracks(Vec::new())),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(plain_tracks(Vec::new())),
+        Some(PropertyValue::Keyword(keyword)) => match named_sizing(keyword) {
+            Some(sizing) => Ok(plain_tracks(vec![content_track(sizing)])),
+            None => Err(LayoutError::unsupported(parse.name, keyword)),
+        },
+        Some(PropertyValue::LengthPercentage(length)) => Ok(plain_tracks(vec![Track::Px(
+            length_px(length, parse.font, parse.root, parse.basis),
+        )])),
+        Some(PropertyValue::Percentage(percent)) => Ok(plain_tracks(vec![Track::Px(
+            parse
+                .basis
+                .map_or(0.0, |width| width * percent / 100.0)
+                .max(0.0),
+        )])),
         Some(PropertyValue::Number(value)) if value.abs() <= f64::EPSILON => {
-            Ok(vec![Track::Px(0.0)])
+            Ok(plain_tracks(vec![Track::Px(0.0)]))
         }
-        Some(PropertyValue::Tokens(tokens)) => parse_track_tokens(tokens, name, basis, font, root),
-        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+        Some(PropertyValue::Tokens(tokens)) => parse_track_list(tokens, parse),
+        Some(other) => Err(LayoutError::unsupported(parse.name, &other.serialize())),
     }
 }
 
-fn parse_track_tokens(
+fn plain_tracks(tracks: Vec<Track>) -> ParsedTracks {
+    let lines = vec![Vec::new(); tracks.len() + 1];
+    ParsedTracks {
+        tracks,
+        lines,
+        fit: None,
+    }
+}
+
+enum Segment {
+    Names(Vec<String>),
+    Fixed(Track),
+    Repeated {
+        count: usize,
+        tracks: Vec<Track>,
+        lines: Vec<Vec<String>>,
+    },
+    Auto {
+        fit: bool,
+        tracks: Vec<Track>,
+        lines: Vec<Vec<String>>,
+    },
+}
+
+fn parse_track_list(
     tokens: &[ComponentValue],
-    name: &str,
-    basis: Option<f64>,
-    font: f64,
-    root: f64,
-) -> Result<Vec<Track>, LayoutError> {
-    let mut tracks = Vec::new();
+    parse: &TrackParse<'_>,
+) -> Result<ParsedTracks, LayoutError> {
+    let mut segments = Vec::new();
     for value in tokens {
-        match value {
-            ComponentValue::PreservedToken(Token::Whitespace) => {}
-            ComponentValue::PreservedToken(Token::Dimension { value, unit, .. })
-                if unit.eq_ignore_ascii_case("fr") =>
-            {
-                tracks.push(Track::Fr(value.max(0.0)));
+        push_segment(&mut segments, value, parse)?;
+    }
+    Ok(expand_segments(&segments, parse))
+}
+
+fn push_segment(
+    segments: &mut Vec<Segment>,
+    value: &ComponentValue,
+    parse: &TrackParse<'_>,
+) -> Result<(), LayoutError> {
+    if let ComponentValue::SimpleBlock { kind, value } = value
+        && *kind == BlockKind::Square
+    {
+        segments.push(Segment::Names(line_names(value, parse)?));
+        return Ok(());
+    }
+    if let ComponentValue::Function { name, value } = value
+        && name.eq_ignore_ascii_case("repeat")
+    {
+        if !parse.allow_repeat {
+            return Err(LayoutError::unsupported(parse.name, "repeat"));
+        }
+        match parse_repeat(value, parse)? {
+            Repeat::Fixed {
+                count,
+                tracks,
+                lines,
+            } => segments.push(Segment::Repeated {
+                count,
+                tracks,
+                lines,
+            }),
+            Repeat::Auto { fit, tracks, lines } => {
+                if segments
+                    .iter()
+                    .any(|segment| matches!(segment, Segment::Auto { .. }))
+                {
+                    return Err(LayoutError::unsupported(parse.name, "auto-fill"));
+                }
+                segments.push(Segment::Auto { fit, tracks, lines });
             }
-            ComponentValue::PreservedToken(Token::Dimension { value, unit, .. }) => {
-                let unit = LengthUnit::from_ident(unit)
-                    .ok_or_else(|| LayoutError::unsupported(name, unit))?;
-                tracks.push(Track::Px(length_px(
-                    &LengthPercentage::Length(*value, unit),
-                    font,
-                    root,
-                    basis,
-                )));
+        }
+        return Ok(());
+    }
+    let mut tracks = Vec::new();
+    push_track(&mut tracks, value, parse)?;
+    segments.extend(tracks.into_iter().map(Segment::Fixed));
+    Ok(())
+}
+
+fn line_names(
+    values: &[ComponentValue],
+    parse: &TrackParse<'_>,
+) -> Result<Vec<String>, LayoutError> {
+    ident_list(values, parse.name)
+}
+
+fn push_track(
+    tracks: &mut Vec<Track>,
+    value: &ComponentValue,
+    parse: &TrackParse<'_>,
+) -> Result<(), LayoutError> {
+    match value {
+        ComponentValue::PreservedToken(Token::Whitespace) => Ok(()),
+        ComponentValue::Function { name, .. } if name.eq_ignore_ascii_case("repeat") => {
+            Err(LayoutError::unsupported(parse.name, "repeat"))
+        }
+        ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("minmax") => {
+            tracks.push(parse_minmax(value, parse)?);
+            Ok(())
+        }
+        ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("fit-content") => {
+            tracks.push(parse_fit_content(value, parse)?);
+            Ok(())
+        }
+        ComponentValue::Function { name, .. } => Err(LayoutError::unsupported(parse.name, name)),
+        ComponentValue::PreservedToken(Token::Dimension { value, unit, .. })
+            if unit.eq_ignore_ascii_case("fr") =>
+        {
+            tracks.push(Track::Fr {
+                min: 0.0,
+                share: value.max(0.0),
+            });
+            Ok(())
+        }
+        ComponentValue::PreservedToken(Token::Dimension { value, unit, .. }) => {
+            let unit = LengthUnit::from_ident(unit)
+                .ok_or_else(|| LayoutError::unsupported(parse.name, unit))?;
+            tracks.push(Track::Px(length_px(
+                &LengthPercentage::Length(*value, unit),
+                parse.font,
+                parse.root,
+                parse.basis,
+            )));
+            Ok(())
+        }
+        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
+            tracks.push(Track::Px(
+                parse
+                    .basis
+                    .map_or(0.0, |width| width * value / 100.0)
+                    .max(0.0),
+            ));
+            Ok(())
+        }
+        ComponentValue::PreservedToken(Token::Number { value, .. })
+            if value.abs() <= f64::EPSILON =>
+        {
+            tracks.push(Track::Px(0.0));
+            Ok(())
+        }
+        ComponentValue::PreservedToken(Token::Ident(ident)) => {
+            let name = ident.to_ascii_lowercase();
+            let sizing =
+                named_sizing(&name).ok_or_else(|| LayoutError::unsupported(parse.name, &name))?;
+            tracks.push(content_track(sizing));
+            Ok(())
+        }
+        _ => Err(bad(parse.name, std::slice::from_ref(value))),
+    }
+}
+
+enum Repeat {
+    Fixed {
+        count: usize,
+        tracks: Vec<Track>,
+        lines: Vec<Vec<String>>,
+    },
+    Auto {
+        fit: bool,
+        tracks: Vec<Track>,
+        lines: Vec<Vec<String>>,
+    },
+}
+
+fn parse_repeat(args: &[ComponentValue], parse: &TrackParse<'_>) -> Result<Repeat, LayoutError> {
+    let mut index = 0;
+    let head = repeat_head(args, &mut index, parse)?;
+    expect_comma(args, &mut index, parse, "repeat")?;
+    let nested = TrackParse {
+        allow_repeat: false,
+        ..*parse
+    };
+    let pattern = parse_track_list(&args[index..], &nested)?;
+    if pattern.tracks.is_empty() {
+        return Err(LayoutError::unsupported(parse.name, "repeat"));
+    }
+    match head {
+        RepeatHead::Count(count) => Ok(Repeat::Fixed {
+            count,
+            tracks: pattern.tracks,
+            lines: pattern.lines,
+        }),
+        RepeatHead::Fill => Ok(Repeat::Auto {
+            fit: false,
+            tracks: pattern.tracks,
+            lines: pattern.lines,
+        }),
+        RepeatHead::Fit => Ok(Repeat::Auto {
+            fit: true,
+            tracks: pattern.tracks,
+            lines: pattern.lines,
+        }),
+    }
+}
+
+enum RepeatHead {
+    Count(usize),
+    Fill,
+    Fit,
+}
+
+fn repeat_head(
+    args: &[ComponentValue],
+    index: &mut usize,
+    parse: &TrackParse<'_>,
+) -> Result<RepeatHead, LayoutError> {
+    skip_space(args, index);
+    let Some(value) = args.get(*index) else {
+        return Err(LayoutError::unsupported(parse.name, "repeat"));
+    };
+    *index += 1;
+    match value {
+        ComponentValue::PreservedToken(Token::Ident(ident))
+            if ident.eq_ignore_ascii_case("auto-fill") =>
+        {
+            Ok(RepeatHead::Fill)
+        }
+        ComponentValue::PreservedToken(Token::Ident(ident))
+            if ident.eq_ignore_ascii_case("auto-fit") =>
+        {
+            Ok(RepeatHead::Fit)
+        }
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => positive_usize(*value)
+            .filter(|count| *count <= 10_000)
+            .map(RepeatHead::Count)
+            .ok_or_else(|| LayoutError::unsupported(parse.name, "repeat")),
+        _ => Err(bad(parse.name, std::slice::from_ref(value))),
+    }
+}
+
+fn expand_segments(segments: &[Segment], parse: &TrackParse<'_>) -> ParsedTracks {
+    let mut built = LineBuilder::new();
+    let mut fit_range = None;
+    for segment in segments {
+        match segment {
+            Segment::Names(names) => built.add_names(names),
+            Segment::Fixed(track) => built.add_track(*track),
+            Segment::Repeated {
+                count,
+                tracks,
+                lines,
+            } => {
+                for _ in 0..*count {
+                    built.append_pattern(tracks, lines);
+                }
             }
-            ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
-                tracks.push(Track::Px(
-                    basis.map_or(0.0, |width| width * value / 100.0).max(0.0),
-                ));
+            Segment::Auto { fit, tracks, lines } => {
+                let start = built.tracks.len();
+                let count = auto_repetitions(segments, tracks, parse);
+                for _ in 0..count {
+                    built.append_pattern(tracks, lines);
+                }
+                if *fit {
+                    fit_range = Some(start..built.tracks.len());
+                }
             }
-            ComponentValue::PreservedToken(Token::Number { value, .. })
-                if value.abs() <= f64::EPSILON =>
-            {
-                tracks.push(Track::Px(0.0));
-            }
-            _ => return Err(bad(name, std::slice::from_ref(value))),
         }
     }
-    Ok(tracks)
+    let (tracks, lines) = built.finish();
+    ParsedTracks {
+        tracks,
+        lines,
+        fit: fit_range,
+    }
+}
+
+struct LineBuilder {
+    tracks: Vec<Track>,
+    lines: Vec<Vec<String>>,
+    open: Vec<String>,
+}
+
+impl LineBuilder {
+    fn new() -> Self {
+        Self {
+            tracks: Vec::new(),
+            lines: Vec::new(),
+            open: Vec::new(),
+        }
+    }
+
+    fn add_names(&mut self, names: &[String]) {
+        self.open.extend(names.iter().cloned());
+    }
+
+    fn add_track(&mut self, track: Track) {
+        self.lines.push(std::mem::take(&mut self.open));
+        self.tracks.push(track);
+    }
+
+    fn append_pattern(&mut self, tracks: &[Track], lines: &[Vec<String>]) {
+        if let Some(first) = lines.first() {
+            self.open.extend(first.iter().cloned());
+        }
+        let following = lines.iter().skip(1);
+        for (track, names) in tracks.iter().zip(following) {
+            self.add_track(*track);
+            self.open.extend(names.iter().cloned());
+        }
+        if lines.len() < tracks.len() + 1 {
+            for track in tracks.iter().skip(lines.len().saturating_sub(1)) {
+                self.add_track(*track);
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Track>, Vec<Vec<String>>) {
+        self.lines.push(std::mem::take(&mut self.open));
+        if self.lines.is_empty() {
+            self.lines.push(Vec::new());
+        }
+        (self.tracks, self.lines)
+    }
+}
+
+fn auto_repetitions(segments: &[Segment], pattern: &[Track], parse: &TrackParse<'_>) -> usize {
+    if pattern
+        .iter()
+        .copied()
+        .any(|track| repeat_size(track).is_none())
+    {
+        return 1;
+    }
+    let Some(limit) = parse.limit else {
+        return 1;
+    };
+    let mut seen_auto = false;
+    let mut before = 0.0;
+    let mut after = 0.0;
+    let mut before_len = 0_usize;
+    let mut after_len = 0_usize;
+    for segment in segments {
+        match segment {
+            Segment::Auto { .. } => seen_auto = true,
+            Segment::Names(_) => {}
+            Segment::Repeated { count, tracks, .. } => {
+                let size = tracks
+                    .iter()
+                    .copied()
+                    .map(definite_repeat_size)
+                    .sum::<f64>()
+                    * unit_px(*count);
+                let len = tracks.len().saturating_mul(*count);
+                if seen_auto {
+                    after += size;
+                    after_len += len;
+                } else {
+                    before += size;
+                    before_len += len;
+                }
+            }
+            Segment::Fixed(track) => {
+                let size = definite_repeat_size(*track);
+                if seen_auto {
+                    after += size;
+                    after_len += 1;
+                } else {
+                    before += size;
+                    before_len += 1;
+                }
+            }
+        }
+    }
+    let pattern_size = repetition_breadth(pattern, parse.gap);
+    let step = (pattern_size + parse.gap).max(1.0);
+    let inner = parse.gap * unit_px(before_len.saturating_sub(1) + after_len.saturating_sub(1));
+    let junction = parse.gap * unit_px(usize::from(before_len > 0) + usize::from(after_len > 0));
+    let budget = limit - before - after - inner - junction + parse.gap;
+    if budget + flow::EPS < pattern_size {
+        return 1;
+    }
+    let count = (budget / step).floor();
+    if count < 1.0 {
+        return 1;
+    }
+    if count >= 10_000.0 {
+        return 10_000;
+    }
+    positive_usize(count).unwrap_or(1)
+}
+
+fn repetition_breadth(pattern: &[Track], gap: f64) -> f64 {
+    let sum: f64 = pattern.iter().copied().map(definite_repeat_size).sum();
+    let gaps = gap * unit_px(pattern.len().saturating_sub(1));
+    let breadth = sum + gaps;
+    if breadth < 1.0 { 1.0 } else { breadth }
+}
+
+fn definite_repeat_size(track: Track) -> f64 {
+    repeat_size(track).unwrap_or(0.0)
+}
+
+/// Definite size used to count `repeat(auto-fill)` / `repeat(auto-fit)`.
+///
+/// Spec: CSS Grid 2 §7.2.3.2. A track with neither a definite max nor a
+/// definite min does not repeat.
+fn repeat_size(track: Track) -> Option<f64> {
+    match track {
+        Track::Px(px) => Some(px.max(0.0)),
+        Track::Fit { max, .. } => Some(max.max(0.0)),
+        Track::Fr { min, .. } => Some(min.max(0.0)),
+        Track::Content { min, max } => repeat_bound(max).or_else(|| repeat_bound(min)),
+    }
+}
+
+fn parse_minmax(args: &[ComponentValue], parse: &TrackParse<'_>) -> Result<Track, LayoutError> {
+    let mut index = 0;
+    let min = track_sizing(args, &mut index, parse)?;
+    expect_comma(args, &mut index, parse, "minmax")?;
+    skip_space(args, &mut index);
+    if let Some(ComponentValue::PreservedToken(Token::Dimension { value, unit, .. })) =
+        args.get(index)
+        && unit.eq_ignore_ascii_case("fr")
+    {
+        let TrackSizing::Fixed(min) = min else {
+            return Err(LayoutError::unsupported(parse.name, "auto"));
+        };
+        return Ok(Track::Fr {
+            min,
+            share: value.max(0.0),
+        });
+    }
+    let max = track_sizing(args, &mut index, parse)?;
+    match (min, max) {
+        (TrackSizing::Fixed(min), TrackSizing::Fixed(max)) => Ok(Track::Fit {
+            min,
+            max: max.max(min),
+        }),
+        _ => Ok(Track::Content { min, max }),
+    }
+}
+
+fn parse_fit_content(
+    args: &[ComponentValue],
+    parse: &TrackParse<'_>,
+) -> Result<Track, LayoutError> {
+    let mut index = 0;
+    let TrackSizing::Fixed(limit) = track_sizing(args, &mut index, parse)? else {
+        return Err(LayoutError::unsupported(parse.name, "fit-content"));
+    };
+    skip_space(args, &mut index);
+    if args.get(index).is_some() {
+        return Err(LayoutError::unsupported(parse.name, "fit-content"));
+    }
+    Ok(Track::Content {
+        min: TrackSizing::Auto,
+        max: TrackSizing::Limit(limit),
+    })
+}
+
+fn track_sizing(
+    args: &[ComponentValue],
+    index: &mut usize,
+    parse: &TrackParse<'_>,
+) -> Result<TrackSizing, LayoutError> {
+    skip_space(args, index);
+    let Some(value) = args.get(*index) else {
+        return Err(LayoutError::unsupported(parse.name, "minmax"));
+    };
+    *index += 1;
+    match value {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => {
+            let name = ident.to_ascii_lowercase();
+            named_sizing(&name).ok_or_else(|| LayoutError::unsupported(parse.name, &name))
+        }
+        ComponentValue::PreservedToken(Token::Dimension { unit, .. })
+            if unit.eq_ignore_ascii_case("fr") =>
+        {
+            Err(LayoutError::unsupported(parse.name, "fr"))
+        }
+        ComponentValue::PreservedToken(Token::Dimension { value, unit, .. }) => {
+            let unit = LengthUnit::from_ident(unit)
+                .ok_or_else(|| LayoutError::unsupported(parse.name, unit))?;
+            Ok(TrackSizing::Fixed(length_px(
+                &LengthPercentage::Length(*value, unit),
+                parse.font,
+                parse.root,
+                parse.basis,
+            )))
+        }
+        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => Ok(TrackSizing::Fixed(
+            parse
+                .basis
+                .map_or(0.0, |width| width * value / 100.0)
+                .max(0.0),
+        )),
+        ComponentValue::PreservedToken(Token::Number { value, .. })
+            if value.abs() <= f64::EPSILON =>
+        {
+            Ok(TrackSizing::Fixed(0.0))
+        }
+        _ => Err(bad(parse.name, std::slice::from_ref(value))),
+    }
+}
+
+fn named_sizing(keyword: &str) -> Option<TrackSizing> {
+    match keyword {
+        "auto" => Some(TrackSizing::Auto),
+        "min-content" => Some(TrackSizing::MinContent),
+        "max-content" => Some(TrackSizing::MaxContent),
+        _ => None,
+    }
+}
+
+fn content_track(sizing: TrackSizing) -> Track {
+    Track::Content {
+        min: sizing,
+        max: sizing,
+    }
+}
+
+fn fixed_sizing(sizing: TrackSizing) -> Option<f64> {
+    match sizing {
+        TrackSizing::Fixed(px) => Some(px.max(0.0)),
+        TrackSizing::Limit(_)
+        | TrackSizing::Auto
+        | TrackSizing::MinContent
+        | TrackSizing::MaxContent => None,
+    }
+}
+
+fn repeat_bound(sizing: TrackSizing) -> Option<f64> {
+    match sizing {
+        TrackSizing::Fixed(px) | TrackSizing::Limit(px) => Some(px.max(0.0)),
+        TrackSizing::Auto | TrackSizing::MinContent | TrackSizing::MaxContent => None,
+    }
+}
+
+fn expect_comma(
+    args: &[ComponentValue],
+    index: &mut usize,
+    parse: &TrackParse<'_>,
+    label: &str,
+) -> Result<(), LayoutError> {
+    skip_space(args, index);
+    match args.get(*index) {
+        Some(ComponentValue::PreservedToken(Token::Comma)) => {
+            *index += 1;
+            Ok(())
+        }
+        _ => Err(LayoutError::unsupported(parse.name, label)),
+    }
+}
+
+fn skip_space(args: &[ComponentValue], index: &mut usize) {
+    while matches!(
+        args.get(*index),
+        Some(ComponentValue::PreservedToken(Token::Whitespace))
+    ) {
+        *index += 1;
+    }
 }
 
 fn length_px(length: &LengthPercentage, font: f64, root: f64, basis: Option<f64>) -> f64 {

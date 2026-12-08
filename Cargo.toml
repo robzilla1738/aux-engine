@@ -153,6 +153,10 @@ icu_time = { version = "2.4", features = ["compiled_data"] }
 icu_experimental = { version = "0.7", features = ["compiled_data"] }
 fixed_decimal = "0.7"
 writeable = "0.6"
+# SPEC §14 / §25: Temporal semantics are carried by temporal_rs (the engine
+# shipped in V8 and Boa); ae-js-vm owns only the ECMAScript object bridging.
+temporal_rs = { version = "0.2.6", default-features = false, features = ["compiled_data"] }
+
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

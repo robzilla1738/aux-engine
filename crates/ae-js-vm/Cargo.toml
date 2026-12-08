@@ -29,6 +29,7 @@ icu_properties = { workspace = true }
 icu_experimental = { workspace = true }
 fixed_decimal = { workspace = true }
 writeable = { workspace = true }
+temporal_rs = { workspace = true }
 
 
 [lints.rust]

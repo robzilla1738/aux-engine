@@ -125,6 +125,9 @@ pub(crate) const KIND_WEAKREF: u8 = 34;
 /// this registry.
 pub(crate) const KIND_FINALREG: u8 = 35;
 pub(crate) const KIND_DISPOSABLE: u8 = 36;
+/// A Temporal value object (TC39 Temporal §1–§13): the brand and the value
+/// live in [`JsCell::temporal`].
+pub(crate) const KIND_TEMPORAL: u8 = 41;
 pub(crate) const KIND_ASYNC_DISPOSABLE: u8 = 37;
 /// Module namespace exotic object (ECMA-262 §10.4.6). `primitive_id` is the
 /// module index in the active graph. `keys` lists the sorted export names.
@@ -418,6 +421,10 @@ pub(crate) struct JsCell {
     /// `text` is the canonical scalar content and `encode_utf16` is exact.
     /// Lone surrogates cannot live in a Rust `String` (ECMA-262 §6.1.4).
     pub code_units: Vec<u16>,
+    /// The Temporal internal slots of a [`KIND_TEMPORAL`] object. The value
+    /// owns no GC edges, so tracing has nothing to visit here.
+    pub temporal: Option<Box<crate::temporal::TemporalSlot>>,
+
 }
 
 impl JsCell {
@@ -476,6 +483,8 @@ impl JsCell {
             capability_resolve: Slot::undef(),
             capability_reject: Slot::undef(),
             code_units: Vec::new(),
+            temporal: None,
+
         }
     }
 }
@@ -673,6 +682,16 @@ impl SnapshotCodec for JsCell {
         for unit in &self.code_units {
             out.extend_from_slice(&unit.to_le_bytes());
         }
+        // Temporal internal slots follow the code units: a tag byte (zero for
+        // every non-Temporal cell) and the value's canonical text.
+        match &self.temporal {
+            Some(slot) => {
+                out.push(slot.tag());
+                push_str(&mut out, &slot.encode());
+            }
+            None => out.push(0),
+
+        }
         Ok(out)
     }
 
@@ -841,6 +860,15 @@ impl SnapshotCodec for JsCell {
                 let bytes = cur.take(2)?;
                 cell.code_units
                     .push(u16::from_le_bytes([bytes[0], bytes[1]]));
+            }
+        }
+        if cur.i < cur.bytes.len() {
+            let tag = cur.u8()?;
+            if tag != 0 {
+                let text = cur.str()?;
+                let slot = crate::temporal::TemporalSlot::decode(tag, &text)
+                    .ok_or_else(|| SnapshotError::CodecError("bad Temporal slot".to_owned()))?;
+                cell.temporal = Some(Box::new(slot));
             }
         }
         if cur.i != cur.bytes.len() {

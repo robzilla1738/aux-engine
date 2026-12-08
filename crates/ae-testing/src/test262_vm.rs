@@ -758,6 +758,9 @@ fn canonical_successful_completion(completion: &JsCompletion) -> JsCompletion {
 /// metadata, and negative parse tests must not pass merely because the parser rejects an entire
 /// unimplemented production.
 fn unsupported_feature(feature: &str) -> Option<&'static str> {
+    if feature == "Intl.Era-monthcode" {
+        return None;
+    }
     // `import-attributes`, `import-defer`, and `import-text` are implemented.
     if feature.starts_with("import-")
         && feature != "import-attributes"
@@ -779,7 +782,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
         "ShadowRealm" => Some("ShadowRealm is unavailable"),
         "host-gc-required" => Some("a host-exposed GC hook is absent"),
-        "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         _ => None,
     }
 }
@@ -792,7 +794,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
         "ShadowRealm" => Some("ShadowRealm"),
-        "Temporal" => Some("Temporal"),
         _ => None,
     }
 }

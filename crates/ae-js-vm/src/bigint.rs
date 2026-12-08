@@ -488,11 +488,45 @@ impl BigInt {
     /// (ECMA-262 §6.1.6.2.20's conversion through the mathematical value).
     #[must_use]
     pub(crate) fn to_f64(&self) -> f64 {
-        let mut value = 0.0_f64;
-        for limb in self.mag.iter().rev() {
-            value = value * 18_446_744_073_709_551_616.0 + limb_to_f64(*limb);
-        }
-        if self.negative { -value } else { value }
+        let Some(top_index) = self.mag.iter().rposition(|limb| *limb != 0) else {
+            return 0.0;
+        };
+        let top_limb = self.mag[top_index];
+        #[allow(clippy::cast_precision_loss)]
+        let magnitude = if top_index == 0 {
+            // A single limb converts with one correctly rounded step.
+            top_limb as f64
+        } else {
+            // Round once, from the exact value: the leading 64 bits plus a
+            // sticky bit for everything below them determine the nearest
+            // double (ties to even); accumulating limb by limb rounds twice.
+            let lead = top_limb.leading_zeros();
+            let next = self.mag[top_index - 1];
+            let (mut window, next_rest) = if lead == 0 {
+                (top_limb, next)
+            } else {
+                ((top_limb << lead) | (next >> (64 - lead)), next << lead)
+            };
+            let sticky = next_rest != 0 || self.mag[..top_index - 1].iter().any(|limb| *limb != 0);
+            if sticky {
+                window |= 1;
+            }
+            let mut value = window as f64;
+            // `window` holds the bits from 2^exponent upward.
+            let mut exponent = (top_index as u64)
+                .saturating_mul(64)
+                .saturating_sub(u64::from(lead));
+            while exponent > 0 && value.is_finite() {
+                let step = exponent.min(512);
+                // `step` is at most 512, so the conversion is exact.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let factor = 2.0_f64.powi(step as i32);
+                value *= factor;
+                exponent -= step;
+            }
+            value
+        };
+        if self.negative { -magnitude } else { magnitude }
     }
 
     /// Mathematical comparison with an IEEE-754 value (ECMA-262 §6.1.6.2.12
@@ -542,13 +576,6 @@ impl BigInt {
         };
         Self::from_mag(negative, mag)
     }
-}
-
-fn limb_to_f64(limb: u64) -> f64 {
-    // Split so no integer->float cast is needed: both halves fit in a `u32`.
-    let hi = f64::from(u32::try_from(limb >> 32).unwrap_or(0));
-    let lo = f64::from(u32::try_from(limb & 0xffff_ffff).unwrap_or(0));
-    hi * 4_294_967_296.0 + lo
 }
 
 fn radix_digits(text: &str) -> Option<(u64, &str)> {

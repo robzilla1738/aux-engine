@@ -393,6 +393,9 @@ pub(crate) const N_AGEN_DELEGATE_RETURN_REJECT: u32 = 538;
 /// before the mandated TypeError.
 pub(crate) const N_AGEN_THROW_CLOSE_FULFILL: u32 = 539;
 pub(crate) const N_AGEN_THROW_CLOSE_REJECT: u32 = 540;
+/// Rejection continuation for a delegated value promise that must close the
+/// sync iterator first (`yield*` over a sync iterable, next/throw completions).
+pub(crate) const N_AGEN_DELEGATE_YIELD_REJECT: u32 = 541;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -4110,7 +4113,7 @@ pub(crate) fn call<'gc>(
         N_AFS_RETURN => vm.afs_invoke(this, "return", args),
         N_AFS_THROW => vm.afs_invoke(this, "throw", args),
         N_AFS_FULFILL => vm.afs_fulfill(callee, arg(0)),
-        N_AFS_VALUE_REJECT => vm.afs_value_reject(arg(0)),
+        N_AFS_VALUE_REJECT => vm.afs_value_reject(callee, arg(0)),
         N_AGEN_NEXT => vm.agen_enqueue(this, arg(0), 0, !args.is_empty()),
         N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2, !args.is_empty()),
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1, !args.is_empty()),
@@ -4124,6 +4127,7 @@ pub(crate) fn call<'gc>(
         N_AGEN_DELEGATE_RETURN_REJECT => vm.agen_delegate_return_continue(callee, arg(0), true),
         N_AGEN_THROW_CLOSE_FULFILL => vm.agen_throw_close_continue(callee, arg(0), false),
         N_AGEN_THROW_CLOSE_REJECT => vm.agen_throw_close_continue(callee, arg(0), true),
+        N_AGEN_DELEGATE_YIELD_REJECT => vm.agen_delegate_yield_reject(callee, arg(0)),
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),

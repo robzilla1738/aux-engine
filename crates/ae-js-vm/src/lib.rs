@@ -3918,6 +3918,66 @@ probe(function() {
     }
 
     #[test]
+    fn async_from_sync_iterator_closes_on_rejected_value_promises() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // `for await` reaches the sync iterable through the async-from-sync
+        // wrapper, whose continuation closes the sync iterator when an
+        // unfinished result's value promise rejects (ECMA-262 §27.1.4.4
+        // `closeOnRejection`).
+        eval(
+            &mut realm,
+            "var log = []; var counter = { [Symbol.iterator]() { return { next() { return { value: Promise.reject('boom'), done: false }; }, return() { log.push('close'); return { value: undefined, done: true }; } }; } }; (async function() { try { for await (var x of counter); } catch (e) { log.push('caught:' + e); } })();",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join('|')")?, "close|caught:boom");
+        // `yield*` inlines the same wrapper for sync iterables: the rejected
+        // value promise closes the inner iterator and rejects the queue head.
+        eval(
+            &mut realm,
+            "var log2 = []; function Reject() {} var inner = { [Symbol.iterator]() { return { next() { return { value: Promise.reject(new Reject()), done: false }; }, return() { log2.push('close'); return { done: true }; } }; } }; async function* g() { yield* inner; } var gi = g(); var seen; gi.next().then(function() { log2.push('fulfilled'); }, function(e) { seen = e; log2.push('rejected:' + (e instanceof Reject)); }); gi.next().then(function(r) { log2.push('after:' + r.done + ':' + r.value); });",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "log2.join('|')")?,
+            "close|rejected:true|after:true:undefined"
+        );
+        // A poisoned result wrapper (`PromiseResolve` throws) closes the
+        // sync iterator and rejects with the poison reason, not a TypeError.
+        eval(
+            &mut realm,
+            "var log3 = []; function Poison() {} var poison = new Poison(); var bad = { [Symbol.iterator]() { return { next() { var p = Promise.resolve('FAIL'); Object.defineProperty(p, 'constructor', { get: function() { throw poison; } }); return { value: p, done: false }; }, return() { log3.push('close'); return { done: true }; } }; } }; async function* g2() { yield* bad; } g2().next().then(function() { log3.push('fulfilled'); }, function(e) { log3.push(e === poison ? 'poison' : 'other'); });",
+        )?;
+        assert_eq!(eval(&mut realm, "log3.join('|')")?, "close|poison");
+        Ok(())
+    }
+
+    #[test]
+    fn async_from_sync_iterator_delegated_return_and_throw_close() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // A delegated return completion awaits the inner result's value before
+        // the return completion resumes the generator (ECMA-262 §14.4.4
+        // YieldDelegate, async kind).
+        eval(
+            &mut realm,
+            "var obj = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { return { value: Promise.resolve(42), done: true }; } }; } }; async function* g() { yield* obj; } var gi = g(); var out = []; gi.next().then(function() { return gi.return(); }).then(function(r) { out.push(r.done + ':' + r.value); });",
+        )?;
+        assert_eq!(eval(&mut realm, "out.join('|')")?, "true:42");
+        // A missing sync `throw` closes the iterator with a normal completion;
+        // an abrupt close replaces the mandated TypeError.
+        eval(
+            &mut realm,
+            "var log = []; function CloseError() {} var closeError = new CloseError(); var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, get return() { log.push('get'); throw closeError; } }; } }; async function* h() { yield* it; } var hi = h(); var err; hi.next().then(function() { return hi.throw('nope'); }).then(function() { log.push('fulfilled'); }, function(e) { err = e; log.push(e === closeError ? 'close-error' : 'other'); });",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join('|')")?, "get|close-error");
+        // A clean close still raises the fresh TypeError that reports the
+        // protocol violation.
+        eval(
+            &mut realm,
+            "var log2 = []; var clean = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log2.push('close'); return { done: true }; } }; } }; async function* k() { yield* clean; } var ki = k(); ki.next().then(function() { return ki.throw('nope'); }).then(function() { log2.push('fulfilled'); }, function(e) { log2.push(e instanceof TypeError ? 'type-error' : 'other'); });",
+        )?;
+        assert_eq!(eval(&mut realm, "log2.join('|')")?, "close|type-error");
+        Ok(())
+    }
+
+    #[test]
     fn aggregate_error_constructor_shape_and_iterable() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §20.5.7.1.1 and §20.5.7.3–4.

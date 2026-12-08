@@ -717,9 +717,8 @@ impl<'gc> Interp<'gc> {
                 referrer,
                 specifier,
                 phase,
-                json,
-                text,
-            } => self.run_dynamic_import(promise, &referrer, &specifier, phase, json, text),
+                kind,
+            } => self.run_dynamic_import(promise, &referrer, &specifier, phase, kind),
         }
     }
 

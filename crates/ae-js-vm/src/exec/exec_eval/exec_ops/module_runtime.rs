@@ -471,6 +471,7 @@ impl<'gc> Interp<'gc> {
         }
         self.install_json_export(index)?;
         self.install_text_export(index)?;
+        self.install_bytes_export(index)?;
         Ok(())
     }
 
@@ -506,6 +507,24 @@ impl<'gc> Interp<'gc> {
         let env = self.module_env(index)?;
         let Some(slot) = self.find_binding(env, "*default*")? else {
             return Err(host("text module default binding is missing"));
+        };
+        self.write_binding(env, slot, value, true)
+    }
+
+    /// `CreateBytesModule`: the synthetic module's `default` export is a
+    /// `Uint8Array` over an immutable `ArrayBuffer` holding the file bytes.
+    fn install_bytes_export(&mut self, index: usize) -> Result<(), Fail<'gc>> {
+        let Some(bytes) = self
+            .module_graph
+            .get(index)
+            .and_then(|module| module.bytes.clone())
+        else {
+            return Ok(());
+        };
+        let value = self.immutable_uint8_array(bytes)?;
+        let env = self.module_env(index)?;
+        let Some(slot) = self.find_binding(env, "*default*")? else {
+            return Err(host("bytes module default binding is missing"));
         };
         self.write_binding(env, slot, value, true)
     }
@@ -882,20 +901,14 @@ impl<'gc> Interp<'gc> {
             }
             Err(fail) => return Err(fail),
         };
-        let module_type = attributes
-            .iter()
-            .find(|(key, _)| key == "type")
-            .map(|(_, value)| value.as_str());
-        let json = module_type == Some("json");
-        let text = module_type == Some("text");
+        let kind = crate::module_rec::module_type(&attributes);
         let referrer = self.import_referrer()?;
         self.microtasks.push_back(Microtask::DynamicImport {
             promise,
             referrer,
             specifier,
             phase: u8::try_from(source).unwrap_or(0),
-            json,
-            text,
+            kind,
         });
         self.store_result(dst, Val::from_cell(promise))
     }
@@ -1020,10 +1033,9 @@ impl<'gc> Interp<'gc> {
         referrer: &str,
         specifier: &str,
         phase: u8,
-        json: bool,
-        text: bool,
+        kind: crate::module_rec::ModuleType,
     ) -> Result<(), Fail<'gc>> {
-        match self.finish_dynamic_import(promise, referrer, specifier, phase, json, text) {
+        match self.finish_dynamic_import(promise, referrer, specifier, phase, kind) {
             Ok(Some(namespace)) => self.resolve_promise(promise, namespace),
             Ok(None) => Ok(()),
             Err(Fail::Throw(error)) => self.reject_promise(promise, error),
@@ -1065,17 +1077,19 @@ impl<'gc> Interp<'gc> {
         referrer: &str,
         specifier: &str,
         phase: u8,
-        json: bool,
-        text: bool,
+        kind: crate::module_rec::ModuleType,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        use crate::module_rec::module_record_type;
         let resolved = crate::module_rec::resolve_specifier(referrer, specifier)
             .map_err(|err| self.type_error(&err.message))?;
-        if let Some(index) = self.module_graph.iter().position(|module| {
-            module.id == resolved && module.json.is_some() == json && module.text.is_some() == text
-        }) {
+        if let Some(index) = self
+            .module_graph
+            .iter()
+            .position(|module| module.id == resolved && module_record_type(module) == kind)
+        {
             return self.namespace_after_evaluation(index, promise, phase);
         }
-        let loaded = self.collect_new_sources(&resolved, json, text)?;
+        let loaded = self.collect_new_sources(&resolved, kind)?;
         let prepared = crate::module_rec::extend_graph(&self.module_graph, &loaded)
             .map_err(|err| self.syntax_error(&err.message))?;
         let parent = self
@@ -1119,9 +1133,7 @@ impl<'gc> Interp<'gc> {
             .module_graph
             .iter()
             .position(|module| {
-                module.id == resolved
-                    && module.json.is_some() == json
-                    && module.text.is_some() == text
+                module.id == resolved && crate::module_rec::module_record_type(module) == kind
             })
             .ok_or_else(|| host("dynamic import entry was not linked"))?;
         if phase == 2 {
@@ -1215,17 +1227,9 @@ impl<'gc> Interp<'gc> {
     fn collect_new_sources(
         &mut self,
         root: &str,
-        root_json: bool,
-        root_text: bool,
+        root_kind: crate::module_rec::ModuleType,
     ) -> Result<Vec<crate::module_rec::NewModule>, Fail<'gc>> {
         use crate::module_rec::{ModuleType, module_record_type};
-        let root_kind = if root_json {
-            ModuleType::Json
-        } else if root_text {
-            ModuleType::Text
-        } else {
-            ModuleType::Source
-        };
         let mut pending = vec![(root.to_owned(), root_kind)];
         let mut seen: std::collections::BTreeSet<(String, ModuleType)> = self
             .module_graph
@@ -1241,14 +1245,26 @@ impl<'gc> Interp<'gc> {
                 loaded.push(crate::module_rec::NewModule {
                     id,
                     source: String::new(),
+                    bytes: None,
                     kind: ModuleType::Source,
                 });
                 continue;
             }
-            let Some(loader) = self.module_loader.as_ref() else {
-                return Err(self.type_error("dynamic import has no module loader"));
+            let (source, bytes) = if kind == ModuleType::Bytes {
+                let Some(loader) = self.module_byte_loader.as_ref() else {
+                    return Err(self.type_error("dynamic import has no module byte loader"));
+                };
+                let bytes = loader(&id).map_err(|message| self.type_error(&message))?;
+                (String::new(), Some(bytes))
+            } else {
+                let Some(loader) = self.module_loader.as_ref() else {
+                    return Err(self.type_error("dynamic import has no module loader"));
+                };
+                (
+                    loader(&id).map_err(|message| self.type_error(&message))?,
+                    None,
+                )
             };
-            let source = loader(&id).map_err(|message| self.type_error(&message))?;
             if kind == ModuleType::Json && !crate::native::json_source_is_valid(&source) {
                 return Err(self.syntax_error("invalid JSON module"));
             }
@@ -1259,7 +1275,12 @@ impl<'gc> Interp<'gc> {
                     .map_err(|err| self.type_error(&err.message))?;
                 pending.extend(requests);
             }
-            loaded.push(crate::module_rec::NewModule { id, source, kind });
+            loaded.push(crate::module_rec::NewModule {
+                id,
+                source,
+                bytes,
+                kind,
+            });
         }
         Ok(loaded)
     }

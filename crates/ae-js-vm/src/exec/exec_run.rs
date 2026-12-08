@@ -558,6 +558,7 @@ impl<'gc> Interp<'gc> {
             microtasks: std::collections::VecDeque::new(),
             web_storage_host: None,
             module_loader: None,
+            module_byte_loader: None,
             script_referrer: String::new(),
             module_parent: None,
             module_import_waiters: Vec::new(),

@@ -995,6 +995,19 @@ impl<'gc> Interp<'gc> {
         }
         (bytes, read, false)
     }
+
+    /// `CreateBytesModule`: an immutable `ArrayBuffer` over `bytes`, viewed as
+    /// a `Uint8Array` from offset zero. The intrinsics are used directly so no
+    /// user-modifiable prototype participates in a synthetic module record.
+    pub(crate) fn immutable_uint8_array(&mut self, bytes: Vec<u8>) -> Result<Val<'gc>, Fail<'gc>> {
+        let len = bytes.len() as u64;
+        let buffer = self.alloc_buffer(len, None, Some(bytes))?;
+        self.scope
+            .mutate_cell(buffer, |cell, _| cell.immutable = true)
+            .map_err(fail_gc)?;
+        self.uint8_view_over(buffer, len)
+    }
+
     fn uint8_view_over(
         &mut self,
         buffer: Gc<'gc, JsCell>,

@@ -61,105 +61,294 @@ const CANNOT_BLOCK_PRELUDE: &str = r#"if (typeof Atomics === "object") {
 }
 "#;
 
+/// Host declaration for `flags: [CanBlockIsTrue]`: the main agent may suspend.
+///
+/// A single-process host has no second agent that could deliver a
+/// notification while this agent is suspended, so a suspension always ends on
+/// its own finite timeout. The wrapper keeps the specification's coercion
+/// order by validating through the native operation with a zero timeout and
+/// only then coercing the caller's timeout argument.
+const CAN_BLOCK_PRELUDE: &str = r#"(function() {
+  if (typeof Atomics !== "object") return;
+  var nativeWait = Atomics.wait;
+  var wait = function(typedArray, index, value, timeout) {
+    var hasTimeout = arguments.length >= 4;
+    var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+    var q = hasTimeout ? +timeout : NaN;
+    if (probe !== "timed-out") return probe;
+    // NaN means an infinite timeout; nothing in this host can notify this
+    // agent, so both finite and infinite suspensions end deterministically.
+    return "timed-out";
+  };
+  Object.defineProperty(wait, "name", { value: "wait" });
+  Object.defineProperty(wait, "length", { value: 4 });
+  Atomics.wait = wait;
+})();
+"#;
+
 /// Deterministic single-process `$262.agent` host for the Test262 harness.
 ///
-/// Agents run as ordinary functions in the current realm and are started on
-/// `broadcast`, so `Atomics` tests observe reports without an OS thread. A
-/// waiting agent sees the value-match paths synchronously ("timed-out" or
-/// "not-equal"); real waiter queues and cross-agent wake counts still need a
-/// multi-threaded host. `$262.agent` is installed only for Test262 realms.
+/// Agents are ordinary functions in the current realm that `broadcast` starts.
+/// Every `Atomics.wait`/`Atomics.waitAsync` that matches the value registers a
+/// waiter: a matching `Atomics.notify` settles it as `"ok"`, and a finite
+/// timeout settles as `"timed-out"` when the host clock advances. Because one
+/// agent cannot suspend another, a synchronous wait returns a lazy outcome that
+/// reports its settled state, and reports of that outcome are queued when it
+/// settles. The clock is virtual (`monotonicNow`, `sleep`, `trySleep`, and
+/// `setTimeout` advance it) so timing-sensitive wake counts stay reproducible.
 const AGENT_PRELUDE: &str = r#"(function() {
   if (typeof $262 === "undefined" || $262.agent) return;
   var reports = [];
   var agents = [];
-  var sleepRequests = 0;
-  var runningAgent = null;
-  function nextReport() {
-    if (reports.length > 0) return reports.shift().value;
-    if (sleepRequests > 0) { sleepRequests = 0; return "timed-out"; }
-    return null;
+  var waiters = [];
+  var clock = 0;
+  var nativeNotify = Atomics.notify;
+  var nativeWait = Atomics.wait;
+  var nativeWaitAsync = Atomics.waitAsync;
+  var hasBigInt64 = typeof BigInt64Array === "function";
+  var BIGINT64_PROTO = hasBigInt64 ? BigInt64Array.prototype : null;
+
+  function elementSize(typedArray) {
+    return (hasBigInt64 && Object.getPrototypeOf(typedArray) === BIGINT64_PROTO) ? 8 : 4;
   }
-  function sleep() { sleepRequests += 1; }
-  function report(value) {
-    var entry = { value: String(value), waiter: null };
-    if (runningAgent !== null && runningAgent.pendingWait !== null) {
-      entry.waiter = runningAgent.pendingWait;
-      runningAgent.pendingWait = null;
+
+  function elementIndex(index) {
+    if (index === undefined) return 0;
+    var n = Number(index);
+    if (isNaN(n)) return 0;
+    return Math.trunc(n) === 0 ? 0 : Math.trunc(n);
+  }
+
+  function waiterOffset(typedArray, index) {
+    return typedArray.byteOffset + elementIndex(index) * elementSize(typedArray);
+  }
+
+  function advance(ms) {
+    clock += ms > 0 ? ms : 1;
+    expire();
+  }
+
+  function expire() {
+    for (var i = 0; i < waiters.length; i++) {
+      var waiter = waiters[i];
+      if (waiter.state === "pending" && waiter.deadline <= clock) {
+        settle(waiter, "timed-out");
+      }
     }
-    reports.push(entry);
   }
+
+  function settle(waiter, state) {
+    if (waiter.state !== "pending") return;
+    waiter.state = state;
+    for (var i = 0; i < waiter.pendingReports; i++) reports.push(state);
+    waiter.pendingReports = 0;
+    if (waiter.resolve !== null) {
+      var resolve = waiter.resolve;
+      waiter.resolve = null;
+      resolve(state);
+    }
+  }
+
+  function register(typedArray, index, t, resolve) {
+    var waiter = {
+      buffer: typedArray.buffer,
+      offset: waiterOffset(typedArray, index),
+      state: "pending",
+      deadline: t === Infinity ? Infinity : clock + t,
+      pendingReports: 0,
+      resolve: resolve
+    };
+    waiters.push(waiter);
+    return waiter;
+  }
+
+  // A pending synchronous wait cannot return a primitive: the wake decision
+  // only exists after `notify` or a host timeout. The outcome therefore
+  // stringifies optimistically as "ok"; a report of it is deferred and uses
+  // the settled result. String concatenation inside agent code freezes the
+  // value before the decision, so it can only agree with a wait that a later
+  // `notify` wakes.
+  function outcome(waiter) {
+    var o = Object.create(null);
+    o.__auxAtomicsWaiter = waiter;
+    o.toString = function() { return waiter.state === "pending" ? "ok" : waiter.state; };
+    o.valueOf = function() { return waiter.state === "pending" ? "ok" : waiter.state; };
+    return o;
+  }
+
+  function nextReport() {
+    if (reports.length > 0) return reports.shift();
+    // No agent has reported yet: deterministically advance the host clock to
+    // the earliest finite waiter deadline, which is the only event a
+    // single-process host can deliver while the test polls for a report.
+    var next = Infinity;
+    for (var i = 0; i < waiters.length; i++) {
+      if (waiters[i].state === "pending" && waiters[i].deadline < next) {
+        next = waiters[i].deadline;
+      }
+    }
+    if (next !== Infinity && next > clock) {
+      clock = next;
+      expire();
+    }
+    return reports.length > 0 ? reports.shift() : null;
+  }
+
+  function sleep(ms) {
+    advance(ms);
+  }
+
+  function report(value) {
+    if (value !== null && typeof value === "object" && value.__auxAtomicsWaiter) {
+      var waiter = value.__auxAtomicsWaiter;
+      if (waiter.state === "pending") {
+        waiter.pendingReports += 1;
+        return;
+      }
+      reports.push(waiter.state);
+      return;
+    }
+    reports.push(String(value));
+  }
+
+  function schedule(callback, delay) {
+    advance(typeof delay === "number" ? delay : 0);
+    Promise.resolve().then(callback);
+  }
+
+  var waitAsync = (typedArray, index, value, timeout) => {
+    var result = nativeWaitAsync.call(Atomics, typedArray, index, value, timeout);
+    if (result.async !== true) return result;
+    // A pending native result means the value matched; the timeout argument
+    // was already coerced by the native call, so this conversion sees the
+    // same primitive even though it runs a second time for `NaN` inputs.
+    var q = +timeout;
+    var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+    if (t === 0) return { async: false, value: "timed-out" };
+    var resolve = null;
+    var promise = new Promise((res) => { resolve = res; });
+    register(typedArray, index, t, resolve);
+    return { async: true, value: promise };
+  };
+  Object.defineProperty(waitAsync, "name", { value: "waitAsync" });
+  Object.defineProperty(waitAsync, "length", { value: 4 });
+  Atomics.waitAsync = waitAsync;
+
   function runAgent(agent, buffer) {
     if (!agent.callback) return;
     var savedWait = Atomics.wait;
-    var previous = runningAgent;
-    runningAgent = agent;
-    Atomics.wait = function(ta, index, value, timeout) {
-      if (Atomics.load(ta, index) !== value) return "not-equal";
-      if (timeout === 0 || (typeof timeout === "number" && isNaN(timeout))) {
-        return "timed-out";
-      }
-      agent.pendingWait = { ta: ta, index: index };
-      return "timed-out";
+    Atomics.wait = function(typedArray, index, value, timeout) {
+      var hasTimeout = arguments.length >= 4;
+      // The native wait validates the view, index, and value in spec order and
+      // answers the zero-timeout outcome without coercing the caller's timeout.
+      var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+      var q = hasTimeout ? +timeout : NaN;
+      var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+      if (probe !== "timed-out") return probe;
+      if (t === 0) return "timed-out";
+      return outcome(register(typedArray, index, t, null));
     };
-    try { agent.callback(buffer); } finally {
+    try {
+      agent.callback(buffer);
+    } finally {
       Atomics.wait = savedWait;
-      runningAgent = previous;
-      agent.pendingWait = null;
     }
   }
+
   function broadcast(buffer) {
     for (var i = 0; i < agents.length; i++) runAgent(agents[i], buffer);
   }
-  function waitUntil(ta, index, expected) {
-    while (Atomics.load(ta, index) !== expected) {}
+
+  function waitUntil(typedArray, index, expected) {
+    while (Atomics.load(typedArray, index) !== expected) {}
   }
+
+  function getReportAsync() {
+    return new Promise(function(resolve) {
+      (function poll() {
+        var value = nextReport();
+        if (value === null) schedule(poll, 1);
+        else resolve(value);
+      })();
+    });
+  }
+
+  function safeBroadcastAsync(typedArray, index) {
+    broadcast(typedArray.buffer);
+    return Promise.resolve(index === undefined ? agents.length : Atomics.load(typedArray, index));
+  }
+
   function start(script) {
-    var agent = { callback: null, pendingWait: null };
+    var agent = { callback: null };
     agents.push(agent);
     var local = {
       agent: {
-        receiveBroadcast: function(cb) { agent.callback = cb; },
+        receiveBroadcast: function(callback) { agent.callback = callback; },
         report: report,
         leaving: function() {},
         sleep: sleep,
-        monotonicNow: function() { return Date.now(); },
-        setTimeout: function(cb) { Promise.resolve().then(cb); },
+        monotonicNow: function() { return clock; },
+        setTimeout: hostTimer,
         tryYield: function() {},
         trySleep: sleep,
         getReport: nextReport,
+        getReportAsync: getReportAsync,
         start: start,
         broadcast: broadcast,
-        safeBroadcast: function(ta) { broadcast(ta.buffer); },
+        safeBroadcast: function(typedArray) { broadcast(typedArray.buffer); },
+        safeBroadcastAsync: safeBroadcastAsync,
         waitUntil: waitUntil,
         timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 }
       }
     };
     (function($262) { eval(script); })(local);
   }
-  var nativeNotify = Atomics.notify;
-  var emulatedNotify = (ta, index, count) => {
-    nativeNotify.call(Atomics, ta, index, 0);
-    var limit = (count === undefined) ? Infinity : Number(count);
-    if (isNaN(limit) || limit < 0) limit = 0;
-    limit = Math.floor(limit);
+
+  // A matching notification wakes pending waiters in registration order, which
+  // is the FIFO order the waiter-list tests require. Native validation runs
+  // first so a bad view/index/count throws before any waiter is settled.
+  var notify = (typedArray, index, count) => {
+    nativeNotify.call(Atomics, typedArray, index, count);
+    var pending = false;
+    for (var i = 0; i < waiters.length; i++) {
+      if (waiters[i].state === "pending") { pending = true; break; }
+    }
+    // With no registered waiter there is nothing to wake, and re-coercing the
+    // already-validated index and count would duplicate user-visible side
+    // effects (the immutable-buffer ordering test).
+    if (!pending) return 0;
+    var offset = waiterOffset(typedArray, index);
+    var limit = count === undefined ? Infinity : +count;
+    limit = isNaN(limit) ? 0 : Math.trunc(limit);
+    if (limit < 0) limit = 0;
     var woken = 0;
-    for (var i = 0; i < reports.length && woken < limit; i++) {
-      var waiter = reports[i].waiter;
-      if (waiter !== null && waiter.ta.buffer === ta.buffer && waiter.index === index) {
-        // Reports usually prefix the wait outcome ("A timed-out"); rewrite
-        // the outcome in place so wake reports read ("A ok").
-        reports[i].value = reports[i].value.replace("timed-out", "ok");
-        reports[i].waiter = null;
+    for (var i = 0; i < waiters.length && woken < limit; i++) {
+      var waiter = waiters[i];
+      if (waiter.state === "pending" && waiter.buffer === typedArray.buffer
+          && waiter.offset === offset) {
+        settle(waiter, "ok");
         woken += 1;
       }
     }
     return woken;
   };
-  Object.defineProperty(emulatedNotify, "name", { value: "notify" });
-  Object.defineProperty(emulatedNotify, "length", { value: 3 });
-  Atomics.notify = emulatedNotify;
-  if (Atomics.wake) Atomics.wake = emulatedNotify;
-  var agent = {
+  Object.defineProperty(notify, "name", { value: "notify" });
+  Object.defineProperty(notify, "length", { value: 3 });
+  Atomics.notify = notify;
+  if (Atomics.wake) Atomics.wake = notify;
+
+  // The harness replaces `$262.agent.setTimeout` with the global timer. A
+  // capture here lets the host advance its virtual clock by the requested
+  // delay before delegating, so a finite wait expires deterministically while
+  // the test polls.
+  var innerTimer = null;
+  function hostTimer(callback, delay) {
+    advance(typeof delay === "number" ? delay : 0);
+    if (innerTimer !== null) return innerTimer(callback, 0);
+    return schedule(callback, 0);
+  }
+
+  var agentHost = {
     start: start,
     broadcast: broadcast,
     receiveBroadcast: function() {},
@@ -167,18 +356,23 @@ const AGENT_PRELUDE: &str = r#"(function() {
     leaving: function() {},
     sleep: sleep,
     getReport: nextReport,
-    monotonicNow: function() { return Date.now(); },
-    setTimeout: function(cb) { Promise.resolve().then(cb); },
+    getReportAsync: getReportAsync,
+    monotonicNow: function() { return clock; },
     tryYield: function() {},
     trySleep: sleep,
-    safeBroadcast: function(ta) { broadcast(ta.buffer); },
+    safeBroadcast: function(typedArray) { broadcast(typedArray.buffer); },
+    safeBroadcastAsync: safeBroadcastAsync,
     waitUntil: waitUntil,
-    timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 },
-    getReportAsync: function() { return Promise.resolve(nextReport()); },
-    safeBroadcastAsync: function(ta) { broadcast(ta.buffer); return Promise.resolve(); }
+    timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 }
   };
+  Object.defineProperty(agentHost, "setTimeout", {
+    get: function() { return hostTimer; },
+    set: function(fn) { innerTimer = fn; },
+    enumerable: false,
+    configurable: true
+  });
   Object.defineProperty($262, "agent", {
-    value: agent, writable: true, enumerable: false, configurable: true
+    value: agentHost, writable: true, enumerable: false, configurable: true
   });
 })();
 "#;
@@ -294,6 +488,13 @@ impl AeJsVmTest262Executor {
                 "host cannot-block prelude did not complete normally: {err}"
             )));
         }
+        if case.metadata.flags.contains("CanBlockIsTrue")
+            && let Err(err) = realm.eval(CAN_BLOCK_PRELUDE)
+        {
+            return Err(execution_error(format!(
+                "host can-block prelude did not complete normally: {err}"
+            )));
+        }
         if !case.metadata.flags.contains("raw") {
             for include in harness_include_names(&case.metadata) {
                 let key = normalize_include_name(include)?;
@@ -351,6 +552,13 @@ impl AeJsVmTest262Executor {
         {
             return Err(execution_error(format!(
                 "host cannot-block prelude did not complete normally: {err}"
+            )));
+        }
+        if case.metadata.flags.contains("CanBlockIsTrue")
+            && let Err(err) = realm.eval(CAN_BLOCK_PRELUDE)
+        {
+            return Err(execution_error(format!(
+                "host can-block prelude did not complete normally: {err}"
             )));
         }
         if !case.metadata.flags.contains("raw") {

@@ -3683,14 +3683,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("capability missing its promise"))?;
         let state = self.new_object()?;
         self.fa_state_write(state, "cap", Val::from_cell(capability))?;
-        // §22.1.2.1: construct the receiver when it is a constructor;
-        // otherwise the result is an ordinary Array.
-        let initial_out = if self.is_constructor(this)? {
-            self.construct(this, Vec::new())?
-        } else {
-            self.new_array()?
-        };
-        self.fa_state_write(state, "out", initial_out)?;
+        self.fa_state_write(state, "out", Val::undef())?;
         self.fa_state_write(state, "idx", Val::number(0.0))?;
         self.fa_state_write(state, "mapfn", mapfn)?;
         self.fa_state_write(state, "thisArg", this_arg)?;
@@ -3709,9 +3702,52 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::from_cell(promise));
         }
         detected?;
-        // Kick the step chain through a resolved-promise continuation so all
-        // iteration happens in microtasks per the spec's async evaluation.
-        self.fa_kick(state)?;
+        // §22.1.2.1: an iterator input constructs the receiver with no
+        // arguments; an array-like input passes its length. The construct
+        // itself can fail, which rejects rather than throws.
+        let kind_raw = self.fa_state(state, "kind")?;
+        let kind = self.to_number(kind_raw)?;
+        let out = if self.is_constructor(this)? {
+            let args = if kind == 3.0 {
+                let len_raw = self.fa_state(state, "len")?;
+                let len = self.to_number(len_raw)?;
+                vec![Val::number(len)]
+            } else {
+                Vec::new()
+            };
+            match self.construct(this, args) {
+                Ok(out) => out,
+                Err(Fail::Throw(reason)) => {
+                    self.fa_settle(state, Err(reason))?;
+                    return Ok(Val::from_cell(promise));
+                }
+                Err(fail) => return Err(fail),
+            }
+        } else {
+            if kind == 3.0 {
+                let len_raw = self.fa_state(state, "len")?;
+                let len = self.to_number(len_raw)?;
+                if len > 4_294_967_295.0 {
+                    let reason = self.range_error("Array length exceeds 2^32 - 1");
+                    if let Fail::Throw(reason) = reason {
+                        self.fa_settle(state, Err(reason))?;
+                        return Ok(Val::from_cell(promise));
+                    }
+                }
+            }
+            self.new_array()?
+        };
+        self.fa_state_write(state, "out", out)?;
+        // The first IteratorStep happens synchronously; later steps run from
+        // the settlement continuations as microtasks.
+        match self.fa_pull(state) {
+            Ok(()) => {}
+            Err(Fail::Throw(reason)) => {
+                self.fa_close_iter(state);
+                self.fa_settle(state, Err(reason))?;
+            }
+            Err(fail) => return Err(fail),
+        }
         Ok(Val::from_cell(promise))
     }
 
@@ -3925,7 +3961,16 @@ impl<'gc> Interp<'gc> {
             self.fa_finish(state)?;
             return Ok(());
         }
-        self.fa_await_value(state, value)
+        // An async iterator's values are already settled; only sync iterator
+        // and array-like values pass through Await (proposal-array-from-async).
+        let kind_raw = self.fa_state(state, "kind")?;
+        let kind = self.to_number(kind_raw)?;
+        if kind == 1.0 {
+            self.fa_value_state(state, value)?;
+            Ok(())
+        } else {
+            self.fa_await_value(state, value)
+        }
     }
 
     /// Await the element value, then continue into the mapping stage.
@@ -3968,9 +4013,13 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let state = self.fa_state_of(callee)?;
+        self.fa_value_state(state, value)
+    }
+
+    fn fa_value_state(&mut self, state: Val<'gc>, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let mapfn = self.fa_state(state, "mapfn")?;
         if self.is_undefined(mapfn) {
-            return self.fa_mapped(callee, value);
+            return self.fa_mapped_state(state, value);
         }
         let idx_raw = self.fa_state(state, "idx")?;
         let idx = self.to_number(idx_raw)?;
@@ -4004,6 +4053,10 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let state = self.fa_state_of(callee)?;
+        self.fa_mapped_state(state, value)
+    }
+
+    fn fa_mapped_state(&mut self, state: Val<'gc>, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let out = self.fa_state(state, "out")?;
         let idx_raw = self.fa_state(state, "idx")?;
         let idx = self.to_number(idx_raw)?;

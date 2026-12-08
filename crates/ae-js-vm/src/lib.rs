@@ -222,6 +222,31 @@ mod tests {
         )?;
         let value = eval(&mut realm, "closed + ',' + rejected")?;
         assert_eq!(value, "true,true");
+
+        eval(
+            &mut realm,
+            "var calls = [], shaped;
+             function C(len) { calls.push(len); }
+             Array.fromAsync.call(C, { length: 2, 0: 1, 1: 2 }).then(function(a) {
+               shaped = a.length + ':' + a[0] + a[1] + ':' + calls[0];
+             });",
+        )?;
+        let value = eval(&mut realm, "shaped")?;
+        assert_eq!(value, "2:12:2");
+
+        eval(
+            &mut realm,
+            "var prom = Promise.resolve(7), kept = false;
+             var input = {
+               [Symbol.asyncIterator]() {
+                 var i = 0;
+                 return { next() { return Promise.resolve(i++ ? { done: true } : { value: prom, done: false }); } };
+               }
+             };
+             Array.fromAsync(input).then(function(a) { kept = a[0] === prom; });",
+        )?;
+        let value = eval(&mut realm, "kept")?;
+        assert_eq!(value, "true");
         Ok(())
     }
 

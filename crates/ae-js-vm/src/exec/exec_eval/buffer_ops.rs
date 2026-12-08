@@ -3189,15 +3189,21 @@ impl<'gc> Interp<'gc> {
         let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
         let width = element_size(view.kind);
         let mask = mask_for_width(width);
-        let _ms = if has_timeout {
+        let ms = if has_timeout {
             self.to_number(timeout)?
         } else {
             f64::INFINITY
         };
         let prior = self.atomic_bits_read(&view, position)?;
-        let _ = (prior, expect_bits, mask);
-        // ECMA-262 §25.4.11 step 11: the shell is not an agent that may
-        // block, so a call from this realm can never suspend.
+        if prior & mask != expect_bits & mask {
+            // §25.4.11 step 10: a mismatched value returns before CanBlock.
+            return self.new_string("not-equal");
+        }
+        if ms == 0.0 {
+            // §25.4.11 step 11: a zero timeout also returns before CanBlock.
+            return self.new_string("timed-out");
+        }
+        // §25.4.11 step 12: this shell is not an agent that may block.
         Err(self.type_error("Atomics.wait cannot block on the main agent"))
     }
 

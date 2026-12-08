@@ -54,6 +54,86 @@ const PRINT_PRELUDE: &str = r#"(function(output) {
 })([]);
 "#;
 
+/// Deterministic single-process `$262.agent` host for the Test262 harness.
+///
+/// Agents run as ordinary functions in the current realm and are started on
+/// `broadcast`, so `Atomics` tests observe reports without an OS thread. A
+/// waiting agent sees the value-match paths synchronously ("timed-out" or
+/// "not-equal"); real waiter queues and cross-agent wake counts still need a
+/// multi-threaded host. `$262.agent` is installed only for Test262 realms.
+const AGENT_PRELUDE: &str = r#"(function() {
+  if (typeof $262 === "undefined" || $262.agent) return;
+  var reports = [];
+  var agents = [];
+  var sleepRequests = 0;
+  function nextReport() {
+    if (reports.length > 0) return reports.shift();
+    if (sleepRequests > 0) { sleepRequests = 0; return "timed-out"; }
+    return null;
+  }
+  function sleep() { sleepRequests += 1; }
+  function report(value) { reports.push(String(value)); }
+  function runAgent(agent, buffer) {
+    if (!agent.callback) return;
+    var savedWait = Atomics.wait;
+    Atomics.wait = function(ta, index, value) {
+      return Atomics.load(ta, index) === value ? "timed-out" : "not-equal";
+    };
+    try { agent.callback(buffer); } finally { Atomics.wait = savedWait; }
+  }
+  function broadcast(buffer) {
+    for (var i = 0; i < agents.length; i++) runAgent(agents[i], buffer);
+  }
+  function waitUntil(ta, index, expected) {
+    while (Atomics.load(ta, index) !== expected) {}
+  }
+  function start(script) {
+    var agent = { callback: null };
+    agents.push(agent);
+    var local = {
+      agent: {
+        receiveBroadcast: function(cb) { agent.callback = cb; },
+        report: report,
+        leaving: function() {},
+        sleep: sleep,
+        monotonicNow: function() { return Date.now(); },
+        setTimeout: function(cb) { Promise.resolve().then(cb); },
+        tryYield: function() {},
+        trySleep: sleep,
+        getReport: nextReport,
+        start: start,
+        broadcast: broadcast,
+        safeBroadcast: function(ta) { broadcast(ta.buffer); },
+        waitUntil: waitUntil,
+        timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 }
+      }
+    };
+    (function($262) { eval(script); })(local);
+  }
+  var agent = {
+    start: start,
+    broadcast: broadcast,
+    receiveBroadcast: function() {},
+    report: report,
+    leaving: function() {},
+    sleep: sleep,
+    getReport: nextReport,
+    monotonicNow: function() { return Date.now(); },
+    setTimeout: function(cb) { Promise.resolve().then(cb); },
+    tryYield: function() {},
+    trySleep: sleep,
+    safeBroadcast: function(ta) { broadcast(ta.buffer); },
+    waitUntil: waitUntil,
+    timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 },
+    getReportAsync: function() { return Promise.resolve(nextReport()); },
+    safeBroadcastAsync: function(ta) { broadcast(ta.buffer); return Promise.resolve(); }
+  };
+  Object.defineProperty($262, "agent", {
+    value: agent, writable: true, enumerable: false, configurable: true
+  });
+})();
+"#;
+
 /// In-process Test262 executor backed by real Tier 0 `ae-js-vm` realms.
 ///
 /// A fresh realm is constructed for every required strictness variant. The executor does not
@@ -153,6 +233,11 @@ impl AeJsVmTest262Executor {
                 "host print prelude did not complete normally: {err}"
             )));
         }
+        if let Err(err) = realm.eval(AGENT_PRELUDE) {
+            return Err(execution_error(format!(
+                "host agent prelude did not complete normally: {err}"
+            )));
+        }
         if !case.metadata.flags.contains("raw") {
             for include in harness_include_names(&case.metadata) {
                 let key = normalize_include_name(include)?;
@@ -198,6 +283,11 @@ impl AeJsVmTest262Executor {
         if let Err(err) = realm.eval(PRINT_PRELUDE) {
             return Err(execution_error(format!(
                 "host print prelude did not complete normally: {err}"
+            )));
+        }
+        if let Err(err) = realm.eval(AGENT_PRELUDE) {
+            return Err(execution_error(format!(
+                "host agent prelude did not complete normally: {err}"
             )));
         }
         if !case.metadata.flags.contains("raw") {

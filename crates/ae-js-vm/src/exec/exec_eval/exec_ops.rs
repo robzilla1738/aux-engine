@@ -6982,8 +6982,7 @@ impl<'gc> Interp<'gc> {
             for _ in 0..width {
                 self.bump_iter(cell)?;
             }
-            let value =
-                self.new_string_units(&units[value::u32_as_usize(index)..][..width])?;
+            let value = self.new_string_units(&units[value::u32_as_usize(index)..][..width])?;
             return self.iter_result(value, false);
         }
         if self.kind(target)? == KIND_TYPED_ARRAY {

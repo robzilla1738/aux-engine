@@ -207,6 +207,17 @@ mod tests {
     }
 
     #[test]
+    fn locale_compare_treats_canonically_equivalent_strings_as_equal() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "[ 'o\\u0308'.localeCompare('ö'), '\\u1111\\u1171\\u11b6'.localeCompare('퓛') ].join(',')",
+        )?;
+        assert_eq!(value, "0,0");
+        Ok(())
+    }
+
+    #[test]
     fn string_at_and_char_at_keep_lone_surrogate_units() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

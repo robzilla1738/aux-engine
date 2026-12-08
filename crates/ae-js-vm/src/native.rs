@@ -8136,10 +8136,6 @@ fn str_code_point_at<'gc>(
     Ok(Val::number(f64::from(first)))
 }
 
-/// Spec: ECMA-262 §22.1.3.10 — String.prototype.localeCompare. The spec's
-/// ordering is implementation-defined up to consistency; the root-collation
-/// fallback is the code-unit comparison, which satisfies every relational
-/// invariant the tests check.
 // Spec: ECMA-262 §22.1.2.4 (`String.raw`). The cooked template object is only
 // inspected through its `raw` member; segment count comes from the raw array's
 // length, and substitution concatenation is bounded by both the segment count
@@ -8173,6 +8169,12 @@ fn str_raw<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fai
     vm.new_string(&out)
 }
 
+/// Spec: ECMA-262 §22.1.3.10 — String.prototype.localeCompare.
+///
+/// Canonically equivalent strings compare equal (Unicode Standard §3.7), so
+/// both operands are NFC-normalized before the ordering. The remaining order
+/// stays code-unit order: this is a root-collation fallback, not a locale
+/// tailor.
 fn str_locale_compare<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -8181,9 +8183,12 @@ fn str_locale_compare<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let a = utf16(&vm.string_of(this)?);
-    let b = utf16(&vm.to_string(that)?);
-    let order = a.cmp(&b);
+    let this_text = vm.string_of(this)?;
+    let that_text = vm.to_string(that)?;
+    let normalizer = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let a = normalizer.normalize_utf8(this_text.as_bytes());
+    let b = normalizer.normalize_utf8(that_text.as_bytes());
+    let order = a.as_bytes().cmp(b.as_bytes());
     Ok(Val::number(match order {
         std::cmp::Ordering::Less => -1.0,
         std::cmp::Ordering::Equal => 0.0,

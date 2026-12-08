@@ -12,6 +12,7 @@ ae-js-bytecode = { workspace = true }
 ae-js-syntax = { workspace = true }
 ae-regex = { workspace = true }
 ae-jit-masm = { workspace = true }
+icu_normalizer = { workspace = true }
 
 [lints.rust]
 unsafe_code = "deny"

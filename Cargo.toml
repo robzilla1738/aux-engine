@@ -135,6 +135,7 @@ harfrust = "0.16.2"
 skrifa = "0.50.0"
 icu_segmenter = { version = "2.4", features = ["compiled_data", "auto"] }
 icu_properties = { version = "2.4", features = ["compiled_data", "alloc"] }
+icu_normalizer = { version = "2.4", features = ["compiled_data"] }
 icu_collections = "2.4"
 icu_casemap = { version = "2.4", features = ["compiled_data"] }
 icu_locale_core = "2.4"

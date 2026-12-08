@@ -20,13 +20,17 @@ use icu_calendar::{AnyCalendarKind, Date, Iso};
 use icu_datetime::DateTimeFormatter;
 use icu_datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
 use icu_datetime::fieldsets::enums::CompositeFieldSet;
+use icu_datetime::fieldsets::{
+    D, DE, DET, DT, E, ET, M, MD, MDE, MDET, MDT, T, Y, YM, YMD, YMDE, YMDET, YMDT,
+};
 use icu_datetime::options::{Length, SubsecondDigits, TimePrecision, YearStyle};
 use icu_datetime::pattern::{DateTimePattern, FixedCalendarDateTimeNames};
+use icu_datetime::range::DateRangeFormatter;
 use icu_locale::Locale;
 use icu_time::zone::UtcOffset;
 use icu_time::zone::iana::IanaParserExtended;
 use icu_time::{Time, TimeZone, ZonedDateTime};
-use writeable::TryWriteable;
+use writeable::{TryWriteable, Writeable};
 
 use super::number::{numbering_system_data, numbering_system_option};
 use super::{
@@ -232,12 +236,24 @@ pub(crate) fn system_time_zone() -> String {
 /// primary identifier the host can format with, plus the historical `UTC`
 /// primary name.
 pub(super) fn supported_time_zones() -> Vec<String> {
+    use temporal_rs::TimeZone as TemporalZone;
+    use temporal_rs::provider::COMPILED_TZ_PROVIDER as TEMPORAL_TZ_PROVIDER;
+    let provider = &*TEMPORAL_TZ_PROVIDER;
+    // Temporal equality compares primary identifiers; a name that the
+    // provider resolves to another zone is a link, not an available zone.
+    let is_primary = |zone: &str| {
+        TemporalZone::try_from_identifier_str_with_provider(zone, provider)
+            .and_then(|time_zone| time_zone.primary_identifier_with_provider(provider))
+            .and_then(|primary| primary.identifier_with_provider(provider))
+            .is_ok_and(|primary| primary == zone)
+    };
     let parser = IanaParserExtended::new();
     let mut zones: Vec<String> = parser
         .iter_all()
         .filter(|record| record.time_zone != TimeZone::UNKNOWN)
         .filter(|record| record.canonical == record.normalized)
         .map(|record| record.canonical)
+        .filter(|zone| is_primary(zone))
         // `Etc/UTC` and `Etc/GMT` are non-primary links to `UTC`.
         .filter(|zone| !matches!(*zone, "Etc/UTC" | "Etc/GMT"))
         .filter(|zone| zone_is_usable(zone, zone))
@@ -731,6 +747,7 @@ fn component_pattern(
     locale: &Locale,
     fields: &HashMap<&'static str, String>,
     hour_cycle: &str,
+    calendar: &str,
 ) -> Result<Vec<Token>, String> {
     let get = |name: &str| fields.get(name).map(String::as_str);
     let has = |name: &str| fields.contains_key(name);
@@ -856,15 +873,17 @@ fn component_pattern(
         set_width(&mut tokens, "y", numeric_width(value));
     }
     if let Some(value) = get("month") {
-        set_width(
-            &mut tokens,
-            "ML",
-            match value {
-                "numeric" => 1,
-                "2-digit" => 2,
-                other => text_width(other),
-            },
-        );
+        let width = match value {
+            "numeric" => 1,
+            "2-digit" => 2,
+            other => text_width(other),
+        };
+        // The Hebrew calendar has no numeric months: CLDR always spells the
+        // month name, so a numeric request must not downgrade the field.
+        let textual = field_width(&tokens, "ML").is_some_and(|(_, width)| width >= 3);
+        if !(textual && calendar == "hebrew" && width <= 2) {
+            set_width(&mut tokens, "ML", width);
+        }
     }
     if let Some(value) = get("day") {
         set_width(&mut tokens, "d", numeric_width(value));
@@ -989,7 +1008,7 @@ fn resolve_pattern(
     let built = if styled {
         style_pattern(&locale, date_style, time_style)
     } else {
-        component_pattern(&locale, fields, hour_cycle)
+        component_pattern(&locale, fields, hour_cycle, calendar)
     };
     let mut tokens = built?;
     // The lunisolar calendars have no eras; their patterns carry none.
@@ -1556,23 +1575,10 @@ pub(crate) fn format_parts(
     // and midnight's hour replaced by the locale's digits for 24.
     let source = temporal.map_or_else(|| slot(slots, "pattern"), |(pattern, _)| pattern);
     let mut tokens = tokenize(source);
-    // CLDR date-time patterns spell the fraction separator as `.`; the
-    // formatted number uses the locale's decimal separator.
-    if has_field(&tokens, "S") {
-        let separator = super::number::decimal_separator(
-            slot(slots, "dataLocale"),
-            slot(slots, "numberingSystem"),
-        );
-        for index in 0..tokens.len() {
-            if matches!(tokens[index], Token::Field('S', _))
-                && let Some(Token::Literal(text)) =
-                    index.checked_sub(1).and_then(|at| tokens.get_mut(at))
-                && let Some(prefix) = text.strip_suffix('.').map(str::to_owned)
-            {
-                *text = format!("{prefix}{separator}");
-            }
-        }
-    }
+    // ICU4X's pattern formatter renders the flexible day period `B` with the
+    // AM/PM names; ECMA-402 exposes the locale's flexible names, which the
+    // day-period data carries even though the fieldset API does not use them.
+    let flexible_width = field_width(&tokens, "B").map(|(_, width)| width);
     let midnight_as_24 = has_field(&tokens, "k") && of_day < 3_600_000;
     for token in &mut tokens {
         if let Token::Field(ch @ 'k', _) = token {
@@ -1605,9 +1611,90 @@ pub(crate) fn format_parts(
                 part.text.clone_from(&digits);
             }
         }
+        apply_fraction_separator(&mut parts, slots, &tokens);
+        apply_flexible_day_period(&mut parts, flexible_width, locale, time.hour);
         return Ok(parts);
     }
-    format_calendar(calendar, locale, &pattern, date, time, zone)
+    let mut parts = format_calendar(calendar, locale, &pattern, date, time, zone)?;
+    apply_fraction_separator(&mut parts, slots, &tokens);
+    apply_flexible_day_period(&mut parts, flexible_width, locale, time.hour);
+    Ok(parts)
+}
+
+/// Replaces the AM/PM text ICU4X produces for a `B` pattern field with the
+/// locale's flexible day-period name (`DayPeriodNames::flexible_day_period`,
+/// whose fieldset-side support ICU4X has not landed yet).
+fn apply_flexible_day_period(
+    parts: &mut [FPart],
+    width: Option<usize>,
+    locale: &Locale,
+    hour: icu_time::Hour,
+) {
+    let Some(width) = width else { return };
+    let Some(name) = flexible_day_period(locale, width, hour) else {
+        return;
+    };
+    for part in parts {
+        if part.kind == "dayPeriod" {
+            part.text.clone_from(&name);
+        }
+    }
+}
+
+/// Replaces the `.` ICU4X writes for a `ss.SSS` fraction with the locale's
+/// decimal separator. The pattern itself keeps `.`: ICU4X only parses the
+/// fraction field after a period.
+fn apply_fraction_separator(parts: &mut [FPart], slots: &Slots, tokens: &[Token]) {
+    if !has_field(tokens, "S") {
+        return;
+    }
+    let separator =
+        super::number::decimal_separator(slot(slots, "dataLocale"), slot(slots, "numberingSystem"));
+    if separator == "." {
+        return;
+    }
+    for index in 0..parts.len() {
+        if parts[index].kind == "fractionalSecond"
+            && let Some(before) = index.checked_sub(1).and_then(|at| parts.get_mut(at))
+            && before.kind == "literal"
+            && let Some(prefix) = before.text.strip_suffix('.').map(str::to_owned)
+        {
+            before.text = format!("{prefix}{separator}");
+        }
+    }
+}
+
+/// The flexible day-period name for `hour`, loading the day-period names and
+/// rules of the locale at the requested UTS #35 field length.
+fn flexible_day_period(locale: &Locale, width: usize, hour: icu_time::Hour) -> Option<String> {
+    use icu_datetime::provider::day_periods::DayPeriodRules;
+    use icu_datetime::provider::names::DayPeriodNamesV1;
+    use icu_provider::{DataIdentifierBorrowed, DataMarkerAttributes, DataProvider, DataRequest};
+
+    // ICU4X stores day-period names by UTS #35 length: `a` abbreviated (3),
+    // `aaaa` wide (5), `aaaaa` narrow (4) in marker-attribute spelling.
+    let attribute = match width {
+        4 => "5",
+        5 => "4",
+        _ => "3",
+    };
+    let attributes = DataMarkerAttributes::from_str_or_panic(attribute);
+    let data_locale: icu_provider::DataLocale = locale.into();
+    let request = DataRequest {
+        id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, &data_locale),
+        ..Default::default()
+    };
+    let response: icu_provider::DataResponse<DayPeriodNamesV1> =
+        icu_datetime::provider::Baked.load(request).ok()?;
+    let names = response.payload.get();
+    let (rules, first) = names.names.get(4)?.split_at_checked(4)?;
+    let rules = DayPeriodRules::decode_from_str(rules)?;
+    let offset = rules.name_offset(hour);
+    if offset == 0 {
+        Some(first.to_owned())
+    } else {
+        names.names.get(4 + offset).map(str::to_owned)
+    }
 }
 
 /// Formats in the calendar named by `[[Calendar]]`; ICU4X's pattern API is
@@ -1723,6 +1810,19 @@ fn parts_from_spans(sink: &Sink) -> Vec<FPart> {
         "second",
         "timeZoneName",
     ];
+    let ranges: Vec<(usize, usize, &'static str)> = sink
+        .spans
+        .iter()
+        .filter(|(_, _, kind)| matches!(*kind, "startRange" | "endRange"))
+        .copied()
+        .collect();
+    let source_at = |position: usize| {
+        ranges
+            .iter()
+            .find(|(start, end, _)| *start <= position && position < *end)
+            .map(|(_, _, kind)| *kind)
+            .or_else(|| (!ranges.is_empty()).then_some("shared"))
+    };
     let mut fields: Vec<(usize, usize, &'static str)> = Vec::new();
     for (start, end, kind) in &sink.spans {
         if let Some(name) = FIELD_PARTS.iter().find(|name| *name == kind) {
@@ -1750,17 +1850,94 @@ fn parts_from_spans(sink: &Sink) -> Vec<FPart> {
     let mut at = 0;
     for (start, end, kind) in fields {
         if start > at {
-            parts.push(FPart::new("literal", &sink.text[at..start]));
+            push_literal(&mut parts, sink, &ranges, at, start, &source_at);
         }
         if end > start {
-            parts.push(FPart::new(kind, &sink.text[start..end]));
+            let mut part = FPart::new(kind, &sink.text[start..end]);
+            part.source = source_at(start.midpoint(end));
+            parts.push(part);
         }
         at = end.max(at);
     }
     if at < sink.text.len() {
-        parts.push(FPart::new("literal", &sink.text[at..]));
+        push_literal(&mut parts, sink, &ranges, at, sink.text.len(), &source_at);
+    }
+    if ranges.is_empty() {
+        return parts;
+    }
+    // ICU4X tags a whole interval side as start/end, including the fields the
+    // CLDR interval pattern shows only once. A field kind that occurs once in
+    // the interval output is shared, and a literal that adjoins a shared field
+    // (or lies outside the interval placeholders) is shared too.
+    let mut counts: std::collections::HashMap<&'static str, usize> =
+        std::collections::HashMap::new();
+    for part in &parts {
+        if part.kind != "literal" {
+            *counts.entry(part.kind).or_default() += 1;
+        }
+    }
+    let shared_field = |kind: &str| kind != "literal" && counts.get(kind) == Some(&1);
+    let count = parts.len();
+    for index in 0..count {
+        if parts[index].kind != "literal" {
+            if shared_field(parts[index].kind) {
+                parts[index].source = Some("shared");
+            }
+            continue;
+        }
+        let next_field = parts
+            .iter()
+            .skip(index + 1)
+            .find(|part| part.kind != "literal")
+            .map(|part| part.kind);
+        let previous_field = parts[..index]
+            .iter()
+            .rev()
+            .find(|part| part.kind != "literal")
+            .map(|part| part.kind);
+        let adjoins_shared =
+            previous_field.is_some_and(shared_field) || next_field.is_some_and(shared_field);
+        if adjoins_shared {
+            parts[index].source = Some("shared");
+        }
     }
     parts
+}
+
+/// Appends the literal run `from..to`, split at interval-part boundaries so
+/// each run carries the `shared`/`startRange`/`endRange` source of the
+/// interval pattern that produced it.
+fn push_literal(
+    parts: &mut Vec<FPart>,
+    sink: &Sink,
+    ranges: &[(usize, usize, &'static str)],
+    from: usize,
+    to: usize,
+    source_at: &dyn Fn(usize) -> Option<&'static str>,
+) {
+    if ranges.is_empty() {
+        parts.push(FPart::new("literal", &sink.text[from..to]));
+        return;
+    }
+    let mut cuts = vec![from, to];
+    for (start, end, _) in ranges {
+        for cut in [*start, *end] {
+            if cut > from && cut < to {
+                cuts.push(cut);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    for window in cuts.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if end <= start {
+            continue;
+        }
+        let mut part = FPart::new("literal", &sink.text[start..end]);
+        part.source = source_at(start.midpoint(end));
+        parts.push(part);
+    }
 }
 
 /// The pattern override and plain flag of a prepared Temporal argument.
@@ -1768,10 +1945,380 @@ fn temporal_source(view: Option<&(String, bool)>) -> Option<(&str, bool)> {
     view.map(|(pattern, plain)| (pattern.as_str(), *plain))
 }
 
-/// Spec: ECMA-402 §11.5.9 PartitionDateTimeRangePattern. ICU4X exposes no
-/// interval patterns for arbitrary field sets, so every range uses the
-/// specification's fallback range pattern `{0} – {1}`; a range whose two
-/// ends format identically collapses to the single shared value.
+/// The fields and widths a resolved pattern displays, as far as ICU4X's
+/// typed range formatters can express them.
+struct RangeSpec {
+    date: Option<DateFields>,
+    length: Length,
+    year_style: Option<YearStyle>,
+    time: Option<TimePrecision>,
+}
+
+/// Derives the field set of a resolved pattern, so the interval-pattern
+/// engine formats the same fields. Zone names and field combinations the
+/// typed field sets cannot express return `None` and keep the fallback range
+/// pattern.
+fn range_spec(tokens: &[Token]) -> Option<RangeSpec> {
+    if has_field(tokens, "zOv") {
+        return None;
+    }
+    let weekday = has_field(tokens, "Eec");
+    let year = has_field(tokens, "yUr");
+    let month = has_field(tokens, "ML");
+    let day = has_field(tokens, "d");
+    let date = match (year, month, day, weekday) {
+        (false, false, false, false) => None,
+        (false, false, true, false) => Some(DateFields::D),
+        (false, true, true, false) => Some(DateFields::MD),
+        (true, true, true, false) => Some(DateFields::YMD),
+        (false, false, true, true) => Some(DateFields::DE),
+        (false, true, true, true) => Some(DateFields::MDE),
+        (true, true, true, true) => Some(DateFields::YMDE),
+        (false, false, false, true) => Some(DateFields::E),
+        (false, true, false, false) => Some(DateFields::M),
+        (true, true, false, false) => Some(DateFields::YM),
+        (true, false, false, false) => Some(DateFields::Y),
+        _ => return None,
+    };
+    let (hour, minute, second) = (
+        has_field(tokens, "hHKk"),
+        has_field(tokens, "m"),
+        has_field(tokens, "s"),
+    );
+    let fraction = field_width(tokens, "S").map(|(_, width)| width);
+    let time = if hour || minute || second || fraction.is_some() {
+        Some(match fraction {
+            Some(1) => TimePrecision::Subsecond(SubsecondDigits::S1),
+            Some(2) => TimePrecision::Subsecond(SubsecondDigits::S2),
+            Some(_) => TimePrecision::Subsecond(SubsecondDigits::S3),
+            None if second => TimePrecision::Second,
+            None if minute => TimePrecision::Minute,
+            None => TimePrecision::Hour,
+        })
+    } else {
+        None
+    };
+    if date.is_none() && time.is_none() {
+        return None;
+    }
+    let length = if let Some((_, width)) = field_width(tokens, "ML") {
+        match width {
+            1 | 2 => Length::Short,
+            3 => Length::Medium,
+            _ => Length::Long,
+        }
+    } else if let Some((_, width)) = field_width(tokens, "Eec") {
+        if width >= 4 {
+            Length::Long
+        } else {
+            Length::Short
+        }
+    } else if time.is_some() {
+        Length::Short
+    } else {
+        Length::Medium
+    };
+    // A numeric year requested explicitly is shown in full; `Auto` would
+    // abbreviate it for the short length. ICU4X keeps the interval patterns
+    // for full numeric years only with the `Full` year style.
+    let year_style = if has_field(tokens, "G") {
+        Some(YearStyle::WithEra)
+    } else if year
+        && length == Length::Short
+        && field_width(tokens, "yUr").is_none_or(|(_, width)| width == 1)
+    {
+        Some(YearStyle::Full)
+    } else {
+        None
+    };
+    Some(RangeSpec {
+        date,
+        length,
+        year_style,
+        time,
+    })
+}
+
+/// The zoned input of `t` under the format's time zone; Temporal plain
+/// values are formatted without a time-zone conversion.
+fn zoned_input(
+    slots: &Slots,
+    t: f64,
+    plain: bool,
+) -> Option<ZonedDateTime<Iso, icu_time::TimeZoneInfo<icu_time::zone::models::AtTime>>> {
+    let (zone, offset_seconds) = if plain {
+        (TimeZone::UNKNOWN, 0)
+    } else {
+        zone_at(slot(slots, "timeZone"), t).ok()?
+    };
+    let local = t as i64 + i64::from(offset_seconds) * 1000;
+    let date = Date::from_rata_die(
+        RataDie::new(UNIX_EPOCH_RATA_DIE + local.div_euclid(MS_PER_DAY)),
+        Iso,
+    );
+    let of_day = local.rem_euclid(MS_PER_DAY);
+    let time = Time::try_new(
+        (of_day / 3_600_000) as u8,
+        (of_day % 3_600_000 / 60_000) as u8,
+        (of_day % 60_000 / 1000) as u8,
+        (of_day % 1000) as u32 * 1_000_000,
+    )
+    .ok()?;
+    let offset = UtcOffset::try_from_seconds(offset_seconds).ok()?;
+    let zone = zone
+        .with_offset(Some(offset))
+        .at_date_time(icu_time::DateTime { date, time });
+    Some(ZonedDateTime { date, time, zone })
+}
+
+/// The locale's CLDR date-range separator (the `shared` literal of a
+/// `YMD` interval), used by the specification fallback so every range uses
+/// the same separator as the interval-pattern path.
+fn range_separator(locale: &Locale) -> Option<String> {
+    let formatter = DateRangeFormatter::<YMD>::try_new(locale.into(), YMD::short()).ok()?;
+    let start = Date::from_rata_die(RataDie::new(UNIX_EPOCH_RATA_DIE), Iso);
+    let end = Date::from_rata_die(RataDie::new(UNIX_EPOCH_RATA_DIE + 1), Iso);
+    let time = Time::start_of_day();
+    let zone = TimeZone::UNKNOWN
+        .with_offset(Some(UtcOffset::zero()))
+        .at_date_time(icu_time::DateTime { date: start, time });
+    let input = ZonedDateTime {
+        date: start,
+        time,
+        zone,
+    };
+    let end_input = ZonedDateTime {
+        date: end,
+        time,
+        zone,
+    };
+    let mut sink = Sink::default();
+    formatter
+        .format(&input, &end_input)
+        .write_to_parts(&mut sink)
+        .ok()?;
+    let parts = parts_from_spans(&sink);
+    let mut shared = String::new();
+    let mut seen_start = false;
+    for part in parts {
+        match part.source {
+            Some("startRange") => seen_start = true,
+            Some("endRange") => break,
+            Some("shared") if seen_start && part.kind == "literal" => shared.push_str(&part.text),
+            _ => {}
+        }
+    }
+    (!shared.is_empty()).then_some(shared)
+}
+
+/// The parts of a date-and-time pattern that belong to the time of day.
+fn is_time_part(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hour" | "minute" | "second" | "fractionalSecond" | "dayPeriod"
+    )
+}
+
+/// A date-time range on a single day: CLDR shows the shared date once and
+/// both times (`{date}, {timeRange}`). ICU4X's date-time and time interval
+/// patterns omit seconds, so the time range is composed from the two single
+/// formats instead.
+fn same_date_time_range(first: &[FPart], second: &[FPart], separator: &str) -> Option<Vec<FPart>> {
+    let first_time = first.iter().position(|part| is_time_part(part.kind))?;
+    let second_time = second.iter().position(|part| is_time_part(part.kind))?;
+    if first_time == 0
+        || second_time == 0
+        || first[..first_time] != second[..second_time]
+        || !first[..first_time]
+            .iter()
+            .any(|part| matches!(part.kind, "year" | "month" | "day"))
+    {
+        return None;
+    }
+    let mut parts: Vec<FPart> = first[..first_time].to_vec();
+    for part in &mut parts {
+        part.source = Some("shared");
+    }
+    for part in &first[first_time..] {
+        let mut part = part.clone();
+        part.source = Some("startRange");
+        parts.push(part);
+    }
+    let mut glue = FPart::new("literal", separator);
+    glue.source = Some("shared");
+    parts.push(glue);
+    for part in &second[second_time..] {
+        let mut part = part.clone();
+        part.source = Some("endRange");
+        parts.push(part);
+    }
+    Some(parts)
+}
+
+/// Formats `start..end` with ICU4X's CLDR interval patterns. `reference` is
+/// the formatter's own single-value output; the interval path is used only
+/// when ICU4X's field set reproduces it exactly, so a pattern the typed field
+/// sets cannot express keeps the specification fallback.
+fn interval_range_parts(
+    slots: &Slots,
+    start: f64,
+    end: f64,
+    source: Option<(&str, bool)>,
+    reference: &[FPart],
+) -> Option<Vec<FPart>> {
+    let (pattern, plain) = match source {
+        Some((pattern, plain)) => (pattern, plain),
+        None => (slot(slots, "pattern"), false),
+    };
+    let tokens = tokenize(pattern);
+    // ICU4X has no `k` field: the formatter rewrites `h24` patterns itself.
+    if has_field(&tokens, "k") {
+        return None;
+    }
+    let spec = range_spec(&tokens)?;
+    if !matches!(slot(slots, "calendar"), "gregory" | "iso8601") {
+        return None;
+    }
+    let hour_cycle = if has_field(&tokens, "h") {
+        "h12"
+    } else if has_field(&tokens, "K") {
+        "h11"
+    } else {
+        "h23"
+    };
+    // Request only the keywords the field set needs: a redundant hour-cycle
+    // keyword changes the selected interval pattern skeleton.
+    let data_locale = slot(slots, "dataLocale");
+    let mut locale = data_locale.parse::<Locale>().ok()?;
+    let numbering = slot(slots, "numberingSystem");
+    if numbering != super::number::default_numbering_system(data_locale) {
+        tag::set_keyword(&mut locale, tag::KEY_NU, Some(numbering));
+    }
+    let calendar = slot(slots, "calendar");
+    if calendar != default_calendar(data_locale) {
+        let calendar = if calendar == "iso8601" {
+            "gregory"
+        } else {
+            calendar
+        };
+        tag::set_keyword(&mut locale, tag::KEY_CA, Some(calendar));
+    }
+    if spec.time.is_some() {
+        tag::set_keyword(&mut locale, tag::KEY_HC, Some(hour_cycle));
+    }
+    let start_input = zoned_input(slots, start, plain)?;
+    let end_input = zoned_input(slots, end, plain)?;
+    macro_rules! interval_with {
+        ($ty:ty, $field_set:expr) => {{
+            let formatter =
+                DateRangeFormatter::<$ty>::try_new((&locale).into(), $field_set).ok()?;
+            let mut check = Sink::default();
+            formatter
+                .format(&start_input, &start_input)
+                .write_to_parts(&mut check)
+                .ok()?;
+            if check.text != parts_text(reference) {
+                return None;
+            }
+            let mut sink = Sink::default();
+            formatter
+                .format(&start_input, &end_input)
+                .write_to_parts(&mut sink)
+                .ok()?;
+            let glue = range_separator(&locale);
+            let mut parts = parts_from_spans(&sink);
+            // ICU4X's date-time range patterns can drop fields the single
+            // format shows (seconds); such a range is not the same pattern.
+            for part in reference {
+                if part.kind != "literal" && !parts.iter().any(|out| out.kind == part.kind) {
+                    return None;
+                }
+            }
+            if let Some(glue) = glue {
+                // The interval glue can sit inside a side's pattern span; it
+                // is always shared between both sides.
+                for part in &mut parts {
+                    if part.kind == "literal" && part.text == glue {
+                        part.source = Some("shared");
+                    }
+                }
+            }
+            return Some(parts);
+        }};
+    }
+    macro_rules! year_fields {
+        ($ty:ty) => {{
+            let mut fields = <$ty>::short().with_length(spec.length);
+            if let Some(style) = spec.year_style {
+                fields = fields.with_year_style(style);
+            }
+            fields
+        }};
+    }
+    match (spec.date, spec.time) {
+        (Some(DateFields::YMD), None) => interval_with!(YMD, year_fields!(YMD)),
+        (Some(DateFields::YMD), Some(time)) => {
+            interval_with!(YMDT, year_fields!(YMDT).with_time_precision(time))
+        }
+        (Some(DateFields::YMDE), None) => interval_with!(YMDE, year_fields!(YMDE)),
+        (Some(DateFields::YMDE), Some(time)) => {
+            interval_with!(YMDET, year_fields!(YMDET).with_time_precision(time))
+        }
+        (Some(DateFields::YM), None) => interval_with!(YM, year_fields!(YM)),
+        (Some(DateFields::Y), None) => interval_with!(Y, year_fields!(Y)),
+        (Some(DateFields::MD), None) => {
+            interval_with!(MD, MD::short().with_length(spec.length))
+        }
+        (Some(DateFields::MD), Some(time)) => interval_with!(
+            MDT,
+            MDT::short()
+                .with_length(spec.length)
+                .with_time_precision(time)
+        ),
+        (Some(DateFields::MDE), None) => {
+            interval_with!(MDE, MDE::short().with_length(spec.length))
+        }
+        (Some(DateFields::MDE), Some(time)) => interval_with!(
+            MDET,
+            MDET::short()
+                .with_length(spec.length)
+                .with_time_precision(time)
+        ),
+        (Some(DateFields::DE), None) => {
+            interval_with!(DE, DE::short().with_length(spec.length))
+        }
+        (Some(DateFields::DE), Some(time)) => interval_with!(
+            DET,
+            DET::short()
+                .with_length(spec.length)
+                .with_time_precision(time)
+        ),
+        (Some(DateFields::D), None) => interval_with!(D, D::short().with_length(spec.length)),
+        (Some(DateFields::D), Some(time)) => interval_with!(
+            DT,
+            DT::short()
+                .with_length(spec.length)
+                .with_time_precision(time)
+        ),
+        (Some(DateFields::E), None) => interval_with!(E, E::short().with_length(spec.length)),
+        (Some(DateFields::E), Some(time)) => interval_with!(
+            ET,
+            ET::short()
+                .with_length(spec.length)
+                .with_time_precision(time)
+        ),
+        (Some(DateFields::M), None) => {
+            interval_with!(M, M::short().with_length(spec.length))
+        }
+        (None, Some(time)) => interval_with!(T, T::hm().with_time_precision(time)),
+        _ => None,
+    }
+}
+
+/// Spec: ECMA-402 §11.5.9 PartitionDateTimeRangePattern. Ranges the ICU4X
+/// field sets can express use the locale's CLDR interval patterns; a range
+/// whose two ends format identically collapses to the single shared value,
+/// and any other range keeps the specification's fallback `{0} – {1}`.
 pub(crate) fn format_range_parts(
     slots: &Slots,
     start: f64,
@@ -1787,13 +2334,24 @@ pub(crate) fn format_range_parts(
         }
         return Ok(first);
     }
+    let separator_text = slot(slots, "dataLocale")
+        .parse::<Locale>()
+        .ok()
+        .and_then(|locale| range_separator(&locale))
+        .unwrap_or_else(|| " \u{2013} ".to_owned());
+    if let Some(parts) = same_date_time_range(&first, &second, &separator_text) {
+        return Ok(parts);
+    }
+    if let Some(parts) = interval_range_parts(slots, start, end, start_source, &first) {
+        return Ok(parts);
+    }
     for part in &mut first {
         part.source = Some("startRange");
     }
     for part in &mut second {
         part.source = Some("endRange");
     }
-    let mut separator = FPart::new("literal", " \u{2013} ");
+    let mut separator = FPart::new("literal", separator_text);
     separator.source = Some("shared");
     first.push(separator);
     first.append(&mut second);

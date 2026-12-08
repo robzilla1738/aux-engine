@@ -1151,8 +1151,9 @@ fn supported_values_of<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'
     let key = vm.to_string(key)?;
     let mut list: Vec<String> = match key.as_str() {
         "calendar" => CALENDARS.iter().map(|s| (*s).to_owned()).collect(),
-        "collation" => COLLATIONS.iter().map(|s| (*s).to_owned()).collect(),
+        "collation" => collator::supported_collations(),
         "numberingSystem" => NUMBERING_SYSTEMS.iter().map(|s| (*s).to_owned()).collect(),
+        "currency" => display::available_currencies(),
         "unit" => number::SANCTIONED_UNITS
             .iter()
             .map(|s| (*s).to_owned())
@@ -1188,13 +1189,6 @@ pub(crate) const CALENDARS: &[&str] = &[
     "japanese",
     "persian",
     "roc",
-];
-
-/// Collation types shipped by ICU4X (`-u-co-` values, CLDR `collation.xml`),
-/// excluding `standard` and `search`, which ECMA-402 §11.2.3 forbids as
-/// keyword values.
-pub(crate) const COLLATIONS: &[&str] = &[
-    "compat", "emoji", "eor", "phonebk", "pinyin", "searchjl", "stroke", "trad", "zhuyin",
 ];
 
 /// Numbering systems with simple digit mappings in CLDR

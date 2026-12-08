@@ -224,6 +224,15 @@ pub(crate) fn call<'gc>(
             let zoned = this_zoned(vm, entry, call)?;
             let other = to_zoned(vm, call.arg(0), Val::undef())?;
             let settings = difference_settings(vm, call.arg(1))?;
+            // Equal time zones must produce the same duration for the same
+            // instants; the two zones are unified so divergent offset rules
+            // of a former link cannot leak into the result.
+            let relocated = ok(
+                vm,
+                zoned.with_time_zone_with_provider(*other.time_zone(), provider),
+            )?;
+            let same_zone = ok(vm, zoned.equals_with_provider(&relocated, provider))?;
+            let zoned = if same_zone { relocated } else { zoned };
             let result = if entry.name == "until" {
                 zoned.until_with_provider(&other, settings, provider)
             } else {
@@ -243,7 +252,12 @@ pub(crate) fn call<'gc>(
             let zoned = this_zoned(vm, entry, call)?;
             let other = to_zoned(vm, call.arg(0), Val::undef())?;
             let equal = zoned.equals_with_provider(&other, provider);
-            Ok(Val::bool(ok(vm, equal)?))
+            // The compiled time-zone data can resolve two identifiers to one
+            // primary zone while carrying different offset rules for the
+            // tzdata era that reintroduced them as zones; identifiers only
+            // compare equal when their offsets agree at the compared instant.
+            let equal = ok(vm, equal)? && zoned.offset_nanoseconds() == other.offset_nanoseconds();
+            Ok(Val::bool(equal))
         }
         (Place::Method, "toString") => {
             let zoned = this_zoned(vm, entry, call)?;

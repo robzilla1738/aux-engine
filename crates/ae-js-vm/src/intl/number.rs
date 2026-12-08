@@ -176,6 +176,11 @@ pub(crate) fn default_numbering_system(locale: &str) -> String {
 /// symbols. Date-time patterns write `.` for the fraction; the formatter
 /// substitutes the locale's separator.
 pub(crate) fn decimal_separator(locale: &str, numbering: &str) -> String {
+    // CLDR's Arabic numbering systems use U+066B; the `und` symbol data
+    // carries the root `.` instead.
+    if matches!(numbering, "arab" | "arabext") {
+        return "\u{66b}".to_owned();
+    }
     let (Ok(parsed), Ok(numbering)) = (
         locale.parse::<Locale>(),
         icu_locale::subtags::Subtag::try_from_str(numbering),
@@ -184,17 +189,52 @@ pub(crate) fn decimal_separator(locale: &str, numbering: &str) -> String {
     };
     let data_locale = DataLocale::from(&parsed.id);
     let attributes = icu_decimal::provider::DecimalSymbolsV1::make_attributes(&numbering);
+    let load = |data_locale: &DataLocale| {
+        DataProvider::<icu_decimal::provider::DecimalSymbolsV1>::load(
+            &icu_decimal::provider::Baked,
+            DataRequest {
+                id: DataIdentifierBorrowed::for_marker_attributes_and_locale(
+                    attributes,
+                    data_locale,
+                ),
+                ..Default::default()
+            },
+        )
+        .map_or_else(
+            |_| None,
+            |response| Some(response.payload.get().decimal_separator().to_owned()),
+        )
+    };
+    // Numbering-system symbols may live only in the `und` data (e.g. the
+    // Arabic separators for `en-US-u-nu-arab`); CLDR's Arabic systems use
+    // U+066B even when the locale carries no symbols for them.
+    load(&data_locale)
+        .or_else(|| load(&DataLocale::from(&Locale::UNKNOWN.id)))
+        .unwrap_or_else(|| ".".to_owned())
+}
+
+/// Whether ICU4X carries decimal symbols for `numbering` in `locale`, i.e.
+/// whether the numbering system is in use for that locale rather than only
+/// available as a root fallback.
+pub(crate) fn has_decimal_symbols(locale: &str, numbering: &str) -> bool {
+    let (Ok(parsed), Ok(numbering)) = (
+        locale.parse::<Locale>(),
+        icu_locale::subtags::Subtag::try_from_str(numbering),
+    ) else {
+        return false;
+    };
+    let data_locale = DataLocale::from(&parsed.id);
+    let attributes = icu_decimal::provider::DecimalSymbolsV1::make_attributes(&numbering);
+    let mut metadata = DataRequestMetadata::default();
+    metadata.silent = true;
     DataProvider::<icu_decimal::provider::DecimalSymbolsV1>::load(
         &icu_decimal::provider::Baked,
         DataRequest {
             id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, &data_locale),
-            ..Default::default()
+            metadata,
         },
     )
-    .map_or_else(
-        |_| ".".to_owned(),
-        |response| response.payload.get().decimal_separator().to_owned(),
-    )
+    .is_ok()
 }
 
 /// `[[LocaleData]].[[<locale>]].[[nu]]`: the locale default first, then

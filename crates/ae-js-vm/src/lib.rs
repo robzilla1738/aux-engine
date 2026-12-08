@@ -81,7 +81,9 @@ mod buffer;
 mod cell;
 mod date;
 mod exec;
+mod intl;
 mod module_rec;
+
 mod native;
 mod value;
 

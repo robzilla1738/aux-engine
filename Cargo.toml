@@ -139,6 +139,20 @@ icu_normalizer = { version = "2.4", features = ["compiled_data"] }
 icu_collections = "2.4"
 icu_casemap = { version = "2.4", features = ["compiled_data"] }
 icu_locale_core = "2.4"
+# SPEC §14: ECMA-402 `Intl` is backed by ICU4X locale, formatting, collation,
+# plural, list, and calendar components with compiled CLDR data.
+icu_locale = { version = "2.4", features = ["compiled_data"] }
+icu_decimal = { version = "2.4", features = ["compiled_data", "unstable"] }
+icu_provider = "2.4"
+icu_plurals = { version = "2.4", features = ["compiled_data", "unstable"] }
+icu_collator = { version = "2.4", features = ["compiled_data"] }
+icu_list = { version = "2.4", features = ["compiled_data"] }
+icu_datetime = { version = "2.4", features = ["compiled_data", "unstable"] }
+icu_calendar = { version = "2.4", features = ["compiled_data"] }
+icu_time = { version = "2.4", features = ["compiled_data"] }
+icu_experimental = { version = "0.7", features = ["compiled_data"] }
+fixed_decimal = "0.7"
+writeable = "0.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

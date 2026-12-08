@@ -444,6 +444,8 @@ pub(crate) const N_STR_INCLUDES: u32 = 66;
 pub(crate) const N_STR_SPLIT: u32 = 67;
 pub(crate) const N_STR_LOWER: u32 = 68;
 pub(crate) const N_STR_UPPER: u32 = 69;
+pub(crate) const N_STR_LOCALE_LOWER: u32 = 845;
+pub(crate) const N_STR_LOCALE_UPPER: u32 = 846;
 pub(crate) const N_STR_TRIM: u32 = 70;
 pub(crate) const N_STR_REPLACE: u32 = 71;
 pub(crate) const N_STR_STARTS: u32 = 72;
@@ -529,8 +531,8 @@ pub(crate) const N_SUPPRESSED_ERROR: u32 = 828;
 pub(crate) const N_ARR_TO_LOCALE_STRING: u32 = 829;
 pub(crate) const N_NUM_TO_LOCALE_STRING: u32 = 830;
 pub(crate) const N_FN_HAS_INSTANCE: u32 = 831;
-pub(crate) const N_AFS_NEXT: u32 = 845;
-pub(crate) const N_AFS_RETURN: u32 = 846;
+pub(crate) const N_AFS_NEXT: u32 = 866;
+pub(crate) const N_AFS_RETURN: u32 = 867;
 pub(crate) const N_AFS_THROW: u32 = 847;
 pub(crate) const N_AFS_FULFILL: u32 = 848;
 pub(crate) const N_AFS_VALUE_REJECT: u32 = 849;
@@ -1664,7 +1666,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             },
             Method {
                 name: "toLocaleLowerCase",
-                id: N_STR_LOWER,
+                id: N_STR_LOCALE_LOWER,
                 length: 0,
             },
             Method {
@@ -1674,7 +1676,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             },
             Method {
                 name: "toLocaleUpperCase",
-                id: N_STR_UPPER,
+                id: N_STR_LOCALE_UPPER,
                 length: 0,
             },
             Method {
@@ -2953,6 +2955,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
 
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
+    // Spec: ECMA-402 §8 — the `Intl` namespace and its service constructors.
+    let intl = crate::intl::install(scope, object_proto, function_proto, string_proto, iterator_proto)?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
         ("$262", host_262),
         ("Object", object_ctor),
@@ -2992,6 +2996,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("JSON", json),
         ("Reflect", reflect),
         ("Proxy", proxy_ctor_cell),
+        ("Intl", intl),
     ];
     for (name, cell) in globals {
         def_gc(scope, global, name, *cell, true, false, true)?;
@@ -3326,6 +3331,17 @@ pub(crate) fn call<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
+        id if crate::intl::owns(id) => crate::intl::call(
+            vm,
+            id,
+            &crate::intl::Call {
+                callee,
+                this,
+                args,
+                new_target,
+                construct,
+            },
+        ),
         id if (N_RE_STATIC_GET..N_RE_STATIC_GET + 14).contains(&id) => {
             vm.regexp_static_getter(this, (id - N_RE_STATIC_GET) as usize)
         }
@@ -3412,7 +3428,11 @@ pub(crate) fn call<'gc>(
         N_BIGINT_VALUE_OF => vm.bigint_of(this),
         N_BIGINT_TO_STRING => bigint_to_string(vm, this, arg(0)),
         // ECMA-262 §21.2.3.2 permits decimal formatting when ECMA-402 is absent.
-        N_BIGINT_TO_LOCALE_STRING => bigint_to_string(vm, this, Val::undef()),
+        // Spec: ECMA-402 §19.1.1 BigInt.prototype.toLocaleString.
+        N_BIGINT_TO_LOCALE_STRING => {
+            let primitive = vm.bigint_of(this)?;
+            crate::intl::number_to_locale_string(vm, primitive, arg(0), arg(1))
+        }
         N_BIGINT_AS_INT_N => bigint_as_n(vm, arg(0), arg(1), true),
         N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
         N_PROXY => proxy_ctor(vm, arg(0), arg(1), construct),
@@ -3595,8 +3615,12 @@ pub(crate) fn call<'gc>(
         N_ARR_SHIFT => array_shift(vm, this),
         N_ARR_UNSHIFT => array_unshift(vm, this, args),
         N_ARR_JOIN => array_join(vm, this, arg(0)),
-        N_ARR_TO_LOCALE_STRING => array_to_locale_string(vm, this),
-        N_NUM_TO_LOCALE_STRING => number_to_locale_string(vm, this),
+        N_ARR_TO_LOCALE_STRING => array_to_locale_string(vm, this, arg(0), arg(1)),
+        // Spec: ECMA-402 §18.2.1 Number.prototype.toLocaleString.
+        N_NUM_TO_LOCALE_STRING => {
+            let number = vm.number_of(this)?;
+            crate::intl::number_to_locale_string(vm, Val::number(number), arg(0), arg(1))
+        }
         N_ARR_TO_STRING => array_to_string(vm, this),
         N_ARR_MAP => array_map(vm, this, arg(0), arg(1)),
         N_ARR_FILTER => array_filter(vm, this, arg(0), arg(1)),
@@ -3662,9 +3686,18 @@ pub(crate) fn call<'gc>(
         N_DATE_TO_ISO => date_to_iso(vm, this),
         N_DATE_TO_UTC_STRING => date_to_utc_string(vm, this),
         N_DATE_TO_JSON => date_to_json(vm, this),
-        N_DATE_TO_LOCALE_STRING => date_to_string(vm, this),
-        N_DATE_TO_LOCALE_DATE => date_to_date_string(vm, this),
-        N_DATE_TO_LOCALE_TIME => date_to_time_string(vm, this),
+        // Spec: ECMA-402 §20.4.1–§20.4.3 — the locale-sensitive Date
+        // conversions format through Intl.DateTimeFormat.
+        N_DATE_TO_LOCALE_STRING | N_DATE_TO_LOCALE_DATE | N_DATE_TO_LOCALE_TIME => {
+            use crate::intl::datetime::{Defaults, Required, date_to_locale_string};
+            let time = date_value(vm, this)?;
+            let (required, defaults) = match id {
+                N_DATE_TO_LOCALE_STRING => (Required::Any, Defaults::All),
+                N_DATE_TO_LOCALE_DATE => (Required::Date, Defaults::Date),
+                _ => (Required::Time, Defaults::Time),
+            };
+            date_to_locale_string(vm, time, arg(0), arg(1), required, defaults)
+        }
         N_DATE_TO_PRIMITIVE => date_to_primitive(vm, this, arg(0)),
         N_ARR_TO_REVERSED => array_to_reversed(vm, this),
         N_ARR_TO_SORTED => array_to_sorted(vm, this, arg(0)),
@@ -3783,6 +3816,15 @@ pub(crate) fn call<'gc>(
             let text = vm.string_of(this)?.to_lowercase();
             vm.new_string(&text)
         }
+        // Spec: ECMA-402 §17.1.2/§17.1.3 String.prototype.toLocaleLowerCase
+        // and toLocaleUpperCase.
+        N_STR_LOCALE_LOWER | N_STR_LOCALE_UPPER => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
+            let text = vm.to_string(this)?;
+            crate::intl::transform_case(vm, &text, arg(0), id == N_STR_LOCALE_UPPER)
+        }
         N_STR_UPPER => {
             if vm.is_nullish(this) {
                 return Err(
@@ -3839,7 +3881,7 @@ pub(crate) fn call<'gc>(
         N_ITER_IDENTITY => Ok(this),
         N_STR_REPEAT => str_repeat(vm, this, arg(0)),
         N_STR_CODE_POINT_AT => str_code_point_at(vm, this, arg(0)),
-        N_STR_LOCALE_COMPARE => str_locale_compare(vm, this, arg(0)),
+        N_STR_LOCALE_COMPARE => str_locale_compare(vm, this, arg(0), arg(1), arg(2)),
         N_STR_RAW => str_raw(vm, args),
         N_STR_PAD_START => str_pad(vm, this, arg(0), arg(1), true),
         N_STR_PAD_END => str_pad(vm, this, arg(0), arg(1), false),
@@ -4659,6 +4701,8 @@ fn number_to_precision<'gc>(
 fn array_to_locale_string<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
     let len = array_len(vm, this)?;
@@ -4674,20 +4718,14 @@ fn array_to_locale_string<'gc>(
             if !vm.is_callable(func)? {
                 return Err(vm.type_error("toLocaleString is not callable"));
             }
-            let rendered = vm.call_value(func, element, &[], CallMode::Call)?;
+            // Spec: ECMA-402 §20.1.1 step 6.c.i — the element conversion
+            // receives the caller's locales and options.
+            let rendered = vm.call_value(func, element, &[locales, options], CallMode::Call)?;
             out.push_str(&vm.to_string(rendered)?);
         }
         index += 1;
     }
     vm.new_string(&out)
-}
-/// `Number.prototype.toLocaleString` (ECMA-262 §21.1.3.4): with no locale
-/// negotiation support the default-locale rendering is the decimal one.
-fn number_to_locale_string<'gc>(
-    vm: &mut Interp<'gc>,
-    this: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    number_to_string_impl(vm, this, Val::undef(), true)
 }
 fn number_to_string_impl<'gc>(
     vm: &mut Interp<'gc>,
@@ -8562,21 +8600,16 @@ fn str_locale_compare<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
     that: Val<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let this_text = vm.string_of(this)?;
-    let that_text = vm.to_string(that)?;
-    let normalizer = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
-    let a = normalizer.normalize_utf8(this_text.as_bytes());
-    let b = normalizer.normalize_utf8(that_text.as_bytes());
-    let order = a.as_bytes().cmp(b.as_bytes());
-    Ok(Val::number(match order {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => 1.0,
-    }))
+    let a = vm.to_string(this)?;
+    let b = vm.to_string(that)?;
+    crate::intl::locale_compare(vm, &a, &b, locales, options)
+
 }
 
 /// Spec: ECMA-262 §22.1.3.15/16 — String.prototype.padStart/padEnd.
@@ -11883,7 +11916,7 @@ fn mutate<'gc>(
     Ok(())
 }
 
-fn make_fn<'gc>(
+pub(crate) fn make_fn<'gc>(
     scope: &mut GcScope<'gc>,
     name: &str,
     length: u32,
@@ -12409,7 +12442,7 @@ fn install<'gc>(
     Ok(())
 }
 
-fn def_gc<'gc>(
+pub(crate) fn def_gc<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
@@ -12429,7 +12462,7 @@ fn def_gc<'gc>(
     )
 }
 
-fn def_gc_key<'gc>(
+pub(crate) fn def_gc_key<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: Key,
@@ -12449,7 +12482,7 @@ fn def_gc_key<'gc>(
     Ok(())
 }
 
-fn def_accessor_pair<'gc>(
+pub(crate) fn def_accessor_pair<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
@@ -12520,7 +12553,7 @@ fn def_num<'gc>(
     Ok(())
 }
 
-fn def_str<'gc>(
+pub(crate) fn def_str<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,

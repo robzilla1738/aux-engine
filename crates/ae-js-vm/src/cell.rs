@@ -133,6 +133,11 @@ pub(crate) const KIND_MODULE_NS: u8 = 38;
 /// [[ModuleSourceClassName]]. The prototype chain reaches
 /// `%AbstractModuleSource%.prototype`.
 pub(crate) const KIND_MODULE_SOURCE: u8 = 39;
+/// ECMA-402 Intl service object. `primitive_id` is the service brand, `keys`
+/// holds the internal slots as alternating name/value strings, and
+/// `iter_done` records that the slots are initialized.
+pub(crate) const KIND_INTL: u8 = 40;
+
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

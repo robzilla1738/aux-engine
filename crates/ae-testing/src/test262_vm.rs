@@ -66,20 +66,39 @@ const AGENT_PRELUDE: &str = r#"(function() {
   var reports = [];
   var agents = [];
   var sleepRequests = 0;
+  var runningAgent = null;
   function nextReport() {
-    if (reports.length > 0) return reports.shift();
+    if (reports.length > 0) return reports.shift().value;
     if (sleepRequests > 0) { sleepRequests = 0; return "timed-out"; }
     return null;
   }
   function sleep() { sleepRequests += 1; }
-  function report(value) { reports.push(String(value)); }
+  function report(value) {
+    var entry = { value: String(value), waiter: null };
+    if (runningAgent !== null && runningAgent.pendingWait !== null) {
+      entry.waiter = runningAgent.pendingWait;
+      runningAgent.pendingWait = null;
+    }
+    reports.push(entry);
+  }
   function runAgent(agent, buffer) {
     if (!agent.callback) return;
     var savedWait = Atomics.wait;
-    Atomics.wait = function(ta, index, value) {
-      return Atomics.load(ta, index) === value ? "timed-out" : "not-equal";
+    var previous = runningAgent;
+    runningAgent = agent;
+    Atomics.wait = function(ta, index, value, timeout) {
+      if (Atomics.load(ta, index) !== value) return "not-equal";
+      if (timeout === 0 || (typeof timeout === "number" && isNaN(timeout))) {
+        return "timed-out";
+      }
+      agent.pendingWait = { ta: ta, index: index };
+      return "timed-out";
     };
-    try { agent.callback(buffer); } finally { Atomics.wait = savedWait; }
+    try { agent.callback(buffer); } finally {
+      Atomics.wait = savedWait;
+      runningAgent = previous;
+      agent.pendingWait = null;
+    }
   }
   function broadcast(buffer) {
     for (var i = 0; i < agents.length; i++) runAgent(agents[i], buffer);
@@ -88,7 +107,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
     while (Atomics.load(ta, index) !== expected) {}
   }
   function start(script) {
-    var agent = { callback: null };
+    var agent = { callback: null, pendingWait: null };
     agents.push(agent);
     var local = {
       agent: {
@@ -110,6 +129,28 @@ const AGENT_PRELUDE: &str = r#"(function() {
     };
     (function($262) { eval(script); })(local);
   }
+  var nativeNotify = Atomics.notify;
+  var emulatedNotify = (ta, index, count) => {
+    nativeNotify.call(Atomics, ta, index, 0);
+    var limit = (count === undefined) ? Infinity : Number(count);
+    if (isNaN(limit) || limit < 0) limit = 0;
+    limit = Math.floor(limit);
+    var woken = 0;
+    for (var i = 0; i < reports.length && woken < limit; i++) {
+      var waiter = reports[i].waiter;
+      if (waiter !== null && waiter.ta.buffer === ta.buffer && waiter.index === index &&
+          reports[i].value === "timed-out") {
+        reports[i].value = "ok";
+        reports[i].waiter = null;
+        woken += 1;
+      }
+    }
+    return woken;
+  };
+  Object.defineProperty(emulatedNotify, "name", { value: "notify" });
+  Object.defineProperty(emulatedNotify, "length", { value: 3 });
+  Atomics.notify = emulatedNotify;
+  if (Atomics.wake) Atomics.wake = emulatedNotify;
   var agent = {
     start: start,
     broadcast: broadcast,

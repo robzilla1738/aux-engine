@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
-    ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, parse_script,
+    ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, UnaryOp, parse_script,
 };
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
@@ -1007,7 +1007,11 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. }
-        | Expr::PrivateName(_) => None,
+        | Expr::PrivateName(_)
+        | Expr::Unary {
+            op: UnaryOp::Typeof,
+            ..
+        } => None,
         Expr::Array { elements, .. } => elements.iter().flatten().find_map(unsupported_in_expr),
         Expr::Object { props, .. } => props.iter().find_map(unsupported_in_obj_prop),
         Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),

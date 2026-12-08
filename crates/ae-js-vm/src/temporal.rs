@@ -7,6 +7,9 @@
 //! conversion of results back into engine values.
 
 mod convert;
+/// `ToTemporalDuration` (§7.5.12), shared with `Intl.DurationFormat`'s
+/// `ToDurationRecord` (ECMA-402 §13.5.3).
+pub(crate) use convert::to_duration;
 mod date;
 mod date_time;
 mod duration;

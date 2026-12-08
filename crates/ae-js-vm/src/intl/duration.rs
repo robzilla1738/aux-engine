@@ -251,34 +251,31 @@ fn is_valid_duration(fields: &[f64; 10]) -> bool {
     total < LIMIT_NANOS
 }
 
-/// Spec: ECMA-402 §13.5.4 ToDurationRecord.
+/// Spec: ECMA-402 §13.5.3 ToDurationRecord, with the Temporal integration of
+/// the current draft: a `Temporal.Duration` is read through its internal
+/// slots (never through the prototype getters), a String is parsed as an ISO
+/// 8601 duration, and any other object contributes its ten component
+/// properties in alphabetical order.
 fn to_duration_record<'gc>(vm: &mut Interp<'gc>, input: Val<'gc>) -> Result<Duration, Fail<'gc>> {
-    if !vm.is_object(input)? {
-        if vm.is_string(input)? {
-            return Err(vm.range_error("a duration string cannot be formatted without Temporal"));
-        }
-        return Err(vm.type_error("duration must be an object"));
-    }
-    let mut fields = [0.0; 10];
-    let mut any = false;
-    // Fields are read in alphabetical order.
-    for index in [3, 4, 8, 7, 5, 1, 9, 6, 2, 0] {
-        let name = UNITS[index].name;
-        let value = vm.get_str(input, name)?;
-        if vm.is_undefined(value) {
-            continue;
-        }
-        any = true;
-        // ToIntegerIfIntegral.
-        let number = vm.to_number(value)?;
-        if !number.is_finite() || number.fract() != 0.0 {
-            return Err(vm.range_error(&format!("duration field {name} must be an integer")));
-        }
-        fields[index] = number + 0.0;
-    }
-    if !any {
-        return Err(vm.type_error("duration has no duration fields"));
-    }
+    let duration = crate::temporal::to_duration(vm, input)?;
+    // Every component is integral and within the Temporal bounds that
+    // `is_valid_duration` re-checks against the ECMA-402 limits.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "components are bounded by IsValidDuration"
+    )]
+    let fields = [
+        duration.years() as f64,
+        duration.months() as f64,
+        duration.weeks() as f64,
+        duration.days() as f64,
+        duration.hours() as f64,
+        duration.minutes() as f64,
+        duration.seconds() as f64,
+        duration.milliseconds() as f64,
+        duration.microseconds() as f64,
+        duration.nanoseconds() as f64,
+    ];
     if !is_valid_duration(&fields) {
         return Err(vm.range_error("invalid duration"));
     }

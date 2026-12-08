@@ -1153,6 +1153,10 @@ fn supported_values_of<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'
         "calendar" => CALENDARS.iter().map(|s| (*s).to_owned()).collect(),
         "collation" => COLLATIONS.iter().map(|s| (*s).to_owned()).collect(),
         "numberingSystem" => NUMBERING_SYSTEMS.iter().map(|s| (*s).to_owned()).collect(),
+        "unit" => number::SANCTIONED_UNITS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         _ => {
             return Err(
                 vm.range_error(&format!("invalid key \"{key}\" for Intl.supportedValuesOf"))
@@ -1202,5 +1206,5 @@ pub(crate) const NUMBERING_SYSTEMS: &[&str] = &[
     "mroo", "mtei", "mymr", "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "newa", "nkoo",
     "olck", "onao", "orya", "osma", "outlined", "rohg", "saur", "segment", "shrd", "sind", "sinh",
     "sora", "sund", "sunu", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "tnsa",
-    "vaii", "wara", "wcho",
+    "tols", "vaii", "wara", "wcho",
 ];

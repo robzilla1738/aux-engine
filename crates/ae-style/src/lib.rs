@@ -16,6 +16,7 @@ pub mod matcher;
 pub mod properties;
 pub mod resolver;
 pub mod rule_tree;
+pub mod scroll_timeline;
 pub mod ua;
 
 pub use bloom::StyleBloom;
@@ -27,4 +28,8 @@ pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_styleshee
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
 pub use resolver::{StyleResolver, SupportsEvaluator};
 pub use rule_tree::{RuleNode, RuleTree};
+pub use scroll_timeline::{
+    AnimationRange, AnimationTimeline, AttachmentRange, RangeBound, ScrollAxis, ScrollTimeline,
+    Scroller, TimelineName, TimelineParseError, TimelineRange, TimelineRangeMap, ViewTimeline,
+};
 pub use ua::ua_stylesheet;

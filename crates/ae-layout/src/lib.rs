@@ -7,7 +7,8 @@
 //! §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7,
 //! §17.5.2, §17.6.1; CSS Display 3 §2.7; CSS Flexbox 1 §9; CSS Grid 1 §8–§9;
 //! CSS Multicol 1 §2–§4; CSS Containment 3 §2 and §4; CSS Text 3 §4–§5;
-//! CSS Text 4 `white-space` and `text-wrap`; `MathML` Core §2.2 and §3;
+//! CSS Text 4 `white-space` and `text-wrap`; CSS Ruby 1 §3.1–§3.2, §4.1, and §4.3;
+//! `MathML` Core §2.2 and §3;
 //! CSS Anchor Positioning 1 §2.1–§2.4, §3.1, §3.2, and §5.1;
 //! SVG 2 §5.1, §8.2, §8.6–§8.9, §8.12, and §10.2; CSS Images 3 §4.3.1.
 
@@ -23,6 +24,7 @@ mod grid;
 mod inline;
 mod math;
 mod multicol;
+pub mod ruby;
 mod svg;
 mod table;
 mod token;

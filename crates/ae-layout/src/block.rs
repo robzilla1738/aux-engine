@@ -87,10 +87,23 @@ impl<'a> BlockContext<'a> {
 
 pub(crate) struct LaidBox {
     pub fragment: Fragment,
+    /// Top-side collapsed margin.
+    ///
+    /// Spec: CSS 2.2 §8.3.1. For a box that collapses through, this is the box's
+    /// own top margin (plus any inner pending margin, which a collapsing-through
+    /// box does not have), and [`Self::margin_bottom`] stays separate so the
+    /// parent can place clearance and following margins correctly.
     pub margin_top: Collapse,
+    /// Bottom-side collapsed margin. Spec: CSS 2.2 §8.3.1.
     pub margin_bottom: Collapse,
     pub margin_left: f64,
     pub margin_right: f64,
+    /// Zero-height box whose top and bottom margins are adjoining.
+    ///
+    /// Spec: CSS 2.2 §8.3.1. Such a box collapses through: its margins join the
+    /// margins above and below it, and its border edge is positioned as if it
+    /// had a non-zero bottom border. A box that establishes a new block
+    /// formatting context never collapses through.
     pub through: bool,
     pub floats: Vec<Fragment>,
     pub break_token: Option<BreakToken>,
@@ -1290,10 +1303,8 @@ fn adopt_child(
     let metrics = env.metrics;
     let role = env.ctx.role;
     let bfc_y = env.bfc_origin.1;
-    let collapse_top = !establishes_bfc(style, role)
-        && style.border.top <= EPS
-        && metrics.padding.top <= EPS
-        && metrics.min_height <= EPS;
+    let collapse_top =
+        !establishes_bfc(style, role) && style.border.top <= EPS && metrics.padding.top <= EPS;
     let border_y = flow_border_y(state, &laid, clear, collapse_top, style, bfc_y, exclusions);
     let x = style.border.left + metrics.padding.left + laid.margin_left;
     if let Some(index) = child_index {
@@ -1327,6 +1338,16 @@ fn adopt_child(
     state.children.push(laid.fragment);
 }
 
+/// Places a child's border edge in the parent's block flow.
+///
+/// Spec: CSS 2.2 §8.3.1 (adjoining margins, collapse-through boxes, and the
+/// position of a collapsing-through box's border edge) and §9.5.2 (clearance).
+///
+/// A box collapses through when its top and bottom margins are adjoining and it
+/// has no border, padding, min-height, or in-flow content, and does not
+/// establish a new block formatting context. Its border edge is placed as if it
+/// had a non-zero bottom border, while all the adjoining margins still join one
+/// collapsed margin for the following content.
 fn flow_border_y(
     state: &mut FlowState,
     laid: &LaidBox,
@@ -1336,21 +1357,53 @@ fn flow_border_y(
     bfc_y: f64,
     exclusions: &ExclusionSpace,
 ) -> f64 {
-    if laid.through && clear == crate::exclusion::Clear::None {
-        state.pending = state
-            .pending
-            .adjoin(laid.margin_top.adjoin(laid.margin_bottom));
-        return state.cursor;
-    }
     let own_top = Collapse::from_margin(margin_or_zero(&style.margin.top, style));
     let limit = exclusions.clear_limit(clear);
-    let tentative = state.cursor + state.pending.adjoin(laid.margin_top).size();
-    let separated = clear != crate::exclusion::Clear::None && bfc_y + tentative + EPS < limit;
+    let adjacent = state.pending.adjoin(laid.margin_top);
+    let hypothetical = state.cursor + adjacent.size();
+    // Spec: CSS 2.2 §9.5.2. Clearance is introduced when the hypothetical top
+    // border edge is not past the floats this box clears. `clear_limit` is zero
+    // when no float on that side ends below the BFC origin, so a negative
+    // margin alone must not be mistaken for clearance.
+    let separated =
+        clear != crate::exclusion::Clear::None && limit > EPS && bfc_y + hypothetical + EPS < limit;
+    if laid.through && !separated {
+        if !state.placed_in_flow && can_top {
+            // The whole collapsed margin joins the parent's top margin, so the
+            // border edge coincides with the parent's border edge.
+            let base = state.exported_top.unwrap_or(own_top);
+            state.exported_top = Some(
+                base.adjoin(state.pending)
+                    .adjoin(laid.margin_top)
+                    .adjoin(laid.margin_bottom),
+            );
+            state.pending = Collapse::zero();
+            return state.cursor;
+        }
+        state.pending = adjacent.adjoin(laid.margin_bottom);
+        return hypothetical;
+    }
+    if laid.through {
+        // Spec: CSS 2.2 §8.3.1: with clearance the top and bottom margins are
+        // still adjoining, but the resulting margin does not collapse with the
+        // box's bottom margin below the border edge. Clearance separates the
+        // preceding margins, so the box's own top margin is all that sits above
+        // the border edge.
+        state.saw_clearance = true;
+        state.placed_in_flow = true;
+        let border = limit - bfc_y;
+        state.cursor = border - laid.margin_top.size();
+        state.pending = laid.margin_top.adjoin(laid.margin_bottom);
+        return border;
+    }
     let border_y = if !state.placed_in_flow && can_top && !separated {
-        state.exported_top = Some(own_top.adjoin(state.pending).adjoin(laid.margin_top));
+        let base = state.exported_top.unwrap_or(own_top);
+        state.exported_top = Some(base.adjoin(state.pending).adjoin(laid.margin_top));
         state.pending = Collapse::zero();
         state.cursor
     } else if separated {
+        // Spec: CSS 2.2 §9.5.2. Clearance separates the top margin from the
+        // previous margin strut and moves the border edge past the floats.
         state.cursor += state.pending.size();
         state.pending = Collapse::zero();
         let mut border = state.cursor + laid.margin_top.size();
@@ -1361,7 +1414,7 @@ fn flow_border_y(
         state.saw_clearance = true;
         border
     } else {
-        tentative
+        hypothetical
     };
     state.placed_in_flow = true;
     state.cursor = border_y + laid.fragment.rect.height;
@@ -1417,15 +1470,24 @@ fn finish_box(
         state.break_token.is_some(),
         is_bfc,
     );
-    let through = !state.placed_in_flow
+    // Spec: CSS 2.2 §8.3.1. A box collapses through when its top and bottom
+    // margins are adjoining: zero (or auto) computed height, zero min-height, no
+    // border or padding, no in-flow content, and no clearance. A box that
+    // establishes a new block formatting context is excluded, so its own
+    // margins never join.
+    let through = !is_bfc
+        && !state.placed_in_flow
         && !state.saw_line
         && !state.saw_clearance
-        && metrics.content_height.is_none()
+        && metrics.content_height.is_none_or(|height| height <= EPS)
         && style.border.vertical() <= EPS
         && metrics.padding.vertical() <= EPS
         && metrics.min_height <= EPS;
+    // A collapsing-through box reports its own top and bottom margins
+    // separately: the parent needs them apart to place clearance and to join
+    // them with the margins of following content.
     let exported_top = if through {
-        margin_top.adjoin(state.pending).adjoin(margin_bottom)
+        margin_top.adjoin(state.pending)
     } else {
         state.exported_top.unwrap_or(margin_top)
     };
@@ -1459,11 +1521,7 @@ fn finish_box(
     Ok(LaidBox {
         fragment,
         margin_top: exported_top,
-        margin_bottom: if through {
-            Collapse::zero()
-        } else {
-            exported_bottom
-        },
+        margin_bottom: exported_bottom,
         margin_left: metrics.solved.margin_left,
         margin_right: metrics.solved.margin_right,
         through,
@@ -1905,10 +1963,8 @@ fn static_top(
     metrics: &BoxMetrics,
     state: &FlowState,
 ) -> f64 {
-    let can_top = !establishes_bfc(style, ctx.role)
-        && style.border.top <= EPS
-        && metrics.padding.top <= EPS
-        && metrics.min_height <= EPS;
+    let can_top =
+        !establishes_bfc(style, ctx.role) && style.border.top <= EPS && metrics.padding.top <= EPS;
     let margin_top = margin_px(
         &used.margin.top,
         used.font_size,

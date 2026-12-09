@@ -147,14 +147,18 @@
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.
-//! Memory64 (`0x04` and `0x05` limits flags), array values, GC opcodes, and
-//! machine code are outside this slice.
+//! Memory64 memories (limits flags `0x04` and `0x05`) execute with `i64`
+//! address, size, grow, and bulk-memory operands. [`Memory64`] exposes their
+//! validated 64-bit limits, growth arithmetic, and checked effective-address
+//! arithmetic. Array values, GC opcodes, and machine code are outside this
+//! slice.
 //! This crate does not run the WebAssembly specification suite or WPT.
 
 mod binary;
 mod error;
 mod exec;
 mod gc;
+mod memory64;
 mod module;
 mod op;
 mod types;
@@ -165,6 +169,9 @@ pub use exec::{
     ImportValue, Instance, MemoryCoreHandle, SharedGlobal, SharedMemory, SharedTable, Store, Value,
 };
 pub use gc::{Engine, StructInit, StructRef};
+pub use memory64::{
+    MAX_MEMORY64_PAGES, MEMORY64_PAGE_SIZE, Memory64, effective_address, range_fits,
+};
 pub use module::{Export, ExportKind, Import, ImportKind, Module};
 pub use types::{AbstractHeap, FuncType, GlobalType, HeapType, MemType, RefType, ValType};
 

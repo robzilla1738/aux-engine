@@ -9,11 +9,11 @@ use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
-    KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_DOM_NODE, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
-    KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
+    KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_ENV, KIND_ERROR,
+    KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
-use crate::exec::{CallMode, CombinatorKind, Fail, Hint, Interp, PKey, Val, host};
+use crate::exec::{CallMode, CombinatorKind, DomConstructor, Fail, Hint, Interp, PKey, Val, host};
 use crate::value;
 
 /// Reserved for a base class constructor. Nothing in this tier stores it.
@@ -506,6 +506,80 @@ pub(crate) const N_DOM_NODE_LIST_VALUES: u32 = 988;
 pub(crate) const N_DOM_NODE_LIST_KEYS: u32 = 989;
 /// `NodeList.prototype.entries`.
 pub(crate) const N_DOM_NODE_LIST_ENTRIES: u32 = 990;
+/// `new DocumentFragment()`, WHATWG DOM §4.12.
+pub(crate) const N_DOM_FRAGMENT_CTOR: u32 = 991;
+/// `new Text(data = "")`, WHATWG DOM §4.11.
+pub(crate) const N_DOM_TEXT_CTOR: u32 = 992;
+/// `new Comment(data = "")`, WHATWG DOM §4.14.
+pub(crate) const N_DOM_COMMENT_CTOR: u32 = 993;
+/// `CharacterData.data` setter.
+pub(crate) const N_DOM_DATA_SET: u32 = 994;
+/// `CharacterData.length`.
+pub(crate) const N_DOM_DATA_LENGTH: u32 = 995;
+/// `CharacterData.appendData(data)`.
+pub(crate) const N_DOM_APPEND_DATA: u32 = 996;
+/// `CharacterData.insertData(offset, data)`.
+pub(crate) const N_DOM_INSERT_DATA: u32 = 997;
+/// `CharacterData.deleteData(offset, count)`.
+pub(crate) const N_DOM_DELETE_DATA: u32 = 998;
+/// `CharacterData.replaceData(offset, count, data)`.
+pub(crate) const N_DOM_REPLACE_DATA: u32 = 999;
+/// `CharacterData.substringData(offset, count)`.
+pub(crate) const N_DOM_SUBSTRING_DATA: u32 = 1000;
+/// `ChildNode.before(...nodes)`.
+pub(crate) const N_DOM_BEFORE: u32 = 1001;
+/// `ChildNode.after(...nodes)`.
+pub(crate) const N_DOM_AFTER: u32 = 1002;
+/// `ChildNode.replaceWith(...nodes)`.
+pub(crate) const N_DOM_REPLACE_WITH: u32 = 1003;
+/// `Element.classList` getter; also the `[PutForwards=value]` setter target.
+pub(crate) const N_DOM_CLASS_LIST: u32 = 1004;
+/// `Element.classList` setter (`[PutForwards=value]`).
+pub(crate) const N_DOM_CLASS_LIST_SET: u32 = 1005;
+/// `DOMTokenList.length`.
+pub(crate) const N_DOM_TOKEN_LIST_LENGTH: u32 = 1006;
+/// `DOMTokenList.value` getter and `toString`.
+pub(crate) const N_DOM_TOKEN_LIST_VALUE: u32 = 1007;
+/// `DOMTokenList.value` setter.
+pub(crate) const N_DOM_TOKEN_LIST_VALUE_SET: u32 = 1008;
+/// `DOMTokenList.item(index)`.
+pub(crate) const N_DOM_TOKEN_LIST_ITEM: u32 = 1009;
+/// `DOMTokenList.contains(token)`.
+pub(crate) const N_DOM_TOKEN_LIST_CONTAINS: u32 = 1010;
+/// `DOMTokenList.add(...tokens)`.
+pub(crate) const N_DOM_TOKEN_LIST_ADD: u32 = 1011;
+/// `DOMTokenList.remove(...tokens)`.
+pub(crate) const N_DOM_TOKEN_LIST_REMOVE: u32 = 1012;
+/// `DOMTokenList.toggle(token, force)`.
+pub(crate) const N_DOM_TOKEN_LIST_TOGGLE: u32 = 1013;
+/// `DOMTokenList.replace(token, newToken)`.
+pub(crate) const N_DOM_TOKEN_LIST_REPLACE: u32 = 1014;
+/// `DOMTokenList.forEach(callback, thisArg)`.
+pub(crate) const N_DOM_TOKEN_LIST_FOR_EACH: u32 = 1015;
+/// `DOMTokenList.prototype.values` / `keys` / `entries` / `@@iterator`.
+pub(crate) const N_DOM_TOKEN_LIST_ITERATOR: u32 = 1016;
+/// `Document.implementation`, WHATWG DOM §4.7.
+pub(crate) const N_DOM_IMPLEMENTATION: u32 = 1017;
+/// `DOMImplementation.hasFeature(feature, version)`.
+pub(crate) const N_DOM_HAS_FEATURE: u32 = 1018;
+/// `DOMImplementation.createDocumentType(name, publicId, systemId)`.
+pub(crate) const N_DOM_IMPL_CREATE_DOCTYPE: u32 = 1019;
+/// `DOMImplementation.createDocument(...)`: throws `NotSupportedError`.
+pub(crate) const N_DOM_IMPL_CREATE_DOCUMENT: u32 = 1020;
+/// `DOMImplementation.createHTMLDocument(...)`: throws `NotSupportedError`.
+pub(crate) const N_DOM_IMPL_CREATE_HTML_DOCUMENT: u32 = 1021;
+/// `Element.hasAttributes()`.
+pub(crate) const N_DOM_HAS_ATTRIBUTES: u32 = 1022;
+/// `Element.insertAdjacentElement(position, element)`.
+pub(crate) const N_DOM_INSERT_ADJACENT_ELEMENT: u32 = 1023;
+/// `Element.insertAdjacentText(position, text)`.
+pub(crate) const N_DOM_INSERT_ADJACENT_TEXT: u32 = 1024;
+/// `Element.insertAdjacentHTML(position, html)`.
+pub(crate) const N_DOM_INSERT_ADJACENT_HTML: u32 = 1025;
+/// `DOMTokenList.prototype.keys`.
+pub(crate) const N_DOM_TOKEN_LIST_KEYS: u32 = 1026;
+/// `DOMTokenList.prototype.entries`.
+pub(crate) const N_DOM_TOKEN_LIST_ENTRIES: u32 = 1027;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -647,6 +721,14 @@ pub(crate) const DOM_FRAGMENT_PROTO_ROOT: &str = "web.dom.fragment.proto";
 pub(crate) const DOM_COMMENT_PROTO_ROOT: &str = "web.dom.comment.proto";
 /// Hidden root of `DocumentType.prototype`-shaped wrappers.
 pub(crate) const DOM_DOCTYPE_PROTO_ROOT: &str = "web.dom.doctype.proto";
+/// Hidden root of `DOMTokenList.prototype` (WHATWG DOM §7.1).
+pub(crate) const DOM_TOKEN_LIST_PROTO_ROOT: &str = "web.dom.tokenList.proto";
+/// Hidden handle-keyed cache of one `DOMTokenList` per element.
+pub(crate) const DOM_TOKEN_LIST_CACHE_ROOT: &str = "web.dom.tokenList.cache";
+/// Hidden root of `DOMImplementation.prototype` (WHATWG DOM §4.7).
+pub(crate) const DOM_IMPLEMENTATION_PROTO_ROOT: &str = "web.dom.implementation.proto";
+/// Hidden root of the realm document's single `DOMImplementation` object.
+pub(crate) const DOM_IMPLEMENTATION_ROOT: &str = "web.dom.implementation";
 /// Hidden root of the `Event.prototype` object.
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
@@ -4607,6 +4689,67 @@ pub(crate) fn call<'gc>(
         N_DOM_TITLE => vm.dom_title(this),
         N_DOM_TITLE_SET => vm.dom_set_title(this, arg(0)),
         N_DOM_ILLEGAL_CTOR => Err(vm.type_error("Illegal constructor")),
+        N_DOM_FRAGMENT_CTOR => vm.dom_node_constructor(
+            DomConstructor::Fragment,
+            arg(0),
+            new_target,
+            construct,
+            args.len(),
+        ),
+        N_DOM_TEXT_CTOR => vm.dom_node_constructor(
+            DomConstructor::Text,
+            arg(0),
+            new_target,
+            construct,
+            args.len(),
+        ),
+        N_DOM_COMMENT_CTOR => vm.dom_node_constructor(
+            DomConstructor::Comment,
+            arg(0),
+            new_target,
+            construct,
+            args.len(),
+        ),
+        N_DOM_DATA_SET => vm.dom_set_data(this, arg(0)),
+        N_DOM_DATA_LENGTH => vm.dom_data_length(this),
+        N_DOM_APPEND_DATA => vm.dom_append_data(this, arg(0), args.len()),
+        N_DOM_INSERT_DATA => vm.dom_insert_data(this, arg(0), arg(1), args.len()),
+        N_DOM_DELETE_DATA => vm.dom_delete_data(this, arg(0), arg(1), args.len()),
+        N_DOM_REPLACE_DATA => vm.dom_replace_data(this, arg(0), arg(1), arg(2), args.len()),
+        N_DOM_SUBSTRING_DATA => vm.dom_substring_data(this, arg(0), arg(1), args.len()),
+        N_DOM_BEFORE => vm.dom_before(this, args),
+        N_DOM_AFTER => vm.dom_after(this, args),
+        N_DOM_REPLACE_WITH => vm.dom_replace_with(this, args),
+        N_DOM_CLASS_LIST => vm.dom_class_list(this),
+        N_DOM_CLASS_LIST_SET => vm.dom_set_class_list(this, arg(0)),
+        N_DOM_TOKEN_LIST_LENGTH => vm.dom_token_list_length(this),
+        N_DOM_TOKEN_LIST_VALUE => vm.dom_token_list_value(this),
+        N_DOM_TOKEN_LIST_VALUE_SET => vm.dom_set_token_list_value(this, arg(0)),
+        N_DOM_TOKEN_LIST_ITEM => vm.dom_token_list_item(this, arg(0)),
+        N_DOM_TOKEN_LIST_CONTAINS => vm.dom_token_list_contains(this, arg(0)),
+        N_DOM_TOKEN_LIST_ADD => vm.dom_token_list_add(this, args),
+        N_DOM_TOKEN_LIST_REMOVE => vm.dom_token_list_remove(this, args),
+        N_DOM_TOKEN_LIST_TOGGLE => vm.dom_token_list_toggle(this, arg(0), arg(1)),
+        N_DOM_TOKEN_LIST_REPLACE => vm.dom_token_list_replace(this, arg(0), arg(1)),
+        N_DOM_TOKEN_LIST_FOR_EACH => vm.dom_token_list_for_each(this, arg(0), arg(1)),
+        N_DOM_TOKEN_LIST_ITERATOR => vm.dom_token_list_iterator(this, "values"),
+        N_DOM_TOKEN_LIST_KEYS => vm.dom_token_list_iterator(this, "keys"),
+        N_DOM_TOKEN_LIST_ENTRIES => vm.dom_token_list_iterator(this, "entries"),
+        N_DOM_IMPLEMENTATION => vm.dom_implementation(this),
+        N_DOM_HAS_FEATURE => vm.dom_has_feature(this),
+        N_DOM_IMPL_CREATE_DOCTYPE => {
+            vm.dom_implementation_create_document_type(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_DOM_IMPL_CREATE_DOCUMENT => {
+            vm.dom_implementation_multi_document(this, "createDocument", 2, args.len())
+        }
+        N_DOM_IMPL_CREATE_HTML_DOCUMENT => {
+            vm.dom_implementation_multi_document(this, "createHTMLDocument", 0, args.len())
+        }
+        N_DOM_HAS_ATTRIBUTES => vm.dom_has_attributes(this),
+        N_DOM_INSERT_ADJACENT_ELEMENT => vm.dom_insert_adjacent_element(this, arg(0), arg(1)),
+        N_DOM_INSERT_ADJACENT_TEXT => vm.dom_insert_adjacent_text(this, arg(0), arg(1)),
+        N_DOM_INSERT_ADJACENT_HTML => vm.dom_insert_adjacent_html(this, arg(0), arg(1)),
         N_DOM_COLLECTION_LENGTH => vm.dom_collection_length(this),
         N_DOM_COLLECTION_ITEM => vm.dom_collection_item(this, arg(0)),
         N_DOM_COLLECTION_NAMED_ITEM => vm.dom_collection_named_item(this, arg(0)),
@@ -11398,6 +11541,10 @@ pub(crate) struct InstalledDom {
     pub fragment_proto: Root<JsCell>,
     pub comment_proto: Root<JsCell>,
     pub doctype_proto: Root<JsCell>,
+    pub token_list_proto: Root<JsCell>,
+    pub token_list_cache: Root<JsCell>,
+    pub implementation_proto: Root<JsCell>,
+    pub implementation: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
@@ -11422,6 +11569,29 @@ fn def_interface<'gc>(
     parent: Option<Gc<'gc, JsCell>>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let ctor = make_fn(scope, name, 0, N_DOM_ILLEGAL_CTOR, function_proto, true)?;
+    if let Some(parent) = parent {
+        set_proto(scope, ctor, parent)?;
+    }
+    def_gc(scope, ctor, "prototype", proto, false, false, false)?;
+    def_gc(scope, proto, "constructor", ctor, true, false, true)?;
+    Ok(ctor)
+}
+
+/// A constructible Web IDL interface object (WHATWG Web IDL §3.7.1).
+///
+/// Same property attributes as [`def_interface`], but the function is
+/// constructable: its native creates the platform object. `prototype` is the
+/// existing wrapper prototype, and `prototype.constructor` points back here.
+fn def_constructible_interface<'gc>(
+    scope: &mut GcScope<'gc>,
+    name: &str,
+    length: u32,
+    id: u32,
+    proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    parent: Option<Gc<'gc, JsCell>>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = make_fn(scope, name, length, id, function_proto, true)?;
     if let Some(parent) = parent {
         set_proto(scope, ctor, parent)?;
     }
@@ -11755,6 +11925,43 @@ pub(crate) fn install_dom(
                 id: N_DOM_TOGGLE_ATTRIBUTE,
                 length: 1,
             },
+            // WHATWG DOM §4.6.
+            Method {
+                name: "hasAttributes",
+                id: N_DOM_HAS_ATTRIBUTES,
+                length: 0,
+            },
+            Method {
+                name: "insertAdjacentElement",
+                id: N_DOM_INSERT_ADJACENT_ELEMENT,
+                length: 2,
+            },
+            Method {
+                name: "insertAdjacentText",
+                id: N_DOM_INSERT_ADJACENT_TEXT,
+                length: 2,
+            },
+            Method {
+                name: "insertAdjacentHTML",
+                id: N_DOM_INSERT_ADJACENT_HTML,
+                length: 2,
+            },
+            // WHATWG DOM §4.2.4, `ChildNode`.
+            Method {
+                name: "before",
+                id: N_DOM_BEFORE,
+                length: 0,
+            },
+            Method {
+                name: "after",
+                id: N_DOM_AFTER,
+                length: 0,
+            },
+            Method {
+                name: "replaceWith",
+                id: N_DOM_REPLACE_WITH,
+                length: 0,
+            },
         ],
     )?;
     let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
@@ -11784,6 +11991,32 @@ pub(crate) fn install_dom(
         )?;
         def_accessor_pair(scope, element_proto, key, Some(getter), Some(setter))?;
     }
+    // WHATWG DOM §4.6: `[SameObject, PutForwards=value] readonly attribute
+    // DOMTokenList classList`. The setter is the `PutForwards` target, so an
+    // assignment writes `classList.value` rather than replacing the property.
+    let class_list_get = make_fn(
+        scope,
+        "get classList",
+        0,
+        N_DOM_CLASS_LIST,
+        function_proto,
+        false,
+    )?;
+    let class_list_set = make_fn(
+        scope,
+        "set classList",
+        1,
+        N_DOM_CLASS_LIST_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        element_proto,
+        "classList",
+        Some(class_list_get),
+        Some(class_list_set),
+    )?;
 
     // `Document.prototype` (WHATWG DOM §4.5). The runtime document object is its
     // only instance; `documentElement`/`body` stay own accessors because a host
@@ -11883,13 +12116,24 @@ pub(crate) fn install_dom(
         Some(title_get),
         Some(title_set),
     )?;
+    // WHATWG DOM §4.7: `[SameObject] readonly attribute DOMImplementation implementation`.
+    def_accessor(
+        scope,
+        document_proto,
+        "implementation",
+        N_DOM_IMPLEMENTATION,
+        function_proto,
+    )?;
 
-    // `DocumentFragment` (WHATWG DOM §4.12): Node members plus the `ParentNode` queries.
+    // `DocumentFragment` (WHATWG DOM §4.12): Node members, the `ParentNode`
+    // queries, `NonElementParentNode.getElementById`, and a Web IDL constructor.
     let fragment_proto = ordinary(scope)?;
     set_proto(scope, fragment_proto, node_proto)?;
-    let fragment_ctor = def_interface(
+    let fragment_ctor = def_constructible_interface(
         scope,
         "DocumentFragment",
+        0,
+        N_DOM_FRAGMENT_CTOR,
         fragment_proto,
         function_proto,
         Some(node_ctor),
@@ -11911,18 +12155,84 @@ pub(crate) fn install_dom(
                 id: N_DOM_QUERY_SELECTOR_ALL,
                 length: 1,
             },
+            // WHATWG DOM §4.2.5, `NonElementParentNode`.
+            Method {
+                name: "getElementById",
+                id: N_DOM_GET_BY_ID_IN,
+                length: 1,
+            },
         ],
     )?;
 
-    // `CharacterData` (WHATWG DOM §4.10) is abstract and owns `data`; `Text`
-    // (§4.10) and `Comment` (§4.14) are its concrete interfaces.
+    // `CharacterData` (WHATWG DOM §4.10) is abstract and owns `data`, `length`,
+    // and the offset-based mutators; `Text` (§4.11) and `Comment` (§4.14) are its
+    // concrete interfaces and the `ChildNode` mixin (§4.2.4) applies to both.
     let character_data_proto = ordinary(scope)?;
     set_proto(scope, character_data_proto, node_proto)?;
-    def_accessor(
+    install(
+        scope,
+        character_data_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "appendData",
+                id: N_DOM_APPEND_DATA,
+                length: 1,
+            },
+            Method {
+                name: "insertData",
+                id: N_DOM_INSERT_DATA,
+                length: 2,
+            },
+            Method {
+                name: "deleteData",
+                id: N_DOM_DELETE_DATA,
+                length: 2,
+            },
+            Method {
+                name: "replaceData",
+                id: N_DOM_REPLACE_DATA,
+                length: 3,
+            },
+            Method {
+                name: "substringData",
+                id: N_DOM_SUBSTRING_DATA,
+                length: 2,
+            },
+            // WHATWG DOM §4.2.4, `ChildNode`.
+            Method {
+                name: "before",
+                id: N_DOM_BEFORE,
+                length: 0,
+            },
+            Method {
+                name: "after",
+                id: N_DOM_AFTER,
+                length: 0,
+            },
+            Method {
+                name: "replaceWith",
+                id: N_DOM_REPLACE_WITH,
+                length: 0,
+            },
+        ],
+    )?;
+    let data_get = make_fn(scope, "get data", 0, N_DOM_DATA, function_proto, false)?;
+    let data_set = make_fn(scope, "set data", 1, N_DOM_DATA_SET, function_proto, false)?;
+    def_accessor_pair(
         scope,
         character_data_proto,
         "data",
-        N_DOM_DATA,
+        Some(data_get),
+        Some(data_set),
+    )?;
+    def_accessor(
+        scope,
+        character_data_proto,
+        "length",
+        N_DOM_DATA_LENGTH,
         function_proto,
     )?;
     let character_data_ctor = def_interface(
@@ -11934,18 +12244,22 @@ pub(crate) fn install_dom(
     )?;
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
-    let text_ctor = def_interface(
+    let text_ctor = def_constructible_interface(
         scope,
         "Text",
+        0,
+        N_DOM_TEXT_CTOR,
         text_proto,
         function_proto,
         Some(character_data_ctor),
     )?;
     let comment_proto = ordinary(scope)?;
     set_proto(scope, comment_proto, character_data_proto)?;
-    let comment_ctor = def_interface(
+    let comment_ctor = def_constructible_interface(
         scope,
         "Comment",
+        0,
+        N_DOM_COMMENT_CTOR,
         comment_proto,
         function_proto,
         Some(character_data_ctor),
@@ -11969,6 +12283,182 @@ pub(crate) fn install_dom(
     ] {
         def_accessor(scope, doctype_proto, key, id, function_proto)?;
     }
+
+    // `DOMTokenList` (WHATWG DOM §7.1): `classList` and `relList` shaped object.
+    // The token set lives in the associated element's `class` attribute, so the
+    // wrapper holds only the element handle and every read is live.
+    let token_list_proto = ordinary(scope)?;
+    set_proto(scope, token_list_proto, object_proto)?;
+    install(
+        scope,
+        token_list_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "item",
+                id: N_DOM_TOKEN_LIST_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "contains",
+                id: N_DOM_TOKEN_LIST_CONTAINS,
+                length: 1,
+            },
+            Method {
+                name: "add",
+                id: N_DOM_TOKEN_LIST_ADD,
+                length: 0,
+            },
+            Method {
+                name: "remove",
+                id: N_DOM_TOKEN_LIST_REMOVE,
+                length: 0,
+            },
+            Method {
+                name: "toggle",
+                id: N_DOM_TOKEN_LIST_TOGGLE,
+                length: 1,
+            },
+            Method {
+                name: "replace",
+                id: N_DOM_TOKEN_LIST_REPLACE,
+                length: 2,
+            },
+            Method {
+                name: "forEach",
+                id: N_DOM_TOKEN_LIST_FOR_EACH,
+                length: 1,
+            },
+            Method {
+                name: "keys",
+                id: N_DOM_TOKEN_LIST_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "entries",
+                id: N_DOM_TOKEN_LIST_ENTRIES,
+                length: 0,
+            },
+            // `stringifier` (WHATWG DOM §7.1) is `toString` over `value`.
+            Method {
+                name: "toString",
+                id: N_DOM_TOKEN_LIST_VALUE,
+                length: 0,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        token_list_proto,
+        "length",
+        N_DOM_TOKEN_LIST_LENGTH,
+        function_proto,
+    )?;
+    let token_value_get = make_fn(
+        scope,
+        "get value",
+        0,
+        N_DOM_TOKEN_LIST_VALUE,
+        function_proto,
+        false,
+    )?;
+    let token_value_set = make_fn(
+        scope,
+        "set value",
+        1,
+        N_DOM_TOKEN_LIST_VALUE_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        token_list_proto,
+        "value",
+        Some(token_value_get),
+        Some(token_value_set),
+    )?;
+    // Web IDL §3.7.5: `@@iterator` is the same function object as `values`.
+    let token_values = make_fn(
+        scope,
+        "values",
+        0,
+        N_DOM_TOKEN_LIST_ITERATOR,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        token_list_proto,
+        "values",
+        token_values,
+        true,
+        false,
+        true,
+    )?;
+    def_sym(scope, token_list_proto, SYM_ITERATOR, token_values)?;
+    def_brand(scope, token_list_proto, string_proto, "DOMTokenList")?;
+    let token_list_ctor = def_interface(
+        scope,
+        "DOMTokenList",
+        token_list_proto,
+        function_proto,
+        None,
+    )?;
+
+    // `DOMImplementation` (WHATWG DOM §4.7). The realm document owns one
+    // instance; it carries no state, and the multi-document factory methods are
+    // not supported by this single-document bridge.
+    let implementation_proto = ordinary(scope)?;
+    set_proto(scope, implementation_proto, object_proto)?;
+    install(
+        scope,
+        implementation_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "hasFeature",
+                id: N_DOM_HAS_FEATURE,
+                length: 2,
+            },
+            Method {
+                name: "createDocumentType",
+                id: N_DOM_IMPL_CREATE_DOCTYPE,
+                length: 3,
+            },
+            Method {
+                name: "createDocument",
+                id: N_DOM_IMPL_CREATE_DOCUMENT,
+                length: 3,
+            },
+            Method {
+                name: "createHTMLDocument",
+                id: N_DOM_IMPL_CREATE_HTML_DOCUMENT,
+                length: 0,
+            },
+        ],
+    )?;
+    def_brand(
+        scope,
+        implementation_proto,
+        string_proto,
+        "DOMImplementation",
+    )?;
+    let implementation_ctor = def_interface(
+        scope,
+        "DOMImplementation",
+        implementation_proto,
+        function_proto,
+        None,
+    )?;
+    let implementation = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_DOM_IMPLEMENTATION);
+        cell.proto = token.field(implementation_proto);
+        cell
+    })?;
 
     // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) are static,
     // host-snapshotted collections. The prototype carries `length` and `item`;
@@ -12245,6 +12735,8 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
+    let token_list_cache = ordinary(scope)?;
+    set_proto(scope, token_list_cache, object_proto)?;
 
     let document = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DOM_NODE);
@@ -12298,6 +12790,8 @@ pub(crate) fn install_dom(
         ("Document", document_ctor),
         ("DocumentFragment", fragment_ctor),
         ("DocumentType", doctype_ctor),
+        ("DOMTokenList", token_list_ctor),
+        ("DOMImplementation", implementation_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
     ] {
@@ -12318,6 +12812,10 @@ pub(crate) fn install_dom(
         fragment_proto: scope.root(fragment_proto)?,
         comment_proto: scope.root(comment_proto)?,
         doctype_proto: scope.root(doctype_proto)?,
+        token_list_proto: scope.root(token_list_proto)?,
+        token_list_cache: scope.root(token_list_cache)?,
+        implementation_proto: scope.root(implementation_proto)?,
+        implementation: scope.root(implementation)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         event_proto: scope.root(event_proto)?,

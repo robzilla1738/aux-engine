@@ -973,3 +973,159 @@ fn interface_objects_and_collections_are_visible_to_script() -> TestResult {
     }
     Ok(())
 }
+
+/// The broader `dom/nodes` surface over a seeded runtime document:
+/// constructible `DocumentFragment`/`Text`/`Comment`, the `CharacterData`
+/// members, `ChildNode` insertion, `Element.classList`, `document.implementation`,
+/// `hasAttributes`, `insertAdjacent*`, and `DocumentFragment.getElementById`.
+///
+/// Spec: WHATWG DOM §4.2.4, §4.5, §4.6, §4.7, §4.10–§4.12, §4.14, §7.1.
+#[test]
+#[allow(clippy::too_many_lines)] // One seeded document, read back at the end.
+fn javascript_dom_nodes_breadth_over_a_seeded_document() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var host = document.createElement('div');
+         host.setAttribute('id', 'host');
+         host.setAttribute('class', '  alpha  beta  ');
+         document.body.appendChild(host);
+
+         var first = document.createElement('p');
+         first.setAttribute('id', 'first');
+         first.appendChild(document.createTextNode('one'));
+         host.appendChild(first);
+
+         var second = document.createElement('p');
+         second.setAttribute('id', 'second');
+         host.appendChild(second);
+
+         var text = new Text('data');
+         host.appendChild(text);
+         var comment = new Comment('note');
+         host.appendChild(comment);
+
+         // The three constructible interfaces create detached nodes in the
+         // current document; every other DOM interface stays host-only.
+         var loose = new DocumentFragment();
+         var looseText = new Text();
+         var looseComment = new Comment(7);
+         function errorName(fn) {
+           try { fn(); return 'none'; } catch (error) { return error.name; }
+         }
+         function throwsType(fn) {
+           try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+         }",
+    )?;
+
+    for source in [
+        // Constructors and their owner document.
+        "loose instanceof DocumentFragment && loose.parentNode === null",
+        "loose.ownerDocument === document",
+        "looseText instanceof Text && looseText.data === ''",
+        "looseComment instanceof Comment && looseComment.data === '7'",
+        "throwsType(function () { Node(); })",
+        "throwsType(function () { new Element(); })",
+        "throwsType(function () { new CharacterData(); })",
+        "throwsType(function () { new DocumentType(); })",
+        "throwsType(function () { new Document(); })",
+        "throwsType(function () { new HTMLElement(); })",
+        // classList is one live DOMTokenList per element.
+        "host.classList instanceof DOMTokenList",
+        "host.classList === host.classList",
+        "host.classList.length === 2",
+        "host.classList[0] === 'alpha' && host.classList.item(1) === 'beta'",
+        "host.classList.contains('alpha') === true && host.classList.contains('') === false",
+        "(host.classList.add('gamma'), host.classList.replace('beta', 'delta'), host.getAttribute('class') === 'alpha delta gamma')",
+        "(host.classList.remove('alpha'), host.classList.toggle('gamma'), host.getAttribute('class') === 'delta')",
+        "host.classList.toString() === 'delta'",
+        "errorName(function () { host.classList.add(''); }) === 'SyntaxError'",
+        "errorName(function () { host.classList.add('a b'); }) === 'InvalidCharacterError'",
+        "(host.classList = 'put forwards', host.getAttribute('class') === 'put forwards')",
+        "(host.classList.value = 'final value', host.classList.length === 2)",
+        // CharacterData: UTF-16 offsets and the five mutators.
+        "text.data === 'data' && text.length === 4",
+        "(text.data = 'test', text.appendData('bar'), text.insertData(0, 'X'), text.deleteData(1, 2), text.replaceData(0, 1, 'Y'), text.data === 'Ystbar')",
+        "text.substringData(0, 2) === 'Ys'",
+        "errorName(function () { text.substringData(9, 0); }) === 'IndexSizeError'",
+        "throwsType(function () { text.substringData(0); })",
+        "throwsType(function () { CharacterData.prototype.data; })",
+        // ChildNode ordering with strings, nodes, and self references.
+        "(second.before('before'), second.after(first), host.childNodes[0].data === 'before')",
+        "(first.replaceWith('replaced'), first.parentNode === null)",
+        "(comment.before(text), comment.previousSibling === text)",
+        // DOMImplementation.
+        "document.implementation === document.implementation",
+        "document.implementation.hasFeature('Core', '2.0') === true",
+        "document.implementation.hasFeature() === true",
+        "(function () {
+           var doctype = document.implementation.createDocumentType('html', 'pub', 'sys');
+           return doctype.name === 'html' && doctype.publicId === 'pub'
+             && doctype.systemId === 'sys' && doctype.ownerDocument === document;
+         })()",
+        "errorName(function () { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); }) === 'NotSupportedError'",
+        "errorName(function () { document.implementation.createHTMLDocument('x'); }) === 'NotSupportedError'",
+        "throwsType(function () { new DOMImplementation(); })",
+        // hasAttributes.
+        "host.hasAttributes() === true",
+        "document.createElement('div').hasAttributes() === false",
+        // insertAdjacent* in all four positions.
+        "(function () {
+           var anchor = document.createElement('u');
+           anchor.setAttribute('id', 'anchor');
+           host.appendChild(anchor);
+           anchor.insertAdjacentText('beforebegin', 'B');
+           anchor.insertAdjacentElement('afterbegin', document.createElement('s'));
+           anchor.insertAdjacentHTML('beforeend', '<b>deep</b>');
+           anchor.insertAdjacentElement('afterend', document.createElement('q'));
+           return anchor.innerHTML === '<s></s><b>deep</b>'
+             && anchor.previousSibling.data === 'B'
+             && anchor.nextSibling.localName === 'q';
+         })()",
+        "errorName(function () { host.insertAdjacentText('nope', 'x'); }) === 'SyntaxError'",
+        "errorName(function () { document.documentElement.insertAdjacentElement('beforebegin', document.createElement('b')); }) === 'HierarchyRequestError'",
+        "throwsType(function () { host.insertAdjacentElement('beforeend', new Text('x')); })",
+        // DocumentFragment.getElementById is host-scoped.
+        "(function () {
+           var lookup = document.createDocumentFragment();
+           var target = document.createElement('div');
+           target.setAttribute('id', 'target');
+           lookup.appendChild(target);
+           return lookup.getElementById('target') === target
+             && lookup.getElementById('missing') === null
+             && lookup.getElementById('') === null;
+         })()",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    // The runtime's own tree saw the same mutations.
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let root = document.root();
+    let html = document
+        .first_child(root)?
+        .ok_or_else(|| missing("document has no element child"))?;
+    let body = document
+        .first_child(html)?
+        .ok_or_else(|| missing("html has no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("body has no seeded host"))?;
+    assert_eq!(document.attribute(host, "class")?, Some("final value"));
+    assert_eq!(document.attribute(host, "id")?, Some("host"));
+
+    // The CharacterData mutators wrote through to the text node's data.
+    let mut cursor = document.first_child(host)?;
+    let mut found_text = None;
+    while let Some(node) = cursor {
+        if document.node_type(node)? == 3 && document.character_data(node)? == "Ystbar" {
+            found_text = Some(node);
+            break;
+        }
+        cursor = document.next_sibling(node)?;
+    }
+    assert!(found_text.is_some(), "the seeded text node keeps its data");
+    Ok(())
+}

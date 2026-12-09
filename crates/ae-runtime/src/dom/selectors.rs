@@ -425,11 +425,17 @@ pub(crate) fn get_elements_by_class_name(
 ///
 /// # Errors
 /// Returns [`SelectorError::Dom`] when the tree cannot be read.
+/// Spec: WHATWG DOM §4.2.5, `NonElementParentNode.getElementById`. The empty
+/// string is never an ID, because an element's ID is its `id` attribute's value
+/// only "if its value is not the empty string", so a scoped lookup skips it.
 pub(crate) fn get_element_by_id_in(
     document: &Document,
     scope: NodeSlot,
     id: &str,
 ) -> Result<Option<NodeSlot>, SelectorError> {
+    if id.is_empty() {
+        return Ok(None);
+    }
     for node in descendant_elements(document, scope)? {
         if document.attribute(node, "id")? == Some(id) {
             return Ok(Some(node));

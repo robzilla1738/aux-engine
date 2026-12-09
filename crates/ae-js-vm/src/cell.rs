@@ -157,6 +157,13 @@ pub(crate) const KIND_DOM_COLLECTION: u8 = 44;
 /// plain `Event`). The listener registry lives in a hidden VM root, so the
 /// event cell owns no callback list.
 pub(crate) const KIND_DOM_EVENT: u8 = 43;
+/// Host-backed `DOMTokenList` (WHATWG DOM §7.1). `text` stores the associated
+/// element's host handle as decimal; the token set itself is read back from the
+/// element's `class` attribute on every call, so the object stays live.
+pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
+/// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
+/// instance and it holds no state, so the cell carries only its prototype.
+pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

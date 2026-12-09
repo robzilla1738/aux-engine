@@ -29,23 +29,38 @@
 //! `before`/`after`/`replaceWith` ChildNode members are not installed, and
 //! `remove` comes from [`Node.prototype`] like every other wrapper.
 //!
+//! `CharacterData`'s data members (`data`, `length`, `appendData`, `insertData`,
+//! `deleteData`, `replaceData`, `substringData`) slice UTF-16 code units, and
+//! `ChildNode`'s `before`/`after`/`replaceWith` convert their arguments per
+//! WHATWG DOM §4.4. `Element.classList` is one cached `DOMTokenList` per element
+//! that reads the `class` attribute on every call, and `document.implementation`
+//! is one `DOMImplementation` per document.
+//!
 //! Every wrapper prototype is also a Web IDL interface object's `prototype`
 //! (WHATWG Web IDL §3.7.1). `Node`, `Element`, `HTMLElement`, the element-specific
-//! HTML interfaces, `Document`, `DocumentFragment`, `CharacterData`, `Text`,
-//! `Comment`, `DocumentType`, `NodeList`, and `HTMLCollection` are globals whose
-//! call and construct operations throw `TypeError: Illegal constructor`; only the
-//! host can create an instance.
+//! HTML interfaces, `CharacterData`, `Document`, `DocumentType`, `DOMTokenList`,
+//! `DOMImplementation`, `NodeList`, and `HTMLCollection` are globals whose call
+//! and construct operations throw `TypeError: Illegal constructor`; only the host
+//! creates an instance. `DocumentFragment`, `Text`, and `Comment` have Web IDL
+//! constructors and create detached nodes in the realm document.
+//!
+//! `Document` itself is not constructible: `new Document()` needs an origin, a
+//! URL, and (for `createHTMLDocument`) a second document tree, none of which this
+//! single-document realm models, so it keeps throwing `Illegal constructor`.
 
 use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
 use super::{CallMode, Fail, Interp, PKey, Val, host};
-use crate::cell::{JsCell, KIND_DOM_COLLECTION, KIND_DOM_NODE};
+use crate::cell::{
+    JsCell, KIND_DOM_COLLECTION, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_DOM_TOKEN_LIST,
+};
 use crate::native::{
     DOM_CACHE_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT, DOM_DOCUMENT_PROTO_ROOT,
     DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT,
     DOM_HTML_DIV_PROTO_ROOT, DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
-    DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT,
+    DOM_IMPLEMENTATION_ROOT, DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT,
+    DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -61,6 +76,37 @@ const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
 /// The SVG namespace, WHATWG Infra §6. `Document.title` has a special case for an
 /// SVG `svg` document element (WHATWG HTML, `Document.title`).
 const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
+
+/// The constructible DOM interfaces (WHATWG DOM §4.11, §4.12, §4.14).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DomConstructor {
+    /// `new DocumentFragment()`.
+    Fragment,
+    /// `new Text(data = "")`.
+    Text,
+    /// `new Comment(data = "")`.
+    Comment,
+}
+
+/// The ordered set parser for `class`/`rel`-style token lists.
+///
+/// Spec: WHATWG DOM §7.1. ASCII whitespace is exactly Rust's
+/// `char::is_ascii_whitespace` (U+0009, U+000A, U+000C, U+000D, U+0020), and the
+/// structure is an ordered set, so duplicates keep their first position.
+fn ascii_whitespace_tokens(value: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in value.split_ascii_whitespace() {
+        if !tokens.iter().any(|existing| existing == token) {
+            tokens.push(token.to_owned());
+        }
+    }
+    tokens
+}
+
+/// Whether `token` contains an ASCII whitespace code point (WHATWG Infra §1.3).
+fn contains_ascii_whitespace(token: &str) -> bool {
+    token.chars().any(|ch| ch.is_ascii_whitespace())
+}
 
 impl<'gc> Interp<'gc> {
     /// Wraps `handle`, returning the cached wrapper when one already exists.
@@ -539,12 +585,18 @@ impl<'gc> Interp<'gc> {
         self.dom_collection(&found, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
     }
 
+    /// `getElementById` restricted to descendants of `scope`.
+    ///
+    /// Spec: WHATWG DOM §4.2.5 gives Document and DocumentFragment this member;
+    /// `Element` receives it here as an engine extension. A DocumentFragment, a
+    /// ShadowRoot, and an Element are all valid scopes, so the receiver only has
+    /// to satisfy `ParentNode`.
     pub(crate) fn dom_get_element_by_id_in(
         &mut self,
         this: Val<'gc>,
         id: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let scope = self.dom_element_handle(this)?;
+        let scope = self.dom_parent_node_handle(this)?;
         let id = self.to_string(id)?;
         match self.dom_host_call(|host| host.get_element_by_id_in(scope, &id))? {
             Some(handle) => self.dom_wrap(handle),
@@ -1258,7 +1310,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn dom_data(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let handle = self.dom_handle(this)?;
+        let handle = self.dom_character_data_handle(this)?;
         let data = self.dom_host_call(|host| host.text_content(handle))?;
         self.new_string(&data)
     }
@@ -1289,6 +1341,959 @@ impl<'gc> Interp<'gc> {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
+    }
+
+    /// `new DocumentFragment()`, `new Text(data = "")`, `new Comment(data = "")`.
+    ///
+    /// Spec: WHATWG DOM §4.12, §4.11, §4.14 and WHATWG Web IDL §3.7.1. These
+    /// three are the DOM interfaces with a Web IDL constructor; the new node
+    /// belongs to the realm document. `Node`, `Element`, `CharacterData`,
+    /// `DocumentType`, `HTMLElement`, and the `HTML*Element` interfaces stay
+    /// host-only, so calling or constructing them still throws `TypeError:
+    /// Illegal constructor`.
+    pub(crate) fn dom_node_constructor(
+        &mut self,
+        kind: DomConstructor,
+        data: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let name = match kind {
+            DomConstructor::Fragment => "DocumentFragment",
+            DomConstructor::Text => "Text",
+            DomConstructor::Comment => "Comment",
+        };
+        if !construct {
+            return Err(self.type_error(&format!("Constructor {name} requires 'new'")));
+        }
+        let handle = match kind {
+            DomConstructor::Fragment => {
+                let _ = arg_count;
+                self.dom_host_call(|host| host.create_document_fragment())?
+            }
+            DomConstructor::Text | DomConstructor::Comment => {
+                // Web IDL: an optional argument's default also applies to an
+                // explicit `undefined`.
+                let text = if arg_count == 0 || self.is_undefined(data) {
+                    String::new()
+                } else {
+                    self.to_string(data)?
+                };
+                match kind {
+                    DomConstructor::Text => self.dom_host_call(|host| host.create_text(&text))?,
+                    _ => self.dom_host_call(|host| host.create_comment(&text))?,
+                }
+            }
+        };
+        let node = self.dom_wrap(handle)?;
+        crate::native::apply_new_target(self, node, new_target)
+    }
+
+    /// The receiver's handle, requiring the `CharacterData` brand.
+    ///
+    /// Spec: WHATWG DOM §4.10. `CharacterData` is abstract, so only `Text` and
+    /// `Comment` wrappers satisfy the check; the mixin members are installed on
+    /// the `CharacterData.prototype` both share.
+    fn dom_character_data_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if !matches!(node_type, NODE_TYPE_TEXT | NODE_TYPE_COMMENT) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// The node's data as UTF-16 code units (WHATWG DOM §4.10, "length").
+    fn dom_data_units(&mut self, handle: u64) -> Result<Vec<u16>, Fail<'gc>> {
+        let data = self.dom_host_call(|host| host.text_content(handle))?;
+        Ok(data.encode_utf16().collect())
+    }
+
+    /// Replaces the node's data from UTF-16 code units.
+    ///
+    /// The host stores text as UTF-8, so a lone surrogate is written as the
+    /// replacement character; JavaScript still observes the exact units through
+    /// [`Interp::new_string_units`] until the value round-trips through the host.
+    fn dom_store_data_units(&mut self, handle: u64, units: &[u16]) -> Result<(), Fail<'gc>> {
+        let data = String::from_utf16_lossy(units);
+        self.dom_host_call(|host| host.set_text_content(handle, &data))
+    }
+
+    /// Web IDL `unsigned long` conversion (WHATWG Web IDL §3.2.7).
+    ///
+    /// `CharacterData` offsets and counts are `unsigned long`, so a negative
+    /// input wraps modulo 2^32 rather than clamping: `substringData(0, -1)`
+    /// counts 4,294,967,295 units and therefore runs to the end of the data.
+    fn dom_unsigned_long(&mut self, value: Val<'gc>) -> Result<u32, Fail<'gc>> {
+        let number = self.to_number(value)?;
+        if !number.is_finite() {
+            return Ok(0);
+        }
+        let modulo = number.trunc() % 4_294_967_296.0;
+        let positive = if modulo < 0.0 {
+            modulo + 4_294_967_296.0
+        } else {
+            modulo
+        };
+        // `positive` is an integer in `[0, 2^32)`, so the cast cannot saturate.
+        Ok(positive as u32)
+    }
+
+    /// A `DOMException` for an out-of-range `CharacterData` offset.
+    ///
+    /// Spec: WHATWG DOM §4.10, `IndexSizeError` when "offset is greater than
+    /// node's length".
+    fn dom_index_size_error(&mut self) -> Fail<'gc> {
+        self.dom_exception(
+            "IndexSizeError",
+            "The offset is larger than the data length",
+        )
+    }
+
+    /// `CharacterData.data` setter.
+    ///
+    /// Spec: WHATWG DOM §4.10 and Web IDL `[LegacyNullToEmptyString]`: `null`
+    /// becomes the empty string, while `undefined` stringifies to `"undefined"`.
+    pub(crate) fn dom_set_data(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        let data = if self.is_null(value) {
+            String::new()
+        } else {
+            self.to_string(value)?
+        };
+        self.dom_host_call(|host| host.set_text_content(handle, &data))?;
+        Ok(Val::undef())
+    }
+
+    /// `CharacterData.length`, in UTF-16 code units.
+    pub(crate) fn dom_data_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        let length = self.dom_data_units(handle)?.len();
+        Ok(Val::number(f64::from(
+            u32::try_from(length).unwrap_or(u32::MAX),
+        )))
+    }
+
+    /// `CharacterData.appendData(data)`.
+    pub(crate) fn dom_append_data(
+        &mut self,
+        this: Val<'gc>,
+        data: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let appended = self.string_units(data)?;
+        let mut units = self.dom_data_units(handle)?;
+        units.extend_from_slice(&appended);
+        self.dom_store_data_units(handle, &units)?;
+        Ok(Val::undef())
+    }
+
+    /// `CharacterData.insertData(offset, data)`.
+    pub(crate) fn dom_insert_data(
+        &mut self,
+        this: Val<'gc>,
+        offset: Val<'gc>,
+        data: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        if arg_count < 2 {
+            return Err(self.type_error("2 arguments required, but fewer present"));
+        }
+        let offset = self.dom_unsigned_long(offset)?;
+        let inserted = self.string_units(data)?;
+        let mut units = self.dom_data_units(handle)?;
+        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
+        if offset > length {
+            return Err(self.dom_index_size_error());
+        }
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        units.splice(at..at, inserted);
+        self.dom_store_data_units(handle, &units)?;
+        Ok(Val::undef())
+    }
+
+    /// `CharacterData.deleteData(offset, count)`.
+    pub(crate) fn dom_delete_data(
+        &mut self,
+        this: Val<'gc>,
+        offset: Val<'gc>,
+        count: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        if arg_count < 2 {
+            return Err(self.type_error("2 arguments required, but fewer present"));
+        }
+        let offset = self.dom_unsigned_long(offset)?;
+        let count = self.dom_unsigned_long(count)?;
+        let mut units = self.dom_data_units(handle)?;
+        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
+        if offset > length {
+            return Err(self.dom_index_size_error());
+        }
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(offset.saturating_add(count))
+            .unwrap_or(usize::MAX)
+            .min(units.len());
+        units.drain(at..end);
+        self.dom_store_data_units(handle, &units)?;
+        Ok(Val::undef())
+    }
+
+    /// `CharacterData.replaceData(offset, count, data)`.
+    pub(crate) fn dom_replace_data(
+        &mut self,
+        this: Val<'gc>,
+        offset: Val<'gc>,
+        count: Val<'gc>,
+        data: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        if arg_count < 3 {
+            return Err(self.type_error("3 arguments required, but fewer present"));
+        }
+        let offset = self.dom_unsigned_long(offset)?;
+        let count = self.dom_unsigned_long(count)?;
+        let replacement = self.string_units(data)?;
+        let mut units = self.dom_data_units(handle)?;
+        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
+        if offset > length {
+            return Err(self.dom_index_size_error());
+        }
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(offset.saturating_add(count))
+            .unwrap_or(usize::MAX)
+            .min(units.len());
+        units.splice(at..end, replacement);
+        self.dom_store_data_units(handle, &units)?;
+        Ok(Val::undef())
+    }
+
+    /// `CharacterData.substringData(offset, count)`: UTF-16 code units, so a
+    /// range may split a surrogate pair (WHATWG DOM §4.10).
+    pub(crate) fn dom_substring_data(
+        &mut self,
+        this: Val<'gc>,
+        offset: Val<'gc>,
+        count: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_character_data_handle(this)?;
+        if arg_count < 2 {
+            return Err(self.type_error("2 arguments required, but fewer present"));
+        }
+        let offset = self.dom_unsigned_long(offset)?;
+        let count = self.dom_unsigned_long(count)?;
+        let units = self.dom_data_units(handle)?;
+        let length = u32::try_from(units.len()).unwrap_or(u32::MAX);
+        if offset > length {
+            return Err(self.dom_index_size_error());
+        }
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(offset.saturating_add(count))
+            .unwrap_or(usize::MAX)
+            .min(units.len());
+        self.new_string_units(&units[at..end])
+    }
+
+    /// The receiver's handle for the `ChildNode` mixin.
+    ///
+    /// Spec: WHATWG DOM §4.2.4. `ChildNode` is included by `Element`,
+    /// `CharacterData` (`Text`/`Comment`), and `DocumentType`; this lane installs
+    /// it on the first two, so a doctype receiver is an illegal invocation.
+    fn dom_child_node_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if !matches!(
+            node_type,
+            NODE_TYPE_ELEMENT | NODE_TYPE_TEXT | NODE_TYPE_COMMENT
+        ) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// The node handles among `args`, without converting strings.
+    ///
+    /// Spec: WHATWG DOM §4.2.4 — `before`/`after`/`replaceWith` skip siblings that
+    /// appear in `nodes`. A string is never a sibling, so only branded wrappers
+    /// contribute here; the string is still stringified later by
+    /// [`Interp::dom_convert_nodes`].
+    fn dom_argument_node_handles(&mut self, args: &[Val<'gc>]) -> Result<Vec<u64>, Fail<'gc>> {
+        let mut handles = Vec::new();
+        for value in args {
+            if let Some(cell) = value.cell
+                && self.kind(cell)? == KIND_DOM_NODE
+            {
+                handles.push(self.dom_cell_handle(cell)?);
+            }
+        }
+        Ok(handles)
+    }
+
+    /// "Converting nodes into a node", WHATWG DOM §4.4.
+    ///
+    /// One argument is returned as that node (a string becomes one new `Text`);
+    /// zero or several arguments are appended in order to a fresh
+    /// `DocumentFragment`, which also moves any that are already in the tree so
+    /// the insertion point is measured after the move. An empty fragment
+    /// pre-inserts nothing, which is the zero-argument no-op.
+    fn dom_convert_nodes(&mut self, args: &[Val<'gc>]) -> Result<u64, Fail<'gc>> {
+        if let [single] = args {
+            return self.dom_node_or_text(*single);
+        }
+        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+        for value in args {
+            let node = self.dom_node_or_text(*value)?;
+            self.dom_host_call(|host| host.append_child(fragment, node))?;
+        }
+        Ok(fragment)
+    }
+
+    /// The first preceding sibling of `handle` that is not in `excluded`.
+    fn dom_viable_previous_sibling(
+        &mut self,
+        handle: u64,
+        excluded: &[u64],
+    ) -> Result<Option<u64>, Fail<'gc>> {
+        let mut cursor = self.dom_host_call(|host| host.previous_sibling(handle))?;
+        while let Some(sibling) = cursor {
+            if !excluded.contains(&sibling) {
+                return Ok(Some(sibling));
+            }
+            cursor = self.dom_host_call(|host| host.previous_sibling(sibling))?;
+        }
+        Ok(None)
+    }
+
+    /// The first following sibling of `handle` that is not in `excluded`.
+    fn dom_viable_next_sibling(
+        &mut self,
+        handle: u64,
+        excluded: &[u64],
+    ) -> Result<Option<u64>, Fail<'gc>> {
+        let mut cursor = self.dom_host_call(|host| host.next_sibling(handle))?;
+        while let Some(sibling) = cursor {
+            if !excluded.contains(&sibling) {
+                return Ok(Some(sibling));
+            }
+            cursor = self.dom_host_call(|host| host.next_sibling(sibling))?;
+        }
+        Ok(None)
+    }
+
+    /// `ChildNode.before(...nodes)`, WHATWG DOM §4.2.4.
+    pub(crate) fn dom_before(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_child_node_handle(this)?;
+        let Some(parent) = self.dom_host_call(|host| host.parent(handle))? else {
+            return Ok(Val::undef());
+        };
+        let excluded = self.dom_argument_node_handles(args)?;
+        let viable = self.dom_viable_previous_sibling(handle, &excluded)?;
+        let node = self.dom_convert_nodes(args)?;
+        let reference = match viable {
+            Some(sibling) => self.dom_host_call(|host| host.next_sibling(sibling))?,
+            None => self.dom_host_call(|host| host.first_child(parent))?,
+        };
+        self.dom_host_call(|host| host.insert_before(parent, node, reference))?;
+        Ok(Val::undef())
+    }
+
+    /// `ChildNode.after(...nodes)`, WHATWG DOM §4.2.4.
+    pub(crate) fn dom_after(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_child_node_handle(this)?;
+        let Some(parent) = self.dom_host_call(|host| host.parent(handle))? else {
+            return Ok(Val::undef());
+        };
+        let excluded = self.dom_argument_node_handles(args)?;
+        let viable = self.dom_viable_next_sibling(handle, &excluded)?;
+        let node = self.dom_convert_nodes(args)?;
+        self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
+        Ok(Val::undef())
+    }
+
+    /// `ChildNode.replaceWith(...nodes)`, WHATWG DOM §4.2.4.
+    ///
+    /// The parent is re-checked after conversion: when the receiver itself is one
+    /// of the arguments it has moved into the temporary fragment, so the
+    /// pre-insert branch runs instead of the replace branch.
+    pub(crate) fn dom_replace_with(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_child_node_handle(this)?;
+        let Some(parent) = self.dom_host_call(|host| host.parent(handle))? else {
+            return Ok(Val::undef());
+        };
+        let excluded = self.dom_argument_node_handles(args)?;
+        let viable = self.dom_viable_next_sibling(handle, &excluded)?;
+        let node = self.dom_convert_nodes(args)?;
+        if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
+            self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
+        } else {
+            self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// `Element.classList`, and the associated `DOMTokenList` identity.
+    ///
+    /// Spec: WHATWG DOM §4.6 and §7.1. `classList` is `[SameObject]`, so the
+    /// wrapper is cached by element handle in a hidden root exactly like node
+    /// wrappers. The token set is not stored: every member reads the `class`
+    /// attribute, so the object reflects tree mutations made through any path.
+    pub(crate) fn dom_class_list(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let cache = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_TOKEN_LIST_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("t{element}");
+        let cached = self.get_str(Val::from_cell(cache), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_TOKEN_LIST_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_TOKEN_LIST);
+            cell.proto = token.field(proto);
+            cell.text = element.to_string();
+            cell
+        })?;
+        let value = Val::from_cell(cell);
+        self.def_val(cache, &PKey::Str(key), value, true, false, false)?;
+        Ok(value)
+    }
+
+    /// `Element.classList` assignment: `[PutForwards=value]`, so assigning the
+    /// string `"a b"` behaves as `element.classList.value = "a b"`.
+    pub(crate) fn dom_set_class_list(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_class_name(element, &text))?;
+        Ok(Val::undef())
+    }
+
+    /// The associated element handle of a `DOMTokenList` receiver, with the Web
+    /// IDL brand check.
+    fn dom_token_list_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_TOKEN_LIST {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        self.dom_cell_handle(cell)
+    }
+
+    /// The live token set: the `class` attribute split on ASCII whitespace, in
+    /// order and without duplicates (WHATWG DOM §7.1, "ordered set parser").
+    fn dom_live_token_set(&mut self, element: u64) -> Result<Vec<String>, Fail<'gc>> {
+        let value = self.dom_host_call(|host| host.class_name(element))?;
+        Ok(ascii_whitespace_tokens(&value))
+    }
+
+    /// The token list update steps (WHATWG DOM §7.1): serialize the ordered set
+    /// back to the `class` attribute, or leave an already-absent attribute alone
+    /// when the set is empty.
+    fn dom_update_token_set(&mut self, element: u64, tokens: &[String]) -> Result<(), Fail<'gc>> {
+        let present = self
+            .dom_host_call(|host| host.get_attribute(element, "class"))?
+            .is_some();
+        if tokens.is_empty() && !present {
+            return Ok(());
+        }
+        let value = tokens.join(" ");
+        self.dom_host_call(|host| host.set_class_name(element, &value))?;
+        Ok(())
+    }
+
+    /// Validates one `DOMTokenList` token argument.
+    ///
+    /// Spec: WHATWG DOM §7.1: the empty string is a `SyntaxError`, and ASCII
+    /// whitespace inside a token is an `InvalidCharacterError`.
+    fn dom_validate_token(&mut self, value: Val<'gc>) -> Result<String, Fail<'gc>> {
+        let token = self.to_string(value)?;
+        if token.is_empty() {
+            return Err(self.dom_exception("SyntaxError", "The token provided must not be empty"));
+        }
+        if contains_ascii_whitespace(&token) {
+            return Err(self.dom_exception(
+                "InvalidCharacterError",
+                "The token provided contains ASCII whitespace, which is not valid in tokens",
+            ));
+        }
+        Ok(token)
+    }
+
+    /// `DOMTokenList.length`.
+    pub(crate) fn dom_token_list_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let tokens = self.dom_live_token_set(element)?;
+        Ok(Val::number(f64::from(
+            u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+        )))
+    }
+
+    /// `DOMTokenList.value` getter and `toString`: the attribute verbatim, with
+    /// an absent attribute answering the empty string.
+    pub(crate) fn dom_token_list_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        match self.dom_host_call(|host| host.get_attribute(element, "class"))? {
+            Some(value) => self.new_string(&value),
+            None => self.new_string(""),
+        }
+    }
+
+    /// `DOMTokenList.value` setter: sets the `class` attribute verbatim.
+    pub(crate) fn dom_set_token_list_value(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_class_name(element, &text))?;
+        Ok(Val::undef())
+    }
+
+    /// The indexed getter of `DOMTokenList` (`getter DOMString? item(unsigned long index)`).
+    ///
+    /// Spec: WHATWG DOM §7.1 and Web IDL §3.7.6. Only the supported property
+    /// indices `0 <= index < length` answer; any other index falls through to the
+    /// ordinary lookup, which is `undefined` rather than `null`.
+    pub(crate) fn dom_token_list_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let element = self.dom_cell_handle(cell)?;
+        let tokens = self.dom_live_token_set(element)?;
+        match usize::try_from(index).ok().and_then(|i| tokens.get(i)) {
+            Some(token) => Ok(Some(self.new_string(token)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `DOMTokenList.item(index)`.
+    pub(crate) fn dom_token_list_item(
+        &mut self,
+        this: Val<'gc>,
+        index: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let index = self.dom_unsigned_long(index)?;
+        let tokens = self.dom_live_token_set(element)?;
+        match usize::try_from(index).ok().and_then(|i| tokens.get(i)) {
+            Some(token) => self.new_string(token),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `DOMTokenList.contains(token)`: no token validation in the current spec.
+    pub(crate) fn dom_token_list_contains(
+        &mut self,
+        this: Val<'gc>,
+        token: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let token = self.to_string(token)?;
+        let tokens = self.dom_live_token_set(element)?;
+        Ok(Val::bool(tokens.contains(&token)))
+    }
+
+    /// `DOMTokenList.add(...tokens)`.
+    pub(crate) fn dom_token_list_add(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let mut incoming = Vec::with_capacity(args.len());
+        for value in args {
+            incoming.push(self.dom_validate_token(*value)?);
+        }
+        let mut tokens = self.dom_live_token_set(element)?;
+        for token in incoming {
+            if !tokens.contains(&token) {
+                tokens.push(token);
+            }
+        }
+        self.dom_update_token_set(element, &tokens)?;
+        Ok(Val::undef())
+    }
+
+    /// `DOMTokenList.remove(...tokens)`.
+    pub(crate) fn dom_token_list_remove(
+        &mut self,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let mut remove = Vec::with_capacity(args.len());
+        for value in args {
+            remove.push(self.dom_validate_token(*value)?);
+        }
+        let mut tokens = self.dom_live_token_set(element)?;
+        tokens.retain(|token| !remove.iter().any(|removed| removed == token));
+        self.dom_update_token_set(element, &tokens)?;
+        Ok(Val::undef())
+    }
+
+    /// `DOMTokenList.toggle(token, force)`.
+    ///
+    /// Spec: WHATWG DOM §7.1. `force` is `boolean?`: an omitted or `undefined`
+    /// force toggles, `null` behaves as `false`, and a present token with `force
+    /// true` returns `true` without running the update steps.
+    pub(crate) fn dom_token_list_toggle(
+        &mut self,
+        this: Val<'gc>,
+        token: Val<'gc>,
+        force: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let token = self.dom_validate_token(token)?;
+        let force = if self.is_undefined(force) {
+            None
+        } else if self.is_null(force) {
+            Some(false)
+        } else {
+            Some(self.to_boolean(force)?)
+        };
+        let mut tokens = self.dom_live_token_set(element)?;
+        let position = tokens.iter().position(|existing| *existing == token);
+        match (position, force) {
+            (Some(index), None | Some(false)) => {
+                tokens.remove(index);
+                self.dom_update_token_set(element, &tokens)?;
+                Ok(Val::bool(false))
+            }
+            (Some(_), Some(true)) => Ok(Val::bool(true)),
+            (None, None | Some(true)) => {
+                tokens.push(token);
+                self.dom_update_token_set(element, &tokens)?;
+                Ok(Val::bool(true))
+            }
+            (None, Some(false)) => Ok(Val::bool(false)),
+        }
+    }
+
+    /// `DOMTokenList.replace(token, newToken)`.
+    ///
+    /// Spec: WHATWG DOM §7.1. Both tokens are validated before either whitespace
+    /// check so `replace(" ", "")` is a `SyntaxError`, matching the required
+    /// "either is the empty string" ordering.
+    pub(crate) fn dom_token_list_replace(
+        &mut self,
+        this: Val<'gc>,
+        token: Val<'gc>,
+        new_token: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let token = self.to_string(token)?;
+        let new_token = self.to_string(new_token)?;
+        if token.is_empty() || new_token.is_empty() {
+            return Err(self.dom_exception("SyntaxError", "The token provided must not be empty"));
+        }
+        if contains_ascii_whitespace(&token) || contains_ascii_whitespace(&new_token) {
+            return Err(self.dom_exception(
+                "InvalidCharacterError",
+                "The token provided contains ASCII whitespace, which is not valid in tokens",
+            ));
+        }
+        let mut tokens = self.dom_live_token_set(element)?;
+        // WHATWG DOM §7.1 step 3: a token that is not in the token set is a
+        // no-op, even when the replacement is present.
+        if !tokens.contains(&token) {
+            return Ok(Val::bool(false));
+        }
+        // WHATWG DOM §7.1 "replace within" (WHATWG Infra §5.2): the replacement
+        // takes the position of the first instance of *either* token, and every
+        // other instance of either token is dropped. So replacing `c` with `a`
+        // in "a b c" leaves "a b", not "a b a".
+        let Some(position) = tokens
+            .iter()
+            .position(|existing| *existing == token || *existing == new_token)
+        else {
+            return Ok(Val::bool(false));
+        };
+        let before = tokens[..position]
+            .iter()
+            .filter(|existing| **existing != token && **existing != new_token)
+            .count();
+        tokens.retain(|existing| *existing != token && *existing != new_token);
+        tokens.insert(before, new_token);
+        self.dom_update_token_set(element, &tokens)?;
+        Ok(Val::bool(true))
+    }
+
+    /// `DOMTokenList.forEach(callback, thisArg)` (WHATWG Web IDL §3.7.4).
+    pub(crate) fn dom_token_list_for_each(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("DOMTokenList.forEach callback is not callable"));
+        }
+        let tokens = self.dom_live_token_set(element)?;
+        for (index, token) in tokens.iter().enumerate() {
+            let value = self.new_string(token)?;
+            let index = Val::number(f64::from(u32::try_from(index).unwrap_or(u32::MAX)));
+            self.call_value(callback, this_arg, &[value, index, this], CallMode::Call)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// `DOMTokenList.prototype.values`/`keys`/`entries`/`@@iterator`.
+    ///
+    /// The interface is iterable, so the snapshot is an ordinary array and the
+    /// result is that array's own iterator method (WHATWG DOM §7.1, Web IDL
+    /// §3.7.5).
+    pub(crate) fn dom_token_list_iterator(
+        &mut self,
+        this: Val<'gc>,
+        method: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_token_list_element(this)?;
+        let tokens = self.dom_live_token_set(element)?;
+        let snapshot = self.new_array()?;
+        for (index, token) in tokens.iter().enumerate() {
+            let value = self.new_string(token)?;
+            self.set_str(snapshot, &index.to_string(), value, false)?;
+        }
+        let next = self.get_str(snapshot, method)?;
+        self.call_value(next, snapshot, &[], CallMode::Call)
+    }
+
+    /// `Document.implementation`, `[SameObject]` (WHATWG DOM §4.7).
+    pub(crate) fn dom_implementation(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_IMPLEMENTATION_ROOT)
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// The `DOMImplementation` brand check.
+    fn dom_implementation_cell(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_IMPLEMENTATION {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(())
+    }
+
+    /// `DOMImplementation.hasFeature(feature, version)`.
+    ///
+    /// Spec: WHATWG DOM §4.7 returns `true` unconditionally: the legacy
+    /// `hasFeature` result is always true, and both arguments are ignored.
+    pub(crate) fn dom_has_feature(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_implementation_cell(this)?;
+        Ok(Val::bool(true))
+    }
+
+    /// `DOMImplementation.createDocumentType(name, publicId = "", systemId = "")`.
+    pub(crate) fn dom_implementation_create_document_type(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+        public_id: Val<'gc>,
+        system_id: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_implementation_cell(this)?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let name = self.to_string(name)?;
+        let public_id = self.dom_optional_string(public_id)?;
+        let system_id = self.dom_optional_string(system_id)?;
+        let handle =
+            self.dom_host_call(|host| host.create_document_type(&name, &public_id, &system_id))?;
+        self.dom_wrap(handle)
+    }
+
+    /// `DOMImplementation.createDocument(...)` and `createHTMLDocument(...)`.
+    ///
+    /// Spec: WHATWG DOM §4.7. Both create a second `Document` with its own
+    /// browsing context, which this single-document realm cannot represent, so
+    /// they throw `NotSupportedError` instead of fabricating a document. Web IDL
+    /// still checks required arguments first, so `createDocument()` is a
+    /// `TypeError` and not a `NotSupportedError`.
+    pub(crate) fn dom_implementation_multi_document(
+        &mut self,
+        this: Val<'gc>,
+        method: &str,
+        required: usize,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_implementation_cell(this)?;
+        if arg_count < required {
+            return Err(self.type_error(&format!(
+                "{required} arguments required, but only {arg_count} present"
+            )));
+        }
+        Err(self.dom_exception(
+            "NotSupportedError",
+            &format!("{method} needs multi-document support, which this realm does not provide"),
+        ))
+    }
+
+    /// `Element.hasAttributes()` (WHATWG DOM §4.6).
+    pub(crate) fn dom_has_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let names = self.dom_host_call(|host| host.attribute_names(element))?;
+        Ok(Val::bool(!names.is_empty()))
+    }
+
+    /// The insertion point of an `insertAdjacent*` call.
+    ///
+    /// Spec: WHATWG DOM §4.6, "insert adjacent", and DOM Parsing
+    /// `insertAdjacentHTML`. The position is matched ASCII case-insensitively;
+    /// any other string is a `SyntaxError`. `None` means a `beforebegin`/
+    /// `afterend` call on a parentless node, whose answer is a no-op.
+    fn dom_insert_adjacent_target(
+        &mut self,
+        element: u64,
+        position: &str,
+    ) -> Result<Option<(u64, Option<u64>)>, Fail<'gc>> {
+        match position.to_ascii_lowercase().as_str() {
+            "beforebegin" => match self.dom_host_call(|host| host.parent(element))? {
+                Some(parent) => Ok(Some((parent, Some(element)))),
+                None => Ok(None),
+            },
+            "afterbegin" => {
+                let first = self.dom_host_call(|host| host.first_child(element))?;
+                Ok(Some((element, first)))
+            }
+            "beforeend" => Ok(Some((element, None))),
+            "afterend" => match self.dom_host_call(|host| host.parent(element))? {
+                Some(parent) => {
+                    let next = self.dom_host_call(|host| host.next_sibling(element))?;
+                    Ok(Some((parent, next)))
+                }
+                None => Ok(None),
+            },
+            _ => Err(self.dom_exception(
+                "SyntaxError",
+                "The value provided is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'",
+            )),
+        }
+    }
+
+    /// `Element.insertAdjacentElement(position, element)`.
+    pub(crate) fn dom_insert_adjacent_element(
+        &mut self,
+        this: Val<'gc>,
+        position: Val<'gc>,
+        element: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let anchor = self.dom_element_handle(this)?;
+        let position = self.to_string(position)?;
+        let inserted = self.dom_node_argument(element)?;
+        if self.dom_host_call(|host| host.node_type(inserted))? != NODE_TYPE_ELEMENT {
+            return Err(self.type_error("parameter is not of type 'Element'"));
+        }
+        let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
+            return Ok(Val::null());
+        };
+        self.dom_host_call(|host| host.insert_before(parent, inserted, reference))?;
+        self.dom_wrap(inserted)
+    }
+
+    /// `Element.insertAdjacentText(position, data)`.
+    pub(crate) fn dom_insert_adjacent_text(
+        &mut self,
+        this: Val<'gc>,
+        position: Val<'gc>,
+        data: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let anchor = self.dom_element_handle(this)?;
+        let position = self.to_string(position)?;
+        let data = self.to_string(data)?;
+        let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
+            return Ok(Val::undef());
+        };
+        let text = self.dom_host_call(|host| host.create_text(&data))?;
+        self.dom_host_call(|host| host.insert_before(parent, text, reference))?;
+        Ok(Val::undef())
+    }
+
+    /// `Element.insertAdjacentHTML(position, text)`.
+    ///
+    /// Spec: DOM Parsing and Serialization, `insertAdjacentHTML`. The markup is
+    /// parsed in the context element's tag and namespace through the same
+    /// `innerHTML` fragment parser, then the parsed children are moved into a
+    /// fragment and inserted adjacent. HTML elements parse exactly; a scratch
+    /// element is created through `create_element`, so a foreign-namespace or
+    /// foreign-tag context approximates the parser context.
+    pub(crate) fn dom_insert_adjacent_html(
+        &mut self,
+        this: Val<'gc>,
+        position: Val<'gc>,
+        text: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let anchor = self.dom_element_handle(this)?;
+        let position = self.to_string(position)?;
+        let html = self.to_string(text)?;
+        let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
+            return Ok(Val::undef());
+        };
+        if self.dom_host_call(|host| host.node_type(parent))? == NODE_TYPE_DOCUMENT {
+            return Err(self.dom_exception(
+                "NoModificationAllowedError",
+                "The insertion point is a document",
+            ));
+        }
+        let context = if parent == anchor
+            || self.dom_host_call(|host| host.node_type(parent))? != NODE_TYPE_ELEMENT
+        {
+            anchor
+        } else {
+            parent
+        };
+        let context_name = self.dom_host_call(|host| host.local_name(context))?;
+        let scratch = self.dom_host_call(|host| host.create_element(&context_name))?;
+        self.dom_host_call(|host| host.set_inner_html(scratch, &html))?;
+        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+        for child in self.dom_host_call(|host| host.child_nodes(scratch))? {
+            self.dom_host_call(|host| host.append_child(fragment, child))?;
+        }
+        self.dom_host_call(|host| host.insert_before(parent, fragment, reference))?;
+        Ok(Val::undef())
     }
 
     pub(crate) fn dom_host_call<T>(

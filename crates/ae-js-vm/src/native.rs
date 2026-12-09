@@ -13,6 +13,7 @@ use crate::cell::{
     KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
+use crate::exec::web_url::UrlPart;
 use crate::exec::{CallMode, CombinatorKind, DomConstructor, Fail, Hint, Interp, PKey, Val, host};
 use crate::value;
 
@@ -686,6 +687,88 @@ pub(crate) const N_DOM_TREE_WALKER_NEXT_SIBLING: u32 = 2010;
 pub(crate) const N_DOM_TREE_WALKER_PREVIOUS_NODE: u32 = 2011;
 /// `TreeWalker.nextNode()`.
 pub(crate) const N_DOM_TREE_WALKER_NEXT_NODE: u32 = 2012;
+/// `URL` constructor (WHATWG URL §6.1.1).
+pub(crate) const N_URL: u32 = 2200;
+/// `URL.canParse`.
+pub(crate) const N_URL_CAN_PARSE: u32 = 2201;
+/// `URL.parse`.
+pub(crate) const N_URL_PARSE: u32 = 2202;
+/// `URL.prototype.toString`.
+pub(crate) const N_URL_TO_STRING: u32 = 2203;
+/// `URL.prototype.toJSON`.
+pub(crate) const N_URL_TO_JSON: u32 = 2204;
+/// `get URL.prototype.href`.
+pub(crate) const N_URL_HREF: u32 = 2205;
+/// `set URL.prototype.href`.
+pub(crate) const N_URL_HREF_SET: u32 = 2206;
+/// `get URL.prototype.origin`.
+pub(crate) const N_URL_ORIGIN: u32 = 2207;
+/// `get URL.prototype.protocol`.
+pub(crate) const N_URL_PROTOCOL: u32 = 2208;
+/// `set URL.prototype.protocol`.
+pub(crate) const N_URL_PROTOCOL_SET: u32 = 2209;
+/// `get URL.prototype.username`.
+pub(crate) const N_URL_USERNAME: u32 = 2210;
+/// `set URL.prototype.username`.
+pub(crate) const N_URL_USERNAME_SET: u32 = 2211;
+/// `get URL.prototype.password`.
+pub(crate) const N_URL_PASSWORD: u32 = 2212;
+/// `set URL.prototype.password`.
+pub(crate) const N_URL_PASSWORD_SET: u32 = 2213;
+/// `get URL.prototype.host`.
+pub(crate) const N_URL_HOST: u32 = 2214;
+/// `set URL.prototype.host`.
+pub(crate) const N_URL_HOST_SET: u32 = 2215;
+/// `get URL.prototype.hostname`.
+pub(crate) const N_URL_HOSTNAME: u32 = 2216;
+/// `set URL.prototype.hostname`.
+pub(crate) const N_URL_HOSTNAME_SET: u32 = 2217;
+/// `get URL.prototype.port`.
+pub(crate) const N_URL_PORT: u32 = 2218;
+/// `set URL.prototype.port`.
+pub(crate) const N_URL_PORT_SET: u32 = 2219;
+/// `get URL.prototype.pathname`.
+pub(crate) const N_URL_PATHNAME: u32 = 2220;
+/// `set URL.prototype.pathname`.
+pub(crate) const N_URL_PATHNAME_SET: u32 = 2221;
+/// `get URL.prototype.search`.
+pub(crate) const N_URL_SEARCH: u32 = 2222;
+/// `set URL.prototype.search`.
+pub(crate) const N_URL_SEARCH_SET: u32 = 2223;
+/// `get URL.prototype.searchParams`.
+pub(crate) const N_URL_SEARCH_PARAMS: u32 = 2224;
+/// `get URL.prototype.hash`.
+pub(crate) const N_URL_HASH: u32 = 2225;
+/// `set URL.prototype.hash`.
+pub(crate) const N_URL_HASH_SET: u32 = 2226;
+/// `URLSearchParams` constructor (WHATWG URL §6.2.1).
+pub(crate) const N_URL_SEARCH_PARAMS_CTOR: u32 = 2227;
+/// `URLSearchParams.prototype.append`.
+pub(crate) const N_URL_PARAMS_APPEND: u32 = 2228;
+/// `URLSearchParams.prototype.delete`.
+pub(crate) const N_URL_PARAMS_DELETE: u32 = 2229;
+/// `URLSearchParams.prototype.get`.
+pub(crate) const N_URL_PARAMS_GET: u32 = 2230;
+/// `URLSearchParams.prototype.getAll`.
+pub(crate) const N_URL_PARAMS_GET_ALL: u32 = 2231;
+/// `URLSearchParams.prototype.has`.
+pub(crate) const N_URL_PARAMS_HAS: u32 = 2232;
+/// `URLSearchParams.prototype.set`.
+pub(crate) const N_URL_PARAMS_SET: u32 = 2233;
+/// `URLSearchParams.prototype.sort`.
+pub(crate) const N_URL_PARAMS_SORT: u32 = 2234;
+/// `URLSearchParams.prototype.toString`.
+pub(crate) const N_URL_PARAMS_TO_STRING: u32 = 2235;
+/// `URLSearchParams.prototype.forEach`.
+pub(crate) const N_URL_PARAMS_FOR_EACH: u32 = 2236;
+/// `URLSearchParams.prototype.keys`.
+pub(crate) const N_URL_PARAMS_KEYS: u32 = 2237;
+/// `URLSearchParams.prototype.values`.
+pub(crate) const N_URL_PARAMS_VALUES: u32 = 2238;
+/// `URLSearchParams.prototype.entries` and `@@iterator`.
+pub(crate) const N_URL_PARAMS_ENTRIES: u32 = 2239;
+/// `get URLSearchParams.prototype.size`.
+pub(crate) const N_URL_PARAMS_SIZE: u32 = 2240;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -828,6 +911,13 @@ pub(crate) const N_AGEN_DELEGATE_YIELD_REJECT: u32 = 541;
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
 /// Hidden root of the realm's single session-storage object.
 pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
+
+/// Hidden root of `URL.prototype` (WHATWG URL §6.1).
+pub(crate) const URL_PROTO_ROOT: &str = "web.url.proto";
+/// Hidden root of `URLSearchParams.prototype` (WHATWG URL §6.2).
+pub(crate) const URL_SEARCH_PARAMS_PROTO_ROOT: &str = "web.url.searchParams.proto";
+/// Hidden root of the embedder base URL string; empty when the realm has none.
+pub(crate) const URL_BASE_ROOT: &str = "web.url.base";
 
 /// Hidden root of the realm's `document` wrapper.
 pub(crate) const DOM_DOCUMENT_ROOT: &str = "web.dom.document";
@@ -1274,6 +1364,9 @@ pub(crate) struct Boot {
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 12],
     pub symbol_keys: Root<JsCell>,
+    pub url_proto: Root<JsCell>,
+    pub url_search_params_proto: Root<JsCell>,
+    pub url_base: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -3709,6 +3802,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
 
     let lexical = blank(scope, KIND_ENV)?;
 
+    // `URL` and `URLSearchParams` are installable-independent platform objects
+    // (WHATWG URL §6.1–§6.2): no host is consulted, so every realm gets them.
+    let installed_url = install_web_url(scope, global, object_proto, string_proto, function_proto)?;
+
     // Realm capture for the constructor inventory: every function installed
     // as a global property is a constructable or callable builtin of this
     // realm, so its cell carries the realm-global for GetFunctionRealm-driven
@@ -3864,6 +3961,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
+        url_proto: installed_url.url_proto,
+        url_search_params_proto: installed_url.search_params_proto,
+        url_base: installed_url.base,
     };
     // A realm's canonical intrinsic table: `$262.createRealm` eval and every
     // realm-relative intrinsic lookup (GetFunctionRealm twins) read the same
@@ -4785,6 +4885,48 @@ pub(crate) fn call<'gc>(
         N_AGEN_THROW_CLOSE_REJECT => vm.agen_throw_close_continue(callee, arg(0), true),
         N_AGEN_DELEGATE_YIELD_REJECT => vm.agen_delegate_yield_reject(callee, arg(0)),
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
+        N_URL => vm.url_constructor(arg(0), arg(1), args.len(), construct, new_target),
+        N_URL_CAN_PARSE => vm.url_can_parse(arg(0), arg(1), args.len()),
+        N_URL_PARSE => vm.url_parse_static(arg(0), arg(1), args.len()),
+        N_URL_TO_STRING | N_URL_TO_JSON => vm.url_to_string(this),
+        N_URL_HREF => vm.url_getter(this, UrlPart::Href),
+        N_URL_HREF_SET => vm.url_setter(this, UrlPart::Href, arg(0)),
+        N_URL_ORIGIN => vm.url_getter(this, UrlPart::Origin),
+        N_URL_PROTOCOL => vm.url_getter(this, UrlPart::Protocol),
+        N_URL_PROTOCOL_SET => vm.url_setter(this, UrlPart::Protocol, arg(0)),
+        N_URL_USERNAME => vm.url_getter(this, UrlPart::Username),
+        N_URL_USERNAME_SET => vm.url_setter(this, UrlPart::Username, arg(0)),
+        N_URL_PASSWORD => vm.url_getter(this, UrlPart::Password),
+        N_URL_PASSWORD_SET => vm.url_setter(this, UrlPart::Password, arg(0)),
+        N_URL_HOST => vm.url_getter(this, UrlPart::Host),
+        N_URL_HOST_SET => vm.url_setter(this, UrlPart::Host, arg(0)),
+        N_URL_HOSTNAME => vm.url_getter(this, UrlPart::Hostname),
+        N_URL_HOSTNAME_SET => vm.url_setter(this, UrlPart::Hostname, arg(0)),
+        N_URL_PORT => vm.url_getter(this, UrlPart::Port),
+        N_URL_PORT_SET => vm.url_setter(this, UrlPart::Port, arg(0)),
+        N_URL_PATHNAME => vm.url_getter(this, UrlPart::Pathname),
+        N_URL_PATHNAME_SET => vm.url_setter(this, UrlPart::Pathname, arg(0)),
+        N_URL_SEARCH => vm.url_getter(this, UrlPart::Search),
+        N_URL_SEARCH_SET => vm.url_setter(this, UrlPart::Search, arg(0)),
+        N_URL_SEARCH_PARAMS => vm.url_getter(this, UrlPart::SearchParams),
+        N_URL_HASH => vm.url_getter(this, UrlPart::Hash),
+        N_URL_HASH_SET => vm.url_setter(this, UrlPart::Hash, arg(0)),
+        N_URL_SEARCH_PARAMS_CTOR => {
+            vm.url_search_params_constructor(arg(0), args.len(), construct, new_target)
+        }
+        N_URL_PARAMS_APPEND => vm.params_append(this, arg(0), arg(1)),
+        N_URL_PARAMS_DELETE => vm.params_delete(this, arg(0), arg(1), args.len()),
+        N_URL_PARAMS_GET => vm.params_get(this, arg(0)),
+        N_URL_PARAMS_GET_ALL => vm.params_get_all(this, arg(0)),
+        N_URL_PARAMS_HAS => vm.params_has(this, arg(0), arg(1), args.len()),
+        N_URL_PARAMS_SET => vm.params_set(this, arg(0), arg(1)),
+        N_URL_PARAMS_SORT => vm.params_sort(this),
+        N_URL_PARAMS_TO_STRING => vm.params_to_string(this),
+        N_URL_PARAMS_FOR_EACH => vm.params_for_each(this, arg(0), arg(1)),
+        N_URL_PARAMS_KEYS => vm.params_iterator(this, 1),
+        N_URL_PARAMS_VALUES => vm.params_iterator(this, 0),
+        N_URL_PARAMS_ENTRIES => vm.params_iterator(this, 2),
+        N_URL_PARAMS_SIZE => vm.params_size(this),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
@@ -11691,6 +11833,210 @@ fn def_brand<'gc>(
         false,
         true,
     )
+}
+
+/// Installed URL platform object roots.
+pub(crate) struct InstalledWebUrl {
+    pub url_proto: Root<JsCell>,
+    pub search_params_proto: Root<JsCell>,
+    pub base: Root<JsCell>,
+}
+
+/// Installs `URL`, `URLSearchParams`, and the embedder base URL slot.
+///
+/// Spec: WHATWG URL §6.1–§6.2. Both constructors are ordinary constructible
+/// functions with Web IDL attribute accessors on their prototypes; the base
+/// URL is a hidden string cell the embedder fills through `Realm::set_url_base`
+/// so relative inputs resolve without any host object.
+pub(crate) fn install_web_url<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<InstalledWebUrl, GcError> {
+    let url_proto = ordinary(scope)?;
+    set_proto(scope, url_proto, object_proto)?;
+    let url_ctor = ctor(scope, "URL", 1, N_URL, function_proto, url_proto)?;
+    for (name, id) in [("canParse", N_URL_CAN_PARSE), ("parse", N_URL_PARSE)] {
+        let func = make_fn(scope, name, 1, id, function_proto, false)?;
+        def_gc(scope, url_ctor, name, func, true, false, true)?;
+    }
+    install(
+        scope,
+        url_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "toString",
+                id: N_URL_TO_STRING,
+                length: 0,
+            },
+            Method {
+                name: "toJSON",
+                id: N_URL_TO_JSON,
+                length: 0,
+            },
+        ],
+    )?;
+    let url_attributes: [(&str, u32, Option<u32>); 12] = [
+        ("href", N_URL_HREF, Some(N_URL_HREF_SET)),
+        ("origin", N_URL_ORIGIN, None),
+        ("protocol", N_URL_PROTOCOL, Some(N_URL_PROTOCOL_SET)),
+        ("username", N_URL_USERNAME, Some(N_URL_USERNAME_SET)),
+        ("password", N_URL_PASSWORD, Some(N_URL_PASSWORD_SET)),
+        ("host", N_URL_HOST, Some(N_URL_HOST_SET)),
+        ("hostname", N_URL_HOSTNAME, Some(N_URL_HOSTNAME_SET)),
+        ("port", N_URL_PORT, Some(N_URL_PORT_SET)),
+        ("pathname", N_URL_PATHNAME, Some(N_URL_PATHNAME_SET)),
+        ("search", N_URL_SEARCH, Some(N_URL_SEARCH_SET)),
+        ("searchParams", N_URL_SEARCH_PARAMS, None),
+        ("hash", N_URL_HASH, Some(N_URL_HASH_SET)),
+    ];
+    for (name, get_id, set_id) in url_attributes {
+        let getter = make_fn(
+            scope,
+            &format!("get {name}"),
+            0,
+            get_id,
+            function_proto,
+            false,
+        )?;
+        let setter = match set_id {
+            Some(id) => Some(make_fn(
+                scope,
+                &format!("set {name}"),
+                1,
+                id,
+                function_proto,
+                false,
+            )?),
+            None => None,
+        };
+        def_accessor_pair(scope, url_proto, name, Some(getter), setter)?;
+    }
+    def_brand(scope, url_proto, string_proto, "URL")?;
+    def_gc(scope, global, "URL", url_ctor, true, false, true)?;
+
+    let search_params_proto = ordinary(scope)?;
+    set_proto(scope, search_params_proto, object_proto)?;
+    let search_params_ctor = ctor(
+        scope,
+        "URLSearchParams",
+        0,
+        N_URL_SEARCH_PARAMS_CTOR,
+        function_proto,
+        search_params_proto,
+    )?;
+    install(
+        scope,
+        search_params_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "append",
+                id: N_URL_PARAMS_APPEND,
+                length: 2,
+            },
+            Method {
+                name: "delete",
+                id: N_URL_PARAMS_DELETE,
+                length: 1,
+            },
+            Method {
+                name: "get",
+                id: N_URL_PARAMS_GET,
+                length: 1,
+            },
+            Method {
+                name: "getAll",
+                id: N_URL_PARAMS_GET_ALL,
+                length: 1,
+            },
+            Method {
+                name: "has",
+                id: N_URL_PARAMS_HAS,
+                length: 1,
+            },
+            Method {
+                name: "set",
+                id: N_URL_PARAMS_SET,
+                length: 2,
+            },
+            Method {
+                name: "sort",
+                id: N_URL_PARAMS_SORT,
+                length: 0,
+            },
+            Method {
+                name: "toString",
+                id: N_URL_PARAMS_TO_STRING,
+                length: 0,
+            },
+            Method {
+                name: "forEach",
+                id: N_URL_PARAMS_FOR_EACH,
+                length: 1,
+            },
+            Method {
+                name: "keys",
+                id: N_URL_PARAMS_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "values",
+                id: N_URL_PARAMS_VALUES,
+                length: 0,
+            },
+        ],
+    )?;
+    let entries = make_fn(
+        scope,
+        "entries",
+        0,
+        N_URL_PARAMS_ENTRIES,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        search_params_proto,
+        "entries",
+        entries,
+        true,
+        false,
+        true,
+    )?;
+    def_sym(scope, search_params_proto, SYM_ITERATOR, entries)?;
+    def_accessor(
+        scope,
+        search_params_proto,
+        "size",
+        N_URL_PARAMS_SIZE,
+        function_proto,
+    )?;
+    def_brand(scope, search_params_proto, string_proto, "URLSearchParams")?;
+    def_gc(
+        scope,
+        global,
+        "URLSearchParams",
+        search_params_ctor,
+        true,
+        false,
+        true,
+    )?;
+
+    let base = blank(scope, KIND_STRING)?;
+    set_proto(scope, base, string_proto)?;
+    Ok(InstalledWebUrl {
+        url_proto: scope.root(url_proto)?,
+        search_params_proto: scope.root(search_params_proto)?,
+        base: scope.root(base)?,
+    })
 }
 
 /// Installed Web Storage object roots.

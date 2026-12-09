@@ -175,6 +175,7 @@ dependencies = [
  "ae-js-bytecode",
  "ae-js-syntax",
  "ae-regex",
+ "ae-url",
  "fixed_decimal",
  "icu_calendar",
  "icu_casemap",

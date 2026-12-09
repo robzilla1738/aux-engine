@@ -180,6 +180,15 @@ pub(crate) const KIND_DOM_STATIC_RANGE: u8 = 48;
 /// filter callback (a `null` slot when the filter is null), and `iter_done` is
 /// the spec's `is active` guard against a reentrant filter call.
 pub(crate) const KIND_DOM_TREE_WALKER: u8 = 60;
+/// `URL` platform object (WHATWG URL §6.1). `text` is the serialized URL, which
+/// is the only internal state the object needs; `target` roots the lazily
+/// created `URLSearchParams` returned by the `searchParams` getter.
+pub(crate) const KIND_URL: u8 = 61;
+/// `URLSearchParams` platform object (WHATWG URL §6.2). `text` is the
+/// `application/x-www-form-urlencoded` serialization of the entry list, and
+/// `target` is the associated `URL` object when the pair came from
+/// `URL.searchParams`, so mutations write back into the URL's query.
+pub(crate) const KIND_URL_SEARCH_PARAMS: u8 = 62;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

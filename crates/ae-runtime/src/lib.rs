@@ -261,6 +261,19 @@ impl WindowProxy {
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.realm.set_instruction_fuel(fuel);
     }
+
+    /// Sets the document base URL relative `new URL(input)` / `URL.parse`
+    /// calls resolve against (WHATWG URL §6.1.1).
+    ///
+    /// The runtime has no navigation layer yet, so the embedder supplies the
+    /// base explicitly; an empty string clears it.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when `base` is not an absolute URL or
+    /// the realm cannot store it.
+    pub fn set_url_base(&mut self, base: &str) -> Result<(), RuntimeError> {
+        self.realm.set_url_base(base).map_err(RuntimeError::Realm)
+    }
 }
 
 struct RuntimeStorageHost {
@@ -894,6 +907,33 @@ mod tests {
         assert_eq!(event.key, Some(units("event-key")));
         assert_eq!(event.new_value, Some(units("event-value")));
         assert!(matches!(target_loop.run_one(), Turn::Checkpoint));
+        Ok(())
+    }
+
+    #[test]
+    fn url_base_feeds_relative_url_resolution() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        let window = event_loop.window();
+        assert_eq!(window.eval("typeof URL")?.value, "function");
+        assert_eq!(window.eval("URL.canParse('/relative')")?.value, "false");
+        window.set_url_base("https://example.com/dir/page?q=1")?;
+        assert_eq!(
+            window.eval("new URL('child').href")?.value,
+            "https://example.com/dir/child"
+        );
+        assert_eq!(
+            window.eval("new URL('/root').origin")?.value,
+            "https://example.com"
+        );
+        assert_eq!(
+            window
+                .eval("new URLSearchParams(new URL('?a=1').search).get('a')")?
+                .value,
+            "1"
+        );
+        window.set_url_base("")?;
+        assert_eq!(window.eval("URL.canParse('/relative')")?.value, "false");
+        assert!(window.set_url_base("::::").is_err());
         Ok(())
     }
 

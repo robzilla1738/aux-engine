@@ -7488,3 +7488,538 @@ fn math_script_arity_is_explicit() -> Result<(), String> {
         "script-arity",
     )
 }
+
+fn span_styles(
+    pairs: &[(&str, &str)],
+    colspan: Option<&str>,
+    rowspan: Option<&str>,
+) -> ComputedStyle {
+    let mut style = styles(pairs);
+    if let Some(value) = colspan {
+        style.custom_properties.insert(
+            "--ae-table-colspan".to_owned(),
+            parse_component_values_str(value),
+        );
+    }
+    if let Some(value) = rowspan {
+        style.custom_properties.insert(
+            "--ae-table-rowspan".to_owned(),
+            parse_component_values_str(value),
+        );
+    }
+    style
+}
+
+#[test]
+fn fixed_table_divides_a_spanning_cell_width_over_its_columns() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "150px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let spanning = span_styles(
+        &[
+            ("display", "table-cell"),
+            ("width", "100px"),
+            ("height", "20px"),
+        ],
+        Some("2"),
+        None,
+    );
+    let plain = styles(&[
+        ("display", "table-cell"),
+        ("width", "50px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(&spanning, Vec::new())),
+                Node::Element(element(&plain, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(150.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 150.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 20.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("spanning x", cells[0].rect.x, 0.0)?;
+    near("spanning width", cells[0].rect.width, 100.0)?;
+    near("plain x", cells[1].rect.x, 100.0)?;
+    near("plain width", cells[1].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_layout_with_auto_width_uses_every_row() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 80.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 3 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("second row first x", cells[1].rect.x, 0.0)?;
+    near("second row second x", cells[2].rect.x, 40.0)?;
+    near("second row y", cells[2].rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_table_shares_a_spanning_cell_width_between_its_columns() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let row = styles(&[("display", "table-row")]);
+    let spanning = span_styles(
+        &[
+            ("display", "table-cell"),
+            ("width", "100px"),
+            ("height", "20px"),
+        ],
+        Some("2"),
+        None,
+    );
+    let narrow = styles(&[
+        ("display", "table-cell"),
+        ("width", "20px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(&spanning, Vec::new())),
+                Node::Element(element(&narrow, Vec::new())),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 120.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("spanning x", cells[0].rect.x, 0.0)?;
+    near("spanning width", cells[0].rect.width, 100.0)?;
+    near("narrow x", cells[1].rect.x, 100.0)?;
+    near("narrow width", cells[1].rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn auto_table_spreads_a_spanning_cell_min_content() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-spacing", "0px")]);
+    let row = styles(&[("display", "table-row")]);
+    let spanning = span_styles(&[("display", "table-cell")], Some("2"), None);
+    let inner = styles(&[("display", "block"), ("width", "60px"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![Node::Element(element(
+                &spanning,
+                vec![Node::Element(element(&inner, Vec::new()))],
+            ))],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 60.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 10.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell width", cells[0].rect.width, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn colspan_covers_the_columns_plus_one_gutter() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "220px"),
+        ("border-spacing", "10px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let spanning = span_styles(
+        &[
+            ("display", "table-cell"),
+            ("width", "100px"),
+            ("height", "20px"),
+        ],
+        Some("2"),
+        None,
+    );
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![Node::Element(element(&spanning, Vec::new()))],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(220.0))
+        .map_err(|err| err.to_string())?;
+    near("table width", laid.fragment_tree.root.rect.width, 220.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell x", cells[0].rect.x, 10.0)?;
+    near("cell width", cells[0].rect.width, 200.0)?;
+    near("cell height", cells[0].rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn rowspan_cell_height_spreads_over_its_rows() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let tall = span_styles(
+        &[("display", "table-cell"), ("height", "60px")],
+        None,
+        Some("2"),
+    );
+    let short = styles(&[("display", "table-cell"), ("height", "20px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&tall, Vec::new())),
+                    Node::Element(element(&short, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&short, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 60.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 3 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("tall height", cells[0].rect.height, 60.0)?;
+    near("tall width", cells[0].rect.width, 50.0)?;
+    near("first short y", cells[1].rect.y, 0.0)?;
+    near("second short x", cells[2].rect.x, 50.0)?;
+    near("second short y", cells[2].rect.y, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn rowspan_zero_spans_the_rest_of_the_row_group() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let group = styles(&[("display", "table-row-group")]);
+    let row = styles(&[("display", "table-row")]);
+    let tall = span_styles(
+        &[("display", "table-cell"), ("height", "60px")],
+        None,
+        Some("0"),
+    );
+    let short = styles(&[("display", "table-cell"), ("height", "10px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &group,
+            vec![
+                Node::Element(element(
+                    &row,
+                    vec![
+                        Node::Element(element(&tall, Vec::new())),
+                        Node::Element(element(&short, Vec::new())),
+                    ],
+                )),
+                Node::Element(element(
+                    &row,
+                    vec![Node::Element(element(&short, Vec::new()))],
+                )),
+                Node::Element(element(
+                    &row,
+                    vec![Node::Element(element(&short, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 60.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 4 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("tall height", cells[0].rect.height, 60.0)?;
+    near("second row y", cells[2].rect.y, 20.0)?;
+    near("third row y", cells[3].rect.y, 40.0)?;
+    near("second column x", cells[2].rect.x, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn rowspan_skips_the_occupied_slot_in_the_next_row() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "80px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let tall = span_styles(
+        &[
+            ("display", "table-cell"),
+            ("width", "40px"),
+            ("height", "20px"),
+        ],
+        None,
+        Some("2"),
+    );
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&tall, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 3 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("tall height", cells[0].rect.height, 40.0)?;
+    near("second row x", cells[2].rect.x, 40.0)?;
+    near("second row y", cells[2].rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn table_border_spacing_uses_both_axes() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "95px"),
+        ("border-spacing", "5px 3px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&cell, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(95.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 49.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 4 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("first x", cells[0].rect.x, 5.0)?;
+    near("first y", cells[0].rect.y, 3.0)?;
+    near("second x", cells[1].rect.x, 50.0)?;
+    near("second row y", cells[2].rect.y, 26.0)?;
+    near("fourth x", cells[3].rect.x, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn bottom_caption_follows_the_grid_without_border_spacing() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("width", "100px"),
+        ("border-spacing", "0px 10px"),
+    ]);
+    let caption = styles(&[
+        ("display", "table-caption"),
+        ("caption-side", "bottom"),
+        ("height", "15px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+            Node::Element(element(&caption, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 55.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell y", cells[0].rect.y, 10.0)?;
+    let caption_box = find_box(&laid.fragment_tree.root, 100.0, 15.0)?;
+    near("caption y", caption_box.rect.y, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn multiple_top_captions_stack_above_the_grid() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let first = styles(&[("display", "table-caption"), ("height", "10px")]);
+    let second = styles(&[("display", "table-caption"), ("height", "12px")]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&first, Vec::new())),
+            Node::Element(element(&second, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 42.0)?;
+    let one = find_box(&laid.fragment_tree.root, 100.0, 10.0)?;
+    near("first caption y", one.rect.y, 0.0)?;
+    let two = find_box(&laid.fragment_tree.root, 100.0, 12.0)?;
+    near("second caption y", two.rect.y, 10.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    near("cell y", cells[0].rect.y, 22.0)?;
+    Ok(())
+}
+
+#[test]
+fn colspan_and_rowspan_compose_in_one_grid() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "90px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let corner = span_styles(
+        &[
+            ("display", "table-cell"),
+            ("width", "60px"),
+            ("height", "40px"),
+        ],
+        Some("2"),
+        Some("2"),
+    );
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "30px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(&corner, Vec::new())),
+                    Node::Element(element(&cell, Vec::new())),
+                ],
+            )),
+            Node::Element(element(
+                &row,
+                vec![Node::Element(element(&cell, Vec::new()))],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(90.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
+    if cells.len() != 3 {
+        return Err(format!("{} cells", cells.len()));
+    }
+    near("corner width", cells[0].rect.width, 60.0)?;
+    near("corner height", cells[0].rect.height, 40.0)?;
+    near("second column x", cells[1].rect.x, 60.0)?;
+    near("second row y", cells[2].rect.y, 20.0)?;
+    near("third column x", cells[2].rect.x, 60.0)?;
+    Ok(())
+}

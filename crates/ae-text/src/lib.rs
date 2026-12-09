@@ -29,7 +29,9 @@ pub use face::{Face, FontQuery, FontSet, GenericFamily, Variation, builtin_face}
 pub use linebreak::{
     BreakPoint, LineBreakRule, WordBreak, WrapOptions, line_break_opportunities, line_breaks,
 };
-pub use shape::{Cluster, ShapedGlyph, ShapedText, shape_text};
+pub use shape::{
+    Cluster, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, shape_text, shape_text_with,
+};
 
 /// Horizontal text metrics for one face at one used font size.
 ///

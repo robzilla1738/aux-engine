@@ -1013,6 +1013,7 @@ mod setter_conformance_tests {
     }
 }
 
+#[cfg(test)]
 mod whatwg_parser_edge_tests {
     //! WHATWG URL parser edge cases transcribed from the WPT `url` corpus pinned
     //! in `corpus-pins.toml` (`url/resources/urltestdata.json`, revision

@@ -168,7 +168,10 @@ pub use error::{Error, Trap};
 pub use exec::{
     ImportValue, Instance, MemoryCoreHandle, SharedGlobal, SharedMemory, SharedTable, Store, Value,
 };
-pub use gc::{Engine, StructInit, StructRef};
+pub use gc::{
+    CanonicalType, Engine, I31Ref, StructInit, StructRef, array_subtype, canonical_type,
+    struct_subtype,
+};
 pub use module::{Export, ExportKind, Import, ImportKind, Module};
 pub use threads::{AtomicAccess, AtomicInstruction, AtomicMemory, RmwOp, SharedMemoryType};
 pub use types::{AbstractHeap, FuncType, GlobalType, HeapType, MemType, RefType, ValType};

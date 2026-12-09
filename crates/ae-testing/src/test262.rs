@@ -118,6 +118,26 @@ impl Test262Tier {
     }
 }
 
+/// Tier 1 baseline-JIT publication state reported alongside a parity cell.
+///
+/// A Tier 1 cell is real evidence only when `ae-jit` emitted a baseline leaf for
+/// the whole entry script ([`Test262BaselineState::Emitted`]). A deoptimized or
+/// unattemptable case stays unavailable in the matrix and never counts as a pass,
+/// so the Tier 1 pass count can never be inflated by interpreter results.
+/// Spec: SPEC.md §14 (forced four-tier execution) and §24 (Test262 gates).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Test262BaselineState {
+    /// The adapter did not report a baseline attempt for this cell.
+    #[default]
+    Unreported,
+    /// Tier 1 emitted a baseline leaf and executed it.
+    Emitted,
+    /// Tier 1 parsed and compiled the case but declined to publish a leaf.
+    Deoptimized,
+    /// Tier 1 could not attempt the case (module, async, parse, host capability).
+    Unavailable,
+}
+
 /// Canonical JavaScript completion classification supplied by an engine adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsCompletion {
@@ -176,6 +196,27 @@ pub trait Test262Executor {
         tier: Test262Tier,
         case: &Test262Case,
     ) -> Result<JsCompletion, Test262ExecutionError>;
+
+    /// Executes `case` and reports the Tier 1 baseline publication state.
+    ///
+    /// The default forwards to [`Test262Executor::execute`] and reports
+    /// [`Test262BaselineState::Unreported`], so adapters that cannot distinguish
+    /// emitted leaves from interpreter execution keep their existing behaviour.
+    fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+        Test262TierRun {
+            baseline: Test262BaselineState::Unreported,
+            outcome: self.execute(tier, case),
+        }
+    }
+}
+
+/// Detailed per-tier execution result consumed by the parity matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262TierRun {
+    /// Tier 1 baseline publication state, when the adapter can report one.
+    pub baseline: Test262BaselineState,
+    /// Completed JavaScript outcome, or an explicit harness error.
+    pub outcome: Result<JsCompletion, Test262ExecutionError>,
 }
 
 /// Per-tier matrix cell.
@@ -185,6 +226,8 @@ pub struct Test262TierCell {
     pub outcome: Result<JsCompletion, String>,
     /// Whether the completed outcome satisfies the Test262 metadata expectation.
     pub expectation_passed: bool,
+    /// Tier 1 baseline publication state reported by the adapter.
+    pub baseline: Test262BaselineState,
 }
 
 /// Row for one Test262 case across all four tiers.
@@ -207,6 +250,12 @@ pub struct Test262TierSummary {
     pub total: u64,
     /// Infrastructure failures in this tier.
     pub harness_errors: u64,
+    /// Tier 1 cells whose baseline emitted and executed a leaf.
+    pub emitted: u64,
+    /// Tier 1 cells the baseline declined to publish.
+    pub deoptimized: u64,
+    /// Tier 1 cells the baseline could not attempt.
+    pub unavailable: u64,
 }
 
 /// Complete four-tier parity matrix.
@@ -487,6 +536,7 @@ fn harness_error_case_matrix(test_id: String, message: &str) -> Test262CaseMatri
                 Test262TierCell {
                     outcome: Err(message.to_owned()),
                     expectation_passed: false,
+                    baseline: Test262BaselineState::Unreported,
                 },
             )
         })
@@ -502,18 +552,27 @@ fn execute_case_matrix(case: &Test262Case, executor: &dyn Test262Executor) -> Te
     let mut cells = BTreeMap::new();
     let mut completions = Vec::new();
     for tier in Test262Tier::ALL {
-        let outcome = executor.execute(tier, case).map_err(|err| err.message);
-        let expectation_passed = outcome
-            .as_ref()
-            .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
-        if let Ok(completion) = &outcome {
+        let run = executor.execute_detailed(tier, case);
+        // A deoptimized or unattemptable Tier 1 cell is unavailable, never a
+        // pass, even when the adapter produced a completion some other way.
+        let baseline_counts = matches!(
+            run.baseline,
+            Test262BaselineState::Unreported | Test262BaselineState::Emitted
+        );
+        let expectation_passed = baseline_counts
+            && run
+                .outcome
+                .as_ref()
+                .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
+        if let Ok(completion) = &run.outcome {
             completions.push(completion.clone());
         }
         cells.insert(
             tier,
             Test262TierCell {
-                outcome,
+                outcome: run.outcome.map_err(|err| err.message),
                 expectation_passed,
+                baseline: run.baseline,
             },
         );
     }
@@ -540,6 +599,9 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
                 passed: 0,
                 total: 0,
                 harness_errors: 0,
+                emitted: 0,
+                deoptimized: 0,
+                unavailable: 0,
             });
             summary.total += 1;
             if cell.expectation_passed {
@@ -547,6 +609,12 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
             }
             if cell.outcome.is_err() {
                 summary.harness_errors += 1;
+            }
+            match cell.baseline {
+                Test262BaselineState::Unreported => {}
+                Test262BaselineState::Emitted => summary.emitted += 1,
+                Test262BaselineState::Deoptimized => summary.deoptimized += 1,
+                Test262BaselineState::Unavailable => summary.unavailable += 1,
             }
         }
     }
@@ -591,6 +659,9 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
             "harness_errors".to_owned(),
             json_u64(summary.harness_errors),
         );
+        row.insert("emitted".to_owned(), json_u64(summary.emitted));
+        row.insert("deoptimized".to_owned(), json_u64(summary.deoptimized));
+        row.insert("unavailable".to_owned(), json_u64(summary.unavailable));
         tiers.insert(tier.report_label().to_owned(), JsonValue::Object(row));
     }
     root.insert("tiers".to_owned(), JsonValue::Object(tiers));

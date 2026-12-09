@@ -351,6 +351,7 @@ dependencies = [
  "ae-gc",
  "ae-html",
  "ae-ipc-schema",
+ "ae-jit",
  "ae-js-syntax",
  "ae-js-vm",
  "ae-kernel",

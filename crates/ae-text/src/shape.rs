@@ -5,9 +5,11 @@
 //! Spec: CSS Fonts 4 §5.2 and §8 (fallback must not drop missing clusters);
 //! CSS Fonts 4 §6.3–§6.5 (`font-variant-ligatures` and `font-feature-settings`
 //! map to the `liga`, `clig`, `dlig`, `calt`, `kern`, and `locl` features);
-//! UAX #29 grapheme boundaries; UAX #44 general categories (a combining mark
-//! attaches to its base with zero advance); UAX #9 levels from
-//! [`crate::resolved_levels`].
+//! CSS Fonts 4 §7.2 and §8.2 (`font-variation-settings` and the axes the
+//! high-level properties imply are applied to the shaping instance, and `MVAR`
+//! moves the line metrics of that instance); UAX #29 grapheme boundaries;
+//! UAX #44 general categories (a combining mark attaches to its base with zero
+//! advance); UAX #9 levels from [`crate::resolved_levels`].
 //!
 //! A cluster the font does not cover stays in the output with `missing` set.
 //! Its advance is the `.notdef` advance when the sentinel glyph has none, except
@@ -36,10 +38,11 @@ use icu_properties::props::{
     Script as IcuScript, VerticalOrientation,
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
+use skrifa::GlyphId;
 
 use crate::bidi::{BidiParams, resolved_levels};
 use crate::error::TextError;
-use crate::face::{Face, FontQuery, FontSet};
+use crate::face::{Face, FontQuery, FontSet, Variation};
 use crate::linebreak::{grapheme_boundaries, is_mandatory_break, line_break_opportunities};
 
 const MISSING_GLYPH: u32 = u32::MAX;
@@ -543,6 +546,13 @@ struct Piece {
     missing_face: bool,
 }
 
+/// One face at one design-axis location: the instance shaping and metrics read.
+#[derive(Clone, Copy)]
+struct Instance<'a> {
+    face: &'a Face,
+    variations: &'a [Variation],
+}
+
 fn run_end(pieces: &[Piece], start: usize) -> usize {
     let first = &pieces[start];
     let mut end = start + 1;
@@ -573,16 +583,21 @@ fn shape_piece_run(
     };
     let face = fonts.get(first.face_index).ok_or(TextError::InvalidFont)?;
     let run_text = &text[first.start..pieces.last().map_or(first.end, |piece| piece.end)];
+    let variations = query.resolved_variations();
+    let instance = Instance {
+        face,
+        variations: &variations,
+    };
     let glyphs = shape_font_run(
         run_text,
-        face,
+        instance,
         query,
         first.level,
         first.script,
         first.start,
         features,
     )?;
-    let (ascent, descent, line_gap) = pixel_metrics(face, query.size_px);
+    let (ascent, descent, line_gap) = pixel_metrics(instance, query.size_px);
     let script = first.script.map(ScriptTag::from_script);
     let mut buckets = distribute_glyphs(glyphs, pieces);
     for (offset, piece) in pieces.iter().enumerate() {
@@ -663,7 +678,7 @@ fn mark_ligatures(clusters: &mut [Cluster]) {
 
 fn shape_font_run(
     text: &str,
-    face: &Face,
+    instance: Instance<'_>,
     query: &FontQuery,
     level: u8,
     script: Option<Script>,
@@ -673,7 +688,8 @@ fn shape_font_run(
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let font = face.instantiate(&axis_vars(query));
+    let face = instance.face;
+    let font = face.instantiate(instance.variations);
     let mut shaper = ShaperFont::new(&font);
     shaper.set_scale(i32::from(font.units_per_em()));
     let mut buffer = Buffer::new();
@@ -701,7 +717,7 @@ fn shape_font_run(
         ShapeOptions::default().features(features),
     )
     .map_err(|err| TextError::Shape(err.to_string()))?;
-    let notdef = face.notdef_advance();
+    let notdef = f64::from(font.glyph_metrics().h_advance(GlyphId::NOTDEF));
     let upem = f64::from(face.units_per_em().max(1));
     let scale = query.size_px / upem;
     let mut glyphs = Vec::new();
@@ -730,20 +746,12 @@ fn shape_font_run(
     Ok(glyphs)
 }
 
-fn axis_vars(query: &FontQuery) -> Vec<(String, f32)> {
-    let mut vars = query.variations.clone();
-    if !vars.iter().any(|(tag, _)| tag.eq_ignore_ascii_case("wght")) {
-        vars.push(("wght".to_owned(), f32::from(query.weight)));
-    }
-    vars
-}
-
-fn pixel_metrics(face: &Face, size_px: f64) -> (f64, f64, f64) {
-    let (ascent, descent, gap) = face.line_box();
+fn pixel_metrics(instance: Instance<'_>, size_px: f64) -> (f64, f64, f64) {
+    let (ascent, descent, gap) = instance.face.instance_line_box(instance.variations);
     (
-        face.scale_px(ascent, size_px),
-        face.scale_px(descent.abs(), size_px),
-        face.scale_px(gap, size_px),
+        instance.face.scale_px(ascent, size_px),
+        instance.face.scale_px(descent.abs(), size_px),
+        instance.face.scale_px(gap, size_px),
     )
 }
 
@@ -1145,6 +1153,172 @@ mod tests {
         Ok(assemble(&tables))
     }
 
+    // ----- variable-font assembly -----
+
+    /// Aux Mono maps U+0020..=U+007E to glyphs 1..=95, so the face has 96 glyphs.
+    const VARIABLE_GLYPHS: u16 = 96;
+
+    /// `F16Dot16` from a whole number.
+    fn fixed(whole: i32) -> i32 {
+        whole * 65536
+    }
+
+    /// `F2Dot14` for one of the three normalised region values: -1, 0, or 1.
+    fn normalized(value: i16) -> i16 {
+        value.saturating_mul(16384)
+    }
+
+    fn push_i32(out: &mut Vec<u8>, value: i32) {
+        out.extend(value.to_be_bytes());
+    }
+
+    fn fits32(value: usize) -> u32 {
+        u32::try_from(value).unwrap_or(u32::MAX)
+    }
+
+    /// `fvar` with whole-number axis ranges: `(tag, minimum, default, maximum)`.
+    fn fvar_table(axes: &[([u8; 4], i32, i32, i32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 16);
+        push_u16(&mut out, 2);
+        push_u16(&mut out, fits(axes.len()));
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        for (tag, minimum, default, maximum) in axes {
+            out.extend_from_slice(tag);
+            push_i32(&mut out, fixed(*minimum));
+            push_i32(&mut out, fixed(*default));
+            push_i32(&mut out, fixed(*maximum));
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 256);
+        }
+        out
+    }
+
+    /// One format 1 `ItemVariationStore`. `regions` holds a `(start, peak, end)`
+    /// triple in `F2Dot14` per axis, and `rows` one 16-bit delta per region for
+    /// every item row.
+    fn item_variation_store(regions: &[Vec<(i16, i16, i16)>], rows: &[Vec<i16>]) -> Vec<u8> {
+        let axis_count = regions.first().map_or(0, Vec::len);
+        let mut region_list = Vec::new();
+        push_u16(&mut region_list, fits(axis_count));
+        push_u16(&mut region_list, fits(regions.len()));
+        for region in regions {
+            for (start, peak, end) in region {
+                push_i16(&mut region_list, *start);
+                push_i16(&mut region_list, *peak);
+                push_i16(&mut region_list, *end);
+            }
+        }
+        let mut data = Vec::new();
+        push_u16(&mut data, fits(rows.len()));
+        // Every delta is a 16-bit word, so `wordDeltaCount` counts them all.
+        push_u16(&mut data, fits(regions.len()));
+        push_u16(&mut data, fits(regions.len()));
+        for index in 0..regions.len() {
+            push_u16(&mut data, fits(index));
+        }
+        for row in rows {
+            for delta in row {
+                push_i16(&mut data, *delta);
+            }
+        }
+        // header: format, region list offset, item data count, one offset.
+        let region_offset = 12;
+        let data_offset = region_offset + region_list.len();
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u32(&mut out, fits32(region_offset));
+        push_u16(&mut out, 1);
+        push_u32(&mut out, fits32(data_offset));
+        out.extend(region_list);
+        out.extend(data);
+        out
+    }
+
+    /// `HVAR` whose item variation store indexes glyphs directly.
+    fn hvar_table(store: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u32(&mut out, 20);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
+        out.extend_from_slice(store);
+        out
+    }
+
+    /// `MVAR` with one record, `hasc`, pointing at the first delta set.
+    fn mvar_table(store: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 8);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 20);
+        out.extend_from_slice(b"hasc");
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        out.extend_from_slice(store);
+        out
+    }
+
+    /// Aux Mono with `wght` (100..900), `wdth` (50..200), and `opsz` (8..144)
+    /// axes, `HVAR` advance deltas for `A` and `.notdef`, and an `MVAR` ascender
+    /// delta, so a test can see one location reach both shaping and the line
+    /// metrics.
+    fn variable_font() -> Result<Vec<u8>, String> {
+        // Each region runs from the axis default to its maximum.
+        let to_max = (normalized(0), normalized(1), normalized(1));
+        let none = (0, 0, 0);
+        let regions = vec![
+            vec![to_max, none, none],
+            vec![none, to_max, none],
+            vec![none, none, to_max],
+        ];
+        // At the maximum of an axis `A` gains 200 units of weight advance, 100 of
+        // width advance, and 1000 of optical-size advance; `.notdef` gains 100 of
+        // weight advance; no other glyph moves.
+        let mut advances = Vec::new();
+        for glyph in 0..VARIABLE_GLYPHS {
+            advances.push(match glyph {
+                GLYPH_A => vec![200, 100, 1000],
+                0 => vec![100, 0, 0],
+                _ => vec![0, 0, 0],
+            });
+        }
+        let hvar = hvar_table(&item_variation_store(&regions, &advances));
+        let mvar = mvar_table(&item_variation_store(&regions[..1], &[vec![200]]));
+        let axes = [
+            (*b"wght", 100, 400, 900),
+            (*b"wdth", 50, 100, 200),
+            (*b"opsz", 8, 14, 144),
+        ];
+        let mut tables = base_tables()?;
+        tables.push((*b"fvar", fvar_table(&axes)));
+        tables.push((*b"HVAR", hvar));
+        tables.push((*b"MVAR", mvar));
+        Ok(assemble(&tables))
+    }
+
+    fn weight_query(weight: u16, size: f64) -> FontQuery {
+        FontQuery {
+            weight,
+            ..query(size)
+        }
+    }
+
+    fn shape_with(text: &str, query: &FontQuery, fonts: &FontSet) -> Result<Vec<Cluster>, String> {
+        Ok(shape_text(text, query, fonts)
+            .map_err(|err| err.to_string())?
+            .clusters)
+    }
+
     // ----- clusters and fallback -----
 
     #[test]
@@ -1411,6 +1585,16 @@ mod tests {
         Ok(())
     }
 
+    // ----- variable fonts -----
+
+    #[test]
+    fn variable_fixture_declares_axes() -> Result<(), String> {
+        let bytes = variable_font()?;
+        let face = Face::from_bytes(&bytes, 0).map_err(|err| err.to_string())?;
+        assert!(face.is_variable());
+        Ok(())
+    }
+
     #[test]
     fn upright_mode_stands_every_script_up() -> Result<(), String> {
         let metrics = vertical("A日", TextOrientation::Upright)?;
@@ -1425,6 +1609,29 @@ mod tests {
     }
 
     #[test]
+    fn weight_axis_moves_the_advance_and_the_line_metrics() -> Result<(), String> {
+        let fonts = fonts(&variable_font()?)?;
+        // At 14px the optical size sits at its axis default, so only weight moves.
+        // Aux Mono advances 1000 units and ascends 800; the HVAR and MVAR deltas
+        // at full weight add 200 units each.
+        let light = shape_with("A", &weight_query(400, 14.0), &fonts)?;
+        assert!(near(light[0].advance, 14.0), "{light:?}");
+        assert!(near(light[0].ascent, 11.2), "{light:?}");
+        assert!(near(light[0].descent, 2.8), "{light:?}");
+        let heavy = shape_with("A", &weight_query(900, 14.0), &fonts)?;
+        assert!(near(heavy[0].advance, 16.8), "{heavy:?}");
+        assert!(near(heavy[0].ascent, 14.0), "{heavy:?}");
+        assert!(near(heavy[0].descent, 2.8), "{heavy:?}");
+        assert_eq!(heavy[0].glyphs[0].glyph_id, u32::from(GLYPH_A));
+        // A cluster the face does not cover keeps the instance's `.notdef`
+        // advance, which the weight axis moves by 100 units in this fixture.
+        let missing = shape_with("\u{05D0}", &weight_query(900, 14.0), &fonts)?;
+        assert!(missing[0].missing, "{missing:?}");
+        assert!(near(missing[0].advance, 15.4), "{missing:?}");
+        Ok(())
+    }
+
+    #[test]
     fn sideways_mode_rotates_every_script() -> Result<(), String> {
         let metrics = vertical("日A", TextOrientation::Sideways)?;
         assert_eq!(metrics.len(), 2, "{metrics:?}");
@@ -1434,6 +1641,18 @@ mod tests {
             assert!(near(cluster.width, 20.0), "{cluster:?}");
             assert!(near(cluster.baseline_offset, 4.0), "{cluster:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_variation_settings_override_the_property_axis() -> Result<(), String> {
+        let fonts = fonts(&variable_font()?)?;
+        // §7.2 resolves font-variation-settings last, so it beats font-weight.
+        let mut explicit = weight_query(900, 14.0);
+        explicit.variations = vec![("wght".to_owned(), 400.0)];
+        let clusters = shape_with("A", &explicit, &fonts)?;
+        assert!(near(clusters[0].advance, 14.0), "{clusters:?}");
+        assert!(near(clusters[0].ascent, 11.2), "{clusters:?}");
         Ok(())
     }
 
@@ -1480,6 +1699,21 @@ mod tests {
     }
 
     #[test]
+    fn font_stretch_sets_the_width_axis() -> Result<(), String> {
+        let fonts = fonts(&variable_font()?)?;
+        let mut wide = weight_query(400, 14.0);
+        wide.stretch = 200.0;
+        let clusters = shape_with("A", &wide, &fonts)?;
+        assert!(near(clusters[0].advance, 15.4), "{clusters:?}");
+        // The weight and width regions add up at one location.
+        let mut wide_and_heavy = wide;
+        wide_and_heavy.weight = 900;
+        let clusters = shape_with("A", &wide_and_heavy, &fonts)?;
+        assert!(near(clusters[0].advance, 18.2), "{clusters:?}");
+        Ok(())
+    }
+
+    #[test]
     fn zero_advance_clusters_take_no_vertical_space() -> Result<(), String> {
         let fonts = fonts(&layout_font()?)?;
         let shaped = shape_text("fi", &query(20.0), &fonts).map_err(|err| err.to_string())?;
@@ -1501,12 +1735,52 @@ mod tests {
     }
 
     #[test]
+    fn optical_size_follows_the_used_font_size() -> Result<(), String> {
+        let fonts = fonts(&variable_font()?)?;
+        // `font-optical-sizing: auto` is the initial value: the `opsz` value is
+        // the used font size (§8.1), clamped to the axis range. At the axis
+        // default of 14px the region adds nothing; at the 144px maximum it adds
+        // its 1000 units, so the 2000-unit advance scales to 288px.
+        let small = shape_with("A", &weight_query(400, 14.0), &fonts)?;
+        assert!(near(small[0].advance, 14.0), "{small:?}");
+        let large = shape_with("A", &weight_query(400, 144.0), &fonts)?;
+        assert!(near(large[0].advance, 288.0), "{large:?}");
+        // An explicit axis value is resolved after the property, so it wins.
+        let mut explicit = weight_query(400, 144.0);
+        explicit.variations = vec![("opsz".to_owned(), 14.0)];
+        let clusters = shape_with("A", &explicit, &fonts)?;
+        assert!(near(clusters[0].advance, 144.0), "{clusters:?}");
+        Ok(())
+    }
+
+    #[test]
     fn newline_cluster_does_not_advance_a_vertical_line() -> Result<(), String> {
         let metrics = vertical("A\nB", TextOrientation::Upright)?;
         assert_eq!(metrics.len(), 3, "{metrics:?}");
         assert!(near(metrics.clusters[1].advance, 0.0), "{metrics:?}");
         assert!(near(metrics.clusters[1].width, 0.0), "{metrics:?}");
         assert!(near(metrics.total_advance(), 40.0), "{metrics:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_axes_are_ignored_and_out_of_range_values_clamp() -> Result<(), String> {
+        let fonts = fonts(&variable_font()?)?;
+        // §8.2: a tag the font does not define has no effect.
+        let mut unknown = weight_query(400, 14.0);
+        unknown.variations = vec![("cstm".to_owned(), 5.0)];
+        let clusters = shape_with("A", &unknown, &fonts)?;
+        assert!(near(clusters[0].advance, 14.0), "{clusters:?}");
+        // §8.2 clamps a value past the axis range, so 5000 behaves like 900.
+        let mut high = weight_query(400, 14.0);
+        high.variations = vec![("wght".to_owned(), 5000.0)];
+        let clusters = shape_with("A", &high, &fonts)?;
+        assert!(near(clusters[0].advance, 16.8), "{clusters:?}");
+        // Below the minimum behaves like the 100-unit minimum.
+        let mut low = weight_query(400, 14.0);
+        low.variations = vec![("wght".to_owned(), -50.0)];
+        let clusters = shape_with("A", &low, &fonts)?;
+        assert!(near(clusters[0].advance, 14.0), "{clusters:?}");
         Ok(())
     }
 
@@ -1542,6 +1816,19 @@ mod tests {
         assert!(metrics.is_empty());
         assert!(near(metrics.total_advance(), 0.0));
         assert!(near(metrics.line_extent(), 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn static_faces_ignore_variation_settings() -> Result<(), String> {
+        let fonts = builtin()?;
+        let mut query = query(20.0);
+        query.weight = 900;
+        query.stretch = 200.0;
+        query.variations = vec![("wght".to_owned(), 300.0), ("opsz".to_owned(), 100.0)];
+        let clusters = shape_with("A", &query, &fonts)?;
+        assert!(near(clusters[0].advance, 20.0), "{clusters:?}");
+        assert!(near(clusters[0].ascent, 16.0), "{clusters:?}");
         Ok(())
     }
 }

@@ -9471,4 +9471,317 @@ mod dom_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn abort_controller_signal_lifecycle_and_event_shape() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var controller = new AbortController();
+            var signal = controller.signal;
+            var initial = [signal.aborted, signal.reason === undefined,
+              controller.signal === signal, signal.onabort === null].join(',');
+            var seen = [];
+            signal.addEventListener('abort', function (event) {
+              seen.push([
+                this === signal,
+                event.type,
+                event.target === signal,
+                event.currentTarget === signal,
+                event.eventPhase,
+                event.isTrusted,
+                signal.aborted,
+                signal.reason === reason,
+                event instanceof Event,
+                event instanceof CustomEvent,
+              ].join(','));
+            });
+            var reason = { code: 'stop' };
+            // A script-dispatched `abort` event runs listeners but does not set
+            // the aborted flag: only the abort steps do.
+            var manual = 0;
+            signal.addEventListener('abort', function () { manual++; });
+            signal.dispatchEvent(new Event('abort'));
+            var manualState = [manual, signal.aborted].join(',');
+            controller.abort(reason);
+            var after = [signal.aborted, signal.reason === reason, seen.length].join(',');
+            // A second abort keeps the first reason and does not dispatch again.
+            controller.abort({ code: 'ignored' });
+            var repeated = [signal.reason === reason, seen.length].join(',');
+            var manualAfter = [manual, signal.aborted].join(',');
+            ",
+        )?;
+        assert_eval(&mut realm, "initial", "false,true,true,true")?;
+        assert_eval(&mut realm, "manualState", "1,false")?;
+        // One record from the script dispatch, one from the real abort.
+        assert_eval(&mut realm, "after", "true,true,2")?;
+        assert_eval(
+            &mut realm,
+            "seen[0]",
+            "true,abort,true,true,2,false,false,false,true,false",
+        )?;
+        assert_eval(
+            &mut realm,
+            "seen[1]",
+            "true,abort,true,true,2,true,true,true,true,false",
+        )?;
+        assert_eval(&mut realm, "manualAfter", "2,true")?;
+        assert_eval(&mut realm, "repeated", "true,2")?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_default_reason_and_throw_if_aborted() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var controller = new AbortController();
+            var signal = controller.signal;
+            var before = 'passed';
+            try { signal.throwIfAborted(); } catch (error) { before = 'threw'; }
+            controller.abort();
+            var reason = signal.reason;
+            var name = reason.name;
+            var message = reason.message;
+            var thrown = false;
+            try { signal.throwIfAborted(); } catch (error) { thrown = error === reason; }
+            var explicit = AbortSignal.abort('explicit');
+            var defaulted = AbortSignal.abort();
+            [before, name, message, thrown, explicit.aborted, explicit.reason,
+              defaulted.reason.name].join('|')
+            ",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[before, name, message, thrown, explicit.aborted, explicit.reason, defaulted.reason.name].join('|')",
+            "passed|AbortError|signal is aborted without reason|true|true|explicit|AbortError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_onabort_once_removal_and_dispatch_event() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var controller = new AbortController();
+            var signal = controller.signal;
+            var log = [];
+            var handler = function () { log.push('handler'); };
+            var removed = function () { log.push('removed'); };
+            signal.onabort = handler;
+            var getterMatches = signal.onabort === handler;
+            signal.addEventListener('abort', removed);
+            signal.removeEventListener('abort', removed);
+            signal.addEventListener('abort', function () { log.push('kept'); });
+            signal.addEventListener('abort', function () { log.push('once'); }, { once: true });
+            var duplicateCount = 0;
+            var duplicate = function () { duplicateCount++; };
+            signal.addEventListener('abort', duplicate);
+            signal.addEventListener('abort', duplicate);
+            controller.abort();
+            controller.abort();
+
+            var cleared = new AbortController();
+            var clearedLog = [];
+            cleared.signal.onabort = function () { clearedLog.push('first'); };
+            cleared.signal.onabort = null;
+            cleared.abort();
+
+            // Assigning a non-callable clears the attribute instead of throwing.
+            var nonCallable = new AbortController();
+            var nonCallableLog = [];
+            nonCallable.signal.onabort = function () { nonCallableLog.push('kept'); };
+            nonCallable.signal.onabort = 5;
+            var clearedValue = nonCallable.signal.onabort === null;
+            nonCallable.abort();
+
+            // A handler object runs through `handleEvent`.
+            var handlerObject = new AbortController();
+            var objectLog = [];
+            handlerObject.signal.onabort = {
+              handleEvent: function (event) { objectLog.push(event.type); },
+            };
+            handlerObject.abort();
+
+            // `stopPropagation` does not suppress the remaining at-target
+            // listeners; `stopImmediatePropagation` does.
+            var stopLog = [];
+            signal.addEventListener('stop', function (event) {
+              stopLog.push('first');
+              event.stopPropagation();
+            });
+            signal.addEventListener('stop', function () { stopLog.push('second'); });
+            signal.dispatchEvent(new Event('stop'));
+            var stopPropagationResult = stopLog.join(',');
+
+            var immediateLog = [];
+            signal.addEventListener('immediate', function (event) {
+              immediateLog.push('first');
+              event.stopImmediatePropagation();
+            });
+            signal.addEventListener('immediate', function () { immediateLog.push('second'); });
+            signal.dispatchEvent(new Event('immediate'));
+            var immediateResult = immediateLog.join(',');
+
+            var custom = new Event('custom');
+            var customSeen = 0;
+            signal.addEventListener('custom', function () { customSeen++; });
+            var dispatched = signal.dispatchEvent(custom);
+
+            var reentrant = 'none';
+            var looping = new Event('loop');
+            signal.addEventListener('loop', function () {
+              try { signal.dispatchEvent(looping); } catch (error) { reentrant = error.name; }
+            });
+            signal.dispatchEvent(looping);
+            ",
+        )?;
+        assert_eval(&mut realm, "getterMatches", "true")?;
+        assert_eval(&mut realm, "log.join(',')", "handler,kept,once")?;
+        assert_eval(&mut realm, "duplicateCount", "1")?;
+        assert_eval(&mut realm, "clearedLog.length", "0")?;
+        assert_eval(&mut realm, "clearedValue", "true")?;
+        assert_eval(&mut realm, "nonCallableLog.length", "0")?;
+        assert_eval(&mut realm, "objectLog.join(',')", "abort")?;
+        assert_eval(&mut realm, "stopPropagationResult", "first,second")?;
+        assert_eval(&mut realm, "immediateResult", "first")?;
+        assert_eval(&mut realm, "customSeen", "1")?;
+        assert_eval(&mut realm, "dispatched", "true")?;
+        assert_eval(&mut realm, "custom.target === signal", "true")?;
+        assert_eval(&mut realm, "custom.currentTarget === null", "true")?;
+        assert_eval(&mut realm, "reentrant", "InvalidStateError")?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_signal_any_composes_sources() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var first = new AbortController();
+            var second = new AbortController();
+            var any = AbortSignal.any([first.signal, second.signal]);
+            var log = [];
+            any.addEventListener('abort', function (event) {
+              log.push(event.target === any);
+              log.push(any.reason);
+            });
+            first.abort('primary');
+            var composed = [any.aborted, any.reason === 'primary', log.join(':')].join('|');
+            // The composed signal is already aborted, so a later source is inert.
+            second.abort('late');
+            var stable = [any.reason === 'primary', log.length === 2].join(',');
+
+            var empty = AbortSignal.any([]);
+            var pre = AbortSignal.abort('pre');
+            var derived = AbortSignal.any([pre]);
+            var shortCircuit = [derived.aborted, derived.reason].join(',');
+            var rejected = false;
+            try { AbortSignal.any([{}]); } catch (error) { rejected = error instanceof TypeError; }
+            [composed, stable, empty.aborted, shortCircuit, rejected].join('#')
+            ",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[composed, stable, empty.aborted, shortCircuit, rejected].join('#')",
+            "true|true|true:primary#true,true#false#true,pre#true",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_signal_shape_brand_and_interface_objects() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            var signal = new AbortController().signal;
+            var shapes = [
+              Object.getPrototypeOf(signal) === AbortSignal.prototype,
+              signal.constructor === AbortSignal,
+              Object.prototype.toString.call(signal) === '[object AbortSignal]',
+              Object.prototype.toString.call(new AbortController()) === '[object AbortController]',
+              typeof AbortSignal.abort === 'function',
+              typeof AbortSignal.any === 'function',
+              typeof AbortSignal.timeout === 'undefined',
+              AbortController.length === 0,
+              AbortSignal.abort.length === 0,
+              AbortSignal.any.length === 1,
+              signal.addEventListener.length === 2,
+              signal.removeEventListener.length === 2,
+              signal.dispatchEvent.length === 1,
+              signal.throwIfAborted.length === 0,
+              signal.aborted === false && signal.reason === undefined,
+            ].join(',');
+            var illegal = throwsType(function () { AbortSignal(); })
+              && throwsType(function () { new AbortSignal(); })
+              && throwsType(function () { AbortController(); });
+            var reasonGetter = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason').get;
+            var signalGetter = Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal').get;
+            var branded = throwsType(function () { reasonGetter.call({}); })
+              && throwsType(function () { signalGetter.call({}); })
+              && throwsType(function () { AbortController.prototype.abort.call(Object.create(AbortController.prototype)); });
+            shapes + '|' + illegal + '|' + branded
+            ",
+        )?;
+        assert_eval(
+            &mut realm,
+            "shapes + '|' + illegal + '|' + branded",
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true|true|true",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_listeners_and_reasons_survive_major_collection() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var controller = new AbortController();
+             var calls = 0;
+             var reasonObject = { tag: 'gc' };
+             controller.signal.addEventListener('abort', function () { calls++; });
+             controller.signal.onabort = function () { calls += 10; };",
+        )?;
+        realm.collect_major()?;
+        eval(&mut realm, "controller.abort(reasonObject);")?;
+        assert_eval(&mut realm, "calls", "11")?;
+        assert_eval(
+            &mut realm,
+            "controller.signal.reason === reasonObject",
+            "true",
+        )?;
+        assert_eval(
+            &mut realm,
+            "Object.getPrototypeOf(controller.signal) === AbortSignal.prototype",
+            "true",
+        )?;
+        Ok(())
+    }
 }

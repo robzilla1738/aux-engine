@@ -79,7 +79,36 @@ pub fn parse_script_with_strict(
     source: &str,
     inherited_strict: bool,
 ) -> Result<Script, SyntaxError> {
-    let mut parser = Parser::new(source)?;
+    parse_script_source(source, None, inherited_strict)
+}
+
+/// Parses exact UTF-16 code units as a script.
+///
+/// ECMAScript source text is a sequence of UTF-16 code units (ECMA-262 §11)
+/// and may contain unpaired surrogates, which a Rust `&str` cannot represent.
+/// Well-formed text parses exactly as [`parse_script_with_strict`] would; text
+/// containing unpaired surrogates is transcoded for the lexer so string and
+/// regular expression literals keep the exact units.
+///
+/// # Errors
+/// Returns [`SyntaxError`] for invalid syntax, strict early errors, rejected
+/// language features, or a host stack guard trip. Does not panic.
+pub fn parse_script_units(units: &[u16], inherited_strict: bool) -> Result<Script, SyntaxError> {
+    match String::from_utf16(units) {
+        Ok(source) => parse_script_with_strict(&source, inherited_strict),
+        Err(_) => {
+            let transcoded = crate::lex::Transcoded::from_units(units);
+            parse_script_source(&transcoded.text, Some(&transcoded), inherited_strict)
+        }
+    }
+}
+
+fn parse_script_source(
+    source: &str,
+    transcoded: Option<&crate::lex::Transcoded>,
+    inherited_strict: bool,
+) -> Result<Script, SyntaxError> {
+    let mut parser = Parser::open_source(source, transcoded, true)?;
     let mut body = parser.parse_stmt_list(0, true)?;
     if parser.cur.kind != Tok::Eof {
         return Err(parser.err("unexpected token after script"));
@@ -273,7 +302,18 @@ impl<'a> Parser<'a> {
     }
 
     fn open(source: &'a str, html_comments: bool) -> Result<Self, SyntaxError> {
-        let mut lex = Lexer::new(source);
+        Self::open_source(source, None, html_comments)
+    }
+
+    fn open_source(
+        source: &'a str,
+        transcoded: Option<&'a crate::lex::Transcoded>,
+        html_comments: bool,
+    ) -> Result<Self, SyntaxError> {
+        let mut lex = match transcoded {
+            Some(transcoded) => Lexer::from_transcoded(transcoded),
+            None => Lexer::new(source),
+        };
         lex.allow_html_comments = html_comments;
         let cur = lex.read(true)?;
         Ok(Self {
@@ -351,9 +391,11 @@ impl<'a> Parser<'a> {
     ///
     /// Offsets always fall on token boundaries, so the slice is a valid UTF-8
     /// substring; `None` only for an out-of-range range, which the parser
-    /// never produces.
+    /// never produces. Transcoded eval source maps its unpaired-surrogate
+    /// sentinels back to the replacement character, because a Rust `String`
+    /// cannot carry the surrogate itself.
     fn source_slice(&self, start: usize, end: usize) -> Option<String> {
-        self.lex.source().get(start..end).map(str::to_owned)
+        self.lex.source_text(start, end)
     }
 
     fn bump_if(&mut self, expected: Tok) -> Result<bool, SyntaxError> {
@@ -2618,9 +2660,17 @@ impl<'a> Parser<'a> {
                     escaped,
                 })
             }
-            Tok::Regex { pattern, flags } => {
+            Tok::Regex {
+                pattern,
+                flags,
+                units,
+            } => {
                 self.advance()?;
-                Ok(Expr::Regex { pattern, flags })
+                Ok(Expr::Regex {
+                    pattern,
+                    flags,
+                    units,
+                })
             }
             Tok::Template { cooked, raw, tail } => {
                 self.parse_template(depth + 1, cooked, raw, tail)

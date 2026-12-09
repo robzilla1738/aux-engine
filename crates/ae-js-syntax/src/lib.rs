@@ -66,7 +66,8 @@ mod parse;
 
 pub use ast::*;
 pub use parse::{
-    SyntaxError, parse_dynamic_function, parse_module, parse_script, parse_script_with_strict,
+    SyntaxError, parse_dynamic_function, parse_module, parse_script, parse_script_units,
+    parse_script_with_strict,
 };
 
 #[cfg(test)]
@@ -75,6 +76,33 @@ mod tests {
 
     fn script(source: &str) -> Result<Script, SyntaxError> {
         parse_script(source)
+    }
+
+    #[test]
+    fn units_parse_keeps_unpaired_surrogates_in_literals() -> Result<(), SyntaxError> {
+        let mut units = "'".encode_utf16().collect::<Vec<u16>>();
+        units.push(0xD800);
+        units.extend("';/".encode_utf16());
+        units.push(0xDC00);
+        units.extend("/".encode_utf16());
+        let parsed = parse_script_units(&units, false)?;
+        let Some(Stmt::Expr(Expr::String { units: text, .. })) = parsed.body.first() else {
+            unreachable!("first statement is a string literal");
+        };
+        assert_eq!(text.as_deref(), Some(&[0xD800u16][..]));
+        let Some(Stmt::Expr(Expr::Regex { units: pattern, .. })) = parsed.body.get(1) else {
+            unreachable!("second statement is a regexp literal");
+        };
+        assert_eq!(pattern.as_deref(), Some(&[0xDC00u16][..]));
+        Ok(())
+    }
+
+    #[test]
+    fn units_parse_matches_string_parse_for_well_formed_source() -> Result<(), SyntaxError> {
+        let source = "let x = 'é😀'; /[a-z]+/gu.test(x);";
+        let units: Vec<u16> = source.encode_utf16().collect();
+        assert_eq!(parse_script_units(&units, false)?, parse_script(source)?);
+        Ok(())
     }
 
     #[test]

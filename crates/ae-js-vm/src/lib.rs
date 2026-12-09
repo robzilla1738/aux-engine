@@ -1609,6 +1609,56 @@ probe(function() {
     }
 
     #[test]
+    fn eval_source_keeps_unpaired_surrogates_in_literals() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // A regular expression literal written through eval has real source
+        // units, and an unpaired surrogate is one code unit — not U+FFFD.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var re = eval('/' + String.fromCharCode(0xD800) + '/');
+                 [re.source === String.fromCharCode(0xD800),
+                  re.source.length,
+                  re.toString().charCodeAt(1),
+                  re.test('a')].join(',')"
+            )?,
+            "true,1,55296,false"
+        );
+        // Annex B identity escape: the backslash stays part of the pattern
+        // source and the surrogate is its operand.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var re = eval('/' + String.fromCharCode(0x5C) + String.fromCharCode(0xDC00) + '/');
+                 [re.source === String.fromCharCode(0x5C) + String.fromCharCode(0xDC00),
+                  re.source.length,
+                  re.test('a')].join(',')"
+            )?,
+            "true,2,false"
+        );
+        // A string literal with a raw lone surrogate keeps the exact unit.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = eval(\"'\" + String.fromCharCode(0xDC00) + \"'\");
+                 [s.length, s.charCodeAt(0)].join(',')"
+            )?,
+            "1,56320"
+        );
+        // A well-formed astral character is untouched by the exact-units path.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var re = eval('/' + String.fromCodePoint(0x1F600) + '/u');
+                 [re.source === String.fromCodePoint(0x1F600),
+                  re.test(String.fromCodePoint(0x1F600))].join(',')"
+            )?,
+            "true,true"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn regexp_source_escapes_slashes_and_line_terminators() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §22.2.6.13.1 `EscapeRegExpPattern` — `/source/flags`

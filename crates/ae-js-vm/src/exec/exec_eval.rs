@@ -462,6 +462,26 @@ impl<'gc> Interp<'gc> {
         Ok(snap)
     }
 
+    /// A primitive string's exact UTF-16 code units, or `None` for anything
+    /// else. Like [`Self::primitive_string`], String wrapper objects are not
+    /// source text (ECMA-262 §19.2.1.1 step 2).
+    pub(crate) fn primitive_string_units(
+        &mut self,
+        val: Val<'gc>,
+    ) -> Result<Option<Vec<u16>>, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(None);
+        };
+        let primitive = {
+            let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+            cell_ref.kind == KIND_STRING && !cell_ref.derived && !cell_ref.extensible
+        };
+        if !primitive {
+            return Ok(None);
+        }
+        Ok(Some(self.string_units(val)?))
+    }
+
     pub(crate) fn string_text(&self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
         let Some(cell) = val.cell else {
             return Err(host("not a string"));
@@ -1901,6 +1921,36 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
+    /// A RegExp literal whose `[[OriginalSource]]` contains an unpaired
+    /// surrogate. `pattern` is the compilable text (each surrogate written as
+    /// its `\uXXXX` escape) and `units` are the exact source units that
+    /// `RegExp.prototype.source` reports (ECMA-262 §22.2.6.13).
+    pub(crate) fn new_regexp_units(
+        &mut self,
+        pattern: &str,
+        units: &[u16],
+        flags: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Err(err) = self.regex_cache.get(pattern, flags) {
+            return Err(self.syntax_error(&err.to_string()));
+        }
+        let proto = self.regexp_proto;
+        let pattern = pattern.to_owned();
+        let flags = flags.to_owned();
+        let units = units.to_vec();
+        let realm = self.active_realm_global()?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_REGEXP);
+            cell.proto = token.field(proto);
+            cell.text = pattern;
+            cell.code_units = units;
+            cell.flags = flags;
+            cell.realm = token.field(realm);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
     pub(crate) fn mark_regexp_subclass(&mut self, re: Val<'gc>) -> Result<(), Fail<'gc>> {
         let Some(cell) = re.cell else {
             return Ok(());
@@ -2207,6 +2257,13 @@ impl<'gc> Interp<'gc> {
             Some(ae_js_bytecode::Constant::String(text)) => Ok(text.clone()),
             Some(ae_js_bytecode::Constant::Wtf16(units)) => Ok(String::from_utf16_lossy(units)),
             _ => Err(host("bad string constant")),
+        }
+    }
+
+    pub(crate) fn const_units(&self, idx: u32) -> Result<Vec<u16>, Fail<'gc>> {
+        match self.program.constants.get(value::u32_as_usize(idx)) {
+            Some(ae_js_bytecode::Constant::Wtf16(units)) => Ok(units.clone()),
+            _ => Err(host("bad code-unit constant")),
         }
     }
 

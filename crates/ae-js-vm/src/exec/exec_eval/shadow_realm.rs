@@ -11,7 +11,7 @@
 //! global lookups stay per-realm without duplicating the heap.
 
 use ae_gc::Gc;
-use ae_js_syntax::parse_script_with_strict;
+use ae_js_syntax::parse_script_units;
 
 use super::super::exec_run::fail_gc;
 use super::super::{CallMode, Fail, Interp, PKey, PropertyDesc, Val, host};
@@ -352,13 +352,12 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("ShadowRealm.prototype.evaluate is not a constructor"));
         }
         let slots = self.shadow_realm_slots(this)?;
-        let Some(source) = self.primitive_string(source_text)? else {
+        let Some(source) = self.primitive_string_units(source_text)? else {
             return Err(self.type_error("ShadowRealm.prototype.evaluate requires a string"));
         };
         // PerformShadowRealmEval step 2: a parse failure is a SyntaxError in
         // the caller realm, before the inner realm is entered.
-        parse_script_with_strict(&source, false)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        parse_script_units(&source, false).map_err(|err| self.syntax_error(&err.to_string()))?;
         let caller_global = self.active_realm_global()?;
         let saved = self.install_realm_slots(slots)?;
         // The eval frame has no callee of its own, so the running realm for

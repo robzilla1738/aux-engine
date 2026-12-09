@@ -8966,10 +8966,15 @@ fn regexp_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc
         return Err(vm.type_error("RegExp.prototype.toString requires an object"));
     }
     let source_val = vm.get_str(this, "source")?;
-    let source = vm.to_string(source_val)?;
+    let source = vm.string_units(source_val)?;
     let flags_val = vm.get_str(this, "flags")?;
-    let flags = vm.to_string(flags_val)?;
-    vm.new_string(&format!("/{source}/{flags}"))
+    let flags = vm.string_units(flags_val)?;
+    let mut text = Vec::with_capacity(source.len().saturating_add(flags.len()).saturating_add(2));
+    text.push(u16::from(b'/'));
+    text.extend(source);
+    text.push(u16::from(b'/'));
+    text.extend(flags);
+    vm.new_string_units(&text)
 }
 
 fn error_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

@@ -836,10 +836,14 @@ pub enum Op {
     RegExp {
         /// Destination register.
         dst: u32,
-        /// Pattern constant.
+        /// Pattern constant (compilable text; lone surrogate units written as
+        /// `\uXXXX`).
         pattern: u32,
         /// Flags constant.
         flags: u32,
+        /// Exact UTF-16 pattern units constant when the literal contained an
+        /// unpaired surrogate (ECMA-262 §22.2.6.13 `[[OriginalSource]]`).
+        units: Option<u32>,
     },
     /// Object-rest destructuring. `keys` is a register holding an array of
     /// the already-evaluated exclusion keys, so computed properties exclude
@@ -1377,7 +1381,8 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
             dst,
             pattern,
             flags,
-        } => words.extend([58, dst, pattern, flags]),
+            units,
+        } => words.extend([58, dst, pattern, flags, units.unwrap_or(u32::MAX)]),
         Op::RestObj { dst, src, keys } => words.extend([59, dst, src, keys]),
         Op::Debugger => words.push(60),
         Op::Await { dst, src } => push3(words, 61, dst, src),
@@ -1731,6 +1736,10 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             dst: take(words, i)?,
             pattern: take(words, i)?,
             flags: take(words, i)?,
+            units: match take(words, i)? {
+                u32::MAX => None,
+                units => Some(units),
+            },
         },
         59 => Op::RestObj {
             dst: take(words, i)?,
@@ -1843,9 +1852,17 @@ fn rebase_op(op: &mut Op, const_base: u32, func_base: u32) -> Result<(), DecodeE
         | Op::CallName { name, .. } => *name = add(*name, const_base, "constant")?,
         Op::TemplateObject { base, .. } => *base = add(*base, const_base, "constant")?,
         Op::Closure { func, .. } => *func = add(*func, func_base, "function")?,
-        Op::RegExp { pattern, flags, .. } => {
+        Op::RegExp {
+            pattern,
+            flags,
+            units,
+            ..
+        } => {
             *pattern = add(*pattern, const_base, "constant")?;
             *flags = add(*flags, const_base, "constant")?;
+            if let Some(units) = units {
+                *units = add(*units, const_base, "constant")?;
+            }
         }
         _ => {}
     }

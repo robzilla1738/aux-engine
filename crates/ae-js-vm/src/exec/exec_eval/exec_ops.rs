@@ -52,7 +52,7 @@ use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
     PropertyDesc, ReMatch, TryRec, Val, VariableEnv, host, link,
 };
-use ae_js_syntax::{Stmt, parse_dynamic_function, parse_script_with_strict};
+use ae_js_syntax::{Stmt, parse_dynamic_function, parse_script_units};
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
 enum Numeric {
@@ -8594,13 +8594,15 @@ impl<'gc> Interp<'gc> {
                 );
             }
         }
-        let (source, flag_text) = if self.is_regexp(pattern)? {
+        let (source, flag_text, units) = if self.is_regexp(pattern)? {
             if !self.is_undefined(flags) {
                 return Err(
                     self.type_error("Cannot supply flags when compiling a RegExp from another")
                 );
             }
-            self.regexp_source(pattern)?
+            let (source, flag_text) = self.regexp_source(pattern)?;
+            let units = self.regexp_original_units(pattern)?;
+            (source, flag_text, units)
         } else {
             let source = if self.is_undefined(pattern) {
                 String::new()
@@ -8612,7 +8614,7 @@ impl<'gc> Interp<'gc> {
             } else {
                 self.to_string(flags)?
             };
-            (source, flag_text)
+            (source, flag_text, None)
         };
         self.regex_cache
             .get(&source, &flag_text)
@@ -8620,10 +8622,12 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(host("regexp missing"));
         };
+        let units = units.unwrap_or_default();
         self.scope
             .mutate_cell(cell, |object, _| {
                 object.text.clone_from(&source);
                 object.flags.clone_from(&flag_text);
+                object.code_units.clone_from(&units);
             })
             .map_err(fail_gc)?;
         // The lastIndex reset is a strict `[[Set]]` (ECMA-262 §B.2.4.1) — a
@@ -8743,7 +8747,10 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn regexp_create_from(&mut self, pattern: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         if self.is_regexp(pattern)? {
             let (source, flags) = self.regexp_source(pattern)?;
-            return self.new_regexp(&source, &flags);
+            return match self.regexp_original_units(pattern)? {
+                Some(units) => self.new_regexp_units(&source, &units, &flags),
+                None => self.new_regexp(&source, &flags),
+            };
         }
         let source = if self.is_undefined(pattern) {
             String::new()
@@ -8762,7 +8769,10 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if self.is_regexp(pattern)? {
             let (source, _) = self.regexp_source(pattern)?;
-            return self.new_regexp(&source, flags);
+            return match self.regexp_original_units(pattern)? {
+                Some(units) => self.new_regexp_units(&source, &units, flags),
+                None => self.new_regexp(&source, flags),
+            };
         }
         let source = if self.is_undefined(pattern) {
             String::new()
@@ -9591,7 +9601,13 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_REGEXP {
             return Err(self.type_error("RegExp.prototype.source requires a RegExp receiver"));
         }
-        let text = self.regexp_parts(this)?.0;
+        let (text, units) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.text.clone(), object.code_units.clone())
+        };
+        if !units.is_empty() {
+            return self.new_string_units(&escape_regexp_pattern_units(&units));
+        }
         let shown = if text.is_empty() {
             "(?:)".to_owned()
         } else {
@@ -11358,8 +11374,10 @@ impl<'gc> Interp<'gc> {
         strict_caller: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         // Spec: ECMA-262 §19.2.1.1 step 2. Objects, including String wrapper
-        // objects, are not source text and are returned unchanged.
-        let Some(source) = self.primitive_string(input)? else {
+        // objects, are not source text and are returned unchanged. The exact
+        // UTF-16 units are retained: a lone surrogate in the source is real
+        // text, not a replacement character.
+        let Some(source) = self.primitive_string_units(input)? else {
             return Ok(input);
         };
         let caller_index = self
@@ -11387,7 +11405,7 @@ impl<'gc> Interp<'gc> {
             )
         };
         let inherited_strict = direct && strict_caller;
-        let script = parse_script_with_strict(&source, inherited_strict)
+        let script = parse_script_units(&source, inherited_strict)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         let strict_eval = script.strict;
         if !strict_eval {
@@ -11574,8 +11592,10 @@ impl<'gc> Interp<'gc> {
         strict_caller: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         // Spec: ECMA-262 §19.2.1.1 step 2. Objects, including String wrapper
-        // objects, are not source text and are returned unchanged.
-        let Some(source) = self.primitive_string(input)? else {
+        // objects, are not source text and are returned unchanged. The exact
+        // UTF-16 units are retained: a lone surrogate in the source is real
+        // text, not a replacement character.
+        let Some(source) = self.primitive_string_units(input)? else {
             return Ok(input);
         };
         let caller_index = self
@@ -11603,7 +11623,7 @@ impl<'gc> Interp<'gc> {
             )
         };
         let inherited_strict = direct && strict_caller;
-        let script = parse_script_with_strict(&source, inherited_strict)
+        let script = parse_script_units(&source, inherited_strict)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         let strict_eval = script.strict;
         // `$262.evalScript` evaluates a classic script, so global declaration
@@ -13001,6 +13021,19 @@ impl<'gc> Interp<'gc> {
         Ok((object.text.clone(), object.flags.clone()))
     }
 
+    /// Exact `[[OriginalSource]]` code units of a RegExp receiver whose literal
+    /// contained an unpaired surrogate; `None` when `text` is already exact.
+    fn regexp_original_units(&self, re: Val<'gc>) -> Result<Option<Vec<u16>>, Fail<'gc>> {
+        let Some(cell) = re.cell else {
+            return Ok(None);
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        if object.kind == KIND_REGEXP && !object.code_units.is_empty() {
+            return Ok(Some(object.code_units.clone()));
+        }
+        Ok(None)
+    }
+
     /// `regexp_statics` slots 0-8 are the `$1`-`$9` capture texts; slots
     /// 9-13 carry the legacy statics derived from the last match — input,
     /// lastMatch, lastParen, leftContext, rightContext (ECMA-262 §B.2.4).
@@ -13508,6 +13541,26 @@ fn escape_regexp_pattern(source: &str) -> String {
             _ => out.push(ch),
         }
         escaped = ch == '\\' && !escaped;
+    }
+    out
+}
+
+/// `EscapeRegExpPattern` (ECMA-262 §22.2.6.13.1) over exact UTF-16 pattern
+/// units: the same escaping as [`escape_regexp_pattern`], but an unpaired
+/// surrogate stays a code unit instead of becoming U+FFFD.
+fn escape_regexp_pattern_units(source: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(source.len());
+    let mut escaped = false;
+    for &unit in source {
+        match unit {
+            0x2F if !escaped => out.extend([u16::from(b'\\'), u16::from(b'/')]),
+            0x0A => out.extend([u16::from(b'\\'), u16::from(b'n')]),
+            0x0D => out.extend([u16::from(b'\\'), u16::from(b'r')]),
+            0x2028 => out.extend("\\u2028".encode_utf16()),
+            0x2029 => out.extend("\\u2029".encode_utf16()),
+            _ => out.push(unit),
+        }
+        escaped = unit == u16::from(b'\\') && !escaped;
     }
     out
 }

@@ -30,6 +30,23 @@ pub enum StorageError {
     UnknownIndex,
     /// A unique index already holds the key for a different record.
     Constraint,
+    /// A key range was inverted, or an open bound met an equal key.
+    InvalidKeyRange,
+    /// The object store is outside the transaction scope.
+    OutOfScope,
+    /// The transaction already committed or aborted.
+    TransactionInactive,
+    /// The operation is not allowed in this transaction mode.
+    InvalidMode,
+    /// An `IndexedDB` version was 0.
+    InvalidVersion,
+    /// The requested version was not above the stored version.
+    VersionError {
+        /// Version the caller asked for.
+        requested: u64,
+        /// Version already stored for the database.
+        existing: u64,
+    },
     /// A directory still has entries, so it was not removed.
     NotEmpty,
     /// A sync access handle already has the path.
@@ -76,6 +93,22 @@ impl fmt::Display for StorageError {
             Self::UnknownStore => formatter.write_str("unknown object store"),
             Self::UnknownIndex => formatter.write_str("unknown index"),
             Self::Constraint => formatter.write_str("unique index constraint failed"),
+            Self::InvalidKeyRange => formatter.write_str("key range is inverted or empty"),
+            Self::OutOfScope => {
+                formatter.write_str("object store is outside the transaction scope")
+            }
+            Self::TransactionInactive => formatter.write_str("transaction is no longer active"),
+            Self::InvalidMode => {
+                formatter.write_str("operation is not allowed in this transaction mode")
+            }
+            Self::InvalidVersion => formatter.write_str("IndexedDB version must be at least 1"),
+            Self::VersionError {
+                requested,
+                existing,
+            } => write!(
+                formatter,
+                "requested version {requested} is not above existing version {existing}"
+            ),
             Self::NotEmpty => formatter.write_str("directory is not empty"),
             Self::Busy => formatter.write_str("path is locked by a sync access handle"),
             Self::TooLarge => formatter.write_str("storage length overflow"),

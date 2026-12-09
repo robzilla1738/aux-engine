@@ -4,8 +4,12 @@
 //! plus `WebCrypto`, a `WebAuthn` ceremony, and HTML structured clone.
 //!
 //! Spec: Aux Engine SPEC §17. Object stores follow the `IndexedDB` model of
-//! records and secondary indexes. Files follow the origin-private file system
-//! shape. Cache entries store request and response bytes.
+//! records and secondary indexes. Transactions scope reads and writes, key
+//! ranges select records and index keys, cursors walk them in either
+//! direction, and a versionchange transaction creates or deletes stores and
+//! indexes while it holds the database version. Files follow the
+//! origin-private file system shape. Cache entries store request and response
+//! bytes.
 //!
 //! Quota failures return [`error::StorageError::QuotaExceeded`] and do not
 //! shorten a value to make it fit. This is not a WPT run and it does not claim
@@ -32,6 +36,9 @@ mod codec;
 mod durable;
 mod error;
 mod idb;
+mod idb_cursor;
+mod idb_range;
+mod idb_tx;
 mod opfs;
 mod web_storage;
 
@@ -42,7 +49,10 @@ pub use clone::{
 };
 pub use durable::DurablePartition;
 pub use error::StorageError;
-pub use idb::IndexSpec;
+pub use idb::{IndexSpec, IndexedRecord};
+pub use idb_cursor::{CursorDirection, IndexCursor, IndexEntry, RecordEntry, StoreCursor};
+pub use idb_range::IdbKeyRange;
+pub use idb_tx::{IdbMode, IdbTransaction};
 pub use opfs::SyncHandle;
 pub use web_storage::{WebStorageArea, WebStorageItem, WebStorageKind, WebStorageSet};
 

@@ -8227,3 +8227,622 @@ fn flex_nested_flex_item_minimum_sums_a_single_line_container() -> Result<(), St
     near("sibling width", kids[1].rect.width, 260.0)?;
     Ok(())
 }
+
+
+// --- Inline formatting edges ------------------------------------------------
+//
+// Spec: CSS 2.2 §9.10 (bidi reordering of a line), §10.8 (line height and
+// vertical-align), §10.8.1 (inline-block baseline), CSS Writing Modes 4 §5.
+// The built-in face at 20px is 20px per character, 16px ascent, 4px descent,
+// and no line gap.
+
+fn glyph_boxes(fragment: &Fragment) -> Vec<(f64, f64, u32)> {
+    let mut all = Vec::new();
+    collect(fragment, &mut all);
+    let mut glyphs: Vec<(f64, f64, u32)> = all
+        .iter()
+        .flat_map(|node| node.glyphs.iter())
+        .map(|glyph| (glyph.x, glyph.y, glyph.cluster))
+        .collect();
+    glyphs.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    glyphs
+}
+
+fn expect_numbers(label: &str, actual: &[f64], expected: &[f64]) -> Result<(), String> {
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "{label}: {} values != {}",
+            actual.len(),
+            expected.len()
+        ));
+    }
+    for (index, (got, want)) in actual.iter().zip(expected).enumerate() {
+        near(&format!("{label}[{index}]"), *got, *want)?;
+    }
+    Ok(())
+}
+
+fn inline_blocks(root: &Fragment) -> Vec<&Fragment> {
+    let mut all = Vec::new();
+    collect(root, &mut all);
+    all.into_iter()
+        .filter(|node| matches!(node.kind, FragmentKind::InlineBlock))
+        .collect()
+}
+
+fn inline_block_styles(extra: &[(&str, &str)]) -> ComputedStyle {
+    let mut pairs = vec![
+        ("display", "inline-block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ];
+    pairs.extend_from_slice(extra);
+    styles(&pairs)
+}
+
+fn rtl_atomic_style(width: &str) -> ComputedStyle {
+    styles(&[
+        ("display", "inline-block"),
+        ("direction", "rtl"),
+        ("unicode-bidi", "isolate"),
+        ("height", "20px"),
+        ("width", width),
+    ])
+}
+
+#[test]
+fn bidi_places_an_atomic_inline_at_the_rtl_paragraph_level() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("direction", "rtl"),
+    ]);
+    let box_style = inline_block_styles(&[("width", "20px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    // Ink is 40 (text) + 20 (box). An RTL paragraph flushes the line right, and
+    // the neutral object sits at the paragraph level, left of the LTR text.
+    let placed = inline_blocks(&tree.fragment_tree.root)
+        .into_iter()
+        .next()
+        .ok_or("missing inline-block")?;
+    near("box x", placed.rect.x, 140.0)?;
+    near("box y", placed.rect.y, 0.0)?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    expect_numbers(
+        "glyph x",
+        &glyphs.iter().map(|glyph| glyph.0).collect::<Vec<_>>(),
+        &[160.0, 180.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 24.0)?;
+    Ok(())
+}
+
+#[test]
+fn bidi_reverses_adjacent_rtl_atomics_in_an_ltr_paragraph() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let narrow = rtl_atomic_style("20px");
+    let wide = rtl_atomic_style("40px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&narrow, Vec::new())),
+            Node::Element(element(&wide, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut boxes: Vec<(f64, f64)> = inline_blocks(&tree.fragment_tree.root)
+        .into_iter()
+        .map(|node| (node.rect.x, node.rect.width))
+        .collect();
+    boxes.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Rule L2 reverses the level-1 run, so the wide box is painted first.
+    if boxes.len() != 2 {
+        return Err(format!("{} inline blocks", boxes.len()));
+    }
+    near("left x", boxes[0].0, 40.0)?;
+    near("left width", boxes[0].1, 40.0)?;
+    near("right x", boxes[1].0, 80.0)?;
+    near("right width", boxes[1].1, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_length_raises_glyphs_and_grows_the_line() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let raised = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "5px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&raised, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // The raised box adds 5px of ascent and gives up 5px of descent.
+    expect_numbers(
+        "baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[21.0, 16.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 25.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_super_and_sub_use_the_recommended_offsets() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let superscript = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "super"),
+    ]);
+    let subscript = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "sub"),
+    ]);
+    let sup_root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&superscript, vec![Node::Text("B")])),
+        ],
+    );
+    let raised = layout(&sup_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let raised_glyphs = glyph_boxes(&raised.fragment_tree.root);
+    // `super` raises by 1/3em, which moves the shared baseline up with it.
+    expect_numbers(
+        "super baseline",
+        &raised_glyphs
+            .iter()
+            .map(|glyph| glyph.1)
+            .collect::<Vec<_>>(),
+        &[20.0 / 3.0 + 16.0, 16.0],
+    )?;
+    let lower_root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&subscript, vec![Node::Text("B")])),
+        ],
+    );
+    let lowered = layout(&lower_root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let lowered_glyphs = glyph_boxes(&lowered.fragment_tree.root);
+    // `sub` lowers by 1/5em and does not move the baseline.
+    expect_numbers(
+        "sub baseline",
+        &lowered_glyphs
+            .iter()
+            .map(|glyph| glyph.1)
+            .collect::<Vec<_>>(),
+        &[16.0, 20.0],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_middle_centers_the_box_on_half_the_x_height() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let middle = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "middle"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&middle, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // The box midpoint lands on the baseline plus half the 0.5em x-height, so
+    // the 20px box is lowered by 6 (its own half difference) + 5.
+    expect_numbers(
+        "middle baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[16.0, 27.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 31.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_text_top_aligns_with_the_parent_content_area() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let large = styles(&[
+        ("display", "inline"),
+        ("font-size", "40px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "text-top"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // The 40px box (32 ascent, 8 descent) drops 16 so its top meets the
+    // 20px parent's content top; the baseline stays on the strut.
+    expect_numbers(
+        "text-top baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[16.0, 32.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_bottom_uses_the_finished_line_box() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let large = styles(&[
+        ("display", "inline"),
+        ("font-size", "40px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "bottom"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // `bottom` does not contribute to the line box: the 20px strut wins, and
+    // the 40px box is raised 4 so its bottom edge sits on the line bottom.
+    expect_numbers(
+        "bottom baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[16.0, 12.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_percentage_resolves_against_the_element_line_height() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let raised = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("line-height", "30px"),
+        ("vertical-align", "50%"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&raised, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // 50% of the 30px line-height is a 15px raise over the 26px baseline.
+    expect_numbers(
+        "percentage baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[30.0 + 6.0, 15.0 + 6.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_applies_to_an_atomic_inline_block() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let box_style = inline_block_styles(&[
+        ("width", "20px"),
+        ("height", "20px"),
+        ("vertical-align", "5px"),
+        ("margin-left", "0px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let box_ = inline_blocks(&tree.fragment_tree.root)
+        .into_iter()
+        .next()
+        .ok_or("missing inline-block")?;
+    near("box y", box_.rect.y, 0.0)?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    expect_numbers(
+        "atomic baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[25.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 29.0)?;
+    Ok(())
+}
+
+#[test]
+fn unknown_inline_vertical_align_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let span = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("vertical-align", "sideways"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&span, vec![Node::Text("B")]))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "vertical-align",
+        "sideways",
+    )
+}
+
+#[test]
+fn block_vertical_align_does_not_move_its_own_text() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "middle"),
+    ]);
+    let root = element(&root_style, vec![Node::Text("A")]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    expect_numbers(
+        "block baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[16.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_line_height_grows_the_line_box_and_moves_the_baseline() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let tall = styles(&[
+        ("display", "inline"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("line-height", "40px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&tall, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    // Half-leading (40 - 20) / 2 pushes the inline box's content down by 10.
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    expect_numbers(
+        "line-height baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[26.0, 26.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_block_over_hidden_uses_its_bottom_margin_edge_as_the_baseline() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let visible = inline_block_styles(&[]);
+    let hidden = inline_block_styles(&[("overflow-x", "hidden"), ("overflow-y", "hidden")]);
+    for (overflow, expected_height, expected_baseline) in
+        [("visible", 20.0, 16.0), ("hidden", 24.0, 20.0)]
+    {
+        let box_style = if overflow == "visible" {
+            &visible
+        } else {
+            &hidden
+        };
+        let root = element(
+            &root_style,
+            vec![
+                Node::Text("B"),
+                Node::Element(element(box_style, vec![Node::Text("A")])),
+            ],
+        );
+        let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        near(
+            overflow,
+            tree.fragment_tree.root.rect.height,
+            expected_height,
+        )?;
+        let glyphs = glyph_boxes(&tree.fragment_tree.root);
+        expect_numbers(
+            overflow,
+            &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+            &[expected_baseline, 16.0],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_block_wraps_away_from_a_word_that_has_no_break_opportunity() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("width", "100px"),
+    ]);
+    let box_style = inline_block_styles(&[("width", "80px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let box_ = inline_blocks(&tree.fragment_tree.root)
+        .into_iter()
+        .next()
+        .ok_or("missing inline-block")?;
+    // The atomic box is its own break opportunity even though "AB" has none.
+    near("wrapped x", box_.rect.x, 0.0)?;
+    near("wrapped y", box_.rect.y, 20.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_block_fits_the_line_at_the_exact_width() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("width", "100px"),
+    ]);
+    let box_style = inline_block_styles(&[("width", "60px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("AB"),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let box_ = inline_blocks(&tree.fragment_tree.root)
+        .into_iter()
+        .next()
+        .ok_or("missing inline-block")?;
+    near("exact x", box_.rect.x, 40.0)?;
+    near("exact y", box_.rect.y, 0.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 24.0)?;
+    Ok(())
+}
+
+#[test]
+fn inline_block_wider_than_the_line_overflows_instead_of_wrapping_inside() -> Result<(), String> {
+    let root_style = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("width", "100px"),
+    ]);
+    let box_style = inline_block_styles(&[("width", "120px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&box_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let box_ = inline_blocks(&tree.fragment_tree.root)
+        .into_iter()
+        .next()
+        .ok_or("missing inline-block")?;
+    near("overflow x", box_.rect.x, 0.0)?;
+    near("overflow y", box_.rect.y, 0.0)?;
+    near("overflow width", box_.rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_text_bottom_aligns_with_the_parent_content_area() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let large = styles(&[
+        ("display", "inline"),
+        ("font-size", "40px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "text-bottom"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // The 40px box (8px descent) rises 4 so its bottom edge meets the 20px
+    // parent's content bottom at baseline + 4.
+    expect_numbers(
+        "text-bottom baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[36.0, 32.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_align_top_aligns_with_the_line_box_top() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let large = styles(&[
+        ("display", "inline"),
+        ("font-size", "40px"),
+        ("font-family", "Aux Mono"),
+        ("vertical-align", "top"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let glyphs = glyph_boxes(&tree.fragment_tree.root);
+    // `top` also stays out of the line box: the 32px box descends 16 from the
+    // 16px line top, so its baseline is 16 below the line baseline.
+    expect_numbers(
+        "top baseline",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[16.0, 32.0],
+    )?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}

@@ -3,14 +3,24 @@
 //! Inline formatting context.
 //!
 //! Spec: CSS 2.2 §9.2.2 and §9.4.2 (atomic inlines and inline formatting),
-//! §10.3.9 (inline-block shrink-to-fit), §9.5 (floats shorten line boxes);
-//! CSS Text 3 §4.1 (white space) and §5 (line breaking and alignment).
+//! §10.3.9 (inline-block shrink-to-fit), §9.5 (floats shorten line boxes),
+//! §9.10 (bidi reordering of a line), §10.8 (line height and `vertical-align`);
+//! CSS Text 3 §4.1 (white space) and §5 (line breaking and alignment);
+//! CSS Writing Modes 4 §5 (L1/L2 applied per line box).
 //! Wrapping is greedy over UAX #14 opportunities, plus `word-break: break-all`
 //! and `overflow-wrap`. An atomic inline is one unbreakable margin box.
 //! Missing glyphs stay in the line.
+//!
+//! A line is fitted in logical order and painted in visual order: units are
+//! shaped clusters (their UAX #9 level comes from shaping) and atomic inline
+//! boxes (a neutral U+FFFC object at the level of their own `direction`).
+//! Line-end white space and the terminating newline take the paragraph level
+//! (rule L1); the painted sequence applies rule L2.
 
+use ae_css::LengthPercentage;
 use ae_style::ComputedStyle;
-use ae_text::{Cluster, FontSet, shape_text};
+use ae_style::computed::PropertyValue;
+use ae_text::{BaseDirection, BidiParams, Cluster, FontSet, resolved_levels, shape_text};
 
 use crate::block::{BlockContext, collect_inline_items, layout_block};
 use crate::constraint::ConstraintSpace;
@@ -21,8 +31,8 @@ use crate::fragment::{Fragment, FragmentKind, PhysicalRect, PositionedGlyph, tra
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, Node};
 use crate::used::{
-    Display, Inherited, OverflowWrap, Role, TextAlign, UsedStyle, WhiteSpace, WordBreak, margin_px,
-    resolve, resolve_length,
+    Display, Inherited, OverflowAxes, OverflowWrap, Role, TextAlign, UsedStyle, WhiteSpace,
+    WordBreak, margin_px, resolve, resolve_length,
 };
 
 pub(crate) struct InlineItem<'a> {
@@ -118,6 +128,113 @@ struct AtomicBox {
     above: f64,
     below: f64,
     baseline: f64,
+    align: VerticalAlign,
+    /// Font size of the box, the basis for `sub` and `super`.
+    font_size: f64,
+    /// UAX #9 level of the neutral object the box contributes to the line.
+    level: u8,
+}
+
+/// `vertical-align` of one inline-level box.
+///
+/// Spec: CSS 2.2 §10.8.1. `sub` and `super` offsets are UA-defined; this
+/// implementation uses the CSS 2.1 recommendation (−0.2em and +1/3em).
+/// `middle` needs half the parent's x-height, which the face API does not
+/// expose, so this UA uses half of 0.5em (`0.25em`). `top` and `bottom`
+/// resolve against the finished line box and therefore do not change it.
+#[derive(Clone, Copy)]
+enum VerticalAlign {
+    Baseline,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    Middle,
+    Top,
+    Bottom,
+    /// `<length>` or `<percentage>` raise; positive is up.
+    Raise(f64),
+}
+
+/// Parent metrics `vertical-align` resolves against.
+#[derive(Clone, Copy)]
+struct AlignBasis {
+    /// Font size of the aligned box, the basis for `sub` and `super`.
+    font_size: f64,
+    /// Parent content-area top, as a distance above the baseline.
+    parent_ascent: f64,
+    /// Parent content-area bottom, as a distance below the baseline.
+    parent_descent: f64,
+    /// Parent font size, the basis for the `middle` x-height.
+    parent_font_size: f64,
+    /// Line box ascent, used only by `top` and `bottom`.
+    line_ascent: f64,
+    /// Line box height, used only by `top` and `bottom`.
+    line_height: f64,
+}
+
+impl VerticalAlign {
+    /// Distance the box is raised above the baseline; negative lowers.
+    fn shift(self, box_ascent: f64, box_descent: f64, basis: &AlignBasis) -> f64 {
+        match self {
+            Self::Baseline => 0.0,
+            Self::Raise(px) => px,
+            Self::Sub => -0.2 * basis.font_size,
+            Self::Super => basis.font_size / 3.0,
+            Self::TextTop => basis.parent_ascent - box_ascent,
+            Self::TextBottom => box_descent - basis.parent_descent,
+            Self::Middle => -(box_ascent - box_descent) / 2.0 - 0.25 * basis.parent_font_size,
+            Self::Top => basis.line_ascent - box_ascent,
+            Self::Bottom => box_descent - (basis.line_height - basis.line_ascent),
+        }
+    }
+
+    /// `top` and `bottom` align to the finished line box, so they cannot
+    /// contribute to it while it is being fitted.
+    fn detached(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+struct Run {
+    is_float: bool,
+    is_marker: bool,
+    element: Option<usize>,
+    shaped: Option<ShapedRun>,
+    atomic: Option<AtomicBox>,
+    lead: f64,
+    tail: f64,
+    edges: Vec<RelEdge>,
+    marker_ascent: f64,
+    marker_descent: f64,
+    align: VerticalAlign,
+    /// Font size of the box, for `sub`, `super`, and `middle`.
+    font_size: f64,
+    /// Used `line-height` of the box; `None` is `normal`.
+    line_height: Option<f64>,
+    /// UAX #9 level for a non-text unit (atomic box or marker).
+    level: u8,
+}
+
+impl Run {
+    fn new(is_float: bool, is_marker: bool, element: Option<usize>) -> Self {
+        Self {
+            is_float,
+            is_marker,
+            element,
+            shaped: None,
+            atomic: None,
+            lead: 0.0,
+            tail: 0.0,
+            edges: Vec::new(),
+            marker_ascent: 0.0,
+            marker_descent: 0.0,
+            align: VerticalAlign::Baseline,
+            font_size: 0.0,
+            line_height: None,
+            level: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,7 +250,9 @@ pub(crate) fn layout_lines(
     resume: Option<&BreakToken>,
 ) -> Result<LineLayout, LayoutError> {
     let runs = shape_items(items, ctx)?;
-    let (strut_ascent, strut_height) = strut(ctx);
+    let strut = strut(ctx);
+    let strut_ascent = strut.ascent;
+    let strut_height = strut.height;
     let mut cursor = resume_cursor(&runs, resume);
     let mut local_y = ctx.content_y;
     let mut lines = Vec::new();
@@ -177,7 +296,7 @@ pub(crate) fn layout_lines(
             0.0
         };
         let available = (band.width - indent).max(0.0);
-        let fitted = fit_line(&runs, cursor, available);
+        let fitted = fit_line(&runs, cursor, available, &strut);
         if let Some(limit) = ctx.constraint.fragmentainer_block_size
             && !lines.is_empty()
             && local_y + fitted.height.max(strut_height) > limit + EPS
@@ -232,19 +351,6 @@ fn single_line_bounds(spans: Vec<(Vec<usize>, PhysicalRect)>) -> Vec<(Vec<usize>
         .collect()
 }
 
-struct Run {
-    is_float: bool,
-    is_marker: bool,
-    element: Option<usize>,
-    shaped: Option<ShapedRun>,
-    atomic: Option<AtomicBox>,
-    lead: f64,
-    tail: f64,
-    edges: Vec<RelEdge>,
-    marker_ascent: f64,
-    marker_descent: f64,
-}
-
 struct Band {
     x: f64,
     width: f64,
@@ -263,57 +369,45 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
     for (index, item) in items.iter().enumerate() {
         let (lead, tail) = edge_gaps(&item.edges);
         match &item.body {
-            InlineBody::Float(_) => runs.push(Run {
-                is_float: true,
-                is_marker: false,
-                element: Some(index),
-                shaped: None,
-                atomic: None,
-                lead: 0.0,
-                tail: 0.0,
-                edges: Vec::new(),
-                marker_ascent: 0.0,
-                marker_descent: 0.0,
-            }),
+            InlineBody::Float(_) => {
+                let mut run = Run::new(true, false, Some(index));
+                run.edges = Vec::new();
+                runs.push(run);
+            }
             InlineBody::Marker => {
                 let (ascent, descent) = edge_font(&item.edges);
-                runs.push(Run {
-                    is_float: false,
-                    is_marker: true,
-                    element: None,
-                    shaped: None,
-                    atomic: None,
-                    lead,
-                    tail,
-                    edges: item.edges.clone(),
-                    marker_ascent: ascent,
-                    marker_descent: descent,
-                });
+                let mut run = Run::new(false, true, None);
+                run.lead = lead;
+                run.tail = tail;
+                run.edges.clone_from(&item.edges);
+                run.marker_ascent = ascent;
+                run.marker_descent = descent;
+                runs.push(run);
             }
-            InlineBody::Atomic { element, inherited } => runs.push(Run {
-                is_float: false,
-                is_marker: false,
-                element: Some(index),
-                shaped: None,
-                atomic: Some(layout_atomic(element, *inherited, ctx)?),
-                lead,
-                tail,
-                edges: item.edges.clone(),
-                marker_ascent: 0.0,
-                marker_descent: 0.0,
-            }),
-            InlineBody::Ruby { element, inherited } => runs.push(Run {
-                is_float: false,
-                is_marker: false,
-                element: Some(index),
-                shaped: None,
-                atomic: Some(layout_ruby(element, *inherited, ctx)?),
-                lead,
-                tail,
-                edges: item.edges.clone(),
-                marker_ascent: 0.0,
-                marker_descent: 0.0,
-            }),
+            InlineBody::Atomic { element, inherited } => {
+                let atomic = layout_atomic(element, *inherited, ctx)?;
+                let mut run = Run::new(false, false, Some(index));
+                run.lead = lead;
+                run.tail = tail;
+                run.edges.clone_from(&item.edges);
+                run.align = atomic.align;
+                run.level = atomic.level;
+                run.font_size = atomic.font_size;
+                run.atomic = Some(atomic);
+                runs.push(run);
+            }
+            InlineBody::Ruby { element, inherited } => {
+                let atomic = layout_ruby(element, *inherited, ctx)?;
+                let mut run = Run::new(false, false, Some(index));
+                run.lead = lead;
+                run.tail = tail;
+                run.edges.clone_from(&item.edges);
+                run.align = atomic.align;
+                run.level = atomic.level;
+                run.font_size = atomic.font_size;
+                run.atomic = Some(atomic);
+                runs.push(run);
+            }
             InlineBody::Text {
                 text,
                 style,
@@ -325,29 +419,94 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                     continue;
                 }
                 let shaped = shape_text(&prepared, &used.font, ctx.fonts)?;
-                runs.push(Run {
-                    is_float: false,
-                    is_marker: false,
-                    element: None,
-                    atomic: None,
-                    lead,
-                    tail,
-                    edges: item.edges.clone(),
-                    marker_ascent: 0.0,
-                    marker_descent: 0.0,
-                    shaped: Some(ShapedRun {
-                        clusters: shaped.clusters,
-                        letter_spacing: used.letter_spacing,
-                        word_spacing: used.word_spacing,
-                        word_break: used.word_break,
-                        overflow_wrap: used.overflow_wrap,
-                        wraps: wraps(used.white_space),
-                    }),
+                let mut run = Run::new(false, false, None);
+                run.lead = lead;
+                run.tail = tail;
+                run.edges.clone_from(&item.edges);
+                run.align = inline_align(style, &used)?;
+                run.font_size = used.font_size;
+                run.line_height = used.line_height;
+                run.shaped = Some(ShapedRun {
+                    clusters: shaped.clusters,
+                    letter_spacing: used.letter_spacing,
+                    word_spacing: used.word_spacing,
+                    word_break: used.word_break,
+                    overflow_wrap: used.overflow_wrap,
+                    wraps: wraps(used.white_space),
                 });
+                runs.push(run);
             }
         }
     }
     Ok(runs)
+}
+
+/// `vertical-align` of the inline box an element's own text belongs to.
+///
+/// Spec: CSS 2.2 §10.8. The property applies to inline-level boxes, so the
+/// containing element must itself be inline-level; a value on a block box is
+/// ignored, as in the spec's definition of the property.
+fn inline_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAlign, LayoutError> {
+    if used.display != Display::Inline {
+        return Ok(VerticalAlign::Baseline);
+    }
+    vertical_align(style, used)
+}
+
+fn vertical_align(style: &ComputedStyle, used: &UsedStyle) -> Result<VerticalAlign, LayoutError> {
+    let Some(value) = style.get("vertical-align") else {
+        return Ok(VerticalAlign::Baseline);
+    };
+    // Spec: CSS 2.2 §10.8.1. A percentage raises by that share of the
+    // element's used `line-height`; `normal` has no used length, so the
+    // conventional 1.2em fallback stands in for it.
+    let line_height = used.line_height.unwrap_or(used.font_size * 1.2);
+    match value {
+        PropertyValue::Keyword(keyword) => Ok(match keyword.as_str() {
+            "baseline" => VerticalAlign::Baseline,
+            "sub" => VerticalAlign::Sub,
+            "super" => VerticalAlign::Super,
+            "text-top" => VerticalAlign::TextTop,
+            "text-bottom" => VerticalAlign::TextBottom,
+            "middle" => VerticalAlign::Middle,
+            "top" => VerticalAlign::Top,
+            "bottom" => VerticalAlign::Bottom,
+            other => return Err(LayoutError::unsupported("vertical-align", other)),
+        }),
+        PropertyValue::Percentage(percent) => {
+            Ok(VerticalAlign::Raise(line_height * percent / 100.0))
+        }
+        PropertyValue::LengthPercentage(length) => Ok(VerticalAlign::Raise(
+            resolve_length(
+                length,
+                used.font_size,
+                used.root_font_size,
+                Some(line_height),
+            )
+            .unwrap_or(0.0),
+        )),
+        // `vertical-align` is not in the length-property table, so a raw length
+        // arrives as tokens.
+        PropertyValue::Tokens(tokens) => match LengthPercentage::parse(tokens) {
+            Ok(length) => Ok(VerticalAlign::Raise(
+                resolve_length(
+                    &length,
+                    used.font_size,
+                    used.root_font_size,
+                    Some(line_height),
+                )
+                .unwrap_or(0.0),
+            )),
+            Err(_) => Err(LayoutError::unsupported(
+                "vertical-align",
+                &value.serialize(),
+            )),
+        },
+        other => Err(LayoutError::unsupported(
+            "vertical-align",
+            &other.serialize(),
+        )),
+    }
 }
 
 fn edge_gaps(edges: &[RelEdge]) -> (f64, f64) {
@@ -424,10 +583,25 @@ fn token_at(runs: &[Run], cursor: Cursor) -> BreakToken {
     }
 }
 
-fn strut(ctx: &LineContext<'_>) -> (f64, f64) {
+/// The line box's strut: the block container's font and `line-height`.
+#[derive(Clone, Copy)]
+struct Strut {
+    ascent: f64,
+    descent: f64,
+    height: f64,
+    font_size: f64,
+}
+
+fn strut(ctx: &LineContext<'_>) -> Strut {
     let index = ctx.fonts.match_family(&ctx.block.font).unwrap_or(0);
     let Some(face) = ctx.fonts.get(index) else {
-        return (ctx.block.font_size * 0.8, ctx.block.font_size);
+        let ascent = ctx.block.font_size * 0.8;
+        return Strut {
+            ascent,
+            descent: ctx.block.font_size - ascent,
+            height: ctx.block.font_size,
+            font_size: ctx.block.font_size,
+        };
     };
     let (ascent, descent, gap) = face.line_box();
     let ascent = face.scale_px(ascent, ctx.block.font_size);
@@ -437,9 +611,19 @@ fn strut(ctx: &LineContext<'_>) -> (f64, f64) {
     match ctx.block.line_height {
         Some(height) => {
             let half = (height - content) / 2.0;
-            (ascent + half, height.max(0.0))
+            Strut {
+                ascent: ascent + half,
+                descent: descent + half,
+                height: height.max(0.0),
+                font_size: ctx.block.font_size,
+            }
         }
-        None => (ascent + gap / 2.0, (content + gap).max(0.0)),
+        None => Strut {
+            ascent: ascent + gap / 2.0,
+            descent: descent + gap / 2.0,
+            height: (content + gap).max(0.0),
+            font_size: ctx.block.font_size,
+        },
     }
 }
 
@@ -468,7 +652,7 @@ struct LineInk {
     progressed: bool,
 }
 
-fn fit_line(runs: &[Run], start: Cursor, available: f64) -> Fit {
+fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
     let mut line = LineInk {
         end: start,
         ink: 0.0,
@@ -495,16 +679,12 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64) -> Fit {
             continue;
         }
         if let Some(atomic) = runs[line.end.item].atomic.as_ref() {
-            let lead = runs[line.end.item].lead;
-            let tail = runs[line.end.item].tail;
-            let Some(next_ink) = absorb_atomic(
-                atomic,
-                line.progressed,
-                line.ink + lead,
-                available,
-                &mut line.ascent,
-                &mut line.descent,
-            ) else {
+            let run = &runs[line.end.item];
+            let lead = run.lead;
+            let tail = run.tail;
+            let Some(next_ink) =
+                absorb_atomic(atomic, run, line.ink + lead, available, strut, &mut line)
+            else {
                 break;
             };
             line.ink = next_ink + tail;
@@ -513,7 +693,7 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64) -> Fit {
             line.end.cluster = 0;
             continue;
         }
-        if !consume_text(runs, &mut line, available) {
+        if !consume_text(runs, &mut line, available, strut) {
             break;
         }
     }
@@ -535,7 +715,7 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64) -> Fit {
     }
 }
 
-fn consume_text(runs: &[Run], line: &mut LineInk, available: f64) -> bool {
+fn consume_text(runs: &[Run], line: &mut LineInk, available: f64, strut: &Strut) -> bool {
     let Some(cluster) = cluster_of(runs, &line.end) else {
         return false;
     };
@@ -574,8 +754,15 @@ fn consume_text(runs: &[Run], line: &mut LineInk, available: f64) -> bool {
         line.progressed = true;
         if !cluster.is_space {
             line.ink = next;
-            line.ascent = line.ascent.max(cluster.ascent);
-            line.descent = line.descent.max(cluster.descent);
+            let run = &runs[line.end.item];
+            // Spec: CSS 2.2 §10.8.1. `top` and `bottom` align to the finished
+            // line box, so those boxes do not contribute to it.
+            if !run.align.detached() {
+                let (ascent, descent) = cluster_extent(cluster, run.line_height);
+                let shift = run.align.shift(ascent, descent, &align_basis(run, strut));
+                line.ascent = line.ascent.max(ascent + shift);
+                line.descent = line.descent.max(descent - shift);
+            }
         } else if lead > 0.0 {
             line.ink += lead;
         }
@@ -601,19 +788,63 @@ fn consume_text(runs: &[Run], line: &mut LineInk, available: f64) -> bool {
     false
 }
 
+/// Line box ascent and descent a text cluster contributes.
+///
+/// Spec: CSS 2.2 §10.8.1. When the inline box has a used `line-height`, the
+/// font's content area is centered in it and the half-leading extends the
+/// box above and below; `line-height: normal` contributes the font's own
+/// content area plus its line gap.
+fn cluster_extent(cluster: &Cluster, line_height: Option<f64>) -> (f64, f64) {
+    match line_height {
+        None => (
+            cluster.ascent + cluster.line_gap / 2.0,
+            cluster.descent + cluster.line_gap / 2.0,
+        ),
+        Some(height) => {
+            let half = (height - (cluster.ascent + cluster.descent)) / 2.0;
+            (cluster.ascent + half, cluster.descent + half)
+        }
+    }
+}
+
+fn align_basis(run: &Run, strut: &Strut) -> AlignBasis {
+    AlignBasis {
+        font_size: run.font_size,
+        parent_ascent: strut.ascent,
+        parent_descent: strut.descent,
+        parent_font_size: strut.font_size,
+        line_ascent: 0.0,
+        line_height: 0.0,
+    }
+}
+
+/// Alignment basis for painting, where the finished line box is known.
+fn painted_basis(run: &Run, strut: &Strut, line_ascent: f64, line_height: f64) -> AlignBasis {
+    AlignBasis {
+        line_ascent,
+        line_height,
+        ..align_basis(run, strut)
+    }
+}
+
 fn absorb_atomic(
     atomic: &AtomicBox,
-    progressed: bool,
+    run: &Run,
     ink: f64,
     available: f64,
-    ascent: &mut f64,
-    descent: &mut f64,
+    strut: &Strut,
+    line: &mut LineInk,
 ) -> Option<f64> {
-    if progressed && ink + atomic.margin_width > available + EPS {
+    if line.progressed && ink + atomic.margin_width > available + EPS {
         return None;
     }
-    *ascent = ascent.max(atomic.above);
-    *descent = descent.max(atomic.below);
+    if !run.align.detached() {
+        let shift = run
+            .align
+            .shift(atomic.above, atomic.below, &align_basis(run, strut));
+        line.ascent = line.ascent.max(atomic.above + shift);
+        line.descent = line.descent.max(atomic.below - shift);
+    }
     Some(ink + atomic.margin_width)
 }
 
@@ -666,46 +897,213 @@ struct LineFrame<'a> {
     ctx: &'a LineContext<'a>,
 }
 
+/// One painted unit of a line, in logical order.
+///
+/// A shaped cluster or an inline-level box (atomic inline, ruby, or a marker
+/// that only generates a zero-width box).
+#[derive(Clone, Copy)]
+struct Unit {
+    run: usize,
+    cluster: Option<usize>,
+}
+
 fn build_line(
     runs: &[Run],
     start: Cursor,
     fitted: &Fit,
     frame: &LineFrame<'_>,
 ) -> (Fragment, Vec<(Vec<usize>, PhysicalRect)>) {
-    let free = (frame.band.width - frame.indent - fitted.ink).max(0.0);
-    let align = align_offset(frame.ctx.block.text_align, frame.ctx.block, free);
-    let mut pen = frame.band.x + frame.indent + align;
-    let baseline = frame.y + frame.ascent;
-    let mut children = Vec::new();
-    let mut open = std::collections::BTreeMap::<Vec<usize>, OpenInline>::new();
-    let mut cursor = Cursor {
-        item: start.item,
-        cluster: start.cluster,
-    };
-    while cursor.item < fitted.end.item
-        || (cursor.item == fitted.end.item && cursor.cluster < fitted.end.cluster)
-    {
+    let units = line_units(runs, start, fitted.end);
+    let levels = unit_levels(runs, &units, frame.ctx.block.direction);
+    let mut painter = Painter::new(runs, units, visual_order(&levels), frame, fitted.ink);
+    painter.paint();
+    let mut line = Fragment::new(
+        FragmentKind::Line,
+        PhysicalRect::new(frame.band.x, frame.y, frame.band.width, frame.height),
+    );
+    line.children = painter.children;
+    let spans = painter
+        .open
+        .into_iter()
+        .map(|(path, span)| (path, inline_padding_box(&span, painter.baseline)))
+        .collect();
+    (line, spans)
+}
+
+/// Paints one line's units in visual order.
+///
+/// Spec: CSS 2.2 §9.10 and CSS Writing Modes 4 §5. Logical order decides
+/// where a line breaks; the painted order is the UAX #9 L2 reordering.
+struct Painter<'a, 'b> {
+    runs: &'a [Run],
+    units: Vec<Unit>,
+    order: Vec<usize>,
+    /// First and last visual slot of each run, so edge padding lands once.
+    first: Vec<usize>,
+    last: Vec<usize>,
+    /// Whether the line carries a run's first and last unit.
+    extents: Vec<(bool, bool)>,
+    frame: &'a LineFrame<'b>,
+    strut: Strut,
+    pen: f64,
+    baseline: f64,
+    children: Vec<Fragment>,
+    open: std::collections::BTreeMap<Vec<usize>, OpenInline>,
+}
+
+impl<'a, 'b> Painter<'a, 'b> {
+    fn new(
+        runs: &'a [Run],
+        units: Vec<Unit>,
+        order: Vec<usize>,
+        frame: &'a LineFrame<'b>,
+        ink: f64,
+    ) -> Self {
+        let mut first = vec![usize::MAX; runs.len()];
+        let mut last = vec![usize::MAX; runs.len()];
+        for (slot, index) in order.iter().enumerate() {
+            let run = units[*index].run;
+            if first[run] == usize::MAX {
+                first[run] = slot;
+            }
+            last[run] = slot;
+        }
+        let extents = run_extents(runs, &units);
+        let free = (frame.band.width - frame.indent - ink).max(0.0);
+        let align = align_offset(frame.ctx.block.text_align, frame.ctx.block, free);
+        Self {
+            runs,
+            units,
+            order,
+            first,
+            last,
+            extents,
+            frame,
+            strut: strut(frame.ctx),
+            pen: frame.band.x + frame.indent + align,
+            baseline: frame.y + frame.ascent,
+            children: Vec::new(),
+            open: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn paint(&mut self) {
+        let mut slot = 0;
+        while slot < self.order.len() {
+            let unit = self.units[self.order[slot]];
+            if slot == self.first[unit.run] {
+                self.enter(unit.run);
+            }
+            if unit.cluster.is_some() {
+                self.paint_text(unit.run, &mut slot);
+            } else {
+                self.place_box(unit.run);
+                slot += 1;
+            }
+            if slot == self.last[unit.run] + 1 && self.extents[unit.run].1 {
+                let edges = &self.runs[unit.run].edges;
+                self.pen = close_edges(self.pen, edges, &mut self.open);
+            }
+        }
+    }
+
+    /// Opens the run's relative-inline edges, adding padding lead once.
+    fn enter(&mut self, run: usize) {
+        let edges = &self.runs[run].edges;
+        if self.extents[run].0 {
+            self.pen = open_edges(self.pen, edges, &mut self.open);
+        } else {
+            note_open_edges(edges, self.pen, &mut self.open);
+        }
+    }
+
+    fn place_box(&mut self, run: usize) {
+        let Some(atomic) = self.runs[run].atomic.as_ref() else {
+            // A marker only generates a zero-width inline box.
+            return;
+        };
+        let basis = painted_basis(
+            &self.runs[run],
+            &self.strut,
+            self.frame.ascent,
+            self.frame.height,
+        );
+        let shift = self.runs[run]
+            .align
+            .shift(atomic.above, atomic.below, &basis);
+        let mut placed = atomic.fragment.clone();
+        shift_fragment(
+            &mut placed,
+            self.pen + atomic.margin_left,
+            self.baseline - shift - atomic.baseline,
+        );
+        self.children.push(placed);
+        self.pen += atomic.margin_width;
+    }
+
+    /// Paints successive visual units of one text run as one fragment.
+    fn paint_text(&mut self, run: usize, slot: &mut usize) {
+        let Some(shaped) = self.runs[run].shaped.as_ref() else {
+            *slot += 1;
+            return;
+        };
+        let origin = self.pen;
+        let mut glyphs = Vec::new();
+        let basis = painted_basis(
+            &self.runs[run],
+            &self.strut,
+            self.frame.ascent,
+            self.frame.height,
+        );
+        let line_height = self.runs[run].line_height;
+        while *slot < self.order.len() {
+            let next = self.units[self.order[*slot]];
+            if next.run != run {
+                break;
+            }
+            let Some(index) = next.cluster else {
+                break;
+            };
+            let Some(cluster) = shaped.clusters.get(index) else {
+                *slot += 1;
+                continue;
+            };
+            let (ascent, descent) = cluster_extent(cluster, line_height);
+            let shift = self.runs[run].align.shift(ascent, descent, &basis);
+            paint_cluster(
+                cluster,
+                &mut self.pen,
+                self.baseline - shift,
+                shaped.letter_spacing,
+                &mut glyphs,
+            );
+            *slot += 1;
+        }
+        if !glyphs.is_empty() {
+            self.children.push(text_fragment(
+                origin,
+                self.frame.y,
+                self.pen - origin,
+                self.frame.height,
+                glyphs,
+            ));
+        }
+    }
+}
+
+/// Logical units of the line between `start` and `end`.
+fn line_units(runs: &[Run], start: Cursor, end: Cursor) -> Vec<Unit> {
+    let mut units = Vec::new();
+    let mut cursor = start;
+    while cursor.item < end.item || (cursor.item == end.item && cursor.cluster < end.cluster) {
         let Some(run) = runs.get(cursor.item) else {
             break;
         };
-        if run.is_marker {
-            pen = open_edges(pen, &run.edges, &mut open);
-            pen = close_edges(pen, &run.edges, &mut open);
-            cursor.item += 1;
-            cursor.cluster = 0;
-            continue;
-        }
-        if let Some(atomic) = run.atomic.as_ref() {
-            pen = open_edges(pen, &run.edges, &mut open);
-            let mut placed = atomic.fragment.clone();
-            shift_fragment(
-                &mut placed,
-                pen + atomic.margin_left,
-                baseline - atomic.baseline,
-            );
-            children.push(placed);
-            pen += atomic.margin_width;
-            pen = close_edges(pen, &run.edges, &mut open);
+        if run.is_marker || run.atomic.is_some() {
+            units.push(Unit {
+                run: cursor.item,
+                cluster: None,
+            });
             cursor.item += 1;
             cursor.cluster = 0;
             continue;
@@ -713,42 +1111,117 @@ fn build_line(
         let Some(shaped) = run.shaped.as_ref() else {
             break;
         };
-        let stop = if cursor.item == fitted.end.item {
-            fitted.end.cluster
+        let stop = if cursor.item == end.item {
+            end.cluster
         } else {
             shaped.clusters.len()
         };
-        let at_item_start = cursor.cluster == 0;
-        if at_item_start {
-            pen = open_edges(pen, &run.edges, &mut open);
-        } else {
-            note_open_edges(&run.edges, pen, &mut open);
-        }
-        let (glyphs, advance) = paint_clusters(shaped, cursor.cluster, stop, pen, baseline);
-        if !glyphs.is_empty() {
-            children.push(text_fragment(pen, frame.y, advance, frame.height, glyphs));
-        }
-        pen += advance;
-        let finished = cursor.item != fitted.end.item || stop >= shaped.clusters.len();
-        if finished {
-            pen = close_edges(pen, &run.edges, &mut open);
-        }
-        if cursor.item == fitted.end.item {
-            break;
+        for cluster in cursor.cluster..stop {
+            units.push(Unit {
+                run: cursor.item,
+                cluster: Some(cluster),
+            });
         }
         cursor.item += 1;
         cursor.cluster = 0;
     }
-    let mut line = Fragment::new(
-        FragmentKind::Line,
-        PhysicalRect::new(frame.band.x, frame.y, frame.band.width, frame.height),
-    );
-    line.children = children;
-    let spans = open
-        .into_iter()
-        .map(|(path, span)| (path, inline_padding_box(&span, baseline)))
+    units
+}
+
+/// `(starts_here, ends_here)` per run: whether the line carries the run's
+/// first and last unit, so edge padding is added once per fragment.
+fn run_extents(runs: &[Run], units: &[Unit]) -> Vec<(bool, bool)> {
+    let mut min = vec![usize::MAX; runs.len()];
+    let mut max = vec![0usize; runs.len()];
+    let mut solid = vec![false; runs.len()];
+    for unit in units {
+        match unit.cluster {
+            None => solid[unit.run] = true,
+            Some(index) => {
+                min[unit.run] = min[unit.run].min(index);
+                max[unit.run] = max[unit.run].max(index);
+            }
+        }
+    }
+    (0..runs.len())
+        .map(|run| {
+            if solid[run] {
+                return (true, true);
+            }
+            if min[run] == usize::MAX {
+                return (false, false);
+            }
+            let total = runs[run]
+                .shaped
+                .as_ref()
+                .map_or(0, |shaped| shaped.clusters.len());
+            (min[run] == 0, max[run] + 1 >= total)
+        })
+        .collect()
+}
+
+/// UAX #9 levels of the line's units.
+///
+/// Spec: CSS Writing Modes 4 §5 and UAX #9. Text keeps the level shaping
+/// resolved. An inline-level box is a neutral object at its own level. Rule
+/// L1 then resets line-end white space and the terminating newline to the
+/// paragraph level so they do not drag the line's direction with them.
+fn unit_levels(runs: &[Run], units: &[Unit], direction: BaseDirection) -> Vec<u8> {
+    let base = u8::from(direction == BaseDirection::Rtl);
+    let mut levels: Vec<u8> = units
+        .iter()
+        .map(|unit| match unit.cluster {
+            Some(index) => runs[unit.run]
+                .shaped
+                .as_ref()
+                .and_then(|shaped| shaped.clusters.get(index))
+                .map_or(base, |cluster| cluster.level),
+            None if runs[unit.run].is_marker => base,
+            None => runs[unit.run].level,
+        })
         .collect();
-    (line, spans)
+    for (slot, unit) in units.iter().enumerate().rev() {
+        let trailing = unit.cluster.is_some_and(|index| {
+            runs[unit.run]
+                .shaped
+                .as_ref()
+                .and_then(|shaped| shaped.clusters.get(index))
+                .is_some_and(|cluster| cluster.is_space || cluster.is_newline)
+        });
+        if !trailing {
+            break;
+        }
+        levels[slot] = base;
+    }
+    levels
+}
+
+/// UAX #9 rule L2: the visual order of a line's units.
+///
+/// From the highest level down to the lowest odd level, every contiguous
+/// sequence at that level or higher is reversed. Without an odd level the
+/// line paints in logical order.
+fn visual_order(levels: &[u8]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..levels.len()).collect();
+    let Some(lowest) = levels.iter().copied().filter(|level| level % 2 == 1).min() else {
+        return order;
+    };
+    let highest = levels.iter().copied().max().unwrap_or(0);
+    for level in (lowest..=highest).rev() {
+        let mut index = 0;
+        while index < order.len() {
+            if levels[order[index]] < level {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < order.len() && levels[order[index]] >= level {
+                index += 1;
+            }
+            order[start..index].reverse();
+        }
+    }
+    order
 }
 
 struct OpenInline {
@@ -818,35 +1291,30 @@ fn inline_padding_box(span: &OpenInline, baseline: f64) -> PhysicalRect {
     )
 }
 
-fn paint_clusters(
-    run: &ShapedRun,
-    start: usize,
-    stop: usize,
-    mut pen: f64,
+fn paint_cluster(
+    cluster: &Cluster,
+    pen: &mut f64,
     baseline: f64,
-) -> (Vec<PositionedGlyph>, f64) {
-    let origin = pen;
-    let mut glyphs = Vec::new();
-    for cluster in run.clusters.iter().take(stop).skip(start) {
-        if cluster.is_newline || cluster.is_space {
-            continue;
-        }
-        if !glyphs.is_empty() {
-            pen += run.letter_spacing;
-        }
-        for glyph in &cluster.glyphs {
-            glyphs.push(PositionedGlyph {
-                glyph_id: glyph.glyph_id,
-                cluster: glyph.cluster,
-                x: pen + glyph.x_offset,
-                y: baseline - glyph.y_offset,
-                advance: glyph.advance,
-                missing: glyph.missing,
-            });
-            pen += glyph.advance;
-        }
+    letter_spacing: f64,
+    glyphs: &mut Vec<PositionedGlyph>,
+) {
+    if cluster.is_newline || cluster.is_space {
+        return;
     }
-    (glyphs, pen - origin)
+    if !glyphs.is_empty() {
+        *pen += letter_spacing;
+    }
+    for glyph in &cluster.glyphs {
+        glyphs.push(PositionedGlyph {
+            glyph_id: glyph.glyph_id,
+            cluster: glyph.cluster,
+            x: *pen + glyph.x_offset,
+            y: baseline - glyph.y_offset,
+            advance: glyph.advance,
+            missing: glyph.missing,
+        });
+        *pen += glyph.advance;
+    }
 }
 
 fn text_fragment(
@@ -976,6 +1444,9 @@ fn layout_atomic(
     ctx: &LineContext<'_>,
 ) -> Result<AtomicBox, LayoutError> {
     let used = resolve(element.style, &inherited)?;
+    let align = vertical_align(element.style, &used)?;
+    let level = inline_level(&used, ctx.block.direction);
+    let font_size = used.font_size;
     // Spec: MathML Core §2.2 and §3. A `display: math` box is one unbreakable
     // inline whose baseline is the math container baseline.
     if used.display == Display::Math {
@@ -990,6 +1461,9 @@ fn layout_atomic(
             above: baseline,
             below,
             baseline,
+            align,
+            font_size,
+            level,
         });
     }
     let constraint = ConstraintSpace {
@@ -1017,7 +1491,14 @@ fn layout_atomic(
     )
     .unwrap_or(0.0);
     let border_height = laid.fragment.rect.height;
-    let baseline = text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom);
+    // Spec: CSS 2.2 §10.8.1. The baseline of an `inline-block` is the baseline
+    // of its last line box unless it has no in-flow line box or its `overflow`
+    // is not `visible`; then it is the bottom margin edge.
+    let baseline = if used.overflow == OverflowAxes::NotVisible {
+        border_height + margin_bottom
+    } else {
+        text_baseline(&laid.fragment).unwrap_or(border_height + margin_bottom)
+    };
     Ok(AtomicBox {
         margin_width: laid.margin_left + laid.fragment.rect.width + laid.margin_right,
         margin_left: laid.margin_left,
@@ -1025,7 +1506,33 @@ fn layout_atomic(
         below: margin_bottom + border_height - baseline,
         baseline,
         fragment: laid.fragment,
+        align,
+        font_size,
+        level,
     })
+}
+
+/// UAX #9 level of the neutral object an inline-level box contributes.
+///
+/// Spec: CSS 2.2 §9.10 — an inline-level box is a U+FFFC object replacement
+/// character, a neutral that takes the paragraph level unless its own
+/// `unicode-bidi` opens an embedding or an isolate. A `unicode-bidi: normal`
+/// box therefore sits at the paragraph embedding level; a neutral that is
+/// surrounded by a deeper-level run is approximated by that level.
+fn inline_level(used: &UsedStyle, paragraph: BaseDirection) -> u8 {
+    match used.font.unicode_bidi {
+        ae_text::UnicodeBidi::Normal => u8::from(paragraph == BaseDirection::Rtl),
+        unicode_bidi => resolved_levels(
+            "\u{FFFC}",
+            BidiParams {
+                base: used.font.direction,
+                unicode_bidi,
+            },
+        )
+        .first()
+        .copied()
+        .unwrap_or(0),
+    }
 }
 
 /// Lays out a ruby container as one box: bases on the line, annotations
@@ -1127,6 +1634,9 @@ fn layout_ruby(
         below: height - ascent,
         baseline: ascent,
         fragment,
+        align: vertical_align(element.style, &used)?,
+        font_size: used.font_size,
+        level: inline_level(&used, ctx.block.direction),
     })
 }
 
@@ -1227,4 +1737,31 @@ pub(crate) fn measure_text(
     }
     min_content = min_content.max(piece);
     Ok((min_content, max_content.max(min_content)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visual_order;
+
+    // The line's visual order is exercised end-to-end through atomic inline
+    // boxes in `tests/geometry.rs`. Shaped RTL-script runs currently lose
+    // glyphs inside `ae_text::shape`, so the rule itself is pinned here.
+
+    #[test]
+    fn an_all_even_line_keeps_logical_order() {
+        assert_eq!(visual_order(&[0, 0, 0, 2, 2]), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn an_odd_run_is_reversed() {
+        assert_eq!(visual_order(&[0, 1, 1, 1, 0]), vec![0, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn a_nested_even_run_inside_an_odd_run_stays_ltr() {
+        // UAX #9 L2: level 2 is reversed first, then the whole level-1 run,
+        // which restores the embedded run's left-to-right order.
+        assert_eq!(visual_order(&[1, 1, 2, 2, 1, 1]), vec![5, 4, 2, 3, 1, 0]);
+        assert_eq!(visual_order(&[0, 1, 2, 1, 0]), vec![0, 3, 2, 1, 4]);
+    }
 }

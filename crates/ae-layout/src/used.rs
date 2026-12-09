@@ -1196,7 +1196,6 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ("font-variant-east-asian", &["normal"]),
         ("hyphens", &["manual", "none"]),
         ("text-justify", &["auto"]),
-        ("vertical-align", &["baseline"]),
         ("line-break", &["auto"]),
     ];
     for (name, allowed) in keywords {

@@ -380,6 +380,17 @@ mod tests {
     }
 
     #[test]
+    fn string_concat_keeps_lone_surrogate_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            "var text = '\\uD800' + '\\uDCA9'; text.length + ',' + text.charCodeAt(0) + ',' + text.charCodeAt(1)",
+        )?;
+        assert_eq!(value, "2,55296,56489");
+        Ok(())
+    }
+
+    #[test]
     fn from_code_point_keeps_lone_surrogate_units() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

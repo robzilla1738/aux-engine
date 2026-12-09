@@ -13121,8 +13121,11 @@ impl<'gc> Interp<'gc> {
         let left = self.to_primitive(left, Hint::Default)?;
         let right = self.to_primitive(right, Hint::Default)?;
         if self.primitive_string(left)?.is_some() || self.primitive_string(right)?.is_some() {
-            let text = format!("{}{}", self.to_string(left)?, self.to_string(right)?);
-            return self.new_string(&text);
+            // String concatenation is defined over UTF-16 code units; going
+            // through the lossy display text would replace lone surrogates.
+            let mut units = self.string_units(left)?;
+            units.extend(self.string_units(right)?);
+            return self.new_string_units(&units);
         }
         if let (Some(a), Some(b)) = (self.as_bigint(left), self.as_bigint(right)) {
             return Ok(self.new_bigint(a.add(&b)));

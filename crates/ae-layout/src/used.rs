@@ -1179,7 +1179,10 @@ fn definite_column_width(
 
 fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
     let keywords: &[(&str, &[&str])] = &[
-        ("writing-mode", &["horizontal-tb"]),
+        (
+            "writing-mode",
+            &["horizontal-tb", "vertical-rl", "vertical-lr"],
+        ),
         ("text-orientation", &["mixed"]),
         ("text-combine-upright", &["none"]),
         ("box-decoration-break", &["slice"]),

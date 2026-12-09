@@ -5,12 +5,14 @@
 //! Spec: CSS 2.2 §9.4.1 (block formatting), §8.3.1 (collapsing margins),
 //! §9.3.1, §9.6, §9.7 (absolute), §9.5 and §9.5.2 (floats and clearance),
 //! §10.1.4, §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7,
-//! §17.2.1 (anonymous table objects);
-//! CSS Display 3 §2.7 (blockification); CSS Fragmentation 3 §4 (break tokens).
+//! §17.2.1 (anonymous table objects); CSS Display 3 §2.7 (blockification);
+//! CSS Writing Modes 4 §3.1, §5, and §6.1 (`vertical-rl`/`vertical-lr` block
+//! flow and line layout); CSS Fragmentation 3 §4 (break tokens).
 
 use std::collections::BTreeMap;
 
-use ae_style::ContainerBox;
+use ae_style::computed::ComputedStyle;
+use ae_style::{ContainerBox, Direction, PropertyValue, WritingMode};
 use ae_text::FontSet;
 
 use crate::constraint::ConstraintSpace;
@@ -130,6 +132,13 @@ pub(crate) fn layout_block(
     ctx: &BlockContext<'_>,
     exclusions: &mut ExclusionSpace,
 ) -> Result<LaidBox, LayoutError> {
+    // Spec: CSS Writing Modes 4 §3.1 and §5. A vertical formatting context is
+    // formatted in logical coordinates (inline axis down, block axis across)
+    // and transposed back once at the boundary, so block flow and line fitting
+    // reuse the horizontal formatters unchanged.
+    if let Some(mode) = vertical_mode(element.style)? {
+        return layout_vertical(element, ctx, mode);
+    }
     let mut style = resolve(element.style, &ctx.inherited)?;
     style.display = blockify(style.display, ctx.role);
     // Spec: CSS 2.2 §9.7. Absolute and fixed blockify and compute `float` to `none`.
@@ -260,6 +269,454 @@ pub(crate) fn place_floated(
         laid.fragment.kind = FragmentKind::Float { side: request.side };
     }
     Ok(laid.fragment)
+}
+
+/// The vertical writing mode of a computed style, if it is not `horizontal-tb`.
+///
+/// Spec: CSS Writing Modes 4 §3.1. An absent value inherits as `horizontal-tb`.
+fn vertical_mode(style: &ComputedStyle) -> Result<Option<WritingMode>, LayoutError> {
+    match style.get("writing-mode") {
+        None => Ok(None),
+        Some(PropertyValue::Keyword(keyword)) => match WritingMode::parse_keyword(keyword) {
+            Some(WritingMode::HorizontalTb) => Ok(None),
+            Some(mode) => Ok(Some(mode)),
+            None => Err(LayoutError::unsupported("writing-mode", keyword)),
+        },
+        Some(other) => Err(LayoutError::unsupported("writing-mode", &other.serialize())),
+    }
+}
+
+/// A computed style and its subtree, transposed into logical coordinates.
+///
+/// Spec: CSS Writing Modes 4 §2 and §6.1. The layout formatters read physical
+/// longhands, so entering a vertical formatting context remaps them once:
+/// `width` becomes the inline size, `height` the block size, and the four
+/// physical sides become the logical start/end sides for this writing mode.
+struct OwnedElement {
+    name: String,
+    style: ComputedStyle,
+    children: Vec<OwnedNode>,
+}
+
+enum OwnedNode {
+    Element(OwnedElement),
+    Text(String),
+}
+
+fn materialize(element: &OwnedElement) -> ElementNode<'_> {
+    ElementNode {
+        name: &element.name,
+        style: &element.style,
+        children: element
+            .children
+            .iter()
+            .map(|child| match child {
+                OwnedNode::Element(nested) => Node::Element(materialize(nested)),
+                OwnedNode::Text(text) => Node::Text(text),
+            })
+            .collect(),
+    }
+}
+
+/// Lays out one vertical block formatting context and transposes it back.
+///
+/// Spec: CSS Writing Modes 4 §5. Lines fill down the page (inline axis) and
+/// line boxes advance across it (block axis): right to left for `vertical-rl`,
+/// left to right for `vertical-lr`. `direction: rtl` reverses the inline axis,
+/// so a line starts at the bottom edge.
+fn layout_vertical(
+    element: &ElementNode<'_>,
+    ctx: &BlockContext<'_>,
+    mode: WritingMode,
+) -> Result<LaidBox, LayoutError> {
+    if matches!(
+        element.style.get("display"),
+        Some(PropertyValue::Keyword(display)) if display == "none"
+    ) {
+        return Ok(empty_box());
+    }
+    // Fragmentation runs along the block axis, which the transposed formatter
+    // would split on the wrong axis. Vertical fragmentation stays unsupported.
+    if ctx.resume.is_some() || ctx.constraint.fragmentainer_block_size.is_some() {
+        return Err(LayoutError::unsupported(
+            "writing-mode",
+            &format!("{} with fragmentation", mode_keyword(mode)),
+        ));
+    }
+    let direction = inherited_direction(element.style, Direction::Ltr)?;
+    let owned = logicalize(element, mode, direction)?;
+    let root = materialize(&owned);
+    // Spec: CSS Writing Modes 4 §7.1 and CSS Sizing 3 §5.1. The inline size of
+    // a block-level box in a vertical writing mode stretches to the containing
+    // block's block size (the viewport height at the root); when that is
+    // indefinite the used inline size is content-based, so the max-content
+    // extent stands in for the line length and no wrapping happens.
+    let inline_available = match ctx.constraint.available_block {
+        Some(block_size) => block_size.max(0.0),
+        None => intrinsic_inline(&root, ctx.fonts, &ctx.inherited)?.1,
+    };
+    let constraint = ConstraintSpace {
+        available_inline: inline_available,
+        available_block: Some(ctx.constraint.available_inline),
+        percentage_inline_basis: inline_available,
+        percentage_block_basis: Some(ctx.constraint.available_inline),
+        bfc_inline_offset: 0.0,
+        bfc_block_offset: 0.0,
+        fragmentainer_block_size: None,
+        scroll_inline: ctx.constraint.scroll_block,
+        scroll_block: ctx.constraint.scroll_inline,
+    };
+    let mut inner_ctx = BlockContext::new(ctx.fonts, &constraint, ctx.role, None, ctx.inherited);
+    inner_ctx.forced_content_width = ctx.forced_content_height;
+    inner_ctx.forced_content_height = ctx.forced_content_width;
+    inner_ctx.fixed_viewport_adjust = (ctx.fixed_viewport_adjust.1, ctx.fixed_viewport_adjust.0);
+    let mut inner = ExclusionSpace::new();
+    let mut laid = layout_block(&root, &inner_ctx, &mut inner)?;
+    let used = resolve(&owned.style, &ctx.inherited)?;
+    physical_margins(&mut laid, &used, mode, inline_available);
+    let map = AxisMap {
+        mode,
+        direction,
+        block_extent: laid.fragment.rect.height,
+        inline_extent: laid.fragment.rect.width,
+    };
+    physicalize(&mut laid.fragment, &map);
+    for float in &mut laid.floats {
+        physicalize(float, &map);
+    }
+    physicalize_records(&mut laid, &map);
+    Ok(laid)
+}
+
+fn mode_keyword(mode: WritingMode) -> &'static str {
+    match mode {
+        WritingMode::HorizontalTb => "horizontal-tb",
+        WritingMode::VerticalRl => "vertical-rl",
+        WritingMode::VerticalLr => "vertical-lr",
+    }
+}
+
+/// `direction` of one computed style, defaulting to the inherited value.
+///
+/// Spec: CSS Writing Modes 4 §2. The inline base direction is inherited, and
+/// the transposed layout reads it from every box, so descendants materialize
+/// the inherited value even when the caller's computed style omits it.
+fn inherited_direction(
+    style: &ComputedStyle,
+    inherited: Direction,
+) -> Result<Direction, LayoutError> {
+    match style.get("direction") {
+        None => Ok(inherited),
+        Some(PropertyValue::Keyword(keyword)) => Direction::parse_keyword(keyword)
+            .ok_or_else(|| LayoutError::unsupported("direction", keyword)),
+        Some(other) => Err(LayoutError::unsupported("direction", &other.serialize())),
+    }
+}
+
+fn logicalize(
+    element: &ElementNode<'_>,
+    mode: WritingMode,
+    parent_direction: Direction,
+) -> Result<OwnedElement, LayoutError> {
+    let own_mode = match element.style.get("writing-mode") {
+        None => mode,
+        Some(PropertyValue::Keyword(keyword)) => WritingMode::parse_keyword(keyword)
+            .ok_or_else(|| LayoutError::unsupported("writing-mode", keyword))?,
+        Some(other) => return Err(LayoutError::unsupported("writing-mode", &other.serialize())),
+    };
+    // A different writing mode below a transposed boundary would need its own
+    // transposition inside the logical coordinate space.
+    if own_mode != mode {
+        return Err(LayoutError::unsupported(
+            "writing-mode",
+            &format!("{} inside {}", mode_keyword(own_mode), mode_keyword(mode)),
+        ));
+    }
+    reject_vertical_box(element.style)?;
+    let direction = inherited_direction(element.style, parent_direction)?;
+    let style = transposed_style(element.style, mode, direction);
+    let children = element
+        .children
+        .iter()
+        .map(|child| match child {
+            Node::Text(text) => Ok(OwnedNode::Text((*text).to_owned())),
+            Node::Element(nested) => Ok(OwnedNode::Element(logicalize(nested, mode, direction)?)),
+        })
+        .collect::<Result<Vec<_>, LayoutError>>()?;
+    Ok(OwnedElement {
+        name: element.name.to_owned(),
+        style,
+        children,
+    })
+}
+
+/// Rejects boxes the transposed formatter does not model.
+///
+/// Only block and inline formatting is transposed; flex, grid, table, ruby,
+/// `MathML`, multicol, and sticky positioning keep horizontal assumptions.
+fn reject_vertical_box(style: &ComputedStyle) -> Result<(), LayoutError> {
+    if let Some(PropertyValue::Keyword(display)) = style.get("display")
+        && !matches!(
+            display.as_str(),
+            "block" | "flow-root" | "inline" | "inline-block" | "none"
+        )
+    {
+        return Err(LayoutError::unsupported(
+            "display",
+            &format!("{display} in a vertical writing mode"),
+        ));
+    }
+    if let Some(PropertyValue::Keyword(position)) = style.get("position")
+        && position == "sticky"
+    {
+        return Err(LayoutError::unsupported(
+            "position",
+            "sticky in a vertical writing mode",
+        ));
+    }
+    for property in ["column-count", "column-width"] {
+        if let Some(value) = style.get(property)
+            && !matches!(value, PropertyValue::Keyword(keyword) if keyword == "auto")
+        {
+            return Err(LayoutError::unsupported(
+                property,
+                &format!("{} in a vertical writing mode", value.serialize()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The physical side each transposed side reads from.
+struct SideMap {
+    top: &'static str,
+    right: &'static str,
+    bottom: &'static str,
+    left: &'static str,
+}
+
+/// Spec: CSS Writing Modes 4 §6.1. Inline sides map to physical horizontal
+/// sides for `horizontal-tb` and to vertical sides for the vertical modes;
+/// block sides follow the writing mode's block flow direction.
+fn side_map(mode: WritingMode, direction: Direction) -> SideMap {
+    let inline_start = if direction == Direction::Ltr {
+        "top"
+    } else {
+        "bottom"
+    };
+    let inline_end = if direction == Direction::Ltr {
+        "bottom"
+    } else {
+        "top"
+    };
+    match mode {
+        WritingMode::HorizontalTb => SideMap {
+            top: "top",
+            right: "right",
+            bottom: "bottom",
+            left: "left",
+        },
+        WritingMode::VerticalRl => SideMap {
+            top: "right",
+            right: inline_end,
+            bottom: "left",
+            left: inline_start,
+        },
+        WritingMode::VerticalLr => SideMap {
+            top: "left",
+            right: inline_end,
+            bottom: "right",
+            left: inline_start,
+        },
+    }
+}
+
+/// The transposed copy of one computed style.
+///
+/// `width`/`height` swap because the transposed inline axis is the physical
+/// vertical axis. Side longhands are remapped by [`side_map`]; logical
+/// longhands and inline-only properties (`margin-inline-*`, `text-indent`,
+/// `text-align`, `float`, `clear`) already express the transposed axes.
+fn transposed_style(
+    style: &ComputedStyle,
+    mode: WritingMode,
+    direction: Direction,
+) -> ComputedStyle {
+    let mut out = style.clone();
+    let sides = side_map(mode, direction);
+    for (transposed, physical) in [
+        ("top", sides.top),
+        ("right", sides.right),
+        ("bottom", sides.bottom),
+        ("left", sides.left),
+    ] {
+        for (prefix, suffix) in [
+            ("margin-", ""),
+            ("padding-", ""),
+            ("border-", "-width"),
+            ("border-", "-style"),
+            ("border-", "-color"),
+            ("", ""),
+        ] {
+            copy_property(
+                &mut out,
+                style,
+                &format!("{prefix}{transposed}{suffix}"),
+                &format!("{prefix}{physical}{suffix}"),
+            );
+        }
+    }
+    for (transposed, physical) in [
+        ("width", "height"),
+        ("height", "width"),
+        ("min-width", "min-height"),
+        ("min-height", "min-width"),
+        ("max-width", "max-height"),
+        ("max-height", "max-width"),
+    ] {
+        copy_property(&mut out, style, transposed, physical);
+    }
+    out.properties.insert(
+        "writing-mode".to_owned(),
+        PropertyValue::Keyword("horizontal-tb".to_owned()),
+    );
+    out.properties.insert(
+        "direction".to_owned(),
+        PropertyValue::Keyword(
+            match direction {
+                Direction::Ltr => "ltr",
+                Direction::Rtl => "rtl",
+            }
+            .to_owned(),
+        ),
+    );
+    out
+}
+
+fn copy_property(out: &mut ComputedStyle, style: &ComputedStyle, target: &str, source: &str) {
+    match style.properties.get(source) {
+        Some(value) => {
+            out.properties.insert(target.to_owned(), value.clone());
+        }
+        None => {
+            out.properties.remove(target);
+        }
+    }
+}
+
+/// Places the vertical box's physical margins for its horizontal parent.
+///
+/// Physical margins stay physical across the boundary, so the logicalized
+/// margins are mapped back to the top/bottom and left/right edges.
+fn physical_margins(laid: &mut LaidBox, used: &UsedStyle, mode: WritingMode, basis: f64) {
+    let font = used.font_size;
+    let root = used.root_font_size;
+    let edge = |spec: &crate::used::Specified| margin_px(spec, font, root, basis).unwrap_or(0.0);
+    let (inline_start, inline_end) = (edge(&used.margin.left), edge(&used.margin.right));
+    let (block_start, block_end) = (edge(&used.margin.top), edge(&used.margin.bottom));
+    let (top, bottom) = if used.direction == ae_text::BaseDirection::Ltr {
+        (inline_start, inline_end)
+    } else {
+        (inline_end, inline_start)
+    };
+    let (left, right) = if mode == WritingMode::VerticalRl {
+        (block_end, block_start)
+    } else {
+        (block_start, block_end)
+    };
+    laid.margin_top = Collapse::from_margin(top);
+    laid.margin_bottom = Collapse::from_margin(bottom);
+    laid.margin_left = left;
+    laid.margin_right = right;
+}
+
+/// Maps logical (inline, block) coordinates back to physical ones.
+struct AxisMap {
+    mode: WritingMode,
+    direction: Direction,
+    /// Transposed block extent, the right edge for `vertical-rl`.
+    block_extent: f64,
+    /// Transposed inline extent, the bottom edge for `direction: rtl`.
+    inline_extent: f64,
+}
+
+impl AxisMap {
+    fn x_of(&self, block: f64) -> f64 {
+        match self.mode {
+            WritingMode::VerticalRl => self.block_extent - block,
+            WritingMode::VerticalLr | WritingMode::HorizontalTb => block,
+        }
+    }
+
+    fn y_of(&self, inline: f64) -> f64 {
+        match self.direction {
+            Direction::Ltr => inline,
+            Direction::Rtl => self.inline_extent - inline,
+        }
+    }
+
+    fn rect(&self, rect: PhysicalRect) -> PhysicalRect {
+        let x = match self.mode {
+            WritingMode::VerticalRl => self.block_extent - (rect.y + rect.height),
+            WritingMode::VerticalLr | WritingMode::HorizontalTb => rect.y,
+        };
+        let y = match self.direction {
+            Direction::Ltr => rect.x,
+            Direction::Rtl => self.inline_extent - (rect.x + rect.width),
+        };
+        PhysicalRect::new(x, y, rect.height, rect.width)
+    }
+
+    fn point(&self, inline: f64, block: f64) -> (f64, f64) {
+        (self.x_of(block), self.y_of(inline))
+    }
+
+    fn edge(&self, sides: SideEdges) -> SideEdges {
+        let map = side_map(self.mode, self.direction);
+        let mut out = SideEdges::default();
+        for (transposed, physical) in [
+            (sides.top, map.top),
+            (sides.right, map.right),
+            (sides.bottom, map.bottom),
+            (sides.left, map.left),
+        ] {
+            match physical {
+                "top" => out.top = transposed,
+                "right" => out.right = transposed,
+                "bottom" => out.bottom = transposed,
+                _ => out.left = transposed,
+            }
+        }
+        out
+    }
+}
+
+fn physicalize(fragment: &mut Fragment, map: &AxisMap) {
+    fragment.rect = map.rect(fragment.rect);
+    fragment.border = map.edge(fragment.border);
+    for glyph in &mut fragment.glyphs {
+        let (x, y) = map.point(glyph.x, glyph.y);
+        glyph.x = x;
+        glyph.y = y;
+    }
+    for child in &mut fragment.children {
+        physicalize(child, map);
+    }
+}
+
+/// Converts the box-relative records a parent reads back to physical sides.
+fn physicalize_records(laid: &mut LaidBox, map: &AxisMap) {
+    for anchor in laid.static_anchors.values_mut() {
+        let (x, y) = map.point(anchor.x, anchor.y);
+        anchor.x = x;
+        anchor.y = y;
+    }
+    for rect in laid.row_bounds.values_mut() {
+        *rect = map.rect(*rect);
+    }
+    for rect in laid.inline_bounds.values_mut() {
+        *rect = map.rect(*rect);
+    }
 }
 
 #[derive(Clone)]

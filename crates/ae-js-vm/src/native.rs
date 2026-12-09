@@ -738,6 +738,34 @@ pub(crate) const N_WINDOW_ADD_LISTENER: u32 = 923;
 pub(crate) const N_WINDOW_REMOVE_LISTENER: u32 = 924;
 /// `Window.dispatchEvent`.
 pub(crate) const N_WINDOW_DISPATCH_EVENT: u32 = 925;
+/// `AbortController` constructor (WHATWG DOM §3.2.1).
+pub(crate) const N_ABORT_CONTROLLER_CTOR: u32 = 850;
+/// `AbortController.prototype.signal` getter.
+pub(crate) const N_ABORT_CONTROLLER_SIGNAL: u32 = 851;
+/// `AbortController.prototype.abort(reason)`.
+pub(crate) const N_ABORT_CONTROLLER_ABORT: u32 = 852;
+/// `AbortSignal` throws `Illegal constructor` when called or constructed.
+pub(crate) const N_ABORT_SIGNAL_ILLEGAL_CTOR: u32 = 853;
+/// `AbortSignal.prototype.aborted` getter.
+pub(crate) const N_ABORT_SIGNAL_ABORTED: u32 = 854;
+/// `AbortSignal.prototype.reason` getter.
+pub(crate) const N_ABORT_SIGNAL_REASON: u32 = 855;
+/// `AbortSignal.prototype.throwIfAborted`.
+pub(crate) const N_ABORT_SIGNAL_THROW_IF_ABORTED: u32 = 856;
+/// `AbortSignal.prototype.onabort` getter.
+pub(crate) const N_ABORT_SIGNAL_ONABORT: u32 = 857;
+/// `AbortSignal.prototype.onabort` setter.
+pub(crate) const N_ABORT_SIGNAL_ONABORT_SET: u32 = 858;
+/// `AbortSignal.abort(reason)`.
+pub(crate) const N_ABORT_SIGNAL_ABORT_STATIC: u32 = 859;
+/// `AbortSignal.any(signals)`.
+pub(crate) const N_ABORT_SIGNAL_ANY: u32 = 872;
+/// `AbortSignal.prototype.addEventListener`.
+pub(crate) const N_ABORT_ADD_LISTENER: u32 = 873;
+/// `AbortSignal.prototype.removeEventListener`.
+pub(crate) const N_ABORT_REMOVE_LISTENER: u32 = 874;
+/// `AbortSignal.prototype.dispatchEvent`.
+pub(crate) const N_ABORT_DISPATCH_EVENT: u32 = 882;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
@@ -4966,6 +4994,22 @@ pub(crate) fn call<'gc>(
         N_EVENT_CANCEL_BUBBLE_SET => vm.dom_event_set_cancel_bubble(this, arg(0)),
         N_EVENT_RETURN_VALUE => vm.dom_event_return_value(this),
         N_EVENT_RETURN_VALUE_SET => vm.dom_event_set_return_value(this, arg(0)),
+        N_ABORT_CONTROLLER_CTOR => vm.abort_controller_constructor(callee, new_target, construct),
+        N_ABORT_CONTROLLER_SIGNAL => vm.abort_controller_signal(this),
+        N_ABORT_CONTROLLER_ABORT => vm.abort_controller_abort(this, arg(0), args.len()),
+        N_ABORT_SIGNAL_ILLEGAL_CTOR => Err(vm.type_error("Illegal constructor")),
+        N_ABORT_SIGNAL_ABORTED => vm.abort_signal_aborted(this),
+        N_ABORT_SIGNAL_REASON => vm.abort_signal_reason(this),
+        N_ABORT_SIGNAL_THROW_IF_ABORTED => vm.abort_signal_throw_if_aborted(this),
+        N_ABORT_SIGNAL_ONABORT => vm.abort_signal_onabort(this),
+        N_ABORT_SIGNAL_ONABORT_SET => vm.abort_signal_set_onabort(this, arg(0)),
+        N_ABORT_SIGNAL_ABORT_STATIC => vm.abort_signal_abort_static(callee, arg(0), args.len()),
+        N_ABORT_SIGNAL_ANY => vm.abort_signal_any(callee, arg(0)),
+        N_ABORT_ADD_LISTENER => vm.abort_add_listener(this, arg(0), arg(1), arg(2), args.len()),
+        N_ABORT_REMOVE_LISTENER => {
+            vm.abort_remove_listener(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_ABORT_DISPATCH_EVENT => vm.abort_dispatch_event(this, arg(0), args.len()),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -13247,6 +13291,17 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    // `AbortSignal` is an `EventTarget` and its abort event is a real DOM
+    // `Event`, so the abort interfaces are installed with the document's
+    // platform objects (WHATWG DOM §3.2–§3.3).
+    install_abort(
+        scope,
+        global,
+        event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
@@ -13373,6 +13428,199 @@ pub(crate) fn install_dom(
         listeners: scope.root(listeners)?,
         last_error: scope.root(last_error)?,
     })
+}
+
+/// Installs `AbortController` / `AbortSignal` (WHATWG DOM §3.2–§3.3).
+///
+/// The prototypes are reachable from the two interface objects on the global,
+/// so they need no named root of their own. The interface objects carry the
+/// hidden edges the interpreter reads back: `AbortController.target` is its
+/// prototype, `AbortController.prototype.target` is `AbortSignal.prototype`,
+/// and `AbortSignal.prototype.home` is the realm `Event` prototype the abort
+/// event is minted from.
+fn install_abort<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    event_proto: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    let signal_proto = ordinary(scope)?;
+    set_proto(scope, signal_proto, object_proto)?;
+    for (key, id) in [
+        ("aborted", N_ABORT_SIGNAL_ABORTED),
+        ("reason", N_ABORT_SIGNAL_REASON),
+    ] {
+        def_accessor(scope, signal_proto, key, id, function_proto)?;
+    }
+    let onabort_getter = make_fn(
+        scope,
+        "get onabort",
+        0,
+        N_ABORT_SIGNAL_ONABORT,
+        function_proto,
+        false,
+    )?;
+    let onabort_setter = make_fn(
+        scope,
+        "set onabort",
+        1,
+        N_ABORT_SIGNAL_ONABORT_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        signal_proto,
+        "onabort",
+        Some(onabort_getter),
+        Some(onabort_setter),
+    )?;
+    install(
+        scope,
+        signal_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "throwIfAborted",
+                id: N_ABORT_SIGNAL_THROW_IF_ABORTED,
+                length: 0,
+            },
+            Method {
+                name: "addEventListener",
+                id: N_ABORT_ADD_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "removeEventListener",
+                id: N_ABORT_REMOVE_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "dispatchEvent",
+                id: N_ABORT_DISPATCH_EVENT,
+                length: 1,
+            },
+        ],
+    )?;
+    def_brand(scope, signal_proto, string_proto, "AbortSignal")?;
+    mutate(scope, signal_proto, |cell, token| {
+        cell.home = token.field(event_proto);
+    })?;
+
+    let signal_ctor = make_fn(
+        scope,
+        "AbortSignal",
+        0,
+        N_ABORT_SIGNAL_ILLEGAL_CTOR,
+        function_proto,
+        true,
+    )?;
+    def_gc(
+        scope,
+        signal_ctor,
+        "prototype",
+        signal_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        signal_proto,
+        "constructor",
+        signal_ctor,
+        true,
+        false,
+        true,
+    )?;
+    mutate(scope, signal_ctor, |cell, token| {
+        cell.target = token.field(signal_proto);
+    })?;
+    // Static members carry the signal prototype on their own hidden `target`
+    // edge: a static runs with the interface object as `this`, but the spec
+    // method is the intrinsic, not the receiver, so the prototype must not
+    // depend on how the method was reached.
+    for (name, length, id) in [
+        ("abort", 0, N_ABORT_SIGNAL_ABORT_STATIC),
+        ("any", 1, N_ABORT_SIGNAL_ANY),
+    ] {
+        let function = make_fn(scope, name, length, id, function_proto, false)?;
+        mutate(scope, function, |cell, token| {
+            cell.target = token.field(signal_proto);
+        })?;
+        def_gc(scope, signal_ctor, name, function, true, false, true)?;
+    }
+
+    let controller_proto = ordinary(scope)?;
+    set_proto(scope, controller_proto, object_proto)?;
+    def_accessor(
+        scope,
+        controller_proto,
+        "signal",
+        N_ABORT_CONTROLLER_SIGNAL,
+        function_proto,
+    )?;
+    install(
+        scope,
+        controller_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "abort",
+            id: N_ABORT_CONTROLLER_ABORT,
+            length: 0,
+        }],
+    )?;
+    def_brand(scope, controller_proto, string_proto, "AbortController")?;
+    mutate(scope, controller_proto, |cell, token| {
+        cell.target = token.field(signal_proto);
+    })?;
+    let controller_ctor = make_fn(
+        scope,
+        "AbortController",
+        0,
+        N_ABORT_CONTROLLER_CTOR,
+        function_proto,
+        true,
+    )?;
+    def_gc(
+        scope,
+        controller_ctor,
+        "prototype",
+        controller_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        controller_proto,
+        "constructor",
+        controller_ctor,
+        true,
+        false,
+        true,
+    )?;
+    mutate(scope, controller_ctor, |cell, token| {
+        cell.target = token.field(controller_proto);
+    })?;
+
+    def_gc(scope, global, "AbortSignal", signal_ctor, true, false, true)?;
+    def_gc(
+        scope,
+        global,
+        "AbortController",
+        controller_ctor,
+        true,
+        false,
+        true,
+    )?;
+    Ok(())
 }
 
 fn def_window_storage_getter<'gc>(

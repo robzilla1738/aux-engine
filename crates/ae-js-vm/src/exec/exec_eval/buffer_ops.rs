@@ -48,6 +48,16 @@ struct ViewSlots<'gc> {
     kind: u32,
 }
 
+/// `accessMode` of the immutable-arraybuffer revision: `~read~` tolerates an
+/// immutable backing, while `~write~` rejects one with a TypeError from the
+/// shared validation steps (`ValidateTypedArray`, `ValidateUint8Array`,
+/// `TypedArrayCreateFromConstructor`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
 /// Read-modify-write operations of the `Atomics` namespace.
 enum AtomicOp {
     Add,
@@ -429,7 +439,10 @@ impl<'gc> Interp<'gc> {
                 return self.typed_from_buffer(kind, first, args, new_target);
             }
             let method = self.get(first, PKey::Sym(SYM_ITERATOR), first)?;
-            if !self.is_undefined(method) {
+            // GetMethod collapses `null` and `undefined`, so a nullish
+            // `@@iterator` makes the argument an array-like object rather
+            // than an iterable one (ECMA-262 §7.3.10, §23.2.4 TypedArray).
+            if !self.is_nullish(method) {
                 return self.typed_from_iter(kind, first, new_target);
             }
             return self.typed_from_list(kind, first, new_target);
@@ -677,15 +690,18 @@ impl<'gc> Interp<'gc> {
     }
 
     fn drain_iterator(&mut self, iter: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        // The `next` method is captured once for the whole traversal
+        // (`GetIterator` step 5): a getter on the iterator object is read a
+        // single time no matter how many steps the loop runs.
+        let next = match self.get_str(iter, "next") {
+            Ok(next) => next,
+            Err(fail) => {
+                let _ = self.iter_close(iter);
+                return Err(fail);
+            }
+        };
         let mut values = Vec::new();
         loop {
-            let next = match self.get_str(iter, "next") {
-                Ok(next) => next,
-                Err(fail) => {
-                    let _ = self.iter_close(iter);
-                    return Err(fail);
-                }
-            };
             let result = match self.call_value(next, iter, &[], CallMode::Call) {
                 Ok(result) => result,
                 Err(fail) => {
@@ -1047,7 +1063,11 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn u8_bytes_of(&mut self, this: Val<'gc>) -> Result<(Vec<u8>, View<'gc>), Fail<'gc>> {
+    fn u8_bytes_of(
+        &mut self,
+        this: Val<'gc>,
+        access: Access,
+    ) -> Result<(Vec<u8>, View<'gc>), Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("not a typed array"));
         };
@@ -1057,6 +1077,13 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("receiver must be a Uint8Array"));
         }
         let view = self.typed_view(cell)?;
+        // `ValidateUint8Array(into, ~write~)` rejects an immutable backing
+        // ahead of the detachment and bounds checks, so `setFromHex` and
+        // `setFromBase64` throw before decoding any input
+        // (immutable-arraybuffer proposal, `sec-validateuint8array`).
+        if access == Access::Write && self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Uint8Array backing is immutable"));
+        }
         self.require_attached(view.buffer)?;
         let info = self.buf_of(view.buffer)?;
         let count = self.element_count(cell)?;
@@ -1099,7 +1126,7 @@ impl<'gc> Interp<'gc> {
                 let omit = self.get_str(options, "omitPadding")?;
                 omit_padding = self.to_boolean(omit)?;
             }
-            let (bytes, _) = self.u8_bytes_of(this)?;
+            let (bytes, _) = self.u8_bytes_of(this, Access::Read)?;
             let encoded = self.base64_encode(&bytes, url);
             if omit_padding {
                 encoded.trim_end_matches('=').to_owned()
@@ -1107,7 +1134,7 @@ impl<'gc> Interp<'gc> {
                 encoded
             }
         } else {
-            let (bytes, _) = self.u8_bytes_of(this)?;
+            let (bytes, _) = self.u8_bytes_of(this, Access::Read)?;
             {
                 use std::fmt::Write as _;
                 bytes.iter().fold(String::new(), |mut acc, b| {
@@ -1128,7 +1155,7 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
         base64: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (bytes_len, view) = self.u8_bytes_of(this)?;
+        let (bytes_len, view) = self.u8_bytes_of(this, Access::Write)?;
         // The input must be a string primitive — objects are never coerced
         // (spec step 3: "If string is not a String, throw a TypeError").
         let Some(text) = self.primitive_string(input)? else {
@@ -1744,7 +1771,9 @@ impl<'gc> Interp<'gc> {
         } else {
             vec![buffer, Val::number(offset), Val::number(count)]
         };
-        self.species_create(this, view.kind, args)
+        // `subarray` shares the receiver's backing rather than writing into
+        // it, so an immutable receiver is a valid exemplar (§23.2.3.27).
+        self.species_create(this, view.kind, args, Access::Read)
     }
 
     /// Spec: ECMA-262 §23.2.3.27. The result uses the receiver's constructor.
@@ -1761,7 +1790,12 @@ impl<'gc> Interp<'gc> {
         let (from, to) = self.element_range(len, start, end, has_end)?;
         let count = to.saturating_sub(from);
         let count_value = self.exact_len(count)?;
-        let dest = self.species_create(this, kind, vec![Val::number(count_value)])?;
+        // The copy destination is validated for write access before any
+        // element moves, so a species result over an immutable buffer rejects
+        // here even when the copied range is empty (§23.2.3.30, accessMode
+        // ~write~).
+        let dest =
+            self.species_create(this, kind, vec![Val::number(count_value)], Access::Write)?;
         if count == 0 {
             return Ok(dest);
         }
@@ -1850,6 +1884,13 @@ impl<'gc> Interp<'gc> {
         let cell = self.typed_cell(this)?;
         let view = self.typed_view(cell)?;
         self.require_attached(view.buffer)?;
+        // ValidateTypedArray runs reverse with accessMode ~write~, so an
+        // immutable backing rejects before the element loop — even for a view
+        // whose reversal would move no elements
+        // (immutable-arraybuffer revision of §23.2.3.24 step 2).
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("TypedArray backing is immutable"));
+        }
         // Reverse mutates every element in place, so an out-of-bounds view
         // rejects during validation — length-tracking views still pass and
         // reverse live against the current extent
@@ -2012,18 +2053,15 @@ impl<'gc> Interp<'gc> {
         self.require_callback(callback, "TypedArray map callback")?;
         let kind = self.cell_u32(cell)?;
         let len_value = self.exact_len(len)?;
-        let created = self.species_create(this, kind, vec![Val::number(len_value)])?;
+        // TypedArraySpeciesCreate validates the result for write access before
+        // the first callback runs, so a species result over an immutable
+        // buffer rejects rather than mid-iteration and user code never
+        // observes partial writes (§23.2.3.22 step 5).
+        let created =
+            self.species_create(this, kind, vec![Val::number(len_value)], Access::Write)?;
         let Some(dest) = created.cell else {
             return Ok(created);
         };
-        // The destination validates before the first callback runs — a
-        // species result backed by an immutable buffer rejects here rather
-        // than mid-iteration, so user code never observes partial writes
-        // (ECMA-262 §23.2.3.19 step 8, ValidateTypedArray write access).
-        let dest_view = self.typed_view(dest)?;
-        if self.scope.get(dest_view.buffer).map_err(fail_gc)?.immutable {
-            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
-        }
         for index in 0..len {
             let value = self.typed_array_get(cell, index as f64)?;
             let mapped = self.call_value(
@@ -2065,7 +2103,8 @@ impl<'gc> Interp<'gc> {
             return Err(self.range_error("Invalid typed array length"));
         };
         let kept_value = self.exact_len(kept_len)?;
-        let created = self.species_create(this, kind, vec![Val::number(kept_value)])?;
+        let created =
+            self.species_create(this, kind, vec![Val::number(kept_value)], Access::Write)?;
         let Some(dest) = created.cell else {
             return Ok(created);
         };
@@ -2438,13 +2477,56 @@ impl<'gc> Interp<'gc> {
             self.require_callback(mapfn, "TypedArray from mapper")?;
             Some(mapfn)
         };
-        let values = self.list_from_source(source)?;
-        self.write_created(ctor, &values, mapper, this_arg)
+        // GetMethod treats a null `@@iterator` exactly like an absent one, so
+        // the source is an array-like object either way (§7.3.10 step 3).
+        let method = self.get(source, PKey::Sym(SYM_ITERATOR), source)?;
+        if self.is_nullish(method) {
+            // Array-like path: LengthOfArrayLike is read first, the
+            // destination is created (and validated for write access) next,
+            // and only then are elements visited (immutable-arraybuffer
+            // revision of §23.2.2.1 steps 8-12).
+            let object = self.to_object(source)?;
+            let length = self.get_str(object, "length")?;
+            let length = self.to_integer(length)?;
+            let len = self.list_len(length)?;
+            let created = self.create_for_write(ctor, len)?;
+            let Some(dest) = created.cell else {
+                return Ok(created);
+            };
+            for index in 0..len {
+                let value = self.value_at(object, index)?;
+                let mapped = self.map_element(mapper, this_arg, value, index)?;
+                self.typed_array_set(dest, index as f64, mapped)?;
+            }
+            return Ok(created);
+        }
+        if !self.is_callable(method)? {
+            return Err(self.type_error("Value is not iterable"));
+        }
+        let iter = self.call_value(method, source, &[], CallMode::Call)?;
+        if !self.is_object(iter)? {
+            return Err(self.type_error("Iterator is not an object"));
+        }
+        // The iterable path drains the iterator completely before the
+        // destination exists, so construction is observable only afterwards
+        // (§23.2.2.1 steps 5-6).
+        let values = self.drain_iterator(iter)?;
+        let Ok(len) = u64::try_from(values.len()) else {
+            return Err(self.range_error("Invalid typed array length"));
+        };
+        let created = self.create_for_write(ctor, len)?;
+        self.write_created(created, &values, mapper, this_arg)?;
+        Ok(created)
     }
 
     /// Spec: ECMA-262 §23.2.2.2.
     fn ta_of(&mut self, ctor: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
-        self.write_created(ctor, args, None, Val::undef())
+        let Ok(len) = u64::try_from(args.len()) else {
+            return Err(self.range_error("Invalid typed array length"));
+        };
+        let created = self.create_for_write(ctor, len)?;
+        self.write_created(created, args, None, Val::undef())?;
+        Ok(created)
     }
 
     fn ta_for_each(
@@ -3679,6 +3761,7 @@ impl<'gc> Interp<'gc> {
         exemplar: Val<'gc>,
         kind: u32,
         args: Vec<Val<'gc>>,
+        access: Access,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         // Spec: ECMA-262 §23.2.4.3 (`TypedArraySpeciesCreate`). The constructor
         // property is read first; when it is an object its `@@species` value
@@ -3697,22 +3780,26 @@ impl<'gc> Interp<'gc> {
                 sp
             }
         };
-        self.typed_array_create(ctor, args, Some(kind))
+        self.typed_array_create(ctor, args, Some(kind), access)
     }
 
-    /// Spec: ECMA-262 §23.2.4.2. The built-in constructor for `kind` is used.
+    /// Spec: ECMA-262 §23.2.4.2. The built-in constructor for `kind` is used,
+    /// so the result is always freshly allocated and therefore mutable; the
+    /// `~read~` mode documents that the caller never writes into an immutable
+    /// buffer by design.
     fn same_type_create(&mut self, kind: u32, len: u64) -> Result<Val<'gc>, Fail<'gc>> {
         let ctor = self.intrinsic_ctor(kind)?;
         let len_value = self.exact_len(len)?;
-        self.typed_array_create(ctor, vec![Val::number(len_value)], Some(kind))
+        self.typed_array_create(ctor, vec![Val::number(len_value)], Some(kind), Access::Read)
     }
 
-    /// Spec: ECMA-262 §23.2.4.1.
+    /// Spec: ECMA-262 §23.2.4.1 (`TypedArrayCreateFromConstructor`).
     fn typed_array_create(
         &mut self,
         ctor: Val<'gc>,
         args: Vec<Val<'gc>>,
         exemplar_kind: Option<u32>,
+        access: Access,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if !self.is_constructor(ctor)? {
             return Err(self.type_error("TypedArray constructor is not a constructor"));
@@ -3726,6 +3813,13 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = self.kind_cell(created, KIND_TYPED_ARRAY)? else {
             return Err(self.type_error("TypedArray constructor returned a non-typed array"));
         };
+        // ValidateTypedArray's access gate precedes the length checks: a
+        // `~write~` caller rejects a custom constructor that returned a view
+        // over an immutable buffer before any element is touched
+        // (immutable-arraybuffer revision of §23.2.4.1 step 3).
+        if access == Access::Write && self.typed_array_immutable(cell)? {
+            return Err(self.type_error("TypedArray backing is immutable"));
+        }
         let len = self.element_count(cell)?;
         if let Some(requested) = requested {
             let need = finite_index(requested).unwrap_or(u64::MAX);
@@ -3741,62 +3835,53 @@ impl<'gc> Interp<'gc> {
         Ok(created)
     }
 
-    fn list_from_source(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
-        let method = self.get(source, PKey::Sym(SYM_ITERATOR), source)?;
-        if self.is_nullish(method) {
-            let object = self.to_object(source)?;
-            return self.array_like_values(object);
-        }
-        if !self.is_callable(method)? {
-            return Err(self.type_error("Value is not iterable"));
-        }
-        let iter = self.call_value(method, source, &[], CallMode::Call)?;
-        if !self.is_object(iter)? {
-            return Err(self.type_error("Iterator is not an object"));
-        }
-        self.drain_iterator(iter)
+    /// `TypedArrayCreateFromConstructor(C, « 𝔽(len) », ~write~)`: the caller is
+    /// about to store elements, so a result backed by an immutable buffer is
+    /// rejected before the first write (immutable-arraybuffer revision).
+    fn create_for_write(&mut self, ctor: Val<'gc>, len: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        let len_value = self.exact_len(len)?;
+        self.typed_array_create(ctor, vec![Val::number(len_value)], None, Access::Write)
     }
 
-    fn array_like_values(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
-        let length = self.get_str(source, "length")?;
-        let length = self.to_integer(length)?;
-        let len = self.list_len(length)?;
-        let mut values = Vec::new();
-        for index in 0..len {
-            values.push(self.value_at(source, index)?);
-        }
-        Ok(values)
+    /// One mapper application of `%TypedArray%.from`'s element loop.
+    fn map_element(
+        &mut self,
+        mapper: Option<Val<'gc>>,
+        this_arg: Val<'gc>,
+        value: Val<'gc>,
+        index: u64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(mapper) = mapper else {
+            return Ok(value);
+        };
+        self.call_value(
+            mapper,
+            this_arg,
+            &[value, Val::number(index as f64)],
+            CallMode::Call,
+        )
     }
 
+    /// The element loop shared by `%TypedArray%.of` and the iterable path of
+    /// `%TypedArray%.from`, whose destination already exists.
     fn write_created(
         &mut self,
-        ctor: Val<'gc>,
+        created: Val<'gc>,
         values: &[Val<'gc>],
         mapper: Option<Val<'gc>>,
         this_arg: Val<'gc>,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Ok(len) = u64::try_from(values.len()) else {
-            return Err(self.range_error("Invalid typed array length"));
-        };
-        let len_value = self.exact_len(len)?;
-        let created = self.typed_array_create(ctor, vec![Val::number(len_value)], None)?;
+    ) -> Result<(), Fail<'gc>> {
         let Some(dest) = created.cell else {
-            return Ok(created);
+            return Ok(());
         };
         for (index, value) in values.iter().copied().enumerate() {
-            let mapped = if let Some(mapper) = mapper {
-                self.call_value(
-                    mapper,
-                    this_arg,
-                    &[value, Val::number(index as f64)],
-                    CallMode::Call,
-                )?
-            } else {
-                value
+            let Ok(index) = u64::try_from(index) else {
+                break;
             };
+            let mapped = self.map_element(mapper, this_arg, value, index)?;
             self.typed_array_set(dest, index as f64, mapped)?;
         }
-        Ok(created)
+        Ok(())
     }
 
     /// Spec: ECMA-262 §23.2.4.8. `NaN` from the comparator is `+0`.

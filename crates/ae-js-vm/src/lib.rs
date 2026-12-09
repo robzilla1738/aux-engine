@@ -5167,6 +5167,187 @@ mod language_edge_tests {
     }
 
     #[test]
+    fn typed_array_from_rejects_immutable_result_before_source_reads() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // TypedArrayCreateFromConstructor runs with accessMode ~write~: the
+        // array-like source's length is read and the destination constructed,
+        // but the immutable backing rejects before any element is visited
+        // (immutable-arraybuffer revision of §23.2.2.1).
+        let value = realm
+            .eval(
+                "var calls = [];
+                 var target = new Uint8Array(new ArrayBuffer(2).transferToImmutable());
+                 var ctor = function(len) { calls.push('construct(' + len + ')'); return target; };
+                 var source = {
+                   get length() { calls.push('length'); return 1; },
+                   get 0() { calls.push('get 0'); return 8; }
+                 };
+                 var threw = false;
+                 try { Uint8Array.from.call(ctor, source); }
+                 catch (e) { threw = e instanceof TypeError; }
+                 [threw, calls.join('|')].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,length|construct(1)");
+        // The iterable path drains the iterator completely, then constructs.
+        let value = realm
+            .eval(
+                "var calls = [];
+                 var target = new Uint8Array(new ArrayBuffer(2).transferToImmutable());
+                 var ctor = function(len) { calls.push('construct(' + len + ')'); return target; };
+                 var source = {};
+                 source[Symbol.iterator] = function() {
+                   var step = 0;
+                   return {
+                     next() {
+                       step += 1;
+                       return step > 1 ? {done: true} : {done: false, value: 4};
+                     }
+                   };
+                 };
+                 var threw = false;
+                 try { Uint8Array.from.call(ctor, source); }
+                 catch (e) { threw = e instanceof TypeError; }
+                 [threw, calls.join('|')].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,construct(1)");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_of_rejects_immutable_result_before_value_coercion() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // `%TypedArray%.of` creates the destination before coercing any
+        // element, so the immutable rejection precedes `valueOf`
+        // (immutable-arraybuffer §23.2.2.2 step 4).
+        let value = realm
+            .eval(
+                "var target = new Int16Array(new ArrayBuffer(4).transferToImmutable());
+                 var coerced = false;
+                 var item = { valueOf() { coerced = true; return 1; } };
+                 var threw = false;
+                 try { Int16Array.of.call(function(len) { return target; }, item); }
+                 catch (e) { threw = e instanceof TypeError; }
+                 [threw, coerced].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,false");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_map_rejects_immutable_species_result_before_callback() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // TypedArraySpeciesCreate validates its result for write access before
+        // the first callback runs (§23.2.3.22 step 5).
+        let value = realm
+            .eval(
+                "var receiver = new Uint8Array([1, 2]);
+                 var custom = new Uint8Array(new ArrayBuffer(2).transferToImmutable());
+                 receiver.constructor = {};
+                 receiver.constructor[Symbol.species] = function(len) { return custom; };
+                 var visited = false;
+                 var threw = false;
+                 try { receiver.map(function() { visited = true; return 0; }); }
+                 catch (e) { threw = e instanceof TypeError; }
+                 [threw, visited].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,false");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_reverse_rejects_immutable_backing() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // ValidateTypedArray's write gate applies even when the reversal would
+        // move no element (§23.2.3.24 step 2).
+        let value = realm
+            .eval(
+                "var threw = false;
+                 try { new Uint8Array(new ArrayBuffer(0).transferToImmutable()).reverse(); }
+                 catch (e) { threw = e instanceof TypeError; }
+                 threw",
+            )?
+            .value;
+        assert_eq!(value, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn uint8array_set_from_encoded_rejects_immutable_backing() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // ValidateUint8Array runs with accessMode ~write~ ahead of the string
+        // check, so even an empty input throws and no byte is written.
+        let value = realm
+            .eval(
+                "var target = new Uint8Array(new ArrayBuffer(2).transferToImmutable());
+                 var results = [];
+                 for (var input of ['00', '']) {
+                   var threw = false;
+                   try { target.setFromHex(input); }
+                   catch (e) { threw = e instanceof TypeError; }
+                   results.push(threw);
+                 }
+                 var base64Threw = false;
+                 try { target.setFromBase64('AA=='); }
+                 catch (e) { base64Threw = e instanceof TypeError; }
+                 results.push(base64Threw, target[0], target[1]);
+                 results.join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,0,0");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_constructor_treats_null_iterator_as_array_like() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // GetMethod collapses a null `@@iterator` into undefined, so the
+        // argument is consumed through its `length` and indices.
+        let value = realm
+            .eval(
+                "var source = { length: 2, 0: 1, 1: 2 };
+                 source[Symbol.iterator] = null;
+                 var ta = new Uint8Array(source);
+                 [ta.length, ta[0], ta[1]].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "2,1,2");
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_iteration_captures_next_once() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // GetIterator reads the `next` method a single time; re-reading it per
+        // step would restart a getter-backed iterator forever.
+        let value = realm
+            .eval(
+                "var reads = 0;
+                 var source = {};
+                 source[Symbol.iterator] = function() {
+                   var step = 0;
+                   return {
+                     get next() {
+                       reads += 1;
+                       return function() {
+                         step += 1;
+                         return step > 3 ? {done: true} : {done: false, value: step};
+                       };
+                     }
+                   };
+                 };
+                 var ta = new Uint8Array(source);
+                 [reads, ta.length, ta[0], ta[2]].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "1,3,1,3");
+        Ok(())
+    }
+
+    #[test]
     fn cross_realm_call_binds_this_in_the_callee_realm() -> Result<(), VmError> {
         let mut realm = cross_realm()?;
         // OrdinaryCallBindThis: a non-strict cross-realm function binds the

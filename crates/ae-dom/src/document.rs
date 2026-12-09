@@ -827,6 +827,63 @@ impl Document {
         Ok(child)
     }
 
+    /// Replaces `child` with `node` inside `parent`.
+    ///
+    /// Spec: WHATWG DOM §4.2.3, replace. `node` need not already be a child;
+    /// unlike pre-insert, the reference point is `child`'s next sibling, captured
+    /// before `child` leaves the tree.
+    ///
+    /// # Errors
+    /// Returns [`DomError::HierarchyRequest`] when `parent` cannot hold children
+    /// or the insertion violates a document constraint, and [`DomError::NotFound`]
+    /// when `child` is not a child of `parent`.
+    pub fn replace_child(
+        &mut self,
+        parent: NodeSlot,
+        node: NodeSlot,
+        child: NodeSlot,
+    ) -> Result<NodeSlot, DomError> {
+        let parent_index = self.must(parent)?;
+        if !is_parent_kind(self.columns.kind[parent_index]) {
+            return Err(DomError::HierarchyRequest);
+        }
+        let child_index = self.must(child)?;
+        if self.columns.parent[child_index] != Some(parent) {
+            return Err(DomError::NotFound);
+        }
+        let reference = self.columns.next[child_index];
+        self.remove_node(child, false)?;
+        self.pre_insert(parent, node, reference)?;
+        Ok(child)
+    }
+
+    /// Whether `node` is `ancestor` or one of its descendants in tree order.
+    ///
+    /// Spec: WHATWG DOM §4.4, `Node.contains`. This is the inclusive-descendant
+    /// relation; a shadow root is not a child of its host, so it is not reached.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot.
+    pub fn contains(&self, ancestor: NodeSlot, node: NodeSlot) -> Result<bool, DomError> {
+        self.must(ancestor)?;
+        self.must(node)?;
+        let limit = self.columns.kind.len().saturating_add(1);
+        let mut cursor = Some(node);
+        let mut steps = 0;
+        while let Some(current) = cursor {
+            if current == ancestor {
+                return Ok(true);
+            }
+            steps += 1;
+            if steps > limit {
+                return Err(DomError::InvalidNode);
+            }
+            let index = self.must(current)?;
+            cursor = self.columns.parent[index];
+        }
+        Ok(false)
+    }
+
     /// Sets an unnamespaced attribute. HTML elements store an ASCII-lowercase name.
     ///
     /// Spec: WHATWG DOM set an attribute, queue an attribute mutation record.

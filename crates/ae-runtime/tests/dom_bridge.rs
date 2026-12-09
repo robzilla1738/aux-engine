@@ -286,3 +286,270 @@ fn events_prevent_default_and_custom_event_detail_reach_script() -> TestResult {
     assert_eq!(window.eval("custom.composedPath().length")?.value, "0");
     Ok(())
 }
+
+#[test]
+fn script_inserts_doctype_and_rebuilds_a_subtree() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        function errorName(fn) {
+          try { fn(); return 'none'; } catch (error) { return error.name; }
+        }
+        var doctype = document.createDocumentType(
+          'html', '-//ACME//DTD AUX 1.0//EN', 'about:legacy-compat'
+        );
+        document.insertBefore(doctype, document.documentElement);
+        var doctypeOk = document.doctype === doctype
+          && doctype.nodeType === 10
+          && doctype.name === 'html'
+          && doctype.publicId === '-//ACME//DTD AUX 1.0//EN'
+          && doctype.systemId === 'about:legacy-compat'
+          && doctype.nextSibling === document.documentElement;
+        var duplicate = errorName(function () {
+          document.insertBefore(
+            document.createDocumentType('html'), document.documentElement
+          );
+        });
+        var host = document.createElement('div');
+        host.setAttribute('id', 'host');
+        document.body.appendChild(host);
+        var alpha = document.createElement('a'), beta = document.createElement('b'), gamma = document.createElement('c');
+        host.appendChild(alpha); host.insertBefore(beta, alpha);
+        var orderOk = host.firstChild === beta
+          && beta.nextSibling === alpha
+          && alpha.previousSibling === beta;
+        var replaced = host.replaceChild(gamma, alpha);
+        var replaceOk = replaced === alpha
+          && alpha.parentNode === null
+          && host.lastChild === gamma;
+        gamma.appendChild(document.createComment('note'));
+        gamma.appendChild(document.createTextNode('text'));
+        var deep = gamma.cloneNode(true);
+        var cloneOk = deep !== gamma
+          && deep.parentNode === null
+          && deep.childNodes.length === 2
+          && deep.firstChild.nodeType === 8
+          && deep.firstChild.data === 'note'
+          && deep.lastChild.nodeType === 3
+          && deep.lastChild.textContent === 'text'
+          && deep.firstChild !== gamma.firstChild;
+        var containsOk = host.contains(gamma)
+          && gamma.contains(gamma.lastChild)
+          && !gamma.contains(deep)
+          && !gamma.contains(alpha);
+        var trailing = gamma.lastChild;
+        trailing.remove();
+        var removeOk = gamma.childNodes.length === 1 && trailing.parentNode === null;
+        ",
+    )?;
+    for source in [
+        "doctypeOk",
+        "duplicate === 'HierarchyRequestError'",
+        "orderOk",
+        "replaceOk",
+        "cloneOk",
+        "containsOk",
+        "removeOk",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    // The same tree, read directly through the runtime's `ae-dom` document.
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let root = document.root();
+    let doctype = document
+        .first_child(root)?
+        .ok_or_else(|| missing("document has no doctype"))?;
+    assert_eq!(document.node_type(doctype)?, 10);
+    assert_eq!(document.doctype_name(doctype)?, "html");
+    assert_eq!(document.doctype()?, Some(doctype));
+    let html = document
+        .next_sibling(doctype)?
+        .ok_or_else(|| missing("doctype has no element sibling"))?;
+    assert_eq!(document.node_name(html)?, "HTML");
+    let body = document
+        .first_child(html)?
+        .ok_or_else(|| missing("html has no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("body has no host"))?;
+    assert_eq!(document.attribute(host, "id")?, Some("host"));
+    let first = document
+        .first_child(host)?
+        .ok_or_else(|| missing("host has no b element"))?;
+    let gamma = document
+        .last_child(host)?
+        .ok_or_else(|| missing("host has no c element"))?;
+    assert_eq!(document.node_name(first)?, "B");
+    assert_eq!(document.node_name(gamma)?, "C");
+    let note = document
+        .first_child(gamma)?
+        .ok_or_else(|| missing("c has no comment"))?;
+    assert_eq!(document.node_type(note)?, 8);
+    assert_eq!(document.character_data(note)?, "note");
+    Ok(())
+}
+#[test]
+fn script_doctype_identifiers_reach_the_runtime_document() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "document.insertBefore(
+           document.createDocumentType('html', '-//ACME//DTD AUX 1.0//EN', 'about:legacy-compat'),
+           document.documentElement
+         );",
+    )?;
+
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let doctype = document
+        .first_child(document.root())?
+        .ok_or_else(|| missing("document has no doctype"))?;
+    assert_eq!(document.node_type(doctype)?, 10);
+    assert_eq!(document.doctype_name(doctype)?, "html");
+    assert_eq!(
+        document.doctype_public_id(doctype)?,
+        "-//ACME//DTD AUX 1.0//EN"
+    );
+    assert_eq!(document.doctype_system_id(doctype)?, "about:legacy-compat");
+    let html = document
+        .next_sibling(doctype)?
+        .ok_or_else(|| missing("doctype has no element sibling"))?;
+    assert_eq!(document.node_name(html)?, "HTML");
+    Ok(())
+}
+
+#[test]
+fn script_moves_fragment_children_and_exposes_element_accessors() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        document.body.appendChild(host);
+        var alpha = document.createElement('a');
+        var beta = document.createElement('b');
+        var gamma = document.createElement('c');
+        host.appendChild(gamma);
+        var fragment = document.createDocumentFragment();
+        var first = document.createElement('i');
+        var second = document.createElement('u');
+        fragment.appendChild(first);
+        fragment.appendChild(second);
+        host.insertBefore(fragment, gamma);
+        var fragmentOk = fragment.childNodes.length === 0
+          && host.children.length === 3
+          && host.children[0] === first
+          && host.children[1] === second
+          && host.children[2] === gamma
+          && first.parentNode === host;
+        var accessorOk = host.childElementCount === 3
+          && host.firstElementChild === first
+          && host.lastElementChild === gamma
+          && first.nextElementSibling === second
+          && second.previousElementSibling === first
+          && gamma.previousSibling === second
+          && host.firstChild === first;
+        var connectedOk = host.isConnected
+          && document.isConnected
+          && document.createElement('z').isConnected === false;
+        var comment = document.createComment('gap');
+        host.insertBefore(comment, gamma);
+        var commentOk = comment.nodeType === 8
+          && comment.nodeName === '#comment'
+          && comment.data === 'gap'
+          && comment.textContent === 'gap'
+          && gamma.previousSibling === comment
+          && gamma.previousElementSibling === second;
+        comment.textContent = 'changed';
+        var commentChanged = comment.data === 'changed'
+          && comment.parentElement === host;
+        host.removeChild(comment);
+        var commentRemoved = comment.parentNode === null
+          && host.childElementCount === 3;
+        ",
+    )?;
+
+    for source in [
+        "fragmentOk",
+        "accessorOk",
+        "connectedOk",
+        "commentOk",
+        "commentChanged",
+        "commentRemoved",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let body = document
+        .first_child(document.root())?
+        .and_then(|html| document.first_child(html).ok().flatten())
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("body has no host"))?;
+    let mut names = Vec::new();
+    let mut child = document.first_child(host)?;
+    while let Some(node) = child {
+        names.push(document.node_name(node)?);
+        child = document.next_sibling(node)?;
+    }
+    assert_eq!(names, ["I", "U", "C"]);
+    Ok(())
+}
+
+#[test]
+fn script_appends_prepends_and_replaces_children_with_strings() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('p');
+        document.body.appendChild(host);
+        host.append('one', document.createElement('em'), 'two');
+        var appendOk = host.childNodes.length === 3
+          && host.firstChild.data === 'one'
+          && host.lastChild.data === 'two'
+          && host.children.length === 1;
+        var lead = host.firstChild;
+        host.prepend('zero', lead);
+        var prependOk = host.firstChild.data === 'zero'
+          && host.childNodes[1] === lead
+          && host.childNodes.length === 4;
+        host.replaceChildren('only', document.createElement('strong'));
+        var replaceChildrenOk = host.childNodes.length === 2
+          && host.firstChild.data === 'only'
+          && host.lastChild.nodeName === 'STRONG'
+          && host.children.length === 1
+          && host.textContent === 'only';
+        host.replaceChildren();
+        var emptied = host.childNodes.length === 0
+          && host.hasChildNodes() === false
+          && host.childElementCount === 0;
+        ",
+    )?;
+
+    for source in ["appendOk", "prependOk", "replaceChildrenOk", "emptied"] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let body = document
+        .first_child(document.root())?
+        .and_then(|html| document.first_child(html).ok().flatten())
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("body has no host"))?;
+    assert_eq!(document.node_name(host)?, "P");
+    assert_eq!(document.first_child(host)?, None);
+    Ok(())
+}

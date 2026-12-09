@@ -44,6 +44,62 @@ fn child_list() -> ObserveOptions {
 }
 
 #[test]
+fn replace_child_and_contains_follow_tree_order() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    let parent = doc.create_element("div")?;
+    doc.append_child(root, parent)?;
+    let alpha = doc.create_element("first")?;
+    let beta = doc.create_element("second")?;
+    let gamma = doc.create_element("third")?;
+    doc.append_child(parent, alpha)?;
+    doc.append_child(parent, beta)?;
+
+    // A detached node may replace an existing child (WHATWG DOM §4.2.3 replace).
+    assert_eq!(doc.replace_child(parent, gamma, alpha)?, alpha);
+    assert_eq!(doc.parent(alpha)?, None);
+    assert_eq!(doc.first_child(parent)?, Some(gamma));
+    assert_eq!(doc.next_sibling(gamma)?, Some(beta));
+
+    // Replacing a child with its next sibling moves that sibling into place.
+    assert_eq!(doc.replace_child(parent, beta, gamma)?, gamma);
+    assert_eq!(doc.first_child(parent)?, Some(beta));
+    assert_eq!(doc.last_child(parent)?, Some(beta));
+
+    // Replacing a node with itself keeps it where it is.
+    assert_eq!(doc.replace_child(parent, beta, beta)?, beta);
+    assert_eq!(doc.first_child(parent)?, Some(beta));
+
+    // The old child must belong to the parent.
+    assert!(matches!(
+        doc.replace_child(parent, alpha, alpha),
+        Err(DomError::NotFound)
+    ));
+
+    // A document fragment contributes all of its children.
+    let fragment = doc.create_document_fragment()?;
+    let xi = doc.create_element("fourth")?;
+    let eta = doc.create_element("fifth")?;
+    doc.append_child(fragment, xi)?;
+    doc.append_child(fragment, eta)?;
+    assert_eq!(doc.replace_child(parent, fragment, beta)?, beta);
+    assert_eq!(doc.first_child(parent)?, Some(xi));
+    assert_eq!(doc.next_sibling(xi)?, Some(eta));
+    assert_eq!(doc.last_child(parent)?, Some(eta));
+    assert_eq!(doc.first_child(fragment)?, None);
+
+    // `contains` is the inclusive-descendant relation, not shadow-including.
+    assert!(doc.contains(parent, parent)?);
+    assert!(doc.contains(parent, xi)?);
+    assert!(doc.contains(root, eta)?);
+    assert!(!doc.contains(xi, parent)?);
+    assert!(!doc.contains(xi, eta)?);
+    assert!(doc.contains(alpha, alpha)?);
+    assert!(!doc.contains(root, alpha)?);
+    Ok(())
+}
+
+#[test]
 fn tree_mutation_moves_fragments_and_records_child_lists() -> Result<(), DomError> {
     let mut doc = document()?;
     let root = doc.root();

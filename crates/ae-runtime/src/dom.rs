@@ -100,8 +100,23 @@ fn dom_host_error(error: DomError) -> DomHostError {
         DomError::InvalidCharacter => {
             DomHostError::InvalidCharacter("the name is not a valid DOM name".to_owned())
         }
+        DomError::NotSupported => {
+            DomHostError::NotSupported("the operation is not supported for this node".to_owned())
+        }
         other => DomHostError::Host(other.to_string()),
     }
+}
+
+/// First element child of `parent`, skipping doctypes and comments.
+fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+    let mut child = document.first_child(parent)?;
+    while let Some(node) = child {
+        if document.node_type(node)? == 1 {
+            return Ok(Some(node));
+        }
+        child = document.next_sibling(node)?;
+    }
+    Ok(None)
 }
 
 impl DomHost for RuntimeDomHost {
@@ -114,11 +129,80 @@ impl DomHost for RuntimeDomHost {
         self.with(|document| document.create_text(data)).map(pack)
     }
 
+    fn create_document_fragment(&mut self) -> Result<u64, DomHostError> {
+        self.with(Document::create_document_fragment).map(pack)
+    }
+
+    fn create_comment(&mut self, data: &str) -> Result<u64, DomHostError> {
+        self.with(|document| document.create_comment(data))
+            .map(pack)
+    }
+
+    fn create_document_type(
+        &mut self,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> Result<u64, DomHostError> {
+        self.with(|document| document.create_document_type(name, public_id, system_id))
+            .map(pack)
+    }
+
     fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
         self.with(|document| {
             document
                 .append_child(unpack(parent), unpack(child))
                 .map(|_| ())
+        })
+    }
+
+    fn insert_before(
+        &mut self,
+        parent: u64,
+        node: u64,
+        child: Option<u64>,
+    ) -> Result<u64, DomHostError> {
+        self.with(|document| match child {
+            Some(child) => document.insert_before(unpack(parent), unpack(node), unpack(child)),
+            None => document.append_child(unpack(parent), unpack(node)),
+        })
+        .map(pack)
+    }
+
+    fn replace_child(&mut self, parent: u64, node: u64, child: u64) -> Result<u64, DomHostError> {
+        self.with(|document| {
+            document
+                .replace_child(unpack(parent), unpack(node), unpack(child))
+                .map(pack)
+        })
+    }
+
+    fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError> {
+        self.with(|document| document.clone_node(unpack(handle), deep))
+            .map(pack)
+    }
+
+    fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
+        self.read(Document::doctype).map(|found| found.map(pack))
+    }
+
+    fn contains(&mut self, ancestor: u64, node: u64) -> Result<bool, DomHostError> {
+        self.read(|document| document.contains(unpack(ancestor), unpack(node)))
+    }
+
+    fn doctype_public_id(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| {
+            document
+                .doctype_public_id(unpack(handle))
+                .map(str::to_owned)
+        })
+    }
+
+    fn doctype_system_id(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| {
+            document
+                .doctype_system_id(unpack(handle))
+                .map(str::to_owned)
         })
     }
 
@@ -168,13 +252,13 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn document_element(&mut self) -> Result<Option<u64>, DomHostError> {
-        self.read(|document| document.first_child(document.root()))
+        self.read(|document| element_child(document, document.root()))
             .map(|found| found.map(pack))
     }
 
     fn body(&mut self) -> Result<Option<u64>, DomHostError> {
         self.read(|document| {
-            let Some(html) = document.first_child(document.root())? else {
+            let Some(html) = element_child(document, document.root())? else {
                 return Ok(None);
             };
             let mut child = document.first_child(html)?;

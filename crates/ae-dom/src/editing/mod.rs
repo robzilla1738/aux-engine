@@ -290,12 +290,18 @@ fn validate_point(
     node: NodeSlot,
     offset: u32,
 ) -> Result<BoundaryPoint, DomError> {
+    let index = document.must(node)?;
+    // Spec: WHATWG DOM §5.6, set the start/set the end: a doctype is not a valid
+    // boundary node. The host binding reports the spec's `InvalidNodeTypeError`.
+    if document.columns.kind[index] == NodeKind::DocumentType {
+        return Err(DomError::InvalidNode);
+    }
     let length = node_length(document, node)?;
     if offset > length {
         return Err(DomError::IndexSize);
     }
-    if is_text(document, node)? {
-        byte_index(document.text(node)?, offset)?;
+    if is_character_data(document, node)? {
+        byte_index(document.character_data(node)?, offset)?;
     }
     Ok(BoundaryPoint { node, offset })
 }
@@ -307,6 +313,16 @@ fn node_length(document: &Document, node: NodeSlot) -> Result<u32, DomError> {
 fn is_text(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
     let index = document.must(node)?;
     Ok(document.columns.kind[index] == NodeKind::Text)
+}
+
+/// Whether `node` is `CharacterData` for the §5.6 extract, clone, and delete steps:
+/// `Text` or `Comment`.
+pub(crate) fn is_character_data(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
+    let index = document.must(node)?;
+    Ok(matches!(
+        document.columns.kind[index],
+        NodeKind::Text | NodeKind::Comment
+    ))
 }
 
 fn point_order(

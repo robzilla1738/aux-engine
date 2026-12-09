@@ -1115,3 +1115,239 @@ fn node_type_name_text_content_and_id_lookup_follow_the_interface() -> Result<()
     assert_eq!(doc.text_content(div)?, "");
     Ok(())
 }
+
+#[test]
+fn comment_creation_exposes_type_name_and_utf16_length() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let comment = doc.create_comment("hello")?;
+    assert_eq!(doc.node_type(comment)?, 8);
+    assert_eq!(doc.node_name(comment)?, "#comment");
+    assert_eq!(doc.character_data(comment)?, "hello");
+    assert_eq!(doc.node_length(comment)?, 5);
+    assert_eq!(doc.text_content(comment)?, "hello");
+    assert_eq!(doc.text(comment), Err(DomError::TypeMismatch));
+    assert_eq!(doc.first_child(comment)?, None);
+    assert_eq!(doc.parent(comment)?, None);
+
+    let emoji = doc.create_comment("a😀b")?;
+    assert_eq!(doc.node_length(emoji)?, 4);
+    assert_eq!(doc.text_content(emoji)?, "a😀b");
+    assert_eq!(
+        doc.create_range(emoji, 2, emoji, 3),
+        Err(DomError::IndexSize)
+    );
+    Ok(())
+}
+
+#[test]
+fn comment_text_content_replaces_data_and_doctype_text_content_is_inert() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let comment = doc.create_comment("abcdef")?;
+    doc.set_text_content(comment, "xy")?;
+    assert_eq!(doc.character_data(comment)?, "xy");
+    assert_eq!(doc.node_length(comment)?, 2);
+    doc.set_text_content(comment, "")?;
+    assert_eq!(doc.character_data(comment)?, "");
+    assert_eq!(doc.node_length(comment)?, 0);
+
+    let doctype = doc.create_document_type("html", "", "")?;
+    assert_eq!(doc.text_content(doctype)?, "");
+    doc.set_text_content(doctype, "ignored")?;
+    assert_eq!(doc.text_content(doctype)?, "");
+    assert_eq!(doc.node_name(doctype)?, "html");
+    Ok(())
+}
+
+#[test]
+fn document_type_creation_exposes_name_and_identifiers() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let doctype = doc.create_document_type("html", "-//W3C//DTD HTML 4.01//EN", "strict.dtd")?;
+    assert_eq!(doc.node_type(doctype)?, 10);
+    assert_eq!(doc.node_name(doctype)?, "html");
+    assert_eq!(doc.doctype_name(doctype)?, "html");
+    assert_eq!(doc.doctype_public_id(doctype)?, "-//W3C//DTD HTML 4.01//EN");
+    assert_eq!(doc.doctype_system_id(doctype)?, "strict.dtd");
+    assert_eq!(doc.node_length(doctype)?, 0);
+    assert_eq!(doc.text_content(doctype)?, "");
+    assert_eq!(doc.first_child(doctype)?, None);
+    assert_eq!(doc.text(doctype), Err(DomError::TypeMismatch));
+    assert_eq!(doc.doctype_name(doctype), Ok("html"));
+    assert_eq!(doc.character_data(doctype), Err(DomError::TypeMismatch));
+
+    let empty = doc.create_document_type("svg", "", "")?;
+    assert_eq!(doc.doctype_name(empty)?, "svg");
+    assert_eq!(doc.doctype_public_id(empty)?, "");
+    assert_eq!(doc.doctype_system_id(empty)?, "");
+    assert_eq!(
+        doc.doctype_public_id(doctype),
+        Ok("-//W3C//DTD HTML 4.01//EN")
+    );
+    Ok(())
+}
+
+#[test]
+fn doctype_accessor_reports_the_document_doctype_child() -> Result<(), DomError> {
+    let mut doc = document()?;
+    assert_eq!(doc.doctype()?, None);
+    let doctype = doc.create_document_type("html", "", "")?;
+    doc.append_child(doc.root(), doctype)?;
+    assert_eq!(doc.doctype()?, Some(doctype));
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    assert_eq!(doc.doctype()?, Some(doctype));
+    assert_eq!(doc.first_child(doc.root())?, Some(doctype));
+    doc.remove_child(doc.root(), doctype)?;
+    assert_eq!(doc.doctype()?, None);
+    Ok(())
+}
+
+#[test]
+fn doctype_insertion_needs_a_document_and_precedes_the_root() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let doctype = doc.create_document_type("html", "", "")?;
+    let html = doc.create_element("html")?;
+    assert_eq!(doc.append_child(doc.root(), doctype)?, doctype);
+    assert_eq!(doc.append_child(doc.root(), html)?, html);
+    assert_eq!(doc.children(doc.root()), vec![doctype, html]);
+
+    let second = doc.create_document_type("html", "", "")?;
+    assert_eq!(
+        doc.append_child(doc.root(), second),
+        Err(DomError::HierarchyRequest)
+    );
+    assert_eq!(
+        doc.insert_before(doc.root(), second, html),
+        Err(DomError::HierarchyRequest)
+    );
+    assert_eq!(doc.parent(second)?, None);
+
+    let mut after_root = document()?;
+    let doctype = after_root.create_document_type("html", "", "")?;
+    let html = after_root.create_element("html")?;
+    after_root.append_child(after_root.root(), html)?;
+    assert_eq!(
+        after_root.append_child(after_root.root(), doctype),
+        Err(DomError::HierarchyRequest)
+    );
+    assert_eq!(
+        after_root.insert_before(after_root.root(), doctype, html)?,
+        doctype
+    );
+    assert_eq!(after_root.children(after_root.root()), vec![doctype, html]);
+
+    let mut before_doctype = document()?;
+    let doctype = before_doctype.create_document_type("html", "", "")?;
+    before_doctype.append_child(before_doctype.root(), doctype)?;
+    let html = before_doctype.create_element("html")?;
+    assert_eq!(
+        before_doctype.insert_before(before_doctype.root(), html, doctype),
+        Err(DomError::HierarchyRequest)
+    );
+    Ok(())
+}
+
+#[test]
+fn doctype_is_rejected_inside_element_fragment_and_shadow_parents() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let host = doc.create_element("div")?;
+    doc.append_child(doc.root(), host)?;
+    let doctype = doc.create_document_type("html", "", "")?;
+    assert_eq!(
+        doc.append_child(host, doctype),
+        Err(DomError::HierarchyRequest)
+    );
+
+    let fragment = doc.create_document_fragment()?;
+    assert_eq!(
+        doc.append_child(fragment, doctype),
+        Err(DomError::HierarchyRequest)
+    );
+
+    let shadow = doc.attach_shadow(host, open_shadow())?;
+    assert_eq!(
+        doc.append_child(shadow, doctype),
+        Err(DomError::HierarchyRequest)
+    );
+    assert_eq!(doc.parent(doctype)?, None);
+    Ok(())
+}
+
+#[test]
+fn comments_are_allowed_anywhere_under_the_document() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    let doctype = doc.create_document_type("html", "", "")?;
+    doc.append_child(root, doctype)?;
+    let before = doc.create_comment("before")?;
+    doc.insert_before(root, before, doctype)?;
+    let html = doc.create_element("html")?;
+    doc.append_child(root, html)?;
+    let between = doc.create_comment("between")?;
+    doc.insert_before(root, between, html)?;
+    let after = doc.create_comment("after")?;
+    doc.append_child(root, after)?;
+
+    assert_eq!(
+        doc.children(root),
+        vec![before, doctype, between, html, after]
+    );
+    assert_eq!(doc.doctype()?, Some(doctype));
+    assert_eq!(doc.text_content(root)?, "");
+    assert_eq!(doc.first_child(root)?, Some(before));
+    assert_eq!(doc.last_child(root)?, Some(after));
+
+    let other = doc.create_comment("moved")?;
+    doc.append_child(root, other)?;
+    assert_eq!(doc.next_sibling(after)?, Some(other));
+    Ok(())
+}
+
+#[test]
+fn comment_and_doctype_clone_shallow_and_deep() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let comment = doc.create_comment("note")?;
+    let shallow = doc.clone_node(comment, false)?;
+    let deep = doc.clone_node(comment, true)?;
+    assert_ne!(shallow, comment);
+    assert_ne!(deep, shallow);
+    assert_eq!(doc.node_type(shallow)?, 8);
+    assert_eq!(doc.character_data(shallow)?, "note");
+    assert_eq!(doc.character_data(deep)?, "note");
+    assert_eq!(doc.first_child(shallow)?, None);
+    assert_eq!(doc.first_child(deep)?, None);
+
+    doc.set_text_content(comment, "changed")?;
+    assert_eq!(doc.character_data(shallow)?, "note");
+    assert_eq!(doc.character_data(comment)?, "changed");
+
+    let doctype = doc.create_document_type("html", "pub", "sys")?;
+    let type_clone = doc.clone_node(doctype, true)?;
+    assert_ne!(type_clone, doctype);
+    assert_eq!(doc.node_type(type_clone)?, 10);
+    assert_eq!(doc.doctype_name(type_clone)?, "html");
+    assert_eq!(doc.doctype_public_id(type_clone)?, "pub");
+    assert_eq!(doc.doctype_system_id(type_clone)?, "sys");
+    assert_eq!(doc.parent(type_clone)?, None);
+    Ok(())
+}
+
+#[test]
+fn element_text_content_skips_comments_but_child_offsets_count_them() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = doc.create_element("div")?;
+    doc.append_child(doc.root(), div)?;
+    let first = doc.create_text("ab")?;
+    let comment = doc.create_comment("hidden")?;
+    let last = doc.create_text("cd")?;
+    doc.append_child(div, first)?;
+    doc.append_child(div, comment)?;
+    doc.append_child(div, last)?;
+
+    assert_eq!(doc.node_length(div)?, 3);
+    assert_eq!(doc.text_content(div)?, "abcd");
+    let id = doc.create_range(div, 1, div, 3)?;
+    assert_eq!(doc.range_to_string(id)?, "cd");
+    let whole = doc.create_range(div, 0, div, 3)?;
+    assert_eq!(doc.range_to_string(whole)?, "abcd");
+    Ok(())
+}

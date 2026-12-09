@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>HTML META script</title>
+<!-- META: script=dir/deep-helper.js -->
+<script src="/resources/testharness.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  assert_equals(window.__deepRuns, 1, "the META helper ran exactly once");
+}, "an HTML META comment loads a helper before the test body");
+</script>

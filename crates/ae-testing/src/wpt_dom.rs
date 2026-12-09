@@ -7,8 +7,8 @@
 //!
 //! A run is one realm per test file: install the bridge, load the file's own
 //! markup as the runtime document when it is an `.html` file, evaluate
-//! [`HARNESS_PRELUDE`] (engine code, not vendored WPT), then evaluate each inline
-//! script block in source order. The prelude records subtest rows in
+//! [`HARNESS_PRELUDE`] (engine code, not vendored WPT), then evaluate the file's
+//! scripts in document order. The prelude records subtest rows in
 //! `__wpt.results`; the runner reads them back with `JSON.stringify` and parses
 //! them with `ae-specgen`, so a harness bug cannot silently become a pass.
 //!
@@ -16,10 +16,36 @@
 //! `ae-dom` before any script runs, so `document.getElementById("parentEl")` and
 //! friends see the markup the test was written against. The doctype, `<html>`,
 //! `<head>`, `<body>` attributes, `<title>`, text, and comments all survive; the
-//! script elements the harness owns are removed from the markup (inline classic
-//! scripts are evaluated from the extraction list instead, and external
-//! `<script src>` elements are never fetched). `.any.js` files keep the runtime's
-//! empty `<html><body>` skeleton because they carry no markup of their own.
+//! script elements the harness owns are removed from the markup and evaluated
+//! from the extraction list instead. `.any.js` files keep the runtime's empty
+//! `<html><body>` skeleton because they carry no markup of their own.
+//!
+//! # External scripts
+//!
+//! WPT DOM tests routinely depend on helper scripts: `<script src="...">` in an
+//! `.html` test and `// META: script=...` comments in `.any.js` and `.html`
+//! tests. This harness loads those includes from disk instead of silently
+//! dropping them, with three rules:
+//!
+//! * Resolution is relative to the include's own test file, or to the
+//!   `--tests` corpus root for a `/`-leading URL. Query strings and fragments
+//!   are ignored, as the WPT server does.
+//! * The corpus root is a hard boundary. The root is resolved to its canonical
+//!   filesystem path, and every include is normalised lexically against it. Any
+//!   include whose path would climb out of the root (`../..`), and any include
+//!   with a URL scheme or protocol-relative host, is recorded as skipped and
+//!   never read. Below the root the guard is lexical: symlinks inside the corpus
+//!   are followed as the filesystem resolves them.
+//! * The WPT harness files (`testharness.js`, `testharnessreport.js`) are
+//!   supplied by [`HARNESS_PRELUDE`]; their includes are recorded as
+//!   harness-provided and are not read from the corpus, so a real WPT checkout
+//!   cannot replace the engine-owned harness mid-run.
+//!
+//! Every include produces one [`ExternalScript`] record with an explicit status,
+//! including the ones that are not loaded; a missing helper is a note, never a
+//! silent pass or a harness abort. Loaded scripts run at their document
+//! position relative to inline blocks, so a helper in `<head>` is evaluated
+//! before the inline block after it.
 //!
 //! Status policy, applied uniformly to every file:
 //! * `PASS` — the prelude completed the subtest without an exception.
@@ -40,7 +66,7 @@
 //! rows where a test could not run because the bridge lacks the surface. An
 //! `ERROR` row's full message is retained in the file row, so an uncaught
 //! top-level `ReferenceError` is still visible; it is not folded into the API
-//! list because skipped external helper scripts produce the same shape.
+//! list because an external helper that is skipped produces the same shape.
 //!
 //! Each file runs in the production `GcConfig` cage (the small embedder cage in
 //! [`WindowProxy::new`] is too small for this corpus) with a finite instruction
@@ -49,7 +75,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ae_gc::GcConfig;
 use ae_runtime::WindowProxy;
@@ -120,9 +146,12 @@ pub struct FileResult {
     pub path: String,
     /// Number of inline script blocks evaluated.
     pub executed_scripts: usize,
-    /// External `<script src=...>` includes skipped by design.
-    pub skipped_external: Vec<String>,
-    /// Structural notes such as skipped module scripts or a missing inline script.
+    /// Number of external includes read from the corpus and evaluated.
+    pub executed_externals: usize,
+    /// Every external include named by the file, in source order, with its outcome.
+    pub externals: Vec<ExternalScript>,
+    /// Structural notes such as skipped module scripts, refused includes, or a
+    /// missing inline script.
     pub notes: Vec<String>,
     /// Subtest rows in registration order, followed by harness rows.
     pub subtests: Vec<SubtestResult>,
@@ -137,6 +166,82 @@ impl FileResult {
             .filter(|row| row.status == status)
             .count()
     }
+
+    /// Include URLs that were not evaluated: missing, unreadable, remote, or
+    /// escaping the corpus root.
+    #[must_use]
+    pub fn skipped_externals(&self) -> Vec<String> {
+        self.externals
+            .iter()
+            .filter(|include| include.status.is_skipped())
+            .map(|include| include.url.clone())
+            .collect()
+    }
+
+    /// Include URLs satisfied by the engine-owned [`HARNESS_PRELUDE`].
+    #[must_use]
+    pub fn harness_externals(&self) -> Vec<String> {
+        self.externals
+            .iter()
+            .filter(|include| include.status == ExternalStatus::HarnessProvided)
+            .map(|include| include.url.clone())
+            .collect()
+    }
+}
+
+/// What the harness did with one external script include.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExternalStatus {
+    /// Read from the corpus root and evaluated at its document position.
+    Loaded,
+    /// Supplied by [`HARNESS_PRELUDE`] instead of the corpus.
+    HarnessProvided,
+    /// A URL with a scheme or a protocol-relative host; never fetched.
+    Remote,
+    /// Lexical resolution would climb out of the corpus root.
+    EscapedRoot,
+    /// No file at the resolved path.
+    Missing,
+    /// A file exists but could not be read as text.
+    Unreadable,
+}
+
+impl ExternalStatus {
+    /// Canonical uppercase spelling used in JSON evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "LOADED",
+            Self::HarnessProvided => "HARNESS",
+            Self::Remote => "REMOTE",
+            Self::EscapedRoot => "ESCAPED_ROOT",
+            Self::Missing => "MISSING",
+            Self::Unreadable => "UNREADABLE",
+        }
+    }
+
+    /// Whether the include was neither loaded nor supplied by the harness.
+    #[must_use]
+    pub const fn is_skipped(self) -> bool {
+        matches!(
+            self,
+            Self::Remote | Self::EscapedRoot | Self::Missing | Self::Unreadable
+        )
+    }
+}
+
+/// One external script include named by a test file and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalScript {
+    /// Include URL exactly as written in the file.
+    pub url: String,
+    /// 1-based `<script>` element ordinal, or `0` for a `// META: script=`
+    /// directive, which always precedes the file body.
+    pub ordinal: usize,
+    /// Outcome.
+    pub status: ExternalStatus,
+    /// Corpus-relative path, `/`-separated; present only when loaded.
+    pub path: Option<String>,
 }
 
 /// A missing bridge API observed by one or more subtests.
@@ -155,7 +260,7 @@ pub struct MissingApi {
 pub struct Totals {
     /// Files matched by `--filter`/`--limit` and selected for execution.
     pub files_selected: usize,
-    /// Files that evaluated at least one inline script.
+    /// Files that evaluated at least one script, inline or external.
     pub files_executed: usize,
     /// Files that produced at least one subtest row.
     pub files_with_subtests: usize,
@@ -235,13 +340,24 @@ pub struct ScriptBlock {
     pub source: String,
 }
 
+/// One external script include named by a test file, before resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalReference {
+    /// 1-based `<script>` element ordinal, or `0` for a `// META: script=`
+    /// directive.
+    pub ordinal: usize,
+    /// Include URL as written.
+    pub url: String,
+}
+
 /// Result of extracting the runnable scripts of one test file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtractedScripts {
     /// Runnable inline blocks in source order.
     pub blocks: Vec<ScriptBlock>,
-    /// `<script src=...>` includes, which this lane does not load.
-    pub skipped_external: Vec<String>,
+    /// External includes in source order; [`ScriptBlock`]s and includes are
+    /// interleaved by `ordinal` when evaluated.
+    pub externals: Vec<ExternalReference>,
     /// Module scripts, which this lane does not load.
     pub skipped_modules: usize,
     /// Scripts with a non-JavaScript `type`.
@@ -250,9 +366,10 @@ pub struct ExtractedScripts {
 
 /// Extracts the runnable scripts of `path` from `source`.
 ///
-/// `.any.js` files are one script block. `.html` files contribute inline
-/// `<script>` blocks without `src`; module scripts and non-JavaScript `type`
-/// values are recorded as skipped instead of being executed as classic scripts.
+/// `.any.js` files are one script block plus their `// META: script=` includes.
+/// `.html` files contribute inline `<script>` blocks without `src` and their
+/// external includes; module scripts and non-JavaScript `type` values are
+/// recorded as skipped instead of being executed as classic scripts.
 #[must_use]
 pub fn extract_test_source(path: &Path, source: &str) -> ExtractedScripts {
     if is_any_js(path) {
@@ -262,6 +379,10 @@ pub fn extract_test_source(path: &Path, source: &str) -> ExtractedScripts {
                 line: 1,
                 source: source.to_owned(),
             }],
+            externals: meta_script_references(source, &[])
+                .into_iter()
+                .map(|url| ExternalReference { ordinal: 0, url })
+                .collect(),
             ..ExtractedScripts::default()
         };
     }
@@ -285,14 +406,16 @@ struct ScriptElement {
     content_start: usize,
     /// Byte offset just past the last byte of element content.
     content_end: usize,
-    /// Lowercased text between the tag name and the start tag's `>`.
+    /// Text between the tag name and the start tag's `>`, with the original case
+    /// preserved: include URLs are filesystem paths and must not be folded.
     attributes: String,
 }
 
 /// How a `<script>` element is treated by the harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptKind<'a> {
-    /// A `<script src>` element: never fetched by this harness.
+    /// A `<script src>` element: resolved and loaded from the corpus, or recorded
+    /// as skipped.
     External(&'a str),
     /// `type="module"`: skipped, since this lane has no module loader.
     Module,
@@ -350,25 +473,34 @@ fn script_elements(source: &str) -> Vec<ScriptElement> {
             end,
             content_start: open_end + 1,
             content_end: close_start,
-            attributes: lower[after_name..open_end].to_owned(),
+            attributes: source[after_name..open_end].to_owned(),
         });
         cursor = end;
     }
     found
 }
 
-/// Extracts inline classic `<script>` blocks from an HTML document.
+/// Extracts inline classic `<script>` blocks and external includes from an HTML
+/// document.
 #[must_use]
 pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
     let mut extracted = ExtractedScripts::default();
-    for (index, element) in script_elements(source).into_iter().enumerate() {
+    let elements = script_elements(source);
+    let script_ranges: Vec<(usize, usize)> = elements
+        .iter()
+        .map(|element| (element.content_start, element.content_end))
+        .collect();
+    for (index, element) in elements.into_iter().enumerate() {
         let content = &source[element.content_start..element.content_end];
         let content_line = 1 + source[..element.content_start]
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
         match script_kind(&element.attributes) {
-            ScriptKind::External(src) => extracted.skipped_external.push(src.to_owned()),
+            ScriptKind::External(src) => extracted.externals.push(ExternalReference {
+                ordinal: index + 1,
+                url: src.to_owned(),
+            }),
             ScriptKind::Module => extracted.skipped_modules += 1,
             ScriptKind::OtherType => extracted.skipped_types += 1,
             ScriptKind::Classic if !content.trim().is_empty() => {
@@ -381,6 +513,14 @@ pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
             ScriptKind::Classic => {}
         }
     }
+    // `// META: script=` metadata in an HTML test lives in a comment; a
+    // `META`-shaped line inside a `<script>` body is that script's own comment,
+    // not metadata, so script content is masked out.
+    extracted.externals.extend(
+        meta_script_references(source, &script_ranges)
+            .into_iter()
+            .map(|url| ExternalReference { ordinal: 0, url }),
+    );
     extracted
 }
 
@@ -389,11 +529,12 @@ pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
 ///
 /// Removed: inline classic scripts (they are evaluated afterwards from
 /// [`ExtractedScripts`], and their source must not survive as document text) and
-/// `<script src>` elements (this harness never fetches them, so an inert element
-/// would only add noise). Kept: module and non-JavaScript `type` scripts, which
-/// the harness never executes and which tests sometimes use as data, and every
-/// other node byte-for-byte, so the document parse sees the file's real
-/// attributes, comments, doctype, and text.
+/// `<script src>` elements (they are evaluated separately by the external
+/// loader, and an inert element for an include that was refused would only add
+/// noise). Kept: module and non-JavaScript `type` scripts, which the harness
+/// never executes and which tests sometimes use as data, and every other node
+/// byte-for-byte, so the document parse sees the file's real attributes,
+/// comments, doctype, and text.
 #[must_use]
 pub fn document_markup(source: &str) -> String {
     let mut markup = String::with_capacity(source.len());
@@ -426,7 +567,7 @@ fn is_classic_script_type(kind: &str) -> bool {
         || kind == "application/x-javascript"
 }
 
-/// Returns the raw value of the `name` attribute in a lowercased tag attribute list.
+/// Returns the raw value of the `name` attribute in a tag's attribute list.
 fn attribute_value<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     let bytes = attributes.as_bytes();
     let mut index = 0usize;
@@ -487,17 +628,274 @@ fn attribute_value<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+/// Parses `META: script=...` directives out of a test file's metadata comments.
+///
+/// WPT metadata is a comma-separated directive list in a comment that starts with
+/// `META:`. `script=` may repeat, and one metadata line may hold several
+/// directives, so only `script=` entries are collected, in source order.
+/// `skip_ranges` masks element content that is not metadata text (an HTML
+/// `<script>` body), so a script's own comment cannot claim an include.
+fn meta_script_references(source: &str, skip_ranges: &[(usize, usize)]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut line_start = 0usize;
+    for line in source.split_inclusive('\n') {
+        let masked = skip_ranges
+            .iter()
+            .any(|(start, end)| line_start >= *start && line_start < *end);
+        line_start += line.len();
+        if masked {
+            continue;
+        }
+        let Some(directives) = meta_directives(line.trim()) else {
+            continue;
+        };
+        for directive in directives.split(',') {
+            let directive = directive.trim();
+            if let Some(url) = directive.strip_prefix("script=") {
+                let url = url.trim();
+                if !url.is_empty() {
+                    urls.push(url.to_owned());
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Returns the directive list of a `META:` comment line, without its delimiters.
+///
+/// Accepted forms are the ones WPT uses: `// META: ...` and `/* META: ... */` in
+/// JavaScript, and `<!-- META: ... -->` in HTML.
+fn meta_directives(line: &str) -> Option<&str> {
+    let body = line
+        .strip_prefix("//")
+        .or_else(|| line.strip_prefix("/*"))
+        .or_else(|| line.strip_prefix("<!--"))?;
+    let body = body.trim_start().strip_prefix("META:")?;
+    Some(body.trim_end_matches("*/").trim_end_matches("-->").trim())
+}
+
+/// One external include after resolution, with the source to evaluate.
+#[derive(Debug, Clone)]
+struct ResolvedInclude {
+    reference: ExternalReference,
+    outcome: ResolvedOutcome,
+}
+
+/// Outcome of resolving one include against the corpus.
+#[derive(Debug, Clone)]
+enum ResolvedOutcome {
+    /// Source read from `relative`, a corpus-relative `/`-separated path.
+    Loaded { relative: String, source: String },
+    /// The engine-owned harness supplies this include.
+    HarnessProvided,
+    /// A URL with a scheme or a protocol-relative host.
+    Remote,
+    /// Lexical resolution would climb out of the corpus root.
+    EscapedRoot,
+    /// No file at the resolved path.
+    Missing,
+    /// A file exists but is not readable text.
+    Unreadable,
+}
+
+impl ResolvedInclude {
+    const fn status(&self) -> ExternalStatus {
+        match self.outcome {
+            ResolvedOutcome::Loaded { .. } => ExternalStatus::Loaded,
+            ResolvedOutcome::HarnessProvided => ExternalStatus::HarnessProvided,
+            ResolvedOutcome::Remote => ExternalStatus::Remote,
+            ResolvedOutcome::EscapedRoot => ExternalStatus::EscapedRoot,
+            ResolvedOutcome::Missing => ExternalStatus::Missing,
+            ResolvedOutcome::Unreadable => ExternalStatus::Unreadable,
+        }
+    }
+
+    fn record(&self) -> ExternalScript {
+        let path = match &self.outcome {
+            ResolvedOutcome::Loaded { relative, .. } => Some(relative.clone()),
+            _ => None,
+        };
+        ExternalScript {
+            url: self.reference.url.clone(),
+            ordinal: self.reference.ordinal,
+            status: self.status(),
+            path,
+        }
+    }
+
+    /// Note explaining a refused include; absent for includes that ran.
+    fn note(&self) -> Option<String> {
+        let reason = match self.outcome {
+            ResolvedOutcome::Loaded { .. } | ResolvedOutcome::HarnessProvided => return None,
+            ResolvedOutcome::Remote => "external-remote",
+            ResolvedOutcome::EscapedRoot => "external-escaped-root",
+            ResolvedOutcome::Missing => "external-missing",
+            ResolvedOutcome::Unreadable => "external-unreadable",
+        };
+        Some(format!("{reason}: {}", self.reference.url))
+    }
+
+    const fn is_loaded(&self) -> bool {
+        matches!(self.outcome, ResolvedOutcome::Loaded { .. })
+    }
+}
+
+/// Resolves every include of one test file against `root`, in evaluation order.
+///
+/// The sort is stable, so `META: script=` includes (ordinal `0`) keep their
+/// metadata order ahead of the file's own `<script>` elements.
+fn resolve_includes(
+    root: &Path,
+    test_dir: &Path,
+    references: &[ExternalReference],
+) -> Vec<ResolvedInclude> {
+    let mut resolved: Vec<ResolvedInclude> = references
+        .iter()
+        .map(|reference| ResolvedInclude {
+            reference: reference.clone(),
+            outcome: resolve_include(root, test_dir, reference),
+        })
+        .collect();
+    resolved.sort_by_key(|include| include.reference.ordinal);
+    resolved
+}
+
+/// Resolves one include, enforcing the corpus-root boundary.
+fn resolve_include(root: &Path, test_dir: &Path, reference: &ExternalReference) -> ResolvedOutcome {
+    let Some(target) = script_url_path(&reference.url) else {
+        return ResolvedOutcome::Missing;
+    };
+    if is_remote_reference(target) {
+        return ResolvedOutcome::Remote;
+    }
+    let base = if target.starts_with('/') {
+        root
+    } else {
+        test_dir
+    };
+    let Some(path) = normalize_under(root, &base.join(target.trim_start_matches('/'))) else {
+        return ResolvedOutcome::EscapedRoot;
+    };
+    if is_harness_resource(&path) {
+        return ResolvedOutcome::HarnessProvided;
+    }
+    match fs::read_to_string(&path) {
+        Ok(source) => ResolvedOutcome::Loaded {
+            relative: relative_label(root, &path),
+            source,
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            ResolvedOutcome::Missing
+        }
+        Err(_) => ResolvedOutcome::Unreadable,
+    }
+}
+
+/// Returns the path portion of an include URL, dropping the query string and
+/// fragment that the WPT server ignores.
+fn script_url_path(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let path = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    if path.is_empty() { None } else { Some(path) }
+}
+
+/// Whether an include names another origin and so may never be read locally.
+fn is_remote_reference(path: &str) -> bool {
+    if path.starts_with("//") {
+        return true;
+    }
+    path.find(':').is_some_and(|index| {
+        let scheme = &path[..index];
+        scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    })
+}
+
+/// WPT harness files that [`HARNESS_PRELUDE`] stands in for.
+fn is_harness_resource(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("testharness.js" | "testharnessreport.js")
+    )
+}
+
+/// Lexically normalises `path`, rejecting it when it climbs above its own root.
+///
+/// A path that normalises to the current directory yields an empty [`PathBuf`];
+/// callers that need a boundary treat that as "the working directory".
+fn normalize_path(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Some(normalized)
+}
+
+/// Normalises `path` lexically and refuses it when the result leaves
+/// `boundary`.
+fn normalize_under(boundary: &Path, path: &Path) -> Option<PathBuf> {
+    let boundary = normalize_path(boundary)?;
+    let resolved = normalize_path(path)?;
+    if boundary.as_os_str().is_empty() {
+        // A `.` corpus root: any relative path that normalised without climbing
+        // out is inside it.
+        return if resolved.is_absolute() {
+            None
+        } else {
+            Some(resolved)
+        };
+    }
+    if resolved.starts_with(&boundary) {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+/// The directory that bounds `/`-leading include URLs and every `..` traversal.
+fn corpus_root(tests: &Path) -> PathBuf {
+    if tests.is_file() {
+        return tests
+            .parent()
+            .map_or_else(|| tests.to_path_buf(), Path::to_path_buf);
+    }
+    tests.to_path_buf()
+}
+
 /// Executes every selected test file and aggregates the report.
 ///
 /// # Errors
 /// Returns [`WptDomError`] when `options.tests` cannot be read or is neither a
 /// directory nor a file.
 pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
-    let (mut files, skipped_by_extension) = collect_test_files(&options.tests)?;
+    // The canonical root is the include boundary: it makes a relative `--tests`
+    // path and a symlinked corpus resolve against the same baseline, so an
+    // include can never be judged against a different spelling of the root.
+    let tests = fs::canonicalize(&options.tests).unwrap_or_else(|_| options.tests.clone());
+    let (mut files, skipped_by_extension) = collect_test_files(&tests)?;
     files.sort();
+    let root = corpus_root(&tests);
     let mut selected: Vec<(PathBuf, String)> = Vec::new();
     for file in files {
-        let label = relative_label(&options.tests, &file);
+        let label = relative_label(&tests, &file);
         if let Some(filter) = &options.filter
             && !label.contains(filter.as_str())
         {
@@ -511,7 +909,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
 
     let mut results = Vec::with_capacity(selected.len());
     for (path, label) in &selected {
-        results.push(run_file(path, label));
+        results.push(run_file(path, label, &root));
     }
 
     let mut totals = Totals {
@@ -520,7 +918,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
         ..Totals::default()
     };
     for result in &results {
-        if result.executed_scripts > 0 {
+        if result.executed_scripts > 0 || result.executed_externals > 0 {
             totals.files_executed += 1;
         }
         if !result.subtests.is_empty() {
@@ -607,11 +1005,12 @@ fn is_supported_test(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
 }
 
-fn run_file(path: &Path, label: &str) -> FileResult {
+fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     let mut result = FileResult {
         path: label.to_owned(),
         executed_scripts: 0,
-        skipped_external: Vec::new(),
+        executed_externals: 0,
+        externals: Vec::new(),
         notes: Vec::new(),
         subtests: Vec::new(),
     };
@@ -619,8 +1018,10 @@ fn run_file(path: &Path, label: &str) -> FileResult {
         return result;
     };
     let extracted = extract_test_source(path, &source);
-    record_extraction(&mut result, &extracted);
-    if extracted.blocks.is_empty() {
+    let test_dir = path.parent().unwrap_or(root);
+    let includes = resolve_includes(root, test_dir, &extracted.externals);
+    record_extraction(&mut result, &extracted, &includes);
+    if extracted.blocks.is_empty() && !includes.iter().any(ResolvedInclude::is_loaded) {
         return result;
     }
     let Some(mut window) = open_window(&mut result) else {
@@ -633,12 +1034,8 @@ fn run_file(path: &Path, label: &str) -> FileResult {
         return result;
     }
     let mut harness_rows = Vec::new();
-    evaluate_blocks(
-        &mut window,
-        &extracted.blocks,
-        &mut result,
-        &mut harness_rows,
-    );
+    let steps = execution_plan(&extracted.blocks, &includes);
+    evaluate_steps(&mut window, &steps, &mut result, &mut harness_rows);
     finish_harness(&mut window, &mut result, &mut harness_rows);
     result.subtests.extend(harness_rows);
     result
@@ -663,10 +1060,17 @@ fn read_source(path: &Path, result: &mut FileResult) -> Option<String> {
     }
 }
 
-fn record_extraction(result: &mut FileResult, extracted: &ExtractedScripts) {
+fn record_extraction(
+    result: &mut FileResult,
+    extracted: &ExtractedScripts,
+    includes: &[ResolvedInclude],
+) {
     result
-        .skipped_external
-        .clone_from(&extracted.skipped_external);
+        .externals
+        .extend(includes.iter().map(ResolvedInclude::record));
+    result
+        .notes
+        .extend(includes.iter().filter_map(ResolvedInclude::note));
     if extracted.skipped_modules > 0 {
         result.notes.push(format!(
             "skipped-module-scripts: {}",
@@ -680,10 +1084,13 @@ fn record_extraction(result: &mut FileResult, extracted: &ExtractedScripts) {
         ));
     }
     if extracted.blocks.is_empty() {
-        result.notes.push(if extracted.skipped_external.is_empty() {
+        let loaded = includes.iter().any(ResolvedInclude::is_loaded);
+        result.notes.push(if loaded {
+            "only-external-scripts".to_owned()
+        } else if includes.is_empty() {
             "no-inline-scripts".to_owned()
         } else {
-            "only-external-scripts".to_owned()
+            "external-scripts-skipped".to_owned()
         });
     }
 }
@@ -747,22 +1154,67 @@ fn install_harness(window: &mut WindowProxy, result: &mut FileResult, label: &st
     true
 }
 
-fn evaluate_blocks(
+/// One entry of a file's execution plan.
+#[derive(Debug, Clone, Copy)]
+enum Step<'a> {
+    /// An external include read from the corpus.
+    External(&'a ResolvedInclude),
+    /// An inline classic script block.
+    Inline(&'a ScriptBlock),
+}
+
+impl Step<'_> {
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::External(include) => include.reference.ordinal,
+            Self::Inline(block) => block.ordinal,
+        }
+    }
+}
+
+/// Interleaves a file's external includes and inline blocks in document order.
+///
+/// `META: script=` includes carry ordinal `0`, so they precede the file body; the
+/// sort is stable, so includes that share an ordinal keep their source order.
+fn execution_plan<'a>(blocks: &'a [ScriptBlock], includes: &'a [ResolvedInclude]) -> Vec<Step<'a>> {
+    let mut steps = Vec::with_capacity(blocks.len() + includes.len());
+    steps.extend(includes.iter().map(Step::External));
+    steps.extend(blocks.iter().map(Step::Inline));
+    steps.sort_by_key(|step| step.ordinal());
+    steps
+}
+
+fn evaluate_steps(
     window: &mut WindowProxy,
-    blocks: &[ScriptBlock],
+    steps: &[Step<'_>],
     result: &mut FileResult,
     harness_rows: &mut Vec<SubtestResult>,
 ) {
-    for block in blocks {
-        result.executed_scripts += 1;
-        let Err(error) = window.eval(&block.source) else {
+    for step in steps {
+        let (label, source) = match step {
+            Step::Inline(block) => {
+                result.executed_scripts += 1;
+                (script_label(block), block.source.as_str())
+            }
+            Step::External(include) => {
+                let ResolvedOutcome::Loaded { source, .. } = &include.outcome else {
+                    continue;
+                };
+                result.executed_externals += 1;
+                (
+                    format!("<script src={}>", js_string_literal(&include.reference.url)),
+                    source.as_str(),
+                )
+            }
+        };
+        let Err(error) = window.eval(source) else {
             continue;
         };
         let (name, message) = vm_error_parts(&error);
         let single = evaluate(window, "__wpt.single !== null").is_ok_and(|value| value == "true");
         if !single || fold_single_error(window, &name, &message).is_err() {
             harness_rows.push(harness_row(
-                &script_label(block),
+                &label,
                 SubtestStatus::Error,
                 format!("{name}: {message}"),
             ));
@@ -1063,11 +1515,36 @@ fn file_json(file: &FileResult) -> JsonValue {
         json_u64(file.executed_scripts),
     );
     object.insert(
+        "executed_externals".to_owned(),
+        json_u64(file.executed_externals),
+    );
+    object.insert(
         "skipped_external".to_owned(),
         JsonValue::Array(
-            file.skipped_external
+            file.skipped_externals()
+                .into_iter()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    object.insert(
+        "externals".to_owned(),
+        JsonValue::Array(
+            file.externals
                 .iter()
-                .map(|src| JsonValue::String(src.clone()))
+                .map(|include| {
+                    let mut row = BTreeMap::new();
+                    row.insert("url".to_owned(), JsonValue::String(include.url.clone()));
+                    row.insert("ordinal".to_owned(), json_u64(include.ordinal));
+                    row.insert(
+                        "status".to_owned(),
+                        JsonValue::String(include.status.as_str().to_owned()),
+                    );
+                    if let Some(path) = &include.path {
+                        row.insert("path".to_owned(), JsonValue::String(path.clone()));
+                    }
+                    JsonValue::Object(row)
+                })
                 .collect(),
         ),
     );
@@ -1153,8 +1630,11 @@ test(function () { assert_true(true); }, "upper case tag");
         let extracted = extract_html_scripts(PAGE);
         assert_eq!(extracted.blocks.len(), 2);
         assert_eq!(
-            extracted.skipped_external,
-            vec!["/resources/testharness.js"]
+            extracted.externals,
+            vec![ExternalReference {
+                ordinal: 1,
+                url: "/resources/testharness.js".to_owned(),
+            }]
         );
         assert_eq!(extracted.skipped_modules, 1);
         assert_eq!(extracted.skipped_types, 1);
@@ -1172,7 +1652,63 @@ test(function () { assert_true(true); }, "upper case tag");
     fn empty_inline_scripts_are_not_blocks() {
         let extracted = extract_html_scripts("<script>\n\n</script><script src='x.js'></script>");
         assert_eq!(extracted.blocks, []);
-        assert_eq!(extracted.skipped_external, vec!["x.js"]);
+        assert_eq!(
+            extracted.externals,
+            vec![ExternalReference {
+                ordinal: 2,
+                url: "x.js".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn external_src_keeps_its_original_case() {
+        let extracted = extract_html_scripts("<script src=\"Support/Helper.js\"></script>");
+        assert_eq!(
+            extracted.externals,
+            vec![ExternalReference {
+                ordinal: 1,
+                url: "Support/Helper.js".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn meta_script_directives_are_parsed_in_source_order() {
+        let source = "// META: global=window, script=support/a.js\n\
+                      // META: timeout=long\n\
+                      /* META: script=support/b.js */\n\
+                      // not metadata: script=support/c.js\n\
+                      test(function () {}, \"body\");\n";
+        let extracted = extract_test_source(Path::new("case.any.js"), source);
+        let urls: Vec<&str> = extracted
+            .externals
+            .iter()
+            .map(|include| include.url.as_str())
+            .collect();
+        assert_eq!(urls, vec!["support/a.js", "support/b.js"]);
+        assert!(
+            extracted
+                .externals
+                .iter()
+                .all(|include| include.ordinal == 0)
+        );
+    }
+
+    #[test]
+    fn html_meta_comments_are_parsed_but_script_bodies_are_not() {
+        let source = "<!doctype html>\n\
+                      <!-- META: script=support/a.js -->\n\
+                      <script>\n\
+                      // META: script=support/inside.js\n\
+                      </script>\n";
+        let extracted = extract_html_scripts(source);
+        let urls: Vec<&str> = extracted
+            .externals
+            .iter()
+            .map(|include| include.url.as_str())
+            .collect();
+        assert_eq!(urls, vec!["support/a.js"]);
     }
 
     #[test]
@@ -1193,9 +1729,178 @@ test(function () { assert_true(true); }, "upper case tag");
     fn any_js_is_one_block_and_html_is_scanned() {
         let any = extract_test_source(Path::new("nodes/case.any.js"), "test(function () {});");
         assert_eq!(any.blocks.len(), 1);
-        assert_eq!(any.skipped_external.len(), 0);
+        assert_eq!(any.externals.len(), 0);
         let html = extract_test_source(Path::new("nodes/case.html"), PAGE);
         assert_eq!(html.blocks.len(), 2);
+        assert_eq!(html.externals.len(), 1);
+    }
+
+    #[test]
+    fn normalize_under_stays_inside_its_base() {
+        let root = Path::new("/corpus");
+        let cases: &[(&str, Option<&str>)] = &[
+            ("/corpus/support/a.js", Some("/corpus/support/a.js")),
+            (
+                "/corpus/support/../support/a.js",
+                Some("/corpus/support/a.js"),
+            ),
+            ("/corpus/../outside/a.js", None),
+            ("/outside/a.js", None),
+            ("/corpus", Some("/corpus")),
+            ("/corpus/../../etc/passwd", None),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                normalize_under(root, Path::new(path)),
+                expected.map(PathBuf::from),
+                "path {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_under_allows_dotdot_inside_the_base() {
+        assert_eq!(
+            normalize_under(
+                Path::new("/corpus"),
+                Path::new("/corpus/nested/../support/a.js")
+            ),
+            Some(PathBuf::from("/corpus/support/a.js"))
+        );
+    }
+
+    #[test]
+    fn current_directory_corpus_root_bounds_relative_includes() {
+        assert_eq!(
+            normalize_under(Path::new("."), Path::new("./support/a.js")),
+            Some(PathBuf::from("support/a.js"))
+        );
+        assert_eq!(
+            normalize_under(Path::new("."), Path::new("../outside.js")),
+            None
+        );
+        assert_eq!(
+            normalize_under(Path::new("."), Path::new("/etc/passwd")),
+            None
+        );
+    }
+
+    #[test]
+    fn include_urls_lose_query_strings_and_fragments() {
+        assert_eq!(script_url_path(" a.js?cache=1 "), Some("a.js"));
+        assert_eq!(script_url_path("a.js#frag"), Some("a.js"));
+        assert_eq!(script_url_path("?only-query"), None);
+        assert_eq!(script_url_path("   "), None);
+    }
+
+    #[test]
+    fn remote_includes_are_recognised_by_scheme_or_host() {
+        for url in [
+            "https://example.com/a.js",
+            "http://example.com/a.js",
+            "data:text/javascript,0",
+            "//cdn.example.com/a.js",
+        ] {
+            assert!(is_remote_reference(url), "{url}");
+        }
+        for url in ["/support/a.js", "support/a.js", "a.js", "../a.js"] {
+            assert!(!is_remote_reference(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn harness_resources_are_recognised_by_name() {
+        assert!(is_harness_resource(Path::new(
+            "/corpus/resources/testharness.js"
+        )));
+        assert!(is_harness_resource(Path::new(
+            "/corpus/resources/testharnessreport.js"
+        )));
+        assert!(!is_harness_resource(Path::new(
+            "/corpus/resources/helpers.js"
+        )));
+    }
+
+    #[test]
+    fn resolve_include_classifies_each_outcome_against_the_fixtures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixtures_root()?;
+        let nested = root.join("nested");
+        let outcomes: Vec<ResolvedOutcome> = [
+            "/support/helper.js",
+            "/resources/testharness.js",
+            "https://example.com/helper.js",
+            "../../outside.js",
+            "../support/helper.js",
+            "support/missing.js",
+        ]
+        .iter()
+        .map(|url| {
+            resolve_include(
+                &root,
+                &nested,
+                &ExternalReference {
+                    ordinal: 1,
+                    url: (*url).to_owned(),
+                },
+            )
+        })
+        .collect();
+        assert!(matches!(outcomes[0], ResolvedOutcome::Loaded { .. }));
+        assert!(matches!(outcomes[1], ResolvedOutcome::HarnessProvided));
+        assert!(matches!(outcomes[2], ResolvedOutcome::Remote));
+        assert!(matches!(outcomes[3], ResolvedOutcome::EscapedRoot));
+        assert!(matches!(outcomes[4], ResolvedOutcome::Loaded { .. }));
+        assert!(matches!(outcomes[5], ResolvedOutcome::Missing));
+        let ResolvedOutcome::Loaded { relative, .. } = &outcomes[0] else {
+            return Err("helper.js must resolve".into());
+        };
+        assert_eq!(relative, "support/helper.js");
+        Ok(())
+    }
+
+    #[test]
+    fn external_references_and_blocks_are_interleaved_by_ordinal() {
+        let blocks = vec![
+            ScriptBlock {
+                ordinal: 2,
+                line: 1,
+                source: "inline".to_owned(),
+            },
+            ScriptBlock {
+                ordinal: 5,
+                line: 3,
+                source: "later".to_owned(),
+            },
+        ];
+        let includes = vec![
+            ResolvedInclude {
+                reference: ExternalReference {
+                    ordinal: 0,
+                    url: "meta.js".to_owned(),
+                },
+                outcome: ResolvedOutcome::HarnessProvided,
+            },
+            ResolvedInclude {
+                reference: ExternalReference {
+                    ordinal: 3,
+                    url: "src.js".to_owned(),
+                },
+                outcome: ResolvedOutcome::Missing,
+            },
+        ];
+        let plan = execution_plan(&blocks, &includes);
+        let order: Vec<usize> = plan.iter().map(|step| step.ordinal()).collect();
+        assert_eq!(order, vec![0, 2, 3, 5]);
+    }
+
+    fn fixtures_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wpt-dom-external");
+        if !root.is_dir() {
+            return Err(format!("missing fixture root {}", root.display()).into());
+        }
+        Ok(root)
     }
 
     #[test]
@@ -1285,7 +1990,8 @@ test(function () { assert_true(true); }, "upper case tag");
             FileResult {
                 path: "a.html".to_owned(),
                 executed_scripts: 1,
-                skipped_external: Vec::new(),
+                executed_externals: 0,
+                externals: Vec::new(),
                 notes: Vec::new(),
                 subtests: vec![
                     subtest(
@@ -1303,7 +2009,8 @@ test(function () { assert_true(true); }, "upper case tag");
             FileResult {
                 path: "b.html".to_owned(),
                 executed_scripts: 1,
-                skipped_external: Vec::new(),
+                executed_externals: 0,
+                externals: Vec::new(),
                 notes: Vec::new(),
                 subtests: vec![
                     subtest(
@@ -1357,7 +2064,21 @@ test(function () { assert_true(true); }, "upper case tag");
             files: vec![FileResult {
                 path: "a.html".to_owned(),
                 executed_scripts: 1,
-                skipped_external: vec!["/resources/testharness.js".to_owned()],
+                executed_externals: 1,
+                externals: vec![
+                    ExternalScript {
+                        url: "/resources/testharness.js".to_owned(),
+                        ordinal: 1,
+                        status: ExternalStatus::HarnessProvided,
+                        path: None,
+                    },
+                    ExternalScript {
+                        url: "support/helper.js".to_owned(),
+                        ordinal: 2,
+                        status: ExternalStatus::Loaded,
+                        path: Some("support/helper.js".to_owned()),
+                    },
+                ],
                 notes: vec!["no-inline-scripts".to_owned()],
                 subtests: vec![
                     subtest("passes", SubtestStatus::Pass, ""),
@@ -1395,12 +2116,197 @@ test(function () { assert_true(true); }, "upper case tag");
             "\"unresolved_unsupported\": 0",
             "\"skipped_by_extension\": 3",
             "\"path\": \"a.html\"",
+            "\"executed_externals\": 1",
+            "\"skipped_external\": []",
+            "\"externals\"",
+            "\"status\": \"HARNESS\"",
+            "\"status\": \"LOADED\"",
+            "\"path\": \"support/helper.js\"",
             "\"counts\"",
             "\"missing_apis\"",
             "\"Text\"",
         ] {
             assert!(first.contains(needle), "missing {needle} in\n{first}");
         }
+    }
+
+    #[test]
+    fn external_scripts_load_from_the_corpus() -> Result<(), Box<dyn std::error::Error>> {
+        let report = run(&RunOptions {
+            tests: fixtures_root()?,
+            filter: None,
+            limit: None,
+        })?;
+        let totals = &report.totals;
+        assert_eq!(totals.files_selected, 7, "fixture files");
+        assert_eq!(totals.files_executed, 7, "files with any script executed");
+        assert_eq!(totals.skipped_by_extension, 4, "helper .js files");
+        assert_eq!(totals.subtests, 7);
+        assert_eq!(totals.pass, 7);
+        assert_eq!(totals.fail, 0);
+        assert_eq!(totals.error, 0);
+        assert_eq!(totals.unsupported, 0);
+
+        // Harness includes are satisfied by the prelude, not read from disk.
+        let root_absolute = file(&report, "root-absolute-src.html")?;
+        assert_eq!(root_absolute.executed_scripts, 1);
+        assert_eq!(root_absolute.executed_externals, 1);
+        assert_eq!(root_absolute.harness_externals().len(), 2);
+        assert_eq!(root_absolute.externals.len(), 3);
+        assert_eq!(root_absolute.externals[2].status, ExternalStatus::Loaded);
+        assert_eq!(
+            root_absolute.externals[2].path.as_deref(),
+            Some("support/helper.js")
+        );
+        assert_eq!(root_absolute.skipped_externals(), Vec::<String>::new());
+
+        // A body carried entirely by an external script still runs.
+        let external_body = file(&report, "external-test-body.html")?;
+        assert_eq!(external_body.executed_scripts, 0);
+        assert_eq!(external_body.executed_externals, 2);
+        assert!(
+            external_body
+                .notes
+                .iter()
+                .any(|note| note == "only-external-scripts")
+        );
+
+        // Relative, dot-dot, and META includes all resolve.
+        let nested = file(&report, "nested/deep-src.html")?;
+        let loaded: Vec<&str> = nested
+            .externals
+            .iter()
+            .filter_map(|include| include.path.as_deref())
+            .collect();
+        assert_eq!(
+            loaded,
+            vec!["nested/dir/deep-helper.js", "support/helper.js"]
+        );
+
+        let meta_comment = file(&report, "nested/meta-comment.html")?;
+        assert_eq!(
+            meta_comment
+                .externals
+                .iter()
+                .find(|include| include.url == "dir/deep-helper.js")
+                .and_then(|include| include.path.as_deref()),
+            Some("nested/dir/deep-helper.js")
+        );
+
+        let meta_any = file(&report, "meta-script.any.js")?;
+        assert_eq!(meta_any.executed_scripts, 1);
+        assert_eq!(meta_any.executed_externals, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn external_script_guard_refuses_escapes_and_remote_includes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let report = run(&RunOptions {
+            tests: fixtures_root()?,
+            filter: None,
+            limit: None,
+        })?;
+
+        // Refused includes are recorded with their reason and never executed.
+        let guarded = file(&report, "guard-blocked.html")?;
+        let statuses: Vec<ExternalStatus> = guarded
+            .externals
+            .iter()
+            .map(|include| include.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                ExternalStatus::HarnessProvided,
+                ExternalStatus::Remote,
+                ExternalStatus::EscapedRoot,
+                ExternalStatus::Missing,
+            ]
+        );
+        assert_eq!(guarded.executed_externals, 0);
+        assert_eq!(
+            guarded.skipped_externals(),
+            vec![
+                "https://example.com/remote.js".to_owned(),
+                "../../outside-corpus.js".to_owned(),
+                "support/missing.js".to_owned(),
+            ]
+        );
+        for note in [
+            "external-remote: https://example.com/remote.js",
+            "external-escaped-root: ../../outside-corpus.js",
+            "external-missing: support/missing.js",
+        ] {
+            assert!(
+                guarded.notes.iter().any(|existing| existing == note),
+                "missing note {note}: {:?}",
+                guarded.notes
+            );
+        }
+        assert_eq!(guarded.count(SubtestStatus::Pass), 1);
+
+        // A run repeats byte-for-byte.
+        let repeat = run(&RunOptions {
+            tests: fixtures_root()?,
+            filter: None,
+            limit: None,
+        })?;
+        assert_eq!(report_json(&report), report_json(&repeat));
+
+        // A relative --tests path canonicalises to the same corpus root and the
+        // same document-order plan.
+        let relative = run(&RunOptions {
+            tests: PathBuf::from("tests/fixtures/wpt-dom-external"),
+            filter: None,
+            limit: None,
+        })?;
+        assert_eq!(relative.files, report.files);
+        assert_eq!(relative.totals, report.totals);
+        Ok(())
+    }
+
+    fn file<'a>(report: &'a RunReport, path: &str) -> Result<&'a FileResult, String> {
+        report
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .ok_or_else(|| format!("report is missing {path}"))
+    }
+
+    fn empty_file_result() -> FileResult {
+        FileResult {
+            path: "a.html".to_owned(),
+            executed_scripts: 0,
+            executed_externals: 0,
+            externals: Vec::new(),
+            notes: Vec::new(),
+            subtests: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn files_without_inline_scripts_report_why() {
+        let extracted = ExtractedScripts::default();
+
+        let mut none = empty_file_result();
+        record_extraction(&mut none, &extracted, &[]);
+        assert_eq!(none.notes, vec!["no-inline-scripts"]);
+
+        let refused_includes = [ResolvedInclude {
+            reference: ExternalReference {
+                ordinal: 1,
+                url: "missing.js".to_owned(),
+            },
+            outcome: ResolvedOutcome::Missing,
+        }];
+        let mut refused = empty_file_result();
+        record_extraction(&mut refused, &extracted, &refused_includes);
+        assert_eq!(
+            refused.notes,
+            vec!["external-missing: missing.js", "external-scripts-skipped"]
+        );
+        assert_eq!(refused.skipped_externals(), vec!["missing.js".to_owned()]);
     }
 
     #[test]

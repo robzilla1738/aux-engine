@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Root-absolute external script</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/support/helper.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  assert_equals(window.__srcRuns, 1, "the helper ran exactly once");
+  assert_equals(window.srcValue(), "from-external");
+}, "a leading-slash src resolves from the corpus root");
+</script>

@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Nested external scripts</title>
+<script src="/resources/testharness.js"></script>
+<script src="dir/deep-helper.js"></script>
+<script src="../support/helper.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  assert_equals(window.deepValue, "deep");
+  assert_equals(window.srcValue(), "from-external");
+}, "a nested src resolves from the test directory and dot-dot stays inside the corpus");
+</script>

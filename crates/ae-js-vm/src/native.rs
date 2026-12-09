@@ -13,7 +13,9 @@ use crate::cell::{
     KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
-use crate::exec::{CallMode, CombinatorKind, DomConstructor, Fail, Hint, Interp, PKey, Val, host};
+use crate::exec::{
+    CallMode, CombinatorKind, ConsoleLevel, DomConstructor, Fail, Hint, Interp, PKey, Val, host,
+};
 use crate::value;
 
 /// Reserved for a base class constructor. Nothing in this tier stores it.
@@ -699,6 +701,11 @@ pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
 /// Hidden root of the realm's single session-storage object.
 pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 
+/// Hidden root of the `console` counter table (Console Standard §2.4).
+pub(crate) const CONSOLE_COUNTERS_ROOT: &str = "web.console.counters";
+/// Hidden root of the `console` timer table (Console Standard §2.6).
+pub(crate) const CONSOLE_TIMERS_ROOT: &str = "web.console.timers";
+
 /// Hidden root of the realm's `document` wrapper.
 pub(crate) const DOM_DOCUMENT_ROOT: &str = "web.dom.document";
 /// Hidden root of the handle-to-wrapper cache.
@@ -1036,6 +1043,19 @@ pub(crate) const N_RE_SYM_REPLACE: u32 = 470;
 pub(crate) const N_RE_SYM_SPLIT: u32 = 471;
 pub(crate) const N_RE_SYM_MATCHALL: u32 = 472;
 pub(crate) const N_STR_MATCHALL: u32 = 473;
+/// `console.log` … `console.trace` (Console Standard §2.1–§2.8).
+pub(crate) const N_CONSOLE_LOG: u32 = 1033;
+pub(crate) const N_CONSOLE_INFO: u32 = 1034;
+pub(crate) const N_CONSOLE_WARN: u32 = 1035;
+pub(crate) const N_CONSOLE_ERROR: u32 = 1036;
+pub(crate) const N_CONSOLE_DEBUG: u32 = 1037;
+pub(crate) const N_CONSOLE_ASSERT: u32 = 1038;
+pub(crate) const N_CONSOLE_COUNT: u32 = 1039;
+pub(crate) const N_CONSOLE_COUNT_RESET: u32 = 1040;
+pub(crate) const N_CONSOLE_TIME: u32 = 1041;
+pub(crate) const N_CONSOLE_TIME_LOG: u32 = 1042;
+pub(crate) const N_CONSOLE_TIME_END: u32 = 1043;
+pub(crate) const N_CONSOLE_TRACE: u32 = 1044;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -1117,6 +1137,8 @@ pub(crate) struct Boot {
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 12],
     pub symbol_keys: Root<JsCell>,
+    pub console_counters: Root<JsCell>,
+    pub console_timers: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -3650,6 +3672,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             )?;
         }
     }
+    // Spec: Console Standard §1. The namespace object is part of every realm;
+    // this realm has no sink until `Realm::install_console` attaches one.
+    let console = install_console(scope, global, object_proto, function_proto)?;
     let boot = Boot {
         global: scope.root(global)?,
         lexical: scope.root(lexical)?,
@@ -3701,6 +3726,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
+        console_counters: console.counters,
+        console_timers: console.timers,
     };
     // A realm's canonical intrinsic table: `$262.createRealm` eval and every
     // realm-relative intrinsic lookup (GetFunctionRealm twins) read the same
@@ -4621,6 +4648,18 @@ pub(crate) fn call<'gc>(
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
+        N_CONSOLE_LOG => vm.console_logger(ConsoleLevel::Log, args),
+        N_CONSOLE_INFO => vm.console_logger(ConsoleLevel::Info, args),
+        N_CONSOLE_WARN => vm.console_logger(ConsoleLevel::Warn, args),
+        N_CONSOLE_ERROR => vm.console_logger(ConsoleLevel::Error, args),
+        N_CONSOLE_DEBUG => vm.console_logger(ConsoleLevel::Debug, args),
+        N_CONSOLE_TRACE => vm.console_logger(ConsoleLevel::Trace, args),
+        N_CONSOLE_ASSERT => vm.console_assert(arg(0), args.get(1..).unwrap_or_default()),
+        N_CONSOLE_COUNT => vm.console_count(arg(0)),
+        N_CONSOLE_COUNT_RESET => vm.console_count_reset(arg(0)),
+        N_CONSOLE_TIME => vm.console_time(arg(0)),
+        N_CONSOLE_TIME_LOG => vm.console_time_log(arg(0), args.get(1..).unwrap_or_default()),
+        N_CONSOLE_TIME_END => vm.console_time_end(arg(0)),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
         N_STORAGE_GET => vm.storage_get_method(this, arg(0)),
         N_STORAGE_SET => vm.storage_set_method(this, arg(0), arg(1)),
@@ -11452,6 +11491,119 @@ fn def_brand<'gc>(
         false,
         true,
     )
+}
+
+/// Hidden `console` tables installed with the namespace object.
+pub(crate) struct InstalledConsole {
+    /// `console.count` counter table (Console Standard §2.4).
+    pub counters: Root<JsCell>,
+    /// `console.time` start table (Console Standard §2.6).
+    pub timers: Root<JsCell>,
+}
+
+/// Installs the `console` namespace object on the global.
+///
+/// Spec: Console Standard §1–§2 and Web IDL §3.7.4. The namespace is one
+/// ordinary object with method functions that ignore `this`; there is no
+/// interface object and no constructor. The counter and timer tables are
+/// ordinary objects kept in hidden roots, so they survive collections, stay
+/// invisible to script, and live on the realm rather than on the delivery sink.
+///
+/// Output never reaches a standard stream: [`crate::Realm::install_console`]
+/// decides which host receives the records, and with no host they are dropped.
+pub(crate) fn install_console<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<InstalledConsole, GcError> {
+    let console = ordinary(scope)?;
+    set_proto(scope, console, object_proto)?;
+    for method in [
+        Method {
+            name: "log",
+            id: N_CONSOLE_LOG,
+            length: 0,
+        },
+        Method {
+            name: "info",
+            id: N_CONSOLE_INFO,
+            length: 0,
+        },
+        Method {
+            name: "warn",
+            id: N_CONSOLE_WARN,
+            length: 0,
+        },
+        Method {
+            name: "error",
+            id: N_CONSOLE_ERROR,
+            length: 0,
+        },
+        Method {
+            name: "debug",
+            id: N_CONSOLE_DEBUG,
+            length: 0,
+        },
+        Method {
+            name: "assert",
+            id: N_CONSOLE_ASSERT,
+            length: 0,
+        },
+        Method {
+            name: "count",
+            id: N_CONSOLE_COUNT,
+            length: 0,
+        },
+        Method {
+            name: "countReset",
+            id: N_CONSOLE_COUNT_RESET,
+            length: 0,
+        },
+        Method {
+            name: "time",
+            id: N_CONSOLE_TIME,
+            length: 0,
+        },
+        Method {
+            name: "timeLog",
+            id: N_CONSOLE_TIME_LOG,
+            length: 0,
+        },
+        Method {
+            name: "timeEnd",
+            id: N_CONSOLE_TIME_END,
+            length: 0,
+        },
+        Method {
+            name: "trace",
+            id: N_CONSOLE_TRACE,
+            length: 0,
+        },
+    ] {
+        // Web IDL §3.7.5: a namespace operation is writable, enumerable, and
+        // configurable.
+        let func = make_fn(
+            scope,
+            method.name,
+            method.length,
+            method.id,
+            function_proto,
+            false,
+        )?;
+        def_gc(scope, console, method.name, func, true, true, true)?;
+    }
+    // Web IDL §3.7.4: the namespace member on the global is writable and
+    // configurable but not enumerable, like `document`.
+    def_gc(scope, global, "console", console, true, false, true)?;
+    let counters = ordinary(scope)?;
+    set_proto(scope, counters, object_proto)?;
+    let timers = ordinary(scope)?;
+    set_proto(scope, timers, object_proto)?;
+    Ok(InstalledConsole {
+        counters: scope.root(counters)?,
+        timers: scope.root(timers)?,
+    })
 }
 
 /// Installed Web Storage object roots.

@@ -89,7 +89,9 @@ mod regex_cache;
 mod temporal;
 mod value;
 
-pub use exec::{EvalOutcome, Realm, RealmSnapshot, VmError};
+pub use exec::{
+    ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, Realm, RealmSnapshot, VmError,
+};
 
 /// Resolves `spec` against the directory of `base` the same way module evaluation does.
 ///

@@ -29,14 +29,20 @@
 //! mutation-observer delivery are empty because no environment is registered.
 //! DOM `EventTarget` dispatch is real for script-dispatched events, but storage
 //! events are still delivered as standards-shaped records: the task source has
-//! no `StorageEvent` constructor or event target hook yet.
+//! no `StorageEvent` constructor or event target hook yet. `console` output is
+//! captured per window ([`WindowProxy::console_records`]) on a virtual clock;
+//! the runtime never writes to a standard stream.
 
-use std::cell::Ref;
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ae_dom::Document;
 use ae_gc::GcConfig;
-use ae_js_vm::{EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError, WebStorageType};
+use ae_js_vm::{
+    ConsoleHost, ConsoleRecord, EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError,
+    WebStorageType,
+};
 use ae_storage::StorageError;
 
 mod dom;
@@ -73,6 +79,30 @@ pub struct WindowProxy {
     /// The document shared with the realm's DOM host. `None` until
     /// [`WindowProxy::install_dom`] runs, and no `document` global exists then.
     dom: Option<dom::DocumentRef>,
+    /// Capture buffer behind this window's `console` output.
+    console: ConsoleBuffer,
+}
+
+/// Captured `console` output for one [`WindowProxy`].
+///
+/// Spec: Console Standard §2.1 `Logger`. The runtime never prints: records are
+/// stored here in call order and read back through
+/// [`WindowProxy::console_records`]. The clock behind `console.time` is virtual
+/// and settable, so timing records are reproducible.
+#[derive(Debug, Clone, Default)]
+struct ConsoleBuffer {
+    records: Rc<RefCell<Vec<ConsoleRecord>>>,
+    clock_ms: Rc<Cell<f64>>,
+}
+
+impl ConsoleHost for ConsoleBuffer {
+    fn write(&mut self, record: ConsoleRecord) {
+        self.records.borrow_mut().push(record);
+    }
+
+    fn now_ms(&mut self) -> f64 {
+        self.clock_ms.get()
+    }
 }
 
 /// Task source used to pick a queue.
@@ -163,10 +193,36 @@ impl WindowProxy {
     /// # Errors
     /// Returns [`RuntimeError`] when the realm cannot be constructed.
     pub fn with_config(config: GcConfig) -> Result<Self, RuntimeError> {
-        Ok(Self {
-            realm: Realm::with_config(config).map_err(RuntimeError::Realm)?,
+        let realm = Realm::with_config(config).map_err(RuntimeError::Realm)?;
+        let console = ConsoleBuffer::default();
+        let mut window = Self {
+            realm,
             dom: None,
-        })
+            console,
+        };
+        // Every window captures its own console output; nothing is printed.
+        window
+            .realm
+            .install_console(Box::new(window.console.clone()));
+        Ok(window)
+    }
+
+    /// `console` records delivered so far, oldest first.
+    ///
+    /// Spec: Console Standard §2.1 `Logger`. The returned vector is a snapshot;
+    /// later output does not change it.
+    #[must_use]
+    pub fn console_records(&self) -> Vec<ConsoleRecord> {
+        self.console.records.borrow().clone()
+    }
+
+    /// Sets the clock `console.time`/`timeLog`/`timeEnd` read, in milliseconds.
+    ///
+    /// Spec: Console Standard §2.7 leaves the timer implementation defined. The
+    /// virtual clock makes durations deterministic: set the value before
+    /// `console.time`, advance it, then read the formatted record.
+    pub fn set_console_time_ms(&self, ms: f64) {
+        self.console.clock_ms.set(ms);
     }
 
     /// Evaluates `source` in this realm.
@@ -939,6 +995,54 @@ mod tests {
             result,
             Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "SecurityError"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn console_output_is_captured_not_printed() -> TestResult {
+        let mut window = super::WindowProxy::new()?;
+        window.eval("console.log('boot %d', 7); console.warn('careful')")?;
+        let records = window.console_records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].level, ae_js_vm::ConsoleLevel::Log);
+        assert_eq!(records[0].text, "boot 7");
+        assert_eq!(records[1].level, ae_js_vm::ConsoleLevel::Warn);
+        assert_eq!(records[1].text, "careful");
+        // A second read returns the same snapshot, so callers can poll.
+        assert_eq!(window.console_records().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn console_timers_read_the_virtual_clock() -> TestResult {
+        let mut window = super::WindowProxy::new()?;
+        window.set_console_time_ms(10.0);
+        window.eval("console.time('work')")?;
+        window.set_console_time_ms(14.5);
+        window.eval("console.timeEnd('work')")?;
+        let records = window.console_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].level, ae_js_vm::ConsoleLevel::TimeEnd);
+        assert_eq!(records[0].text, "work: 4.5 ms");
+        Ok(())
+    }
+
+    #[test]
+    fn console_previews_a_live_dom_node() -> TestResult {
+        let mut window = super::WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "var host = document.createElement('div');
+             host.id = 'app';
+             document.body.appendChild(host);
+             console.log(document.body, host, document);",
+        )?;
+        let texts: Vec<String> = window
+            .console_records()
+            .into_iter()
+            .map(|record| record.text)
+            .collect();
+        assert_eq!(texts, vec!["<body> <div> #document"]);
         Ok(())
     }
 }

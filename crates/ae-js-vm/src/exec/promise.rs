@@ -530,6 +530,22 @@ impl<'gc> Interp<'gc> {
         Ok(promise)
     }
 
+    /// `PerformPromiseThen` with a fresh caller-realm `%Promise%` capability.
+    /// ShadowRealm.importValue returns this promise (proposal §3.1.4) rather
+    /// than the receiver's species constructor result.
+    pub(crate) fn shadow_capability_then(
+        &mut self,
+        promise: Val<'gc>,
+        on_fulfilled: Val<'gc>,
+        on_rejected: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let constructor = Val::from_cell(self.promise_ctor);
+        let capability = self.new_promise_capability(constructor)?;
+        let (result, _, _) = self.capability_parts(capability)?;
+        self.perform_promise_then(promise, on_fulfilled, on_rejected, capability)?;
+        Ok(result)
+    }
+
     /// `Promise.prototype.then` (ECMA-262 §27.2.5.4). The result capability uses
     /// `SpeciesConstructor(promise, %Promise%)`, including the installed
     /// `%Symbol.species%` lookup on the receiver's constructor.

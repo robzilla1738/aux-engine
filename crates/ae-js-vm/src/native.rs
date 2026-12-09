@@ -85,6 +85,14 @@ pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_262_CREATE_REALM: u32 = 520;
 pub(crate) const N_262_REALM_EVAL: u32 = 521;
 pub(crate) const N_262_EVAL_SCRIPT: u32 = 545;
+// ShadowRealm (test262 proposal): the constructor, its two prototype methods,
+// and the wrapper/boundary helpers all run as natives.
+pub(crate) const N_SHADOW_REALM: u32 = 869;
+pub(crate) const N_SHADOW_REALM_EVALUATE: u32 = 870;
+pub(crate) const N_SHADOW_REALM_IMPORT_VALUE: u32 = 871;
+pub(crate) const N_WRAPPED_FUNCTION: u32 = 872;
+pub(crate) const N_SHADOW_EXPORT_GETTER: u32 = 873;
+pub(crate) const N_SHADOW_IMPORT_ERROR: u32 = 874;
 pub(crate) const N_THROW_TYPE_ERROR: u32 = 525;
 pub(crate) const N_ERR_STACK_GET: u32 = 522;
 pub(crate) const N_ERR_STACK_SET: u32 = 523;
@@ -710,6 +718,9 @@ struct Method {
 }
 
 pub(crate) struct Boot {
+    /// Canonical realm-intrinsic slots array, also stored on the realm's
+    /// global object `target` field. Indexes are the realm swap order.
+    pub realm_slots: Root<JsCell>,
     pub global: Root<JsCell>,
     pub lexical: Root<JsCell>,
     pub object_proto: Root<JsCell>,
@@ -2889,6 +2900,12 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         true,
     )?;
 
+    // %ShadowRealm% (ShadowRealm proposal): one constructor/prototype pair per
+    // realm intrinsic set. The prototype methods are plain natives; the
+    // boundary itself is enforced by the VM (wrapped functions below).
+    let shadow_realm_ctor =
+        install_shadow_realm(scope, object_proto, function_proto, string_proto)?;
+
     // test262 host contract: the [[IsHTMLDDA]] object emulates `document.all`
     // for the annex-B emulation tests — an ordinary object in every respect
     // except the three typeof/equality/truthiness behaviors its kind carries.
@@ -3006,6 +3023,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Reflect", reflect),
         ("Proxy", proxy_ctor_cell),
         ("Intl", intl),
+        ("ShadowRealm", shadow_realm_ctor),
     ];
     for (name, cell) in globals {
         def_gc(scope, global, name, *cell, true, false, true)?;
@@ -3257,7 +3275,60 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             )?;
         }
     }
+    // Canonical realm-intrinsic order for the positional realm swap. Every
+    // realm records this array on its global object's `target` field so a
+    // ShadowRealm boundary crossing can install the exact intrinsic set of the
+    // realm it is entering (ECMA-262 §9.3.1 — the running context's Realm is
+    // the callee's). `realm_eval` and wrapped calls both read it back by index.
+    let mut realm_values: Vec<Gc<'_, JsCell>> = vec![
+        global,
+        lexical,
+        object_proto,
+        function_proto,
+        async_function_proto,
+        generator_proto,
+        iterator_intrinsics.helper_proto,
+        generator_function_proto,
+        generator_function_ctor,
+        iterator_proto,
+        async_generator_proto,
+        async_generator_function_proto,
+        async_generator_function_ctor,
+        async_function_ctor,
+        array_proto,
+        string_proto,
+        number_proto,
+        boolean_proto,
+        symbol_proto,
+        bigint_proto,
+        error_proto,
+        type_error_proto,
+        reference_error_proto,
+        syntax_error_proto,
+        range_error_proto,
+        eval_error_proto,
+        uri_error_proto,
+        regexp_proto,
+        iter_proto,
+        map_proto,
+        set_prototype,
+        weak_map_proto,
+        weak_set_proto,
+        buffers.array_buffer_proto,
+        buffers.data_view_proto,
+        promise_proto,
+        date_proto,
+        promise_ctor,
+        aggregate_error_proto,
+        buffers.typed_array_proto,
+    ];
+    realm_values.extend(buffers.typed_protos);
+    let realm_slots = build_realm_slots(scope, array_proto, &realm_values)?;
+    scope.mutate_cell(global, |cell, token| {
+        cell.target = token.field(realm_slots);
+    })?;
     Ok(Boot {
+        realm_slots: scope.root(realm_slots)?,
         global: scope.root(global)?,
         lexical: scope.root(lexical)?,
         object_proto: scope.root(object_proto)?,
@@ -3570,6 +3641,14 @@ pub(crate) fn call<'gc>(
         N_262_CREATE_REALM => vm.realm_create(),
         N_262_REALM_EVAL => vm.realm_eval(this, arg(0)),
         N_262_EVAL_SCRIPT => vm.eval_script(arg(0)),
+        N_SHADOW_REALM => vm.shadow_realm_construct(new_target, construct),
+        N_SHADOW_REALM_EVALUATE => vm.shadow_realm_evaluate(this, arg(0), construct),
+        N_SHADOW_REALM_IMPORT_VALUE => {
+            vm.shadow_realm_import_value(this, arg(0), arg(1), construct)
+        }
+        N_WRAPPED_FUNCTION => vm.wrapped_function_call(callee, this, args, construct),
+        N_SHADOW_EXPORT_GETTER => vm.shadow_export_getter(callee, arg(0)),
+        N_SHADOW_IMPORT_ERROR => vm.shadow_import_error(callee, arg(0)),
         N_ERR_STACK_GET => vm.error_stack_get(this),
         N_ERR_STACK_SET => vm.error_stack_set(this, arg(0)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),
@@ -12114,7 +12193,96 @@ pub(crate) fn make_fn<'gc>(
     Ok(func)
 }
 
-/// Installs the `%AsyncFunction%` constructor/prototype pair specified by
+/// `%ShadowRealm%` and `%ShadowRealm.prototype%` (ShadowRealm proposal).
+/// The constructor is construct-only (`new ShadowRealm()`); `evaluate` and
+/// `importValue` are ordinary non-constructor builtins on the prototype.
+fn install_shadow_realm<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = make_fn(
+        scope,
+        "ShadowRealm",
+        0,
+        N_SHADOW_REALM,
+        function_proto,
+        true,
+    )?;
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    def_gc(scope, ctor, "prototype", proto, false, false, false)?;
+    let evaluate = make_fn(
+        scope,
+        "evaluate",
+        1,
+        N_SHADOW_REALM_EVALUATE,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, proto, "evaluate", evaluate, true, false, true)?;
+    let import_value = make_fn(
+        scope,
+        "importValue",
+        2,
+        N_SHADOW_REALM_IMPORT_VALUE,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, proto, "importValue", import_value, true, false, true)?;
+    // The initial value of @@toStringTag is the primitive string
+    // "ShadowRealm" with { writable: false, enumerable: false, configurable:
+    // true }.
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
+        "ShadowRealm".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
+}
+
+/// Builds the canonical realm-intrinsic slots array. The index order is the
+/// positional swap order used by `install_realm_slots` and must match the
+/// `realm_values` list in [`bootstrap`].
+fn build_realm_slots<'gc>(
+    scope: &mut GcScope<'gc>,
+    array_proto: Gc<'gc, JsCell>,
+    values: &[Gc<'gc, JsCell>],
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let length = values.len() as f64;
+    scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell.length = length;
+        for (index, value) in values.iter().enumerate() {
+            let Ok(index) = u32::try_from(index) else {
+                break;
+            };
+            let element = crate::cell::Element {
+                slot: crate::cell::Slot {
+                    imm: value::heap_bits(value.compressed().raw()),
+                    edge: token.field(*value),
+                },
+                ..crate::cell::Element::default()
+            };
+            cell.elements.insert(index, element);
+        }
+        cell
+    })
+}
+
 /// ECMA-262 §27.7. The constructor is intentionally not a global binding; it is
 /// reached through async function instances. Dynamic source compilation is a
 /// separate eval capability, so invocation remains an explicit capability error.

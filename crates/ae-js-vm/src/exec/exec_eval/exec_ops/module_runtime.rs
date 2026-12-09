@@ -1031,7 +1031,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn import_referrer(&mut self) -> Result<String, Fail<'gc>> {
+    pub(crate) fn import_referrer(&mut self) -> Result<String, Fail<'gc>> {
         let mut env = Some(self.lexical);
         let mut seen = Vec::new();
         while let Some(cell) = env {

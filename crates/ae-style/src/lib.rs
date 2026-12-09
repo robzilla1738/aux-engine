@@ -17,6 +17,7 @@ pub mod properties;
 pub mod resolver;
 pub mod rule_tree;
 pub mod ua;
+pub mod view_transition;
 
 pub use bloom::StyleBloom;
 pub use cascade::{CascadeOrigin, Importance, cascade_declarations, expand_shorthands};
@@ -28,3 +29,8 @@ pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_
 pub use resolver::{StyleResolver, SupportsEvaluator};
 pub use rule_tree::{RuleNode, RuleTree};
 pub use ua::ua_stylesheet;
+pub use view_transition::{
+    CaptureError, CapturedElement, CapturedStyle, InvalidViewTransitionName,
+    ROOT_VIEW_TRANSITION_NAME, ViewTransitionCapture, ViewTransitionGroup, ViewTransitionName,
+    ViewTransitionPseudoTree, ViewTransitionStyle,
+};

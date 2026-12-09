@@ -164,6 +164,97 @@ pub fn parse_document_with_options(
     TreeBuilder::new_document(input, options).run()
 }
 
+/// Namespace of a fragment parsing context element.
+///
+/// Spec: WHATWG HTML §13.4. The fragment parsing algorithm switches on the context
+/// element for the tokenizer stage and treats a context element outside the HTML
+/// namespace as foreign content. Only the HTML, SVG, and `MathML` namespaces have
+/// specific tree-construction rules; every other namespace — including the null
+/// namespace — is generic foreign content: it has no `MathML` or SVG integration
+/// points and no tag or attribute name adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentNamespace<'a> {
+    /// `http://www.w3.org/1999/xhtml`
+    Html,
+    /// `http://www.w3.org/2000/svg`
+    Svg,
+    /// `http://www.w3.org/1998/Math/MathML`
+    MathMl,
+    /// Any other namespace: `Some(uri)` is the exact namespace URI, `None` is the
+    /// null namespace.
+    Other(Option<&'a str>),
+}
+
+impl FragmentNamespace<'_> {
+    /// The fragment namespace for one of the modeled [`Namespace`] values.
+    #[must_use]
+    pub const fn from_namespace(namespace: Namespace) -> Self {
+        match namespace {
+            Namespace::Html => Self::Html,
+            Namespace::Svg => Self::Svg,
+            Namespace::MathMl => Self::MathMl,
+        }
+    }
+}
+
+/// Context element for the HTML fragment parsing algorithm.
+///
+/// Spec: WHATWG HTML §13.4. The context element determines the tokenizer stage, the
+/// tree-construction mode, and the namespace of the elements the parser creates in
+/// foreign content. Its attributes participate in integration-point decisions (for
+/// example an `annotation-xml` context with `encoding="text/html"` is an HTML
+/// integration point).
+#[derive(Debug, Clone, Copy)]
+pub struct FragmentContext<'a> {
+    /// Namespace of the context element.
+    pub namespace: FragmentNamespace<'a>,
+    /// Local tag name of the context element.
+    pub tag: &'a str,
+    /// Context element attributes as `(name, value)` pairs, in insertion order.
+    pub attributes: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> FragmentContext<'a> {
+    /// Context element in the HTML namespace with no attributes.
+    #[must_use]
+    pub const fn html(tag: &'a str) -> Self {
+        Self {
+            namespace: FragmentNamespace::Html,
+            tag,
+            attributes: &[],
+        }
+    }
+
+    /// Context element in one of the modeled namespaces with no attributes.
+    #[must_use]
+    pub const fn new(namespace: Namespace, tag: &'a str) -> Self {
+        Self {
+            namespace: FragmentNamespace::from_namespace(namespace),
+            tag,
+            attributes: &[],
+        }
+    }
+
+    /// Context element in an arbitrary namespace; `uri` is `None` for the null
+    /// namespace. A canonical HTML, SVG, or `MathML` URI is normalized to the
+    /// matching modeled variant by the tree builder.
+    #[must_use]
+    pub const fn other(uri: Option<&'a str>, tag: &'a str) -> Self {
+        Self {
+            namespace: FragmentNamespace::Other(uri),
+            tag,
+            attributes: &[],
+        }
+    }
+
+    /// Sets the context element attributes.
+    #[must_use]
+    pub const fn with_attributes(mut self, attributes: &'a [(&'a str, &'a str)]) -> Self {
+        self.attributes = attributes;
+        self
+    }
+}
+
 /// Parse an HTML fragment in the given element context.
 ///
 /// `context_namespace` and `context_tag` identify the context element. HTML tag names are
@@ -178,12 +269,24 @@ pub fn parse_fragment(
     context_tag: &str,
     input: &str,
 ) -> Result<HtmlParseResult, HtmlParserFailure> {
-    parse_fragment_with_options(
-        context_namespace,
-        context_tag,
-        input,
-        HtmlParserOptions::default(),
-    )
+    parse_fragment_context(FragmentContext::new(context_namespace, context_tag), input)
+}
+
+/// Parse an HTML fragment in an explicit context element.
+///
+/// Unlike [`parse_fragment`], the context can be in an arbitrary namespace, and its
+/// attributes reach the parser, so integration-point decisions match the real element
+/// the markup is parsed for.
+///
+/// Spec: WHATWG HTML §13.4.
+///
+/// # Errors
+/// Returns [`HtmlParserFailure`] only if node/atom capacity is exhausted.
+pub fn parse_fragment_context(
+    context: FragmentContext<'_>,
+    input: &str,
+) -> Result<HtmlParseResult, HtmlParserFailure> {
+    parse_fragment_context_with_options(context, input, HtmlParserOptions::default())
 }
 
 /// Parse an HTML fragment in the given element context with explicit parser options.
@@ -198,7 +301,25 @@ pub fn parse_fragment_with_options(
     input: &str,
     options: HtmlParserOptions,
 ) -> Result<HtmlParseResult, HtmlParserFailure> {
-    TreeBuilder::new_fragment(context_namespace, context_tag, input, options).run()
+    parse_fragment_context_with_options(
+        FragmentContext::new(context_namespace, context_tag),
+        input,
+        options,
+    )
+}
+
+/// Parse an HTML fragment in an explicit context element with explicit parser options.
+///
+/// Spec: WHATWG HTML §13.4.
+///
+/// # Errors
+/// Returns [`HtmlParserFailure`] only if node/atom capacity is exhausted.
+pub fn parse_fragment_context_with_options(
+    context: FragmentContext<'_>,
+    input: &str,
+    options: HtmlParserOptions,
+) -> Result<HtmlParseResult, HtmlParserFailure> {
+    TreeBuilder::new_fragment(input, context, options).run()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,17 +459,30 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn new_fragment(
-        context_namespace: Namespace,
-        context_tag: &str,
         input: &'a str,
+        context: FragmentContext<'_>,
         options: HtmlParserOptions,
     ) -> Self {
         let mut document = HtmlDocument::new_fragment();
         document.set_scripting_enabled(options.scripting_enabled);
-        let context = document.create_element(context_namespace, context_tag, Vec::new());
+        // Spec: WHATWG HTML §13.4. An arbitrary-namespace context is generic foreign
+        // content. It runs the SVG family of the foreign-content rules because that
+        // family carries no MathML integration points, and the recorded namespace URI
+        // suppresses the SVG tag/attribute adjustments and SVG integration points.
+        let (family, namespace_uri) = match context.namespace {
+            FragmentNamespace::Html => (Namespace::Html, None),
+            FragmentNamespace::Svg => (Namespace::Svg, None),
+            FragmentNamespace::MathMl => (Namespace::MathMl, None),
+            // A canonical URI passed through the arbitrary variant names a modeled
+            // namespace, not generic foreign content.
+            FragmentNamespace::Other(uri) => match uri.and_then(Namespace::from_uri) {
+                Some(namespace) => (namespace, None),
+                None => (Namespace::Svg, Some(uri.unwrap_or(""))),
+            },
+        };
         let mut tokenizer = Tokenizer::new(input);
-        if context_namespace == Namespace::Html {
-            match context_tag {
+        if family == Namespace::Html {
+            match context.tag {
                 "title" | "textarea" => tokenizer.set_state(TokenizerState::Rcdata),
                 "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
                     tokenizer.set_state(TokenizerState::Rawtext);
@@ -377,10 +511,44 @@ impl<'a> TreeBuilder<'a> {
             frameset_ok: true,
             ignore_lf: false,
             foster_parenting: false,
-            context_element: context,
+            context_element: None,
             errors: Vec::new(),
             fatal: None,
         };
+
+        // The context element never joins the stack of open elements, but the tree
+        // builder consults it for the foreign-content dispatcher and for integration
+        // points, so it keeps the real element's attributes (§13.4 step 5).
+        let raw_attributes: Vec<RawAttribute> = context
+            .attributes
+            .iter()
+            .map(|(name, value)| RawAttribute {
+                name: (*name).to_owned(),
+                value: (*value).to_owned(),
+            })
+            .collect();
+        let attributes = if family == Namespace::Html {
+            builder.attrs_from_raw_no_foreign(&raw_attributes)
+        } else {
+            builder.attrs_from_raw(&raw_attributes)
+        };
+        let created = builder
+            .document
+            .create_element(family, context.tag, attributes);
+        let context_element = if let Some(element) = created {
+            if let Some(uri) = namespace_uri
+                && !builder
+                    .document
+                    .set_element_namespace_override(element, uri)
+            {
+                builder.capacity_failure();
+            }
+            Some(element)
+        } else {
+            builder.capacity_failure();
+            None
+        };
+        builder.context_element = context_element;
         builder.create_root(Vec::new());
         builder.mode = builder.reset_insertion_mode();
         builder
@@ -957,9 +1125,13 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn is_svg_html_integration_point(&self, slot: NodeSlot) -> bool {
-        self.element_name(slot).is_some_and(|(ns, tag)| {
-            ns == Namespace::Svg && matches!(tag, "foreignObject" | "desc" | "title")
-        })
+        // An arbitrary-namespace fragment element named `foreignObject`, `desc`, or
+        // `title` is generic foreign content, not an SVG integration point
+        // (WHATWG HTML §13.4).
+        self.document.element_namespace_override(slot).is_none()
+            && self.element_name(slot).is_some_and(|(ns, tag)| {
+                ns == Namespace::Svg && matches!(tag, "foreignObject" | "desc" | "title")
+            })
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, slot: NodeSlot) -> bool {
@@ -1037,28 +1209,43 @@ impl<'a> TreeBuilder<'a> {
         let ns = self
             .element_name(current)
             .map_or(Namespace::Html, |(element_ns, _)| element_ns);
-        match ns {
-            Namespace::MathMl => {
-                for attr in &mut tag.attrs {
-                    if attr.name == "definitionurl" {
-                        "definitionURL".clone_into(&mut attr.name);
+        // Spec: WHATWG HTML §13.4 — elements created in an arbitrary-namespace
+        // fragment context keep that exact namespace, and none of the SVG/MathML name
+        // adjustments apply to them (§13.2.6.5 applies the adjustment tables to tokens
+        // in MathML and SVG foreign content only).
+        let namespace_override = self
+            .document
+            .element_namespace_override(current)
+            .map(str::to_owned);
+        if namespace_override.is_none() {
+            match ns {
+                Namespace::MathMl => {
+                    for attr in &mut tag.attrs {
+                        if attr.name == "definitionurl" {
+                            "definitionURL".clone_into(&mut attr.name);
+                        }
                     }
                 }
-            }
-            Namespace::Svg => {
-                tag.name = data::adjust_svg_tag_name(&tag.name).to_owned();
-                for attr in &mut tag.attrs {
-                    attr.name = data::adjust_svg_attribute_name(&attr.name).to_owned();
+                Namespace::Svg => {
+                    tag.name = data::adjust_svg_tag_name(&tag.name).to_owned();
+                    for attr in &mut tag.attrs {
+                        attr.name = data::adjust_svg_attribute_name(&attr.name).to_owned();
+                    }
                 }
+                Namespace::Html => {}
             }
-            Namespace::Html => {}
         }
         let attrs = self.attrs_from_raw(&tag.attrs);
+        let push = !tag.self_closing;
+        let element = self.insert_element(push, ns, &tag.name, attrs);
+        if let Some(uri) = &namespace_override
+            && !self.document.set_element_namespace_override(element, uri)
+        {
+            self.capacity_failure();
+        }
         if tag.self_closing {
-            self.insert_element(false, ns, &tag.name, attrs);
             ProcessResult::DoneAckSelfClosing
         } else {
-            self.insert_element(true, ns, &tag.name, attrs);
             ProcessResult::Done
         }
     }
@@ -1338,6 +1525,11 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn special_element(&self, slot: NodeSlot) -> bool {
+        // Arbitrary-namespace fragment elements are not in the special category: the
+        // special MathML and SVG element lists are namespace-qualified.
+        if self.document.element_namespace_override(slot).is_some() {
+            return false;
+        }
         let Some((ns, tag)) = self.element_name(slot) else {
             return false;
         };
@@ -2051,5 +2243,176 @@ impl<'a> TreeBuilder<'a> {
 
     pub(super) fn pending_table_text(&mut self) -> &mut Vec<(SplitStatus, String)> {
         &mut self.pending_table_text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn children(document: &HtmlDocument) -> Vec<NodeSlot> {
+        document.children(document.root()).clone()
+    }
+
+    fn tag(document: &HtmlDocument, slot: NodeSlot) -> &str {
+        document.tag_name(slot).unwrap_or("")
+    }
+
+    fn uri(document: &HtmlDocument, slot: NodeSlot) -> Option<&str> {
+        document.element_namespace_uri(slot)
+    }
+
+    /// Spec: WHATWG HTML §13.4 — a non-HTML context element selects foreign content,
+    /// and the elements the parser creates there keep the context namespace.
+    #[test]
+    fn arbitrary_namespace_context_keeps_namespace_and_local_name() -> Result<(), HtmlParserFailure>
+    {
+        let result = parse_fragment_context(
+            FragmentContext::other(Some("urn:example"), "ex:root"),
+            "<figure></figure><font color=x></font><p:child p:a=1>t</p:child>",
+        )?;
+        let document = &result.document;
+        let nodes = children(document);
+        assert_eq!(nodes.len(), 3);
+
+        assert_eq!(tag(document, nodes[0]), "figure");
+        assert_eq!(uri(document, nodes[0]), Some("urn:example"));
+
+        // An HTML start tag in foreign content is reprocessed with the HTML rules
+        // (§13.2.6.5), so the `font` breakout keeps the HTML namespace.
+        assert_eq!(tag(document, nodes[1]), "font");
+        assert_eq!(uri(document, nodes[1]), Some(Namespace::Html.as_uri()));
+
+        // The parser records the token's tag name as the local name; a colon is not
+        // split into a prefix (browsers report `localName === "p:child"`).
+        assert_eq!(tag(document, nodes[2]), "p:child");
+        assert_eq!(uri(document, nodes[2]), Some("urn:example"));
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.4 — the null namespace is foreign content too, and the
+    /// empty URI distinguishes it from the HTML namespace.
+    #[test]
+    fn null_namespace_context_is_foreign_content() -> Result<(), HtmlParserFailure> {
+        let result =
+            parse_fragment_context(FragmentContext::other(None, "root"), "<figure>x</figure>")?;
+        let document = &result.document;
+        let nodes = children(document);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(tag(document, nodes[0]), "figure");
+        assert_eq!(uri(document, nodes[0]), Some(""));
+        assert_eq!(document.children(nodes[0]).len(), 1);
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.4 — an `annotation-xml` context with
+    /// `encoding="text/html"` is an HTML integration point.
+    #[test]
+    fn mathml_context_attributes_select_html_integration_point() -> Result<(), HtmlParserFailure> {
+        let integration = [("encoding", "text/html")];
+        let html_point = parse_fragment_context(
+            FragmentContext::new(Namespace::MathMl, "annotation-xml").with_attributes(&integration),
+            "<figure></figure>",
+        )?;
+        let figure = children(&html_point.document)[0];
+        assert_eq!(
+            uri(&html_point.document, figure),
+            Some(Namespace::Html.as_uri())
+        );
+
+        let not_html = [("encoding", "application/xml")];
+        let math_point = parse_fragment_context(
+            FragmentContext::new(Namespace::MathMl, "annotation-xml").with_attributes(&not_html),
+            "<figure></figure>",
+        )?;
+        let figure = children(&math_point.document)[0];
+        assert_eq!(
+            uri(&math_point.document, figure),
+            Some(Namespace::MathMl.as_uri())
+        );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.5 — the SVG tag/attribute adjustments and the SVG
+    /// integration points apply to SVG content only, not to generic foreign content.
+    #[test]
+    fn arbitrary_namespace_context_has_no_svg_adjustments_or_integration_points()
+    -> Result<(), HtmlParserFailure> {
+        let generic = parse_fragment_context(
+            FragmentContext::other(Some("urn:example"), "root"),
+            "<lineargradient></lineargradient><foreignobject><figure>f</figure></foreignobject>",
+        )?;
+        let document = &generic.document;
+        let nodes = children(document);
+        assert_eq!(tag(document, nodes[0]), "lineargradient");
+        assert_eq!(tag(document, nodes[1]), "foreignobject");
+        let figure = document.children(nodes[1])[0];
+        assert_eq!(tag(document, figure), "figure");
+        assert_eq!(uri(document, figure), Some("urn:example"));
+
+        let svg = parse_fragment(
+            Namespace::Svg,
+            "path",
+            "<lineargradient></lineargradient><foreignObject><figure>f</figure></foreignObject>",
+        )?;
+        let document = &svg.document;
+        let nodes = children(document);
+        assert_eq!(tag(document, nodes[0]), "linearGradient");
+        let figure = document.children(nodes[1])[0];
+        assert_eq!(tag(document, figure), "figure");
+        assert_eq!(uri(document, figure), Some(Namespace::Html.as_uri()));
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.4, §13.2.6.5 — an `<svg>` element nested in an HTML
+    /// subtree re-enters SVG content even when the fragment context is generic.
+    #[test]
+    fn arbitrary_namespace_context_html_subtree_enters_svg() -> Result<(), HtmlParserFailure> {
+        let result = parse_fragment_context(
+            FragmentContext::other(Some("urn:example"), "root"),
+            "<div><svg viewBox=\"0 0 1 1\"><rect></rect></svg></div>",
+        )?;
+        let document = &result.document;
+        let div = children(document)[0];
+        assert_eq!(uri(document, div), Some(Namespace::Html.as_uri()));
+        let svg = document.children(div)[0];
+        assert_eq!(tag(document, svg), "svg");
+        assert_eq!(uri(document, svg), Some(Namespace::Svg.as_uri()));
+        assert_eq!(document.attr_value(svg, "viewBox"), Some("0 0 1 1"));
+        let rect = document.children(svg)[0];
+        assert_eq!(uri(document, rect), Some(Namespace::Svg.as_uri()));
+        Ok(())
+    }
+
+    /// A canonical URI passed through the arbitrary variant names a modeled
+    /// namespace, not generic foreign content.
+    #[test]
+    fn arbitrary_context_with_canonical_uri_uses_modeled_namespace() -> Result<(), HtmlParserFailure>
+    {
+        let result = parse_fragment_context(
+            FragmentContext::other(Some(Namespace::Svg.as_uri()), "path"),
+            "<lineargradient></lineargradient>",
+        )?;
+        let node = children(&result.document)[0];
+        assert_eq!(tag(&result.document, node), "linearGradient");
+        assert_eq!(uri(&result.document, node), Some(Namespace::Svg.as_uri()));
+        Ok(())
+    }
+
+    /// The html5lib tree dump has no convention for arbitrary namespaces; the URI is
+    /// printed in braces so it cannot be mistaken for SVG or `MathML`.
+    #[test]
+    fn arbitrary_namespace_fragment_dump_prints_uri() -> Result<(), HtmlParserFailure> {
+        let result = parse_fragment_context(
+            FragmentContext::other(Some("urn:example"), "root"),
+            "<figure></figure>",
+        )?;
+        assert!(
+            result
+                .document
+                .html5lib_tree_dump()
+                .contains("| <{urn:example} figure>")
+        );
+        Ok(())
     }
 }

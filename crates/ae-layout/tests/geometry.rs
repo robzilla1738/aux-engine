@@ -8237,7 +8237,6 @@ fn flex_nested_flex_item_minimum_sums_a_single_line_container() -> Result<(), St
     Ok(())
 }
 
-
 // --- Inline formatting edges ------------------------------------------------
 //
 // Spec: CSS 2.2 §9.10 (bidi reordering of a line), §10.8 (line height and
@@ -8856,7 +8855,6 @@ fn vertical_align_top_aligns_with_the_line_box_top() -> Result<(), String> {
     Ok(())
 }
 
-
 fn span_styles(
     pairs: &[(&str, &str)],
     colspan: Option<&str>,
@@ -9392,7 +9390,6 @@ fn colspan_and_rowspan_compose_in_one_grid() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn grid_auto_flow_dense_backfills_an_earlier_hole() -> Result<(), String> {
     // Spec: CSS Grid 1 §8.5 step 4. The default sparse packing keeps a
@@ -9805,7 +9802,6 @@ fn a_grid_without_a_template_has_one_implicit_column() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn math_limit_arity_is_explicit() -> Result<(), String> {
     let root_style = math_style("block math");
@@ -10178,7 +10174,6 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
     Ok(())
 }
-
 
 // Block margin collapsing edges.
 //

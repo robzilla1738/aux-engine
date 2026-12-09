@@ -33,7 +33,7 @@
 use ae_base::NodeSlot;
 use ae_html::{
     Attribute, HtmlDocument, HtmlParserOptions, Namespace, NodeKind as ArenaNodeKind,
-    parse_fragment_with_options,
+    parse_document, parse_fragment_with_options,
 };
 
 use crate::document::{Document, NodeKind};
@@ -170,11 +170,16 @@ fn import_element_into(
 /// Imports every child of `root` as detached `SoA` nodes, in document order.
 ///
 /// The returned slots are not attached to any parent; the caller decides where the
-/// parsed fragment lands. Iterative so hostile nesting cannot exhaust the stack.
-fn import_fragment(
+/// parsed children land. Iterative so hostile nesting cannot exhaust the stack.
+///
+/// `document_level` admits a `<!DOCTYPE>` child, which only a document parse can
+/// produce; a fragment parse that yields one stays [`DomError::NotSupported`] so the
+/// fragment importer never invents a doctype the caller did not ask for.
+fn import_children(
     source: &HtmlDocument,
     root: NodeSlot,
     document: &mut Document,
+    document_level: bool,
 ) -> Result<Vec<NodeSlot>, DomError> {
     let mut top_level = Vec::new();
     let mut pending: Vec<(NodeSlot, Option<NodeSlot>)> = source
@@ -206,6 +211,14 @@ fn import_fragment(
             ArenaNodeKind::Document | ArenaNodeKind::DocumentFragment => {
                 push_children(source, source_slot, destination_parent, &mut pending);
             }
+            ArenaNodeKind::Doctype(data) if document_level && destination_parent.is_none() => {
+                let created = document.create_document_type(
+                    data.name.as_deref().unwrap_or(""),
+                    data.public_id.as_deref().unwrap_or(""),
+                    data.system_id.as_deref().unwrap_or(""),
+                )?;
+                attach(document, destination_parent, created, &mut top_level)?;
+            }
             ArenaNodeKind::Doctype(_) | ArenaNodeKind::ProcessingInstruction { .. } => {
                 return Err(DomError::NotSupported);
             }
@@ -223,6 +236,37 @@ enum SerializeStep {
 }
 
 impl Document {
+    /// Replaces the document's children with the parse of a complete `text/html`
+    /// document.
+    ///
+    /// The input is parsed by `ae-html`'s document algorithm, so the `<html>`,
+    /// `<head>`, and `<body>` elements and their attributes, `<title>`, comments,
+    /// text, and the `<!DOCTYPE>` are all real nodes. Parsing is side-effect free:
+    /// no script runs, no subresource is fetched, and no custom element upgrade is
+    /// performed beyond the definition work `create_element_ns` already does.
+    /// Existing children are removed only after the parse succeeds, so markup that
+    /// cannot be imported leaves the old tree in place.
+    ///
+    /// Spec: WHATWG HTML §13.2.6 (tree construction), WHATWG DOM §4.6
+    /// (`Document` children).
+    ///
+    /// # Errors
+    /// Returns [`DomError::Capacity`] when the parse or the import exhausts table
+    /// capacity, [`DomError::NotSupported`] for a node kind the `SoA` DOM cannot
+    /// represent (a processing instruction), or a hierarchy error if the parser
+    /// output cannot be attached to the document.
+    pub fn set_document_html(&mut self, html: &str) -> Result<(), DomError> {
+        let parsed = parse_document(html).map_err(|_| DomError::Capacity)?;
+        let imported = import_children(&parsed.document, parsed.document.root(), self, true)?;
+        while let Some(child) = self.first_child(self.root())? {
+            self.remove_child(self.root(), child)?;
+        }
+        for node in imported {
+            self.append_child(self.root(), node)?;
+        }
+        Ok(())
+    }
+
     /// Replaces `element`'s children with the parsed `html` fragment.
     ///
     /// The fragment is parsed in `element`'s namespace and tag context, so
@@ -249,7 +293,7 @@ impl Document {
             .ok_or(DomError::InvalidNode)?;
         let parsed = parse_fragment_with_options(namespace, &context_tag, html, FRAGMENT_OPTIONS)
             .map_err(|_| DomError::Capacity)?;
-        let imported = import_fragment(&parsed.document, parsed.document.root(), self)?;
+        let imported = import_children(&parsed.document, parsed.document.root(), self, false)?;
         let target = self
             .columns
             .template

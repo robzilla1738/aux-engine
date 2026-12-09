@@ -13,6 +13,7 @@ mod sha256;
 pub mod stylesheet;
 pub mod tokenizer;
 pub mod values;
+pub mod view_transition;
 
 pub use color::{
     ColorParseError, CssColor, HueInterpolationMethod, InterpolationColorSpace, Oklab, Oklch,
@@ -56,4 +57,10 @@ pub use values::{
     Angle, AngleUnit, CalcExpr, CalcType, LengthPercentage, LengthUnit, Resolution, ResolutionUnit,
     Time, TimeUnit, ValueContext, ValueParseError, parse_angle, parse_length, parse_resolution,
     parse_time,
+};
+pub use view_transition::{
+    ViewTransitionClass, ViewTransitionName, ViewTransitionParseError, ViewTransitionPseudoElement,
+    ViewTransitionPseudoElementKind, ViewTransitionPseudoName, ViewTransitionPseudoSelector,
+    is_view_transition_class_ident, is_view_transition_name_ident, parse_view_transition_class,
+    parse_view_transition_name, parse_view_transition_pseudo_element,
 };

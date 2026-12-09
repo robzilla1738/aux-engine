@@ -12,7 +12,7 @@ use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
-use ae_dom::{Document, DomError};
+use ae_dom::{CollapseTo, CompareHow, Document, DomError, LiveRangeId, Range};
 use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError};
 
 mod selectors;
@@ -122,6 +122,18 @@ fn dom_host_error(error: DomError) -> DomHostError {
         DomError::NotFound | DomError::InvalidNode => {
             DomHostError::NotFound("node is not in the expected parent".to_owned())
         }
+        DomError::InvalidNodeType => {
+            DomHostError::InvalidNodeType("the node is not a valid boundary container".to_owned())
+        }
+        DomError::IndexSize => DomHostError::IndexSize(
+            "an offset is past the node or splits a Unicode scalar".to_owned(),
+        ),
+        DomError::WrongDocument => {
+            DomHostError::WrongDocument("the boundary points are in different trees".to_owned())
+        }
+        DomError::InvalidState => DomHostError::InvalidState(
+            "the node's current state cannot accept the operation".to_owned(),
+        ),
         DomError::HierarchyRequest => {
             DomHostError::HierarchyRequest("the tree would violate a DOM constraint".to_owned())
         }
@@ -516,6 +528,182 @@ impl DomHost for RuntimeDomHost {
     fn next_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         self.read(|document| document.next_sibling(unpack(handle)))
             .map(|found| found.map(pack))
+    }
+
+    // `Range` (WHATWG DOM §5.6). The live-range registry and every algorithm
+    // stay in `ae-dom`; this host only packs the opaque handle and forwards the
+    // boundary points. `i8` comparison results collapse `Ordering` to the
+    // spec's -1/0/1.
+
+    fn create_range(&mut self, document: u64) -> Result<u64, DomHostError> {
+        let root = unpack(document);
+        self.with(|tree| tree.create_range(root, 0, root, 0))
+            .map(LiveRangeId::packed)
+    }
+
+    fn range_release(&mut self, range: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.release_range(range_id(range)))
+    }
+
+    fn range_start_container(&mut self, range: u64) -> Result<u64, DomHostError> {
+        self.read(|tree| {
+            tree.range(range_id(range))
+                .map(|value| pack(value.start().node))
+        })
+    }
+
+    fn range_start_offset(&mut self, range: u64) -> Result<u32, DomHostError> {
+        self.read(|tree| {
+            tree.range(range_id(range))
+                .map(|value| value.start().offset)
+        })
+    }
+
+    fn range_end_container(&mut self, range: u64) -> Result<u64, DomHostError> {
+        self.read(|tree| {
+            tree.range(range_id(range))
+                .map(|value| pack(value.end().node))
+        })
+    }
+
+    fn range_end_offset(&mut self, range: u64) -> Result<u32, DomHostError> {
+        self.read(|tree| tree.range(range_id(range)).map(|value| value.end().offset))
+    }
+
+    fn range_collapsed(&mut self, range: u64) -> Result<bool, DomHostError> {
+        self.read(|tree| tree.range(range_id(range)).map(Range::is_collapsed))
+    }
+
+    fn range_common_ancestor(&mut self, range: u64) -> Result<u64, DomHostError> {
+        self.read(|tree| tree.range_common_ancestor(range_id(range)))
+            .map(pack)
+    }
+
+    fn range_set_start(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_set_start(range_id(range), unpack(node), offset))
+    }
+
+    fn range_set_end(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_set_end(range_id(range), unpack(node), offset))
+    }
+
+    fn range_set_start_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_set_start_before(range_id(range), unpack(node)))
+    }
+
+    fn range_set_start_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_set_start_after(range_id(range), unpack(node)))
+    }
+
+    fn range_set_end_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_set_end_before(range_id(range), unpack(node)))
+    }
+
+    fn range_set_end_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_set_end_after(range_id(range), unpack(node)))
+    }
+
+    fn range_collapse(&mut self, range: u64, to_start: bool) -> Result<(), DomHostError> {
+        let to = if to_start {
+            CollapseTo::Start
+        } else {
+            CollapseTo::End
+        };
+        self.with(|tree| tree.range_collapse(range_id(range), to))
+    }
+
+    fn range_select_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_select_node(range_id(range), unpack(node)))
+    }
+
+    fn range_select_node_contents(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_select_node_contents(range_id(range), unpack(node)))
+    }
+
+    fn range_compare_point(
+        &mut self,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<i8, DomHostError> {
+        self.read(|tree| tree.range_compare_point(range_id(range), unpack(node), offset))
+            .map(ordering_code)
+    }
+
+    fn range_compare_boundary_points(
+        &mut self,
+        range: u64,
+        how: u16,
+        source: u64,
+    ) -> Result<i8, DomHostError> {
+        let how = CompareHow::try_from(how).map_err(dom_host_error)?;
+        self.read(|tree| {
+            let source = tree.range(range_id(source))?;
+            tree.range_compare_boundary_points(range_id(range), how, &source)
+        })
+        .map(ordering_code)
+    }
+
+    fn range_clone_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
+        self.with(|tree| tree.range_clone_contents(range_id(range)))
+            .map(pack)
+    }
+
+    fn range_delete_contents(&mut self, range: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_delete_contents(range_id(range)))
+    }
+
+    fn range_extract_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
+        self.with(|tree| tree.range_extract_contents(range_id(range)))
+            .map(pack)
+    }
+
+    fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_insert_node(range_id(range), unpack(node)))
+    }
+
+    fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError> {
+        self.with(|tree| tree.range_surround_contents(range_id(range), unpack(new_parent)))
+    }
+
+    fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError> {
+        self.read(|tree| tree.range_to_string(range_id(range)))
+    }
+
+    fn range_is_point_in_range(
+        &mut self,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<bool, DomHostError> {
+        self.read(|tree| tree.range_is_point_in_range(range_id(range), unpack(node), offset))
+    }
+
+    fn range_intersects_node(&mut self, range: u64, node: u64) -> Result<bool, DomHostError> {
+        self.read(|tree| tree.range_intersects_node(range_id(range), unpack(node)))
+    }
+
+    fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError> {
+        self.with(|tree| tree.range_clone(range_id(range)))
+            .map(LiveRangeId::packed)
+    }
+
+    fn range_detach(&mut self, range: u64) -> Result<(), DomHostError> {
+        self.read(|tree| tree.range_detach(range_id(range)))
+    }
+}
+
+/// Unpacks the opaque live-range handle the VM passes back verbatim.
+fn range_id(handle: u64) -> LiveRangeId {
+    LiveRangeId::unpacked(handle)
+}
+
+/// The spec's -1/0/1 comparison result (WHATWG DOM §5.6).
+fn ordering_code(ordering: std::cmp::Ordering) -> i8 {
+    match ordering {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
     }
 }
 

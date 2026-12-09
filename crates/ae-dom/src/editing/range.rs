@@ -6,8 +6,8 @@
 //! [`LiveRangeId`], and each method below documents the spec member it
 //! implements. Writes go through the same registry the tree-mutation steps use,
 //! so the range and the document selection stay valid without stale slots.
-//! `isPointInRange`, `intersectsNode`, `commonAncestorContainer`, and
-//! `cloneRange` are absent.
+//! `isPointInRange`, `intersectsNode`, `commonAncestorContainer`, `cloneRange`,
+//! and the no-op `detach` live here beside the §5.6 mutation members.
 
 use std::cmp::Ordering;
 
@@ -113,7 +113,7 @@ impl Document {
     /// Spec: WHATWG DOM §5.6, `setStartBefore`.
     ///
     /// # Errors
-    /// Returns [`DomError::InvalidNode`] when `node` has no parent, or the
+    /// Returns [`DomError::InvalidNodeType`] when `node` has no parent, or the
     /// errors of [`Self::range_set_start`].
     pub fn range_set_start_before(
         &mut self,
@@ -129,7 +129,7 @@ impl Document {
     /// Spec: WHATWG DOM §5.6, `setStartAfter`.
     ///
     /// # Errors
-    /// Returns [`DomError::InvalidNode`] when `node` has no parent, or the
+    /// Returns [`DomError::InvalidNodeType`] when `node` has no parent, or the
     /// errors of [`Self::range_set_start`].
     pub fn range_set_start_after(
         &mut self,
@@ -145,7 +145,7 @@ impl Document {
     /// Spec: WHATWG DOM §5.6, `setEndBefore`.
     ///
     /// # Errors
-    /// Returns [`DomError::InvalidNode`] when `node` has no parent, or the
+    /// Returns [`DomError::InvalidNodeType`] when `node` has no parent, or the
     /// errors of [`Self::range_set_end`].
     pub fn range_set_end_before(
         &mut self,
@@ -161,7 +161,7 @@ impl Document {
     /// Spec: WHATWG DOM §5.6, `setEndAfter`.
     ///
     /// # Errors
-    /// Returns [`DomError::InvalidNode`] when `node` has no parent, or the
+    /// Returns [`DomError::InvalidNodeType`] when `node` has no parent, or the
     /// errors of [`Self::range_set_end`].
     pub fn range_set_end_after(&mut self, id: LiveRangeId, node: NodeSlot) -> Result<(), DomError> {
         let point = sibling_point(self, node, 1)?;
@@ -185,11 +185,11 @@ impl Document {
     /// Spec: WHATWG DOM §5.6, `selectNode`.
     ///
     /// # Errors
-    /// Returns [`DomError::InvalidNode`] when `node` has no parent, or the
+    /// Returns [`DomError::InvalidNodeType`] when `node` has no parent, or the
     /// errors of [`Self::range_set_start`].
     pub fn range_select_node(&mut self, id: LiveRangeId, node: NodeSlot) -> Result<(), DomError> {
         let range = self.range(id)?;
-        let parent = self.parent(node)?.ok_or(DomError::InvalidNode)?;
+        let parent = self.parent(node)?.ok_or(DomError::InvalidNodeType)?;
         let index = index_of_child(self, parent, node)?;
         let end_offset = index.checked_add(1).ok_or(DomError::Capacity)?;
         let range = set_start(self, range, parent, index)?;
@@ -402,7 +402,7 @@ impl Document {
     /// later hierarchy failure.
     ///
     /// # Errors
-    /// Returns [`DomError::InvalidState`], [`DomError::InvalidNode`],
+    /// Returns [`DomError::InvalidState`], [`DomError::InvalidNodeType`],
     /// [`DomError::NotFound`] for a released handle, or a boundary or hierarchy
     /// error from the extract and insert steps.
     pub fn range_surround_contents(
@@ -420,7 +420,7 @@ impl Document {
             self.kind(new_parent)?,
             NodeKind::Document | NodeKind::DocumentType | NodeKind::DocumentFragment
         ) {
-            return Err(DomError::InvalidNode);
+            return Err(DomError::InvalidNodeType);
         }
         let fragment = self.extract_range(range, false, Some(RangeTarget::Live(id)))?;
         for child in self.children(new_parent) {
@@ -440,6 +440,124 @@ impl Document {
     /// or [`DomError::NotFound`] for a released handle.
     pub fn range_to_string(&self, id: LiveRangeId) -> Result<String, DomError> {
         self.range(id)?.extract(self)
+    }
+
+    /// The common inclusive ancestor of both boundary nodes.
+    ///
+    /// Spec: WHATWG DOM §5.6, "get the common ancestor". The walk starts at the
+    /// start container and rises until it also contains the end container, so a
+    /// collapsed range answers the boundary node itself.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for a released handle, or
+    /// [`DomError::InvalidNode`] when a stored boundary no longer names a node.
+    pub fn range_common_ancestor(&self, id: LiveRangeId) -> Result<NodeSlot, DomError> {
+        let range = self.range(id)?;
+        self.common_ancestor(range.start(), range.end())
+    }
+
+    /// Whether a boundary point lies inside the range.
+    ///
+    /// Spec: WHATWG DOM §5.6, `isPointInRange`. A node in another tree answers
+    /// `false` (never an error). A doctype is a hierarchy error before the offset
+    /// is examined, and an offset past the node's length is a size error. The
+    /// point is inclusive of both boundaries.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNodeType`] when `node` is a doctype, or
+    /// [`DomError::InvalidNode`] for a stale
+    /// slot, [`DomError::IndexSize`] when `offset` is past the node, or
+    /// [`DomError::NotFound`] for a released handle.
+    pub fn range_is_point_in_range(
+        &self,
+        id: LiveRangeId,
+        node: NodeSlot,
+        offset: u32,
+    ) -> Result<bool, DomError> {
+        let range = self.range(id)?;
+        if self.tree_root(range.start().node)? != self.tree_root(node)? {
+            return Ok(false);
+        }
+        if self.kind(node)? == NodeKind::DocumentType {
+            return Err(DomError::InvalidNodeType);
+        }
+        if offset > self.node_length(node)? {
+            return Err(DomError::IndexSize);
+        }
+        let point = BoundaryPoint { node, offset };
+        if point_order(self, point, range.start())? == PointOrder::Before {
+            return Ok(false);
+        }
+        if point_order(self, point, range.end())? == PointOrder::After {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Whether `node` intersects the range.
+    ///
+    /// Spec: WHATWG DOM §5.6, `intersectsNode`. A node in another tree answers
+    /// `false`; a node with no parent (a detached root) always intersects.
+    /// Otherwise the node intersects when the point before it is before the
+    /// range's end and the point after it is after the range's start.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for a released handle, or
+    /// [`DomError::InvalidNode`] when a stored boundary or `node` is stale.
+    pub fn range_intersects_node(&self, id: LiveRangeId, node: NodeSlot) -> Result<bool, DomError> {
+        let range = self.range(id)?;
+        if self.tree_root(range.start().node)? != self.tree_root(node)? {
+            return Ok(false);
+        }
+        let Some(parent) = self.parent(node)? else {
+            return Ok(true);
+        };
+        let index = index_of_child(self, parent, node)?;
+        let after = index.checked_add(1).ok_or(DomError::Capacity)?;
+        let before_end = point_order(
+            self,
+            BoundaryPoint {
+                node: parent,
+                offset: index,
+            },
+            range.end(),
+        )? == PointOrder::Before;
+        let after_start = point_order(
+            self,
+            BoundaryPoint {
+                node: parent,
+                offset: after,
+            },
+            range.start(),
+        )? == PointOrder::After;
+        Ok(before_end && after_start)
+    }
+
+    /// Creates a second live range with the same boundary points.
+    ///
+    /// Spec: WHATWG DOM §5.6, `cloneRange`. The clone joins the document's live
+    /// registry independently of `id`, so later tree mutation moves each range
+    /// on its own; the two handles never alias.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for a released handle, or
+    /// [`DomError::Capacity`] when the registry cannot allocate another slot.
+    pub fn range_clone(&mut self, id: LiveRangeId) -> Result<LiveRangeId, DomError> {
+        let range = self.range(id)?;
+        self.live_ranges.insert(range)
+    }
+
+    /// `Range.detach()`: a compatibility no-op.
+    ///
+    /// Spec: WHATWG DOM §5.6, `detach`. The algorithm does nothing, so a live
+    /// range keeps working exactly as the spec requires: calling `detach` twice,
+    /// or `detach` then `cloneRange`, is legal. The handle is still resolved so a
+    /// released range reports [`DomError::NotFound`] like every other member.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NotFound`] for a released handle.
+    pub fn range_detach(&self, id: LiveRangeId) -> Result<(), DomError> {
+        self.range(id).map(|_| ())
     }
 
     /// Extracts or clones the range content per the §5.6 extract and clone steps.
@@ -697,7 +815,7 @@ fn sibling_point(
     node: NodeSlot,
     delta: u32,
 ) -> Result<BoundaryPoint, DomError> {
-    let parent = document.parent(node)?.ok_or(DomError::InvalidNode)?;
+    let parent = document.parent(node)?.ok_or(DomError::InvalidNodeType)?;
     let index = index_of_child(document, parent, node)?;
     let offset = index.checked_add(delta).ok_or(DomError::Capacity)?;
     Ok(BoundaryPoint {
@@ -800,16 +918,16 @@ mod tests {
 
         assert_eq!(
             document.range_set_start_before(id, document.root()),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
         assert_eq!(
             document.range_set_end_after(id, document.root()),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
         let detached = document.create_text("detached")?;
         assert_eq!(
             document.range_set_start_after(id, detached),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
         Ok(())
     }
@@ -876,7 +994,7 @@ mod tests {
         expect_range(&document, id, (div, 1), (div, 2))?;
         assert_eq!(
             document.range_select_node(id, document.root()),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
 
         document.range_select_node_contents(id, first)?;
@@ -1141,7 +1259,7 @@ mod tests {
 
         assert_eq!(
             document.create_range(doctype, 0, doctype, 0),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
         let document_range = document.create_range(document.root(), 0, document.root(), 2)?;
         assert_eq!(
@@ -1162,7 +1280,7 @@ mod tests {
         let text_id = document.create_range(text, 0, text, 1)?;
         assert_eq!(
             document.range_surround_contents(text_id, doctype),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
 
         // `deleteContents` has no doctype exception; it removes a contained doctype.
@@ -1315,11 +1433,11 @@ mod tests {
         let canvas = document.create_document_fragment()?;
         assert_eq!(
             document.range_surround_contents(inner, canvas),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
         assert_eq!(
             document.range_surround_contents(inner, document.root()),
-            Err(DomError::InvalidNode)
+            Err(DomError::InvalidNodeType)
         );
 
         let single = document.create_text("abcd")?;
@@ -1446,6 +1564,154 @@ mod tests {
         assert_eq!(document.children(extracted), Vec::new());
         assert_eq!(document.text(text)?, "abcd");
         expect_range(&document, id, (text, 2), (text, 2))?;
+        Ok(())
+    }
+
+    #[test]
+    fn common_ancestor_walks_up_from_the_start_boundary() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let div = document.create_element("div")?;
+        let first = document.create_text("ab")?;
+        let span = document.create_element("span")?;
+        let inner = document.create_text("cd")?;
+        document.append_child(span, inner)?;
+        document.append_child(div, first)?;
+        document.append_child(div, span)?;
+        document.append_child(document.root(), div)?;
+
+        let inside = document.create_range(inner, 0, inner, 2)?;
+        assert_eq!(document.range_common_ancestor(inside)?, inner);
+        let siblings = document.create_range(first, 1, span, 0)?;
+        assert_eq!(document.range_common_ancestor(siblings)?, div);
+        let cross = document.create_range(first, 0, document.root(), 1)?;
+        assert_eq!(document.range_common_ancestor(cross)?, document.root());
+        let collapsed = document.create_range(first, 2, first, 2)?;
+        assert_eq!(document.range_common_ancestor(collapsed)?, first);
+
+        document.release_range(inside)?;
+        assert_eq!(
+            document.range_common_ancestor(inside),
+            Err(DomError::NotFound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn is_point_in_range_is_inclusive_and_reports_spec_errors() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let div = document.create_element("div")?;
+        let text = document.create_text("abcd")?;
+        let second = document.create_text("ef")?;
+        let doctype = document.create_document_type("html", "", "")?;
+        document.append_child(div, text)?;
+        document.append_child(div, second)?;
+        document.append_child(document.root(), doctype)?;
+        document.append_child(document.root(), div)?;
+
+        let inner = document.create_range(text, 1, text, 3)?;
+        assert!(document.range_is_point_in_range(inner, text, 1)?);
+        assert!(document.range_is_point_in_range(inner, text, 3)?);
+        assert!(!document.range_is_point_in_range(inner, text, 0)?);
+        assert!(!document.range_is_point_in_range(inner, text, 4)?);
+        // `(div, 0)` and `(div, 1)` sit around the partially selected text node.
+        assert!(!document.range_is_point_in_range(inner, div, 0)?);
+        assert!(!document.range_is_point_in_range(inner, div, 1)?);
+
+        let whole = document.create_range(div, 0, div, 2)?;
+        assert!(document.range_is_point_in_range(whole, div, 0)?);
+        assert!(document.range_is_point_in_range(whole, div, 1)?);
+        assert!(document.range_is_point_in_range(whole, div, 2)?);
+
+        assert_eq!(
+            document.range_is_point_in_range(inner, text, 5),
+            Err(DomError::IndexSize)
+        );
+        assert_eq!(
+            document.range_is_point_in_range(inner, doctype, 0),
+            Err(DomError::InvalidNodeType)
+        );
+
+        let fragment = document.create_document_fragment()?;
+        let detached = document.create_text("x")?;
+        document.append_child(fragment, detached)?;
+        assert!(!document.range_is_point_in_range(inner, detached, 0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn intersects_node_tracks_partial_and_detached_subtrees() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let div = document.create_element("div")?;
+        let first = document.create_text("ab")?;
+        let second = document.create_text("cd")?;
+        let third = document.create_text("ef")?;
+        document.append_child(div, first)?;
+        document.append_child(div, second)?;
+        document.append_child(div, third)?;
+        document.append_child(document.root(), div)?;
+
+        let id = document.create_range(div, 1, div, 2)?;
+        assert!(!document.range_intersects_node(id, first)?);
+        assert!(document.range_intersects_node(id, second)?);
+        assert!(!document.range_intersects_node(id, third)?);
+        assert!(document.range_intersects_node(id, div)?);
+
+        // A collapsed range at a child boundary touches no sibling.
+        let collapsed = document.create_range(div, 1, div, 1)?;
+        assert!(!document.range_intersects_node(collapsed, first)?);
+        assert!(!document.range_intersects_node(collapsed, second)?);
+
+        let whole = document.create_range(div, 0, div, 3)?;
+        assert!(document.range_intersects_node(whole, first)?);
+        assert!(document.range_intersects_node(whole, third)?);
+
+        let detached = document.create_text("lonely")?;
+        assert!(!document.range_intersects_node(id, detached)?);
+
+        // A disconnected tree with no parent always intersects itself.
+        let fragment = document.create_document_fragment()?;
+        let child = document.create_text("x")?;
+        document.append_child(fragment, child)?;
+        let fragment_range = document.create_range(fragment, 0, fragment, 1)?;
+        assert!(document.range_intersects_node(fragment_range, child)?);
+        assert!(document.range_intersects_node(fragment_range, fragment)?);
+        Ok(())
+    }
+
+    #[test]
+    fn clone_range_is_independent_and_detach_is_a_compatibility_no_op() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let div = document.create_element("div")?;
+        let first = document.create_text("ab")?;
+        let second = document.create_text("cd")?;
+        document.append_child(div, first)?;
+        document.append_child(div, second)?;
+        document.append_child(document.root(), div)?;
+        let id = document.create_range(first, 1, second, 1)?;
+        let clone = document.range_clone(id)?;
+
+        assert_ne!(clone, id);
+        expect_range(&document, clone, (first, 1), (second, 1))?;
+
+        document.range_set_start(id, first, 0)?;
+        expect_range(&document, id, (first, 0), (second, 1))?;
+        expect_range(&document, clone, (first, 1), (second, 1))?;
+
+        document.remove_child(div, second)?;
+        expect_range(&document, id, (first, 0), (div, 1))?;
+        expect_range(&document, clone, (first, 1), (div, 1))?;
+
+        document.range_detach(clone)?;
+        document.range_detach(clone)?;
+        expect_range(&document, clone, (first, 1), (div, 1))?;
+
+        assert_eq!(LiveRangeId::unpacked(clone.packed()), clone);
+        assert_eq!(LiveRangeId::unpacked(id.packed()), id);
+        assert_ne!(clone.packed(), id.packed());
+
+        document.release_range(clone)?;
+        assert_eq!(document.range(clone), Err(DomError::NotFound));
+        assert_eq!(document.range(id)?.start(), point(first, 0));
         Ok(())
     }
 }

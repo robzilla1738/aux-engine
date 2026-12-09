@@ -193,6 +193,18 @@ pub enum DomHostError {
     /// A selector argument failed to parse
     /// (`SyntaxError`, WHATWG DOM §4.2.6 and §4.6).
     Syntax(String),
+    /// A boundary-point container is a node kind the operation forbids
+    /// (`InvalidNodeTypeError`, WHATWG DOM §5.6).
+    InvalidNodeType(String),
+    /// An offset is past the node or splits a Unicode scalar
+    /// (`IndexSizeError`, WHATWG DOM §5.6 and §4.10).
+    IndexSize(String),
+    /// The operation needs both boundary points in one tree
+    /// (`WrongDocumentError`, WHATWG DOM §5.6).
+    WrongDocument(String),
+    /// The node's current state cannot accept the operation
+    /// (`InvalidStateError`, WHATWG DOM §5.6).
+    InvalidState(String),
     /// Any other embedder failure (`UnknownError`).
     Host(String),
 }
@@ -207,6 +219,10 @@ impl std::fmt::Display for DomHostError {
             | Self::Namespace(message)
             | Self::NotSupported(message)
             | Self::Syntax(message)
+            | Self::InvalidNodeType(message)
+            | Self::IndexSize(message)
+            | Self::WrongDocument(message)
+            | Self::InvalidState(message)
             | Self::Host(message) => formatter.write_str(message),
         }
     }
@@ -670,6 +686,125 @@ pub trait DomHost {
         }
         Ok(None)
     }
+
+    // --- `Range` and `StaticRange` (WHATWG DOM §5.6, §5.7) -------------------
+    //
+    // Live ranges are addressed by an opaque `u64` handle the host mints; the VM
+    // never interprets it beyond equality. The host owns the live-range
+    // registry, the boundary-point ordering, and the §5.6 tree algorithms, so a
+    // stale or cross-document range is a host error, not a VM guess. Boundary
+    // offsets are UTF-16 code units in character data and child indexes
+    // otherwise (§5.2). `i8` comparison results are -1, 0, or 1.
+
+    /// `Document.createRange()`, §5.6: a new collapsed range at `(document, 0)`.
+    ///
+    /// `document` must name the host's document node. The returned handle is
+    /// live until [`DomHost::range_release`]; a stale handle is
+    /// [`DomHostError::NotFound`] everywhere.
+    fn create_range(&mut self, document: u64) -> Result<u64, DomHostError>;
+
+    /// Releases a live range handle. Releasing an unknown handle is
+    /// [`DomHostError::NotFound`].
+    fn range_release(&mut self, range: u64) -> Result<(), DomHostError>;
+
+    /// `AbstractRange.startContainer`, §5.3.
+    fn range_start_container(&mut self, range: u64) -> Result<u64, DomHostError>;
+
+    /// `AbstractRange.startOffset`, §5.3.
+    fn range_start_offset(&mut self, range: u64) -> Result<u32, DomHostError>;
+
+    /// `AbstractRange.endContainer`, §5.3.
+    fn range_end_container(&mut self, range: u64) -> Result<u64, DomHostError>;
+
+    /// `AbstractRange.endOffset`, §5.3.
+    fn range_end_offset(&mut self, range: u64) -> Result<u32, DomHostError>;
+
+    /// `AbstractRange.collapsed`, §5.3.
+    fn range_collapsed(&mut self, range: u64) -> Result<bool, DomHostError>;
+
+    /// `Range.commonAncestorContainer`, §5.6 (get the common ancestor).
+    fn range_common_ancestor(&mut self, range: u64) -> Result<u64, DomHostError>;
+
+    /// `Range.setStart(node, offset)`, §5.6.
+    fn range_set_start(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError>;
+
+    /// `Range.setEnd(node, offset)`, §5.6.
+    fn range_set_end(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError>;
+
+    /// `Range.setStartBefore(node)`, §5.6.
+    fn range_set_start_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.setStartAfter(node)`, §5.6.
+    fn range_set_start_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.setEndBefore(node)`, §5.6.
+    fn range_set_end_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.setEndAfter(node)`, §5.6.
+    fn range_set_end_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.collapse(toStart)`, §5.6.
+    fn range_collapse(&mut self, range: u64, to_start: bool) -> Result<(), DomHostError>;
+
+    /// `Range.selectNode(node)`, §5.6.
+    fn range_select_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.selectNodeContents(node)`, §5.6.
+    fn range_select_node_contents(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.comparePoint(node, offset)`, §5.6: -1, 0, or 1.
+    fn range_compare_point(
+        &mut self,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<i8, DomHostError>;
+
+    /// `Range.compareBoundaryPoints(how, sourceRange)`, §5.6: -1, 0, or 1.
+    ///
+    /// `how` is the Web IDL `unsigned short` constant (0 through 3); any other
+    /// value is [`DomHostError::NotSupported`] (`NotSupportedError`).
+    fn range_compare_boundary_points(
+        &mut self,
+        range: u64,
+        how: u16,
+        source: u64,
+    ) -> Result<i8, DomHostError>;
+
+    /// `Range.cloneContents()`, §5.6: a new `DocumentFragment` handle.
+    fn range_clone_contents(&mut self, range: u64) -> Result<u64, DomHostError>;
+
+    /// `Range.deleteContents()`, §5.6.
+    fn range_delete_contents(&mut self, range: u64) -> Result<(), DomHostError>;
+
+    /// `Range.extractContents()`, §5.6: a new `DocumentFragment` handle.
+    fn range_extract_contents(&mut self, range: u64) -> Result<u64, DomHostError>;
+
+    /// `Range.insertNode(node)`, §5.6.
+    fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError>;
+
+    /// `Range.surroundContents(newParent)`, §5.6.
+    fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError>;
+
+    /// `Range.toString()`, §5.6 (stringifier).
+    fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError>;
+
+    /// `Range.isPointInRange(node, offset)`, §5.6.
+    fn range_is_point_in_range(
+        &mut self,
+        range: u64,
+        node: u64,
+        offset: u32,
+    ) -> Result<bool, DomHostError>;
+
+    /// `Range.intersectsNode(node)`, §5.6.
+    fn range_intersects_node(&mut self, range: u64, node: u64) -> Result<bool, DomHostError>;
+
+    /// `Range.cloneRange()`, §5.6: a new live range with the same points.
+    fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError>;
+
+    /// `Range.detach()`, §5.6: a compatibility no-op that keeps the handle live.
+    fn range_detach(&mut self, range: u64) -> Result<(), DomHostError>;
 }
 
 /// Small cage for tests. Two nursery chunks hold the expanded intrinsic surface;
@@ -6397,6 +6532,22 @@ mod dom_tests {
     #[derive(Debug)]
     struct TestDom {
         nodes: Vec<TestNode>,
+        ranges: Vec<TestRangeSlot>,
+    }
+
+    /// One live range in the test host: two boundary points, `(node, offset)`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestRange {
+        start: (u64, u32),
+        end: (u64, u32),
+    }
+
+    /// A generational slot for a live range, mirroring `ae-dom`'s registry so a
+    /// released handle can never alias a later range.
+    #[derive(Debug, Clone, Copy)]
+    struct TestRangeSlot {
+        generation: u32,
+        range: Option<TestRange>,
     }
 
     impl TestDom {
@@ -6414,6 +6565,7 @@ mod dom_tests {
                     parent: None,
                     children: Vec::new(),
                 }],
+                ranges: Vec::new(),
             }
         }
 
@@ -7006,6 +7158,696 @@ mod dom_tests {
                 DomHostError::Syntax(format!("invalid test selector: {selector}"))
             })?;
             Ok(self.part_matches(&parts, parts.len() - 1, element, Some(element)))
+        }
+    }
+
+    /// The test host's live-range and boundary-point engine.
+    ///
+    /// Spec: WHATWG DOM §5.2 (boundary points), §5.6 (live ranges and the
+    /// `Range` algorithms), and §5.7 (`StaticRange`). `TestDom` keeps the same
+    /// value semantics as `ae-dom` over its flat node vector; the complete,
+    /// optimized algorithms stay in `ae-dom`, and `RuntimeDomHost` exercises
+    /// them end to end. This engine exists so the VM's wrapper surface can be
+    /// unit-tested against a real tree without depending on `ae-dom`.
+    impl TestDom {
+        fn stale_range() -> DomHostError {
+            DomHostError::NotFound("stale range handle".to_owned())
+        }
+
+        fn too_large() -> DomHostError {
+            DomHostError::Host("test tree is too large".to_owned())
+        }
+
+        fn range_slot(&self, handle: u64) -> Result<usize, DomHostError> {
+            let index =
+                usize::try_from(handle & u64::from(u32::MAX)).map_err(|_| Self::stale_range())?;
+            let generation = u32::try_from(handle >> 32).map_err(|_| Self::stale_range())?;
+            let slot = self.ranges.get(index).ok_or_else(Self::stale_range)?;
+            if slot.generation != generation || slot.range.is_none() {
+                return Err(Self::stale_range());
+            }
+            Ok(index)
+        }
+
+        fn range(&self, handle: u64) -> Result<TestRange, DomHostError> {
+            let index = self.range_slot(handle)?;
+            self.ranges[index].range.ok_or_else(Self::stale_range)
+        }
+
+        fn store_range(&mut self, handle: u64, range: TestRange) -> Result<(), DomHostError> {
+            let index = self.range_slot(handle)?;
+            self.ranges[index].range = Some(range);
+            Ok(())
+        }
+
+        fn add_range(&mut self, range: TestRange) -> Result<u64, DomHostError> {
+            let free = self
+                .ranges
+                .iter()
+                .position(|slot| slot.range.is_none() && slot.generation != 0);
+            let index = match free {
+                Some(index) => index,
+                None => {
+                    self.ranges.push(TestRangeSlot {
+                        generation: 1,
+                        range: None,
+                    });
+                    self.ranges
+                        .len()
+                        .checked_sub(1)
+                        .ok_or_else(Self::too_large)?
+                }
+            };
+            let slot = self.ranges[index];
+            self.ranges[index].range = Some(range);
+            Ok((u64::from(slot.generation) << 32)
+                | u64::try_from(index).map_err(|_| Self::too_large())?)
+        }
+
+        fn release_range(&mut self, handle: u64) -> Result<(), DomHostError> {
+            let index = self.range_slot(handle)?;
+            self.ranges[index].range = None;
+            self.ranges[index].generation =
+                self.ranges[index].generation.checked_add(1).unwrap_or(0);
+            Ok(())
+        }
+
+        fn node_kind(&self, node: u64) -> Result<u16, DomHostError> {
+            let index = self.any(node)?;
+            Ok(self.nodes[index].kind)
+        }
+
+        fn is_char_data(&self, node: u64) -> Result<bool, DomHostError> {
+            Ok(matches!(self.node_kind(node)?, 3 | 8))
+        }
+
+        fn utf16_len(text: &str) -> u32 {
+            u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)
+        }
+
+        fn utf16_units(text: &str) -> Vec<u16> {
+            text.encode_utf16().collect()
+        }
+
+        fn utf16_slice(text: &str, start: u32, end: u32) -> String {
+            let units = Self::utf16_units(text);
+            let start = usize::try_from(start)
+                .unwrap_or(units.len())
+                .min(units.len());
+            let end = usize::try_from(end).unwrap_or(units.len()).min(units.len());
+            String::from_utf16_lossy(&units[start..end.max(start)])
+        }
+
+        fn node_len(&self, node: u64) -> Result<u32, DomHostError> {
+            let index = self.any(node)?;
+            let node = &self.nodes[index];
+            match node.kind {
+                10 => Ok(0),
+                3 | 8 => Ok(Self::utf16_len(&node.text)),
+                _ => u32::try_from(node.children.len()).map_err(|_| Self::too_large()),
+            }
+        }
+
+        fn child_list(&self, node: u64) -> Result<Vec<u64>, DomHostError> {
+            Ok(self.nodes[self.any(node)?].children.clone())
+        }
+
+        fn parent_of(&self, node: u64) -> Result<Option<u64>, DomHostError> {
+            Ok(self.nodes[self.any(node)?].parent)
+        }
+
+        fn child_index(&self, parent: u64, child: u64) -> Result<u32, DomHostError> {
+            let children = self.child_list(parent)?;
+            let position = children
+                .iter()
+                .position(|candidate| *candidate == child)
+                .ok_or_else(|| DomHostError::InvalidNodeType("node has no parent".to_owned()))?;
+            u32::try_from(position).map_err(|_| Self::too_large())
+        }
+
+        fn tree_root(&self, node: u64) -> Result<u64, DomHostError> {
+            let limit = self.nodes.len().saturating_add(1);
+            let mut current = node;
+            for _ in 0..limit {
+                match self.parent_of(current)? {
+                    Some(parent) => current = parent,
+                    None => return Ok(current),
+                }
+            }
+            Err(DomHostError::Host("tree contains a cycle".to_owned()))
+        }
+
+        /// Whether `ancestor` is an inclusive ancestor of `node`.
+        fn includes(&self, ancestor: u64, node: u64) -> Result<bool, DomHostError> {
+            let limit = self.nodes.len().saturating_add(1);
+            let mut current = node;
+            for _ in 0..limit {
+                if current == ancestor {
+                    return Ok(true);
+                }
+                match self.parent_of(current)? {
+                    Some(parent) => current = parent,
+                    None => return Ok(false),
+                }
+            }
+            Err(DomHostError::Host("tree contains a cycle".to_owned()))
+        }
+
+        /// The child of `ancestor` on the path to `descendant`, if any.
+        fn child_under(&self, ancestor: u64, descendant: u64) -> Result<Option<u64>, DomHostError> {
+            let limit = self.nodes.len().saturating_add(1);
+            let mut current = descendant;
+            for _ in 0..limit {
+                match self.parent_of(current)? {
+                    Some(parent) if parent == ancestor => return Ok(Some(current)),
+                    Some(parent) => current = parent,
+                    None => return Ok(None),
+                }
+            }
+            Err(DomHostError::Host("tree contains a cycle".to_owned()))
+        }
+
+        fn preorder(&self, root: u64) -> Result<Vec<u64>, DomHostError> {
+            let mut ordered = Vec::new();
+            let mut stack = vec![root];
+            let limit = self.nodes.len().saturating_add(1);
+            while let Some(node) = stack.pop() {
+                if ordered.len() > limit || ordered.contains(&node) {
+                    continue;
+                }
+                ordered.push(node);
+                let mut children = self.child_list(node)?;
+                children.reverse();
+                stack.extend(children);
+            }
+            Ok(ordered)
+        }
+
+        /// Spec: WHATWG DOM §5.2, "position of a boundary point". The caller
+        /// has already established that both nodes share one tree.
+        fn compare_points(
+            &self,
+            a: (u64, u32),
+            b: (u64, u32),
+        ) -> Result<std::cmp::Ordering, DomHostError> {
+            use std::cmp::Ordering;
+            if a.0 == b.0 {
+                return Ok(a.1.cmp(&b.1));
+            }
+            let order = self.preorder(self.tree_root(a.0)?)?;
+            let a_position = order.iter().position(|node| *node == a.0);
+            let b_position = order.iter().position(|node| *node == b.0);
+            let (Some(a_position), Some(b_position)) = (a_position, b_position) else {
+                return Err(DomHostError::NotFound("stale node".to_owned()));
+            };
+            if a_position > b_position {
+                return Ok(self.compare_points(b, a)?.reverse());
+            }
+            if let Some(child) = self.child_under(a.0, b.0)? {
+                let index = self.child_index(a.0, child)?;
+                return Ok(if index < a.1 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                });
+            }
+            Ok(Ordering::Less)
+        }
+
+        fn point_order(
+            &self,
+            a: (u64, u32),
+            b: (u64, u32),
+        ) -> Result<std::cmp::Ordering, DomHostError> {
+            if self.tree_root(a.0)? != self.tree_root(b.0)? {
+                return Err(DomHostError::WrongDocument(
+                    "boundary points are in different trees".to_owned(),
+                ));
+            }
+            self.compare_points(a, b)
+        }
+
+        fn validate_point(&self, point: (u64, u32)) -> Result<(), DomHostError> {
+            if self.node_kind(point.0)? == 10 {
+                return Err(DomHostError::InvalidNodeType(
+                    "a DocumentType is not a boundary container".to_owned(),
+                ));
+            }
+            if point.1 > self.node_len(point.0)? {
+                return Err(DomHostError::IndexSize(
+                    "offset is past the node's length".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn sibling_point(&self, node: u64, delta: u32) -> Result<(u64, u32), DomHostError> {
+            let parent = self
+                .parent_of(node)?
+                .ok_or_else(|| DomHostError::InvalidNodeType("node has no parent".to_owned()))?;
+            let index = self
+                .child_index(parent, node)?
+                .checked_add(delta)
+                .ok_or_else(Self::too_large)?;
+            Ok((parent, index))
+        }
+
+        fn set_range_start(&mut self, handle: u64, point: (u64, u32)) -> Result<(), DomHostError> {
+            use std::cmp::Ordering;
+            self.validate_point(point)?;
+            let range = self.range(handle)?;
+            let keeps_end = self.tree_root(range.start.0)? == self.tree_root(point.0)?
+                && self.point_order(point, range.end)? != Ordering::Greater;
+            let updated = if keeps_end {
+                TestRange {
+                    start: point,
+                    end: range.end,
+                }
+            } else {
+                TestRange {
+                    start: point,
+                    end: point,
+                }
+            };
+            self.store_range(handle, updated)
+        }
+
+        fn set_range_end(&mut self, handle: u64, point: (u64, u32)) -> Result<(), DomHostError> {
+            use std::cmp::Ordering;
+            self.validate_point(point)?;
+            let range = self.range(handle)?;
+            let keeps_start = self.tree_root(range.end.0)? == self.tree_root(point.0)?
+                && self.point_order(point, range.start)? != Ordering::Less;
+            let updated = if keeps_start {
+                TestRange {
+                    start: range.start,
+                    end: point,
+                }
+            } else {
+                TestRange {
+                    start: point,
+                    end: point,
+                }
+            };
+            self.store_range(handle, updated)
+        }
+
+        fn common_ancestor(&self, start: (u64, u32), end: (u64, u32)) -> Result<u64, DomHostError> {
+            let limit = self.nodes.len().saturating_add(1);
+            let mut container = start.0;
+            for _ in 0..limit {
+                if self.includes(container, end.0)? {
+                    return Ok(container);
+                }
+                container = self
+                    .parent_of(container)?
+                    .ok_or_else(|| DomHostError::NotFound("boundary is stale".to_owned()))?;
+            }
+            Err(DomHostError::Host("tree contains a cycle".to_owned()))
+        }
+
+        fn partial_child(
+            &self,
+            common: u64,
+            from: u64,
+            other: u64,
+        ) -> Result<Option<u64>, DomHostError> {
+            if from == common {
+                return Ok(None);
+            }
+            let Some(child) = self.child_under(common, from)? else {
+                return Ok(None);
+            };
+            if self.includes(child, other)? {
+                return Ok(None);
+            }
+            Ok(Some(child))
+        }
+
+        fn contained_children(
+            &self,
+            common: u64,
+            start: (u64, u32),
+            end: (u64, u32),
+        ) -> Result<Vec<u64>, DomHostError> {
+            use std::cmp::Ordering;
+            let mut contained = Vec::new();
+            for child in self.child_list(common)? {
+                let at_start = (child, 0);
+                let at_end = (child, self.node_len(child)?);
+                if self.point_order(at_start, start)? == Ordering::Greater
+                    && self.point_order(at_end, end)? == Ordering::Less
+                {
+                    contained.push(child);
+                }
+            }
+            Ok(contained)
+        }
+
+        /// Spec: WHATWG DOM §5.6, the point the range collapses to when the
+        /// selected content is extracted or deleted.
+        fn deletion_caret(
+            &self,
+            start: (u64, u32),
+            end: (u64, u32),
+        ) -> Result<(u64, u32), DomHostError> {
+            if self.includes(start.0, end.0)? {
+                return Ok(start);
+            }
+            let limit = self.nodes.len().saturating_add(1);
+            let mut reference = start.0;
+            for _ in 0..limit {
+                let Some(parent) = self.parent_of(reference)? else {
+                    return Err(DomHostError::NotFound("boundary is stale".to_owned()));
+                };
+                if self.includes(parent, end.0)? {
+                    let index = self
+                        .child_index(parent, reference)?
+                        .checked_add(1)
+                        .ok_or_else(Self::too_large)?;
+                    return Ok((parent, index));
+                }
+                reference = parent;
+            }
+            Err(DomHostError::Host("tree contains a cycle".to_owned()))
+        }
+
+        /// Spec: WHATWG DOM §5.6, the partially contained nodes of a range.
+        fn partially_contained(&self, range: TestRange) -> Result<Vec<u64>, DomHostError> {
+            if range.start.0 == range.end.0 {
+                return Ok(Vec::new());
+            }
+            let limit = self.nodes.len().saturating_add(1);
+            let mut nodes = Vec::new();
+            for boundary in [range.start.0, range.end.0] {
+                let mut cursor = Some(boundary);
+                for _ in 0..limit {
+                    let Some(node) = cursor else {
+                        break;
+                    };
+                    let holds_start = self.includes(node, range.start.0)?;
+                    let holds_end = self.includes(node, range.end.0)?;
+                    if holds_start != holds_end {
+                        nodes.push(node);
+                    }
+                    cursor = self.parent_of(node)?;
+                }
+            }
+            Ok(nodes)
+        }
+
+        fn new_node(&mut self, kind: u16, name: &str, text: &str) -> u64 {
+            self.allocate(TestNode {
+                kind,
+                name: name.to_owned(),
+                namespace: None,
+                prefix: None,
+                text: text.to_owned(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            })
+        }
+
+        fn new_fragment(&mut self) -> u64 {
+            self.new_node(11, "#document-fragment", "")
+        }
+
+        fn new_data(&mut self, kind: u16, text: &str) -> u64 {
+            if kind == 8 {
+                self.new_node(8, "#comment", text)
+            } else {
+                self.new_node(3, "#text", text)
+            }
+        }
+
+        fn data(&self, node: u64) -> Result<String, DomHostError> {
+            Ok(self.nodes[self.any(node)?].text.clone())
+        }
+
+        fn set_data(&mut self, node: u64, text: &str) -> Result<(), DomHostError> {
+            let index = self.any(node)?;
+            text.clone_into(&mut self.nodes[index].text);
+            Ok(())
+        }
+
+        fn clone_subtree(&mut self, node: u64, deep: bool) -> Result<u64, DomHostError> {
+            self.clone_into(node, deep)
+        }
+
+        /// Spec: WHATWG DOM §5.6, split a `Text` node at `offset`.
+        fn split_text_at(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
+            let data = self.data(node)?;
+            let head = Self::utf16_slice(&data, 0, offset);
+            let tail = Self::utf16_slice(&data, offset, Self::utf16_len(&data));
+            let created = self.new_data(3, &tail);
+            let parent = self
+                .parent_of(node)?
+                .ok_or_else(|| DomHostError::HierarchyRequest("text has no parent".to_owned()))?;
+            let index = self.child_index(parent, node)?;
+            self.set_data(node, &head)?;
+            let after = index.checked_add(1).ok_or_else(Self::too_large)?;
+            let next = self
+                .child_list(parent)?
+                .get(usize::try_from(after).unwrap_or(usize::MAX))
+                .copied();
+            self.insert_before(parent, created, next)?;
+            Ok(created)
+        }
+
+        /// Spec: WHATWG DOM §5.6, the extract/clone steps.
+        fn extract_range(
+            &mut self,
+            range: TestRange,
+            clone: bool,
+            target: Option<u64>,
+        ) -> Result<u64, DomHostError> {
+            use std::cmp::Ordering;
+            let fragment = self.new_fragment();
+            self.validate_point(range.start)?;
+            self.validate_point(range.end)?;
+            if self.tree_root(range.start.0)? != self.tree_root(range.end.0)? {
+                return Err(DomHostError::WrongDocument(
+                    "boundary points are in different trees".to_owned(),
+                ));
+            }
+            if self.point_order(range.start, range.end)? == Ordering::Greater {
+                return Err(DomHostError::IndexSize(
+                    "the start is after the end".to_owned(),
+                ));
+            }
+            if range.start == range.end {
+                return Ok(fragment);
+            }
+            if range.start.0 == range.end.0 && self.is_char_data(range.start.0)? {
+                let data = self.data(range.start.0)?;
+                let picked = Self::utf16_slice(&data, range.start.1, range.end.1);
+                let kind = self.node_kind(range.start.0)?;
+                let cloned = self.new_data(kind, &picked);
+                self.link(fragment, cloned);
+                if !clone {
+                    let kept = format!(
+                        "{}{}",
+                        Self::utf16_slice(&data, 0, range.start.1),
+                        Self::utf16_slice(&data, range.end.1, Self::utf16_len(&data)),
+                    );
+                    self.set_data(range.start.0, &kept)?;
+                }
+                return Ok(fragment);
+            }
+            let common = self.common_ancestor(range.start, range.end)?;
+            let first_partial = self.partial_child(common, range.start.0, range.end.0)?;
+            let last_partial = self.partial_child(common, range.end.0, range.start.0)?;
+            let contained = self.contained_children(common, range.start, range.end)?;
+            for child in &contained {
+                if self.node_kind(*child)? == 10 {
+                    return Err(DomHostError::HierarchyRequest(
+                        "a document type cannot be extracted".to_owned(),
+                    ));
+                }
+            }
+            if !clone && let Some(target) = target {
+                let caret = self.deletion_caret(range.start, range.end)?;
+                self.store_range(
+                    target,
+                    TestRange {
+                        start: caret,
+                        end: caret,
+                    },
+                )?;
+            }
+            if let Some(node) = first_partial {
+                if self.is_char_data(node)? {
+                    let data = self.data(node)?;
+                    let length = Self::utf16_len(&data);
+                    let picked = Self::utf16_slice(&data, range.start.1, length);
+                    let kind = self.node_kind(node)?;
+                    let cloned = self.new_data(kind, &picked);
+                    self.link(fragment, cloned);
+                    if !clone {
+                        let head = Self::utf16_slice(&data, 0, range.start.1);
+                        self.set_data(node, &head)?;
+                    }
+                } else {
+                    let shallow = self.clone_subtree(node, false)?;
+                    self.link(fragment, shallow);
+                    let subrange = TestRange {
+                        start: range.start,
+                        end: (node, self.node_len(node)?),
+                    };
+                    let subfragment = self.extract_range(subrange, clone, None)?;
+                    self.link(shallow, subfragment);
+                }
+            }
+            for child in contained {
+                if clone {
+                    let cloned = self.clone_subtree(child, true)?;
+                    self.link(fragment, cloned);
+                } else {
+                    self.detach(child);
+                    self.link(fragment, child);
+                }
+            }
+            if let Some(node) = last_partial {
+                if self.is_char_data(node)? {
+                    let data = self.data(node)?;
+                    let picked = Self::utf16_slice(&data, 0, range.end.1);
+                    let kind = self.node_kind(node)?;
+                    let cloned = self.new_data(kind, &picked);
+                    self.link(fragment, cloned);
+                    if !clone {
+                        let tail = Self::utf16_slice(&data, range.end.1, Self::utf16_len(&data));
+                        self.set_data(node, &tail)?;
+                    }
+                } else {
+                    let shallow = self.clone_subtree(node, false)?;
+                    self.link(fragment, shallow);
+                    let subrange = TestRange {
+                        start: (node, 0),
+                        end: range.end,
+                    };
+                    let subfragment = self.extract_range(subrange, clone, None)?;
+                    self.link(shallow, subfragment);
+                }
+            }
+            Ok(fragment)
+        }
+
+        /// Spec: WHATWG DOM §5.6, the stringifier.
+        fn stringify_range(&self, range: TestRange) -> Result<String, DomHostError> {
+            use std::cmp::Ordering;
+            self.validate_point(range.start)?;
+            self.validate_point(range.end)?;
+            if self.point_order(range.start, range.end)? == Ordering::Greater {
+                return Err(DomHostError::IndexSize(
+                    "the start is after the end".to_owned(),
+                ));
+            }
+            if range.start.0 == range.end.0 && self.node_kind(range.start.0)? == 3 {
+                let data = self.data(range.start.0)?;
+                return Ok(Self::utf16_slice(&data, range.start.1, range.end.1));
+            }
+            let mut text = String::new();
+            if self.node_kind(range.start.0)? == 3 {
+                let data = self.data(range.start.0)?;
+                text.push_str(&Self::utf16_slice(
+                    &data,
+                    range.start.1,
+                    Self::utf16_len(&data),
+                ));
+            }
+            let root = self.tree_root(range.start.0)?;
+            for node in self.preorder(root)? {
+                if self.node_kind(node)? != 3 {
+                    continue;
+                }
+                let at_start = (node, 0);
+                let at_end = (node, self.node_len(node)?);
+                if self.point_order(at_start, range.start)? == Ordering::Greater
+                    && self.point_order(at_end, range.end)? == Ordering::Less
+                {
+                    text.push_str(&self.data(node)?);
+                }
+            }
+            if range.start.0 != range.end.0 && self.node_kind(range.end.0)? == 3 {
+                let data = self.data(range.end.0)?;
+                text.push_str(&Self::utf16_slice(&data, 0, range.end.1));
+            }
+            Ok(text)
+        }
+
+        fn insert_into_range(&mut self, handle: u64, node: u64) -> Result<(), DomHostError> {
+            let range = self.range(handle)?;
+            let start = range.start;
+            self.validate_point(start)?;
+            if self.node_kind(start.0)? == 8 {
+                return Err(DomHostError::HierarchyRequest(
+                    "a comment cannot be a start container for insertNode".to_owned(),
+                ));
+            }
+            let start_is_text = self.node_kind(start.0)? == 3;
+            if start_is_text && self.parent_of(start.0)?.is_none() {
+                return Err(DomHostError::HierarchyRequest(
+                    "a detached text node has nowhere to insert".to_owned(),
+                ));
+            }
+            let initial_reference = if start_is_text {
+                Some(start.0)
+            } else {
+                self.child_list(start.0)?
+                    .get(usize::try_from(start.1).unwrap_or(usize::MAX))
+                    .copied()
+            };
+            let parent = match initial_reference {
+                Some(reference) => self.parent_of(reference)?.ok_or_else(|| {
+                    DomHostError::InvalidNodeType("the reference has no parent".to_owned())
+                })?,
+                None => start.0,
+            };
+            let reference = if start_is_text {
+                let created = self.split_text_at(start.0, start.1)?;
+                if created == node {
+                    self.next_sibling(node)?
+                } else {
+                    Some(created)
+                }
+            } else if initial_reference == Some(node) {
+                self.next_sibling(node)?
+            } else {
+                initial_reference
+            };
+            if self.parent_of(node)?.is_some() {
+                self.detach(node);
+            }
+            let added = if self.node_kind(node)? == 11 {
+                u32::try_from(self.child_list(node)?.len()).map_err(|_| Self::too_large())?
+            } else {
+                1
+            };
+            let offset = match reference {
+                Some(reference) => self.child_index(parent, reference)?,
+                None => {
+                    u32::try_from(self.child_list(parent)?.len()).map_err(|_| Self::too_large())?
+                }
+            };
+            self.insert_before(parent, node, reference)?;
+            let current = self.range(handle)?;
+            if current.start == current.end {
+                let end = (
+                    parent,
+                    offset.checked_add(added).ok_or_else(Self::too_large)?,
+                );
+                self.store_range(
+                    handle,
+                    TestRange {
+                        start: current.start,
+                        end,
+                    },
+                )?;
+            }
+            Ok(())
         }
     }
 
@@ -7632,6 +8474,300 @@ mod dom_tests {
             let mut out = String::new();
             self.serialize_nodes(&[handle], &mut out);
             Ok(out)
+        }
+
+        fn create_range(&mut self, document: u64) -> Result<u64, DomHostError> {
+            if self.node_kind(document)? != 9 {
+                return Err(DomHostError::TypeMismatch(
+                    "createRange needs a document".to_owned(),
+                ));
+            }
+            self.add_range(TestRange {
+                start: (document, 0),
+                end: (document, 0),
+            })
+        }
+
+        fn range_release(&mut self, range: u64) -> Result<(), DomHostError> {
+            self.release_range(range)
+        }
+
+        fn range_start_container(&mut self, range: u64) -> Result<u64, DomHostError> {
+            Ok(self.range(range)?.start.0)
+        }
+
+        fn range_start_offset(&mut self, range: u64) -> Result<u32, DomHostError> {
+            Ok(self.range(range)?.start.1)
+        }
+
+        fn range_end_container(&mut self, range: u64) -> Result<u64, DomHostError> {
+            Ok(self.range(range)?.end.0)
+        }
+
+        fn range_end_offset(&mut self, range: u64) -> Result<u32, DomHostError> {
+            Ok(self.range(range)?.end.1)
+        }
+
+        fn range_collapsed(&mut self, range: u64) -> Result<bool, DomHostError> {
+            let value = self.range(range)?;
+            Ok(value.start == value.end)
+        }
+
+        fn range_common_ancestor(&mut self, range: u64) -> Result<u64, DomHostError> {
+            let value = self.range(range)?;
+            self.common_ancestor(value.start, value.end)
+        }
+
+        fn range_set_start(
+            &mut self,
+            range: u64,
+            node: u64,
+            offset: u32,
+        ) -> Result<(), DomHostError> {
+            self.set_range_start(range, (node, offset))
+        }
+
+        fn range_set_end(
+            &mut self,
+            range: u64,
+            node: u64,
+            offset: u32,
+        ) -> Result<(), DomHostError> {
+            self.set_range_end(range, (node, offset))
+        }
+
+        fn range_set_start_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+            let point = self.sibling_point(node, 0)?;
+            self.set_range_start(range, point)
+        }
+
+        fn range_set_start_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+            let point = self.sibling_point(node, 1)?;
+            self.set_range_start(range, point)
+        }
+
+        fn range_set_end_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+            let point = self.sibling_point(node, 0)?;
+            self.set_range_end(range, point)
+        }
+
+        fn range_set_end_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+            let point = self.sibling_point(node, 1)?;
+            self.set_range_end(range, point)
+        }
+
+        fn range_collapse(&mut self, range: u64, to_start: bool) -> Result<(), DomHostError> {
+            let value = self.range(range)?;
+            let point = if to_start { value.start } else { value.end };
+            self.store_range(
+                range,
+                TestRange {
+                    start: point,
+                    end: point,
+                },
+            )
+        }
+
+        fn range_select_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+            let parent = self.parent_of(node)?.ok_or_else(|| {
+                DomHostError::InvalidNodeType("selected node has no parent".to_owned())
+            })?;
+            let index = self.child_index(parent, node)?;
+            let end = index.checked_add(1).ok_or_else(Self::too_large)?;
+            self.validate_point((parent, index))?;
+            self.store_range(
+                range,
+                TestRange {
+                    start: (parent, index),
+                    end: (parent, end),
+                },
+            )
+        }
+
+        fn range_select_node_contents(
+            &mut self,
+            range: u64,
+            node: u64,
+        ) -> Result<(), DomHostError> {
+            let length = self.node_len(node)?;
+            self.validate_point((node, 0))?;
+            self.store_range(
+                range,
+                TestRange {
+                    start: (node, 0),
+                    end: (node, length),
+                },
+            )
+        }
+
+        fn range_compare_point(
+            &mut self,
+            range: u64,
+            node: u64,
+            offset: u32,
+        ) -> Result<i8, DomHostError> {
+            use std::cmp::Ordering;
+            let value = self.range(range)?;
+            if self.tree_root(value.start.0)? != self.tree_root(node)? {
+                return Err(DomHostError::WrongDocument(
+                    "boundary points are in different trees".to_owned(),
+                ));
+            }
+            self.validate_point((node, offset))?;
+            let point = (node, offset);
+            let order = if self.point_order(point, value.start)? == Ordering::Less {
+                Ordering::Less
+            } else if self.point_order(point, value.end)? == Ordering::Greater {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            };
+            Ok(ordering_code(order))
+        }
+
+        fn range_compare_boundary_points(
+            &mut self,
+            range: u64,
+            how: u16,
+            source: u64,
+        ) -> Result<i8, DomHostError> {
+            let value = self.range(range)?;
+            let source = self.range(source)?;
+            if self.tree_root(value.start.0)? != self.tree_root(source.start.0)? {
+                return Err(DomHostError::WrongDocument(
+                    "boundary points are in different trees".to_owned(),
+                ));
+            }
+            let (left, right) = match how {
+                0 => (value.start, source.start),
+                1 => (value.end, source.start),
+                2 => (value.end, source.end),
+                3 => (value.start, source.end),
+                _ => {
+                    return Err(DomHostError::NotSupported(
+                        "the comparison method is not supported".to_owned(),
+                    ));
+                }
+            };
+            Ok(ordering_code(self.point_order(left, right)?))
+        }
+
+        fn range_clone_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
+            let value = self.range(range)?;
+            self.extract_range(value, true, None)
+        }
+
+        fn range_delete_contents(&mut self, range: u64) -> Result<(), DomHostError> {
+            let value = self.range(range)?;
+            self.extract_range(value, false, Some(range)).map(|_| ())
+        }
+
+        fn range_extract_contents(&mut self, range: u64) -> Result<u64, DomHostError> {
+            let value = self.range(range)?;
+            self.extract_range(value, false, Some(range))
+        }
+
+        fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
+            self.insert_into_range(range, node)
+        }
+
+        fn range_surround_contents(
+            &mut self,
+            range: u64,
+            new_parent: u64,
+        ) -> Result<(), DomHostError> {
+            let value = self.range(range)?;
+            for node in self.partially_contained(value)? {
+                if !self.is_char_data(node)? {
+                    return Err(DomHostError::InvalidState(
+                        "a partially contained element cannot be surrounded".to_owned(),
+                    ));
+                }
+            }
+            if matches!(self.node_kind(new_parent)?, 9..=11) {
+                return Err(DomHostError::InvalidNodeType(
+                    "the wrapper cannot be a document, doctype, or fragment".to_owned(),
+                ));
+            }
+            let fragment = self.extract_range(value, false, Some(range))?;
+            for child in self.child_list(new_parent)? {
+                self.detach(child);
+            }
+            self.insert_into_range(range, new_parent)?;
+            self.link(new_parent, fragment);
+            self.range_select_node(range, new_parent)
+        }
+
+        fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError> {
+            let value = self.range(range)?;
+            self.stringify_range(value)
+        }
+
+        fn range_is_point_in_range(
+            &mut self,
+            range: u64,
+            node: u64,
+            offset: u32,
+        ) -> Result<bool, DomHostError> {
+            use std::cmp::Ordering;
+            let value = self.range(range)?;
+            if self.tree_root(value.start.0)? != self.tree_root(node)? {
+                return Ok(false);
+            }
+            if self.node_kind(node)? == 10 {
+                return Err(DomHostError::InvalidNodeType(
+                    "a DocumentType is not a boundary container".to_owned(),
+                ));
+            }
+            if offset > self.node_len(node)? {
+                return Err(DomHostError::IndexSize(
+                    "offset is past the node's length".to_owned(),
+                ));
+            }
+            let point = (node, offset);
+            if self.point_order(point, value.start)? == Ordering::Less {
+                return Ok(false);
+            }
+            if self.point_order(point, value.end)? == Ordering::Greater {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+
+        fn range_intersects_node(&mut self, range: u64, node: u64) -> Result<bool, DomHostError> {
+            use std::cmp::Ordering;
+            let value = self.range(range)?;
+            if self.tree_root(value.start.0)? != self.tree_root(node)? {
+                return Ok(false);
+            }
+            let Some(parent) = self.parent_of(node)? else {
+                return Ok(true);
+            };
+            let index = self.child_index(parent, node)?;
+            let after = index.checked_add(1).ok_or_else(Self::too_large)?;
+            let before_end = self.point_order((parent, index), value.end)? == Ordering::Less;
+            let after_start = self.point_order((parent, after), value.start)? == Ordering::Greater;
+            Ok(before_end && after_start)
+        }
+
+        fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError> {
+            let value = self.range(range)?;
+            self.add_range(value)
+        }
+
+        fn range_detach(&mut self, range: u64) -> Result<(), DomHostError> {
+            // Spec: WHATWG DOM §5.6 — `detach` does nothing, so the handle stays
+            // live; the lookup only reports a stale receiver.
+            self.range(range).map(|_| ())
+        }
+    }
+
+    /// The spec's -1/0/1 comparison result (WHATWG DOM §5.6).
+    fn ordering_code(ordering: std::cmp::Ordering) -> i8 {
+        match ordering {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
         }
     }
 
@@ -9469,6 +10605,418 @@ mod dom_tests {
         ] {
             assert_eval(&mut realm, source, "true")?;
         }
+        Ok(())
+    }
+    #[test]
+    fn dom_range_interface_shape_and_construction() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        for source in [
+            "typeof Range === 'function'",
+            "typeof StaticRange === 'function'",
+            "Range.length === 0",
+            "StaticRange.length === 1",
+            "Range.prototype.constructor === Range",
+            "Reflect.ownKeys(Range.prototype).includes(Symbol.toStringTag)",
+            "Range.START_TO_START === 0 && Range.START_TO_END === 1 && \
+             Range.END_TO_END === 2 && Range.END_TO_START === 3",
+            "Range.prototype.START_TO_START === 0 && Range.prototype.START_TO_END === 1 && \
+             Range.prototype.END_TO_END === 2 && Range.prototype.END_TO_START === 3",
+            "typeof document.createRange === 'function'",
+            "Object.prototype.toString.call(new Range()) === '[object Range]'",
+            "Object.prototype.toString.call(document.createRange()) === '[object Range]'",
+            "document.createRange() instanceof Range",
+            "document.createRange() instanceof StaticRange === false",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        eval(
+            &mut realm,
+            "var fresh = new Range();
+             function throwsName(fn) {
+               try { fn(); return 'no throw'; } catch (e) { return e.name; }
+             }
+             var illegal = false;
+             try { Range(); } catch (error) { illegal = error instanceof TypeError; }",
+        )?;
+        for source in [
+            "illegal",
+            "fresh.startContainer === document",
+            "fresh.startOffset === 0",
+            "fresh.endContainer === document",
+            "fresh.endOffset === 0",
+            "fresh.collapsed === true",
+            "fresh.commonAncestorContainer === document",
+            "document.createRange() !== document.createRange()",
+            "document.createRange() !== document.createRange().cloneRange()",
+            "throwsName(function () { Range.prototype.startContainer.call({}); }) === 'TypeError'",
+            "throwsName(function () { Range.prototype.setStart.call(new StaticRange({ \
+                 startContainer: document, startOffset: 0, endContainer: document, endOffset: 0 \
+             }), document, 0); }) === 'TypeError'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_range_boundary_points_setters_and_collapse() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var host = document.createElement('div');
+             var text = document.createTextNode('abcdef');
+             host.appendChild(text);
+             document.body.appendChild(host);
+             var range = document.createRange();
+             range.setStart(text, 1);
+             var afterStart = [range.startContainer === text, range.startOffset,
+                               range.endContainer === text, range.endOffset, range.collapsed];
+             range.setEnd(text, 4);
+             var afterEnd = [range.startOffset, range.endOffset, range.collapsed, range.toString()];
+             // Reversing the end before the start collapses both to the new point.
+             range.setEnd(text, 0);
+             var reversed = [range.startOffset, range.endOffset, range.collapsed];
+             range.setStart(host, 0);
+             range.setEnd(host, 1);
+             var selected = [range.startContainer === host, range.startOffset, range.endOffset,
+                             range.collapsed, range.commonAncestorContainer === host, range.toString()];
+             range.collapse(true);
+             var collapsedStart = [range.startOffset, range.endOffset, range.collapsed];
+             range.collapse();
+             var collapsedDefault = [range.startOffset, range.endOffset, range.collapsed];",
+        )?;
+
+        assert_eval(&mut realm, "afterStart.join(',')", "true,1,true,1,true")?;
+        assert_eval(&mut realm, "afterEnd.join(',')", "1,4,false,bcd")?;
+        assert_eval(&mut realm, "reversed.join(',')", "0,0,true")?;
+        assert_eval(
+            &mut realm,
+            "selected.join(',')",
+            "true,0,1,false,true,abcdef",
+        )?;
+        assert_eval(&mut realm, "collapsedStart.join(',')", "0,0,true")?;
+        // `collapse()` defaults to `toStart = false`, the spec's default.
+        assert_eval(&mut realm, "collapsedDefault.join(',')", "0,0,true")?;
+
+        // out-of-range offsets and doctype containers
+        eval(
+            &mut realm,
+            "var doctype = document.implementation.createDocumentType('html', '', '');
+             function nameOf(fn) {
+               try { fn(); return 'no throw'; } catch (e) { return e.name; }
+             }
+             var beyond = nameOf(function () { range.setStart(text, 7); });
+             var negative = nameOf(function () { range.setStart(text, -1); });
+             var wrongKind = nameOf(function () { range.setStart(doctype, 0); });
+             // Web IDL wraps a negative offset to an unsigned long.
+             var wrapped = range.startOffset;",
+        )?;
+        assert_eval(&mut realm, "beyond", "IndexSizeError")?;
+        // `-1` wraps to 4294967295, which is still past the node's length.
+        assert_eval(&mut realm, "negative", "IndexSizeError")?;
+        assert_eval(&mut realm, "wrongKind", "InvalidNodeTypeError")?;
+        assert_eval(&mut realm, "wrapped", "0")?;
+
+        // before/after setters use the parent's child index.
+        eval(
+            &mut realm,
+            "var block = document.createElement('div');
+             var first = document.createTextNode('a');
+             var middle = document.createTextNode('b');
+             var last = document.createTextNode('c');
+             block.appendChild(first);
+             block.appendChild(middle);
+             block.appendChild(last);
+             document.body.appendChild(block);
+             var sibling = document.createRange();
+             sibling.setStartBefore(middle);
+             sibling.setEndAfter(middle);
+             var beforeAfter = [sibling.startOffset, sibling.endOffset, sibling.toString()];
+             sibling.setStartAfter(last);
+             var single = [sibling.startOffset, sibling.endOffset, sibling.collapsed];",
+        )?;
+        assert_eval(&mut realm, "beforeAfter.join(',')", "1,2,b")?;
+        assert_eval(&mut realm, "single.join(',')", "3,3,true")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_range_select_node_and_compare_modes() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var host = document.createElement('div');
+             var text = document.createTextNode('abcdef');
+             var span = document.createElement('span');
+             span.appendChild(document.createTextNode('hi'));
+             host.appendChild(text);
+             host.appendChild(span);
+             document.body.appendChild(host);
+
+             var range = document.createRange();
+             range.selectNode(span);
+             var selectedNode = [range.startContainer === host, range.startOffset,
+                                 range.endContainer === host, range.endOffset, range.toString()];
+             range.selectNodeContents(span);
+             var selectedContents = [range.startContainer === span, range.startOffset,
+                                     range.endOffset, range.toString()];
+             range.selectNodeContents(text);
+             var selectedText = [range.startOffset, range.endOffset, range.collapsed];
+
+             var left = document.createRange();
+             left.setStart(text, 1);
+             left.setEnd(text, 4);
+             var right = document.createRange();
+             right.setStart(text, 2);
+             right.setEnd(text, 5);
+             var points = [left.comparePoint(text, 0), left.comparePoint(text, 3),
+                           left.comparePoint(text, 6), left.comparePoint(host, 0),
+                           left.comparePoint(host, 2)];
+             var modes = [
+               left.compareBoundaryPoints(Range.START_TO_START, right),
+               left.compareBoundaryPoints(Range.START_TO_END, right),
+               left.compareBoundaryPoints(Range.END_TO_END, right),
+               left.compareBoundaryPoints(Range.END_TO_START, right),
+             ];
+             var invalid = false;
+             try { left.compareBoundaryPoints(9, right); }
+             catch (error) { invalid = error.name === 'NotSupportedError'; }
+             var wrongType = false;
+             try { left.compareBoundaryPoints(Range.START_TO_START, {}); }
+             catch (error) { wrongType = error instanceof TypeError; }",
+        )?;
+
+        assert_eval(&mut realm, "selectedNode.join(',')", "true,1,true,2,hi")?;
+        assert_eval(&mut realm, "selectedContents.join(',')", "true,0,1,hi")?;
+        assert_eval(&mut realm, "selectedText.join(',')", "0,6,false")?;
+        assert_eval(&mut realm, "points.join(',')", "-1,0,1,-1,1")?;
+        assert_eval(&mut realm, "modes.join(',')", "-1,1,-1,-1")?;
+        assert_eval(&mut realm, "invalid", "true")?;
+        assert_eval(&mut realm, "wrongType", "true")?;
+
+        // Ranges in different trees are WrongDocumentError for comparePoint and
+        // compareBoundaryPoints, and `false` for isPointInRange/intersectsNode.
+        eval(
+            &mut realm,
+            "var other = document.createDocumentFragment();
+             var stray = document.createTextNode('zz');
+             other.appendChild(stray);
+             var elsewhere = document.createRange();
+             elsewhere.selectNodeContents(stray);
+             function nameOf(fn) {
+               try { fn(); return 'no throw'; } catch (e) { return e.name; }
+             }
+             var pointError = nameOf(function () { left.comparePoint(stray, 0); });
+             var boundaryError = nameOf(function () {
+               left.compareBoundaryPoints(Range.START_TO_START, elsewhere);
+             });
+             var notInside = left.isPointInRange(stray, 0);
+             var noIntersection = left.intersectsNode(stray);",
+        )?;
+        assert_eval(&mut realm, "pointError", "WrongDocumentError")?;
+        assert_eval(&mut realm, "boundaryError", "WrongDocumentError")?;
+        assert_eval(&mut realm, "notInside", "false")?;
+        assert_eval(&mut realm, "noIntersection", "false")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_range_clone_extract_delete_and_fragments() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var block = document.createElement('div');
+             var first = document.createTextNode('ab');
+             var bold = document.createElement('b');
+             bold.appendChild(document.createTextNode('cd'));
+             var last = document.createTextNode('ef');
+             block.appendChild(first);
+             block.appendChild(bold);
+             block.appendChild(last);
+             document.body.appendChild(block);
+
+             var cloneRange = document.createRange();
+             cloneRange.setStart(first, 1);
+             cloneRange.setEnd(last, 1);
+             var clone = cloneRange.cloneContents();
+             var cloneShape = [clone.nodeType, clone.textContent, block.textContent,
+                               cloneRange.startOffset, cloneRange.endOffset];
+
+             // A fragment is a real host node: appendChild and selectors work.
+             var holder = document.createElement('section');
+             holder.appendChild(clone);
+             var holderShape = [holder.textContent, holder.querySelector('b').textContent,
+                                holder.childNodes.length];
+
+             var extractedRange = document.createRange();
+             extractedRange.setStart(first, 1);
+             extractedRange.setEnd(last, 1);
+             var extracted = extractedRange.extractContents();
+             var extractedShape = [extracted.textContent, block.textContent, block.childNodes.length,
+                                   extractedRange.collapsed, extractedRange.startContainer === block,
+                                   extractedRange.startOffset];
+
+             var deletedRange = document.createRange();
+             block.appendChild(bold);
+             deletedRange.setStartBefore(first);
+             deletedRange.setEnd(last, 1);
+             deletedRange.deleteContents();
+             var deletedShape = [deletedRange.collapsed, deletedRange.toString()];",
+        )?;
+
+        assert_eval(&mut realm, "cloneShape.join(',')", "11,bcde,abcdef,1,1")?;
+        assert_eval(&mut realm, "holderShape.join(',')", "bcde,cd,3")?;
+        assert_eval(
+            &mut realm,
+            "extractedShape.join(',')",
+            "bcde,af,2,true,true,1",
+        )?;
+        // After `deleteContents` the block keeps only the trimmed last text node.
+        assert_eval(&mut realm, "deletedShape.join(',')", "true,")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_range_insert_surround_and_stringify() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var paragraph = document.createElement('p');
+             var text = document.createTextNode('abcdef');
+             paragraph.appendChild(text);
+             document.body.appendChild(paragraph);
+
+             var range = document.createRange();
+             range.setStart(text, 3);
+             range.setEnd(text, 3);
+             var em = document.createElement('em');
+             em.textContent = 'X';
+             range.insertNode(em);
+             var inserted = [paragraph.childNodes.length,
+                             paragraph.childNodes[0].textContent,
+                             paragraph.childNodes[1] === em,
+                             paragraph.childNodes[2].textContent,
+                             range.collapsed, range.startOffset, range.endOffset,
+                             paragraph.textContent];
+
+             var wrapHost = document.createElement('div');
+             var wrapText = document.createTextNode('Hello world');
+             wrapHost.appendChild(wrapText);
+             document.body.appendChild(wrapHost);
+             var wrapRange = document.createRange();
+             wrapRange.setStart(wrapText, 0);
+             wrapRange.setEnd(wrapText, 5);
+             var wrapper = document.createElement('b');
+             wrapRange.surroundContents(wrapper);
+             var surrounded = [wrapHost.textContent, wrapHost.querySelector('b').textContent,
+                               wrapRange.startContainer === wrapHost, wrapRange.startOffset,
+                               wrapRange.endOffset, wrapRange.toString()];
+
+             var whole = document.createRange();
+             whole.selectNodeContents(wrapHost);
+             var textified = [whole.toString(), whole.collapsed, whole.commonAncestorContainer === wrapHost];",
+        )?;
+
+        assert_eval(
+            &mut realm,
+            "inserted.join(',')",
+            "3,abc,true,def,false,3,2,abcXdef",
+        )?;
+        assert_eval(
+            &mut realm,
+            "surrounded.join(',')",
+            "Hello world,Hello,true,1,2,Hello",
+        )?;
+        assert_eval(&mut realm, "textified.join(',')", "Hello world,false,true")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_static_range_constructor_validation() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var text = document.createTextNode('abcdef');
+             var stat = new StaticRange({ startContainer: text, startOffset: 1,
+                                          endContainer: text, endOffset: 4 });
+             var shape = [stat.startContainer === text, stat.startOffset,
+                          stat.endContainer === text, stat.endOffset, stat.collapsed,
+                          stat instanceof StaticRange, stat instanceof Range];
+             // §5.5 keeps the values as written: no normalization, no offset check.
+             var inverted = new StaticRange({ startContainer: text, startOffset: 4,
+                                              endContainer: text, endOffset: 1 });
+             var beyondLength = new StaticRange({ startContainer: text, startOffset: 0,
+                                                  endContainer: text, endOffset: 99 });
+             var positional = new StaticRange(text, 2, text, 3);
+             function nameOf(fn) {
+               try { fn(); return 'no throw'; } catch (e) { return e.name; }
+             }
+             var missingArgument = nameOf(function () { new StaticRange(); });
+             var missingMember = nameOf(function () {
+               new StaticRange({ startContainer: text, startOffset: 0, endContainer: text });
+             });
+             var nullContainer = nameOf(function () {
+               new StaticRange({ startContainer: null, startOffset: 0,
+                                 endContainer: text, endOffset: 0 });
+             });
+             var doctype = document.implementation.createDocumentType('html', '', '');
+             var doctypeContainer = nameOf(function () {
+               new StaticRange({ startContainer: doctype, startOffset: 0,
+                                 endContainer: doctype, endOffset: 0 });
+             });
+             var illegalCall = nameOf(function () { StaticRange(); });",
+        )?;
+
+        assert_eval(
+            &mut realm,
+            "shape.join(',')",
+            "true,1,true,4,false,true,false",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[inverted.startOffset, inverted.endOffset, inverted.collapsed].join(',')",
+            "4,1,false",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[beyondLength.startOffset, beyondLength.endOffset].join(',')",
+            "0,99",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[positional.startOffset, positional.endOffset].join(',')",
+            "2,3",
+        )?;
+        assert_eval(&mut realm, "missingArgument", "TypeError")?;
+        assert_eval(&mut realm, "missingMember", "TypeError")?;
+        assert_eval(&mut realm, "nullContainer", "TypeError")?;
+        assert_eval(&mut realm, "doctypeContainer", "InvalidNodeTypeError")?;
+        assert_eval(&mut realm, "illegalCall", "TypeError")?;
         Ok(())
     }
 }

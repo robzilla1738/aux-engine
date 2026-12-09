@@ -590,6 +590,76 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `Document.createRange()`, WHATWG DOM §5.6.
+pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
+/// `new Range()`, WHATWG DOM §5.6.
+pub(crate) const N_DOM_RANGE_CTOR: u32 = 1034;
+/// `new StaticRange(init)`, WHATWG DOM §5.5.
+pub(crate) const N_DOM_STATIC_RANGE_CTOR: u32 = 1035;
+/// `Range.startContainer`.
+pub(crate) const N_DOM_RANGE_START_CONTAINER: u32 = 1036;
+/// `Range.startOffset`.
+pub(crate) const N_DOM_RANGE_START_OFFSET: u32 = 1037;
+/// `Range.endContainer`.
+pub(crate) const N_DOM_RANGE_END_CONTAINER: u32 = 1038;
+/// `Range.endOffset`.
+pub(crate) const N_DOM_RANGE_END_OFFSET: u32 = 1039;
+/// `Range.collapsed`.
+pub(crate) const N_DOM_RANGE_COLLAPSED: u32 = 1040;
+/// `Range.commonAncestorContainer`.
+pub(crate) const N_DOM_RANGE_COMMON_ANCESTOR: u32 = 1041;
+/// `Range.setStart(node, offset)`.
+pub(crate) const N_DOM_RANGE_SET_START: u32 = 1042;
+/// `Range.setEnd(node, offset)`.
+pub(crate) const N_DOM_RANGE_SET_END: u32 = 1043;
+/// `Range.setStartBefore(node)`.
+pub(crate) const N_DOM_RANGE_SET_START_BEFORE: u32 = 1044;
+/// `Range.setStartAfter(node)`.
+pub(crate) const N_DOM_RANGE_SET_START_AFTER: u32 = 1045;
+/// `Range.setEndBefore(node)`.
+pub(crate) const N_DOM_RANGE_SET_END_BEFORE: u32 = 1046;
+/// `Range.setEndAfter(node)`.
+pub(crate) const N_DOM_RANGE_SET_END_AFTER: u32 = 1047;
+/// `Range.collapse(toStart)`.
+pub(crate) const N_DOM_RANGE_COLLAPSE: u32 = 1048;
+/// `Range.selectNode(node)`.
+pub(crate) const N_DOM_RANGE_SELECT_NODE: u32 = 1049;
+/// `Range.selectNodeContents(node)`.
+pub(crate) const N_DOM_RANGE_SELECT_NODE_CONTENTS: u32 = 1050;
+/// `Range.comparePoint(node, offset)`.
+pub(crate) const N_DOM_RANGE_COMPARE_POINT: u32 = 1051;
+/// `Range.compareBoundaryPoints(how, sourceRange)`.
+pub(crate) const N_DOM_RANGE_COMPARE_BOUNDARY_POINTS: u32 = 1052;
+/// `Range.cloneContents()`.
+pub(crate) const N_DOM_RANGE_CLONE_CONTENTS: u32 = 1053;
+/// `Range.deleteContents()`.
+pub(crate) const N_DOM_RANGE_DELETE_CONTENTS: u32 = 1054;
+/// `Range.extractContents()`.
+pub(crate) const N_DOM_RANGE_EXTRACT_CONTENTS: u32 = 1055;
+/// `Range.insertNode(node)`.
+pub(crate) const N_DOM_RANGE_INSERT_NODE: u32 = 1056;
+/// `Range.surroundContents(newParent)`.
+pub(crate) const N_DOM_RANGE_SURROUND_CONTENTS: u32 = 1057;
+/// `Range.toString()` (the stringifier).
+pub(crate) const N_DOM_RANGE_TO_STRING: u32 = 1058;
+/// `Range.cloneRange()`.
+pub(crate) const N_DOM_RANGE_CLONE_RANGE: u32 = 1059;
+/// `Range.detach()`.
+pub(crate) const N_DOM_RANGE_DETACH: u32 = 1060;
+/// `Range.isPointInRange(node, offset)`.
+pub(crate) const N_DOM_RANGE_IS_POINT_IN_RANGE: u32 = 1061;
+/// `Range.intersectsNode(node)`.
+pub(crate) const N_DOM_RANGE_INTERSECTS_NODE: u32 = 1062;
+/// `StaticRange.startContainer`.
+pub(crate) const N_DOM_STATIC_RANGE_START_CONTAINER: u32 = 1063;
+/// `StaticRange.startOffset`.
+pub(crate) const N_DOM_STATIC_RANGE_START_OFFSET: u32 = 1064;
+/// `StaticRange.endContainer`.
+pub(crate) const N_DOM_STATIC_RANGE_END_CONTAINER: u32 = 1065;
+/// `StaticRange.endOffset`.
+pub(crate) const N_DOM_STATIC_RANGE_END_OFFSET: u32 = 1066;
+/// `StaticRange.collapsed`.
+pub(crate) const N_DOM_STATIC_RANGE_COLLAPSED: u32 = 1067;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -739,6 +809,12 @@ pub(crate) const DOM_TOKEN_LIST_CACHE_ROOT: &str = "web.dom.tokenList.cache";
 pub(crate) const DOM_IMPLEMENTATION_PROTO_ROOT: &str = "web.dom.implementation.proto";
 /// Hidden root of the realm document's single `DOMImplementation` object.
 pub(crate) const DOM_IMPLEMENTATION_ROOT: &str = "web.dom.implementation";
+/// `Range.prototype` (WHATWG DOM §5.6).
+pub(crate) const DOM_RANGE_PROTO_ROOT: &str = "web.dom.range.proto";
+/// Per-live-range wrapper cache, keyed by the packed range handle.
+pub(crate) const DOM_RANGE_CACHE_ROOT: &str = "web.dom.range.cache";
+/// `StaticRange.prototype` (WHATWG DOM §5.7).
+pub(crate) const DOM_STATIC_RANGE_PROTO_ROOT: &str = "web.dom.staticRange.proto";
 /// Hidden root of the `Event.prototype` object.
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
@@ -4761,6 +4837,43 @@ pub(crate) fn call<'gc>(
         N_DOM_IMPL_CREATE_HTML_DOCUMENT => {
             vm.dom_implementation_multi_document(this, "createHTMLDocument", 0, args.len())
         }
+        N_DOM_CREATE_RANGE => vm.dom_create_range(this),
+        N_DOM_RANGE_CTOR => vm.dom_range_constructor(new_target, construct, "Range"),
+        N_DOM_STATIC_RANGE_CTOR => vm.dom_static_range_constructor(args, new_target, construct),
+        N_DOM_RANGE_START_CONTAINER => vm.dom_range_start_container(this),
+        N_DOM_RANGE_START_OFFSET => vm.dom_range_start_offset(this),
+        N_DOM_RANGE_END_CONTAINER => vm.dom_range_end_container(this),
+        N_DOM_RANGE_END_OFFSET => vm.dom_range_end_offset(this),
+        N_DOM_RANGE_COLLAPSED => vm.dom_range_collapsed(this),
+        N_DOM_RANGE_COMMON_ANCESTOR => vm.dom_range_common_ancestor(this),
+        N_DOM_RANGE_SET_START => vm.dom_range_set_start(this, arg(0), arg(1)),
+        N_DOM_RANGE_SET_END => vm.dom_range_set_end(this, arg(0), arg(1)),
+        N_DOM_RANGE_SET_START_BEFORE => vm.dom_range_set_start_before(this, arg(0)),
+        N_DOM_RANGE_SET_START_AFTER => vm.dom_range_set_start_after(this, arg(0)),
+        N_DOM_RANGE_SET_END_BEFORE => vm.dom_range_set_end_before(this, arg(0)),
+        N_DOM_RANGE_SET_END_AFTER => vm.dom_range_set_end_after(this, arg(0)),
+        N_DOM_RANGE_COLLAPSE => vm.dom_range_collapse(this, arg(0)),
+        N_DOM_RANGE_SELECT_NODE => vm.dom_range_select_node(this, arg(0)),
+        N_DOM_RANGE_SELECT_NODE_CONTENTS => vm.dom_range_select_node_contents(this, arg(0)),
+        N_DOM_RANGE_COMPARE_POINT => vm.dom_range_compare_point(this, arg(0), arg(1)),
+        N_DOM_RANGE_COMPARE_BOUNDARY_POINTS => {
+            vm.dom_range_compare_boundary_points(this, arg(0), arg(1))
+        }
+        N_DOM_RANGE_CLONE_CONTENTS => vm.dom_range_clone_contents(this),
+        N_DOM_RANGE_DELETE_CONTENTS => vm.dom_range_delete_contents(this),
+        N_DOM_RANGE_EXTRACT_CONTENTS => vm.dom_range_extract_contents(this),
+        N_DOM_RANGE_INSERT_NODE => vm.dom_range_insert_node(this, arg(0)),
+        N_DOM_RANGE_SURROUND_CONTENTS => vm.dom_range_surround_contents(this, arg(0)),
+        N_DOM_RANGE_TO_STRING => vm.dom_range_to_string(this),
+        N_DOM_RANGE_CLONE_RANGE => vm.dom_range_clone_range(this),
+        N_DOM_RANGE_DETACH => vm.dom_range_detach(this),
+        N_DOM_RANGE_IS_POINT_IN_RANGE => vm.dom_range_is_point_in_range(this, arg(0), arg(1)),
+        N_DOM_RANGE_INTERSECTS_NODE => vm.dom_range_intersects_node(this, arg(0)),
+        N_DOM_STATIC_RANGE_START_CONTAINER => vm.dom_static_range_start_container(this),
+        N_DOM_STATIC_RANGE_START_OFFSET => vm.dom_static_range_start_offset(this),
+        N_DOM_STATIC_RANGE_END_CONTAINER => vm.dom_static_range_end_container(this),
+        N_DOM_STATIC_RANGE_END_OFFSET => vm.dom_static_range_end_offset(this),
+        N_DOM_STATIC_RANGE_COLLAPSED => vm.dom_static_range_collapsed(this),
         N_DOM_HAS_ATTRIBUTES => vm.dom_has_attributes(this),
         N_DOM_INSERT_ADJACENT_ELEMENT => vm.dom_insert_adjacent_element(this, arg(0), arg(1)),
         N_DOM_INSERT_ADJACENT_TEXT => vm.dom_insert_adjacent_text(this, arg(0), arg(1)),
@@ -11560,6 +11673,9 @@ pub(crate) struct InstalledDom {
     pub token_list_cache: Root<JsCell>,
     pub implementation_proto: Root<JsCell>,
     pub implementation: Root<JsCell>,
+    pub range_proto: Root<JsCell>,
+    pub range_cache: Root<JsCell>,
+    pub static_range_proto: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
@@ -12102,6 +12218,12 @@ pub(crate) fn install_dom(
                 id: N_DOM_CREATE_DOCUMENT_TYPE,
                 length: 3,
             },
+            // WHATWG DOM §5.6: `Document.createRange()`.
+            Method {
+                name: "createRange",
+                id: N_DOM_CREATE_RANGE,
+                length: 0,
+            },
             Method {
                 name: "getElementById",
                 id: N_DOM_GET_BY_ID,
@@ -12500,6 +12622,184 @@ pub(crate) fn install_dom(
         cell
     })?;
 
+    // `Range` (WHATWG DOM §5.6). Every live range is created by the host; the
+    // wrapper prototype carries the boundary-point accessors, the §5.6 mutation
+    // members, the stringifier, and the four `compareBoundaryPoints` constants
+    // (Web IDL §3.7.1: constants live on both the interface object and its
+    // prototype). The wrapper cache keeps one JavaScript identity per handle.
+    let range_proto = ordinary(scope)?;
+    set_proto(scope, range_proto, object_proto)?;
+    let range_ctor = def_constructible_interface(
+        scope,
+        "Range",
+        0,
+        N_DOM_RANGE_CTOR,
+        range_proto,
+        function_proto,
+        None,
+    )?;
+    for (name, value) in [
+        ("START_TO_START", 0.0),
+        ("START_TO_END", 1.0),
+        ("END_TO_END", 2.0),
+        ("END_TO_START", 3.0),
+    ] {
+        let bits = value::float_bits(value);
+        def_num(scope, range_ctor, name, bits, false, false, false)?;
+        def_num(scope, range_proto, name, bits, false, false, false)?;
+    }
+    install(
+        scope,
+        range_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "setStart",
+                id: N_DOM_RANGE_SET_START,
+                length: 2,
+            },
+            Method {
+                name: "setEnd",
+                id: N_DOM_RANGE_SET_END,
+                length: 2,
+            },
+            Method {
+                name: "setStartBefore",
+                id: N_DOM_RANGE_SET_START_BEFORE,
+                length: 1,
+            },
+            Method {
+                name: "setStartAfter",
+                id: N_DOM_RANGE_SET_START_AFTER,
+                length: 1,
+            },
+            Method {
+                name: "setEndBefore",
+                id: N_DOM_RANGE_SET_END_BEFORE,
+                length: 1,
+            },
+            Method {
+                name: "setEndAfter",
+                id: N_DOM_RANGE_SET_END_AFTER,
+                length: 1,
+            },
+            Method {
+                name: "collapse",
+                id: N_DOM_RANGE_COLLAPSE,
+                length: 0,
+            },
+            Method {
+                name: "selectNode",
+                id: N_DOM_RANGE_SELECT_NODE,
+                length: 1,
+            },
+            Method {
+                name: "selectNodeContents",
+                id: N_DOM_RANGE_SELECT_NODE_CONTENTS,
+                length: 1,
+            },
+            Method {
+                name: "comparePoint",
+                id: N_DOM_RANGE_COMPARE_POINT,
+                length: 2,
+            },
+            Method {
+                name: "compareBoundaryPoints",
+                id: N_DOM_RANGE_COMPARE_BOUNDARY_POINTS,
+                length: 2,
+            },
+            Method {
+                name: "cloneContents",
+                id: N_DOM_RANGE_CLONE_CONTENTS,
+                length: 0,
+            },
+            Method {
+                name: "deleteContents",
+                id: N_DOM_RANGE_DELETE_CONTENTS,
+                length: 0,
+            },
+            Method {
+                name: "extractContents",
+                id: N_DOM_RANGE_EXTRACT_CONTENTS,
+                length: 0,
+            },
+            Method {
+                name: "insertNode",
+                id: N_DOM_RANGE_INSERT_NODE,
+                length: 1,
+            },
+            Method {
+                name: "surroundContents",
+                id: N_DOM_RANGE_SURROUND_CONTENTS,
+                length: 1,
+            },
+            Method {
+                name: "cloneRange",
+                id: N_DOM_RANGE_CLONE_RANGE,
+                length: 0,
+            },
+            Method {
+                name: "detach",
+                id: N_DOM_RANGE_DETACH,
+                length: 0,
+            },
+            Method {
+                name: "isPointInRange",
+                id: N_DOM_RANGE_IS_POINT_IN_RANGE,
+                length: 2,
+            },
+            Method {
+                name: "intersectsNode",
+                id: N_DOM_RANGE_INTERSECTS_NODE,
+                length: 1,
+            },
+            // §5.6 `stringifier` is `toString` over the selected string.
+            Method {
+                name: "toString",
+                id: N_DOM_RANGE_TO_STRING,
+                length: 0,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("startContainer", N_DOM_RANGE_START_CONTAINER),
+        ("startOffset", N_DOM_RANGE_START_OFFSET),
+        ("endContainer", N_DOM_RANGE_END_CONTAINER),
+        ("endOffset", N_DOM_RANGE_END_OFFSET),
+        ("collapsed", N_DOM_RANGE_COLLAPSED),
+        ("commonAncestorContainer", N_DOM_RANGE_COMMON_ANCESTOR),
+    ] {
+        def_accessor(scope, range_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, range_proto, string_proto, "Range")?;
+    let range_cache = ordinary(scope)?;
+
+    // `StaticRange` (WHATWG DOM §5.5 and §5.7): a fixed boundary-point pair that
+    // never joins the live registry. Only its five getters are installed.
+    let static_range_proto = ordinary(scope)?;
+    set_proto(scope, static_range_proto, object_proto)?;
+    for (key, id) in [
+        ("startContainer", N_DOM_STATIC_RANGE_START_CONTAINER),
+        ("startOffset", N_DOM_STATIC_RANGE_START_OFFSET),
+        ("endContainer", N_DOM_STATIC_RANGE_END_CONTAINER),
+        ("endOffset", N_DOM_STATIC_RANGE_END_OFFSET),
+        ("collapsed", N_DOM_STATIC_RANGE_COLLAPSED),
+    ] {
+        def_accessor(scope, static_range_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, static_range_proto, string_proto, "StaticRange")?;
+    let static_range_ctor = def_constructible_interface(
+        scope,
+        "StaticRange",
+        1,
+        N_DOM_STATIC_RANGE_CTOR,
+        static_range_proto,
+        function_proto,
+        None,
+    )?;
+
     // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) are static,
     // host-snapshotted collections. The prototype carries `length` and `item`;
     // indexed reads are own non-writable properties on each instance, which is
@@ -12832,6 +13132,8 @@ pub(crate) fn install_dom(
         ("DocumentType", doctype_ctor),
         ("DOMTokenList", token_list_ctor),
         ("DOMImplementation", implementation_ctor),
+        ("Range", range_ctor),
+        ("StaticRange", static_range_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
     ] {
@@ -12856,6 +13158,9 @@ pub(crate) fn install_dom(
         token_list_cache: scope.root(token_list_cache)?,
         implementation_proto: scope.root(implementation_proto)?,
         implementation: scope.root(implementation)?,
+        range_proto: scope.root(range_proto)?,
+        range_cache: scope.root(range_cache)?,
+        static_range_proto: scope.root(static_range_proto)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         event_proto: scope.root(event_proto)?,

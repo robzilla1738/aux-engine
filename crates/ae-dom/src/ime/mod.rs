@@ -251,6 +251,7 @@ fn unit_error(error: &DomError) -> ImeError {
     match error {
         DomError::IndexSize
         | DomError::InvalidNode
+        | DomError::InvalidNodeType
         | DomError::TypeMismatch
         | DomError::InvalidCharacter
         | DomError::Namespace

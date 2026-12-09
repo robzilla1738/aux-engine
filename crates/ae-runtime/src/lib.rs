@@ -519,6 +519,46 @@ mod tests {
     }
 
     #[test]
+    fn a_released_live_range_reports_not_found_to_script() -> TestResult {
+        use ae_dom::LiveRangeId;
+
+        let mut window = super::WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "var staleRange = document.createRange();
+             staleRange.setStart(document, 0);",
+        )?;
+        let document = window
+            .dom
+            .clone()
+            .ok_or_else(|| std::io::Error::other("window has no document"))?;
+
+        // The wrapper reaches the host while the range is live.
+        assert_eq!(
+            window.eval("staleRange.startContainer === document")?.value,
+            "true"
+        );
+
+        // The first live range of a fresh document is registry slot 0 at
+        // generation 1, and `LiveRangeId::packed` is `(generation << 32) | index`.
+        let first = LiveRangeId::unpacked(1_u64 << 32);
+        document.borrow_mut().release_range(first)?;
+        assert!(document.borrow().range(first).is_err());
+
+        for call in [
+            "var ignored = staleRange.startContainer; return 'no throw';",
+            "staleRange.cloneRange(); return 'no throw';",
+            "staleRange.detach(); return 'no throw';",
+        ] {
+            let script = format!(
+                "(function () {{ try {{ {call} }} catch (error) {{ return error.name; }} }})()"
+            );
+            assert_eq!(window.eval(&script)?.value, "NotFoundError", "{call}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn microtasks_run_before_the_next_task() -> Result<(), RuntimeError> {
         let mut event_loop = EventLoop::new()?;
         event_loop.queue_task(

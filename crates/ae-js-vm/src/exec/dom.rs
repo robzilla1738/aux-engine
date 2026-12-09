@@ -192,7 +192,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// A `Node` argument, with the Web IDL typed-argument message.
-    fn dom_node_argument(&mut self, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_node_argument(&mut self, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = value.cell else {
             return Err(self.type_error("parameter is not of type 'Node'"));
         };
@@ -264,7 +264,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The receiver's handle, requiring the document node brand.
-    fn dom_document_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_document_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_DOCUMENT {
             return Err(self.type_error("Illegal invocation"));
@@ -1566,7 +1566,7 @@ impl<'gc> Interp<'gc> {
     /// `CharacterData` offsets and counts are `unsigned long`, so a negative
     /// input wraps modulo 2^32 rather than clamping: `substringData(0, -1)`
     /// counts 4,294,967,295 units and therefore runs to the end of the data.
-    fn dom_unsigned_long(&mut self, value: Val<'gc>) -> Result<u32, Fail<'gc>> {
+    pub(crate) fn dom_unsigned_long(&mut self, value: Val<'gc>) -> Result<u32, Fail<'gc>> {
         let number = self.to_number(value)?;
         if !number.is_finite() {
             return Ok(0);
@@ -2459,6 +2459,10 @@ impl<'gc> Interp<'gc> {
             DomHostError::Namespace(message) => ("NamespaceError", message),
             DomHostError::NotSupported(message) => ("NotSupportedError", message),
             DomHostError::Syntax(message) => ("SyntaxError", message),
+            DomHostError::InvalidNodeType(message) => ("InvalidNodeTypeError", message),
+            DomHostError::IndexSize(message) => ("IndexSizeError", message),
+            DomHostError::WrongDocument(message) => ("WrongDocumentError", message),
+            DomHostError::InvalidState(message) => ("InvalidStateError", message),
             DomHostError::Host(message) => ("UnknownError", message),
         };
         self.dom_exception(name, &message)

@@ -26,12 +26,19 @@
 //! §5.1.1 (upright typesetting uses vertical metrics, sideways typesetting uses
 //! horizontal metrics), §5.1.2 and UAX #50 (per-character orientation), and
 //! §4.2 (central and alphabetic baselines).
+//!
+//! A multi-scalar emoji sequence (ZWJ sequence, flag, modifier, keycap, tag, or
+//! variation sequence) is one grapheme, so it is one [`Cluster`] and one
+//! fallback decision (UTS #51; UAX #29 GB9/GB11/GB12/GB13). Default-ignorable
+//! scalars inside the cluster are invisible: they never decide font coverage
+//! and their missing-glyph sentinels are dropped, so a variation selector the
+//! face does not map does not turn a rendered base into a missing cluster.
 
 use std::str::FromStr;
 
 use harfrust::{
-    Buffer, ClusterLevel, Direction, Feature, Language, Script, ShapeOptions, ShaperFont, Tag,
-    shape,
+    Buffer, BufferFlags, ClusterLevel, Direction, Feature, Language, Script, ShapeOptions,
+    ShaperFont, Tag, shape,
 };
 use icu_properties::props::{
     DefaultIgnorableCodePoint, EnumeratedProperty, GeneralCategory, NamedEnumeratedProperty,
@@ -43,7 +50,7 @@ use skrifa::GlyphId;
 use crate::bidi::{BidiParams, resolved_levels};
 use crate::error::TextError;
 use crate::face::{Face, FontQuery, FontSet, Variation};
-use crate::linebreak::{grapheme_boundaries, is_mandatory_break, line_break_opportunities};
+use crate::linebreak::{grapheme_clusters, is_mandatory_break, line_break_opportunities};
 
 const MISSING_GLYPH: u32 = u32::MAX;
 
@@ -210,6 +217,10 @@ pub struct Cluster {
     /// This grapheme was absorbed into a ligature glyph in an earlier cluster.
     /// Such a cluster has no glyphs and no advance of its own.
     pub ligature_continuation: bool,
+    /// The cluster is a multi-scalar emoji sequence: an emoji ZWJ sequence,
+    /// regional-indicator flag, emoji modifier sequence, keycap, tag sequence,
+    /// or variation sequence (UTS #51; UAX #29 GB9/GB11/GB12/GB13).
+    pub emoji_sequence: bool,
     /// Script of the shaping run that produced this cluster.
     pub script: Option<ScriptTag>,
 }
@@ -492,25 +503,22 @@ pub fn shape_text_with(
         let chars_before = char_starts.partition_point(|start| *start < byte);
         levels.get(chars_before).copied().unwrap_or(0)
     };
-    let boundaries = grapheme_boundaries(text);
+    let boundaries = grapheme_clusters(text);
     let opportunities = line_break_opportunities(text);
     let mut pieces = Vec::new();
-    for pair in boundaries.windows(2) {
-        let start = pair[0];
-        let end = pair[1];
-        let slice = &text[start..end];
-        let (face_index, missing) = fonts
-            .face_for_cluster(query, slice)
-            .ok_or(TextError::Shape("font set is empty".to_owned()))?;
-        let level = level_of(start);
+    for cluster in &boundaries {
+        let slice = &text[cluster.start..cluster.end];
+        let (face_index, missing) = face_for_grapheme(fonts, query, slice)?;
+        let level = level_of(cluster.start);
         let script = script_for(slice, pieces.last().and_then(|piece: &Piece| piece.script));
         pieces.push(Piece {
-            start,
-            end,
+            start: cluster.start,
+            end: cluster.end,
             level,
             face_index,
             script,
             missing_face: missing,
+            emoji_sequence: cluster.is_emoji_sequence(),
         });
     }
     let harf_features = features.harf();
@@ -544,6 +552,61 @@ struct Piece {
     face_index: usize,
     script: Option<Script>,
     missing_face: bool,
+    emoji_sequence: bool,
+}
+
+/// Paragraph state that a shaping run inherits from its direction and script.
+#[derive(Debug, Clone, Copy)]
+struct RunStyle {
+    level: u8,
+    script: Option<Script>,
+    preserve_ignorables: bool,
+}
+
+/// Fallback face for one grapheme cluster.
+///
+/// A variation selector or other default-ignorable scalar draws nothing on its
+/// own. A face that covers the visible base therefore owns the cluster even
+/// when it has no variation-sequence table entry, so the cluster is probed
+/// again without those scalars before an unrelated face is chosen. The
+/// original slice is still what gets shaped, so a face with the variation
+/// entry keeps using it.
+fn face_for_grapheme(
+    fonts: &FontSet,
+    query: &FontQuery,
+    slice: &str,
+) -> Result<(usize, bool), TextError> {
+    let (face_index, missing) = fonts
+        .face_for_cluster(query, slice)
+        .ok_or_else(|| TextError::Shape("font set is empty".to_owned()))?;
+    if !missing {
+        return Ok((face_index, false));
+    }
+    let Some(probe) = ignorable_stripped(slice) else {
+        return Ok((face_index, true));
+    };
+    let (probe_face, probe_missing) = fonts
+        .face_for_cluster(query, &probe)
+        .ok_or_else(|| TextError::Shape("font set is empty".to_owned()))?;
+    if probe_missing {
+        Ok((face_index, true))
+    } else {
+        Ok((probe_face, false))
+    }
+}
+
+/// `slice` without its default-ignorable scalars, or `None` when it has none.
+fn ignorable_stripped(slice: &str) -> Option<String> {
+    let mut stripped = String::with_capacity(slice.len());
+    let mut dropped = false;
+    for ch in slice.chars() {
+        if is_ignorable_char(ch) {
+            dropped = true;
+        } else {
+            stripped.push(ch);
+        }
+    }
+    dropped.then_some(stripped)
 }
 
 /// One face at one design-axis location: the instance shaping and metrics read.
@@ -588,12 +651,21 @@ fn shape_piece_run(
         face,
         variations: &variations,
     };
+    // A default ignorable inside an emoji sequence must reach `GSUB`: a ZWJ is
+    // a ligature component of an emoji ZWJ sequence and a VS16 selects an
+    // emoji presentation variant (UTS #51 §1.4.4, §2.4). `HarfRust` otherwise
+    // hides default ignorables before matching, which turns the ZWJ into a
+    // space glyph and prevents the sequence from ligating.
+    let preserve_ignorables = pieces.iter().any(|piece| piece.emoji_sequence);
     let glyphs = shape_font_run(
         run_text,
         instance,
         query,
-        first.level,
-        first.script,
+        RunStyle {
+            level: first.level,
+            script: first.script,
+            preserve_ignorables,
+        },
         first.start,
         features,
     )?;
@@ -636,6 +708,7 @@ fn shape_piece_run(
             is_newline: newline,
             ligature_start: false,
             ligature_continuation: continuation,
+            emoji_sequence: piece.emoji_sequence,
             script,
         });
     }
@@ -680,8 +753,7 @@ fn shape_font_run(
     text: &str,
     instance: Instance<'_>,
     query: &FontQuery,
-    level: u8,
-    script: Option<Script>,
+    style: RunStyle,
     byte_offset: usize,
     features: &[Feature],
 ) -> Result<Vec<ShapedGlyph>, TextError> {
@@ -694,12 +766,15 @@ fn shape_font_run(
     shaper.set_scale(i32::from(font.units_per_em()));
     let mut buffer = Buffer::new();
     buffer.push_str(text);
-    buffer.set_direction(if level.is_multiple_of(2) {
+    if style.preserve_ignorables {
+        buffer.set_flags(BufferFlags::PRESERVE_DEFAULT_IGNORABLES);
+    }
+    buffer.set_direction(if style.level.is_multiple_of(2) {
         Direction::LeftToRight
     } else {
         Direction::RightToLeft
     });
-    buffer.set_script(script);
+    buffer.set_script(style.script);
     if let Some(lang) = query
         .lang
         .as_deref()
@@ -724,12 +799,17 @@ fn shape_font_run(
     for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let missing = info.glyph_id == MISSING_GLYPH;
         let char_index = usize::try_from(info.cluster).unwrap_or(0);
-        let mark = text
-            .get(char_index..)
-            .and_then(|rest| rest.chars().next())
-            .is_some_and(is_combining_mark);
+        let scalar = text.get(char_index..).and_then(|rest| rest.chars().next());
+        // A variation selector, ZWJ, or other default-ignorable scalar has no
+        // visible glyph. Its not-found sentinel is dropped rather than reported
+        // as a missing cluster, and it never takes the `.notdef` advance.
+        let ignorable = scalar.is_some_and(is_ignorable_char);
+        if missing && ignorable {
+            continue;
+        }
+        let mark = scalar.is_some_and(is_combining_mark);
         let mut units = f64::from(pos.x_advance);
-        if missing && !mark && units.abs() <= f64::EPSILON {
+        if missing && !mark && !ignorable && units.abs() <= f64::EPSILON {
             units = notdef;
         }
         let cluster = char_index.saturating_add(byte_offset);
@@ -788,8 +868,13 @@ fn is_combining_mark(ch: char) -> bool {
 /// True when every scalar in `slice` is `Default_Ignorable_Code_Point` (UAX #44),
 /// which `HarfRust` may remove from the glyph stream.
 fn is_ignorable(slice: &str) -> bool {
-    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
-    !slice.is_empty() && slice.chars().all(|ch| ignorable.contains(ch))
+    !slice.is_empty() && slice.chars().all(is_ignorable_char)
+}
+
+/// `Default_Ignorable_Code_Point` (UAX #44): variation selectors, ZWJ, tag
+/// characters, and the other scalars whose glyph is invisible.
+fn is_ignorable_char(ch: char) -> bool {
+    CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch)
 }
 
 #[cfg(test)]
@@ -931,15 +1016,32 @@ mod tests {
 
     /// `LigatureSubst` format 1 for one first glyph and its ligature set.
     fn ligature_subst(first: u16, ligatures: &[(u16, u16)]) -> Vec<u8> {
+        let entries: Vec<(&[u16], u16)> = ligatures
+            .iter()
+            .map(|(second, ligature)| (std::slice::from_ref(second), *ligature))
+            .collect();
+        ligature_set(first, &entries)
+    }
+
+    /// `LigatureSubst` for one first glyph and one multi-component sequence.
+    fn ligature_subst_components(first: u16, components: &[u16], ligature: u16) -> Vec<u8> {
+        ligature_set(first, &[(components, ligature)])
+    }
+
+    /// `LigatureSubst` format 1 covering `first`, with `(components, ligature)`
+    /// entries whose components exclude the first glyph.
+    fn ligature_set(first: u16, ligatures: &[(&[u16], u16)]) -> Vec<u8> {
         let mut set = Vec::new();
         push_u16(&mut set, fits(ligatures.len()));
         let bodies_start = 2 + 2 * ligatures.len();
         let mut bodies = Vec::new();
-        for (second, ligature) in ligatures {
+        for (components, ligature) in ligatures {
             push_u16(&mut set, fits(bodies_start + bodies.len()));
             push_u16(&mut bodies, *ligature);
-            push_u16(&mut bodies, 2);
-            push_u16(&mut bodies, *second);
+            push_u16(&mut bodies, fits(components.len() + 1));
+            for component in *components {
+                push_u16(&mut bodies, *component);
+            }
         }
         set.extend_from_slice(&bodies);
 
@@ -1120,6 +1222,61 @@ mod tests {
         push_u32(&mut table, 12);
         table.extend_from_slice(&sub);
         table
+    }
+
+    /// Format 12 `cmap` (platform 3, encoding 10) mapping whole code point
+    /// ranges, so supplementary-plane emoji share a face with ASCII.
+    fn cmap_format12(ranges: &[(u32, u32, u16)]) -> Vec<u8> {
+        let mut sub = Vec::new();
+        push_u16(&mut sub, 12);
+        push_u16(&mut sub, 0);
+        push_u32(
+            &mut sub,
+            u32::try_from(16 + 12 * ranges.len()).unwrap_or(u32::MAX),
+        );
+        push_u32(&mut sub, 0);
+        push_u32(&mut sub, u32::try_from(ranges.len()).unwrap_or(u32::MAX));
+        for (start, end, glyph) in ranges {
+            push_u32(&mut sub, *start);
+            push_u32(&mut sub, *end);
+            push_u32(&mut sub, u32::from(*glyph));
+        }
+        let mut table = Vec::new();
+        push_u16(&mut table, 0);
+        push_u16(&mut table, 1);
+        push_u16(&mut table, 3);
+        push_u16(&mut table, 10);
+        push_u32(&mut table, 12);
+        table.extend_from_slice(&sub);
+        table
+    }
+
+    /// Aux Mono with supplementary emoji scalars and a `liga` lookup that turns
+    /// `MAN ZWJ WOMAN` into one glyph. `with_ascii` keeps printable ASCII so a
+    /// run can start with a Latin character and inherit the fixture's `latn`
+    /// `GSUB` script.
+    fn emoji_ligature_font(with_ascii: bool) -> Result<Vec<u8>, String> {
+        let gsub = layout_table(
+            &[(*b"liga", 0)],
+            &[lookup(
+                4,
+                &ligature_subst_components(GLYPH_X, &[GLYPH_I, GLYPH_Y], GLYPH_B),
+            )],
+        );
+        let mut ranges: Vec<(u32, u32, u16)> = vec![
+            (0x200D, 0x200D, GLYPH_I),
+            (0x1F468, 0x1F468, GLYPH_X),
+            (0x1F469, 0x1F469, GLYPH_Y),
+        ];
+        if with_ascii {
+            ranges.insert(0, (0x0020, 0x007E, 1));
+        }
+        ranges.sort_by_key(|(start, _, _)| *start);
+        let mut tables = base_tables()?;
+        tables.retain(|(tag, _)| tag != b"cmap");
+        tables.push((*b"cmap", cmap_format12(&ranges)));
+        tables.push((*b"GSUB", gsub));
+        Ok(assemble(&tables))
     }
 
     /// Aux Mono plus `liga` (f+i), `dlig` (x+y), `mark` (U+0301 on `a`), and the
@@ -1409,8 +1566,147 @@ mod tests {
         assert_eq!(tags, vec![*b"liga", *b"dlig", *b"kern"]);
     }
 
-    // ----- mark attachment -----
+    // ----- emoji grapheme clusters -----
 
+    #[test]
+    fn zwj_sequence_is_one_cluster_with_one_advance_per_visible_base() -> Result<(), String> {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let clusters = shape(&format!("a{family}b"), &builtin()?)?;
+        assert_eq!(clusters.len(), 3, "{clusters:?}");
+        assert!(!clusters[0].emoji_sequence);
+        assert_eq!((clusters[0].start, clusters[0].end), (0, 1));
+        let emoji = &clusters[1];
+        assert_eq!((emoji.start, emoji.end), (1, 26));
+        assert!(emoji.emoji_sequence);
+        assert!(emoji.missing, "the builtin face has no emoji");
+        // Four missing bases take one `.notdef` advance each; the three ZWJ
+        // scalars are visible glyph id 1 in Aux Mono and carry no advance.
+        assert_eq!(emoji.glyphs.iter().filter(|glyph| glyph.missing).count(), 4);
+        assert!(near(emoji.advance, 80.0), "{emoji:?}");
+        assert!(!clusters[2].emoji_sequence);
+        assert_eq!((clusters[2].start, clusters[2].end), (26, 27));
+        Ok(())
+    }
+
+    #[test]
+    fn variation_selector_does_not_mark_a_covered_cluster_missing() -> Result<(), String> {
+        for text in ["a\u{FE0F}", "a\u{FE0E}"] {
+            let clusters = shape(text, &builtin()?)?;
+            assert_eq!(clusters.len(), 1, "{text:?}");
+            let cluster = &clusters[0];
+            assert_eq!((cluster.start, cluster.end), (0, 4));
+            assert!(!cluster.missing, "{cluster:?}");
+            assert!(cluster.emoji_sequence);
+            // The selector's not-found sentinel is invisible and dropped.
+            assert_eq!(cluster.glyphs.len(), 1, "{cluster:?}");
+            assert_eq!(cluster.glyphs[0].glyph_id, u32::from(GLYPH_A_LOWER));
+            assert!(!cluster.glyphs[0].missing);
+            assert!(near(cluster.advance, 20.0), "{cluster:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variation_selector_keeps_the_requested_family() -> Result<(), String> {
+        // An unlisted face that maps ASCII must not take the cluster merely
+        // because the requested family has no variation-sequence entry.
+        let backup_bytes = builtin_mono_font().map_err(|err| err.to_string())?;
+        let backup = Face::from_bytes_named(&backup_bytes, 0, Some("Aux Backup".to_owned()))
+            .map_err(|err| err.to_string())?;
+        let fonts = FontSet::new(vec![builtin_face().map_err(|err| err.to_string())?, backup]);
+        let query = FontQuery {
+            families: vec!["Aux Mono".to_owned()],
+            size_px: 20.0,
+            ..FontQuery::default()
+        };
+        let clusters = shape_text("a\u{FE0F}", &query, &fonts)
+            .map_err(|err| err.to_string())?
+            .clusters;
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].face_index, 0);
+        assert!(!clusters[0].missing);
+        assert_eq!(clusters[0].glyphs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lone_variation_selector_is_an_invisible_cluster() -> Result<(), String> {
+        let clusters = shape("\u{FE0F}", &builtin()?)?;
+        assert_eq!(clusters.len(), 1);
+        let cluster = &clusters[0];
+        assert_eq!((cluster.start, cluster.end), (0, 3));
+        assert!(cluster.emoji_sequence);
+        assert!(!cluster.missing);
+        assert_eq!(cluster.advance, 0.0);
+        assert!(cluster.glyphs.is_empty(), "{cluster:?}");
+        assert!(!cluster.ligature_continuation);
+        Ok(())
+    }
+
+    #[test]
+    fn zwj_ligature_lands_on_the_sequence_cluster() -> Result<(), String> {
+        let fonts = fonts(&emoji_ligature_font(true)?)?;
+        let clusters = shape("A\u{1F468}\u{200D}\u{1F469}b", &fonts)?;
+        assert_eq!(clusters.len(), 3, "{clusters:?}");
+        assert_eq!((clusters[1].start, clusters[1].end), (1, 12));
+        let emoji = &clusters[1];
+        assert!(emoji.emoji_sequence);
+        assert_eq!(emoji.glyphs.len(), 1, "{emoji:?}");
+        assert_eq!(emoji.glyphs[0].glyph_id, u32::from(GLYPH_B));
+        // The ligature glyph's cluster is the first scalar of the sequence,
+        // i.e. the start of the grapheme, not the following `b`.
+        assert_eq!(emoji.glyphs[0].cluster, 1);
+        assert!(!emoji.missing);
+        assert!(!emoji.ligature_continuation);
+        assert!(near(emoji.advance, 20.0), "{emoji:?}");
+        assert_eq!((clusters[2].start, clusters[2].end), (12, 13));
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_ligature_requires_the_zwj() -> Result<(), String> {
+        let fonts = fonts(&emoji_ligature_font(true)?)?;
+        let clusters = shape("A\u{1F468}\u{1F469}", &fonts)?;
+        assert_eq!(clusters.len(), 3, "{clusters:?}");
+        assert_eq!(clusters[1].glyphs[0].glyph_id, u32::from(GLYPH_X));
+        assert_eq!(clusters[2].glyphs[0].glyph_id, u32::from(GLYPH_Y));
+        assert!(!clusters[1].emoji_sequence);
+        assert!(!clusters[2].emoji_sequence);
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_zwj_sequence_picks_one_fallback_face() -> Result<(), String> {
+        let builtin = builtin_face().map_err(|err| err.to_string())?;
+        let emoji = Face::from_bytes_named(
+            &emoji_ligature_font(false)?,
+            0,
+            Some("Aux Emoji".to_owned()),
+        )
+        .map_err(|err| err.to_string())?;
+        let fonts = FontSet::new(vec![builtin, emoji]);
+        let query = FontQuery {
+            families: vec!["Missing".to_owned()],
+            size_px: 20.0,
+            ..FontQuery::default()
+        };
+        let clusters = shape_text("A\u{1F468}\u{200D}\u{1F469}", &query, &fonts)
+            .map_err(|err| err.to_string())?
+            .clusters;
+        assert_eq!(clusters.len(), 2, "{clusters:?}");
+        assert_eq!(clusters[0].face_index, 0);
+        assert_eq!((clusters[0].start, clusters[0].end), (0, 1));
+        // The whole ZWJ sequence takes the covering face, not one face per
+        // scalar.
+        assert_eq!(clusters[1].face_index, 1);
+        assert!(clusters[1].emoji_sequence);
+        assert!(!clusters[1].missing);
+        assert_eq!(clusters[1].glyphs.len(), 1, "{:?}", clusters[1]);
+        assert_eq!(clusters[1].glyphs[0].glyph_id, u32::from(GLYPH_B));
+        Ok(())
+    }
+
+    // ----- mark attachment -----
     #[test]
     fn missing_mark_does_not_add_notdef_advance() -> Result<(), String> {
         let clusters = shape("a\u{0301}", &builtin()?)?;

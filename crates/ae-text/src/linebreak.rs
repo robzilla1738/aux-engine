@@ -3,7 +3,10 @@
 //! UAX #14 line breaking with CSS `line-break` and `word-break` tailoring.
 //!
 //! Spec: UAX #14 (LD3 opportunities, LD7 mandatory breaks, rules LB1–LB31),
-//! CSS Text 3 §5.1 (`line-break`) and §5.2 (`word-break`).
+//! UAX #29 (extended grapheme clusters, including emoji ZWJ sequences, flags,
+//! modifiers, keycaps, tag sequences, and variation selectors), UTS #51
+//! (emoji sequence structure), CSS Text 3 §5.1 (`line-break`) and §5.2
+//! (`word-break`).
 //!
 //! `LineSegmenter` reports both mandatory breaks (LB3–LB5) and opportunities.
 //! Index 0 is always present and is not a break. [`line_breaks`] classifies
@@ -180,18 +183,126 @@ fn mandatory_at(text: &str, offset: usize) -> bool {
     )
 }
 
-/// Grapheme cluster boundaries as byte offsets, including 0 and `text.len()`.
+/// Multi-scalar emoji sequence kind of one extended grapheme cluster.
+///
+/// Spec: UAX #29 GB9, GB11, GB12/GB13 (a variation selector, ZWJ, modifier,
+/// keycap, tag, or regional-indicator pair stays in one cluster); UTS #51
+/// §1.4.4/§2.4 (emoji ZWJ, flag, modifier, keycap, tag, and variation
+/// sequences). Segmentation itself is `ICU4X`; this classification names the
+/// sequence the segmentation produced so shaping can keep it atomic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EmojiClusterKind {
+    /// No multi-scalar emoji sequence: ordinary text or a lone symbol.
+    #[default]
+    Text,
+    /// An emoji ZWJ sequence (UTS #51 ED-15), such as a family emoji.
+    ZwjSequence,
+    /// A pair of regional indicators, i.e. a flag (UTS #51 ED-14).
+    FlagSequence,
+    /// An emoji modifier sequence with a skin tone (UTS #51 ED-13).
+    ModifierSequence,
+    /// A keycap sequence (UTS #51 ED-9).
+    KeycapSequence,
+    /// A tag sequence, i.e. a subdivision flag (UTS #51 ED-14a).
+    TagSequence,
+    /// A variation sequence with VS15/VS16 or a supplementary selector
+    /// (UTS #51 §2.4 presentation sequences).
+    PresentationSequence,
+}
+
+/// One extended grapheme cluster with its byte range and emoji sequence kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GraphemeCluster {
+    /// Start byte in the paragraph.
+    pub start: usize,
+    /// End byte in the paragraph.
+    pub end: usize,
+    /// Emoji sequence kind of the cluster.
+    pub emoji: EmojiClusterKind,
+}
+
+impl GraphemeCluster {
+    /// The cluster is a multi-scalar emoji sequence rather than plain text.
+    #[must_use]
+    pub(crate) fn is_emoji_sequence(self) -> bool {
+        self.emoji != EmojiClusterKind::Text
+    }
+}
+
+/// Extended grapheme clusters of `text`, in logical order.
+///
+/// Every cluster is a single typographic character unit: an emoji ZWJ
+/// sequence, a regional-indicator flag, an emoji modifier, a keycap, a tag
+/// sequence, or a base plus its combining marks and variation selectors.
 #[must_use]
-pub(crate) fn grapheme_boundaries(text: &str) -> Vec<usize> {
+pub(crate) fn grapheme_clusters(text: &str) -> Vec<GraphemeCluster> {
     let segmenter = GraphemeClusterSegmenter::new();
-    segmenter.segment_str(text).collect()
+    let mut clusters = Vec::new();
+    let mut start = 0;
+    for end in segmenter.segment_str(text).filter(|offset| *offset != 0) {
+        clusters.push(GraphemeCluster {
+            start,
+            end,
+            emoji: emoji_cluster_kind(&text[start..end]),
+        });
+        start = end;
+    }
+    clusters
+}
+
+/// Grapheme cluster boundaries as byte offsets, including 0 and `text.len()`.
+#[cfg(test)]
+#[must_use]
+fn grapheme_boundaries(text: &str) -> Vec<usize> {
+    let mut boundaries: Vec<usize> = grapheme_clusters(text)
+        .into_iter()
+        .map(|cluster| cluster.start)
+        .collect();
+    boundaries.push(text.len());
+    boundaries
+}
+
+/// Names the multi-scalar emoji sequence the cluster contains, if any.
+fn emoji_cluster_kind(slice: &str) -> EmojiClusterKind {
+    let mut zwj = false;
+    let mut tag = false;
+    let mut keycap = false;
+    let mut modifier = false;
+    let mut variation = false;
+    let mut regional = 0_usize;
+    for ch in slice.chars() {
+        match ch {
+            '\u{200D}' => zwj = true,
+            '\u{20E3}' => keycap = true,
+            '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' => variation = true,
+            '\u{E0020}'..='\u{E007F}' => tag = true,
+            '\u{1F3FB}'..='\u{1F3FF}' => modifier = true,
+            '\u{1F1E6}'..='\u{1F1FF}' => regional += 1,
+            _ => {}
+        }
+    }
+    if zwj {
+        EmojiClusterKind::ZwjSequence
+    } else if tag {
+        EmojiClusterKind::TagSequence
+    } else if keycap {
+        EmojiClusterKind::KeycapSequence
+    } else if regional >= 2 {
+        EmojiClusterKind::FlagSequence
+    } else if modifier {
+        EmojiClusterKind::ModifierSequence
+    } else if variation {
+        EmojiClusterKind::PresentationSequence
+    } else {
+        EmojiClusterKind::Text
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BreakPoint, LineBreakRule, WordBreak, WrapOptions, grapheme_boundaries,
-        line_break_opportunities, line_breaks,
+        BreakPoint, EmojiClusterKind, LineBreakRule, WordBreak, WrapOptions, grapheme_boundaries,
+        grapheme_clusters, line_break_opportunities, line_breaks,
     };
 
     fn offsets(text: &str, options: WrapOptions) -> Vec<usize> {
@@ -326,6 +437,107 @@ mod tests {
             offsets(&format!("a{flag}b"), WrapOptions::default()),
             vec![1, 9, 10]
         );
+    }
+
+    #[test]
+    fn grapheme_clusters_name_every_emoji_sequence() {
+        let cases: [(&str, EmojiClusterKind); 7] = [
+            // ZWJ family: four pictographs joined by U+200D (UTS #51 ED-15).
+            (
+                "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+                EmojiClusterKind::ZwjSequence,
+            ),
+            // Thumbs up plus the medium skin tone modifier (ED-13).
+            ("\u{1F44D}\u{1F3FD}", EmojiClusterKind::ModifierSequence),
+            // Regional-indicator pair (ED-14).
+            ("\u{1F1FA}\u{1F1F8}", EmojiClusterKind::FlagSequence),
+            // Keycap sequence `1` + VS16 + U+20E3 (ED-9).
+            ("1\u{FE0F}\u{20E3}", EmojiClusterKind::KeycapSequence),
+            // Subdivision flag: black flag plus tag characters (ED-14a).
+            (
+                "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+                EmojiClusterKind::TagSequence,
+            ),
+            // Text symbol plus VS16 selects an emoji presentation.
+            ("\u{00A9}\u{FE0F}", EmojiClusterKind::PresentationSequence),
+            // Base plus a combining mark is ordinary text, not an emoji unit.
+            ("a\u{0301}", EmojiClusterKind::Text),
+        ];
+        for (text, kind) in cases {
+            let clusters = grapheme_clusters(text);
+            assert_eq!(clusters.len(), 1, "{text:?}");
+            assert_eq!(
+                (clusters[0].start, clusters[0].end),
+                (0, text.len()),
+                "{text:?}"
+            );
+            assert_eq!(clusters[0].emoji, kind, "{text:?}");
+        }
+        let lone = grapheme_clusters("\u{1F600}");
+        assert_eq!(lone.len(), 1);
+        assert_eq!(lone[0].emoji, EmojiClusterKind::Text);
+        assert!(!lone[0].is_emoji_sequence());
+    }
+
+    #[test]
+    fn regional_indicators_pair_from_the_start_of_the_run() {
+        // GB12/GB13 bind RI in pairs, so the third indicator starts a new
+        // cluster and is not a flag sequence on its own.
+        let clusters = grapheme_clusters("\u{1F1FA}\u{1F1F8}\u{1F1E6}");
+        assert_eq!(
+            clusters
+                .iter()
+                .map(|cluster| (cluster.start, cluster.end, cluster.emoji))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 8, EmojiClusterKind::FlagSequence),
+                (8, 12, EmojiClusterKind::Text),
+            ]
+        );
+    }
+
+    #[test]
+    fn emoji_clusters_cover_every_byte_in_order() {
+        let text = "a\u{1F1FA}\u{1F1F8}\u{00A9}\u{FE0F}\u{1F44D}\u{1F3FD}b";
+        let clusters = grapheme_clusters(text);
+        assert_eq!(clusters.first().map(|cluster| cluster.start), Some(0));
+        assert_eq!(clusters.last().map(|cluster| cluster.end), Some(text.len()));
+        for pair in clusters.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        assert_eq!(grapheme_boundaries(text), {
+            let mut offsets: Vec<usize> = clusters.iter().map(|cluster| cluster.start).collect();
+            offsets.push(text.len());
+            offsets
+        });
+    }
+
+    #[test]
+    fn line_break_never_splits_an_emoji_cluster() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let text = format!("a{family}\u{1F1FA}\u{1F1F8}\u{1F44D}\u{1F3FD}1\u{FE0F}\u{20E3}b");
+        let clusters = grapheme_clusters(&text);
+        for line_break in [
+            LineBreakRule::Auto,
+            LineBreakRule::Normal,
+            LineBreakRule::Loose,
+            LineBreakRule::Strict,
+            LineBreakRule::Anywhere,
+        ] {
+            for word_break in [WordBreak::Normal, WordBreak::BreakAll, WordBreak::KeepAll] {
+                let options = WrapOptions::new(line_break, word_break);
+                for point in line_breaks(&text, options) {
+                    assert!(
+                        !clusters
+                            .iter()
+                            .any(|cluster| point.offset > cluster.start
+                                && point.offset < cluster.end),
+                        "{line_break:?}/{word_break:?} split at {}",
+                        point.offset
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod properties;
 pub mod resolver;
 pub mod rule_tree;
 pub mod scroll_timeline;
+pub mod starting;
 pub mod ua;
 pub mod view_transition;
 
@@ -32,6 +33,9 @@ pub use rule_tree::{RuleNode, RuleTree};
 pub use scroll_timeline::{
     AnimationRange, AnimationTimeline, AttachmentRange, RangeBound, ScrollAxis, ScrollTimeline,
     Scroller, TimelineName, TimelineParseError, TimelineRange, TimelineRangeMap, ViewTimeline,
+};
+pub use starting::{
+    StartingStyle, compute_starting_style, rule_is_starting_style, starting_style_rules,
 };
 pub use ua::ua_stylesheet;
 pub use view_transition::{

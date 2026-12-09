@@ -4078,8 +4078,8 @@ pub(crate) fn call<'gc>(
                     vm.type_error("String.prototype method called on an incompatible receiver")
                 );
             }
-            let text = vm.string_of(this)?;
-            vm.new_string(&text)
+            let units = vm.string_units(this)?;
+            vm.new_string_units(&units)
         }
         N_NUM_TO_STRING => number_to_string_impl(vm, this, arg(0), args.is_empty()),
         N_NUM_VALUE_OF => Ok(Val::number(vm.number_of(this)?)),
@@ -8416,12 +8416,11 @@ fn str_concat<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype.concat called on null or undefined"));
     }
-    let mut text = vm.string_of(this)?;
+    let mut units = vm.string_units(this)?;
     for item in args {
-        let part = vm.to_string(*item)?;
-        text.push_str(&part);
+        units.extend_from_slice(&vm.string_units(*item)?);
     }
-    vm.new_string(&text)
+    vm.new_string_units(&units)
 }
 
 /// Spec: ECMA-262 §22.1.3.10 — search proceeds backwards from the clamped
@@ -8435,8 +8434,8 @@ fn str_last_index<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype.lastIndexOf called on null or undefined"));
     }
-    let hay = utf16(&vm.string_of(this)?);
-    let needle = utf16(&vm.to_string(search)?);
+    let hay = vm.string_units(this)?;
+    let needle = vm.string_units(search)?;
     let len = hay.len();
     let pos = if vm.is_undefined(from) {
         f64::INFINITY
@@ -8473,8 +8472,8 @@ fn str_index<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let hay = utf16(&vm.string_of(this)?);
-    let needle = utf16(&vm.to_string(search)?);
+    let hay = vm.string_units(this)?;
+    let needle = vm.string_units(search)?;
     // ECMA-262 §22.1.3.9-10: the position is ToIntegerOrInfinity clamped
     // into 0..len — Infinity must saturate at the string end, not wrap
     // through the modular ToUint32 arithmetic that would read it as zero.
@@ -8536,7 +8535,7 @@ fn str_split<'gc>(
             return vm.call_value(method, sep, &[this, limit_arg], CallMode::Call);
         }
     }
-    let text = vm.string_of(this)?;
+    let units = vm.string_units(this)?;
     let cap = if has_limit && !vm.is_undefined(limit) {
         value::to_uint32(vm.to_number(limit)?)
     } else {
@@ -8547,42 +8546,49 @@ fn str_split<'gc>(
         if cap == 0 {
             return Ok(out);
         }
-        let value = vm.new_string(&text)?;
+        let value = vm.new_string_units(&units)?;
         vm.create_data_index(out, 0, value)?;
         return Ok(out);
     }
     if vm.is_regexp_spec(sep)? {
-        return split_regexp(vm, &text, sep, cap);
+        return split_regexp(vm, &units, sep, cap);
     }
     // ECMA-262 §22.1.3.21: the separator stringifies BEFORE the zero-limit
     // early return inside SplitString, so a throwing toString escapes even
     // when the limit is zero.
-    let sep = vm.to_string(sep)?;
+    let sep = vm.string_units(sep)?;
     if cap == 0 {
         return Ok(out);
     }
     if sep.is_empty() {
-        let units = utf16(&text);
         let mut index = 0u32;
         for unit in units {
             if index >= cap {
                 break;
             }
-            let piece = String::from_utf16_lossy(&[unit]);
-            let value = vm.new_string(&piece)?;
+            let value = vm.new_string_units(&[unit])?;
             vm.create_data_index(out, index, value)?;
             index = index.saturating_add(1);
         }
         return Ok(out);
     }
+    // `SplitString` scans for the separator in the subject's own code units;
+    // splitting the display text would turn an unpaired surrogate into U+FFFD.
     let mut index = 0u32;
-    for part in text.split(&sep) {
+    let mut cursor = 0usize;
+    loop {
         if index >= cap {
             break;
         }
-        let value = vm.new_string(part)?;
+        let found = find_units(&units, &sep, cursor);
+        let end = found.unwrap_or(units.len());
+        let value = vm.new_string_units(&units[cursor..end])?;
         vm.create_data_index(out, index, value)?;
         index = index.saturating_add(1);
+        match found {
+            Some(at) => cursor = at.saturating_add(sep.len()),
+            None => break,
+        }
     }
     Ok(out)
 }
@@ -8609,43 +8615,30 @@ fn str_replace<'gc>(
             return vm.call_value(method, search, &[this, replace], CallMode::Call);
         }
     }
-    let text = vm.string_of(this)?;
+    let units = vm.string_units(this)?;
     // ECMA-262 §22.1.3.17 steps 4-6: the search string and a non-callable
     // replacement convert before the search runs — a poisoned toString
     // fires exactly once even when nothing matches. A regexp whose own
     // @@replace shadows the inherited protocol reaches this path and
     // stringifies like any other value.
-    let needle = vm.to_string(search)?;
+    let needle_units = vm.string_units(search)?;
     let replace = if vm.is_callable(replace)? {
         replace
     } else {
-        let converted = vm.to_string(replace)?;
-        vm.new_string(&converted)?
+        let converted = vm.string_units(replace)?;
+        vm.new_string_units(&converted)?
     };
-    let units = utf16(&text);
-    let needle_units = utf16(&needle);
     let Some(pos) = find_units(&units, &needle_units, 0) else {
-        return vm.new_string(&text);
+        return vm.new_string_units(&units);
     };
-    let matched = slice_units(
-        &units,
-        u32::try_from(pos).unwrap_or(u32::MAX),
-        u32::try_from(pos + needle_units.len()).unwrap_or(u32::MAX),
-    );
-    let replacement = replacement(vm, replace, &matched, &[], pos, &text)?;
-    let mut out = String::new();
-    out.push_str(&slice_units(
-        &units,
-        0,
-        u32::try_from(pos).unwrap_or(u32::MAX),
-    ));
-    out.push_str(&replacement);
-    out.push_str(&slice_units(
-        &units,
-        u32::try_from(pos + needle_units.len()).unwrap_or(u32::MAX),
-        u32::try_from(units.len()).unwrap_or(u32::MAX),
-    ));
-    vm.new_string(&out)
+    let tail = pos.saturating_add(needle_units.len()).min(units.len());
+    let matched = &units[pos..tail];
+    let replacement = replacement(vm, replace, matched, &[], pos, &units)?;
+    let mut out: Vec<u16> = Vec::new();
+    out.extend_from_slice(&units[..pos]);
+    out.extend_from_slice(&replacement);
+    out.extend_from_slice(&units[tail..]);
+    vm.new_string_units(&out)
 }
 
 /// Spec: ECMA-262 §22.1.3.19. `replaceAll` requires a global regular
@@ -8694,8 +8687,8 @@ fn str_replace_all<'gc>(
             return vm.call_value(replacer, search, &[this, replace], CallMode::Call);
         }
     }
-    let text = vm.string_of(this)?;
-    let needle = vm.to_string(search)?;
+    let units = vm.string_units(this)?;
+    let needle_units = vm.string_units(search)?;
     // ECMA-262 §22.1.3.14 step 6: a non-callable replacement converts to a
     // string exactly once, before any match is found — repeating the
     // conversion per match would re-fire user toString observably.
@@ -8703,54 +8696,36 @@ fn str_replace_all<'gc>(
         replace
     } else {
         {
-            let converted = vm.to_string(replace)?;
-            vm.new_string(&converted)?
+            let converted = vm.string_units(replace)?;
+            vm.new_string_units(&converted)?
         }
     };
-    let units = utf16(&text);
-    let needle_units = utf16(&needle);
-    let mut out = String::new();
-    if needle.is_empty() {
+    let mut out: Vec<u16> = Vec::new();
+    if needle_units.is_empty() {
         // Empty needle inserts the replacement at every position boundary.
         let mut pos = 0usize;
         while pos <= units.len() {
-            let replacement = replacement(vm, replace, "", &[], pos, &text)?;
-            out.push_str(&replacement);
+            let replacement = replacement(vm, replace, &[], &[], pos, &units)?;
+            out.extend_from_slice(&replacement);
             if pos < units.len() {
-                out.push_str(&slice_units(
-                    &units,
-                    u32::try_from(pos).unwrap_or(u32::MAX),
-                    u32::try_from(pos + 1).unwrap_or(u32::MAX),
-                ));
+                out.push(units[pos]);
                 pos += 1;
             } else {
                 break;
             }
         }
-        return vm.new_string(&out);
+        return vm.new_string_units(&out);
     }
     let mut cursor = 0usize;
     while let Some(pos) = find_units(&units, &needle_units, cursor) {
-        let matched = slice_units(
-            &units,
-            u32::try_from(pos).unwrap_or(u32::MAX),
-            u32::try_from(pos + needle_units.len()).unwrap_or(u32::MAX),
-        );
-        let replacement = replacement(vm, replace, &matched, &[], pos, &text)?;
-        out.push_str(&slice_units(
-            &units,
-            u32::try_from(cursor).unwrap_or(u32::MAX),
-            u32::try_from(pos).unwrap_or(u32::MAX),
-        ));
-        out.push_str(&replacement);
-        cursor = pos + needle_units.len();
+        let tail = pos.saturating_add(needle_units.len()).min(units.len());
+        let replacement = replacement(vm, replace, &units[pos..tail], &[], pos, &units)?;
+        out.extend_from_slice(&units[cursor..pos]);
+        out.extend_from_slice(&replacement);
+        cursor = tail;
     }
-    out.push_str(&slice_units(
-        &units,
-        u32::try_from(cursor).unwrap_or(u32::MAX),
-        u32::try_from(units.len()).unwrap_or(u32::MAX),
-    ));
-    vm.new_string(&out)
+    out.extend_from_slice(&units[cursor..]);
+    vm.new_string_units(&out)
 }
 
 /// Spec: ECMA-262 §22.1.3.16 — String.prototype.repeat. Negative and
@@ -8763,16 +8738,15 @@ fn str_repeat<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let text = vm.string_of(this)?;
+    let units = vm.string_units(this)?;
     let n = vm.to_integer(count)?;
     if n < 0.0 || n.is_infinite() {
         return Err(vm.range_error("repeat count must be a finite non-negative number"));
     }
     let n = n as usize;
-    if n == 0 || text.is_empty() {
+    if n == 0 || units.is_empty() {
         return vm.new_string("");
     }
-    let units = utf16(&text);
     let total = units.len().saturating_mul(n);
     if total > (1usize << 31) {
         return Err(vm.range_error("repeat count produces an oversized string"));
@@ -8781,7 +8755,7 @@ fn str_repeat<'gc>(
     for _ in 0..n {
         out.extend_from_slice(&units);
     }
-    vm.new_string(&String::from_utf16_lossy(&out))
+    vm.new_string_units(&out)
 }
 
 /// Spec: ECMA-262 §22.1.3.5 — String.prototype.codePointAt. Surrogate pairs
@@ -8794,8 +8768,7 @@ fn str_code_point_at<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let text = vm.string_of(this)?;
-    let units = utf16(&text);
+    let units = vm.string_units(this)?;
     let pos = vm.to_integer(pos)?;
     if pos < 0.0 || pos >= units.len() as f64 {
         return Ok(Val::undef());
@@ -8933,8 +8906,8 @@ fn str_edge<'gc>(
     if vm.is_regexp_spec(search)? {
         return Err(vm.type_error("First argument must not be a regular expression"));
     }
-    let hay = utf16(&vm.string_of(this)?);
-    let needle = utf16(&vm.to_string(search)?);
+    let hay = vm.string_units(this)?;
+    let needle = vm.string_units(search)?;
     let len = hay.len();
     let pos = if vm.is_undefined(from) {
         if start { 0 } else { len }
@@ -8962,8 +8935,8 @@ fn regexp_test<'gc>(
     this: Val<'gc>,
     text: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let text = vm.to_string(text)?;
-    let found = vm.regexp_exec_abstract(this, &text)?;
+    let units = vm.string_units(text)?;
+    let found = vm.regexp_exec_abstract(this, &units)?;
     Ok(Val::bool(!vm.is_null(found)))
 }
 
@@ -8972,11 +8945,11 @@ fn regexp_exec_builtin<'gc>(
     this: Val<'gc>,
     text: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let text = vm.to_string(text)?;
+    let units = vm.string_units(text)?;
     let has_indices = vm.regexp_flags(this)?.contains('d');
-    match vm.regexp_test(this, &text)? {
+    match vm.regexp_test(this, &units)? {
         None => Ok(Val::null()),
-        Some(found) => vm.regexp_result_flagged(&text, &found, has_indices),
+        Some(found) => vm.regexp_result_flagged(&units, &found, has_indices),
     }
 }
 
@@ -9421,10 +9394,6 @@ fn clamp_index(len: u32, n: f64) -> u32 {
     }
 }
 
-fn utf16(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
 /// `String.fromCodePoint` (ECMA-262 §22.1.2.2). Each argument coerces with
 /// `ToNumber` and must be an integer in the Unicode scalar range `0..=0x10FFFF`;
 /// astral code points encode as surrogate pairs. Out-of-range values are a
@@ -9460,15 +9429,6 @@ fn str_from_char_code<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Va
         units.push(value::to_uint32(n) as u16);
     }
     vm.new_string_units(&units)
-}
-
-fn slice_units(units: &[u16], from: u32, to: u32) -> String {
-    let from = value::u32_as_usize(from).min(units.len());
-    let to = value::u32_as_usize(to).min(units.len());
-    let Some(slice) = units.get(from..to) else {
-        return String::new();
-    };
-    String::from_utf16_lossy(slice)
 }
 
 fn find_units(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
@@ -9831,27 +9791,27 @@ fn json_gap<'gc>(vm: &mut Interp<'gc>, space: Val<'gc>) -> Result<String, Fail<'
 fn replacement<'gc>(
     vm: &mut Interp<'gc>,
     replace: Val<'gc>,
-    matched: &str,
-    groups: &[Option<String>],
+    matched: &[u16],
+    groups: &[Option<Vec<u16>>],
     pos: usize,
-    whole: &str,
-) -> Result<String, Fail<'gc>> {
+    whole: &[u16],
+) -> Result<Vec<u16>, Fail<'gc>> {
     if vm.is_callable(replace)? {
-        let mut args = vec![vm.new_string(matched)?];
+        let mut args = vec![vm.new_string_units(matched)?];
         for group in groups {
             args.push(match group {
-                Some(text) => vm.new_string(text)?,
+                Some(text) => vm.new_string_units(text)?,
                 None => Val::undef(),
             });
         }
         args.push(Val::number(f64::from(
             u32::try_from(pos).unwrap_or(u32::MAX),
         )));
-        args.push(vm.new_string(whole)?);
+        args.push(vm.new_string_units(whole)?);
         let called = vm.call_value(replace, Val::undef(), &args, CallMode::Call)?;
-        return vm.to_string(called);
+        return vm.string_units(called);
     }
-    let raw = vm.to_string(replace)?;
+    let raw = vm.string_units(replace)?;
     // The string-pattern paths carry no captures, so the substitution is
     // always nameless — the shared GetSubstitution implementation applies
     // the same capture-index, literal-scanning, and `$'`/`` $` `` semantics
@@ -9861,17 +9821,16 @@ fn replacement<'gc>(
 
 fn split_regexp<'gc>(
     vm: &mut Interp<'gc>,
-    text: &str,
+    units: &[u16],
     regexp: Val<'gc>,
     cap: u32,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let out = vm.new_array()?;
-    let units = utf16(text);
     let mut last = 0usize;
     let mut index = 0u32;
     let mut cursor = 0usize;
     while index < cap {
-        let Some(found) = vm.regexp_exec_at(regexp, &units, cursor, true)? else {
+        let Some(found) = vm.regexp_exec_at(regexp, units, cursor, true)? else {
             break;
         };
         if found.end == last && found.end == cursor && cursor != 0 && found.start == found.end {
@@ -9881,12 +9840,9 @@ fn split_regexp<'gc>(
         if found.start == units.len() && found.start == found.end && cursor >= units.len() {
             break;
         }
-        let piece = slice_units(
-            &units,
-            u32::try_from(last).unwrap_or(u32::MAX),
-            u32::try_from(found.start).unwrap_or(u32::MAX),
-        );
-        let value = vm.new_string(&piece)?;
+        let from = last.min(units.len());
+        let to = found.start.clamp(from, units.len());
+        let value = vm.new_string_units(&units[from..to])?;
         vm.create_data_index(out, index, value)?;
         index = index.saturating_add(1);
         last = found.end;
@@ -9900,12 +9856,8 @@ fn split_regexp<'gc>(
         }
     }
     if index < cap {
-        let piece = slice_units(
-            &units,
-            u32::try_from(last).unwrap_or(u32::MAX),
-            u32::try_from(units.len()).unwrap_or(u32::MAX),
-        );
-        let value = vm.new_string(&piece)?;
+        let from = last.min(units.len());
+        let value = vm.new_string_units(&units[from..])?;
         vm.create_data_index(out, index, value)?;
     }
     Ok(out)

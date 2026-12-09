@@ -216,8 +216,8 @@ impl<'gc> Interp<'gc> {
             if is_length(&key) {
                 return Ok(Val::number(string_length(&text)));
             }
-            if let Some(ch) = index_char(&text, &key) {
-                return self.new_string(&ch);
+            if let Some(unit) = index_char(&text, &key) {
+                return self.new_string_units(&[unit]);
             }
             return self.walk_get(Some(self.string_proto), &key, receiver);
         }
@@ -8679,14 +8679,16 @@ impl<'gc> Interp<'gc> {
     /// `ToLength` even for a regexp that is neither global nor sticky, and
     /// every write is a strict `Set`, so a frozen `lastIndex` aborts the
     /// operation with a `TypeError` instead of being silently ignored.
+    ///
+    /// The subject arrives as exact UTF-16 code units: a String value may hold
+    /// an unpaired surrogate, which no `&str` can represent (ECMA-262 §6.1.4).
     pub(crate) fn regexp_test(
         &mut self,
         re: Val<'gc>,
-        text: &str,
+        units: &[u16],
     ) -> Result<Option<ReMatch>, Fail<'gc>> {
         let compiled = self.compiled_regexp(re)?;
         let flag = compiled.flags();
-        let units = utf16_units(text);
         let length = units.len();
         let last_index_val = self.get_str(re, "lastIndex")?;
         let mut last_index = self.to_length(last_index_val)?;
@@ -8703,7 +8705,7 @@ impl<'gc> Interp<'gc> {
         }
         let from = last_index as usize;
         match compiled
-            .exec_units(&units, from, false)
+            .exec_units(units, from, false)
             .map_err(|err| host(err.to_string()))?
         {
             Some(item) => {
@@ -8712,7 +8714,7 @@ impl<'gc> Interp<'gc> {
                     let end = u32::try_from(item.end).unwrap_or(u32::MAX);
                     self.set_str(re, "lastIndex", Val::number(f64::from(end)), true)?;
                 }
-                self.note_match(&matched.groups, text, item.start, item.end)?;
+                self.note_match(&matched.groups, units, item.start, item.end)?;
                 Ok(Some(matched))
             }
             None => {
@@ -8907,14 +8909,18 @@ impl<'gc> Interp<'gc> {
     /// `RegExpExec` (ECMA-262 §22.2.7.1): the overridable dispatch point for
     /// every regexp consumer — a callable own or inherited `exec` decides,
     /// otherwise the builtin runs after the brand check.
+    ///
+    /// `text` is the subject in exact UTF-16 code units; the custom-`exec`
+    /// argument is rebuilt from them so an unpaired surrogate survives the
+    /// call (ECMA-262 §6.1.4).
     pub(crate) fn regexp_exec_abstract(
         &mut self,
         rx: Val<'gc>,
-        text: &str,
+        text: &[u16],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let exec = self.get_str(rx, "exec")?;
         if self.is_callable(exec)? {
-            let text_val = self.new_string(text)?;
+            let text_val = self.new_string_units(text)?;
             let result = self.call_value(exec, rx, &[text_val], CallMode::Call)?;
             // Step 5.c: anything but an Object or Null is a TypeError. A
             // primitive string is a cell but still not an Object.
@@ -8951,13 +8957,12 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Symbol.match requires an object receiver"));
         }
-        let text = self.to_string(string)?;
+        let units = self.string_units(string)?;
         let flags_val = self.get_str(this, "flags")?;
         let flags = self.to_string(flags_val)?;
         if !flags.contains('g') {
-            return self.regexp_exec_abstract(this, &text);
+            return self.regexp_exec_abstract(this, &units);
         }
-        let units = utf16_units(&text);
         // `v` implies the same code-point stepping as `u` even though the
         // `unicode` accessor reports false for it (§22.2.7.3 AdvanceStringIndex
         // is called with HasEitherUnicodeFlag).
@@ -8973,7 +8978,7 @@ impl<'gc> Interp<'gc> {
             if iterations > 1_000_000 {
                 return Err(self.type_error("match iteration limit"));
             }
-            let item = self.regexp_exec_abstract(this, &text)?;
+            let item = self.regexp_exec_abstract(this, &units)?;
             if item.cell.is_none() {
                 return if count == 0 {
                     Ok(Val::null())
@@ -8983,8 +8988,7 @@ impl<'gc> Interp<'gc> {
             }
             let matched = self.get_str(item, "0")?;
             self.create_data_index(result_array, count, matched)?;
-            let matched_text = self.to_string(matched)?;
-            if matched_text.is_empty() {
+            if self.string_units(matched)?.is_empty() {
                 let last = self.get_str(this, "lastIndex")?;
                 let this_index = self.to_length(last)? as usize;
                 let next = advance_string_index(&units, this_index, unicode);
@@ -8998,66 +9002,71 @@ impl<'gc> Interp<'gc> {
     /// path: expands every `$` pattern — `$$`, `$&`, prefix/suffix, and
     /// numeric captures with the two-digit lookahead rule. Named-capture
     /// expansion is absent because the regex engine has no named groups yet.
+    ///
+    /// Subject, match, captures, and the replacement template all travel as
+    /// exact UTF-16 code units and the result is assembled in the same units,
+    /// so an unpaired surrogate is copied through instead of lossily replaced
+    /// (ECMA-262 §6.1.4).
     pub(crate) fn get_substitution(
         &mut self,
-        matched: &str,
-        whole: &str,
+        matched: &[u16],
+        whole: &[u16],
         position: usize,
-        groups: &[Option<String>],
-        replace_string: &str,
+        groups: &[Option<Vec<u16>>],
+        replace_string: &[u16],
         named: Option<Val<'gc>>,
-    ) -> Result<String, Fail<'gc>> {
-        let units = utf16_units(whole);
-        let matched_units = utf16_units(matched);
-        let mut out = String::new();
-        let chars: Vec<char> = replace_string.chars().collect();
+    ) -> Result<Vec<u16>, Fail<'gc>> {
+        let mut out: Vec<u16> = Vec::new();
         let mut index = 0;
-        while index < chars.len() {
-            if chars[index] != '$' {
-                out.push(chars[index]);
+        while index < replace_string.len() {
+            let unit = replace_string[index];
+            if unit != u16::from(b'$') {
+                out.push(unit);
                 index += 1;
                 continue;
             }
-            let next = chars.get(index + 1).copied();
+            let next = replace_string.get(index + 1).copied();
             match next {
-                Some('$') => {
-                    out.push('$');
+                Some(next) if next == u16::from(b'$') => {
+                    out.push(u16::from(b'$'));
                     index += 2;
                 }
-                Some('&') => {
-                    out.push_str(matched);
+                Some(next) if next == u16::from(b'&') => {
+                    out.extend_from_slice(matched);
                     index += 2;
                 }
-                Some('`') => {
-                    out.push_str(&slice_units(&units, 0, position));
+                Some(next) if next == u16::from(b'`') => {
+                    let head = position.min(whole.len());
+                    out.extend_from_slice(&whole[..head]);
                     index += 2;
                 }
-                Some('\'') => {
-                    let tail = position.saturating_add(matched_units.len());
-                    out.push_str(&slice_units(&units, tail, units.len()));
+                Some(next) if next == u16::from(b'\'') => {
+                    let tail = position.saturating_add(matched.len()).min(whole.len());
+                    out.extend_from_slice(&whole[tail..]);
                     index += 2;
                 }
-                Some('<') if named.is_some() => {
+                Some(next) if next == u16::from(b'<') && named.is_some() => {
                     // `$<name>` — scan to the closing `>`; a missing close or
                     // an unknown capture name leaves the text literal per
                     // ECMA-262 §22.1.3.17 GetSubstitution step 11.
                     let mut close = index + 2;
-                    while close < chars.len() && chars[close] != '>' {
+                    while close < replace_string.len() && replace_string[close] != u16::from(b'>') {
                         close += 1;
                     }
-                    if close < chars.len() {
-                        let name: String = chars[index + 2..close].iter().collect();
+                    if close < replace_string.len() {
+                        let name = String::from_utf16_lossy(&replace_string[index + 2..close]);
                         let value = self.get_str(named.unwrap_or(Val::undef()), &name)?;
                         if !self.is_undefined(value) {
-                            out.push_str(&self.to_string(value)?);
+                            let text = self.string_units(value)?;
+                            out.extend_from_slice(&text);
                         }
                         index = close + 1;
                     } else {
-                        out.push('$');
+                        out.push(u16::from(b'$'));
                         index += 1;
                     }
                 }
-                Some(ch) if ch.is_ascii_digit() => {
+                Some(next) if (u16::from(b'0')..=u16::from(b'9')).contains(&next) => {
                     // ECMA-262 §22.1.3.17.1 GetSubstitution: the scan takes a
                     // second digit when present and the two-digit number —
                     // leading zero included — wins when it names a real
@@ -9065,27 +9074,30 @@ impl<'gc> Interp<'gc> {
                     // form applies, and when neither names a capture the
                     // scanned characters are literal output. Capture 0 never
                     // exists, which makes `$0` and `$00` literal.
-                    let first = u32::from(ch) - u32::from('0');
-                    let second = chars.get(index + 2).copied().filter(char::is_ascii_digit);
-                    let two = second.map(|digit| first * 10 + (u32::from(digit) - u32::from('0')));
+                    let first = u32::from(next) - u32::from(b'0');
+                    let second = replace_string
+                        .get(index + 2)
+                        .copied()
+                        .filter(|digit| (u16::from(b'0')..=u16::from(b'9')).contains(digit));
+                    let two = second.map(|digit| first * 10 + (u32::from(digit) - u32::from(b'0')));
                     let count = u32::try_from(groups.len()).unwrap_or(u32::MAX);
                     if let Some(nn) = two.filter(|nn| *nn >= 1 && *nn <= count) {
                         if let Some(Some(text)) =
                             usize::try_from(nn - 1).ok().and_then(|i| groups.get(i))
                         {
-                            out.push_str(text);
+                            out.extend_from_slice(text);
                         }
                         index += 3;
                     } else if first >= 1 && first <= count {
                         if let Some(Some(text)) =
                             usize::try_from(first - 1).ok().and_then(|i| groups.get(i))
                         {
-                            out.push_str(text);
+                            out.extend_from_slice(text);
                         }
                         index += 2;
                     } else {
-                        out.push('$');
-                        out.push_str(&first.to_string());
+                        out.push(u16::from(b'$'));
+                        out.push(u16::from(b'0') + u16::try_from(first).unwrap_or(0));
                         if let Some(digit) = second {
                             out.push(digit);
                         }
@@ -9093,7 +9105,7 @@ impl<'gc> Interp<'gc> {
                     }
                 }
                 _ => {
-                    out.push('$');
+                    out.push(u16::from(b'$'));
                     index += 1;
                 }
             }
@@ -9115,14 +9127,13 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Symbol.replace requires an object receiver"));
         }
-        let text = self.to_string(string)?;
-        let units = utf16_units(&text);
+        let units = self.string_units(string)?;
         let length_s = units.len();
         let functional = self.is_callable(replace)?;
         let replace_string = if functional {
-            String::new()
+            Vec::new()
         } else {
-            self.to_string(replace)?
+            self.string_units(replace)?
         };
         let flags_val = self.get_str(this, "flags")?;
         let flags = self.to_string(flags_val)?;
@@ -9139,7 +9150,7 @@ impl<'gc> Interp<'gc> {
             if iterations > 1_000_000 {
                 return Err(self.type_error("replace iteration limit"));
             }
-            let item = self.regexp_exec_abstract(this, &text)?;
+            let item = self.regexp_exec_abstract(this, &units)?;
             if item.cell.is_none() {
                 break;
             }
@@ -9148,52 +9159,51 @@ impl<'gc> Interp<'gc> {
                 break;
             }
             let matched = self.get_str(item, "0")?;
-            if self.to_string(matched)?.is_empty() {
+            if self.string_units(matched)?.is_empty() {
                 let last = self.get_str(this, "lastIndex")?;
                 let this_index = self.to_length(last)? as usize;
                 let next = advance_string_index(&units, this_index, unicode);
                 self.set_str(this, "lastIndex", Val::number(next as f64), true)?;
             }
         }
-        let mut accumulated = String::new();
+        let mut accumulated: Vec<u16> = Vec::new();
         let mut next_position = 0usize;
         for item in results {
             let len_val = self.get_str(item, "length")?;
             let result_len = self.to_number(len_val)?.max(1.0);
             let captures = result_len as usize - 1;
             let matched_val = self.get_str(item, "0")?;
-            let matched = self.to_string(matched_val)?;
+            let matched = self.string_units(matched_val)?;
             let position_val = self.get_str(item, "index")?;
             let position_raw = self.to_number(position_val)?;
             let position = position_raw.max(0.0).min(length_s as f64) as usize;
             let mut capture_vals = Vec::new();
-            let mut capture_texts: Vec<Option<String>> = Vec::new();
+            let mut capture_texts: Vec<Option<Vec<u16>>> = Vec::new();
             for index in 1..=captures {
                 let cap = self.get_str(item, &index.to_string())?;
                 if self.is_undefined(cap) {
                     capture_vals.push(cap);
                     capture_texts.push(None);
                 } else {
-                    let text = self.to_string(cap)?;
+                    let text = self.string_units(cap)?;
                     capture_texts.push(Some(text));
                     capture_vals.push(cap);
                 }
             }
             let named_val = self.get_str(item, "groups")?;
             let has_named = !self.is_undefined(named_val);
-            let matched_units = utf16_units(&matched);
             let replacement = if functional {
-                let mut args = vec![self.new_string(&matched)?];
+                let mut args = vec![self.new_string_units(&matched)?];
                 args.extend(capture_vals.iter().copied());
                 args.push(Val::number(position as f64));
-                args.push(self.new_string(&text)?);
+                args.push(self.new_string_units(&units)?);
                 // ECMA-262 §22.2.6.10 step 16: when the match carries named
                 // captures the groups object is the replacer's final argument.
                 if has_named {
                     args.push(named_val);
                 }
                 let called = self.call_value(replace, Val::undef(), &args, CallMode::Call)?;
-                self.to_string(called)?
+                self.string_units(called)?
             } else {
                 // Step 14.l.i: a substitution string coerces the named captures
                 // through `ToObject` before any `$<name>` expansion, so a
@@ -9205,7 +9215,7 @@ impl<'gc> Interp<'gc> {
                 };
                 self.get_substitution(
                     &matched,
-                    &text,
+                    &units,
                     position,
                     &capture_texts,
                     &replace_string,
@@ -9213,15 +9223,16 @@ impl<'gc> Interp<'gc> {
                 )?
             };
             if position >= next_position {
-                accumulated.push_str(&slice_units(&units, next_position, position));
-                accumulated.push_str(&replacement);
-                next_position = position.saturating_add(matched_units.len());
+                let head = next_position.min(length_s);
+                accumulated.extend_from_slice(&units[head..position]);
+                accumulated.extend_from_slice(&replacement);
+                next_position = position.saturating_add(matched.len());
             }
         }
         if next_position < length_s {
-            accumulated.push_str(&slice_units(&units, next_position, length_s));
+            accumulated.extend_from_slice(&units[next_position..]);
         }
-        self.new_string(&accumulated)
+        self.new_string_units(&accumulated)
     }
 
     /// `RegExp.prototype [Symbol.split]` (ECMA-262 §22.2.6.11): splits through
@@ -9236,8 +9247,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Symbol.split requires an object receiver"));
         }
-        let text = self.to_string(string)?;
-        let units = utf16_units(&text);
+        let units = self.string_units(string)?;
         let size = units.len();
         // `SpeciesConstructor` (ECMA-262 §22.2.4.2): constructor lookup,
         // @@species override, falling back to the intrinsic RegExp.
@@ -9277,9 +9287,9 @@ impl<'gc> Interp<'gc> {
         }
         let mut length_a = 0u32;
         if size == 0 {
-            let z = self.regexp_exec_abstract(splitter, &text)?;
+            let z = self.regexp_exec_abstract(splitter, &units)?;
             if z.cell.is_none() {
-                let whole = self.new_string(&text)?;
+                let whole = self.new_string_units(&units)?;
                 self.create_data_index(out, 0, whole)?;
             }
             return Ok(out);
@@ -9296,7 +9306,7 @@ impl<'gc> Interp<'gc> {
                 return Err(self.type_error("split iteration limit"));
             }
             self.set_str(splitter, "lastIndex", Val::number(q as f64), true)?;
-            let z = self.regexp_exec_abstract(splitter, &text)?;
+            let z = self.regexp_exec_abstract(splitter, &units)?;
             if z.cell.is_none() {
                 q = advance_string_index(&units, q, unicode_matching);
                 continue;
@@ -9307,8 +9317,9 @@ impl<'gc> Interp<'gc> {
                 q = advance_string_index(&units, q, unicode_matching);
                 continue;
             }
-            let segment = slice_units(&units, u32::try_from(p).unwrap_or(0) as usize, q);
-            let seg_val = self.new_string(&segment)?;
+            let from = p.min(size);
+            let to = q.clamp(from, size);
+            let seg_val = self.new_string_units(&units[from..to])?;
             self.create_data_index(out, length_a, seg_val)?;
             length_a += 1;
             if length_a == cap {
@@ -9327,8 +9338,7 @@ impl<'gc> Interp<'gc> {
             }
             q = p;
         }
-        let tail = slice_units(&units, p, size);
-        let tail_val = self.new_string(&tail)?;
+        let tail_val = self.new_string_units(&units[p.min(size)..])?;
         self.create_data_index(out, length_a, tail_val)?;
         Ok(out)
     }
@@ -9344,7 +9354,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Symbol.matchAll requires an object receiver"));
         }
-        let text = self.to_string(string)?;
+        let text_units = self.string_units(string)?;
         let ctor_val = self.get_str(this, "constructor")?;
         let species = if self.is_undefined(ctor_val) {
             self.get_str(self.global_val(), "RegExp")?
@@ -9391,7 +9401,10 @@ impl<'gc> Interp<'gc> {
             // The cursor lives in the clone's `lastIndex`; `iter_index` carries
             // the `fullUnicode` flag the matched-empty step advances by.
             cell.iter_index = u32::from(full_unicode);
-            cell.text.clone_from(&text);
+            // The subject rides in the cell's exact code units; `text` keeps
+            // its lossy display copy (ECMA-262 §6.1.4).
+            cell.text = String::from_utf16_lossy(&text_units);
+            cell.code_units = text_units;
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -9407,11 +9420,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let (text, global, unicode) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (
-                object.text.clone(),
-                object.number == 1.0,
-                object.iter_index != 0,
-            )
+            let units = if object.code_units.is_empty() {
+                utf16_units(&object.text)
+            } else {
+                object.code_units.clone()
+            };
+            (units, object.number == 1.0, object.iter_index != 0)
         };
         let target = self
             .scope
@@ -9432,11 +9446,10 @@ impl<'gc> Interp<'gc> {
             return self.iter_result(result, false);
         }
         let matched = self.get_str(result, "0")?;
-        if self.to_string(matched)?.is_empty() {
-            let units = utf16_units(&text);
+        if self.string_units(matched)?.is_empty() {
             let last = self.get_str(rx, "lastIndex")?;
             let this_index = self.to_length(last)? as usize;
-            let next = advance_string_index(&units, this_index, unicode);
+            let next = advance_string_index(&text, this_index, unicode);
             self.set_str(rx, "lastIndex", Val::number(next as f64), true)?;
         }
         self.iter_result(result, false)
@@ -9454,13 +9467,13 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(this)? {
             return Err(self.type_error("Symbol.search requires an object receiver"));
         }
-        let text = self.to_string(string)?;
+        let units = self.string_units(string)?;
         let previous = self.get_str(this, "lastIndex")?;
         let zero = Val::number(0.0);
         if !self.same_value(previous, zero)? {
             self.set_str(this, "lastIndex", zero, true)?;
         }
-        let result = self.regexp_exec_abstract(this, &text)?;
+        let result = self.regexp_exec_abstract(this, &units)?;
         let current = self.get_str(this, "lastIndex")?;
         if !self.same_value(current, previous)? {
             self.set_str(this, "lastIndex", previous, true)?;
@@ -9688,18 +9701,18 @@ impl<'gc> Interp<'gc> {
     /// (ECMA-262 §22.2.7.1 step 36, §22.1.3.2).
     pub(crate) fn regexp_result_flagged(
         &mut self,
-        text: &str,
+        units: &[u16],
         found: &ReMatch,
         has_indices: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let units = utf16_units(text);
         let array = self.new_array()?;
-        let full = slice_units(&units, found.start, found.end);
-        let full = self.new_string(&full)?;
+        let from = found.start.min(units.len());
+        let to = found.end.clamp(from, units.len());
+        let full = self.new_string_units(&units[from..to])?;
         self.create_data_index(array, 0, full)?;
         for (offset, group) in found.groups.iter().enumerate() {
             let value = match group {
-                Some(text) => self.new_string(text)?,
+                Some(text) => self.new_string_units(text)?,
                 None => Val::undef(),
             };
             let index = u32::try_from(offset.saturating_add(1)).unwrap_or(u32::MAX);
@@ -9707,7 +9720,7 @@ impl<'gc> Interp<'gc> {
         }
         let start = u32::try_from(found.start).unwrap_or(u32::MAX);
         self.create_data_str(array, "index", Val::number(f64::from(start)))?;
-        let input = self.new_string(text)?;
+        let input = self.new_string_units(units)?;
         self.create_data_str(array, "input", input)?;
         // ECMA-262 §22.2.7.1 step 33-35: the `groups` property is always a
         // data property of the result — undefined for nameless patterns, else
@@ -9724,7 +9737,7 @@ impl<'gc> Interp<'gc> {
                 })
                 .and_then(|index| capture_text(&found.groups, index))
                 {
-                    Some(text) => self.new_string(text)?,
+                    Some(units) => self.new_string_units(units)?,
                     None => Val::undef(),
                 };
                 self.create_data_str(groups_obj, name, value)?;
@@ -13044,27 +13057,36 @@ impl<'gc> Interp<'gc> {
     /// 9-13 carry the legacy statics derived from the last match — input,
     /// lastMatch, lastParen, leftContext, rightContext (ECMA-262 §B.2.4).
     /// Positions arrive in the input's own code units.
+    /// The statics store display text, so an unpaired surrogate inside a
+    /// capture is spelled lossily here — the observable match results built by
+    /// `regexp_result_flagged` keep the exact units.
     fn note_match(
         &mut self,
-        groups: &[Option<String>],
-        input: &str,
+        groups: &[Option<Vec<u16>>],
+        units: &[u16],
         start: usize,
         end: usize,
     ) -> Result<(), Fail<'gc>> {
         for index in 0..9 {
-            let text = groups.get(index).cloned().flatten().unwrap_or_default();
+            let text = groups
+                .get(index)
+                .and_then(|group| group.as_deref())
+                .map(String::from_utf16_lossy)
+                .unwrap_or_default();
             self.regexp_statics[index].clone_from(&text);
         }
-        let units = utf16_units(input);
-        let slice = |from: usize, to: usize| {
-            slice_units(&units, from.min(units.len()), to.min(units.len()))
-        };
-        input.clone_into(&mut self.regexp_statics[9]);
+        let slice = |from: usize, to: usize| slice_units(units, from, to);
+        String::from_utf16_lossy(units).clone_into(&mut self.regexp_statics[9]);
         self.regexp_statics[10] = slice(start, end);
         let last_paren = groups
             .iter()
             .rev()
-            .find_map(|group| group.as_ref().filter(|text| !text.is_empty()).cloned())
+            .find_map(|group| {
+                group
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .map(String::from_utf16_lossy)
+            })
             .unwrap_or_default();
         self.regexp_statics[11] = last_paren;
         self.regexp_statics[12] = slice(0, start);
@@ -13493,11 +13515,11 @@ fn string_length(text: &str) -> f64 {
     utf16_units(text).len() as f64
 }
 
-fn index_char(text: &str, key: &PKey) -> Option<String> {
+fn index_char(text: &str, key: &PKey) -> Option<u16> {
     let PKey::Index(index) = key else { return None };
-    let units = utf16_units(text);
-    let unit = units.get(value::u32_as_usize(*index)).copied()?;
-    Some(String::from_utf16_lossy(&[unit]))
+    utf16_units(text)
+        .get(value::u32_as_usize(*index))
+        .copied()
 }
 
 fn is_length(key: &PKey) -> bool {
@@ -13602,8 +13624,8 @@ fn resolved_named_capture(
         .map(|(index, _)| *index)
 }
 
-/// Capture text for a 1-based group index.
-fn capture_text(groups: &[Option<String>], index: u16) -> Option<&String> {
+/// Capture text units for a 1-based group index.
+fn capture_text(groups: &[Option<Vec<u16>>], index: u16) -> Option<&Vec<u16>> {
     let slot = usize::from(index).checked_sub(1)?;
     groups.get(slot).and_then(Option::as_ref)
 }
@@ -13614,12 +13636,7 @@ fn capture_span(spans: &[Option<(usize, usize)>], index: u16) -> Option<(usize, 
 }
 
 fn to_rematch(item: &ae_regex::Match, compiled: &RegExp) -> ReMatch {
-    let groups = item
-        .groups
-        .iter()
-        .skip(1)
-        .map(|group| group.as_ref().map(|units| String::from_utf16_lossy(units)))
-        .collect();
+    let groups = item.groups.iter().skip(1).cloned().collect();
     let names = compiled
         .named_groups()
         .iter()

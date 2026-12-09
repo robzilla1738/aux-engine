@@ -5,6 +5,7 @@
 //! Spec: CSS Cascade Level 5, W3C Selectors Level 4 §18 (evaluating selectors),
 //! CSS Scoping Level 1, and CSS Custom Properties Level 1 §3.
 
+pub mod anchor;
 pub mod bloom;
 pub mod cascade;
 pub mod computed;
@@ -21,6 +22,12 @@ pub mod starting;
 pub mod ua;
 pub mod view_transition;
 
+pub use anchor::{
+    AnchorBox, AnchorCandidate, AnchorContext, AnchorFunction, AnchorName, AnchorParseError,
+    AnchorQuery, AnchorResolver, AnchorSide, AnchorSize, AnchorSizeFunction, AnchorValue, Axis,
+    Direction, InsetProperty, PhysicalSide, PositionAnchor, Unresolvable, WritingMode,
+    anchor_names, anchor_size_default, is_absolutely_positioned,
+};
 pub use bloom::StyleBloom;
 pub use cascade::{CascadeOrigin, Importance, cascade_declarations, expand_shorthands};
 pub use computed::{

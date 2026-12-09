@@ -14,11 +14,13 @@
 //! keeps one JavaScript identity for the life of the realm. The cache is a
 //! strong reference, so a wrapper outlives its node after removal.
 //!
-//! `childNodes` returns a fresh `NodeList` snapshot on every read. It is not live.
-//! `children`, `querySelectorAll`, `getElementsByTagName`, and
-//! `getElementsByClassName` return the matching static collection interface
-//! (`HTMLCollection` or `NodeList`) over the same kind of snapshot; live
-//! collections are a later lane. `attributes` is a snapshot of plain
+//! `childNodes` and `children` are `[SameObject]` live collections: one object
+//! per scope, re-reading the host on every `length`, `item`, indexed read,
+//! named lookup, and iteration (WHATWG DOM §4.2.6, §4.8, §4.9).
+//! `getElementsByTagName` and `getElementsByClassName` return a fresh live
+//! collection per call over the same `(scope, query)` pair, and
+//! `querySelectorAll` stays a static `NodeList` snapshot as its specification
+//! requires. `attributes` is a snapshot of plain
 //! `{ name, value }` objects rather than a live `NamedNodeMap` of `Attr`
 //! wrappers (WHATWG DOM §4.9 is a later lane); `innerHTML`/`outerHTML` are host
 //! parse/serialize services. Selector queries
@@ -78,6 +80,18 @@ const NODE_TYPE_COMMENT: u16 = 8;
 const NODE_TYPE_DOCUMENT: u16 = 9;
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 const NODE_TYPE_FRAGMENT: u16 = 11;
+
+/// A `NodeList`/`HTMLCollection` over a fixed array captured at creation
+/// (`querySelectorAll`, WHATWG DOM §4.2.6).
+const COLLECTION_SNAPSHOT: u32 = 0;
+/// A live `NodeList` over the scope's `childNodes`.
+const COLLECTION_CHILD_NODES: u32 = 1;
+/// A live `HTMLCollection` over the scope's element children.
+const COLLECTION_CHILDREN: u32 = 2;
+/// A live `HTMLCollection` over the scope's `getElementsByTagName` matches.
+const COLLECTION_TAG_NAME: u32 = 3;
+/// A live `HTMLCollection` over the scope's `getElementsByClassName` matches.
+const COLLECTION_CLASS_NAME: u32 = 4;
 
 /// The HTML namespace, WHATWG Infra §6.
 const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
@@ -408,14 +422,12 @@ impl<'gc> Interp<'gc> {
         Ok(handle)
     }
 
-    /// A static `NodeList` or `HTMLCollection` over `handles`.
+    /// A static `NodeList` snapshot over `handles`.
     ///
-    /// Spec: WHATWG DOM §4.8 (`NodeList`) and §4.9 (`HTMLCollection`). The
-    /// collection is a platform object with a hidden array of the wrapper values,
-    /// an own non-writable indexed property per entry, and a `length` accessor on
-    /// the prototype. Liveness is deliberately out of scope: every read is a
-    /// snapshot taken when the bridge API was called, which is why the wrappers
-    /// are copied into a fixed array here.
+    /// Spec: WHATWG DOM §4.8 (`NodeList`) and §4.9 (`HTMLCollection`).
+    /// `querySelectorAll` is specified as a static collection: the wrappers are
+    /// copied into a fixed array, an own non-writable indexed property mirrors
+    /// every entry, and the `length` accessor reads the snapshot size.
     fn dom_collection(
         &mut self,
         handles: &[u64],
@@ -452,68 +464,232 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
-    /// The hidden items array of a collection receiver, with the Web IDL brand check.
-    fn dom_collection_items(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    /// A live `NodeList` or `HTMLCollection` over a host query.
+    ///
+    /// Spec: WHATWG DOM §4.2.6 (`getElementsBy*`), §4.8 (`NodeList`), §4.9
+    /// (`HTMLCollection`). The cell stores the scope handle in `text`, the query
+    /// kind in `iter_index`, and the query argument in `name`; every `length`,
+    /// `item`, indexed read, named lookup, and iteration re-runs the query
+    /// against the host, so tree mutations are visible through every path.
+    fn dom_live_collection(
+        &mut self,
+        scope: u64,
+        source: u32,
+        argument: &str,
+        proto_root: &str,
+        collection_kind: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(proto_root)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
+            cell.proto = token.field(proto);
+            cell.text = scope.to_string();
+            argument.clone_into(&mut cell.name);
+            cell.iter_index = source;
+            cell.primitive_id = collection_kind;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// One `[SameObject]` live collection per scope handle.
+    ///
+    /// Spec: WHATWG DOM §4.4 (`Node.childNodes`) and §4.2.6
+    /// (`ParentNode.children`) are `[SameObject]` readonly attributes, so
+    /// repeated reads return the same object while its contents stay live.
+    fn dom_cached_collection(
+        &mut self,
+        scope: u64,
+        key_prefix: char,
+        source: u32,
+        proto_root: &str,
+        collection_kind: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache_cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("{key_prefix}{scope}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let collection =
+            self.dom_live_collection(scope, source, "", proto_root, collection_kind)?;
+        self.def_val(cache_cell, &PKey::Str(key), collection, true, false, false)?;
+        Ok(collection)
+    }
+
+    /// The brand-checked cell of a `NodeList`/`HTMLCollection` receiver.
+    fn dom_collection_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_COLLECTION {
             return Err(self.type_error("Illegal invocation"));
         }
-        match self
-            .scope
-            .read_field(cell, |collection| &collection.target)
-            .map_err(fail_gc)?
-        {
-            Some(items) => Ok(Val::from_cell(items)),
-            None => Err(host("DOM collection lost its items")),
+        Ok(cell)
+    }
+
+    /// The collection's members in tree order.
+    ///
+    /// A live collection re-runs its `(scope, query)` host call on every read;
+    /// a snapshot collection reads the wrappers captured at creation.
+    fn dom_collection_handles(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<u64>, Fail<'gc>> {
+        let (source, scope_text, argument) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.iter_index, object.text.clone(), object.name.clone())
+        };
+        if source == COLLECTION_SNAPSHOT {
+            let items = match self
+                .scope
+                .read_field(cell, |collection| &collection.target)
+                .map_err(fail_gc)?
+            {
+                Some(items) => Val::from_cell(items),
+                None => return Err(host("DOM collection lost its items")),
+            };
+            let length = self.length_of(items)?;
+            let length = if length.is_finite() && length > 0.0 {
+                length as usize
+            } else {
+                0
+            };
+            let mut handles = Vec::with_capacity(length);
+            for index in 0..length {
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                let wrapper = self.get_index(items, index)?;
+                let Some(wrapper) = wrapper.cell else {
+                    return Err(host("DOM collection lost a wrapper"));
+                };
+                handles.push(self.dom_cell_handle(wrapper)?);
+            }
+            return Ok(handles);
         }
+        let scope = scope_text
+            .parse::<u64>()
+            .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
+        match source {
+            COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
+            COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
+            COLLECTION_TAG_NAME => {
+                self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &argument))
+            }
+            COLLECTION_CLASS_NAME => {
+                self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
+            }
+            _ => Err(host("DOM collection has an unknown source")),
+        }
+    }
+
+    /// Whether a collection cell is host-backed (live) rather than a fixed
+    /// `querySelectorAll` snapshot.
+    pub(crate) fn dom_collection_is_live(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index != COLLECTION_SNAPSHOT)
+    }
+
+    /// The number of members the collection currently has.
+    pub(crate) fn dom_collection_member_count(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<u32, Fail<'gc>> {
+        let length = self.dom_collection_handles(cell)?.len();
+        Ok(u32::try_from(length).unwrap_or(u32::MAX))
+    }
+
+    /// Whether `index` is a supported property index of the collection.
+    pub(crate) fn dom_collection_has_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<bool, Fail<'gc>> {
+        let handles = self.dom_collection_handles(cell)?;
+        Ok((index as usize) < handles.len())
     }
 
     /// `NodeList.prototype.length` / `HTMLCollection.prototype.length` getter,
-    /// WHATWG DOM §4.8/§4.9.
+    /// WHATWG DOM §4.8/§4.9. Live collections re-read the host.
     pub(crate) fn dom_collection_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(cell) = this.cell else {
-            return Err(self.type_error("Illegal invocation"));
-        };
-        if self.kind(cell)? != KIND_DOM_COLLECTION {
-            return Err(self.type_error("Illegal invocation"));
+        let cell = self.dom_collection_cell(this)?;
+        let length = self.dom_collection_member_count(cell)?;
+        Ok(Val::number(f64::from(length)))
+    }
+
+    /// The collection's value at `index`, for the indexed property getter and
+    /// `item` (WHATWG DOM §4.8/§4.9). An out-of-range index is `None` for the
+    /// getter — the ordinary lookup answers `undefined` — and `null` for `item`.
+    pub(crate) fn dom_collection_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let handles = self.dom_collection_handles(cell)?;
+        match handles.get(index as usize) {
+            Some(handle) => Ok(Some(self.dom_wrap(*handle)?)),
+            None => Ok(None),
         }
-        let length = self.scope.get(cell).map_err(fail_gc)?.length;
-        Ok(Val::number(length))
     }
 
     /// `NodeList.prototype.item` / `HTMLCollection.prototype.item`, WHATWG DOM
-    /// §4.8/§4.9. `index` is an `unsigned long`; anything outside the snapshot
+    /// §4.8/§4.9. `index` is an `unsigned long`; anything outside the collection
     /// answers `null`.
     pub(crate) fn dom_collection_item(
         &mut self,
         this: Val<'gc>,
         index: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let items = self.dom_collection_items(this)?;
-        let integer = self.to_integer(index)?;
-        let length = self.dom_collection_length(this)?;
-        let Some(length) = self.as_number(length) else {
-            return Ok(Val::null());
-        };
-        if integer < 0.0 || integer >= length {
-            return Ok(Val::null());
+        let cell = self.dom_collection_cell(this)?;
+        let index = self.dom_unsigned_long(index)?;
+        match self.dom_collection_index(cell, index)? {
+            Some(value) => Ok(value),
+            None => Ok(Val::null()),
         }
-        let index = u32::try_from(integer as u64).unwrap_or(u32::MAX);
-        self.get(items, PKey::Index(index), items)
     }
 
-    /// `HTMLCollection.prototype.namedItem`. Named lookup is not part of this
-    /// static-snapshot tier, so every name answers `null`; the member exists so
-    /// feature detection and the `HTMLCollection` shape are correct.
+    /// `HTMLCollection.prototype.namedItem`, WHATWG DOM §4.9: the first member
+    /// whose ID is `name`, or, failing that, whose `name` attribute is `name`.
+    /// The empty string never matches.
     pub(crate) fn dom_collection_named_item(
         &mut self,
         this: Val<'gc>,
-        _name: Val<'gc>,
+        name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_collection_items(this)?;
+        let cell = self.dom_collection_cell(this)?;
+        let name = self.to_string(name)?;
+        if name.is_empty() {
+            return Ok(Val::null());
+        }
+        let handles = self.dom_collection_handles(cell)?;
+        for handle in &handles {
+            let id = self.dom_host_call(|host| host.get_attribute(*handle, "id"))?;
+            if id.as_deref() == Some(name.as_str()) {
+                return self.dom_wrap(*handle);
+            }
+        }
+        for handle in &handles {
+            let attribute = self.dom_host_call(|host| host.get_attribute(*handle, "name"))?;
+            if attribute.as_deref() == Some(name.as_str()) {
+                return self.dom_wrap(*handle);
+            }
+        }
         Ok(Val::null())
+    }
+
+    /// The collection's current members as a fresh array of wrapper values.
+    ///
+    /// `forEach` and the iterators step this stable list, so a callback that
+    /// mutates the tree cannot shift the remaining elements mid-iteration.
+    fn dom_collection_value_array(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handles = self.dom_collection_handles(cell)?;
+        let items = self.new_array()?;
+        for (index, handle) in handles.iter().enumerate() {
+            let wrapper = self.dom_wrap(*handle)?;
+            self.set_str(items, &index.to_string(), wrapper, false)?;
+        }
+        Ok(items)
     }
 
     /// `NodeList.prototype.forEach`, WHATWG DOM §4.8 and Web IDL §3.7.4.
@@ -523,15 +699,15 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let items = self.dom_collection_items(this)?;
+        let cell = self.dom_collection_cell(this)?;
         if !self.is_callable(callback)? {
             return Err(self.type_error("NodeList.forEach callback is not callable"));
         }
-        let length = self.dom_collection_length(this)?;
-        let length = self.as_number(length).unwrap_or(0.0);
+        let items = self.dom_collection_value_array(cell)?;
+        let length = self.length_of(items)?;
         let mut index = 0u32;
         while f64::from(index) < length {
-            let value = self.get(items, PKey::Index(index), items)?;
+            let value = self.get_index(items, index)?;
             self.call_value(
                 callback,
                 this_arg,
@@ -544,14 +720,15 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `NodeList.prototype.values`/`keys`/`entries` and `[Symbol.iterator]`,
-    /// WHATWG DOM §4.8. The hidden array supplies the iterator, so the result is
-    /// the ordinary array iterator over the snapshot.
+    /// WHATWG DOM §4.8. The iterator runs over the members the collection holds
+    /// when the iterator is created.
     pub(crate) fn dom_node_list_iterator(
         &mut self,
         this: Val<'gc>,
         method: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let items = self.dom_collection_items(this)?;
+        let cell = self.dom_collection_cell(this)?;
+        let items = self.dom_collection_value_array(cell)?;
         let next = self.get_str(items, method)?;
         self.call_value(next, items, &[], CallMode::Call)
     }
@@ -611,8 +788,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let scope = self.dom_document_or_element_handle(this)?;
         let name = self.to_string(name)?;
-        let found = self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &name))?;
-        self.dom_collection(&found, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_live_collection(
+            scope,
+            COLLECTION_TAG_NAME,
+            &name,
+            DOM_HTML_COLLECTION_PROTO_ROOT,
+            1,
+        )
     }
 
     pub(crate) fn dom_get_elements_by_class_name(
@@ -622,8 +804,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let scope = self.dom_document_or_element_handle(this)?;
         let names = self.to_string(names)?;
-        let found = self.dom_host_call(|host| host.get_elements_by_class_name(scope, &names))?;
-        self.dom_collection(&found, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_live_collection(
+            scope,
+            COLLECTION_CLASS_NAME,
+            &names,
+            DOM_HTML_COLLECTION_PROTO_ROOT,
+            1,
+        )
     }
 
     /// `getElementById` restricted to descendants of `scope`.
@@ -1337,8 +1524,13 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_child_nodes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let children = self.dom_host_call(|host| host.child_nodes(handle))?;
-        self.dom_collection(&children, DOM_NODE_LIST_PROTO_ROOT, 0)
+        self.dom_cached_collection(
+            handle,
+            'k',
+            COLLECTION_CHILD_NODES,
+            DOM_NODE_LIST_PROTO_ROOT,
+            0,
+        )
     }
 
     pub(crate) fn dom_first_child(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1394,8 +1586,13 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_children(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let children = self.dom_host_call(|host| host.children(handle))?;
-        self.dom_collection(&children, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_cached_collection(
+            handle,
+            'h',
+            COLLECTION_CHILDREN,
+            DOM_HTML_COLLECTION_PROTO_ROOT,
+            1,
+        )
     }
 
     pub(crate) fn dom_child_element_count(

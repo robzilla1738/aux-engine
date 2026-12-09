@@ -1262,7 +1262,7 @@ fn scan_annotation(
             .map_err(|_| WastError::lexical(token_line, token_col, "malformed UTF-8 encoding"))?
     } else {
         let start = *pos;
-        while *pos < bytes.len() && is_annotation_id_char(bytes[*pos]) {
+        while *pos < bytes.len() && is_id_char(bytes[*pos]) {
             advance_position(bytes[*pos], pos, line, col);
         }
         if *pos == start {
@@ -1849,8 +1849,10 @@ fn read_instruction_head(input: &str, start: usize) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Identifier characters in annotation ids: the same set as text-format names.
-fn is_annotation_id_char(byte: u8) -> bool {
+/// Identifier characters after the `$` sigil. Shared by bare identifiers and
+/// annotation ids.
+/// Spec: WebAssembly 3.0 §6.1.1 (Text Format — Names).
+fn is_id_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
@@ -1877,6 +1879,22 @@ fn is_annotation_id_char(byte: u8) -> bool {
                 | b'|'
                 | b'~'
         )
+}
+
+/// Validate a bare token that begins with `$`. Quoted identifiers never reach
+/// this path: the lexer decodes them directly, so they can legally contain
+/// punctuation the bare grammar cannot spell.
+fn validate_bare_atom(atom: &str, line: usize, col: usize) -> Result<(), WastError> {
+    let Some(body) = atom.strip_prefix('$') else {
+        return Ok(());
+    };
+    if body.is_empty() {
+        return Err(WastError::lexical(line, col, "empty identifier"));
+    }
+    if !body.bytes().all(is_id_char) {
+        return Err(WastError::lexical(line, col, "unknown operator"));
+    }
+    Ok(())
 }
 
 fn lex_string(
@@ -1951,9 +1969,10 @@ fn lex_atom(
             format!("unexpected byte 0x{first_byte:02x}"),
         ));
     }
-    std::str::from_utf8(&bytes[start..*pos])
-        .map(ToOwned::to_owned)
-        .map_err(|_| WastError::lexical(token_line, token_col, "atom is not valid UTF-8"))
+    let atom = std::str::from_utf8(&bytes[start..*pos])
+        .map_err(|_| WastError::lexical(token_line, token_col, "atom is not valid UTF-8"))?;
+    validate_bare_atom(atom, token_line, token_col)?;
+    Ok(atom.to_owned())
 }
 
 fn advance_position(byte: u8, pos: &mut usize, line: &mut usize, col: &mut usize) {

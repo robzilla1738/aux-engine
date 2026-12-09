@@ -10,6 +10,7 @@ pub mod color;
 pub mod color_mix;
 pub mod conditional;
 pub mod contain;
+pub mod counter_style;
 pub mod media;
 pub mod parser;
 pub mod selector;
@@ -66,6 +67,14 @@ pub use contain::{
     ContainIntrinsicSize, ContainParseError, Containment, ContentVisibility, IntrinsicSize,
     parse_contain, parse_contain_intrinsic_size, parse_content_visibility,
     parse_intrinsic_size_axis,
+};
+
+pub use counter_style::{
+    AdditiveTuple, CounterRange, CounterRangeValue, CounterStyleDescriptor,
+    CounterStyleDescriptorError, CounterStyleParseError, CounterStyleRule, CounterStyleStatus,
+    CounterSymbol, CounterSystem, Negative, NoCounterStyleReason, Pad, RangeBound, SpeakAs,
+    SpecifiedDescriptors, parse_additive_symbols, parse_counter_style_name, parse_negative,
+    parse_pad, parse_range, parse_speak_as, parse_symbol, parse_symbols, parse_system,
 };
 
 pub use media::{

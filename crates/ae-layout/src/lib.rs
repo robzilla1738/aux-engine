@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
 //! `LayoutNG` fragment tree for block, inline, float, flex, grid, table, multicol,
-//! ruby, and basic `MathML` Core formatting.
+//! ruby, basic `MathML` Core, and inline SVG formatting.
 //!
 //! Spec: CSS 2.2 §8.3.1, §9.2.1.1, §9.3.1, §9.4.1, §9.4.2, §9.5, §9.6, §9.7, §10.1.4,
 //! §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7,
 //! §17.5.2, §17.6.1; CSS Display 3 §2.7; CSS Flexbox 1 §9; CSS Grid 1 §8–§9;
 //! CSS Multicol 1 §2–§4; CSS Containment 3 §2 and §4; CSS Text 3 §4–§5;
 //! CSS Text 4 `white-space` and `text-wrap`; `MathML` Core §2.2 and §3;
-//! CSS Anchor Positioning 1 §2.1–§2.4, §3.1, §3.2, and §5.1.
+//! CSS Anchor Positioning 1 §2.1–§2.4, §3.1, §3.2, and §5.1;
+//! SVG 2 §5.1, §8.2, §8.6–§8.9, §8.12, and §10.2; CSS Images 3 §4.3.1.
 
 mod anchor;
 mod block;
@@ -22,6 +23,7 @@ mod grid;
 mod inline;
 mod math;
 mod multicol;
+mod svg;
 mod table;
 mod token;
 mod tree;
@@ -36,5 +38,10 @@ pub use constraint::ConstraintSpace;
 pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
 pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
+pub use svg::{
+    SvgAlign, SvgAlignX, SvgAlignY, SvgLayout, SvgLength, SvgMeetOrSlice, SvgNode,
+    SvgPreserveAspectRatio, SvgRect, SvgSizing, SvgUsedSize, ViewBox, ViewportTransform,
+    layout_svg, layout_svg_with_sizing,
+};
 pub use token::BreakToken;
 pub use tree::{ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break};

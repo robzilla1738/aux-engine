@@ -2,9 +2,10 @@
 
 //! Tier 0 clean-room CSS engine parser primitives for Aux Engine:
 //! CSS Syntax Level 3 tokenization/parsing, CSS Values & Units Level 4,
-//! and CSS Color Level 4 & 5.
+//! CSS Color Level 4 & 5, and CSS Animations Level 1 & 2.
 
 pub mod anchor;
+pub mod animation;
 pub mod color;
 pub mod color_mix;
 pub mod conditional;
@@ -28,6 +29,15 @@ pub use anchor::{
     parse_anchor_name_property, parse_anchor_property, parse_anchor_size_function,
     parse_position_anchor, parse_position_area, parse_position_try, parse_position_try_fallbacks,
     parse_position_try_order,
+};
+pub use animation::{
+    AnimationDirection, AnimationFillMode, AnimationName, AnimationParseError, AnimationPlayState,
+    AnimationTiming, CubicBezier, EasingFunction, IterationCount, KeyframesName,
+    LinearControlPoint, LinearEasing, LinearEasingStop, StepPosition, StepsEasing,
+    parse_animation_delay, parse_animation_direction, parse_animation_duration,
+    parse_animation_fill_mode, parse_animation_iteration_count, parse_animation_name,
+    parse_animation_play_state, parse_animation_shorthand, parse_animation_shorthand_str,
+    parse_animation_timing_function, parse_keyframe_offsets, parse_keyframes_name,
 };
 pub use color::{
     ColorParseError, CssColor, HueInterpolationMethod, InterpolationColorSpace, Oklab, Oklch,

@@ -25,6 +25,7 @@ pub use discovery::{
     SystemFont, candidate_order, discover_system_fonts, load_matching_face, normalize_fonts,
 };
 pub use error::TextError;
+<<<<<<< HEAD
 pub use face::{Face, FontQuery, FontSet, GenericFamily, Variation, builtin_face};
 pub use linebreak::{
     BreakPoint, LineBreakRule, WordBreak, WrapOptions, line_break_opportunities, line_breaks,
@@ -410,3 +411,10 @@ mod tests {
         )
     }
 }
+=======
+pub use face::{Face, FontQuery, FontSet, Variation, builtin_face};
+pub use linebreak::line_break_opportunities;
+pub use shape::{
+    Cluster, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, shape_text, shape_text_with,
+};
+>>>>>>> lane/aux50-25

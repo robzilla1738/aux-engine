@@ -49,6 +49,8 @@ const FLAG_TRUSTED: u32 = 1 << 5;
 const FLAG_DISPATCHING: u32 = 1 << 6;
 /// `EventInit.composed`. Retained even though this tier has no shadow trees.
 const FLAG_COMPOSED: u32 = 1 << 7;
+/// The event completed a dispatch; `composedPath()` returns an empty path.
+const FLAG_DISPATCHED: u32 = 1 << 10;
 /// `eventPhase` occupies bits 8-9: 0 `NONE`, 1 `CAPTURING_PHASE`,
 /// 2 `AT_TARGET`, 3 `BUBBLING_PHASE`.
 const PHASE_SHIFT: u32 = 8;
@@ -340,6 +342,9 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
         let array = self.new_array()?;
+        if self.dom_event_flag(cell, FLAG_DISPATCHED)? {
+            return Ok(array);
+        }
         let Some(target) = self.dom_event_handle(cell, 0)? else {
             return Ok(array);
         };
@@ -456,9 +461,9 @@ impl<'gc> Interp<'gc> {
     /// `EventTarget.addEventListener(type, callback, options)`.
     ///
     /// Spec: WHATWG DOM §2.7. `options` is a boolean `capture` or a dictionary
-    /// with `capture` and `once`. This lane intentionally appends a new record
-    /// for a duplicate `(type, callback, capture)`: the task's listener identity
-    /// rule is that the same callback added twice runs twice.
+    /// with `capture` and `once`. A duplicate `(type, callback, capture)`
+    /// registration is a no-op (WHATWG DOM §2.7), and `once` is implemented by
+    /// removing the record before invoking the callback.
     pub(crate) fn dom_add_listener(
         &mut self,
         this: Val<'gc>,
@@ -486,6 +491,30 @@ impl<'gc> Interp<'gc> {
             flags |= LISTENER_ONCE;
         }
         let registry = self.dom_listener_registry()?;
+        // WHATWG DOM §2.7: adding an event listener with the same type,
+        // callback, and capture flag as an existing non-removed listener is a
+        // no-op. A removed record does not block re-adding the listener.
+        let length = self.dom_listener_count(registry)?;
+        for index in 0..length {
+            let record = self.get_str(registry, &index.to_string())?;
+            if record.cell.is_none() {
+                continue;
+            }
+            let record_handle = self.dom_record_string(record, 0)?;
+            let record_type = self.dom_record_string(record, 1)?;
+            let record_flags = self.dom_record_flags(record)?;
+            if record_handle != handle.to_string()
+                || record_type != type_name
+                || u32::from(record_flags & LISTENER_CAPTURE != 0) != u32::from(capture)
+                || record_flags & LISTENER_REMOVED != 0
+            {
+                continue;
+            }
+            let registered = self.get_str(record, "2")?;
+            if self.same_value(registered, callback)? {
+                return Ok(Val::undef());
+            }
+        }
         let record = self.new_array()?;
         let handle_text = self.new_string(&handle.to_string())?;
         let type_value = self.new_string(&type_name)?;
@@ -634,6 +663,7 @@ impl<'gc> Interp<'gc> {
         final_flags &= !PHASE_MASK;
         final_flags &= !FLAG_STOP_IMMEDIATE;
         final_flags &= !FLAG_STOP;
+        final_flags |= FLAG_DISPATCHED;
         self.dom_event_set_flags(event_cell, final_flags)?;
         self.dom_event_set_handle(event_cell, 1, None)?;
         Ok(Val::bool(

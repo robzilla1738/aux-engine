@@ -245,8 +245,8 @@ fn events_once_stop_propagation_and_remove_listener() -> TestResult {
 
     assert_eq!(window.eval("onceCount")?.value, "1");
     assert_eq!(window.eval("trace.join(',')")?.value, "document");
-    assert_eq!(window.eval("afterBoth")?.value, "2");
-    assert_eq!(window.eval("afterOne")?.value, "3");
+    assert_eq!(window.eval("afterBoth")?.value, "1");
+    assert_eq!(window.eval("afterOne")?.value, "1");
     Ok(())
 }
 
@@ -265,8 +265,10 @@ fn events_prevent_default_and_custom_event_detail_reach_script() -> TestResult {
         var untouched = host.dispatchEvent(plain);
 
         var details = [];
+        var pathDuring = false;
         document.addEventListener('custom', function (event) {
           details.push(event.detail.answer + ':' + event.detail.ok + ':' + (event.target === host));
+          pathDuring = event.composedPath()[0] === host;
         });
         var custom = new CustomEvent('custom', { bubbles: true, detail: { answer: 42, ok: true } });
         var customReturned = host.dispatchEvent(custom);
@@ -280,9 +282,7 @@ fn events_prevent_default_and_custom_event_detail_reach_script() -> TestResult {
     assert_eq!(window.eval("details.join(',')")?.value, "42:true:true");
     assert_eq!(window.eval("customReturned")?.value, "true");
     assert_eq!(window.eval("custom.detail.answer")?.value, "42");
-    assert_eq!(
-        window.eval("custom.composedPath()[0] === host")?.value,
-        "true"
-    );
+    assert_eq!(window.eval("pathDuring")?.value, "true");
+    assert_eq!(window.eval("custom.composedPath().length")?.value, "0");
     Ok(())
 }

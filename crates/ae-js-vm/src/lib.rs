@@ -6646,8 +6646,8 @@ mod dom_tests {
             ",
         )?;
         for source in [
-            "afterBoth === 2",
-            "afterOneRemoval === 3",
+            "afterBoth === 1",
+            "afterOneRemoval === 1",
             "stillCapture === 1",
             "afterCaptureRemoval === 1",
         ] {

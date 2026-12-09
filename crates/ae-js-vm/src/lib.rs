@@ -5203,6 +5203,30 @@ mod language_edge_tests {
     }
 
     #[test]
+    fn cross_realm_error_stack_setter_brands_its_type_error() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        // The stack setter's recursion guard is the same function object, not
+        // its native id: another realm's setter runs and brands the TypeError
+        // with its own realm, while this realm's own accessor throws here.
+        let value = realm
+            .eval(
+                "var setA = Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set;
+                 var other = $262.createRealm().global;
+                 var errB = new other.Error('m');
+                 setA.call(errB, 'sentinel');
+                 var installed = Object.prototype.hasOwnProperty.call(errB, 'stack') && errB.stack === 'sentinel';
+                 var threwB = false;
+                 try { setA.call(other.Error.prototype, 'x'); } catch (e) { threwB = e instanceof other.TypeError; }
+                 var threwA = false;
+                 try { setA.call(Error.prototype, 'x'); } catch (e) { threwA = e instanceof TypeError; }
+                 [installed, threwB, threwA].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true");
+        Ok(())
+    }
+
+    #[test]
     fn eval_declarations_are_checked_before_any_binding_is_created() -> Result<(), VmError> {
         let mut realm = realm()?;
         // An existing non-configurable, non-enumerable data property is not a

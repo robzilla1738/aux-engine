@@ -3711,7 +3711,7 @@ pub(crate) fn call<'gc>(
         N_SHADOW_EXPORT_GETTER => vm.shadow_export_getter(callee, arg(0)),
         N_SHADOW_IMPORT_ERROR => vm.shadow_import_error(callee, arg(0)),
         N_ERR_STACK_GET => vm.error_stack_get(this),
-        N_ERR_STACK_SET => vm.error_stack_set(this, arg(0)),
+        N_ERR_STACK_SET => vm.error_stack_set(callee, this, arg(0)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),
         N_OBJ_GROUP_BY => vm.group_by(arg(0), arg(1), false),
         N_MAP_GROUP_BY => vm.group_by(arg(0), arg(1), true),

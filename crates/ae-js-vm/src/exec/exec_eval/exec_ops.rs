@@ -10978,6 +10978,7 @@ impl<'gc> Interp<'gc> {
     /// inherited accessor with an own data property on the receiver.
     pub(crate) fn error_stack_set(
         &mut self,
+        callee: Val<'gc>,
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
@@ -11015,14 +11016,37 @@ impl<'gc> Interp<'gc> {
                     .map(|cell| self.kind(cell).map(|kind| kind == KIND_PROXY))
                     .transpose()?
                     .unwrap_or(false);
+                // Step 5 is `Set(this, "stack", value, true)`: an own accessor
+                // runs its setter. The only non-terminating shape is the
+                // accessor being this very function object (a prototype's own
+                // "stack" accessor), which the spec surfaces as a TypeError in
+                // that setter's realm. A distinct setter — including the twin
+                // installed on another realm's %Error.prototype% — runs in its
+                // own realm, so a cross-realm setter brands its TypeError with
+                // that realm.
                 if !is_proxy
                     && let Some(setter) = own.setter
-                    && let Some(setter_cell) = setter.cell
+                    && setter.cell.is_some()
+                    && setter.cell == callee.cell
                 {
-                    let native = self.scope.get(setter_cell).map_err(fail_gc)?.native_id;
-                    if native == crate::native::N_ERR_STACK_SET {
-                        return Err(self.type_error("Cannot set stack on the prototype itself"));
-                    }
+                    return Err(self.type_error("Cannot set stack on the prototype itself"));
+                }
+                if !is_proxy && let Some(setter) = own.setter {
+                    let slots = setter
+                        .cell
+                        .map(|cell| self.realm_slots_of(cell))
+                        .transpose()?
+                        .flatten();
+                    return match slots {
+                        Some(slots) => self
+                            .with_realm_slots(slots, |vm| {
+                                vm.call_value(setter, this, &[value], CallMode::Call)
+                            })
+                            .map(|_| Val::undef()),
+                        None => self
+                            .call_value(setter, this, &[value], CallMode::Call)
+                            .map(|_| Val::undef()),
+                    };
                 }
                 self.set(this, key.clone(), value, this, true)?;
                 return Ok(Val::undef());

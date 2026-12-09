@@ -5311,6 +5311,127 @@ mod language_edge_tests {
         assert_eq!(value, "true,true,true,true,true,true,true,true,true,true");
         Ok(())
     }
+
+    #[test]
+    fn is_well_formed_reads_utf16_code_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // A lone surrogate is a code-unit fact, not a scalar one: reading the
+        // lossy display text would report every such string as well-formed.
+        let value = realm
+            .eval(
+                r"var lead = '\uD83D', trail = '\uDCA9';
+                   [('a' + lead + 'c').isWellFormed(),
+                    (lead + trail).isWellFormed(),
+                    ('a' + trail + 'c').isWellFormed(),
+                    (trail + lead).isWellFormed(),
+                    (lead + trail).toWellFormed() === lead + trail,
+                    ('a' + lead).toWellFormed().charCodeAt(1) === 0xFFFD].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "false,true,false,false,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn string_pad_preserves_lone_surrogate_units() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // The pad string is truncated by code units, so cutting a surrogate
+        // pair leaves the leading unit intact instead of a replacement scalar.
+        let value = realm
+            .eval(
+                r"var poo = '\uD83D\uDCA9';
+                   var lead = '\uD83D';
+                   var front = 'abc'.padStart(6, poo);
+                   var back = 'abc'.padEnd(6, poo);
+                   var single = 'a'.padEnd(3, lead);
+                   [front.length,
+                    front.charCodeAt(0) === 0xD83D,
+                    front.charCodeAt(1) === 0xDCA9,
+                    front.charCodeAt(2) === 0xD83D,
+                    front.slice(3) === 'abc',
+                    back.length,
+                    back.charCodeAt(3) === 0xD83D,
+                    back.charCodeAt(4) === 0xDCA9,
+                    back.charCodeAt(5) === 0xD83D,
+                    single.charCodeAt(1) === 0xD83D,
+                    single.charCodeAt(2) === 0xD83D].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "6,true,true,true,true,6,true,true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn string_iterator_coerces_this_before_creating_the_iterator() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm
+            .eval(
+                r"var propagated = false, nullish = false;
+                   try {
+                     String.prototype[Symbol.iterator].call({ toString: function() { throw new RangeError('x'); } });
+                   } catch (e) { propagated = e instanceof RangeError; }
+                   try { String.prototype[Symbol.iterator].call(null); }
+                   catch (e) { nullish = e instanceof TypeError; }
+                   var step = String.prototype[Symbol.iterator].call(123).next();
+                   [propagated, nullish, step.value === '1', step.done === false].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn throw_type_error_is_one_frozen_intrinsic_per_realm() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // One function object backs both restricted Function.prototype
+        // properties and every unmapped arguments `callee`, its name is the
+        // anonymous non-configurable empty string, and it is non-extensible.
+        let value = realm
+            .eval(
+                r"var strictArgs = (function() { 'use strict'; return arguments; })();
+                   var thrower = Object.getOwnPropertyDescriptor(strictArgs, 'callee').get;
+                   var callerDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');
+                   var nonSimple = Object.getOwnPropertyDescriptor(
+                     (function(a = 0) { return arguments; })(), 'callee').get;
+                   var nameDesc = Object.getOwnPropertyDescriptor(thrower, 'name');
+                   var deleted = delete thrower.name;
+                   [thrower === callerDesc.get,
+                    thrower === callerDesc.set,
+                    thrower === nonSimple,
+                    nameDesc.value === '',
+                    nameDesc.writable === false,
+                    nameDesc.enumerable === false,
+                    nameDesc.configurable === false,
+                    deleted === false,
+                    Object.isExtensible(thrower) === false].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true,true,true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn throw_type_error_is_distinct_and_realm_branded() -> Result<(), VmError> {
+        let mut realm = cross_realm()?;
+        let value = realm
+            .eval(
+                r#"var other = $262.createRealm().global;
+                   function localArguments() { 'use strict'; return arguments; }
+                   var localThrower = Object.getOwnPropertyDescriptor(localArguments(), 'callee').get;
+                   var first = Object.getOwnPropertyDescriptor(
+                     other.Function('"use strict"; return arguments;')(), 'callee').get;
+                   var second = Object.getOwnPropertyDescriptor(
+                     other.Function('"use strict"; return arguments;')(), 'callee').get;
+                   var localBranded = false, otherBranded = false;
+                   try { localThrower(); } catch (e) { localBranded = e instanceof TypeError; }
+                   try { first(); } catch (e) { otherBranded = e instanceof other.TypeError; }
+                   [localThrower !== first, first === second,
+                    localBranded, otherBranded].join(',')"#,
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

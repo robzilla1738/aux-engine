@@ -26,7 +26,9 @@ pub use discovery::{
 };
 pub use error::TextError;
 pub use face::{Face, FontQuery, FontSet, GenericFamily, Variation, builtin_face};
-pub use linebreak::line_break_opportunities;
+pub use linebreak::{
+    BreakPoint, LineBreakRule, WordBreak, WrapOptions, line_break_opportunities, line_breaks,
+};
 pub use shape::{Cluster, ShapedGlyph, ShapedText, shape_text};
 
 /// Horizontal text metrics for one face at one used font size.

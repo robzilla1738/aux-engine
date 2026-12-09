@@ -20,7 +20,7 @@ use std::fmt;
 
 use ae_a11y::{Snapshot, SnapshotNode};
 use ae_gc::GcConfig;
-use ae_js_vm::{DomHostError, EvalOutcome, Realm, VmError};
+use ae_js_vm::{DomHost, DomHostError, EvalOutcome, Realm, VmError};
 
 use json::Json;
 
@@ -125,6 +125,15 @@ impl Session {
     /// document, which is the runtime tree, not the accessibility projection.
     pub fn attach_document(&mut self, bridge: Box<dyn DocumentBridge>) {
         self.document = Some(bridge);
+    }
+
+    /// Install `host` as the session realm's `document`, so evaluated scripts
+    /// and `DOM.getDocument` see the same tree.
+    ///
+    /// # Errors
+    /// The realm already has a document, or platform installation failed.
+    pub fn install_dom(&mut self, host: Box<dyn DomHost>) -> Result<(), SessionError> {
+        self.realm.install_dom(host).map_err(SessionError::Realm)
     }
 
     /// Answer one CDP JSON-RPC message. Protocol failures are JSON errors.

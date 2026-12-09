@@ -71,6 +71,9 @@ version = "0.1.0"
 dependencies = [
  "ae-a11y",
  "ae-devtools",
+ "ae-dom",
+ "ae-js-vm",
+ "ae-runtime",
 ]
 
 [[package]]

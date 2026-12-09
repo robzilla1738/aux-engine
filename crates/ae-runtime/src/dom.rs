@@ -19,12 +19,12 @@ mod selectors;
 
 /// One runtime document shared between the realm host and the embedder.
 #[derive(Debug)]
-pub(crate) struct RuntimeDomHost {
+pub struct RuntimeDomHost {
     document: Rc<RefCell<Document>>,
 }
 
 /// The embedder-visible half of an installed document.
-pub(crate) type DocumentRef = Rc<RefCell<Document>>;
+pub type DocumentRef = Rc<RefCell<Document>>;
 
 impl RuntimeDomHost {
     /// Creates a document with an `<html><body>` skeleton and its realm host.
@@ -34,9 +34,12 @@ impl RuntimeDomHost {
     /// `document.body` require (WHATWG HTML §7.3), which no parser in this
     /// tier would otherwise create.
     ///
+    /// The returned [`DocumentRef`] shares the tree with the host, so an
+    /// embedder can read the document while the realm owns the host.
+    ///
     /// # Errors
     /// Returns [`DomError`] when the heap, a node, or a tree operation fails.
-    pub(crate) fn new() -> Result<(Self, DocumentRef), DomError> {
+    pub fn new() -> Result<(Self, DocumentRef), DomError> {
         let mut document = Document::new()?;
         let root = document.root();
         let html = document.create_element("html")?;
@@ -103,6 +106,25 @@ fn unpack(handle: u64) -> NodeSlot {
     )
 }
 
+/// Packs a node slot into the opaque handle the realm stores.
+///
+/// An embedder that installs this host and keeps the returned [`DocumentRef`]
+/// uses this pair to read handles in devtools mappings.
+#[must_use]
+pub fn node_handle(slot: NodeSlot) -> u64 {
+    pack(slot)
+}
+
+/// Unpacks a runtime handle into an `ae-dom` slot.
+///
+/// # Panics
+/// Never: the halves always fit a `u32`, and an unknown index is rejected by
+/// `ae-dom` when it is dereferenced.
+#[must_use]
+pub fn node_slot(handle: u64) -> NodeSlot {
+    unpack(handle)
+}
+
 /// Selector failures carry their own DOM exception name: the selector string is script
 /// input, so a parse failure is `SyntaxError` rather than a host bug.
 fn selector_host_error(error: selectors::SelectorError) -> DomHostError {
@@ -114,7 +136,10 @@ fn selector_host_error(error: selectors::SelectorError) -> DomHostError {
     }
 }
 
-fn dom_host_error(error: DomError) -> DomHostError {
+/// Projects a tree failure onto the realm-facing [`DomHostError`], so an
+/// embedder bridge and the realm host report the same DOM exception names.
+#[must_use]
+pub fn dom_host_error(error: DomError) -> DomHostError {
     match error {
         DomError::TypeMismatch => {
             DomHostError::TypeMismatch("node has the wrong DOM type for this operation".to_owned())

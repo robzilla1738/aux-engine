@@ -546,6 +546,35 @@ impl Document {
         }
     }
 
+    /// Element local name as stored: ASCII-lowercase for HTML elements, verbatim for other
+    /// namespaces.
+    ///
+    /// Spec: WHATWG DOM §4.6 `Element.localName`. The selector engine needs the local name
+    /// and namespace separately; `Node.nodeName` cannot serve because it uppercases HTML
+    /// names and thus loses the distinction between `localName` and a foreign-content name.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not an element.
+    pub fn element_local_name(&self, node: NodeSlot) -> Result<&str, DomError> {
+        let index = self.require_element(node)?;
+        self.columns.local_name[index]
+            .as_deref()
+            .ok_or(DomError::InvalidNode)
+    }
+
+    /// Element namespace.
+    ///
+    /// Spec: WHATWG DOM §4.6 `Element.namespaceURI`. Every element is in a namespace in this
+    /// tree; HTML-document elements created by [`Self::create_element`] use
+    /// [`Namespace::Html`].
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not an element.
+    pub fn element_namespace(&self, node: NodeSlot) -> Result<Namespace, DomError> {
+        let index = self.require_element(node)?;
+        self.columns.namespace[index].ok_or(DomError::InvalidNode)
+    }
+
     /// `Node.textContent` getter for a document, element, fragment, character data,
     /// or document type.
     ///

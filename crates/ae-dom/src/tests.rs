@@ -1,5 +1,5 @@
 use ae_base::NodeSlot;
-use ae_html::{ShadowRootMode, SlotAssignmentMode};
+use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};
 
 use crate::{
     ClosedBy, CustomElementDefinition, CustomElementState, DialogPointer, Document, DomError,
@@ -1405,5 +1405,26 @@ fn element_text_content_skips_comments_but_child_offsets_count_them() -> Result<
     assert_eq!(doc.range_to_string(id)?, "cd");
     let whole = doc.create_range(div, 0, div, 3)?;
     assert_eq!(doc.range_to_string(whole)?, "abcd");
+    Ok(())
+}
+
+#[test]
+fn element_local_name_and_namespace_report_stored_data() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("DIV")?;
+    assert_eq!(doc.element_local_name(html)?, "div");
+    assert_eq!(doc.element_namespace(html)?, Namespace::Html);
+
+    let svg = doc.create_element_ns(Namespace::Svg, "linearGradient")?;
+    assert_eq!(doc.element_local_name(svg)?, "linearGradient");
+    assert_eq!(doc.element_namespace(svg)?, Namespace::Svg);
+
+    let text = doc.create_text("x")?;
+    assert_eq!(
+        doc.element_local_name(text),
+        Err(DomError::TypeMismatch),
+        "text nodes are not elements"
+    );
+    assert_eq!(doc.element_namespace(text), Err(DomError::TypeMismatch));
     Ok(())
 }

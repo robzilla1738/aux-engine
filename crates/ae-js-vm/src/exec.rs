@@ -262,7 +262,8 @@ impl Realm {
     /// stub. The wrapper cache is rooted on the heap, so a handle keeps the
     /// same JavaScript object for the life of the realm.
     ///
-    /// This lane has no `innerHTML`, selectors, or layout. Events are owned by
+    /// This lane has no `innerHTML` or layout. Selector queries are host services.
+    /// Events are owned by
     /// the VM: listeners and event objects live on the heap, and the host is
     /// consulted only for `Node.parentNode` while building the dispatch path.
     ///

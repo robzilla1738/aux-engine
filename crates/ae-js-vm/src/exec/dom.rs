@@ -15,9 +15,11 @@
 //! strong reference, so a wrapper outlives its node after removal.
 //!
 //! `childNodes` returns a fresh array snapshot on every read. It is not live.
-//! `children` is the same kind of snapshot, filtered to elements. Event dispatch
-//! lives in [`super::dom_event`]; `innerHTML`, selectors, and layout are outside
-//! this lane. `DocumentType` is reachable only from `Document.doctype`; its
+//! `children` is the same kind of snapshot, filtered to elements. Selector queries
+//! (`querySelector`, `querySelectorAll`, `getElementsBy*`, `matches`, `closest`) are host
+//! services: the VM checks the receiver and converts the selector, the host parses and
+//! matches. Event dispatch lives in [`super::dom_event`]; `innerHTML` and layout are
+//! outside this lane. `DocumentType` is reachable only from `Document.doctype`; its
 //! `before`/`after`/`replaceWith` ChildNode members are not installed, and
 //! `remove` comes from [`Node.prototype`] like every other wrapper.
 
@@ -240,6 +242,136 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// The receiver's handle, requiring the element node brand.
+    fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// The receiver's handle for `ParentNode` query methods.
+    ///
+    /// Spec: WHATWG DOM §4.2.6 — `querySelector`/`querySelectorAll` are on `ParentNode`,
+    /// so a Document, Element, or DocumentFragment receiver is valid and a Text, Comment,
+    /// or DocumentType receiver is not.
+    fn dom_parent_node_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if !matches!(
+            node_type,
+            NODE_TYPE_ELEMENT | NODE_TYPE_DOCUMENT | NODE_TYPE_FRAGMENT
+        ) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// The receiver's handle for `Document`/`Element` members that exclude fragments
+    /// (`getElementsByTagName`, `getElementsByClassName`, WHATWG DOM §4.2.6).
+    fn dom_document_or_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let node_type = self.dom_host_call(|host| host.node_type(handle))?;
+        if !matches!(node_type, NODE_TYPE_ELEMENT | NODE_TYPE_DOCUMENT) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// A fresh array wrapping each handle, reusing cached wrappers for identity stability.
+    fn dom_wrap_all(&mut self, handles: &[u64]) -> Result<Val<'gc>, Fail<'gc>> {
+        let array = self.new_array()?;
+        for (index, handle) in handles.iter().enumerate() {
+            let wrapper = self.dom_wrap(*handle)?;
+            self.set_str(array, &index.to_string(), wrapper, false)?;
+        }
+        Ok(array)
+    }
+
+    pub(crate) fn dom_query_selector(
+        &mut self,
+        this: Val<'gc>,
+        selector: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_parent_node_handle(this)?;
+        let selector = self.to_string(selector)?;
+        match self.dom_host_call(|host| host.query_selector(scope, &selector))? {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
+        }
+    }
+
+    pub(crate) fn dom_query_selector_all(
+        &mut self,
+        this: Val<'gc>,
+        selector: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_parent_node_handle(this)?;
+        let selector = self.to_string(selector)?;
+        let found = self.dom_host_call(|host| host.query_selector_all(scope, &selector))?;
+        self.dom_wrap_all(&found)
+    }
+
+    pub(crate) fn dom_matches(
+        &mut self,
+        this: Val<'gc>,
+        selector: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let selector = self.to_string(selector)?;
+        let matched = self.dom_host_call(|host| host.matches_selector(element, &selector))?;
+        Ok(Val::bool(matched))
+    }
+
+    pub(crate) fn dom_closest(
+        &mut self,
+        this: Val<'gc>,
+        selector: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let selector = self.to_string(selector)?;
+        match self.dom_host_call(|host| host.closest(element, &selector))? {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
+        }
+    }
+
+    pub(crate) fn dom_get_elements_by_tag_name(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_document_or_element_handle(this)?;
+        let name = self.to_string(name)?;
+        let found = self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &name))?;
+        self.dom_wrap_all(&found)
+    }
+
+    pub(crate) fn dom_get_elements_by_class_name(
+        &mut self,
+        this: Val<'gc>,
+        names: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_document_or_element_handle(this)?;
+        let names = self.to_string(names)?;
+        let found = self.dom_host_call(|host| host.get_elements_by_class_name(scope, &names))?;
+        self.dom_wrap_all(&found)
+    }
+
+    pub(crate) fn dom_get_element_by_id_in(
+        &mut self,
+        this: Val<'gc>,
+        id: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_element_handle(this)?;
+        let id = self.to_string(id)?;
+        match self.dom_host_call(|host| host.get_element_by_id_in(scope, &id))? {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
+        }
+    }
+
     pub(crate) fn dom_append_child(
         &mut self,
         this: Val<'gc>,
@@ -450,12 +582,7 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn dom_child_nodes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let children = self.dom_host_call(|host| host.child_nodes(handle))?;
-        let array = self.new_array()?;
-        for (index, child) in children.iter().enumerate() {
-            let wrapper = self.dom_wrap(*child)?;
-            self.set_str(array, &index.to_string(), wrapper, false)?;
-        }
-        Ok(array)
+        self.dom_wrap_all(&children)
     }
 
     pub(crate) fn dom_first_child(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -512,12 +639,7 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn dom_children(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let children = self.dom_host_call(|host| host.children(handle))?;
-        let array = self.new_array()?;
-        for (index, child) in children.iter().enumerate() {
-            let wrapper = self.dom_wrap(*child)?;
-            self.set_str(array, &index.to_string(), wrapper, false)?;
-        }
-        Ok(array)
+        self.dom_wrap_all(&children)
     }
 
     pub(crate) fn dom_child_element_count(
@@ -626,6 +748,7 @@ impl<'gc> Interp<'gc> {
             DomHostError::HierarchyRequest(message) => ("HierarchyRequestError", message),
             DomHostError::InvalidCharacter(message) => ("InvalidCharacterError", message),
             DomHostError::NotSupported(message) => ("NotSupportedError", message),
+            DomHostError::Syntax(message) => ("SyntaxError", message),
             DomHostError::Host(message) => ("UnknownError", message),
         };
         self.dom_exception(name, &message)

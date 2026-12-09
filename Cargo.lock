@@ -277,10 +277,12 @@ name = "ae-runtime"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-css",
  "ae-dom",
  "ae-gc",
  "ae-js-vm",
  "ae-storage",
+ "ae-style",
  "ae-url",
 ]
 

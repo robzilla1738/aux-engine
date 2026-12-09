@@ -7732,19 +7732,16 @@ fn math_inline_box_sits_on_line_baseline() -> Result<(), String> {
 fn math_unsupported_construct_is_explicit() -> Result<(), String> {
     let root_style = math_style("block math");
     let token = math_style("math");
-    let under = named(
-        "munder",
+    let style = named(
+        "mstyle",
         &token,
-        vec![
-            Node::Element(named("mi", &token, vec![Node::Text("x")])),
-            Node::Element(named("mo", &token, vec![Node::Text("_")])),
-        ],
+        vec![Node::Element(named("mi", &token, vec![Node::Text("x")]))],
     );
-    let root = named("math", &root_style, vec![Node::Element(under)]);
+    let root = named("math", &root_style, vec![Node::Element(style)]);
     expect_unsupported(
         layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
         "math",
-        "munder",
+        "mstyle",
     )
 }
 
@@ -9805,5 +9802,379 @@ fn a_grid_without_a_template_has_one_implicit_column() -> Result<(), String> {
     near("second x", kids[1].rect.x, 0.0)?;
     near("second y", kids[1].rect.y, 10.0)?;
     near("grid height", laid.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}
+
+
+#[test]
+fn math_limit_arity_is_explicit() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let under = named(
+        "munder",
+        &token,
+        vec![Node::Element(named("mi", &token, vec![Node::Text("x")]))],
+    );
+    let root = named("math", &root_style, vec![Node::Element(under)]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "math",
+        "limit-arity",
+    )
+}
+
+#[test]
+fn math_underscript_stacks_below_the_base() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let under = named(
+        "munder",
+        &token,
+        vec![
+            Node::Element(named("mi", &token, vec![Node::Text("x")])),
+            Node::Element(named("mn", &token, vec![Node::Text("6")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(under)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("under width", math.rect.width, 20.0)?;
+    near("under height", math.rect.height, 36.4)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("base x", texts[0].glyphs[0].x, 0.0)?;
+    near("base baseline", texts[0].glyphs[0].y, 16.0)?;
+    near("script x", texts[1].glyphs[0].x, 3.0)?;
+    near("script baseline", texts[1].glyphs[0].y, 33.6)?;
+    near("script advance", texts[1].glyphs[0].advance, 14.0)?;
+    Ok(())
+}
+
+#[test]
+fn math_overscript_stacks_above_the_base() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let over = named(
+        "mover",
+        &token,
+        vec![
+            Node::Element(named("mi", &token, vec![Node::Text("x")])),
+            Node::Element(named("mn", &token, vec![Node::Text("2")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(over)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("over width", math.rect.width, 20.0)?;
+    near("over height", math.rect.height, 36.4)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("base baseline", texts[0].glyphs[0].y, 32.4)?;
+    near("script x", texts[1].glyphs[0].x, 3.0)?;
+    near("script baseline", texts[1].glyphs[0].y, 11.2)?;
+    Ok(())
+}
+
+#[test]
+fn math_limits_combine_under_and_over() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let both = named(
+        "munderover",
+        &token,
+        vec![
+            Node::Element(named("mi", &token, vec![Node::Text("x")])),
+            Node::Element(named("mn", &token, vec![Node::Text("6")])),
+            Node::Element(named("mn", &token, vec![Node::Text("2")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(both)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("limits width", math.rect.width, 20.0)?;
+    near("limits height", math.rect.height, 52.8)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 3 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("base baseline", texts[0].glyphs[0].y, 32.4)?;
+    near("underscript baseline", texts[1].glyphs[0].y, 50.0)?;
+    near("overscript baseline", texts[2].glyphs[0].y, 11.2)?;
+    Ok(())
+}
+
+#[test]
+fn math_limit_centers_a_narrow_base_under_a_wide_script() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let over = named(
+        "mover",
+        &token,
+        vec![
+            Node::Element(named("mi", &token, vec![Node::Text("x")])),
+            Node::Element(named("mtext", &token, vec![Node::Text("abc")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(over)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("limit width", math.rect.width, 42.0)?;
+    near("limit height", math.rect.height, 36.4)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("base x", texts[0].glyphs[0].x, 11.0)?;
+    near("script x", texts[1].glyphs[0].x, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn math_display_large_operator_uses_the_display_scale() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let sum = named("mo", &token, vec![Node::Text("\u{2211}")]);
+    let root = named("math", &root_style, vec![Node::Element(sum)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("sum width", math.rect.width, 30.0)?;
+    near("sum height", math.rect.height, 30.0)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    near("sum baseline", texts[0].glyphs[0].y, 24.0)?;
+    near("sum advance", texts[0].glyphs[0].advance, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn math_display_large_operator_keeps_stacked_limits() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let under = named(
+        "munder",
+        &token,
+        vec![
+            Node::Element(named("mo", &token, vec![Node::Text("\u{2211}")])),
+            Node::Element(named("mn", &token, vec![Node::Text("5")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(under)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("sum limit width", math.rect.width, 30.0)?;
+    near("sum limit height", math.rect.height, 46.4)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("base baseline", texts[0].glyphs[0].y, 24.0)?;
+    near("script x", texts[1].glyphs[0].x, 8.0)?;
+    near("script baseline", texts[1].glyphs[0].y, 43.6)?;
+    Ok(())
+}
+
+#[test]
+fn math_inline_movable_limits_become_subscripts() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let inline = math_style("math");
+    let under = named(
+        "munder",
+        &inline,
+        vec![
+            Node::Element(named("mo", &inline, vec![Node::Text("\u{2211}")])),
+            Node::Element(named("mn", &inline, vec![Node::Text("5")])),
+        ],
+    );
+    let container = named("math", &inline, vec![Node::Element(under)]);
+    let root = element(&root_style, vec![Node::Text("A"), Node::Element(container)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("movable width", math.rect.width, 34.0)?;
+    near("movable height", math.rect.height, 22.8)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("base x", texts[0].glyphs[0].x, 20.0)?;
+    near("base advance", texts[0].glyphs[0].advance, 20.0)?;
+    near("base baseline", texts[0].glyphs[0].y, 16.0)?;
+    near("script x", texts[1].glyphs[0].x, 40.0)?;
+    near("script baseline", texts[1].glyphs[0].y, 20.0)?;
+    near("script advance", texts[1].glyphs[0].advance, 14.0)?;
+    Ok(())
+}
+
+#[test]
+fn math_inline_limits_stay_stacked_without_movablelimits() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let inline = math_style("math");
+    let under = named(
+        "munder",
+        &inline,
+        vec![
+            Node::Element(named("mi", &inline, vec![Node::Text("x")])),
+            Node::Element(named("mn", &inline, vec![Node::Text("6")])),
+        ],
+    );
+    let container = named("math", &inline, vec![Node::Element(under)]);
+    let root = element(&root_style, vec![Node::Text("A"), Node::Element(container)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("stacked width", math.rect.width, 20.0)?;
+    near("stacked height", math.rect.height, 36.4)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    near("base baseline", texts[0].glyphs[0].y, 16.0)?;
+    near("script baseline", texts[1].glyphs[0].y, 33.6)?;
+    Ok(())
+}
+
+#[test]
+fn math_fence_stretches_to_the_row_height() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let fraction = named(
+        "mfrac",
+        &token,
+        vec![
+            Node::Element(named("mn", &token, vec![Node::Text("1")])),
+            Node::Element(named("mn", &token, vec![Node::Text("2")])),
+        ],
+    );
+    let row = named(
+        "mrow",
+        &token,
+        vec![
+            Node::Element(named("mo", &token, vec![Node::Text("(")])),
+            Node::Element(fraction),
+            Node::Element(named("mo", &token, vec![Node::Text(")")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(row)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("row width", math.rect.width, 112.0)?;
+    near("row height", math.rect.height, 46.0)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 4 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("open x", texts[0].glyphs[0].x, 0.0)?;
+    near("open advance", texts[0].glyphs[0].advance, 46.0)?;
+    near("open baseline", texts[0].glyphs[0].y, 36.8)?;
+    near("numerator x", texts[1].glyphs[0].x, 46.0)?;
+    near("numerator baseline", texts[1].glyphs[0].y, 16.0)?;
+    near("denominator baseline", texts[2].glyphs[0].y, 42.0)?;
+    near("close x", texts[3].glyphs[0].x, 66.0)?;
+    near("close baseline", texts[3].glyphs[0].y, 36.8)?;
+    Ok(())
+}
+
+#[test]
+fn math_fence_row_without_a_reference_keeps_natural_metrics() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let row = named(
+        "mrow",
+        &token,
+        vec![
+            Node::Element(named("mo", &token, vec![Node::Text("(")])),
+            Node::Element(named("mo", &token, vec![Node::Text(")")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(row)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("row width", math.rect.width, 40.0)?;
+    near("row height", math.rect.height, 20.0)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    near("open advance", texts[0].glyphs[0].advance, 20.0)?;
+    near("open baseline", texts[0].glyphs[0].y, 16.0)?;
+    Ok(())
+}
+
+#[test]
+fn math_mover_stretches_an_inline_axis_base_to_the_script() -> Result<(), String> {
+    let root_style = math_style("block math");
+    let token = math_style("math");
+    let over = named(
+        "mover",
+        &token,
+        vec![
+            Node::Element(named("mo", &token, vec![Node::Text("\u{2192}")])),
+            Node::Element(named("mtext", &token, vec![Node::Text("abc")])),
+        ],
+    );
+    let root = named("math", &root_style, vec![Node::Element(over)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("stretched base width", math.rect.width, 42.0)?;
+    near("stretched base height", math.rect.height, 58.4)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    if texts.len() != 2 {
+        return Err(format!("{} text runs", texts.len()));
+    }
+    near("arrow advance", texts[0].glyphs[0].advance, 42.0)?;
+    near("arrow baseline", texts[0].glyphs[0].y, 50.0)?;
+    near("overscript x", texts[1].glyphs[0].x, 0.0)?;
+    near("overscript baseline", texts[1].glyphs[0].y, 11.2)?;
+    Ok(())
+}
+
+#[test]
+fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let inline = math_style("math");
+    let fraction = named(
+        "mfrac",
+        &inline,
+        vec![
+            Node::Element(named("mn", &inline, vec![Node::Text("1")])),
+            Node::Element(named("mn", &inline, vec![Node::Text("2")])),
+        ],
+    );
+    let container = named("math", &inline, vec![Node::Element(fraction)]);
+    let root = element(&root_style, vec![Node::Text("A"), Node::Element(container)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let math = math_box(&tree.fragment_tree.root)?;
+    near("fraction width", math.rect.width, 14.0)?;
+    near("fraction height", math.rect.height, 34.0)?;
+    let bar = math
+        .children
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::MathRule))
+        .ok_or("missing fraction bar")?;
+    near("bar y", bar.rect.y, 16.4)?;
+    near("bar width", bar.rect.width, 14.0)?;
+    let mut texts = Vec::new();
+    math_texts(math, &mut texts);
+    near("numerator baseline", texts[0].glyphs[0].y, 11.2)?;
+    near("numerator advance", texts[0].glyphs[0].advance, 14.0)?;
+    near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
     Ok(())
 }

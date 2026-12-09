@@ -21,9 +21,11 @@ mod shape;
 
 pub use bidi::{BaseDirection, BidiParams, UnicodeBidi, resolved_levels};
 pub use builtin::builtin_mono_font;
-pub use discovery::{SystemFont, discover_system_fonts};
+pub use discovery::{
+    SystemFont, candidate_order, discover_system_fonts, load_matching_face, normalize_fonts,
+};
 pub use error::TextError;
-pub use face::{Face, FontQuery, FontSet, Variation, builtin_face};
+pub use face::{Face, FontQuery, FontSet, GenericFamily, Variation, builtin_face};
 pub use linebreak::line_break_opportunities;
 pub use shape::{Cluster, ShapedGlyph, ShapedText, shape_text};
 

@@ -2,12 +2,17 @@
 
 //! System font enumeration.
 //!
-//! Spec: CSS Fonts 4 §5. The macOS path asks Core Text for descriptors and
-//! reads the font files itself. Other targets return
+//! Spec: CSS Fonts 4 §2.1.5 (generic families), §5.2 (matching font styles),
+//! and §5.3 (cluster matching). The macOS path asks Core Text for descriptors
+//! and reads the font files itself. Other targets return
 //! [`TextError::DiscoveryUnavailable`] instead of an empty success.
+//!
+//! Enumerator output is normalized (sorted and de-duplicated) so fallback order
+//! is stable, and [`candidate_order`] ranks descriptors with the §2.1.5 generic
+//! keywords and the §5.2 weight/stretch/style rules before any file is read.
 
 use crate::error::TextError;
-use crate::face::Face;
+use crate::face::{Face, FontQuery, GenericFamily, weight_rank};
 
 /// A face Core Text (or another enumerator) can load from a file.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +34,13 @@ pub struct SystemFont {
 }
 
 impl SystemFont {
+    /// Generic keywords this descriptor can resolve (CSS Fonts 4 §2.1.5), from
+    /// [`GenericFamily::classify`].
+    #[must_use]
+    pub fn generic_families(&self) -> Vec<GenericFamily> {
+        GenericFamily::classify(&self.family, &self.postscript)
+    }
+
     /// Reads the file and parses a face, preferring the collection index whose
     /// PostScript name matches.
     ///
@@ -61,18 +73,144 @@ impl SystemFont {
 
 /// Enumerates installed fonts.
 ///
+/// The result is normalized by [`normalize_fonts`].
+///
 /// # Errors
 /// Non-Apple targets return [`TextError::DiscoveryUnavailable`]. Apple targets
 /// return [`TextError::DiscoveryFailed`] when Core Text yields no loadable file.
 pub fn discover_system_fonts() -> Result<Vec<SystemFont>, TextError> {
     #[cfg(target_vendor = "apple")]
     {
-        crate::coretext::enumerate()
+        crate::coretext::enumerate().map(normalize_fonts)
     }
     #[cfg(not(target_vendor = "apple"))]
     {
         Err(TextError::DiscoveryUnavailable)
     }
+}
+
+/// Sorts enumerator output into a stable order and drops duplicate descriptors.
+///
+/// Descriptors order by family, style, weight, PostScript name, and path, all
+/// compared ASCII case-insensitively except the path. Two descriptors are
+/// duplicates when family, style, PostScript name, and path all agree: the same
+/// file can be reported once per Core Text collection.
+#[must_use]
+pub fn normalize_fonts(mut fonts: Vec<SystemFont>) -> Vec<SystemFont> {
+    fonts.sort_by(|left, right| {
+        left.family
+            .to_ascii_lowercase()
+            .cmp(&right.family.to_ascii_lowercase())
+            .then_with(|| {
+                left.style
+                    .to_ascii_lowercase()
+                    .cmp(&right.style.to_ascii_lowercase())
+            })
+            .then_with(|| left.weight.cmp(&right.weight))
+            .then_with(|| {
+                left.postscript
+                    .to_ascii_lowercase()
+                    .cmp(&right.postscript.to_ascii_lowercase())
+            })
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    fonts.dedup_by(|left, right| {
+        left.family.eq_ignore_ascii_case(&right.family)
+            && left.style.eq_ignore_ascii_case(&right.style)
+            && left.postscript.eq_ignore_ascii_case(&right.postscript)
+            && left.path == right.path
+    });
+    fonts
+}
+
+/// Ranks discovered fonts for `query` in CSS Fonts 4 §2.1.5 and §5.2 order.
+///
+/// 1. `query.families` in list order. An entry matches by name first, then as a
+///    generic keyword ([`GenericFamily`]) against
+///    [`SystemFont::generic_families`].
+/// 2. The remaining fonts, so a caller that walks the whole list still reaches
+///    a covering face (§5.3 leaves this order to the user agent).
+/// 3. Within one family: italic when requested, then the CSS weight distance,
+///    then the closest stretch.
+/// 4. Name, style, PostScript, and path break ties, so the order is
+///    deterministic across platforms.
+///
+/// Only descriptors are examined; no font file is read.
+#[must_use]
+pub fn candidate_order(fonts: &[SystemFont], query: &FontQuery) -> Vec<usize> {
+    let mut order = Vec::with_capacity(fonts.len());
+    let mut used = vec![false; fonts.len()];
+    for family in &query.families {
+        let mut group: Vec<usize> = fonts
+            .iter()
+            .enumerate()
+            .filter(|(index, font)| !used[*index] && matches_family(font, family))
+            .map(|(index, _)| index)
+            .collect();
+        sort_group(fonts, &mut group, query);
+        for index in &group {
+            used[*index] = true;
+        }
+        order.extend(group);
+    }
+    let mut rest: Vec<usize> = (0..fonts.len()).filter(|index| !used[*index]).collect();
+    sort_group(fonts, &mut rest, query);
+    order.extend(rest);
+    order
+}
+
+/// Loads the first font in [`candidate_order`] whose file parses.
+///
+/// An unreadable or unparsable file is skipped so one broken descriptor does not
+/// disable fallback for the rest of the list.
+///
+/// # Errors
+/// Returns [`TextError::DiscoveryFailed`] when `fonts` is empty or no candidate
+/// can be loaded.
+pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Face, TextError> {
+    for index in candidate_order(fonts, query) {
+        if let Some(font) = fonts.get(index)
+            && let Ok(face) = font.load()
+        {
+            return Ok(face);
+        }
+    }
+    Err(TextError::DiscoveryFailed)
+}
+
+fn matches_family(font: &SystemFont, family: &str) -> bool {
+    let family = family.trim();
+    font.family.eq_ignore_ascii_case(family)
+        || GenericFamily::parse(family)
+            .is_some_and(|generic| font.generic_families().contains(&generic))
+}
+
+fn sort_group(fonts: &[SystemFont], group: &mut [usize], query: &FontQuery) {
+    group.sort_by(|left, right| {
+        let (left, right) = (&fonts[*left], &fonts[*right]);
+        (left.italic != query.italic)
+            .cmp(&(right.italic != query.italic))
+            .then_with(|| {
+                weight_rank(query.weight, left.weight).cmp(&weight_rank(query.weight, right.weight))
+            })
+            .then_with(|| stretch_gap(left, query).total_cmp(&stretch_gap(right, query)))
+            .then_with(|| {
+                left.family
+                    .to_ascii_lowercase()
+                    .cmp(&right.family.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                left.style
+                    .to_ascii_lowercase()
+                    .cmp(&right.style.to_ascii_lowercase())
+            })
+            .then_with(|| left.postscript.cmp(&right.postscript))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+}
+
+fn stretch_gap(font: &SystemFont, query: &FontQuery) -> f64 {
+    (font.stretch - query.stretch).abs()
 }
 
 /// Maps a Core Text weight trait in −1..=1 onto CSS 1..=1000.
@@ -145,7 +283,38 @@ fn round_weight(value: f64) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{stretch_from_trait, weight_from_trait};
+    use super::{
+        SystemFont, candidate_order, load_matching_face, normalize_fonts, stretch_from_trait,
+        weight_from_trait,
+    };
+    use crate::error::TextError;
+    use crate::face::{FontQuery, GenericFamily};
+
+    fn font(
+        family: &str,
+        style: &str,
+        weight: u16,
+        stretch: f64,
+        italic: bool,
+        path: &str,
+    ) -> SystemFont {
+        SystemFont {
+            family: family.to_owned(),
+            postscript: format!("{}-{style}", family.replace(' ', "")),
+            style: style.to_owned(),
+            path: path.to_owned(),
+            weight,
+            stretch,
+            italic,
+        }
+    }
+
+    fn query(families: &[&str]) -> FontQuery {
+        FontQuery {
+            families: families.iter().map(|name| (*name).to_owned()).collect(),
+            ..FontQuery::default()
+        }
+    }
 
     #[test]
     fn trait_anchors() {
@@ -154,5 +323,140 @@ mod tests {
         assert_eq!(weight_from_trait(-0.4), 300);
         let stretch = stretch_from_trait(0.0);
         assert!(stretch > 99.0 && stretch < 101.0, "{stretch}");
+    }
+
+    #[test]
+    fn generic_families_follow_the_names() {
+        let menlo = font("Menlo", "Regular", 400, 100.0, false, "/menlo.ttf");
+        assert!(menlo.generic_families().contains(&GenericFamily::Monospace));
+        let ui = font(
+            ".AppleSystemUIFont",
+            "Regular",
+            400,
+            100.0,
+            false,
+            "/ui.ttf",
+        );
+        assert!(ui.generic_families().contains(&GenericFamily::SystemUi));
+        let serif = font("Aux Serif", "Regular", 400, 100.0, false, "/serif.ttf");
+        assert_eq!(
+            serif.generic_families(),
+            vec![GenericFamily::Serif, GenericFamily::UiSerif]
+        );
+    }
+
+    #[test]
+    fn normalize_sorts_and_drops_duplicates() {
+        let fonts = vec![
+            font("Beta", "Regular", 400, 100.0, false, "/b.ttf"),
+            font("Alpha", "Regular", 400, 100.0, false, "/a.ttf"),
+            font("Alpha", "Regular", 400, 100.0, false, "/a.ttf"),
+            font("alpha", "regular", 400, 100.0, false, "/a.ttf"),
+        ];
+        let normalized = normalize_fonts(fonts);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].family, "Alpha");
+        assert_eq!(normalized[1].family, "Beta");
+    }
+
+    #[test]
+    fn candidate_order_follows_the_family_list() {
+        let fonts = vec![
+            font("Alpha", "Regular", 400, 100.0, false, "/a.ttf"),
+            font("Alpha", "Bold", 700, 100.0, false, "/a-bold.ttf"),
+            font("Beta", "Regular", 400, 100.0, false, "/b.ttf"),
+            font("Gamma", "Regular", 400, 100.0, false, "/g.ttf"),
+        ];
+        let order = candidate_order(&fonts, &query(&["Beta", "Alpha"]));
+        assert_eq!(order, vec![2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn candidate_order_resolves_generic_keywords() {
+        let fonts = vec![
+            font("Menlo", "Regular", 400, 100.0, false, "/mono.ttf"),
+            font("Aux Serif", "Regular", 400, 100.0, false, "/serif.ttf"),
+            font("Helvetica", "Regular", 400, 100.0, false, "/sans.ttf"),
+            font("Fangsong", "Regular", 400, 100.0, false, "/fang.ttf"),
+        ];
+        assert_eq!(candidate_order(&fonts, &query(&["serif"]))[0], 1);
+        assert_eq!(candidate_order(&fonts, &query(&["monospace"]))[0], 0);
+        assert_eq!(candidate_order(&fonts, &query(&["ui-monospace"]))[0], 0);
+        assert_eq!(
+            candidate_order(&fonts, &query(&["generic(fangsong)"]))[0],
+            3
+        );
+        // A generic no descriptor classifies still yields the whole list.
+        assert_eq!(candidate_order(&fonts, &query(&["fantasy"])).len(), 4);
+    }
+
+    #[test]
+    fn candidate_order_ranks_weight_then_stretch() {
+        let fonts = vec![
+            font("Alpha", "Regular", 400, 100.0, false, "/a400.ttf"),
+            font("Alpha", "Bold", 700, 100.0, false, "/a700.ttf"),
+            font("Alpha", "ExtraBold", 800, 100.0, false, "/a800.ttf"),
+        ];
+        let mut bold = query(&["Alpha"]);
+        bold.weight = 700;
+        assert_eq!(candidate_order(&fonts, &bold), vec![1, 2, 0]);
+        let mut light = query(&["Alpha"]);
+        light.weight = 300;
+        // 400 is the only face above 300 and §5.2 prefers that side first.
+        assert_eq!(candidate_order(&fonts, &light), vec![0, 1, 2]);
+
+        let stretched = vec![
+            font("Alpha", "Condensed", 400, 75.0, false, "/ac.ttf"),
+            font("Alpha", "Regular", 400, 100.0, false, "/ar.ttf"),
+        ];
+        let normal = query(&["Alpha"]);
+        assert_eq!(candidate_order(&stretched, &normal), vec![1, 0]);
+    }
+
+    #[test]
+    fn candidate_order_prefers_the_requested_italic() {
+        let fonts = vec![
+            font("Alpha", "Regular", 400, 100.0, false, "/a.ttf"),
+            font("Alpha", "Italic", 400, 100.0, true, "/ai.ttf"),
+        ];
+        let mut italic = query(&["Alpha"]);
+        italic.italic = true;
+        assert_eq!(candidate_order(&fonts, &italic), vec![1, 0]);
+        assert_eq!(candidate_order(&fonts, &query(&["Alpha"])), vec![0, 1]);
+    }
+
+    #[test]
+    fn candidate_order_is_deterministic_and_complete() {
+        let fonts = vec![
+            font("Zeta", "Regular", 400, 100.0, false, "/z.ttf"),
+            font("Alpha", "Regular", 400, 100.0, false, "/a.ttf"),
+            font("Alpha", "Regular", 400, 100.0, false, "/a2.ttf"),
+        ];
+        let empty = query(&[]);
+        let order = candidate_order(&fonts, &empty);
+        assert_eq!(order, vec![1, 2, 0]);
+        let mut seen = order.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn load_matching_face_reports_failure_without_files() {
+        assert!(matches!(
+            load_matching_face(&[], &query(&["Aux Mono"])),
+            Err(TextError::DiscoveryFailed)
+        ));
+        let fonts = vec![font(
+            "Aux Mono",
+            "Regular",
+            400,
+            100.0,
+            false,
+            "/nonexistent/aux50-font.ttf",
+        )];
+        assert!(matches!(
+            load_matching_face(&fonts, &query(&["Aux Mono"])),
+            Err(TextError::DiscoveryFailed)
+        ));
     }
 }

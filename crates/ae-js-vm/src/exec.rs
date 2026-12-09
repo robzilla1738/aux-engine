@@ -1660,6 +1660,7 @@ pub(crate) struct Interp<'gc> {
     pub(crate) fuel: u64,
 }
 
+mod custom_elements;
 mod dom;
 mod dom_event;
 mod exec_eval;

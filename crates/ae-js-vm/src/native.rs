@@ -590,6 +590,19 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `CustomElementRegistry.define`.
+pub(crate) const N_CE_DEFINE: u32 = 1033;
+/// `CustomElementRegistry.get`.
+pub(crate) const N_CE_GET: u32 = 1034;
+/// `CustomElementRegistry.whenDefined`.
+pub(crate) const N_CE_WHEN_DEFINED: u32 = 1035;
+/// `CustomElementRegistry.upgrade`.
+pub(crate) const N_CE_UPGRADE: u32 = 1036;
+/// Internal executor that parks `whenDefined` resolving functions.
+pub(crate) const N_CE_WHEN_DEFINED_EXECUTOR: u32 = 1037;
+/// The `HTMLElement` constructor (WHATWG HTML §4.13.3): a registered custom
+/// element constructor's `super()` creates or adopts the element.
+pub(crate) const N_DOM_HTML_ELEMENT_CTOR: u32 = 1038;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -4627,7 +4640,7 @@ pub(crate) fn call<'gc>(
         N_STORAGE_REMOVE => vm.storage_remove_method(this, arg(0)),
         N_STORAGE_CLEAR => vm.storage_clear_method(this),
         N_WINDOW_STORAGE => vm.storage_window_getter(callee),
-        N_DOM_CREATE_ELEMENT => vm.dom_create_element(this, arg(0)),
+        N_DOM_CREATE_ELEMENT => vm.dom_create_element_observed(this, arg(0)),
         N_DOM_CREATE_ELEMENT_NS => vm.dom_create_element_ns(this, arg(0), arg(1)),
         N_DOM_CREATE_TEXT => vm.dom_create_text(this, arg(0)),
         N_DOM_CREATE_FRAGMENT => vm.dom_create_document_fragment(this),
@@ -4642,28 +4655,55 @@ pub(crate) fn call<'gc>(
         N_DOM_CLOSEST => vm.dom_closest(this, arg(0)),
         N_DOM_GET_BY_TAG_NAME => vm.dom_get_elements_by_tag_name(this, arg(0)),
         N_DOM_GET_BY_CLASS_NAME => vm.dom_get_elements_by_class_name(this, arg(0)),
-        N_DOM_APPEND_CHILD => vm.dom_append_child(this, arg(0)),
-        N_DOM_INSERT_BEFORE => vm.dom_insert_before(this, arg(0), arg(1)),
-        N_DOM_REPLACE_CHILD => vm.dom_replace_child(this, arg(0), arg(1)),
-        N_DOM_REMOVE_CHILD => vm.dom_remove_child(this, arg(0)),
+        N_DOM_APPEND_CHILD => {
+            let value = vm.dom_append_child(this, arg(0))?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_INSERT_BEFORE => {
+            let value = vm.dom_insert_before(this, arg(0), arg(1))?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_REPLACE_CHILD => {
+            let value = vm.dom_replace_child(this, arg(0), arg(1))?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_REMOVE_CHILD => {
+            let value = vm.dom_remove_child(this, arg(0))?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_CLONE_NODE => vm.dom_clone_node(this, arg(0)),
         N_DOM_CONTAINS => vm.dom_contains(this, arg(0)),
-        N_DOM_REMOVE => vm.dom_remove(this),
+        N_DOM_REMOVE => {
+            let value = vm.dom_remove(this)?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_HAS_CHILD_NODES => vm.dom_has_child_nodes(this),
-        N_DOM_APPEND => vm.dom_append(this, args),
-        N_DOM_PREPEND => vm.dom_prepend(this, args),
-        N_DOM_REPLACE_CHILDREN => vm.dom_replace_children(this, args),
-        N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute(this, arg(0), arg(1)),
-        N_DOM_SET_ATTRIBUTE_NS => vm.dom_set_attribute_ns(this, arg(0), arg(1), arg(2)),
+        N_DOM_APPEND => {
+            let value = vm.dom_append(this, args)?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_PREPEND => {
+            let value = vm.dom_prepend(this, args)?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_REPLACE_CHILDREN => {
+            let value = vm.dom_replace_children(this, args)?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute_observed(this, arg(0), arg(1)),
+        N_DOM_SET_ATTRIBUTE_NS => vm.dom_set_attribute_ns_observed(this, arg(0), arg(1), arg(2)),
         N_DOM_GET_ATTRIBUTE_NS => vm.dom_get_attribute_ns(this, arg(0), arg(1)),
-        N_DOM_REMOVE_ATTRIBUTE_NS => vm.dom_remove_attribute_ns(this, arg(0), arg(1)),
+        N_DOM_REMOVE_ATTRIBUTE_NS => vm.dom_remove_attribute_ns_observed(this, arg(0), arg(1)),
         N_DOM_HAS_ATTRIBUTE_NS => vm.dom_has_attribute_ns(this, arg(0), arg(1)),
         N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
         N_DOM_ID => vm.dom_id(this),
-        N_DOM_ID_SET => vm.dom_set_id(this, arg(0)),
+        N_DOM_ID_SET => vm.dom_set_id_observed(this, arg(0)),
         N_DOM_DATA => vm.dom_data(this),
         N_DOM_TEXT_CONTENT => vm.dom_text_content(this),
-        N_DOM_TEXT_CONTENT_SET => vm.dom_set_text_content(this, arg(0)),
+        N_DOM_TEXT_CONTENT_SET => {
+            let value = vm.dom_set_text_content(this, arg(0))?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_NODE_TYPE => vm.dom_node_type(this),
         N_DOM_NODE_NAME => vm.dom_node_name(this),
         N_DOM_PARENT => vm.dom_parent(this),
@@ -4685,7 +4725,10 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
-        N_DOM_INNER_HTML_SET => vm.dom_set_inner_html(this, arg(0)),
+        N_DOM_INNER_HTML_SET => {
+            let value = vm.dom_set_inner_html(this, arg(0))?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_OUTER_HTML => vm.dom_outer_html(this),
         N_DOM_TAG_NAME => vm.dom_tag_name(this),
         N_DOM_LOCAL_NAME => vm.dom_local_name(this),
@@ -4693,17 +4736,25 @@ pub(crate) fn call<'gc>(
         N_DOM_PREFIX => vm.dom_prefix(this),
         N_DOM_OWNER_DOCUMENT => vm.dom_owner_document(this),
         N_DOM_CLASS_NAME => vm.dom_class_name(this),
-        N_DOM_CLASS_NAME_SET => vm.dom_set_class_name(this, arg(0)),
+        N_DOM_CLASS_NAME_SET => vm.dom_set_class_name_observed(this, arg(0)),
         N_DOM_ATTRIBUTES => vm.dom_attributes(this),
         N_DOM_HAS_ATTRIBUTE => vm.dom_has_attribute(this, arg(0)),
-        N_DOM_REMOVE_ATTRIBUTE => vm.dom_remove_attribute(this, arg(0)),
+        N_DOM_REMOVE_ATTRIBUTE => vm.dom_remove_attribute_observed(this, arg(0)),
         N_DOM_GET_ATTRIBUTE_NAMES => vm.dom_get_attribute_names(this),
-        N_DOM_TOGGLE_ATTRIBUTE => vm.dom_toggle_attribute(this, arg(0), arg(1)),
+        N_DOM_TOGGLE_ATTRIBUTE => vm.dom_toggle_attribute_observed(this, arg(0), arg(1)),
         N_DOM_NODE_VALUE => vm.dom_node_value(this),
         N_DOM_NODE_VALUE_SET => vm.dom_set_node_value(this, arg(0)),
         N_DOM_TITLE => vm.dom_title(this),
         N_DOM_TITLE_SET => vm.dom_set_title(this, arg(0)),
         N_DOM_ILLEGAL_CTOR => Err(vm.type_error("Illegal constructor")),
+        N_DOM_HTML_ELEMENT_CTOR => vm.ce_html_element_constructor(new_target, construct),
+        N_CE_DEFINE => vm.ce_define(this, arg(0), arg(1), arg(2), args.len()),
+        N_CE_GET => vm.ce_get(this, arg(0)),
+        N_CE_WHEN_DEFINED => vm.ce_when_defined(this, arg(0)),
+        N_CE_UPGRADE => vm.ce_upgrade(this, arg(0)),
+        N_CE_WHEN_DEFINED_EXECUTOR => {
+            vm.ce_when_defined_executor(callee, arg(0), arg(1), construct)
+        }
         N_DOM_FRAGMENT_CTOR => vm.dom_node_constructor(
             DomConstructor::Fragment,
             arg(0),
@@ -4762,9 +4813,18 @@ pub(crate) fn call<'gc>(
             vm.dom_implementation_multi_document(this, "createHTMLDocument", 0, args.len())
         }
         N_DOM_HAS_ATTRIBUTES => vm.dom_has_attributes(this),
-        N_DOM_INSERT_ADJACENT_ELEMENT => vm.dom_insert_adjacent_element(this, arg(0), arg(1)),
-        N_DOM_INSERT_ADJACENT_TEXT => vm.dom_insert_adjacent_text(this, arg(0), arg(1)),
-        N_DOM_INSERT_ADJACENT_HTML => vm.dom_insert_adjacent_html(this, arg(0), arg(1)),
+        N_DOM_INSERT_ADJACENT_ELEMENT => {
+            let value = vm.dom_insert_adjacent_element(this, arg(0), arg(1))?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_INSERT_ADJACENT_TEXT => {
+            let value = vm.dom_insert_adjacent_text(this, arg(0), arg(1))?;
+            vm.ce_after_mutation(value)
+        }
+        N_DOM_INSERT_ADJACENT_HTML => {
+            let value = vm.dom_insert_adjacent_html(this, arg(0), arg(1))?;
+            vm.ce_after_mutation(value)
+        }
         N_DOM_COLLECTION_LENGTH => vm.dom_collection_length(this),
         N_DOM_COLLECTION_ITEM => vm.dom_collection_item(this, arg(0)),
         N_DOM_COLLECTION_NAMED_ITEM => vm.dom_collection_named_item(this, arg(0)),
@@ -11836,6 +11896,13 @@ pub(crate) fn install_dom(
         function_proto,
         Some(element_ctor),
     )?;
+    // The `HTMLElement` constructor is constructible: a registered custom
+    // element constructor reaches it through `super()` and it creates or adopts
+    // the element (WHATWG HTML §4.13.3). Every other use is still "Illegal
+    // constructor", which the native reports.
+    mutate(scope, html_element_ctor, |cell, _| {
+        cell.native_id = N_DOM_HTML_ELEMENT_CTOR;
+    })?;
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
     let html_div_ctor = def_interface(
@@ -12777,6 +12844,104 @@ pub(crate) fn install_dom(
     set_proto(scope, cache, object_proto)?;
     let token_list_cache = ordinary(scope)?;
     set_proto(scope, token_list_cache, object_proto)?;
+
+    // `CustomElementRegistry` (WHATWG HTML §4.13.4). The interface object and
+    // prototype are the Web IDL shapes; the single registry object is the
+    // `Window.customElements` getter. The registry's definitions, element
+    // states, construction stack, reaction guard, and `whenDefined` promises
+    // live on the hidden DOM cache object so no script-visible property leaks.
+    let ce_proto = ordinary(scope)?;
+    set_proto(scope, ce_proto, object_proto)?;
+    def_brand(scope, ce_proto, string_proto, "CustomElementRegistry")?;
+    let ce_ctor = def_interface(
+        scope,
+        "CustomElementRegistry",
+        ce_proto,
+        function_proto,
+        None,
+    )?;
+    install(
+        scope,
+        ce_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "define",
+                id: N_CE_DEFINE,
+                length: 2,
+            },
+            Method {
+                name: "get",
+                id: N_CE_GET,
+                length: 1,
+            },
+            Method {
+                name: "whenDefined",
+                id: N_CE_WHEN_DEFINED,
+                length: 1,
+            },
+            Method {
+                name: "upgrade",
+                id: N_CE_UPGRADE,
+                length: 1,
+            },
+        ],
+    )?;
+    let custom_elements = ordinary(scope)?;
+    set_proto(scope, custom_elements, ce_proto)?;
+    def_gc(
+        scope,
+        global,
+        "customElements",
+        custom_elements,
+        false,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "CustomElementRegistry",
+        ce_ctor,
+        true,
+        false,
+        true,
+    )?;
+    let ce_defs = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell
+    })?;
+    let ce_elements = ordinary(scope)?;
+    set_proto(scope, ce_elements, object_proto)?;
+    let ce_state = ordinary(scope)?;
+    set_proto(scope, ce_state, object_proto)?;
+    def_num(
+        scope,
+        ce_state,
+        "busy",
+        value::float_bits(0.0),
+        true,
+        false,
+        false,
+    )?;
+    def_num(
+        scope,
+        ce_state,
+        "dirty",
+        value::float_bits(0.0),
+        true,
+        false,
+        false,
+    )?;
+    let ce_when = ordinary(scope)?;
+    set_proto(scope, ce_when, object_proto)?;
+    def_gc(scope, cache, "ce.defs", ce_defs, true, false, false)?;
+    def_gc(scope, cache, "ce.elements", ce_elements, true, false, false)?;
+    def_gc(scope, cache, "ce.state", ce_state, true, false, false)?;
+    def_gc(scope, cache, "ce.when", ce_when, true, false, false)?;
 
     let document = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DOM_NODE);

@@ -1,0 +1,36 @@
+{
+  "baseline": {
+    "directories": {
+      "dom": {
+        "pass_percent": 50,
+        "passed": 1970,
+        "total": 3940
+      },
+      "html": {
+        "pass_percent": 50,
+        "passed": 10,
+        "total": 20
+      }
+    }
+  },
+  "current": {
+    "directories": {
+      "dom": {
+        "pass_percent": 50,
+        "passed": 1980,
+        "total": 3960
+      },
+      "html": {
+        "pass_percent": 60,
+        "passed": 12,
+        "total": 20
+      }
+    }
+  },
+  "excluded_directories": [
+    "css"
+  ],
+  "passed": true,
+  "regressions": [],
+  "violations": []
+}

@@ -7,8 +7,8 @@ Run from the repository root:
 
 The fixtures under `tools/testing/fixtures/evidence/` are byte-shape samples of
 the artifacts the conformance runs produce for `wast_runner`,
-`html5lib_runner`, `wpt_dom_runner`, and `test262_runner`, so schema drift in
-those producers shows up here.
+`html5lib_runner`, `wpt_dom_runner`, the `corpus_smoke wpt` ratchet outcome, and
+`test262_runner`, so schema drift in those producers shows up here.
 """
 
 from __future__ import annotations
@@ -79,12 +79,38 @@ class FixtureTest(unittest.TestCase):
             {"fail": 2, "files_selected": 3, "missing_apis": 1, "unsupported": 0},
         )
 
+    def test_wpt_ratchet_normalizes_current_snapshot(self) -> None:
+        metrics = self.metrics("wpt-ratchet.json")
+        self.assertEqual(metrics.suite, "wpt")
+        self.assertEqual(metrics.format, "ratchet")
+        # `current` is the measurement: dom 1980/3960 + html 12/20.
+        self.assertEqual((metrics.passed, metrics.total), (1992, 3980))
+        self.assertEqual(metrics.harness_errors, 0)
+        self.assertEqual(
+            metrics.detail,
+            {
+                "baseline_directories": 2,
+                "baseline_passed": 1980,
+                "baseline_total": 3960,
+                "directories": 2,
+                "excluded_directories": 1,
+                "ratchet_passed": 1,
+                "regressions": 0,
+                "violations": 0,
+            },
+        )
+
     def test_test262_report_uses_reference_tier(self) -> None:
         metrics = self.metrics("test262-number.json")
         self.assertEqual(metrics.suite, "test262")
         self.assertEqual((metrics.passed, metrics.total), (3, 4))
         self.assertEqual(metrics.harness_errors, 0)
-        self.assertEqual(metrics.detail, {"tiers": 4})
+        # The full summary's corpus size, divergence, and tier-0 failure list
+        # are recorded so a partial run cannot look like the whole corpus.
+        self.assertEqual(
+            metrics.detail,
+            {"cases": 4, "divergent_cases": 0, "tier0_failures": 1, "tiers": 4},
+        )
 
 
 class TempRepoTest(unittest.TestCase):
@@ -218,6 +244,100 @@ class ValidationTest(TempRepoTest):
         metrics = bundle.load_metrics(path)
         self.assertEqual((metrics.passed, metrics.total), (4, 6))
 
+    def test_test262_case_count_must_match_tier_executions(self) -> None:
+        document = self.read_document("test262-number.json")
+        document["case_count"] = 3
+        path = self.write_json("short.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("case_count", str(raised.exception))
+        self.assertIn("3 cases recorded", str(raised.exception))
+
+    def test_test262_tier0_failures_must_match_nonpassing_cells(self) -> None:
+        document = self.read_document("test262-number.json")
+        document["tier0_failures"] = []
+        path = self.write_json("truncated.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("tier0_failures", str(raised.exception))
+        self.assertIn("non-passing cells", str(raised.exception))
+
+    def test_ratchet_claim_must_match_its_regressions(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        document["regressions"] = [
+            {"directory": "dom", "baseline_passed": 1980, "current_passed": 1970}
+        ]
+        path = self.write_json("ratchet-claim.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("ratchet claims passed=true", str(raised.exception))
+
+    def test_ratchet_regression_must_be_a_strict_drop(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        document["regressions"] = [
+            {"directory": "dom", "baseline_passed": 1980, "current_passed": 1980}
+        ]
+        document["passed"] = False
+        path = self.write_json("ratchet-flat.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("must be a strict drop", str(raised.exception))
+
+    def test_ratchet_violation_becomes_a_harness_error(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        document["violations"] = [
+            {
+                "kind": "denominator-shrink",
+                "subject": "dom",
+                "detail": "total denominator shrank from 3960 to 3900",
+            }
+        ]
+        document["passed"] = False
+        path = self.write_json("ratchet-violation.json", document)
+        metrics = bundle.load_metrics(path)
+        self.assertEqual(metrics.harness_errors, 1)
+        self.assertEqual(metrics.detail["violations"], 1)
+        self.assertEqual(metrics.detail["ratchet_passed"], 0)
+
+    def test_ratchet_snapshot_passed_above_total_is_rejected(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        current = document["current"]
+        assert isinstance(current, dict)
+        directories = current["directories"]
+        assert isinstance(directories, dict)
+        dom = directories["dom"]
+        assert isinstance(dom, dict)
+        dom["passed"] = 4000
+        path = self.write_json("ratchet-over.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("passed 4000 exceeds total 3960", str(raised.exception))
+
+    def test_ratchet_passed_flag_must_be_a_boolean(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        document["passed"] = 1
+        path = self.write_json("ratchet-int.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("expected a boolean", str(raised.exception))
+
+    def test_ratchet_missing_passed_names_the_field(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        del document["passed"]
+        path = self.write_json("ratchet-nopassed.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("missing required field 'passed'", str(raised.exception))
+
+    def test_ratchet_violation_row_needs_its_strings(self) -> None:
+        document = self.read_document("wpt-ratchet.json")
+        document["violations"] = [{"kind": "revision-mismatch"}]
+        document["passed"] = False
+        path = self.write_json("ratchet-row.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("missing required field 'subject'", str(raised.exception))
+
 
 class BundleTest(TempRepoTest):
     def specs(self) -> list[bundle.InputSpec]:
@@ -225,6 +345,7 @@ class BundleTest(TempRepoTest):
             "wast-summary.json",
             "html5lib-tree.json",
             "wpt-dom.json",
+            "wpt-ratchet.json",
             "test262-number.json",
         )
         specs = []
@@ -268,32 +389,63 @@ class BundleTest(TempRepoTest):
         assert isinstance(roadmap, list)
         self.assertEqual(
             [row["suite"] for row in roadmap],
-            ["wast", "html5lib", "wpt", "test262"],
+            ["wast", "html5lib", "wpt", "wpt", "test262"],
+        )
+        self.assertEqual(
+            [row["format"] for row in roadmap],
+            ["summary", "report", "report", "ratchet", "report"],
         )
         summary = built["summary"]
         assert isinstance(summary, dict)
-        self.assertEqual(summary["inputs"], 4)
+        self.assertEqual(summary["inputs"], 5)
         self.assertEqual(
             summary["suites"],
-            {"wast": 1, "html5lib": 1, "wpt": 1, "test262": 1},
+            {"wast": 1, "html5lib": 1, "wpt": 2, "test262": 1},
+        )
+
+    def test_ratchet_row_is_a_separate_wpt_provenance_row(self) -> None:
+        built = bundle.build_bundle(self.repo, COMMIT, self.specs())
+        roadmap = built["roadmap"]
+        assert isinstance(roadmap, list)
+        rows = {str(row["id"]): row for row in roadmap}
+        # The DOM report and the ratchet outcome are different measurements of
+        # the same suite: listed side by side, never summed.
+        self.assertEqual(rows["wpt-dom"]["format"], "report")
+        self.assertEqual(rows["wpt-ratchet"]["format"], "ratchet")
+        self.assertEqual(rows["wpt-ratchet"]["suite"], "wpt")
+        self.assertEqual(rows["wpt-ratchet"]["passed"], 1992)
+        self.assertEqual(rows["wpt-ratchet"]["total"], 3980)
+        self.assertEqual(rows["wpt-ratchet"]["remaining"], 1988)
+        self.assertEqual(rows["wpt-ratchet"]["status"], "partial")
+        self.assertEqual(rows["wpt-ratchet"]["coverage_permille"], 500)
+        self.assertEqual(rows["wpt-ratchet"]["detail"]["ratchet_passed"], 1)
+
+    def test_test262_full_summary_detail_is_recorded(self) -> None:
+        built = bundle.build_bundle(self.repo, COMMIT, self.specs())
+        roadmap = built["roadmap"]
+        assert isinstance(roadmap, list)
+        rows = {str(row["id"]): row for row in roadmap}
+        self.assertEqual(
+            rows["test262-number"]["detail"],
+            {"cases": 4, "divergent_cases": 0, "tier0_failures": 1, "tiers": 4},
         )
 
     def test_roadmap_row_carries_normalized_counts(self) -> None:
         built = bundle.build_bundle(self.repo, COMMIT, self.specs())
         roadmap = built["roadmap"]
         assert isinstance(roadmap, list)
-        rows = {str(row["suite"]): row for row in roadmap}
-        self.assertEqual(rows["wast"]["passed"], 300)
-        self.assertEqual(rows["wast"]["remaining"], 0)
-        self.assertEqual(rows["wast"]["status"], "complete")
-        self.assertEqual(rows["wast"]["coverage_permille"], 1000)
-        self.assertEqual(rows["wpt"]["passed"], 7)
-        self.assertEqual(rows["wpt"]["total"], 10)
-        self.assertEqual(rows["wpt"]["remaining"], 3)
-        self.assertEqual(rows["wpt"]["status"], "partial")
-        self.assertEqual(rows["wpt"]["coverage_permille"], 700)
-        self.assertEqual(rows["wpt"]["harness_errors"], 1)
-        self.assertIsNone(rows["wast"]["harness_errors"])
+        rows = {str(row["id"]): row for row in roadmap}
+        self.assertEqual(rows["wast-summary"]["passed"], 300)
+        self.assertEqual(rows["wast-summary"]["remaining"], 0)
+        self.assertEqual(rows["wast-summary"]["status"], "complete")
+        self.assertEqual(rows["wast-summary"]["coverage_permille"], 1000)
+        self.assertEqual(rows["wpt-dom"]["passed"], 7)
+        self.assertEqual(rows["wpt-dom"]["total"], 10)
+        self.assertEqual(rows["wpt-dom"]["remaining"], 3)
+        self.assertEqual(rows["wpt-dom"]["status"], "partial")
+        self.assertEqual(rows["wpt-dom"]["coverage_permille"], 700)
+        self.assertEqual(rows["wpt-dom"]["harness_errors"], 1)
+        self.assertIsNone(rows["wast-summary"]["harness_errors"])
 
     def test_rows_from_one_suite_sort_by_id(self) -> None:
         summary = self.copy_fixture("wast-summary.json", "evidence/a.json")
@@ -406,34 +558,72 @@ class CommandLineTest(TempRepoTest):
             "wast-summary.json",
             "html5lib-tree.json",
             "wpt-dom.json",
+            "wpt-ratchet.json",
             "test262-number.json",
         ):
             self.copy_fixture(name, f"evidence/{name}")
 
-    def test_writes_bundle_and_check_accepts_it(self) -> None:
-        self.write_inputs()
-        out = self.repo / "evidence/roadmap-bundle.json"
-        args = [
+    def full_args(self) -> list[str]:
+        return [
             "--input",
             "wast=evidence/wast-summary.json",
             "--input",
             "html5lib=evidence/html5lib-tree.json",
             "--input",
-            "wpt=evidence/wpt-dom.json",
+            "wpt-dom=evidence/wpt-dom.json",
+            "--input",
+            "wpt-ratchet=evidence/wpt-ratchet.json",
             "--input",
             "test262=evidence/test262-number.json",
         ]
+
+    def test_writes_bundle_and_check_accepts_it(self) -> None:
+        self.write_inputs()
+        out = self.repo / "evidence/roadmap-bundle.json"
+        args = self.full_args()
         written = self.run_tool(*args, "--out", str(out))
         self.assertEqual(written.returncode, 0, written.stderr)
         self.assertIn("bundle_sha256", written.stdout)
+        self.assertIn("5 inputs", written.stdout)
         self.assertTrue(out.is_file())
         document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(len(document["inputs"]), 4)
+        self.assertEqual(len(document["inputs"]), 5)
+        self.assertEqual(document["generator_version"], 2)
         self.assertTrue(out.read_text(encoding="utf-8").endswith("\n"))
 
         checked = self.run_tool(*args, "--check", str(out))
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("up to date", checked.stdout)
+
+    def test_repeated_runs_write_identical_bytes(self) -> None:
+        self.write_inputs()
+        first = self.repo / "evidence/first.json"
+        second = self.repo / "evidence/second.json"
+        args = self.full_args()
+        self.assertEqual(self.run_tool(*args, "--out", str(first)).returncode, 0)
+        self.assertEqual(self.run_tool(*args, "--out", str(second)).returncode, 0)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
+    def test_check_detects_input_drift(self) -> None:
+        self.write_inputs()
+        out = self.repo / "evidence/roadmap-bundle.json"
+        args = self.full_args()
+        self.assertEqual(self.run_tool(*args, "--out", str(out)).returncode, 0)
+        # A ratchet that now blocks is different evidence at the same commit.
+        ratchet = self.repo / "evidence/wpt-ratchet.json"
+        document = json.loads(ratchet.read_text(encoding="utf-8"))
+        document["passed"] = False
+        document["violations"] = [
+            {
+                "kind": "revision-mismatch",
+                "subject": "run_info.revision",
+                "detail": "baseline revision 'a' differs from current revision 'b'",
+            }
+        ]
+        ratchet.write_text(json.dumps(document), encoding="utf-8")
+        checked = self.run_tool(*args, "--check", str(out))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("bundle differs", checked.stderr)
 
     def test_check_reports_drift(self) -> None:
         self.write_inputs()

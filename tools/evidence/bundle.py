@@ -16,10 +16,15 @@ on a runner's private vocabulary:
 * ``wast`` — `wast_runner` per-file summary JSON, or the campaign `.jsonl`
   stream of `{file, matched, total, failures, unimplemented, ...}` rows.
 * ``html5lib`` — `html5lib_runner` report JSON (`totalRuns`/`matched`/...).
-* ``wpt`` — `wpt_dom_runner` report JSON (`totals.subtests`/`totals.pass`/...).
+* ``wpt`` — `wpt_dom_runner` report JSON (`totals.subtests`/`totals.pass`/...),
+  or the `wpt_ratchet_outcome_json` document `corpus_smoke wpt` writes
+  (`{baseline, current, excluded_directories, regressions, violations,
+  passed}`, where both snapshots are per-directory `passed`/`total` scores).
 * ``test262`` — `test262_runner` parity-matrix JSON; the `tier0-interpreter`
   row is the reference measurement, since summing tiers would double-count
-  every case once per JIT tier.
+  every case once per JIT tier. The full summary's `case_count`,
+  `divergent_cases`, and `tier0_failures` rows are cross-checked against the
+  tier row and recorded in `detail`.
 
 Determinism contract — two runs at the same commit over the same bytes produce
 byte-identical output:
@@ -30,13 +35,19 @@ byte-identical output:
 * `bundle_sha256` hashes the canonical (compact, key-sorted) body without the
   digest field, so any consumer can re-derive it.
 
+`--check` is the determinism gate for CI: it regenerates the bundle from the
+same inputs and fails with the first differing line when the committed file
+drifted, so a green `--check` attests to input bytes, commit, normalization,
+and rendering all at once.
+
 Usage (from the repository root):
 
     python3 tools/evidence/bundle.py \
         --input wast-final=evidence/wast-final.summary.json \
         --input html5lib-tree=evidence/html5lib-tree.json \
         --input wpt-dom=evidence/wpt-dom.json \
-        --input test262-number=evidence/aux-reflect-number.json \
+        --input wpt-ratchet=evidence/wpt-ratchet.json \
+        --input test262=evidence/aux-test262-full.json \
         --out evidence/roadmap-bundle.json
 
     python3 tools/evidence/bundle.py ... --check evidence/roadmap-bundle.json
@@ -60,7 +71,9 @@ from pathlib import Path
 
 SCHEMA = 1
 GENERATOR = "aux-engine/evidence-bundle"
-GENERATOR_VERSION = 1
+# Version 2 adds the WPT ratchet outcome and the full Test262 summary counters;
+# the bundle schema (field set/shape) is unchanged.
+GENERATOR_VERSION = 2
 DIGEST_FIELD = "bundle_sha256"
 
 # Roadmap milestone order: the Wasm and HTML parsers report first in the
@@ -147,6 +160,26 @@ def require_count(document: dict[str, object], key: str, where: str) -> int:
     return require_non_negative_int(document[key], f"{where}.{key}")
 
 
+def require_bool(document: dict[str, object], key: str, where: str) -> bool:
+    # `bool` is a subclass of `int`, so accept only a real JSON boolean here and
+    # never let a `1`/`0` stand in for a claimed pass.
+    if key not in document:
+        raise BundleError(f"{where}: missing required field '{key}'")
+    value = document[key]
+    if not isinstance(value, bool):
+        raise BundleError(f"{where}.{key}: expected a boolean")
+    return value
+
+
+def require_string(document: dict[str, object], key: str, where: str) -> str:
+    if key not in document:
+        raise BundleError(f"{where}: missing required field '{key}'")
+    value = document[key]
+    if not isinstance(value, str):
+        raise BundleError(f"{where}.{key}: expected a string")
+    return value
+
+
 def require_object_field(document: dict[str, object], key: str, where: str) -> dict[str, object]:
     if key not in document:
         raise BundleError(f"{where}: missing required field '{key}'")
@@ -167,6 +200,8 @@ def classify(document: dict[str, object]) -> str:
     """Identify the producing runner from the document's own shape."""
     if "tiers" in document and isinstance(document["tiers"], dict):
         return "test262"
+    if is_ratchet_outcome(document):
+        return "wpt-ratchet"
     totals = document.get("totals")
     if isinstance(totals, dict) and "subtests" in totals:
         return "wpt"
@@ -175,8 +210,22 @@ def classify(document: dict[str, object]) -> str:
     if "matched" in document and "total" in document and "failures" in document:
         return "wast"
     raise BundleError(
-        "unrecognized evidence schema: expected wast, html5lib, wpt, or test262 fields"
+        "unrecognized evidence schema: expected wast, html5lib, wpt report, "
+        "wpt ratchet, or test262 fields"
     )
+
+
+def is_ratchet_outcome(document: dict[str, object]) -> bool:
+    """True for the `wpt_ratchet_outcome_json` document `corpus_smoke wpt` writes."""
+    snapshots = (document.get("baseline"), document.get("current"))
+    scored = all(
+        isinstance(snapshot, dict) and isinstance(snapshot.get("directories"), dict)
+        for snapshot in snapshots
+    )
+    # `passed` is deliberately not part of the shape test: a document missing it
+    # is still a ratchet outcome and must fail with a named missing field, not
+    # "unrecognized schema".
+    return scored and "regressions" in document and "violations" in document
 
 
 def wast_summary_metrics(document: dict[str, object], where: str) -> Metrics:
@@ -264,6 +313,90 @@ def wpt_metrics(document: dict[str, object], where: str) -> Metrics:
     )
 
 
+def snapshot_counts(snapshot: dict[str, object], where: str) -> tuple[int, int, int]:
+    """Sum one ratchet snapshot's per-directory scores; return (passed, total, dirs)."""
+    directories = require_object_field(snapshot, "directories", where)
+    passed = 0
+    total = 0
+    for name in sorted(directories):
+        row_where = f"{where}.directories.{name}"
+        row = require_object(directories[name], row_where)
+        row_passed = require_count(row, "passed", row_where)
+        row_total = require_count(row, "total", row_where)
+        validate_pair(row_passed, row_total, row_where)
+        passed += row_passed
+        total += row_total
+    return passed, total, len(directories)
+
+
+def ratchet_regression_count(document: dict[str, object], where: str) -> int:
+    """Validate blocking regressions: each row must be a strict pass-count drop."""
+    rows = require_list_field(document, "regressions", where)
+    for index, value in enumerate(rows):
+        row_where = f"{where}.regressions[{index}]"
+        row = require_object(value, row_where)
+        directory = require_string(row, "directory", row_where)
+        baseline_passed = require_count(row, "baseline_passed", row_where)
+        current_passed = require_count(row, "current_passed", row_where)
+        if current_passed >= baseline_passed:
+            raise BundleError(
+                f"{row_where}: regression in '{directory}' has current {current_passed} "
+                f">= baseline {baseline_passed}; a regression must be a strict drop"
+            )
+    return len(rows)
+
+
+def ratchet_violation_count(document: dict[str, object], where: str) -> int:
+    """Validate structural violations: every row carries kind/subject/detail strings."""
+    rows = require_list_field(document, "violations", where)
+    for index, value in enumerate(rows):
+        row_where = f"{where}.violations[{index}]"
+        row = require_object(value, row_where)
+        for key in ("kind", "subject", "detail"):
+            require_string(row, key, row_where)
+    return len(rows)
+
+
+def wpt_ratchet_metrics(document: dict[str, object], where: str) -> Metrics:
+    """Normalize a WPT ratchet outcome: `current` is the measurement, `baseline` the mark."""
+    baseline = require_object_field(document, "baseline", where)
+    current = require_object_field(document, "current", where)
+    baseline_passed, baseline_total, baseline_directories = snapshot_counts(
+        baseline, f"{where}.baseline"
+    )
+    passed, total, directories = snapshot_counts(current, f"{where}.current")
+    excluded = require_list_field(document, "excluded_directories", where)
+    for index, entry in enumerate(excluded):
+        if not isinstance(entry, str):
+            raise BundleError(f"{where}.excluded_directories[{index}]: expected a string")
+    regressions = ratchet_regression_count(document, where)
+    violations = ratchet_violation_count(document, where)
+    claimed = require_bool(document, "passed", where)
+    ratchet_passed = regressions == 0 and violations == 0
+    if claimed != ratchet_passed:
+        raise BundleError(
+            f"{where}.passed: ratchet claims passed={str(claimed).lower()} "
+            f"with {regressions} regressions and {violations} violations"
+        )
+    return Metrics(
+        suite="wpt",
+        format="ratchet",
+        passed=passed,
+        total=total,
+        harness_errors=violations,
+        detail={
+            "baseline_directories": baseline_directories,
+            "baseline_passed": baseline_passed,
+            "baseline_total": baseline_total,
+            "directories": directories,
+            "excluded_directories": len(excluded),
+            "ratchet_passed": int(ratchet_passed),
+            "regressions": regressions,
+            "violations": violations,
+        },
+    )
+
+
 def test262_metrics(document: dict[str, object], where: str) -> Metrics:
     tiers = require_object_field(document, "tiers", where)
     if not tiers:
@@ -274,13 +407,44 @@ def test262_metrics(document: dict[str, object], where: str) -> Metrics:
     passed = require_count(row, "passed", f"{where}.tiers.{tier}")
     total = require_count(row, "total", f"{where}.tiers.{tier}")
     validate_pair(passed, total, f"{where}.tiers.{tier}")
+    detail = {"tiers": len(tiers)}
+    # The full parity-matrix summary also records corpus size, cross-tier
+    # divergence, and the actionable tier-0 failure list. Each is optional (a
+    # tiers-only report stays valid) but cross-checked when present, so a
+    # truncated report cannot shrink the roadmap silently.
+    if "case_count" in document:
+        cases = require_count(document, "case_count", where)
+        if cases != total:
+            raise BundleError(
+                f"{where}.case_count: {cases} cases recorded but tier '{tier}' "
+                f"reports {total} executions"
+            )
+        detail["cases"] = cases
+    if "divergent_cases" in document:
+        detail["divergent_cases"] = len(
+            require_list_field(document, "divergent_cases", where)
+        )
+    if "tier0_failures" in document:
+        failures = len(require_list_field(document, "tier0_failures", where))
+        tier0 = tiers.get(PREFERRED_TEST262_TIER)
+        if isinstance(tier0, dict):
+            tier0_where = f"{where}.tiers.{PREFERRED_TEST262_TIER}"
+            expected = require_count(tier0, "total", tier0_where) - require_count(
+                tier0, "passed", tier0_where
+            )
+            if failures != expected:
+                raise BundleError(
+                    f"{where}.tier0_failures: {failures} rows recorded but "
+                    f"{PREFERRED_TEST262_TIER} reports {expected} non-passing cells"
+                )
+        detail["tier0_failures"] = failures
     return Metrics(
         suite="test262",
         format="report",
         passed=passed,
         total=total,
         harness_errors=require_count(row, "harness_errors", f"{where}.tiers.{tier}"),
-        detail={"tiers": len(tiers)},
+        detail=detail,
     )
 
 
@@ -288,6 +452,8 @@ def normalize(document: dict[str, object], where: str) -> Metrics:
     suite = classify(document)
     if suite == "test262":
         return test262_metrics(document, where)
+    if suite == "wpt-ratchet":
+        return wpt_ratchet_metrics(document, where)
     if suite == "wpt":
         return wpt_metrics(document, where)
     if suite == "html5lib":

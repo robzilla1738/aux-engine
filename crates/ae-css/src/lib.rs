@@ -10,6 +10,7 @@ pub mod media;
 pub mod parser;
 pub mod selector;
 mod sha256;
+pub mod starting_style;
 pub mod stylesheet;
 pub mod tokenizer;
 pub mod values;
@@ -49,6 +50,10 @@ pub use stylesheet::{
     LayerOrderEntry, LayerPath, LayerSegment, NamespaceRule, PropertyRule, RuleCondition,
     ScopeSpec, StyleRule, StyleRuleContent, Stylesheet, StylesheetCache, StylesheetDiagnostic,
     StylesheetHash, UnknownAtRule,
+};
+
+pub use starting_style::{
+    StartingStyleContext, StartingStyleParseError, StartingStyleRule, validate_starting_style,
 };
 
 pub use tokenizer::{SpannedToken, Token, Tokenizer, preprocess_input, tokenize, tokenize_spanned};

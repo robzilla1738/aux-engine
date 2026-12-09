@@ -1,10 +1,11 @@
 //! Immutable stylesheet object model: at-rules, cascade layers, conditional groups,
-//! `@scope`, CSS Nesting flattening, keyframes, font faces, registered properties, and
-//! content-addressed sharing.
+//! `@scope`, `@starting-style`, CSS Nesting flattening, keyframes, font faces, registered
+//! properties, and content-addressed sharing.
 //!
 //! Spec: CSS Syntax Level 3 §5, CSS Cascade Level 5 §2 and §6.4, CSS Cascade Level 6 §3.5,
 //! CSS Conditional Rules Level 3/5, CSS Containment Level 3 §4.4, CSS Nesting Level 1 §3–§5,
-//! CSS Animations Level 1 §4, CSS Fonts Level 4 §4, and CSS Properties and Values API §2.
+//! CSS Transitions Level 2 §3.3, CSS Animations Level 1 §4, CSS Fonts Level 4 §4, and
+//! CSS Properties and Values API §2.
 
 // At-rule building is one long dispatch over spec-defined rule kinds; the spec
 // traceability is clearer in a single table than scattered helper functions.
@@ -26,6 +27,7 @@ use crate::selector::{
     Combinator, SelectorList, SelectorParseOptions, nest_selector_implicitly,
     parse_complex_selector, parse_selector_list, substitute_nesting_selector,
 };
+use crate::starting_style::{StartingStyleContext, StartingStyleRule, validate_starting_style};
 use crate::tokenizer::Token;
 
 /// Stable SHA-256 content address for an immutable stylesheet.
@@ -262,7 +264,7 @@ pub enum CssRule {
         rules: Vec<CssRule>,
     },
     /// `@starting-style`.
-    StartingStyle(Vec<CssRule>),
+    StartingStyle(StartingStyleRule),
     /// `@font-face`.
     FontFace(FontFaceRule),
     /// `@property`.
@@ -487,6 +489,98 @@ impl StylesheetBuilder {
         out
     }
 
+    /// Builds an `@starting-style` rule in either of its two content models.
+    ///
+    /// Spec: CSS Transitions Level 2 §3.3 and §3.3.1 — the rule takes no prelude and requires a
+    /// block. At the top level the block is a `<rule-list>`; nested inside a style rule it is
+    /// `<block-contents>` (CSS Nesting Level 1 §3), so declarations act as nested declarations of
+    /// the nesting style rule. Name-defining at-rules inside the block are registered globally
+    /// because CSS Transitions 2 §3.3 makes them behave as if they were outside `@starting-style`.
+    fn build_starting_style(
+        &mut self,
+        at: &RawAtRule,
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Option<CssRule> {
+        if let Err(error) = validate_starting_style(&at.prelude, at.block.is_some()) {
+            self.diagnostic(error.message(), "@starting-style");
+            return None;
+        }
+        let block = at.block.as_deref().unwrap_or_default();
+        let mut nested_context = context.clone();
+        nested_context.conditions.push(RuleCondition::StartingStyle);
+        let (rule_context, contents) = match parent {
+            None => (
+                StartingStyleContext::TopLevel,
+                self.build_starting_style_rule_list(block, &nested_context),
+            ),
+            Some(parent) => (
+                StartingStyleContext::Nested,
+                self.build_starting_style_block_contents(block, parent, &nested_context),
+            ),
+        };
+        Some(CssRule::StartingStyle(StartingStyleRule::new(
+            rule_context,
+            contents,
+        )))
+    }
+
+    /// Parses the top-level form's `<rule-list>` into source-ordered CSSOM contents.
+    fn build_starting_style_rule_list(
+        &mut self,
+        block: &[ComponentValue],
+        context: &BuildContext,
+    ) -> Vec<StyleRuleContent> {
+        if context.depth >= crate::parser::MAX_NESTING_DEPTH {
+            self.diagnostic(
+                "rule nesting exceeds the deterministic depth budget; @starting-style contents dropped",
+                "@starting-style",
+            );
+            return Vec::new();
+        }
+        let mut elevated = context.clone();
+        elevated.depth = elevated.depth.saturating_add(1);
+        let context = &elevated;
+        let mut contents = Vec::new();
+        for item in parse_style_block_contents(block) {
+            match item {
+                StyleBlockItem::Declaration(_) => {
+                    // CSS Transitions 2 §3.3: the top-level block is a rule list, so a bare
+                    // declaration has no style rule to apply to and is invalid.
+                    self.diagnostic(
+                        "declaration directly inside a top-level @starting-style block; only style rules are allowed",
+                        "@starting-style",
+                    );
+                }
+                StyleBlockItem::Rule(raw) => {
+                    if let Some(rule) = self.build_rule(&raw, None, context) {
+                        contents.push(StyleRuleContent::Rule(rule));
+                    }
+                }
+            }
+        }
+        contents
+    }
+
+    /// Parses the nested form's `<block-contents>` and re-exposes its implicit nested declarations.
+    fn build_starting_style_block_contents(
+        &mut self,
+        block: &[ComponentValue],
+        parent: &SelectorList,
+        context: &BuildContext,
+    ) -> Vec<StyleRuleContent> {
+        let mut contents = Vec::new();
+        for rule in self.build_nested_block(block, Some(parent), context) {
+            match rule {
+                CssRule::NestedDeclarations(declarations) => {
+                    contents.extend(declarations.into_iter().map(StyleRuleContent::Declaration));
+                }
+                other => contents.push(StyleRuleContent::Rule(other)),
+            }
+        }
+        contents
+    }
+
     fn build_rule(
         &mut self,
         raw: &RawRule,
@@ -679,14 +773,7 @@ impl StylesheetBuilder {
                 });
                 Some(CssRule::Scope { scope, rules })
             }
-            "starting-style" => {
-                let mut nested_context = context.clone();
-                nested_context.conditions.push(RuleCondition::StartingStyle);
-                let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
-                    self.build_nested_block(block, parent, &nested_context)
-                });
-                Some(CssRule::StartingStyle(rules))
-            }
+            "starting-style" => self.build_starting_style(at, parent, context),
             "font-face" => {
                 let descriptors = at
                     .block

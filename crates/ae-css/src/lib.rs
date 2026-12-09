@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod color;
 pub mod color_mix;
 pub mod conditional;
+pub mod contain;
 pub mod media;
 pub mod parser;
 pub mod selector;
@@ -48,6 +49,12 @@ pub use selector::{
 pub use conditional::{
     ConditionParseError, ContainerCondition, ContainerQuery, StyleQuery, SupportsCondition,
     parse_container_query, parse_style_query, parse_supports_condition,
+};
+
+pub use contain::{
+    ContainIntrinsicSize, ContainParseError, Containment, ContentVisibility, IntrinsicSize,
+    parse_contain, parse_contain_intrinsic_size, parse_content_visibility,
+    parse_intrinsic_size_axis,
 };
 
 pub use media::{

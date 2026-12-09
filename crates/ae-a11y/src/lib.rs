@@ -14,7 +14,8 @@
 //! `table`/`caption`, `img`/`alt` terminal rule, input `value`, `title`,
 //! `placeholder`), `aria-describedby`/`aria-description` descriptions, and
 //! HTML-AAM roles for form controls, tables, lists, landmarks, and document
-//! structure.
+//! structure. Each exposed node carries the WAI-ARIA 1.2 §6 states that
+//! [`panel_json`] serializes for the devtools panel.
 //!
 //! Absent: CSS-generated content (`::before`/`::after`/`::marker`) and
 //! display-dependent whitespace because the snapshot carries no styles;
@@ -31,7 +32,7 @@ mod tree;
 
 pub use role::{Role, mapped_role};
 pub use snapshot::{Attribute, Snapshot, SnapshotError, SnapshotNode};
-pub use tree::{AccessibleNode, accessibility_tree, panel_json};
+pub use tree::{AccessibleNode, Invalid, States, Toggle, accessibility_tree, panel_json};
 
 #[cfg(test)]
 mod tests {

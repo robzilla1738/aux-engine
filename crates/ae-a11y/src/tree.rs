@@ -56,6 +56,79 @@ pub struct AccessibleNode {
     pub text: String,
     /// Accessible children, in accessibility tree order (§7.3).
     pub children: Vec<AccessibleNode>,
+    /// WAI-ARIA 1.2 §6 states and properties exposed to the devtools panel.
+    pub states: States,
+}
+
+/// Tri-state ARIA widget state (WAI-ARIA 1.2 §6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toggle {
+    /// The `true` token.
+    True,
+    /// The `false` token.
+    False,
+    /// The `mixed` token, for checkboxes and menu items that are partially
+    /// checked.
+    Mixed,
+}
+
+/// `aria-invalid` token (WAI-ARIA 1.2 §6.5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invalid {
+    /// The `true` token; the value is invalid without naming a cause.
+    True,
+    /// The `grammar` token.
+    Grammar,
+    /// The `spelling` token.
+    Spelling,
+}
+
+/// States and properties the devtools accessibility panel exposes.
+///
+/// Spec: WAI-ARIA 1.2 §6 plus the host-language mappings in HTML-AAM §3.6.
+/// An `Option` stays `None` when the state is undefined for the role, because
+/// ARIA distinguishes `false` from "not applicable"; the one-way flags are
+/// `false` when absent. `aria-hidden` is not here: a hidden subtree never
+/// reaches [`AccessibleNode`].
+// The panel needs one boolean per one-way ARIA state; grouping them into
+// bitflags would hide the property names the JSON mirrors.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct States {
+    /// `aria-checked`, or the native `checked` state of a checkbox or radio
+    /// button (HTML-AAM §3.6.18/§3.6.19).
+    pub checked: Option<Toggle>,
+    /// `aria-pressed` (§6.6.1).
+    pub pressed: Option<Toggle>,
+    /// `aria-selected`, or the native `selected` state of an `option`
+    /// (HTML-AAM §3.6.122).
+    pub selected: Option<bool>,
+    /// `aria-expanded`, or the `open` state of a `details` element
+    /// (HTML-AAM §3.6.101/§3.6.102).
+    pub expanded: Option<bool>,
+    /// `aria-disabled` or the `disabled` attribute, including the `fieldset`
+    /// and `optgroup` inheritance rules of HTML §4.10.18 (HTML-AAM §3.6.42 to
+    /// §3.6.44).
+    pub disabled: bool,
+    /// `aria-required` or the native `required` attribute (HTML-AAM §3.6.116).
+    pub required: bool,
+    /// `aria-readonly` or the native `readonly` attribute (HTML-AAM §3.6.113).
+    pub readonly: bool,
+    /// `aria-invalid` (§6.5.3).
+    pub invalid: Option<Invalid>,
+    /// `aria-current` (§6.5.2), normalized to its lower-case token.
+    pub current: Option<String>,
+    /// `aria-modal` (§6.5.4).
+    pub modal: bool,
+    /// `aria-busy` (§6.5.1).
+    pub busy: bool,
+    /// `aria-live` (§6.3.7), normalized to its lower-case token.
+    pub live: Option<String>,
+    /// `aria-multiselectable` or `select[multiple]` (HTML-AAM §3.6.90).
+    pub multiple: bool,
+    /// Whether the node is focusable, which WAI-ARIA §9.3 also treats as a
+    /// presentational-role conflict.
+    pub focusable: bool,
 }
 
 /// How a snapshot node contributes to the accessibility tree.
@@ -582,6 +655,7 @@ impl<'a> Tree<'a> {
             description,
             text: self.own_text.get(&id).cloned().unwrap_or_default(),
             children,
+            states: states_for(&self.forest, id, role),
         }
     }
 }
@@ -677,11 +751,16 @@ fn is_focusable(node: &SnapshotNode) -> bool {
 
 /// HTML §4.10.18: `disabled` only applies to form controls and their option
 /// groups.
+const DISABLEABLE: &[&str] = &[
+    "button", "fieldset", "input", "optgroup", "option", "select", "textarea",
+];
+
+fn is_disableable(node: &SnapshotNode) -> bool {
+    DISABLEABLE.iter().any(|name| local_eq(node, name))
+}
+
 fn is_disabled(node: &SnapshotNode) -> bool {
-    const DISABLEABLE: &[&str] = &[
-        "button", "fieldset", "input", "optgroup", "option", "select", "textarea",
-    ];
-    DISABLEABLE.iter().any(|name| local_eq(node, name)) && attribute(node, "disabled").is_some()
+    is_disableable(node) && attribute(node, "disabled").is_some()
 }
 
 fn is_editing_host(node: &SnapshotNode) -> bool {
@@ -709,6 +788,230 @@ fn has_native_focus(node: &SnapshotNode) -> bool {
         return attribute(node, "controls").is_some();
     }
     false
+}
+
+/// Compute the WAI-ARIA 1.2 §6 states and properties of one exposed node.
+fn states_for(forest: &Forest<'_>, id: u32, role: Role) -> States {
+    let Some(node) = forest.node(id) else {
+        return States::default();
+    };
+    let disabled = disabled_state(forest, id);
+    States {
+        checked: checked_state(node, role),
+        pressed: attribute(node, "aria-pressed").and_then(toggle_token),
+        selected: selected_state(node),
+        expanded: expanded_state(node),
+        disabled,
+        required: attribute(node, "aria-required").is_some_and(is_true_token)
+            || (is_required_host(node) && attribute(node, "required").is_some()),
+        readonly: attribute(node, "aria-readonly").is_some_and(is_true_token)
+            || (is_readonly_host(node) && attribute(node, "readonly").is_some()),
+        invalid: attribute(node, "aria-invalid").and_then(invalid_token),
+        current: attribute(node, "aria-current").and_then(current_token),
+        modal: attribute(node, "aria-modal").is_some_and(is_true_token),
+        busy: attribute(node, "aria-busy").is_some_and(is_true_token),
+        live: attribute(node, "aria-live").and_then(live_token),
+        multiple: attribute(node, "aria-multiselectable").is_some_and(is_true_token)
+            || (local_eq(node, "select") && attribute(node, "multiple").is_some()),
+        focusable: !disabled && is_focusable(node),
+    }
+}
+
+/// HTML-AAM §3.6.18/§3.6.19: a native checkbox or radio state wins over a
+/// conflicting `aria-checked`.
+fn checked_state(node: &SnapshotNode, role: Role) -> Option<Toggle> {
+    if local_eq(node, "input") && matches!(role, Role::Checkbox | Role::Radio) {
+        return Some(if attribute(node, "checked").is_some() {
+            Toggle::True
+        } else {
+            Toggle::False
+        });
+    }
+    let aria = attribute(node, "aria-checked").and_then(toggle_token);
+    match role {
+        // WAI-ARIA §6.6.2: `checkbox`/`radio` default to `false`, not
+        // undefined.
+        Role::Checkbox | Role::Radio => Some(aria.unwrap_or(Toggle::False)),
+        _ => aria,
+    }
+}
+
+fn selected_state(node: &SnapshotNode) -> Option<bool> {
+    let aria = attribute(node, "aria-selected").and_then(bool_token);
+    if local_eq(node, "option") {
+        // HTML-AAM §3.6.122: the `selected` attribute wins over
+        // `aria-selected`; an option with neither is not selected.
+        if attribute(node, "selected").is_some() {
+            return Some(true);
+        }
+        return Some(aria.unwrap_or(false));
+    }
+    aria
+}
+
+fn expanded_state(node: &SnapshotNode) -> Option<bool> {
+    if local_eq(node, "details") {
+        return Some(attribute(node, "open").is_some());
+    }
+    attribute(node, "aria-expanded").and_then(bool_token)
+}
+
+/// `aria-disabled`, the native `disabled` attribute, and the disabled
+/// `fieldset`/`optgroup` inheritance of HTML §4.10.18.
+fn disabled_state(forest: &Forest<'_>, id: u32) -> bool {
+    let Some(node) = forest.node(id) else {
+        return false;
+    };
+    if attribute(node, "aria-disabled").is_some_and(is_true_token) || is_disabled(node) {
+        return true;
+    }
+    if !is_disableable(node) {
+        return false;
+    }
+    let mut cursor = forest.parent_of(id);
+    while let Some(ancestor) = cursor {
+        if let Some(parent) = forest.node(ancestor) {
+            if local_eq(parent, "fieldset")
+                && attribute(parent, "disabled").is_some()
+                && !inside_first_legend(forest, id, ancestor)
+            {
+                return true;
+            }
+            if local_eq(node, "option")
+                && local_eq(parent, "optgroup")
+                && attribute(parent, "disabled").is_some()
+            {
+                return true;
+            }
+        }
+        cursor = forest.parent_of(ancestor);
+    }
+    false
+}
+
+/// HTML §4.10.18: the descendants of a disabled `fieldset` stay enabled inside
+/// its first `legend` child.
+fn inside_first_legend(forest: &Forest<'_>, id: u32, fieldset: u32) -> bool {
+    let Some(legend) = forest.child_ids(fieldset).iter().copied().find(|child| {
+        forest
+            .node(*child)
+            .is_some_and(|node| local_eq(node, "legend"))
+    }) else {
+        return false;
+    };
+    let mut cursor = Some(id);
+    while let Some(current) = cursor {
+        if current == legend {
+            return true;
+        }
+        cursor = forest.parent_of(current);
+    }
+    false
+}
+
+fn is_required_host(node: &SnapshotNode) -> bool {
+    ["input", "select", "textarea"]
+        .iter()
+        .any(|name| local_eq(node, name))
+}
+
+/// `readonly` applies to `textarea` and to the text-like `input` types of
+/// HTML §4.10.5.3.4, not to every input.
+const READONLY_INPUT_TYPES: &[&str] = &[
+    "text",
+    "search",
+    "url",
+    "tel",
+    "email",
+    "password",
+    "date",
+    "month",
+    "week",
+    "time",
+    "datetime-local",
+    "number",
+];
+
+fn is_readonly_host(node: &SnapshotNode) -> bool {
+    if local_eq(node, "textarea") {
+        return true;
+    }
+    if !local_eq(node, "input") {
+        return false;
+    }
+    attribute(node, "type").is_none_or(|kind| {
+        READONLY_INPUT_TYPES
+            .iter()
+            .any(|name| kind.eq_ignore_ascii_case(name))
+    })
+}
+
+fn is_true_token(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("true")
+}
+
+fn bool_token(value: &str) -> Option<bool> {
+    let token = value.trim();
+    if token.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if token.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn toggle_token(value: &str) -> Option<Toggle> {
+    let token = value.trim();
+    if token.eq_ignore_ascii_case("true") {
+        Some(Toggle::True)
+    } else if token.eq_ignore_ascii_case("false") {
+        Some(Toggle::False)
+    } else if token.eq_ignore_ascii_case("mixed") {
+        Some(Toggle::Mixed)
+    } else {
+        None
+    }
+}
+
+fn invalid_token(value: &str) -> Option<Invalid> {
+    let token = value.trim();
+    if token.eq_ignore_ascii_case("true") {
+        Some(Invalid::True)
+    } else if token.eq_ignore_ascii_case("grammar") {
+        Some(Invalid::Grammar)
+    } else if token.eq_ignore_ascii_case("spelling") {
+        Some(Invalid::Spelling)
+    } else {
+        None
+    }
+}
+
+/// WAI-ARIA §6.5.2: every token other than `false` is current; unknown tokens
+/// behave like `true`.
+const CURRENT_TOKENS: &[&str] = &["page", "step", "location", "date", "time", "true"];
+
+fn current_token(value: &str) -> Option<String> {
+    let token = value.trim();
+    if token.is_empty() || token.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    Some(
+        CURRENT_TOKENS
+            .iter()
+            .find(|allowed| token.eq_ignore_ascii_case(allowed))
+            .map_or_else(|| "true".to_owned(), |allowed| (*allowed).to_owned()),
+    )
+}
+
+const LIVE_TOKENS: &[&str] = &["off", "polite", "assertive"];
+
+fn live_token(value: &str) -> Option<String> {
+    let token = value.trim();
+    LIVE_TOKENS
+        .iter()
+        .find(|allowed| token.eq_ignore_ascii_case(allowed))
+        .map(|allowed| (*allowed).to_owned())
 }
 
 /// Whether a landmark-conditional element keeps its role. HTML-AAM makes
@@ -751,8 +1054,11 @@ fn hidden_subtrees(forest: &Forest<'_>) -> BTreeSet<u32> {
 /// JSON snapshot the devtools panel reads.
 ///
 /// `{"tree":[{"id":1,"role":"button","name":"Save","text":"Save",
-/// "description":"","level":0,"children":[]}]}`.
-/// `level` is `0` unless `role` is `heading`.
+/// "description":"","level":0,"states":{"focusable":true},"children":[]}]}`.
+/// `level` is `0` unless `role` is `heading`. `states` carries the WAI-ARIA
+/// 1.2 §6 states of [`AccessibleNode::states`]; a one-way state appears only
+/// when it is `true`, and a tri-state or `Option` state appears whenever it is
+/// defined, as `true`, `false`, or its token string.
 #[must_use]
 pub fn panel_json(tree: &[AccessibleNode]) -> String {
     let mut out = String::from("{\"tree\":[");
@@ -779,6 +1085,8 @@ fn push_node(out: &mut String, node: &AccessibleNode) {
     push_escaped(out, &node.description);
     out.push_str("\",\"level\":");
     out.push_str(&node.role.level().unwrap_or(0).to_string());
+    out.push_str(",\"states\":");
+    push_states(out, &node.states);
     out.push_str(",\"children\":[");
     for (index, child) in node.children.iter().enumerate() {
         if index > 0 {
@@ -787,6 +1095,102 @@ fn push_node(out: &mut String, node: &AccessibleNode) {
         push_node(out, child);
     }
     out.push_str("]}");
+}
+
+fn push_states(out: &mut String, states: &States) {
+    out.push('{');
+    let mut first = true;
+    if let Some(checked) = states.checked {
+        push_state_key(out, &mut first, "checked");
+        push_toggle(out, checked);
+    }
+    if let Some(pressed) = states.pressed {
+        push_state_key(out, &mut first, "pressed");
+        push_toggle(out, pressed);
+    }
+    if let Some(selected) = states.selected {
+        push_state_key(out, &mut first, "selected");
+        push_bool(out, selected);
+    }
+    if let Some(expanded) = states.expanded {
+        push_state_key(out, &mut first, "expanded");
+        push_bool(out, expanded);
+    }
+    if states.disabled {
+        push_state_key(out, &mut first, "disabled");
+        out.push_str("true");
+    }
+    if states.required {
+        push_state_key(out, &mut first, "required");
+        out.push_str("true");
+    }
+    if states.readonly {
+        push_state_key(out, &mut first, "readonly");
+        out.push_str("true");
+    }
+    if let Some(invalid) = states.invalid {
+        push_state_key(out, &mut first, "invalid");
+        out.push('"');
+        out.push_str(match invalid {
+            Invalid::True => "true",
+            Invalid::Grammar => "grammar",
+            Invalid::Spelling => "spelling",
+        });
+        out.push('"');
+    }
+    if let Some(current) = &states.current {
+        push_state_key(out, &mut first, "current");
+        push_string(out, current);
+    }
+    if states.modal {
+        push_state_key(out, &mut first, "modal");
+        out.push_str("true");
+    }
+    if states.busy {
+        push_state_key(out, &mut first, "busy");
+        out.push_str("true");
+    }
+    if let Some(live) = &states.live {
+        push_state_key(out, &mut first, "live");
+        push_string(out, live);
+    }
+    if states.multiple {
+        push_state_key(out, &mut first, "multiple");
+        out.push_str("true");
+    }
+    if states.focusable {
+        push_state_key(out, &mut first, "focusable");
+        out.push_str("true");
+    }
+    out.push('}');
+}
+
+fn push_state_key(out: &mut String, first: &mut bool, name: &str) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push('"');
+    out.push_str(name);
+    out.push_str("\":");
+}
+
+fn push_string(out: &mut String, value: &str) {
+    out.push('"');
+    push_escaped(out, value);
+    out.push('"');
+}
+
+fn push_bool(out: &mut String, value: bool) {
+    out.push_str(if value { "true" } else { "false" });
+}
+
+fn push_toggle(out: &mut String, toggle: Toggle) {
+    match toggle {
+        Toggle::True => out.push_str("true"),
+        Toggle::False => out.push_str("false"),
+        Toggle::Mixed => out.push_str("\"mixed\""),
+    }
 }
 
 fn push_hex_escape(out: &mut String, code: u32) {
@@ -814,7 +1218,7 @@ fn push_escaped(out: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessibleNode, accessibility_tree, panel_json};
+    use super::{AccessibleNode, Invalid, Toggle, accessibility_tree, panel_json};
     use crate::role::Role;
     use crate::snapshot::{Attribute, Snapshot, SnapshotNode};
 
@@ -873,6 +1277,19 @@ mod tests {
             }
         }
         ids
+    }
+
+    fn find(nodes: &[AccessibleNode], id: u32) -> Option<&AccessibleNode> {
+        let mut pending: Vec<&AccessibleNode> = nodes.iter().rev().collect();
+        while let Some(node) = pending.pop() {
+            if node.id == id {
+                return Some(node);
+            }
+            for child in node.children.iter().rev() {
+                pending.push(child);
+            }
+        }
+        None
     }
 
     // --- Presentational roles conflict resolution (WAI-ARIA 1.2 §9.3) ---
@@ -1171,5 +1588,231 @@ mod tests {
         let json = panel_json(&tree);
         assert!(json.contains("\"name\":\"\",\"text\":\"one\""), "{json}");
         assert!(json.contains("\"role\":\"list\""), "{json}");
+    }
+
+    // --- Devtools states (WAI-ARIA 1.2 §6) ---
+
+    #[test]
+    fn panel_json_serializes_states_between_level_and_children() {
+        let tree = tree_of(vec![element(
+            1,
+            None,
+            "input",
+            &[("type", "checkbox"), ("checked", ""), ("disabled", "")],
+        )]);
+        let expected = concat!(
+            "{\"tree\":[{\"id\":1,\"role\":\"checkbox\",\"name\":\"\",\"text\":\"\",",
+            "\"description\":\"\",\"level\":0,",
+            "\"states\":{\"checked\":true,\"disabled\":true},\"children\":[]}]}"
+        );
+        assert_eq!(panel_json(&tree), expected);
+    }
+
+    #[test]
+    fn panel_json_always_includes_a_states_object() {
+        let tree = tree_of(vec![element(1, None, "div", &[("role", "group")])]);
+        let json = panel_json(&tree);
+        assert!(
+            json.contains("\"level\":0,\"states\":{},\"children\":[]"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn checked_state_prefers_native_and_defaults_for_aria_roles() {
+        // HTML-AAM §3.6.19: the native checkbox state wins over aria-checked.
+        let native = tree_of(vec![element(
+            1,
+            None,
+            "input",
+            &[("type", "checkbox"), ("aria-checked", "mixed")],
+        )]);
+        assert_eq!(native[0].states.checked, Some(Toggle::False));
+        let radio = tree_of(vec![element(
+            1,
+            None,
+            "input",
+            &[("type", "radio"), ("checked", "")],
+        )]);
+        assert_eq!(radio[0].states.checked, Some(Toggle::True));
+        // WAI-ARIA §6.6.2: a checkbox with no aria-checked defaults to false.
+        let explicit = tree_of(vec![element(1, None, "div", &[("role", "checkbox")])]);
+        assert_eq!(explicit[0].states.checked, Some(Toggle::False));
+        let mixed = tree_of(vec![element(
+            1,
+            None,
+            "div",
+            &[("role", "checkbox"), ("aria-checked", "mixed")],
+        )]);
+        assert_eq!(mixed[0].states.checked, Some(Toggle::Mixed));
+        // Non-widget roles have no checked state.
+        let link = tree_of(vec![element(1, None, "a", &[("href", "/")])]);
+        assert_eq!(link[0].states.checked, None);
+    }
+
+    #[test]
+    fn disabled_state_inherits_from_fieldset_and_optgroup() {
+        let tree = tree_of(vec![
+            element(1, None, "fieldset", &[("disabled", "")]),
+            element(2, Some(1), "legend", &[]),
+            element(3, Some(2), "button", &[]),
+            element(4, Some(1), "input", &[("type", "text")]),
+            element(5, Some(1), "select", &[]),
+            element(6, Some(5), "optgroup", &[("disabled", "")]),
+            element(7, Some(6), "option", &[]),
+        ]);
+        assert_eq!(find(&tree, 1).map(|node| node.states.disabled), Some(true));
+        // HTML-AAM §3.6.43: the first legend's controls stay enabled.
+        assert_eq!(find(&tree, 3).map(|node| node.states.disabled), Some(false));
+        assert_eq!(find(&tree, 3).map(|node| node.states.focusable), Some(true));
+        assert_eq!(find(&tree, 4).map(|node| node.states.disabled), Some(true));
+        assert_eq!(
+            find(&tree, 4).map(|node| node.states.focusable),
+            Some(false)
+        );
+        // HTML-AAM §3.6.44: a disabled optgroup disables its options.
+        assert_eq!(find(&tree, 7).map(|node| node.states.disabled), Some(true));
+    }
+
+    #[test]
+    fn required_readonly_and_multiple_follow_host_attributes() {
+        let tree = tree_of(vec![
+            element(
+                1,
+                None,
+                "input",
+                &[("type", "text"), ("required", ""), ("readonly", "")],
+            ),
+            element(2, None, "textarea", &[("readonly", "")]),
+            element(3, None, "select", &[("multiple", "")]),
+            element(4, None, "input", &[("type", "checkbox"), ("readonly", "")]),
+        ]);
+        assert_eq!(
+            find(&tree, 1).map(|node| (node.states.required, node.states.readonly)),
+            Some((true, true))
+        );
+        assert_eq!(find(&tree, 2).map(|node| node.states.readonly), Some(true));
+        assert_eq!(find(&tree, 3).map(|node| node.states.multiple), Some(true));
+        // HTML §4.10.5.3.4: readonly does not apply to checkboxes.
+        assert_eq!(find(&tree, 4).map(|node| node.states.readonly), Some(false));
+    }
+
+    #[test]
+    fn expanded_selected_and_pressed_states_prefer_host_semantics() {
+        let tree = tree_of(vec![
+            element(1, None, "details", &[("open", "")]),
+            element(2, Some(1), "summary", &[]),
+            element(3, None, "details", &[]),
+            element(
+                4,
+                None,
+                "div",
+                &[("role", "combobox"), ("aria-expanded", "true")],
+            ),
+            element(5, None, "select", &[]),
+            element(
+                6,
+                Some(5),
+                "option",
+                &[("selected", ""), ("aria-selected", "false")],
+            ),
+            element(7, Some(5), "option", &[("aria-selected", "true")]),
+            element(8, None, "button", &[("aria-pressed", "mixed")]),
+        ]);
+        assert_eq!(
+            find(&tree, 1).and_then(|node| node.states.expanded),
+            Some(true)
+        );
+        assert_eq!(
+            find(&tree, 3).and_then(|node| node.states.expanded),
+            Some(false)
+        );
+        assert_eq!(
+            find(&tree, 4).and_then(|node| node.states.expanded),
+            Some(true)
+        );
+        assert_eq!(
+            find(&tree, 6).and_then(|node| node.states.selected),
+            Some(true)
+        );
+        assert_eq!(
+            find(&tree, 7).and_then(|node| node.states.selected),
+            Some(true)
+        );
+        assert_eq!(
+            find(&tree, 8).and_then(|node| node.states.pressed),
+            Some(Toggle::Mixed)
+        );
+    }
+
+    #[test]
+    fn aria_state_tokens_normalize_and_unknown_tokens_default() {
+        let tree = tree_of(vec![
+            element(
+                1,
+                None,
+                "input",
+                &[("type", "text"), ("aria-invalid", "grammar")],
+            ),
+            element(2, None, "a", &[("href", "/"), ("aria-current", "page")]),
+            element(3, None, "a", &[("href", "/"), ("aria-current", "bogus")]),
+            element(
+                4,
+                None,
+                "div",
+                &[
+                    ("role", "status"),
+                    ("aria-live", "polite"),
+                    ("aria-busy", "true"),
+                ],
+            ),
+            element(5, None, "dialog", &[("aria-modal", "true")]),
+            element(
+                6,
+                None,
+                "input",
+                &[("type", "text"), ("aria-invalid", "false")],
+            ),
+        ]);
+        assert_eq!(
+            find(&tree, 1).and_then(|node| node.states.invalid),
+            Some(Invalid::Grammar)
+        );
+        assert_eq!(
+            find(&tree, 2).and_then(|node| node.states.current.clone()),
+            Some("page".to_owned())
+        );
+        // WAI-ARIA §6.5.2: an unrecognized token behaves like true.
+        assert_eq!(
+            find(&tree, 3).and_then(|node| node.states.current.clone()),
+            Some("true".to_owned())
+        );
+        assert_eq!(
+            find(&tree, 4).and_then(|node| node.states.live.clone()),
+            Some("polite".to_owned())
+        );
+        assert_eq!(find(&tree, 4).map(|node| node.states.busy), Some(true));
+        assert_eq!(find(&tree, 5).map(|node| node.states.modal), Some(true));
+        assert_eq!(find(&tree, 6).and_then(|node| node.states.invalid), None);
+    }
+
+    #[test]
+    fn focusable_state_tracks_focus_rules() {
+        let tree = tree_of(vec![
+            element(1, None, "a", &[("href", "/")]),
+            element(2, None, "div", &[("role", "button"), ("tabindex", "0")]),
+            element(3, None, "div", &[("role", "button")]),
+            element(4, None, "button", &[("disabled", "")]),
+        ]);
+        assert_eq!(find(&tree, 1).map(|node| node.states.focusable), Some(true));
+        assert_eq!(find(&tree, 2).map(|node| node.states.focusable), Some(true));
+        assert_eq!(
+            find(&tree, 3).map(|node| node.states.focusable),
+            Some(false)
+        );
+        assert_eq!(
+            find(&tree, 4).map(|node| node.states.focusable),
+            Some(false)
+        );
     }
 }

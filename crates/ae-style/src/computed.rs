@@ -15,7 +15,8 @@
 use std::collections::{HashMap, HashSet};
 
 use ae_css::color::{Rgba, parse_color_from_values};
-use ae_css::parser::{ComponentValue, trim_whitespace_slice};
+use ae_css::conditional::StyleQuery;
+use ae_css::parser::{ComponentValue, RawDeclaration, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
 use ae_css::values::LengthPercentage;
 
@@ -711,6 +712,118 @@ fn is_length_property(name: &str) -> bool {
     )
 }
 
+/// Evaluates a container style query against a query container's computed style.
+///
+/// Spec: W3C CSS Conditional Rules Level 5 §6.2 — a container style query is a boolean
+/// combination of style features, each compared against the computed values of the query
+/// container. `@supports`-style boolean logic applies; `<general-enclosed>` is not a match.
+#[must_use]
+pub fn style_query_matches(style: &ComputedStyle, query: &StyleQuery) -> bool {
+    match query {
+        StyleQuery::Not(inner) => !style_query_matches(style, inner),
+        StyleQuery::And(parts) => parts.iter().all(|part| style_query_matches(style, part)),
+        StyleQuery::Or(parts) => parts.iter().any(|part| style_query_matches(style, part)),
+        StyleQuery::Feature(declaration) => style_feature_matches(style, declaration),
+        StyleQuery::GeneralEnclosed => false,
+    }
+}
+
+/// Evaluates one `<style-feature>` against a computed style.
+///
+/// Spec: W3C CSS Conditional Rules Level 5 §6.2. The feature value is computed with respect
+/// to the query container, so `var()` references resolve against the container's own custom
+/// properties and the result is compared as a computed value. Shorthands match only when
+/// every expanded longhand matches.
+fn style_feature_matches(style: &ComputedStyle, declaration: &RawDeclaration) -> bool {
+    // Spec: CSS Conditional Rules Level 5 §6.2 — cascade-dependent keywords are invalid in a
+    // style feature and make the container style query false.
+    if matches!(
+        single_keyword(&declaration.value).as_deref(),
+        Some("revert" | "revert-layer")
+    ) {
+        return false;
+    }
+    let Ok(value) = substitute_var(&declaration.value, &style.custom_properties) else {
+        return false;
+    };
+
+    if declaration.name.starts_with("--") {
+        return custom_property_feature_matches(style, &declaration.name, &value);
+    }
+
+    let name = declaration.name.to_ascii_lowercase();
+    if !crate::properties::validate_declaration_value(&name, &value) {
+        return false;
+    }
+    let expanded = crate::cascade::expand_shorthands(&[RawDeclaration {
+        name,
+        value,
+        important: false,
+    }]);
+    !expanded.is_empty()
+        && expanded.iter().all(|longhand| {
+            let longhand_name = longhand.name.to_ascii_lowercase();
+            let Some(expected) = expected_computed_value(&longhand_name, &longhand.value) else {
+                return false;
+            };
+            let actual = style
+                .properties
+                .get(&longhand_name)
+                .cloned()
+                .or_else(|| initial_value(&longhand_name));
+            actual.is_some_and(|actual| actual == expected)
+        })
+}
+
+/// Compares a custom-property style feature with the container's computed custom property.
+///
+/// Spec: CSS Conditional Rules Level 5 §6.2 and CSS Custom Properties Level 1 §3 — for an
+/// unregistered custom property the computed value is the substituted token stream, so the
+/// comparison is token-sequence equality (case-sensitive).
+fn custom_property_feature_matches(
+    style: &ComputedStyle,
+    name: &str,
+    value: &[ComponentValue],
+) -> bool {
+    match single_keyword(value).as_deref() {
+        // `initial` computes to the guaranteed-invalid value, which the resolver represents
+        // by leaving the custom property absent (or explicitly empty).
+        Some("initial") => style.custom_properties.get(name).is_none_or(Vec::is_empty),
+        // `inherit`/`unset` resolve against the container's parent, which `ComputedStyle`
+        // does not retain; they cannot be decided from the container alone.
+        Some("inherit" | "unset") => false,
+        _ => style.custom_properties.get(name).is_some_and(|computed| {
+            trim_whitespace_slice(computed) == trim_whitespace_slice(value)
+        }),
+    }
+}
+
+/// Computes a style-feature value with respect to the query container.
+///
+/// Spec: CSS Conditional Rules Level 5 §6.2 — non-cascade-dependent CSS-wide keywords are
+/// computed against the container. `initial` and non-inherited `unset` reduce to the initial
+/// value; `inherit` (and `unset` on an inherited property) need the container's parent style
+/// and are undecidable here, returning `None`.
+fn expected_computed_value(name: &str, value: &[ComponentValue]) -> Option<PropertyValue> {
+    if let Some(keyword) = single_keyword(value) {
+        match keyword.as_str() {
+            "initial" => return initial_value(name),
+            "unset" if !is_inherited_property(name) => return initial_value(name),
+            "inherit" | "unset" | "revert" | "revert-layer" => return None,
+            _ => {}
+        }
+    }
+    Some(compute_value(name, value))
+}
+
+/// Lowercase keyword when `values` is exactly one identifier.
+fn single_keyword(values: &[ComponentValue]) -> Option<String> {
+    match trim_whitespace_slice(values) {
+        [ComponentValue::PreservedToken(Token::Ident(ident))] => Some(ident.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +929,131 @@ mod tests {
         assert_eq!(
             inline_math,
             PropertyValue::Keyword("inline math".to_owned())
+        );
+    }
+
+    #[test]
+    fn style_query_matches_computed_values_and_boolean_logic() {
+        let mut properties = HashMap::new();
+        for (name, value) in [
+            ("color", "red"),
+            ("display", "grid"),
+            ("margin-top", "4px"),
+            ("margin-right", "4px"),
+            ("margin-bottom", "4px"),
+            ("margin-left", "4px"),
+        ] {
+            properties.insert(
+                name.to_owned(),
+                compute_value(name, &parse_component_values_str(value)),
+            );
+        }
+        let mut custom = HashMap::new();
+        custom.insert("--theme".to_owned(), parse_component_values_str("dark"));
+        custom.insert("--alias".to_owned(), parse_component_values_str("dark"));
+        let style = ComputedStyle {
+            properties,
+            custom_properties: custom,
+            had_invalid_var: false,
+        };
+
+        let query = |text: &str| ae_css::parse_style_query(&parse_component_values_str(text)).ok();
+        assert_eq!(
+            query("color: red").map(|query| style_query_matches(&style, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("(color: red) and (display: grid)")
+                .map(|query| style_query_matches(&style, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("not (color: blue)").map(|query| style_query_matches(&style, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("(color: blue) or (display: block)")
+                .map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+
+        // Shorthands expand and must match every longhand.
+        assert_eq!(
+            query("margin: 4px").map(|query| style_query_matches(&style, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("margin: 5px").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+
+        // Custom properties compare substituted token streams.
+        assert_eq!(
+            query("--theme: dark").map(|query| style_query_matches(&style, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("--theme: var(--alias)").map(|query| style_query_matches(&style, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("--theme: light").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+        assert_eq!(
+            query("--theme: var(--missing)").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+        assert_eq!(
+            query("--theme: inherit").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+
+        // Invalid and unknown properties, and cascade-dependent keywords, never match.
+        assert_eq!(
+            query("color: notacolor").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+        assert_eq!(
+            query("unknown-property: 1").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+        assert_eq!(
+            query("color: revert").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+        assert_eq!(
+            query("color: revert-layer").map(|query| style_query_matches(&style, &query)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn style_query_computes_css_wide_keywords_against_the_container() {
+        let empty = ComputedStyle::default();
+        let query = |text: &str| ae_css::parse_style_query(&parse_component_values_str(text)).ok();
+        // `initial` and non-inherited `unset` reduce to the initial value; absent properties
+        // fall back to their initial value just like a computed style would expose.
+        assert_eq!(
+            query("color: initial").map(|query| style_query_matches(&empty, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("display: unset").map(|query| style_query_matches(&empty, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("display: initial").map(|query| style_query_matches(&empty, &query)),
+            Some(true)
+        );
+        assert_eq!(
+            query("--absent: initial").map(|query| style_query_matches(&empty, &query)),
+            Some(true)
+        );
+        // `inherit` needs the container's parent style, which is not retained here.
+        assert_eq!(
+            query("color: inherit").map(|query| style_query_matches(&empty, &query)),
+            Some(false)
         );
     }
 }

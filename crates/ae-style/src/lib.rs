@@ -23,8 +23,13 @@ pub mod view_transition;
 
 pub use bloom::StyleBloom;
 pub use cascade::{CascadeOrigin, Importance, cascade_declarations, expand_shorthands};
-pub use computed::{ComputedStyle, PropertyValue, is_inherited_property, substitute_var};
-pub use container::ContainerBox;
+pub use computed::{
+    ComputedStyle, PropertyValue, is_inherited_property, style_query_matches, substitute_var,
+};
+pub use container::{
+    ContainerBox, ContainerCapabilities, ElementQueryContainers, QueryContainerProvider,
+    QueryContainerSnapshot, ScrollState, query_matches_with,
+};
 pub use element::{Element, ElementState, TestElement, TestTree};
 pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_stylesheet};
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};

@@ -211,7 +211,7 @@ impl Parser {
         }
         if matches!(
             char::from_u32(cp),
-            Some(')' | '*' | '+' | '?' | '{' | '|' | ']')
+            Some(')' | '*' | '+' | '?' | '{' | '}' | '|' | ']')
         ) {
             // Non-unicode braces never error in atom position — they are
             // PatternCharacters exactly like letters (ECMA-262 §B.1.4) — with
@@ -471,16 +471,17 @@ impl Parser {
             false
         };
         let mut class = Class::empty(negated);
-        let mut first = true;
         loop {
             let Some(cp) = self.peek() else {
                 return Err(self.err("unterminated character class"));
             };
-            if cp == u32::from(']') && !first {
+            // ECMA-262 §22.2.1.1: `ClassRanges` may be empty, so a `]` in the
+            // first position closes the class — `[]` matches nothing and `[^]`
+            // matches every code unit. A literal `]` needs an escape.
+            if cp == u32::from(']') {
                 self.eat();
                 break;
             }
-            first = false;
             let start = self.class_atom()?;
             if self.peek() == Some(u32::from('-')) {
                 let dash = self.i;
@@ -1440,8 +1441,11 @@ impl Parser {
                 // letter requirement.
                 let follower = self.peek().and_then(char::from_u32);
                 let letter = follower.is_some_and(|c| c.is_ascii_alphabetic());
-                let class_ext =
-                    in_class && follower.is_some_and(|c| c.is_ascii_digit() || c == '_');
+                // Annex B's digit/underscore extension inside a class does not
+                // apply in Unicode mode (ECMA-262 §B.1.4 vs §22.2.1.1).
+                let class_ext = !unicode
+                    && in_class
+                    && follower.is_some_and(|c| c.is_ascii_digit() || c == '_');
                 if !letter && !class_ext {
                     if unicode {
                         return Err(self.err("invalid unicode escape: \\c requires a letter"));

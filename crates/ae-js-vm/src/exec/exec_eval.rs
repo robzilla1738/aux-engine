@@ -653,6 +653,19 @@ impl<'gc> Interp<'gc> {
             .unwrap_or(0))
     }
 
+    /// `ToLength` (ECMA-262 §7.1.20): `ToIntegerOrInfinity` clamped into
+    /// `0 ..= 2^53 - 1`. Used by `RegExpBuiltinExec` for `lastIndex`, where a
+    /// negative cursor becomes zero rather than a `RangeError`.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_length(&mut self, val: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        let integer = self.to_integer(val)?;
+        if integer.is_nan() || integer <= 0.0 {
+            Ok(0.0)
+        } else {
+            Ok(integer.min(9_007_199_254_740_991.0))
+        }
+    }
+
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_string(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
         if self.symbol_id(val).is_some() {

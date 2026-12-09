@@ -1351,6 +1351,192 @@ probe(function() {
     }
 
     #[test]
+    fn regexp_last_index_is_an_observable_data_property() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §22.2.7.2 steps 4 and 15. `lastIndex` keeps the value
+        // that was assigned — coercion happens only where a matcher reads it —
+        // and every write is a strict `Set`, so a frozen cursor aborts.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var r = /a/; var boxed = { valueOf: function () { return 0; } };
+                 r.lastIndex = boxed;
+                 var found = r.exec('abc');
+                 [found[0], r.lastIndex === boxed].join(',')"
+            )?,
+            "a,true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var r = /a/g; var hit = r.exec('abc'); [hit[0], r.lastIndex].join(',')"
+            )?,
+            "a,1"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var r = /a/g; r.lastIndex = Infinity;
+                 [String(r.exec('abc')), r.lastIndex].join(',')"
+            )?,
+            "null,0"
+        );
+        assert_throws(
+            &mut realm,
+            "var r = /c/y; Object.defineProperty(r, 'lastIndex', { writable: false }); r.exec('abc')",
+            "TypeError",
+        )?;
+        // The empty-match loops advance by code point under the `u` flag.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var m = /^|\\udf06/ug[Symbol.match]('\\ud834\\udf06'); m.length"
+            )?,
+            "1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_constructor_accepts_regexp_like_objects() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §22.2.4.1 steps 1-4. `IsRegExp` decides the shape of
+        // the conversion, a same-constructor call answers its argument, and the
+        // source arrives through an ordinary `source`/`flags` read.
+        assert_eq!(
+            eval(&mut realm, "var re = /x/i; RegExp(re) === re")?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var o = { source: 'a+', flags: 'i' };
+                 o[Symbol.match] = true;
+                 var made = new RegExp(o);
+                 [made.source, made.flags, made instanceof RegExp].join(',')"
+            )?,
+            "a+,i,true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var o = { source: 'a+' };
+                 Object.defineProperty(o, 'flags', { get: function () { throw new RangeError('unread'); } });
+                 o[Symbol.match] = true;
+                 new RegExp(o, 'g').flags"
+            )?,
+            "g"
+        );
+        assert_throws(
+            &mut realm,
+            "var o = {}; Object.defineProperty(o, 'source', { get: function () { throw new RangeError('boom'); } });
+             o[Symbol.match] = true; new RegExp(o)",
+            "RangeError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_empty_class_and_restricted_unicode_syntax() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §22.2.1.1 — `ClassRanges` may be empty, so `[]`
+        // matches nothing and `[^]` matches any code unit.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var out = [new RegExp('[]').test(''), /[^]/.test('a'), /[]]/.test(']')];
+                 out.join(',')"
+            )?,
+            "false,true,false"
+        );
+        // Annex B's `\c` digit extension is unavailable in Unicode mode, and a
+        // standalone `}` is a SyntaxError there.
+        assert_throws(&mut realm, "new RegExp('[\\\\c0]', 'u')", "SyntaxError")?;
+        assert_throws(&mut realm, "new RegExp('}', 'u')", "SyntaxError")?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "new RegExp('[\\\\c0]').test(String.fromCharCode(0x10))"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_source_escapes_slashes_and_line_terminators() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §22.2.6.13.1 `EscapeRegExpPattern` — `/source/flags`
+        // must parse back to an equivalent literal.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var out = [new RegExp('/').source, new RegExp('a/b').source,
+                            new RegExp('\\n').source, String(new RegExp('/'))];
+                 out.join('|')"
+            )?,
+            "\\/|a\\/b|\\n|/\\//"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_escape_covers_whitespace_and_surrogates() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Proposal: `EncodeForRegExpEscape`. Whitespace outside the control
+        // table and unpaired surrogates take the `\xNN`/`\uNNNN` form so the
+        // output is a valid pattern in every flag combination.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var out = [RegExp.escape('\\uFEFF'), RegExp.escape('\\u00A0'),
+                            RegExp.escape('\\u202F'), RegExp.escape(' '),
+                            RegExp.escape('\\uD800'), RegExp.escape('a-b')];
+                 out.join('|')"
+            )?,
+            "\\ufeff|\\xa0|\\u202f|\\x20|\\ud800|\\x61\\x2db"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_prototype_is_an_ordinary_object() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §22.2.6 — the prototype carries no RegExp internal
+        // slots, so it brands as an ordinary object and `exec` on it throws.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var out = [Object.prototype.toString.call(RegExp.prototype),
+                            String(RegExp.prototype.lastIndex),
+                            RegExp.prototype.source, String(RegExp.prototype)];
+                 out.join(',')"
+            )?,
+            "[object Object],undefined,(?:),/(?:)/",
+        );
+        assert_throws(&mut realm, "RegExp.prototype.exec('')", "TypeError")?;
+        assert_throws(&mut realm, "RegExp.prototype.test('')", "TypeError")?;
+        Ok(())
+    }
+
+    #[test]
+    fn regexp_symbol_methods_have_spec_lengths() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "[RegExp.prototype[Symbol.match].length,
+                  RegExp.prototype[Symbol.search].length,
+                  RegExp.prototype[Symbol.replace].length,
+                  RegExp.prototype[Symbol.split].length,
+                  RegExp.prototype[Symbol.matchAll].length].join(',')"
+            )?,
+            "1,1,2,2,1"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn splice_past_uint32_length_is_a_range_error() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Two inserts at length 2^32-2 would wrap a u32 length. The spec

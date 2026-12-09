@@ -268,6 +268,10 @@ pub trait DomHost {
     /// element-scoped form is this engine's extension. The default walks the subtree with
     /// the primitives above, so a host with no faster index still answers correctly.
     fn get_element_by_id_in(&mut self, scope: u64, id: &str) -> Result<Option<u64>, DomHostError> {
+        // Spec: WHATWG DOM §4.2.5 — the empty string is never an element ID.
+        if id.is_empty() {
+            return Ok(None);
+        }
         let mut stack: Vec<u64> = self.children(scope)?.into_iter().rev().collect();
         while let Some(node) = stack.pop() {
             if self.get_attribute(node, "id")?.as_deref() == Some(id) {
@@ -8485,6 +8489,11 @@ mod dom_tests {
             "comment instanceof Node",
             "fragment instanceof DocumentFragment",
             "fragment instanceof Node",
+            // The three Web IDL constructors create detached nodes in the
+            // current document (WHATWG DOM §4.11, §4.12, §4.14).
+            "new DocumentFragment() instanceof DocumentFragment",
+            "new Text('x') instanceof Text",
+            "new Comment('x') instanceof Comment",
             "doctype instanceof DocumentType",
             "doctype instanceof Node",
             "Object.getPrototypeOf(HTMLElement.prototype) === Element.prototype",
@@ -8517,21 +8526,15 @@ mod dom_tests {
             "Object.getOwnPropertyDescriptor(Node, 'prototype').configurable === false",
             "Object.getOwnPropertyDescriptor(Document, 'prototype').writable === false",
             "Object.getOwnPropertyDescriptor(NodeList, 'prototype').value === NodeList.prototype",
-            // Calling or constructing an interface object is illegal.
+            // Calling or constructing a host-only interface object is illegal.
             "throwsType(function () { Node(); })",
             "throwsType(function () { new Node(); })",
             "throwsType(function () { Document(); })",
             "throwsType(function () { new Document(); })",
-            "throwsType(function () { DocumentFragment(); })",
-            "throwsType(function () { new DocumentFragment(); })",
             "throwsType(function () { Element(); })",
             "throwsType(function () { new Element(); })",
             "throwsType(function () { CharacterData(); })",
             "throwsType(function () { new CharacterData(); })",
-            "throwsType(function () { Text(); })",
-            "throwsType(function () { new Text(); })",
-            "throwsType(function () { Comment(); })",
-            "throwsType(function () { new Comment(); })",
             "throwsType(function () { DocumentType(); })",
             "throwsType(function () { new DocumentType(); })",
             "throwsType(function () { HTMLElement(); })",
@@ -8601,6 +8604,419 @@ mod dom_tests {
                var length = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
                length.call({});
              })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// `new DocumentFragment()`/`Text()`/`Comment()` and every `CharacterData`
+    /// member, including UTF-16 offsets and the Web IDL `unsigned long` wrap.
+    ///
+    /// Spec: WHATWG DOM §4.10 (CharacterData), §4.11 (Text), §4.12
+    /// (DocumentFragment), §4.14 (Comment) and WHATWG Web IDL §3.2.7.
+    #[test]
+    fn dom_character_data_members_and_constructors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var fragment = new DocumentFragment();
+            var text = new Text('test');
+            var comment = new Comment('note');
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            ",
+        )?;
+
+        for source in [
+            // The three constructible interfaces create detached nodes in the
+            // current document; the rest stay host-only.
+            "fragment instanceof DocumentFragment && fragment.parentNode === null",
+            "new DocumentFragment().ownerDocument === document",
+            "text instanceof Text && text instanceof CharacterData",
+            "text.ownerDocument === document && text.parentNode === null",
+            "comment instanceof Comment && comment.data === 'note'",
+            "new Text().data === '' && new Comment().data === ''",
+            "new Text(undefined).data === ''",
+            "new Text(null).data === 'null'",
+            "new Text(42).data === '42'",
+            "throwsType(function () { Text('x'); })",
+            "throwsType(function () { DocumentFragment(); })",
+            "throwsType(function () { new Node(); })",
+            "throwsType(function () { new Element(); })",
+            "throwsType(function () { new CharacterData(); })",
+            "throwsType(function () { new DocumentType(); })",
+            "throwsType(function () { new Document(); })",
+            "throwsType(function () { new HTMLElement(); })",
+            "throwsType(function () { new HTMLDivElement(); })",
+            // data and length, including `[LegacyNullToEmptyString]`.
+            "text.data === 'test' && text.length === 4",
+            "(text.data = null, text.data === '' && text.length === 0)",
+            "(text.data = undefined, text.data === 'undefined' && text.length === 9)",
+            "(text.data = 0, text.data === '0' && text.length === 1)",
+            "(text.data = '\\u{1F320}x', text.length === 3)",
+            // UTF-16 code units: one astral character is two units.
+            "(text.data = '\\u{1F320}', text.substringData(1, 1) === '\\uDF20')",
+            // appendData/insertData/deleteData/replaceData/substringData.
+            "(text.data = 'test', text.appendData('bar'), text.data === 'testbar')",
+            "(text.data = 'test', text.insertData(2, 'XY'), text.data === 'teXYst')",
+            "(text.data = 'test', text.deleteData(1, 2), text.data === 'tt')",
+            "(text.data = 'test', text.replaceData(1, 2, 'AB'), text.data === 'tABt')",
+            "(text.data = 'test', text.substringData(1, 2) === 'es')",
+            "(text.data = 'test', text.substringData(2, 20) === 'st')",
+            "(text.data = 'test', text.substringData(4, 0) === '')",
+            // Web IDL `unsigned long`: a negative count wraps to 2^32-1 and
+            // therefore runs to the end of the data.
+            "(text.data = 'test', text.substringData(0, -1) === 'test')",
+            "(text.data = 'test', text.deleteData(0, -1), text.data === '')",
+            "(text.data = 'test', text.replaceData(2, -1, 'yo'), text.data === 'teyo')",
+            // Out-of-range and missing arguments.
+            "errorName(function () { text.substringData(5, 0); }) === 'IndexSizeError'",
+            "errorName(function () { text.insertData(5, 'x'); }) === 'IndexSizeError'",
+            "errorName(function () { text.deleteData(-1, 0); }) === 'IndexSizeError'",
+            "errorName(function () { text.replaceData(-1, 0, ''); }) === 'IndexSizeError'",
+            "throwsType(function () { text.appendData(); })",
+            "throwsType(function () { text.substringData(0); })",
+            "throwsType(function () { text.insertData(0); })",
+            // Only CharacterData receivers have the members.
+            "throwsType(function () {
+               CharacterData.prototype.appendData.call(document.createElement('div'), 'x');
+             })",
+            "throwsType(function () {
+               Object.getOwnPropertyDescriptor(CharacterData.prototype, 'data').get.call(document);
+             })",
+            "errorName(function () {
+               CharacterData.prototype.substringData.call(new Comment('x'), 9, 0);
+             }) === 'IndexSizeError'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// `ChildNode.before`/`after`/`replaceWith` ordering, string conversion, and
+    /// fragment movement.
+    ///
+    /// Spec: WHATWG DOM §4.2.4 and §4.4 ("converting nodes into a node").
+    #[test]
+    fn dom_child_node_before_after_replace_with() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function build(names) {
+              var parent = document.createElement('div');
+              for (var i = 0; i < names.length; i++) {
+                parent.appendChild(document.createElement(names[i]));
+              }
+              return parent;
+            }
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            ",
+        )?;
+
+        for source in [
+            // before: no arguments is a no-op; strings become Text nodes.
+            "(function () { var p = build(['a']); p.firstChild.before(); return p.innerHTML === '<a></a>'; })()",
+            "(function () { var p = build(['a']); p.firstChild.before('x'); return p.innerHTML === 'x<a></a>'; })()",
+            "(function () { var p = build(['a']); p.firstChild.before(null); return p.innerHTML === 'null<a></a>'; })()",
+            "(function () { var p = build(['a']); p.firstChild.before('x', 'y'); return p.innerHTML === 'xy<a></a>'; })()",
+            // A node without a parent ignores before/after/replaceWith.
+            "(function () { var d = document.createElement('div'); d.before('x'); d.after('y'); d.replaceWith('z'); return d.parentNode === null; })()",
+            // Sibling arguments are excluded from the viable sibling.
+            "(function () { var p = build(['a', 'b', 'c']); p.childNodes[1].before(p.childNodes[2], p.childNodes[0]); return p.innerHTML === '<c></c><a></a><b></b>'; })()",
+            "(function () { var p = build(['a', 'b', 'c']); p.childNodes[1].before(p.childNodes[0]); return p.innerHTML === '<a></a><b></b><c></c>'; })()",
+            "(function () { var p = build(['a', 'b', 'c']); p.childNodes[1].before(p.childNodes[2], 'x'); return p.innerHTML === '<a></a><c></c>x<b></b>'; })()",
+            // A fragment argument moves its children, in order.
+            "(function () { var p = build(['a']); var f = document.createDocumentFragment(); f.appendChild(document.createElement('x')); f.appendChild(document.createElement('y')); p.firstChild.before(f, 'z'); return p.innerHTML === '<x></x><y></y>z<a></a>'; })()",
+            // after: text, elements, and the end of the list.
+            "(function () { var p = build(['a', 'b']); p.firstChild.after('x', 'y'); return p.innerHTML === '<a></a>xy<b></b>'; })()",
+            "(function () { var p = build(['a']); p.firstChild.after('x'); return p.innerHTML === '<a></a>x'; })()",
+            "(function () { var p = build(['a', 'b', 'c']); p.childNodes[1].after(p.firstChild); return p.innerHTML === '<b></b><a></a><c></c>'; })()",
+            // replaceWith: strings, multiple nodes, self, and nothing.
+            "(function () { var p = build(['a', 'b', 'c']); p.childNodes[1].replaceWith('x', 'y'); return p.innerHTML === '<a></a>xy<c></c>'; })()",
+            "(function () { var p = build(['a', 'b']); p.firstChild.replaceWith(p.firstChild); return p.innerHTML === '<a></a><b></b>'; })()",
+            "(function () { var p = build(['a', 'b']); p.firstChild.replaceWith(); return p.innerHTML === '<b></b>'; })()",
+            "(function () { var p = build(['a']); var f = document.createDocumentFragment(); f.appendChild(document.createElement('x')); p.firstChild.replaceWith(f); return p.innerHTML === '<x></x>'; })()",
+            // Text and Comment are ChildNode too.
+            "(function () { var p = build(['a']); var t = document.createTextNode('t'); p.appendChild(t); t.before('x'); return p.innerHTML === '<a></a>xt'; })()",
+            "(function () { var p = build(['a']); var c = document.createComment('c'); p.appendChild(c); c.after('x'); return p.innerHTML === '<a></a><!--c-->x'; })()",
+            // A document root is not a ChildNode receiver for these members.
+            "throwsType(function () { Element.prototype.before.call(document, 'x'); })",
+            "throwsType(function () { CharacterData.prototype.after.call(document, 'x'); })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// `Element.classList` as a live, identity-stable `DOMTokenList`.
+    ///
+    /// Spec: WHATWG DOM §4.6 (`classList` is `[SameObject, PutForwards=value]`)
+    /// and §7.1 (token list algorithms and error names).
+    #[test]
+    fn dom_class_list_is_a_live_token_list() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var element = document.createElement('div');
+            var list = element.classList;
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            function seen(list) {
+              var out = [];
+              list.forEach(function (token, index, self) {
+                out.push(index + ':' + token + ':' + (self === list));
+              });
+              return out.join(',');
+            }
+            ",
+        )?;
+
+        for source in [
+            "list instanceof DOMTokenList",
+            "element.classList === list",
+            "list.length === 0 && list.value === '' && list.toString() === ''",
+            // Reflection in both directions.
+            "(element.setAttribute('class', '  a  a b  '), list.length === 2 && list[0] === 'a' && list.item(1) === 'b')",
+            "(list.value === '  a  a b  ')",
+            "(list.add('c'), element.getAttribute('class') === 'a b c')",
+            "(list.remove('a'), element.getAttribute('class') === 'b c')",
+            "(list.remove('b', 'c'), element.getAttribute('class') === '')",
+            "(list.length === 0 && element.hasAttribute('class') === true)",
+            "(element.removeAttribute('class'), list.length === 0 && list.value === '')",
+            // add is idempotent and runs the update steps.
+            "(element.setAttribute('class', 'a a a  b'), list.add('a'), element.getAttribute('class') === 'a b')",
+            "(element.setAttribute('class', ''), list.add('a', 'a'), element.getAttribute('class') === 'a')",
+            // item and the indexed getter.
+            "(element.setAttribute('class', 'x y'), list.item(0) === 'x' && list.item(1) === 'y' && list.item(2) === null)",
+            "(element.setAttribute('class', 'x y'), list[0] === 'x' && list[1] === 'y' && list[2] === undefined)",
+            "(list.item(-1) === null && list[-1] === undefined && list.item(0xffffffff) === null)",
+            // contains does not validate its token.
+            "(element.setAttribute('class', 'a b'), list.contains('a') === true && list.contains('') === false && list.contains('a ') === false)",
+            // toggle, including the three-state force.
+            "(element.setAttribute('class', 'a'), list.toggle('a') === false && element.getAttribute('class') === '')",
+            "(element.setAttribute('class', 'a'), list.toggle('b') === true && element.getAttribute('class') === 'a b')",
+            "(element.setAttribute('class', 'a a a'), list.toggle('a', true) === true && element.getAttribute('class') === 'a a a')",
+            "(element.setAttribute('class', 'a'), list.toggle('b', false) === false && element.getAttribute('class') === 'a')",
+            "(element.setAttribute('class', 'a'), list.toggle('b', null) === false && element.getAttribute('class') === 'a')",
+            // replace: membership first, then the Infra "replace within" order.
+            "(element.setAttribute('class', 'a b c'), list.replace('c', 'a') === true && element.getAttribute('class') === 'a b')",
+            "(element.setAttribute('class', 'c b a'), list.replace('c', 'a') === true && element.getAttribute('class') === 'a b')",
+            "(element.setAttribute('class', 'a b'), list.replace('c', 'a') === false && element.getAttribute('class') === 'a b')",
+            "(element.setAttribute('class', 'a a a  b'), list.replace('a', 'a') === true && element.getAttribute('class') === 'a b')",
+            // value writes the attribute verbatim.
+            "(list.value = '  m  n ', element.getAttribute('class') === '  m  n ' && list.length === 2)",
+            // PutForwards=value: assigning to classList writes the class attribute.
+            "(element.classList = 'p q', element.getAttribute('class') === 'p q' && element.classList === list)",
+            // Iteration is live over the current tokens.
+            "(element.setAttribute('class', 'k1 k2'), seen(list) === '0:k1:true,1:k2:true')",
+            "(element.setAttribute('class', 'k1 k2'), [...list].join(',') === 'k1,k2')",
+            "(element.setAttribute('class', 'k1 k2'), list.keys().next().value === 0 && list.entries().next().value[1] === 'k1')",
+            // Token validation: empty is SyntaxError, ASCII whitespace is
+            // InvalidCharacterError, and no mutation happens on throw.
+            "(element.setAttribute('class', 'a'), errorName(function () { list.add(''); }) === 'SyntaxError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.add('b c'); }) === 'InvalidCharacterError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.remove('\\t'); }) === 'InvalidCharacterError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.toggle(' '); }) === 'InvalidCharacterError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.replace('', 'b'); }) === 'SyntaxError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.replace('a', ''); }) === 'SyntaxError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.replace(' ', ''); }) === 'SyntaxError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.replace('a', 'b c'); }) === 'InvalidCharacterError')",
+            "(element.setAttribute('class', 'a'), errorName(function () { list.add('x', ' '); }) === 'InvalidCharacterError' && element.getAttribute('class') === 'a')",
+            // One wrapper per element and none for a non-element receiver.
+            "document.createElement('div').classList !== list",
+            "throwsType(function () { list.add.call(element, 'x'); })",
+            "throwsType(function () { Object.getOwnPropertyDescriptor(Element.prototype, 'classList').get.call(new Text('x')); })",
+            "throwsType(function () { new DOMTokenList(); })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// `document.implementation`, `Element.hasAttributes`, `insertAdjacent*`, and
+    /// `DocumentFragment.getElementById`.
+    ///
+    /// Spec: WHATWG DOM §4.7 (DOMImplementation), §4.6 (`hasAttributes`,
+    /// `insertAdjacentElement`/`Text`), DOM Parsing (`insertAdjacentHTML`), and
+    /// §4.2.5 (`NonElementParentNode.getElementById`).
+    #[test]
+    fn dom_implementation_insert_adjacent_and_fragment_lookup() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var implementation = document.implementation;
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            function build(names) {
+              var parent = document.createElement('div');
+              for (var i = 0; i < names.length; i++) {
+                parent.appendChild(document.createElement(names[i]));
+              }
+              return parent;
+            }
+            function wrap(parent) {
+              var host = document.createElement('div');
+              host.appendChild(parent);
+              return host;
+            }
+            ",
+        )?;
+
+        for source in [
+            // DOMImplementation identity and legacy hasFeature.
+            "implementation === document.implementation",
+            "implementation instanceof DOMImplementation",
+            "implementation.hasFeature() === true",
+            "implementation.hasFeature('Core', '2.0') === true",
+            "implementation.hasFeature('Anything', 'nonsense') === true",
+            "typeof implementation.createDocumentType === 'function'",
+            // createDocumentType builds a detached doctype through the host.
+            "(function () {
+               var doctype = implementation.createDocumentType('html', 'pub', 'sys');
+               return doctype instanceof DocumentType && doctype.name === 'html'
+                 && doctype.publicId === 'pub' && doctype.systemId === 'sys'
+                 && doctype.ownerDocument === document;
+             })()",
+            "(function () {
+               var doctype = implementation.createDocumentType('html');
+               return doctype.publicId === '' && doctype.systemId === '';
+             })()",
+            "throwsType(function () { implementation.createDocumentType(); })",
+            // Multi-document factories are not supported, and required
+            // arguments are still checked first.
+            "errorName(function () { implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); }) === 'NotSupportedError'",
+            "errorName(function () { implementation.createHTMLDocument('title'); }) === 'NotSupportedError'",
+            "throwsType(function () { implementation.createDocument(); })",
+            // Brands and illegal construction.
+            "throwsType(function () { new DOMImplementation(); })",
+            "throwsType(function () { implementation.hasFeature.call(document); })",
+            "throwsType(function () { Object.getOwnPropertyDescriptor(Document.prototype, 'implementation').get.call(document.body); })",
+            // hasAttributes.
+            "(function () {
+               var element = document.createElement('div');
+               var empty = !element.hasAttributes();
+               element.setAttribute('id', 'x');
+               var present = element.hasAttributes();
+               element.removeAttribute('id');
+               return empty && present && !element.hasAttributes();
+             })()",
+            // insertAdjacentElement's four positions.
+            "(function () {
+               var anchor = build(['a']);
+               var host = wrap(anchor);
+               var before = document.createElement('b');
+               anchor.insertAdjacentElement('beforebegin', before);
+               return host.innerHTML === '<b></b><div><a></a></div>';
+             })()",
+            "(function () {
+               var anchor = build(['a']);
+               var after = document.createElement('b');
+               anchor.insertAdjacentElement('beforeEnd', after);
+               return anchor.innerHTML === '<a></a><b></b>' && after.parentNode === anchor;
+             })()",
+            "(function () {
+               var anchor = build(['a']);
+               var first = document.createElement('b');
+               anchor.insertAdjacentElement('AFTERBEGIN', first);
+               return anchor.innerHTML === '<b></b><a></a>';
+             })()",
+            "(function () {
+               var anchor = build(['a']);
+               var host = wrap(anchor);
+               var after = document.createElement('b');
+               anchor.insertAdjacentElement('afterend', after);
+               return host.innerHTML === '<div><a></a></div><b></b>';
+             })()",
+            "(function () {
+               var anchor = build(['a']);
+               return anchor.insertAdjacentElement('beforebegin', document.createElement('b')) === null;
+             })()",
+            // insertAdjacentText inserts one Text node.
+            "(function () {
+               var anchor = build(['a']);
+               anchor.insertAdjacentText('beforeend', 'x');
+               var host = wrap(anchor);
+               anchor.insertAdjacentText('afterbegin', 'y');
+               return anchor.innerHTML === 'y<a></a>x' && host.innerHTML === '<div>y<a></a>x</div>';
+             })()",
+            // insertAdjacentHTML parses through the host's fragment parser.
+            "(function () {
+               var anchor = build(['a']);
+               anchor.insertAdjacentHTML('beforeend', '<b></b>text');
+               return anchor.innerHTML === '<a></a><b></b>text';
+             })()",
+            "(function () {
+               var anchor = build(['a']);
+               anchor.insertAdjacentHTML('afterbegin', '<b></b>');
+               return anchor.innerHTML === '<b></b><a></a>';
+             })()",
+            // Invalid positions are SyntaxError on all three methods, and a
+            // document parent is a hierarchy failure for elements.
+            "errorName(function () { build(['a']).insertAdjacentElement('nope', document.createElement('b')); }) === 'SyntaxError'",
+            "errorName(function () { build(['a']).insertAdjacentText('nope', 'x'); }) === 'SyntaxError'",
+            "errorName(function () { build(['a']).insertAdjacentHTML('nope', '<b></b>'); }) === 'SyntaxError'",
+            "errorName(function () { document.documentElement.insertAdjacentElement('beforebegin', document.createElement('b')); }) === 'HierarchyRequestError'",
+            // insertAdjacentElement takes an Element, not any Node.
+            "throwsType(function () { build(['a']).insertAdjacentElement('beforeend', new Text('x')); })",
+            // DocumentFragment.getElementById is a scoped, tree-order first match.
+            "(function () {
+               var fragment = document.createDocumentFragment();
+               if (typeof fragment.getElementById !== 'function') { return false; }
+               if (fragment.getElementById('missing') !== null) { return false; }
+               var first = document.createElement('div');
+               first.id = 'target';
+               var second = document.createElement('span');
+               second.setAttribute('id', 'target');
+               var nested = document.createElement('i');
+               nested.setAttribute('id', 'nested');
+               first.appendChild(nested);
+               fragment.appendChild(first);
+               fragment.appendChild(second);
+               return fragment.getElementById('target') === first
+                 && fragment.getElementById('nested') === nested
+                 && fragment.getElementById('') === null;
+             })()",
+            // An element-scoped lookup does not see itself.
+            "(function () {
+               var outer = document.createElement('div');
+               outer.setAttribute('id', 'outer');
+               var inner = document.createElement('span');
+               inner.setAttribute('id', 'inner');
+               outer.appendChild(inner);
+               return outer.getElementById('inner') === inner && outer.getElementById('outer') === null;
+             })()",
+            "throwsType(function () { DocumentFragment.prototype.getElementById.call(new Text('x'), 'x'); })",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

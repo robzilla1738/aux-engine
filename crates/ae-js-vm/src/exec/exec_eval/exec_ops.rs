@@ -247,6 +247,15 @@ impl<'gc> Interp<'gc> {
                 return self.namespace_get(cell, name.as_ref());
             }
         }
+        // WHATWG DOM §7.1 and Web IDL §3.7.6: `DOMTokenList`'s indexed getter
+        // answers only the supported indices (`0 <= index < length`); anything
+        // else is the ordinary lookup, which is `undefined`.
+        if self.kind(cell)? == crate::cell::KIND_DOM_TOKEN_LIST
+            && let Some(index) = Self::key_index(&key)
+            && let Some(value) = self.dom_token_list_index(cell, index)?
+        {
+            return Ok(value);
+        }
         // Legacy live-caller magic: reading `caller` on a function object
         // bypasses the inherited %ThrowTypeError% poison and resolves the
         // receiver's active invocation instead, unless an own property

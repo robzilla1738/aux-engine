@@ -3,13 +3,20 @@
 //! CDP and `WebDriver` `BiDi` session over an explicit snapshot and `ae-js-vm`.
 //!
 //! Spec: Aux Engine SPEC §20. The session answers `Browser.getVersion`,
-//! `Runtime.evaluate`, `DOM.getDocument`, and `BiDi` `script.evaluate`.
+//! `Runtime.evaluate`, `DOM.getDocument`, `DOM.querySelector`,
+//! `DOM.querySelectorAll`, `DOM.getOuterHTML`, `DOM.setAttributeValue`,
+//! `DOM.removeNode`, `DOM.requestChildNodes`, and `BiDi` `script.evaluate`.
 //! Unknown methods return a protocol error instead of panicking.
 //!
 //! `DOM.getDocument` reports the accessibility [`Snapshot`] by default. Attach a
 //! live runtime document with [`Session::attach_document`] and the same command
 //! reports that tree instead, mapped from WHATWG DOM node accessors
-//! (`w3c.github.io/dom/` §4.4 and §4.6) to CDP `DOM.Node` fields.
+//! (`w3c.github.io/dom/` §4.4 and §4.6) to CDP `DOM.Node` fields. The remaining
+//! `DOM` commands run against that attached document through [`DocumentBridge`],
+//! which delegates to the runtime's own `querySelector(All)`, `outerHTML`,
+//! `setAttribute`, and tree-mutation operations; they answer a protocol error
+//! when no document is attached. `DOM.requestChildNodes` queues the CDP
+//! `DOM.setChildNodes` event that [`Session::take_events`] returns.
 //!
 //! `WebDriver` Classic, Perfetto, and the rest of CDP are absent.
 
@@ -36,6 +43,7 @@ pub struct Session {
     snapshot: Snapshot,
     realm: Realm,
     document: Option<Box<dyn DocumentBridge>>,
+    events: Vec<Json>,
 }
 
 /// One runtime node as CDP `DOM.getDocument` needs it.
@@ -73,6 +81,54 @@ pub trait DocumentBridge {
     /// The runtime rejected `handle`; `DOM.getDocument` then answers with a
     /// CDP server error.
     fn node(&mut self, handle: u64) -> Result<RuntimeNode, DomHostError>;
+
+    /// `ParentNode.querySelector` with `scope` as the document or element the
+    /// query runs on; descendants only, in tree order.
+    ///
+    /// Spec: WHATWG DOM §4.2.6; CDP `DOM.querySelector` (`nodeId` `0` when no
+    /// descendant matches).
+    ///
+    /// # Errors
+    /// An unknown scope, or a selector list the runtime cannot parse as
+    /// [`DomHostError::Syntax`].
+    fn query_selector(&mut self, scope: u64, selector: &str) -> Result<Option<u64>, DomHostError>;
+
+    /// `ParentNode.querySelectorAll`, WHATWG DOM §4.2.6; every matching
+    /// descendant in tree order. CDP `DOM.querySelectorAll` reports these ids.
+    ///
+    /// # Errors
+    /// An unknown scope, or [`DomHostError::Syntax`].
+    fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError>;
+
+    /// `Element.outerHTML`, WHATWG DOM §4.6 and WHATWG HTML §13.3, for CDP
+    /// `DOM.getOuterHTML`.
+    ///
+    /// # Errors
+    /// An unknown handle, or a node kind the runtime cannot serialize.
+    fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError>;
+
+    /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6, for CDP
+    /// `DOM.setAttributeValue`. An existing attribute is replaced in place.
+    ///
+    /// # Errors
+    /// An unknown handle, a non-element, or an invalid attribute name
+    /// ([`DomHostError::InvalidCharacter`]).
+    fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError>;
+
+    /// `Node.parentNode`, WHATWG DOM §4.4; `None` for a detached node or the
+    /// document. CDP `DOM.removeNode` needs it to find the node's tree parent.
+    ///
+    /// # Errors
+    /// An unknown handle.
+    fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
+
+    /// `Node.removeChild(child)` on `parent`, WHATWG DOM §4.2.3 pre-remove, for
+    /// CDP `DOM.removeNode`.
+    ///
+    /// # Errors
+    /// An unknown handle, or a child that is not a child of `parent`
+    /// ([`DomHostError::NotFound`]).
+    fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
 }
 
 impl fmt::Debug for Session {
@@ -82,6 +138,7 @@ impl fmt::Debug for Session {
             .field("snapshot", &self.snapshot)
             .field("realm", &self.realm)
             .field("document_attached", &self.document.is_some())
+            .field("events", &self.events.len())
             .finish()
     }
 }
@@ -115,7 +172,22 @@ impl Session {
             snapshot,
             realm,
             document: None,
+            events: Vec::new(),
         })
+    }
+
+    /// Drain the CDP events earlier commands queued, as JSON-RPC notification
+    /// messages (`method` and `params`, no `id`).
+    ///
+    /// Spec: CDP sends `DOM.setChildNodes` in response to
+    /// `DOM.requestChildNodes` rather than in the command result. The caller
+    /// writes the returned notifications after the command response.
+    #[must_use]
+    pub fn take_events(&mut self) -> Vec<String> {
+        self.events
+            .drain(..)
+            .map(|event| json::stringify(&event))
+            .collect()
     }
 
     /// Report the live runtime document from `bridge` in `DOM.getDocument`
@@ -156,6 +228,12 @@ impl Session {
                 Ok(root) => rpc_ok(id, Json::object([("root", root)])),
                 Err(error) => rpc_error(id, SERVER_ERROR, &error.to_string()),
             },
+            "DOM.querySelector" => self.cdp_query_selector(&request, id),
+            "DOM.querySelectorAll" => self.cdp_query_selector_all(&request, id),
+            "DOM.getOuterHTML" => self.cdp_outer_html(&request, id),
+            "DOM.setAttributeValue" => self.cdp_set_attribute_value(&request, id),
+            "DOM.removeNode" => self.cdp_remove_node(&request, id),
+            "DOM.requestChildNodes" => self.cdp_request_child_nodes(&request, id),
             _ => rpc_error(id, METHOD_NOT_FOUND, "method not found"),
         }
     }
@@ -238,6 +316,135 @@ impl Session {
                 bridge_node(bridge.as_mut(), root)
             }
             None => Ok(snapshot_document(&self.snapshot)),
+        }
+    }
+
+    fn cdp_query_selector(&mut self, request: &Json, id: Json) -> Json {
+        const METHOD: &str = "DOM.querySelector";
+        let Some(scope) = node_id(request) else {
+            return missing_node_id(id, METHOD);
+        };
+        let Some(selector) = string_param(request, "selector") else {
+            return missing_param(id, METHOD, "selector");
+        };
+        let Some(bridge) = self.document.as_deref_mut() else {
+            return no_document(id);
+        };
+        match bridge.query_selector(scope, selector) {
+            Ok(found) => rpc_ok(
+                id,
+                Json::object([("nodeId", Json::number(&found.unwrap_or(0)))]),
+            ),
+            Err(error) => dom_error(id, METHOD, &error),
+        }
+    }
+
+    fn cdp_query_selector_all(&mut self, request: &Json, id: Json) -> Json {
+        const METHOD: &str = "DOM.querySelectorAll";
+        let Some(scope) = node_id(request) else {
+            return missing_node_id(id, METHOD);
+        };
+        let Some(selector) = string_param(request, "selector") else {
+            return missing_param(id, METHOD, "selector");
+        };
+        let Some(bridge) = self.document.as_deref_mut() else {
+            return no_document(id);
+        };
+        match bridge.query_selector_all(scope, selector) {
+            Ok(found) => rpc_ok(
+                id,
+                Json::object([(
+                    "nodeIds",
+                    Json::Array(found.iter().map(Json::number).collect()),
+                )]),
+            ),
+            Err(error) => dom_error(id, METHOD, &error),
+        }
+    }
+
+    fn cdp_outer_html(&mut self, request: &Json, id: Json) -> Json {
+        const METHOD: &str = "DOM.getOuterHTML";
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, METHOD);
+        };
+        let Some(bridge) = self.document.as_deref_mut() else {
+            return no_document(id);
+        };
+        match bridge.outer_html(handle) {
+            Ok(html) => rpc_ok(id, Json::object([("outerHTML", Json::string(&html))])),
+            Err(error) => dom_error(id, METHOD, &error),
+        }
+    }
+
+    fn cdp_set_attribute_value(&mut self, request: &Json, id: Json) -> Json {
+        const METHOD: &str = "DOM.setAttributeValue";
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, METHOD);
+        };
+        let Some(name) = string_param(request, "name") else {
+            return missing_param(id, METHOD, "name");
+        };
+        let Some(value) = string_param(request, "value") else {
+            return missing_param(id, METHOD, "value");
+        };
+        let Some(bridge) = self.document.as_deref_mut() else {
+            return no_document(id);
+        };
+        match bridge.set_attribute(handle, name, value) {
+            Ok(()) => rpc_ok(id, Json::Object(Vec::new())),
+            Err(error) => dom_error(id, METHOD, &error),
+        }
+    }
+
+    fn cdp_remove_node(&mut self, request: &Json, id: Json) -> Json {
+        const METHOD: &str = "DOM.removeNode";
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, METHOD);
+        };
+        let Some(bridge) = self.document.as_deref_mut() else {
+            return no_document(id);
+        };
+        let parent = match bridge.parent(handle) {
+            Ok(Some(parent)) => parent,
+            // Spec: CDP cannot remove the document, and a detached node has no
+            // parent to remove it from.
+            Ok(None) => {
+                return rpc_error(
+                    id,
+                    SERVER_ERROR,
+                    &format!("{METHOD}: node {handle} has no parent"),
+                );
+            }
+            Err(error) => return dom_error(id, METHOD, &error),
+        };
+        match bridge.remove_child(parent, handle) {
+            Ok(()) => rpc_ok(id, Json::Object(Vec::new())),
+            Err(error) => dom_error(id, METHOD, &error),
+        }
+    }
+
+    fn cdp_request_child_nodes(&mut self, request: &Json, id: Json) -> Json {
+        const METHOD: &str = "DOM.requestChildNodes";
+        let Some(handle) = node_id(request) else {
+            return missing_node_id(id, METHOD);
+        };
+        let Ok(depth) = child_depth(request) else {
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                "DOM.requestChildNodes params.depth must be -1 or a positive integer",
+            );
+        };
+        let collected = match self.document.as_deref_mut() {
+            Some(bridge) => collect_children(bridge, handle, depth),
+            None => return no_document(id),
+        };
+        match collected {
+            Ok(nodes) => {
+                self.events.push(child_nodes_event(handle, nodes));
+                rpc_ok(id, Json::Object(Vec::new()))
+            }
+            Err(error) => dom_error(id, METHOD, &error),
         }
     }
 }
@@ -471,9 +678,59 @@ fn attribute_list(node: &SnapshotNode) -> Json {
 fn bridge_node(bridge: &mut dyn DocumentBridge, handle: u64) -> Result<Json, DomHostError> {
     let node = bridge.node(handle)?;
     let mut children = Vec::new();
-    for child in node.children {
+    for child in node.children.iter().copied() {
         children.push(bridge_node(bridge, child)?);
     }
+    Ok(bridge_node_json(handle, &node, Some(children)))
+}
+
+/// The children `DOM.requestChildNodes` reports, as a flat list in tree order.
+/// `depth` counts levels below `parent`; `-1` is the whole subtree.
+///
+/// Spec: CDP `DOM.requestChildNodes` returns the subtree down to `depth` in one
+/// `DOM.setChildNodes` event, and each node carries its own `childNodeCount`.
+fn collect_children(
+    bridge: &mut dyn DocumentBridge,
+    parent: u64,
+    depth: i64,
+) -> Result<Vec<Json>, DomHostError> {
+    let mut nodes = Vec::new();
+    let mut stack: Vec<(u64, i64)> = bridge
+        .node(parent)?
+        .children
+        .iter()
+        .rev()
+        .map(|child| (*child, 1_i64))
+        .collect();
+    while let Some((handle, level)) = stack.pop() {
+        let node = bridge.node(handle)?;
+        if depth < 0 || level < depth {
+            for child in node.children.iter().rev() {
+                stack.push((*child, level + 1));
+            }
+        }
+        nodes.push(bridge_node_json(handle, &node, None));
+    }
+    Ok(nodes)
+}
+
+fn child_nodes_event(parent: u64, nodes: Vec<Json>) -> Json {
+    Json::object([
+        ("method", Json::string("DOM.setChildNodes")),
+        (
+            "params",
+            Json::object([
+                ("parentId", Json::number(&parent)),
+                ("nodes", Json::Array(nodes)),
+            ]),
+        ),
+    ])
+}
+
+/// One `DOM.Node` object. `children` is `Some` when the caller asked for the
+/// nested tree (`DOM.getDocument`) and `None` for a flat event node, which then
+/// reports only `childNodeCount`.
+fn bridge_node_json(handle: u64, node: &RuntimeNode, children: Option<Vec<Json>>) -> Json {
     let mut fields = vec![
         ("nodeId".to_owned(), Json::number(&handle)),
         ("backendNodeId".to_owned(), Json::number(&handle)),
@@ -481,19 +738,28 @@ fn bridge_node(bridge: &mut dyn DocumentBridge, handle: u64) -> Result<Json, Dom
         ("nodeName".to_owned(), Json::string(&node.node_name)),
         (
             "localName".to_owned(),
-            Json::string(&node.local_name.unwrap_or_default()),
+            Json::string(node.local_name.as_deref().unwrap_or_default()),
         ),
         (
             "nodeValue".to_owned(),
-            Json::string(&node.node_value.unwrap_or_default()),
+            Json::string(node.node_value.as_deref().unwrap_or_default()),
         ),
     ];
     if node.node_type == 1 {
-        fields.push(("attributes".to_owned(), attribute_pairs(node.attributes)));
+        fields.push((
+            "attributes".to_owned(),
+            attribute_pairs(node.attributes.clone()),
+        ));
     }
-    fields.push(("childNodeCount".to_owned(), Json::number(&children.len())));
-    fields.push(("children".to_owned(), Json::Array(children)));
-    Ok(Json::Object(fields))
+    let count = match &children {
+        Some(children) => children.len(),
+        None => node.children.len(),
+    };
+    fields.push(("childNodeCount".to_owned(), Json::number(&count)));
+    if let Some(children) = children {
+        fields.push(("children".to_owned(), Json::Array(children)));
+    }
+    Json::Object(fields)
 }
 
 /// CDP `attributes`: a flat name, value array.
@@ -507,10 +773,73 @@ fn attribute_pairs(attributes: impl IntoIterator<Item = (String, String)>) -> Js
 }
 
 fn expression(request: &Json) -> Option<&str> {
+    string_param(request, "expression")
+}
+
+fn string_param<'request>(request: &'request Json, key: &str) -> Option<&'request str> {
     request
         .field("params")
-        .and_then(|params| params.field("expression"))
+        .and_then(|params| params.field(key))
         .and_then(Json::as_str)
+}
+
+/// CDP addresses a node by `nodeId`; this session maps that id to the bridge's
+/// handle, and the two id spaces are the same, so `backendNodeId` also resolves.
+fn node_id(request: &Json) -> Option<u64> {
+    let params = request.field("params")?;
+    params
+        .field("nodeId")
+        .or_else(|| params.field("backendNodeId"))
+        .and_then(json_u64)
+}
+
+fn json_u64(value: &Json) -> Option<u64> {
+    match value {
+        Json::Number(token) => token.parse().ok(),
+        Json::Null | Json::Bool(_) | Json::String(_) | Json::Array(_) | Json::Object(_) => None,
+    }
+}
+
+/// `DOM.requestChildNodes` `depth`: `-1` for the whole subtree, otherwise a
+/// positive level count. Absent means the CDP default of one level.
+fn child_depth(request: &Json) -> Result<i64, ()> {
+    let Some(depth) = request
+        .field("params")
+        .and_then(|params| params.field("depth"))
+    else {
+        return Ok(1);
+    };
+    let Json::Number(token) = depth else {
+        return Err(());
+    };
+    match token.parse::<i64>() {
+        Ok(depth) if depth == -1 || depth >= 1 => Ok(depth),
+        Ok(_) | Err(_) => Err(()),
+    }
+}
+
+fn missing_node_id(id: Json, method: &str) -> Json {
+    rpc_error(
+        id,
+        INVALID_PARAMS,
+        &format!("{method} requires params.nodeId"),
+    )
+}
+
+fn missing_param(id: Json, method: &str, parameter: &str) -> Json {
+    rpc_error(
+        id,
+        INVALID_PARAMS,
+        &format!("{method} requires params.{parameter}"),
+    )
+}
+
+fn no_document(id: Json) -> Json {
+    rpc_error(id, SERVER_ERROR, "no runtime document attached")
+}
+
+fn dom_error(id: Json, method: &str, error: &DomHostError) -> Json {
+    rpc_error(id, SERVER_ERROR, &format!("{method}: {error}"))
 }
 
 fn request_id(request: &Json) -> Json {
@@ -751,10 +1080,7 @@ mod tests {
         }
 
         fn node(&mut self, handle: u64) -> Result<RuntimeNode, DomHostError> {
-            let node = self
-                .nodes
-                .get(&handle)
-                .ok_or_else(|| DomHostError::NotFound(format!("node {handle}")))?;
+            let node = self.get(handle)?;
             Ok(RuntimeNode {
                 node_type: node.node_type,
                 node_name: node.name.clone(),
@@ -764,6 +1090,242 @@ mod tests {
                 children: node.children.clone(),
             })
         }
+
+        fn query_selector(
+            &mut self,
+            scope: u64,
+            selector: &str,
+        ) -> Result<Option<u64>, DomHostError> {
+            Ok(self.query(scope, selector)?.into_iter().next())
+        }
+
+        fn query_selector_all(
+            &mut self,
+            scope: u64,
+            selector: &str,
+        ) -> Result<Vec<u64>, DomHostError> {
+            self.query(scope, selector)
+        }
+
+        fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
+            self.serialize(handle)
+        }
+
+        fn set_attribute(
+            &mut self,
+            handle: u64,
+            name: &str,
+            value: &str,
+        ) -> Result<(), DomHostError> {
+            let node = self
+                .nodes
+                .get_mut(&handle)
+                .ok_or_else(|| DomHostError::NotFound(format!("node {handle}")))?;
+            if node.node_type != 1 {
+                return Err(DomHostError::TypeMismatch(format!("node {handle}")));
+            }
+            match node
+                .attributes
+                .iter_mut()
+                .find(|(key, _)| key.as_str() == name)
+            {
+                Some((_, existing)) => *existing = value.to_owned(),
+                None => node.attributes.push((name.to_owned(), value.to_owned())),
+            }
+            Ok(())
+        }
+
+        fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+            self.get(handle)?;
+            Ok(self.parent_of(handle))
+        }
+
+        fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+            let parent_node = self
+                .nodes
+                .get_mut(&parent)
+                .ok_or_else(|| DomHostError::NotFound(format!("node {parent}")))?;
+            let index = parent_node
+                .children
+                .iter()
+                .position(|candidate| *candidate == child)
+                .ok_or_else(|| DomHostError::NotFound(format!("child {child} of {parent}")))?;
+            parent_node.children.remove(index);
+            Ok(())
+        }
+    }
+
+    impl FakeDocument {
+        fn get(&self, handle: u64) -> Result<&FakeNode, DomHostError> {
+            self.nodes
+                .get(&handle)
+                .ok_or_else(|| DomHostError::NotFound(format!("node {handle}")))
+        }
+
+        fn parent_of(&self, handle: u64) -> Option<u64> {
+            self.nodes
+                .values()
+                .find(|node| node.children.contains(&handle))
+                .map(|node| node.handle)
+        }
+
+        fn attribute<'node>(node: &'node FakeNode, name: &str) -> Option<&'node str> {
+            node.attributes
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, value)| value.as_str())
+        }
+
+        /// Descendant elements in tree order, the scope itself excluded.
+        fn descendants(&self, scope: u64) -> Result<Vec<u64>, DomHostError> {
+            let mut order = Vec::new();
+            let mut stack: Vec<u64> = self.get(scope)?.children.iter().rev().copied().collect();
+            while let Some(handle) = stack.pop() {
+                let node = self.get(handle)?;
+                order.push(handle);
+                for child in node.children.iter().rev() {
+                    stack.push(*child);
+                }
+            }
+            Ok(order)
+        }
+
+        fn query(&self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError> {
+            let compound = Compound::parse(selector)?;
+            let mut found = Vec::new();
+            for handle in self.descendants(scope)? {
+                if self.matches(handle, &compound)? {
+                    found.push(handle);
+                }
+            }
+            Ok(found)
+        }
+
+        fn matches(&self, handle: u64, compound: &Compound) -> Result<bool, DomHostError> {
+            let node = self.get(handle)?;
+            if node.node_type != 1 {
+                return Ok(false);
+            }
+            let name = node.local_name.as_deref().unwrap_or_default();
+            if let Some(tag) = &compound.tag
+                && tag != "*"
+                && !tag.eq_ignore_ascii_case(name)
+            {
+                return Ok(false);
+            }
+            if let Some(id) = &compound.id
+                && Self::attribute(node, "id") != Some(id.as_str())
+            {
+                return Ok(false);
+            }
+            let classes = Self::attribute(node, "class").unwrap_or_default();
+            Ok(compound.classes.iter().all(|class| {
+                classes
+                    .split_ascii_whitespace()
+                    .any(|candidate| candidate == class.as_str())
+            }))
+        }
+
+        fn serialize(&self, handle: u64) -> Result<String, DomHostError> {
+            let node = self.get(handle)?;
+            match node.node_type {
+                1 => {
+                    let name = node.local_name.as_deref().unwrap_or_default();
+                    let mut out = format!("<{name}");
+                    for (key, value) in &node.attributes {
+                        out.push(' ');
+                        out.push_str(key);
+                        out.push_str("=\"");
+                        out.push_str(&escape(value, true));
+                        out.push('"');
+                    }
+                    out.push('>');
+                    for child in &node.children {
+                        out.push_str(&self.serialize(*child)?);
+                    }
+                    out.push_str("</");
+                    out.push_str(name);
+                    out.push('>');
+                    Ok(out)
+                }
+                3 | 8 => Ok(escape(node.value.as_deref().unwrap_or_default(), false)),
+                9 | 11 => {
+                    let mut out = String::new();
+                    for child in &node.children {
+                        out.push_str(&self.serialize(*child)?);
+                    }
+                    Ok(out)
+                }
+                _ => Err(DomHostError::NotSupported(format!("node {handle}"))),
+            }
+        }
+    }
+
+    /// One compound selector (`tag`, `#id`, `.class`, `*`) for the fake host.
+    #[derive(Debug, Default)]
+    struct Compound {
+        tag: Option<String>,
+        id: Option<String>,
+        classes: Vec<String>,
+    }
+
+    impl Compound {
+        fn parse(selector: &str) -> Result<Self, DomHostError> {
+            let selector = selector.trim();
+            if selector.is_empty() {
+                return Err(DomHostError::Syntax("empty selector".to_owned()));
+            }
+            if selector.contains(char::is_whitespace) {
+                return Err(DomHostError::Syntax(format!(
+                    "unsupported combinator in {selector}"
+                )));
+            }
+            let mut compound = Self::default();
+            let mut rest = selector;
+            if !rest.starts_with(is_selector_marker) {
+                let end = rest.find(is_selector_marker).unwrap_or(rest.len());
+                compound.tag = Some(rest[..end].to_ascii_lowercase());
+                rest = &rest[end..];
+            }
+            while let Some(marker) = rest.chars().next() {
+                let end = rest[1..]
+                    .find(is_selector_marker)
+                    .map_or(rest.len(), |offset| offset + 1);
+                let name = &rest[1..end];
+                if name.is_empty() {
+                    return Err(DomHostError::Syntax(format!("bad selector {selector}")));
+                }
+                match marker {
+                    '#' => compound.id = Some(name.to_owned()),
+                    '.' => compound.classes.push(name.to_owned()),
+                    _ => {
+                        return Err(DomHostError::Syntax(format!(
+                            "unsupported selector {selector}"
+                        )));
+                    }
+                }
+                rest = &rest[end..];
+            }
+            Ok(compound)
+        }
+    }
+
+    fn is_selector_marker(character: char) -> bool {
+        character == '#' || character == '.'
+    }
+
+    fn escape(text: &str, attribute: bool) -> String {
+        let mut out = String::with_capacity(text.len());
+        for character in text.chars() {
+            match character {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' if attribute => out.push_str("&quot;"),
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     fn fake_document(document: u64, nodes: Vec<FakeNode>) -> FakeDocument {
@@ -817,6 +1379,32 @@ mod tests {
         }
     }
 
+    /// One document for the `DOM` domain tests: mixed elements, text, nesting.
+    fn live_document() -> FakeDocument {
+        fake_document(
+            10,
+            vec![
+                document_node(10, &[11]),
+                element_node(11, "html", &[], &[12]),
+                element_node(12, "body", &[("id", "root")], &[13, 15, 19, 18]),
+                element_node(13, "p", &[("id", "live"), ("class", "copy intro")], &[14]),
+                text_node(14, "Live"),
+                element_node(15, "div", &[("class", "item")], &[16]),
+                element_node(16, "span", &[("class", "badge")], &[17]),
+                text_node(17, "Badge"),
+                element_node(18, "p", &[("class", "tail")], &[]),
+                element_node(19, "em", &[], &[20]),
+                text_node(20, "1 < 2 & 3"),
+            ],
+        )
+    }
+
+    fn attached() -> Result<Session, String> {
+        let mut session = session()?;
+        session.attach_document(Box::new(live_document()));
+        Ok(session)
+    }
+
     fn array_at<'value>(value: &'value Json, path: &[&str]) -> Result<&'value [Json], String> {
         let mut cursor = value;
         for key in path {
@@ -834,6 +1422,23 @@ mod tests {
             [child] => Ok(child),
             other => Err(format!("expected one child, got {}", other.len())),
         }
+    }
+
+    fn child_at<'value>(
+        value: &'value Json,
+        path: &[&str],
+        index: usize,
+    ) -> Result<&'value Json, String> {
+        array_at(value, path)?
+            .get(index)
+            .ok_or_else(|| format!("missing child {index}"))
+    }
+
+    /// The `p#live` element under `html > body`.
+    fn live_paragraph(root: &Json) -> Result<&Json, String> {
+        let html = only_child(root, &["children"])?;
+        let body = only_child(html, &["children"])?;
+        child_at(body, &["children"], 0)
     }
 
     #[test]
@@ -933,6 +1538,335 @@ mod tests {
         assert_eq!(number_at(&response, &["error", "code"])?, "-32000");
         let message = string_at(&response, &["error", "message"])?;
         assert!(message.contains("99"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_query_selectors_delegate_to_the_bridge() -> Result<(), String> {
+        let mut session = attached()?;
+
+        let found = parsed(&session.cdp(
+            r##"{"id":31,"method":"DOM.querySelector","params":{"nodeId":10,"selector":"#live"}}"##,
+        ))?;
+        assert_eq!(number_at(&found, &["result", "nodeId"])?, "13");
+
+        // Spec: WHATWG DOM §4.2.6 — the scope's descendants only.
+        let scoped = parsed(&session.cdp(
+            r##"{"id":32,"method":"DOM.querySelector","params":{"nodeId":15,"selector":"#live"}}"##,
+        ))?;
+        assert_eq!(number_at(&scoped, &["result", "nodeId"])?, "0");
+
+        let compound = parsed(
+            &session.cdp(
+                r#"{"id":33,"method":"DOM.querySelector","params":{"nodeId":15,"selector":"span.badge"}}"#,
+            ),
+        )?;
+        assert_eq!(number_at(&compound, &["result", "nodeId"])?, "16");
+
+        let all = parsed(&session.cdp(
+            r#"{"id":34,"method":"DOM.querySelectorAll","params":{"nodeId":12,"selector":"p"}}"#,
+        ))?;
+        assert_eq!(
+            array_at(&all, &["result", "nodeIds"])?,
+            [Json::Number("13".to_owned()), Json::Number("18".to_owned())]
+        );
+
+        let tagged = parsed(&session.cdp(
+            r#"{"id":35,"method":"DOM.querySelectorAll","params":{"nodeId":10,"selector":"*"}}"#,
+        ))?;
+        let tagged = array_at(&tagged, &["result", "nodeIds"])?;
+        assert_eq!(tagged.len(), 7, "{tagged:?}");
+
+        // An invalid selector is a bridge `SyntaxError`, reported as a CDP error.
+        let invalid = parsed(&session.cdp(
+            r#"{"id":36,"method":"DOM.querySelector","params":{"nodeId":10,"selector":"div > p"}}"#,
+        ))?;
+        assert_eq!(number_at(&invalid, &["error", "code"])?, "-32000");
+        let message = string_at(&invalid, &["error", "message"])?;
+        assert!(message.contains("DOM.querySelector"), "{message}");
+        assert!(message.contains("unsupported"), "{message}");
+
+        let unknown = parsed(&session.cdp(
+            r#"{"id":37,"method":"DOM.querySelectorAll","params":{"nodeId":99,"selector":"p"}}"#,
+        ))?;
+        assert_eq!(number_at(&unknown, &["error", "code"])?, "-32000");
+        let message = string_at(&unknown, &["error", "message"])?;
+        assert!(message.contains("99"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_query_selectors_require_params_and_a_document() -> Result<(), String> {
+        let mut detached = session()?;
+        let no_document = parsed(&detached.cdp(
+            r#"{"id":41,"method":"DOM.querySelector","params":{"nodeId":10,"selector":"p"}}"#,
+        ))?;
+        assert_eq!(number_at(&no_document, &["error", "code"])?, "-32000");
+        assert_eq!(
+            string_at(&no_document, &["error", "message"])?,
+            "no runtime document attached"
+        );
+
+        let mut session = attached()?;
+        let no_selector = parsed(
+            &session.cdp(r#"{"id":42,"method":"DOM.querySelectorAll","params":{"nodeId":10}}"#),
+        )?;
+        assert_eq!(number_at(&no_selector, &["error", "code"])?, "-32602");
+        assert_eq!(
+            string_at(&no_selector, &["error", "message"])?,
+            "DOM.querySelectorAll requires params.selector"
+        );
+
+        let no_node = parsed(
+            &session.cdp(r#"{"id":43,"method":"DOM.querySelector","params":{"selector":"p"}}"#),
+        )?;
+        assert_eq!(number_at(&no_node, &["error", "code"])?, "-32602");
+        assert_eq!(
+            string_at(&no_node, &["error", "message"])?,
+            "DOM.querySelector requires params.nodeId"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dom_get_outer_html_reports_the_bridge_serialization() -> Result<(), String> {
+        let mut session = attached()?;
+
+        let element = parsed(
+            &session.cdp(r#"{"id":51,"method":"DOM.getOuterHTML","params":{"nodeId":13}}"#),
+        )?;
+        assert_eq!(
+            string_at(&element, &["result", "outerHTML"])?,
+            r#"<p id="live" class="copy intro">Live</p>"#
+        );
+
+        // Spec: CDP accepts `backendNodeId` where `nodeId` is accepted; both map
+        // to the same bridge handle.
+        let backend = parsed(
+            &session.cdp(r#"{"id":52,"method":"DOM.getOuterHTML","params":{"backendNodeId":15}}"#),
+        )?;
+        assert_eq!(
+            string_at(&backend, &["result", "outerHTML"])?,
+            r#"<div class="item"><span class="badge">Badge</span></div>"#
+        );
+
+        let text = parsed(
+            &session.cdp(r#"{"id":53,"method":"DOM.getOuterHTML","params":{"nodeId":14}}"#),
+        )?;
+        assert_eq!(string_at(&text, &["result", "outerHTML"])?, "Live");
+
+        let escaped = parsed(
+            &session.cdp(r#"{"id":54,"method":"DOM.getOuterHTML","params":{"nodeId":19}}"#),
+        )?;
+        assert_eq!(
+            string_at(&escaped, &["result", "outerHTML"])?,
+            "<em>1 &lt; 2 &amp; 3</em>"
+        );
+
+        let unknown = parsed(
+            &session.cdp(r#"{"id":55,"method":"DOM.getOuterHTML","params":{"nodeId":99}}"#),
+        )?;
+        assert_eq!(number_at(&unknown, &["error", "code"])?, "-32000");
+
+        let missing = parsed(&session.cdp(r#"{"id":56,"method":"DOM.getOuterHTML","params":{}}"#))?;
+        assert_eq!(number_at(&missing, &["error", "code"])?, "-32602");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_set_attribute_value_mutates_the_tree() -> Result<(), String> {
+        let mut session = attached()?;
+
+        let set = parsed(
+            &session.cdp(
+                r#"{"id":61,"method":"DOM.setAttributeValue","params":{"nodeId":13,"name":"data-live","value":"yes"}}"#,
+            ),
+        )?;
+        assert_eq!(set.field("result"), Some(&Json::Object(Vec::new())));
+
+        let document = parsed(&session.cdp(r#"{"id":62,"method":"DOM.getDocument"}"#))?;
+        let root = document
+            .field("result")
+            .and_then(|result| result.field("root"))
+            .ok_or("missing document root")?;
+        let paragraph = live_paragraph(root)?;
+        assert_eq!(
+            array_at(paragraph, &["attributes"])?,
+            [
+                Json::String("id".to_owned()),
+                Json::String("live".to_owned()),
+                Json::String("class".to_owned()),
+                Json::String("copy intro".to_owned()),
+                Json::String("data-live".to_owned()),
+                Json::String("yes".to_owned()),
+            ]
+        );
+
+        // An existing attribute keeps its position and only its value changes.
+        let replaced = parsed(
+            &session.cdp(
+                r#"{"id":63,"method":"DOM.setAttributeValue","params":{"nodeId":13,"name":"class","value":"hero"}}"#,
+            ),
+        )?;
+        assert!(replaced.field("error").is_none(), "{replaced:?}");
+        let document = parsed(&session.cdp(r#"{"id":64,"method":"DOM.getDocument"}"#))?;
+        let root = document
+            .field("result")
+            .and_then(|result| result.field("root"))
+            .ok_or("missing document root")?;
+        let paragraph = live_paragraph(root)?;
+        assert_eq!(
+            array_at(paragraph, &["attributes"])?,
+            [
+                Json::String("id".to_owned()),
+                Json::String("live".to_owned()),
+                Json::String("class".to_owned()),
+                Json::String("hero".to_owned()),
+                Json::String("data-live".to_owned()),
+                Json::String("yes".to_owned()),
+            ]
+        );
+
+        let text = parsed(
+            &session.cdp(
+                r#"{"id":65,"method":"DOM.setAttributeValue","params":{"nodeId":14,"name":"id","value":"x"}}"#,
+            ),
+        )?;
+        assert_eq!(number_at(&text, &["error", "code"])?, "-32000");
+
+        let no_value = parsed(&session.cdp(
+            r#"{"id":66,"method":"DOM.setAttributeValue","params":{"nodeId":13,"name":"id"}}"#,
+        ))?;
+        assert_eq!(number_at(&no_value, &["error", "code"])?, "-32602");
+        assert_eq!(
+            string_at(&no_value, &["error", "message"])?,
+            "DOM.setAttributeValue requires params.value"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dom_remove_node_detaches_the_subtree() -> Result<(), String> {
+        let mut session = attached()?;
+
+        let before = parsed(&session.cdp(r#"{"id":71,"method":"DOM.getDocument"}"#))?;
+        assert!(contains_string(&before, "tail"));
+
+        let removed =
+            parsed(&session.cdp(r#"{"id":72,"method":"DOM.removeNode","params":{"nodeId":18}}"#))?;
+        assert_eq!(removed.field("result"), Some(&Json::Object(Vec::new())));
+
+        let after = parsed(&session.cdp(r#"{"id":73,"method":"DOM.getDocument"}"#))?;
+        let root = after
+            .field("result")
+            .and_then(|result| result.field("root"))
+            .ok_or("missing document root")?;
+        assert!(!contains_string(root, "tail"));
+        let body = only_child(only_child(root, &["children"])?, &["children"])?;
+        assert_eq!(number_at(body, &["childNodeCount"])?, "3");
+
+        // A detached node has no parent, so a second removal fails.
+        let twice =
+            parsed(&session.cdp(r#"{"id":74,"method":"DOM.removeNode","params":{"nodeId":18}}"#))?;
+        assert_eq!(number_at(&twice, &["error", "code"])?, "-32000");
+        let message = string_at(&twice, &["error", "message"])?;
+        assert!(message.contains("no parent"), "{message}");
+
+        // The document is not removable.
+        let document =
+            parsed(&session.cdp(r#"{"id":75,"method":"DOM.removeNode","params":{"nodeId":10}}"#))?;
+        assert_eq!(number_at(&document, &["error", "code"])?, "-32000");
+
+        let unknown =
+            parsed(&session.cdp(r#"{"id":76,"method":"DOM.removeNode","params":{"nodeId":99}}"#))?;
+        assert_eq!(number_at(&unknown, &["error", "code"])?, "-32000");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_request_child_nodes_emits_set_child_nodes() -> Result<(), String> {
+        let mut session = attached()?;
+
+        let requested = parsed(
+            &session.cdp(r#"{"id":81,"method":"DOM.requestChildNodes","params":{"nodeId":12}}"#),
+        )?;
+        assert_eq!(requested.field("result"), Some(&Json::Object(Vec::new())));
+
+        let events = session.take_events();
+        assert_eq!(events.len(), 1);
+        let event = parsed(&events[0])?;
+        assert_eq!(string_at(&event, &["method"])?, "DOM.setChildNodes");
+        assert_eq!(number_at(&event, &["params", "parentId"])?, "12");
+        let nodes = array_at(&event, &["params", "nodes"])?;
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| number_at(node, &["nodeId"]))
+                .collect::<Result<Vec<String>, String>>()?,
+            ["13", "15", "19", "18"]
+        );
+        assert_eq!(number_at(&nodes[0], &["childNodeCount"])?, "1");
+        assert_eq!(number_at(&nodes[3], &["childNodeCount"])?, "0");
+        assert!(nodes[0].field("children").is_none());
+        assert_eq!(
+            array_at(&nodes[0], &["attributes"])?,
+            [
+                Json::String("id".to_owned()),
+                Json::String("live".to_owned()),
+                Json::String("class".to_owned()),
+                Json::String("copy intro".to_owned()),
+            ]
+        );
+
+        // Events drain: nothing is reported twice.
+        assert_eq!(session.take_events().len(), 0);
+
+        // Spec: CDP `depth` counts levels below the requested node, `-1` is all.
+        let shallow = parsed(&session.cdp(
+            r#"{"id":82,"method":"DOM.requestChildNodes","params":{"nodeId":12,"depth":2}}"#,
+        ))?;
+        assert!(shallow.field("error").is_none(), "{shallow:?}");
+        let event = parsed(&session.take_events()[0])?;
+        let nodes = array_at(&event, &["params", "nodes"])?;
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| number_at(node, &["nodeId"]))
+                .collect::<Result<Vec<String>, String>>()?,
+            ["13", "14", "15", "16", "19", "20", "18"]
+        );
+
+        let deep = parsed(
+            &session.cdp(
+                r#"{"id":83,"method":"DOM.requestChildNodes","params":{"nodeId":15,"depth":-1,"pierce":false}}"#,
+            ),
+        )?;
+        assert!(deep.field("error").is_none(), "{deep:?}");
+        let event = parsed(&session.take_events()[0])?;
+        let nodes = array_at(&event, &["params", "nodes"])?;
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| number_at(node, &["nodeId"]))
+                .collect::<Result<Vec<String>, String>>()?,
+            ["16", "17"]
+        );
+
+        let zero = parsed(&session.cdp(
+            r#"{"id":84,"method":"DOM.requestChildNodes","params":{"nodeId":12,"depth":0}}"#,
+        ))?;
+        assert_eq!(number_at(&zero, &["error", "code"])?, "-32602");
+
+        let negative = parsed(&session.cdp(
+            r#"{"id":85,"method":"DOM.requestChildNodes","params":{"nodeId":12,"depth":-2}}"#,
+        ))?;
+        assert_eq!(number_at(&negative, &["error", "code"])?, "-32602");
+
+        let unknown = parsed(
+            &session.cdp(r#"{"id":86,"method":"DOM.requestChildNodes","params":{"nodeId":99}}"#),
+        )?;
+        assert_eq!(number_at(&unknown, &["error", "code"])?, "-32000");
+        assert_eq!(session.take_events().len(), 0);
         Ok(())
     }
 }

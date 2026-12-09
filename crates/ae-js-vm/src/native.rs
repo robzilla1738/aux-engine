@@ -580,6 +580,16 @@ pub(crate) const N_DOM_INSERT_ADJACENT_HTML: u32 = 1025;
 pub(crate) const N_DOM_TOKEN_LIST_KEYS: u32 = 1026;
 /// `DOMTokenList.prototype.entries`.
 pub(crate) const N_DOM_TOKEN_LIST_ENTRIES: u32 = 1027;
+/// `Document.createElementNS`.
+pub(crate) const N_DOM_CREATE_ELEMENT_NS: u32 = 1028;
+/// `Element.setAttributeNS`.
+pub(crate) const N_DOM_SET_ATTRIBUTE_NS: u32 = 1029;
+/// `Element.getAttributeNS`.
+pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
+/// `Element.removeAttributeNS`.
+pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
+/// `Element.hasAttributeNS`.
+pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -4618,6 +4628,7 @@ pub(crate) fn call<'gc>(
         N_STORAGE_CLEAR => vm.storage_clear_method(this),
         N_WINDOW_STORAGE => vm.storage_window_getter(callee),
         N_DOM_CREATE_ELEMENT => vm.dom_create_element(this, arg(0)),
+        N_DOM_CREATE_ELEMENT_NS => vm.dom_create_element_ns(this, arg(0), arg(1)),
         N_DOM_CREATE_TEXT => vm.dom_create_text(this, arg(0)),
         N_DOM_CREATE_FRAGMENT => vm.dom_create_document_fragment(this),
         N_DOM_CREATE_COMMENT => vm.dom_create_comment(this, arg(0)),
@@ -4643,6 +4654,10 @@ pub(crate) fn call<'gc>(
         N_DOM_PREPEND => vm.dom_prepend(this, args),
         N_DOM_REPLACE_CHILDREN => vm.dom_replace_children(this, args),
         N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute(this, arg(0), arg(1)),
+        N_DOM_SET_ATTRIBUTE_NS => vm.dom_set_attribute_ns(this, arg(0), arg(1), arg(2)),
+        N_DOM_GET_ATTRIBUTE_NS => vm.dom_get_attribute_ns(this, arg(0), arg(1)),
+        N_DOM_REMOVE_ATTRIBUTE_NS => vm.dom_remove_attribute_ns(this, arg(0), arg(1)),
+        N_DOM_HAS_ATTRIBUTE_NS => vm.dom_has_attribute_ns(this, arg(0), arg(1)),
         N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
         N_DOM_ID => vm.dom_id(this),
         N_DOM_ID_SET => vm.dom_set_id(this, arg(0)),
@@ -11861,9 +11876,29 @@ pub(crate) fn install_dom(
                 length: 2,
             },
             Method {
+                name: "setAttributeNS",
+                id: N_DOM_SET_ATTRIBUTE_NS,
+                length: 3,
+            },
+            Method {
                 name: "getAttribute",
                 id: N_DOM_GET_ATTRIBUTE,
                 length: 1,
+            },
+            Method {
+                name: "getAttributeNS",
+                id: N_DOM_GET_ATTRIBUTE_NS,
+                length: 2,
+            },
+            Method {
+                name: "removeAttributeNS",
+                id: N_DOM_REMOVE_ATTRIBUTE_NS,
+                length: 2,
+            },
+            Method {
+                name: "hasAttributeNS",
+                id: N_DOM_HAS_ATTRIBUTE_NS,
+                length: 2,
             },
             // WHATWG DOM §4.2.6 (`ParentNode` queries) and §4.6 (`matches`, `closest`).
             Method {
@@ -12041,6 +12076,11 @@ pub(crate) fn install_dom(
                 name: "createElement",
                 id: N_DOM_CREATE_ELEMENT,
                 length: 1,
+            },
+            Method {
+                name: "createElementNS",
+                id: N_DOM_CREATE_ELEMENT_NS,
+                length: 2,
             },
             Method {
                 name: "createTextNode",

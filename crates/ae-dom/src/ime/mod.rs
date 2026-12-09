@@ -253,6 +253,7 @@ fn unit_error(error: &DomError) -> ImeError {
         | DomError::InvalidNode
         | DomError::TypeMismatch
         | DomError::InvalidCharacter
+        | DomError::Namespace
         | DomError::Syntax
         | DomError::HierarchyRequest
         | DomError::NotFound

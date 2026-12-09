@@ -36,6 +36,14 @@
 //! that reads the `class` attribute on every call, and `document.implementation`
 //! is one `DOMImplementation` per document.
 //!
+//! Namespaces are first-class: `createElementNS`, `setAttributeNS`,
+//! `getAttributeNS`, `removeAttributeNS`, and `hasAttributeNS` carry arbitrary
+//! namespace URIs, and an element or attribute created from a qualified name
+//! reports its `prefix`, `localName`, and `namespaceURI`. `createAttribute` and
+//! `createAttributeNS` are deliberately not installed: an `Attr` is not a node
+//! in this host, so `ae_dom::Document::create_attribute_ns` validates and
+//! returns data to embedders instead of minting a wrapper.
+//!
 //! Every wrapper prototype is also a Web IDL interface object's `prototype`
 //! (WHATWG Web IDL §3.7.1). `Node`, `Element`, `HTMLElement`, the element-specific
 //! HTML interfaces, `CharacterData`, `Document`, `DocumentType`, `DOMTokenList`,
@@ -242,6 +250,19 @@ impl<'gc> Interp<'gc> {
         self.to_string(value)
     }
 
+    /// Converts a `DOMString?` namespace argument.
+    ///
+    /// Spec: WHATWG Web IDL (nullable types): `null` and `undefined` convert to
+    /// the null value. The empty string is a namespace whose URI is empty, which
+    /// WHATWG DOM §1.4 treats as the null namespace.
+    fn dom_namespace_argument(&mut self, value: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+        if self.is_null(value) || self.is_undefined(value) {
+            return Ok(None);
+        }
+        let text = self.to_string(value)?;
+        Ok(if text.is_empty() { None } else { Some(text) })
+    }
+
     /// The receiver's handle, requiring the document node brand.
     fn dom_document_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
@@ -259,6 +280,26 @@ impl<'gc> Interp<'gc> {
         self.dom_document_handle(this)?;
         let name = self.to_string(name)?;
         let handle = self.dom_host_call(|host| host.create_element(&name))?;
+        self.dom_wrap(handle)
+    }
+
+    /// `Document.createElementNS(namespace, qualifiedName)`.
+    ///
+    /// Spec: WHATWG DOM §4.5 and §1.4. The namespace is `DOMString?` (`null` and
+    /// `undefined` are the null namespace); the qualified name is split and
+    /// validated by the host. The element keeps the given local name verbatim,
+    /// unlike `createElement`.
+    pub(crate) fn dom_create_element_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        qualified_name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?;
+        let name = self.to_string(qualified_name)?;
+        let handle =
+            self.dom_host_call(|host| host.create_element_ns(namespace.as_deref(), &name))?;
         self.dom_wrap(handle)
     }
 
@@ -755,6 +796,84 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `Element.setAttributeNS(namespace, qualifiedName, value)`.
+    ///
+    /// Spec: WHATWG DOM §4.9. The namespace is `DOMString?`; identity is
+    /// `(namespace, local name)`.
+    pub(crate) fn dom_set_attribute_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        qualified_name: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?;
+        let name = self.to_string(qualified_name)?;
+        let value = self.to_string(value)?;
+        self.dom_host_call(|host| {
+            host.set_attribute_ns(element, namespace.as_deref(), &name, &value)
+        })?;
+        Ok(Val::undef())
+    }
+
+    /// `Element.getAttributeNS(namespace, localName)`.
+    ///
+    /// Spec: WHATWG DOM §4.9. The local name is used verbatim; it is not split
+    /// on a colon.
+    pub(crate) fn dom_get_attribute_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        local_name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?;
+        let local_name = self.to_string(local_name)?;
+        match self.dom_host_call(|host| {
+            host.get_attribute_ns(element, namespace.as_deref(), &local_name)
+        })? {
+            Some(value) => self.new_string(&value),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `Element.hasAttributeNS(namespace, localName)`.
+    ///
+    /// Spec: WHATWG DOM §4.9.
+    pub(crate) fn dom_has_attribute_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        local_name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?;
+        let local_name = self.to_string(local_name)?;
+        let present = self.dom_host_call(|host| {
+            host.has_attribute_ns(element, namespace.as_deref(), &local_name)
+        })?;
+        Ok(Val::bool(present))
+    }
+
+    /// `Element.removeAttributeNS(namespace, localName)`.
+    ///
+    /// Spec: WHATWG DOM §4.9. A missing attribute is a successful no-op.
+    pub(crate) fn dom_remove_attribute_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        local_name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?;
+        let local_name = self.to_string(local_name)?;
+        self.dom_host_call(|host| {
+            host.remove_attribute_ns(element, namespace.as_deref(), &local_name)
+        })?;
+        Ok(Val::undef())
+    }
+
     pub(crate) fn dom_id(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         // `Element.id` reflects an absent attribute as the empty string.
@@ -882,10 +1001,13 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// `Node.prefix`, WHATWG DOM §4.4: `null` unless the node was created with a
-    /// namespace prefix, which this tree never stores.
+    /// `Node.prefix`, WHATWG DOM §4.4: `null` for every non-element node and for
+    /// an element created without a namespace prefix.
     pub(crate) fn dom_prefix(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Ok(Val::null());
+        }
         match self.dom_host_call(|host| host.prefix(handle))? {
             Some(prefix) => self.new_string(&prefix),
             None => Ok(Val::null()),
@@ -925,25 +1047,44 @@ impl<'gc> Interp<'gc> {
 
     /// `Element.attributes`, WHATWG DOM §4.6.
     ///
-    /// This tier returns a fresh array snapshot of plain `{ name, value }`
-    /// objects (with the array's own `length`), not a live `NamedNodeMap` of
-    /// `Attr` nodes: `Attr` wrappers, `attributes.item(index)`, and
-    /// `setAttributeNode` are outside this lane. Each read reflects the tree at
-    /// that moment, so `arr.length` and the entries are a snapshot the way
-    /// `childNodes` is (WHATWG DOM §4.4).
+    /// This tier returns a fresh array snapshot of plain objects, not a live
+    /// `NamedNodeMap` of `Attr` nodes: `Attr` wrappers, `attributes.item(index)`,
+    /// and `setAttributeNode` are outside this lane. Each entry carries the
+    /// `name`, `value`, `localName`, `namespaceURI`, and `prefix` members of the
+    /// attribute it snapshots, so reflection tests can read the namespaced
+    /// identity. Every read reflects the tree at that moment, so `arr.length` and
+    /// the entries are a snapshot the way `childNodes` is (WHATWG DOM §4.4).
     pub(crate) fn dom_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
-        let names = self.dom_host_call(|host| host.attribute_names(element))?;
+        let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
         let array = self.new_array()?;
-        for (index, name) in names.iter().enumerate() {
+        for (index, attribute) in names.iter().enumerate() {
             let value = self
-                .dom_host_call(|host| host.get_attribute(element, name))?
+                .dom_host_call(|host| {
+                    host.get_attribute_ns(
+                        element,
+                        attribute.namespace.as_deref(),
+                        &attribute.local_name,
+                    )
+                })?
                 .unwrap_or_default();
             let attr = self.new_object()?;
-            let name_value = self.new_string(name)?;
+            let name_value = self.new_string(&attribute.name)?;
             let attr_value = self.new_string(&value)?;
+            let local_value = self.new_string(&attribute.local_name)?;
+            let namespace_value = match attribute.namespace.as_deref() {
+                Some(uri) => self.new_string(uri)?,
+                None => Val::null(),
+            };
+            let prefix_value = match attribute.prefix.as_deref() {
+                Some(prefix) => self.new_string(prefix)?,
+                None => Val::null(),
+            };
             self.set_str(attr, "name", name_value, false)?;
             self.set_str(attr, "value", attr_value, false)?;
+            self.set_str(attr, "localName", local_value, false)?;
+            self.set_str(attr, "namespaceURI", namespace_value, false)?;
+            self.set_str(attr, "prefix", prefix_value, false)?;
             self.set_str(array, &index.to_string(), attr, false)?;
         }
         Ok(array)
@@ -2315,6 +2456,7 @@ impl<'gc> Interp<'gc> {
             DomHostError::NotFound(message) => ("NotFoundError", message),
             DomHostError::HierarchyRequest(message) => ("HierarchyRequestError", message),
             DomHostError::InvalidCharacter(message) => ("InvalidCharacterError", message),
+            DomHostError::Namespace(message) => ("NamespaceError", message),
             DomHostError::NotSupported(message) => ("NotSupportedError", message),
             DomHostError::Syntax(message) => ("SyntaxError", message),
             DomHostError::Host(message) => ("UnknownError", message),

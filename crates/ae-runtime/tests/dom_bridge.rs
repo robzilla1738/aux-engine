@@ -1129,3 +1129,87 @@ fn javascript_dom_nodes_breadth_over_a_seeded_document() -> TestResult {
     assert!(found_text.is_some(), "the seeded text node keeps its data");
     Ok(())
 }
+
+/// `createElementNS` and the `*AttributeNS` family over the runtime document.
+///
+/// Spec: WHATWG DOM §4.5 (`createElementNS`), §1.4 (validate and extract), and
+/// §4.9 (namespace attribute APIs).
+#[test]
+fn namespaced_elements_and_attributes_reach_the_real_tree() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        document.body.appendChild(host);
+        var el = document.createElementNS('urn:example', 'p:div');
+        host.appendChild(el);
+        el.setAttributeNS('urn:one', 'a:name', '1');
+        el.setAttributeNS(null, 'plain', 'p');
+        var reflected =
+          el.prefix === 'p'
+          && el.localName === 'div'
+          && el.tagName === 'p:div'
+          && el.nodeName === 'p:div'
+          && el.namespaceURI === 'urn:example'
+          && el.getAttributeNS('urn:one', 'name') === '1'
+          && el.hasAttributeNS('urn:one', 'name') === true
+          && el.hasAttributeNS('urn:two', 'name') === false
+          && el.getAttributeNS(null, 'plain') === 'p'
+          && el.getAttributeNames().join(',') === 'a:name,plain'
+          && el.attributes[0].namespaceURI === 'urn:one'
+          && el.attributes[0].prefix === 'a'
+          && el.attributes[0].localName === 'name';
+        function throwsName(fn) {
+          try { fn(); return 'no throw'; } catch (e) { return e.name; }
+        }
+        var invalid = throwsName(function () {
+          document.createElementNS('urn:example', '1bad');
+        });
+        var missingNamespace = throwsName(function () {
+          el.setAttributeNS(null, 'p:name', 'x');
+        });
+        el.removeAttributeNS('urn:one', 'name');
+        var removed = el.getAttributeNS('urn:one', 'name') === null
+          && el.attributes.length === 1
+          && el.attributes[0].name === 'plain';
+        ",
+    )?;
+
+    for source in ["reflected", "removed"] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    assert_eq!(window.eval("invalid")?.value, "InvalidCharacterError");
+    assert_eq!(window.eval("missingNamespace")?.value, "NamespaceError");
+
+    let document = window.document().ok_or_else(|| missing("no document"))?;
+    let body = document
+        .first_child(
+            document
+                .first_child(document.root())?
+                .ok_or_else(|| missing("no document element"))?,
+        )?
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("no seeded host"))?;
+    let element = document
+        .first_child(host)?
+        .ok_or_else(|| missing("host has no namespaced child"))?;
+
+    assert_eq!(document.element_prefix(element)?, Some("p"));
+    assert_eq!(document.element_local_name(element)?, "div");
+    assert_eq!(document.element_qualified_name(element)?, "p:div");
+    assert_eq!(document.node_name(element)?, "p:div");
+    assert_eq!(
+        document.element_namespace_uri(element)?,
+        Some("urn:example")
+    );
+    assert_eq!(document.outer_html(element)?, "<p:div plain=\"p\"></p:div>");
+    assert_eq!(
+        document.get_attribute_ns(element, None, "plain")?,
+        Some("p")
+    );
+    assert_eq!(document.attribute_names(element)?, ["plain"]);
+    Ok(())
+}

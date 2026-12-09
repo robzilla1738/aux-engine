@@ -17,6 +17,9 @@ pub enum DomError {
     TypeMismatch,
     /// A name failed the DOM character check.
     InvalidCharacter,
+    /// A namespace or qualified name violated a DOM namespace constraint
+    /// (`NamespaceError`, WHATWG DOM §1.4 and §4.5).
+    Namespace,
     /// A custom element name failed the HTML production.
     Syntax,
     /// The tree would violate a DOM hierarchy constraint.
@@ -50,6 +53,7 @@ impl fmt::Display for DomError {
             Self::InvalidNode => formatter.write_str("stale or unknown DOM node"),
             Self::TypeMismatch => formatter.write_str("node has the wrong DOM type"),
             Self::InvalidCharacter => formatter.write_str("invalid DOM name"),
+            Self::Namespace => formatter.write_str("DOM namespace constraint violated"),
             Self::Syntax => formatter.write_str("invalid custom element name"),
             Self::HierarchyRequest => formatter.write_str("DOM hierarchy request rejected"),
             Self::NotFound => formatter.write_str("child is not in the parent"),

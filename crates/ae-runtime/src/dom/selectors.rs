@@ -114,9 +114,11 @@ impl Element for DomElement<'_> {
 
     fn namespace(&self) -> String {
         self.document
-            .element_namespace(self.slot)
-            .map(|namespace| namespace.as_uri().to_owned())
+            .element_namespace_uri(self.slot)
+            .ok()
+            .flatten()
             .unwrap_or_default()
+            .to_owned()
     }
 
     fn id(&self) -> Option<String> {
@@ -376,7 +378,7 @@ pub(crate) fn get_elements_by_tag_name(
     for node in descendant_elements(document, scope)? {
         let keep = all || {
             let local = document.element_local_name(node)?;
-            if document.element_namespace(node)? == Namespace::Html {
+            if document.element_namespace_uri(node)? == Some(Namespace::Html.as_uri()) {
                 local.eq_ignore_ascii_case(name)
             } else {
                 local == name

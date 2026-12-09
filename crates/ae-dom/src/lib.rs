@@ -9,8 +9,9 @@
 //! for the life of the [`Document`].
 //!
 //! Not implemented, and not stubbed: `document.all`, slot distribution,
-//! declarative shadow adoption, focus delegation, node iterators, namespaced
-//! attributes, `AbortSignal` listeners, trusted-event legacy aliases, and running
+//! declarative shadow adoption, focus delegation, node iterators, `Attr`
+//! wrappers (`createAttribute`/`createAttributeNS` return data, not nodes),
+//! `AbortSignal` listeners, trusted-event legacy aliases, and running
 //! a custom element constructor as JavaScript `this`.
 //!
 //! [`forms`], [`editing`], and [`ime`] cover form controls, live ranges and
@@ -35,7 +36,7 @@ mod popover;
 mod types;
 
 pub use dialog::dialog_command_valid;
-pub use document::Document;
+pub use document::{AttributeValue, Document};
 pub use editing::{
     BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,
     LiveRangeId, Range, Selection, StaticRange,

@@ -161,6 +161,7 @@ mod gc;
 mod module;
 mod op;
 mod threads;
+pub mod simd;
 mod types;
 mod validate;
 

@@ -4,6 +4,9 @@
 //! its HTML skeleton (`html`/`body`); the JavaScript realm receives only opaque
 //! `u64` handles. Handles pack a node's index and generation, so a stale slot
 //! is rejected by `ae-dom` instead of aliasing a reused row.
+//!
+//! Selector queries are answered by the [`selectors`] adapter, which projects the tree onto
+//! `ae-style`'s `Element` trait and matches with `ae-css` selector lists.
 
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
@@ -11,6 +14,8 @@ use std::rc::Rc;
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError};
+
+mod selectors;
 
 /// One runtime document shared between the realm host and the embedder.
 #[derive(Debug)]
@@ -70,6 +75,18 @@ impl RuntimeDomHost {
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         call(&document).map_err(dom_host_error)
     }
+
+    /// Read-only borrow for calls that already report [`DomHostError`].
+    fn read_host<T>(
+        &self,
+        call: impl FnOnce(&Document) -> Result<T, DomHostError>,
+    ) -> Result<T, DomHostError> {
+        let document = self
+            .document
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        call(&document)
+    }
 }
 
 /// Packs a node slot into the opaque handle the realm stores.
@@ -84,6 +101,17 @@ fn unpack(handle: u64) -> NodeSlot {
         u32::try_from(handle & u64::from(u32::MAX)).unwrap_or_default(),
         u32::try_from(handle >> 32).unwrap_or_default(),
     )
+}
+
+/// Selector failures carry their own DOM exception name: the selector string is script
+/// input, so a parse failure is `SyntaxError` rather than a host bug.
+fn selector_host_error(error: selectors::SelectorError) -> DomHostError {
+    match error {
+        selectors::SelectorError::Syntax => {
+            DomHostError::Syntax("the selector is not a valid selector list".to_owned())
+        }
+        selectors::SelectorError::Dom(error) => dom_host_error(error),
+    }
 }
 
 fn dom_host_error(error: DomError) -> DomHostError {
@@ -209,6 +237,68 @@ impl DomHost for RuntimeDomHost {
     fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError> {
         self.with(|document| document.get_element_by_id(id))
             .map(|found| found.map(pack))
+    }
+
+    fn get_element_by_id_in(&mut self, scope: u64, id: &str) -> Result<Option<u64>, DomHostError> {
+        self.read_host(|document| {
+            selectors::get_element_by_id_in(document, unpack(scope), id)
+                .map_err(selector_host_error)
+        })
+        .map(|found| found.map(pack))
+    }
+
+    fn query_selector(&mut self, scope: u64, selector: &str) -> Result<Option<u64>, DomHostError> {
+        self.read_host(|document| {
+            selectors::query_selector(document, unpack(scope), selector)
+                .map_err(selector_host_error)
+        })
+        .map(|found| found.map(pack))
+    }
+
+    fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError> {
+        self.read_host(|document| {
+            selectors::query_selector_all(document, unpack(scope), selector)
+                .map_err(selector_host_error)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
+    }
+
+    fn matches_selector(&mut self, element: u64, selector: &str) -> Result<bool, DomHostError> {
+        self.read_host(|document| {
+            selectors::matches_selector(document, unpack(element), selector)
+                .map_err(selector_host_error)
+        })
+    }
+
+    fn closest(&mut self, element: u64, selector: &str) -> Result<Option<u64>, DomHostError> {
+        self.read_host(|document| {
+            selectors::closest(document, unpack(element), selector).map_err(selector_host_error)
+        })
+        .map(|found| found.map(pack))
+    }
+
+    fn get_elements_by_tag_name(
+        &mut self,
+        scope: u64,
+        name: &str,
+    ) -> Result<Vec<u64>, DomHostError> {
+        self.read_host(|document| {
+            selectors::get_elements_by_tag_name(document, unpack(scope), name)
+                .map_err(selector_host_error)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
+    }
+
+    fn get_elements_by_class_name(
+        &mut self,
+        scope: u64,
+        names: &str,
+    ) -> Result<Vec<u64>, DomHostError> {
+        self.read_host(|document| {
+            selectors::get_elements_by_class_name(document, unpack(scope), names)
+                .map_err(selector_host_error)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
     }
 
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {

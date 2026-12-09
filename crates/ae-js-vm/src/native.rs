@@ -436,6 +436,20 @@ pub(crate) const N_DOM_DATA: u32 = 953;
 pub(crate) const N_DOM_DOCTYPE_PUBLIC_ID: u32 = 954;
 /// `DocumentType.systemId`.
 pub(crate) const N_DOM_DOCTYPE_SYSTEM_ID: u32 = 955;
+/// `ParentNode.querySelector`.
+pub(crate) const N_DOM_QUERY_SELECTOR: u32 = 956;
+/// `ParentNode.querySelectorAll`.
+pub(crate) const N_DOM_QUERY_SELECTOR_ALL: u32 = 957;
+/// `Element.matches`.
+pub(crate) const N_DOM_MATCHES: u32 = 958;
+/// `Element.closest`.
+pub(crate) const N_DOM_CLOSEST: u32 = 959;
+/// `getElementsByTagName`.
+pub(crate) const N_DOM_GET_BY_TAG_NAME: u32 = 960;
+/// `getElementsByClassName`.
+pub(crate) const N_DOM_GET_BY_CLASS_NAME: u32 = 961;
+/// `getElementById` scoped to an element's descendants.
+pub(crate) const N_DOM_GET_BY_ID_IN: u32 = 962;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -4458,6 +4472,13 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_DOCUMENT_TYPE => vm.dom_create_document_type(this, arg(0), arg(1), arg(2)),
         N_DOM_DOCTYPE => vm.dom_doctype(this),
         N_DOM_GET_BY_ID => vm.dom_get_element_by_id(this, arg(0)),
+        N_DOM_GET_BY_ID_IN => vm.dom_get_element_by_id_in(this, arg(0)),
+        N_DOM_QUERY_SELECTOR => vm.dom_query_selector(this, arg(0)),
+        N_DOM_QUERY_SELECTOR_ALL => vm.dom_query_selector_all(this, arg(0)),
+        N_DOM_MATCHES => vm.dom_matches(this, arg(0)),
+        N_DOM_CLOSEST => vm.dom_closest(this, arg(0)),
+        N_DOM_GET_BY_TAG_NAME => vm.dom_get_elements_by_tag_name(this, arg(0)),
+        N_DOM_GET_BY_CLASS_NAME => vm.dom_get_elements_by_class_name(this, arg(0)),
         N_DOM_APPEND_CHILD => vm.dom_append_child(this, arg(0)),
         N_DOM_INSERT_BEFORE => vm.dom_insert_before(this, arg(0), arg(1)),
         N_DOM_REPLACE_CHILD => vm.dom_replace_child(this, arg(0), arg(1)),
@@ -11445,6 +11466,45 @@ pub(crate) fn install_dom(
                 id: N_DOM_GET_ATTRIBUTE,
                 length: 1,
             },
+            // WHATWG DOM §4.2.6 (`ParentNode` queries) and §4.6 (`matches`, `closest`).
+            Method {
+                name: "querySelector",
+                id: N_DOM_QUERY_SELECTOR,
+                length: 1,
+            },
+            Method {
+                name: "querySelectorAll",
+                id: N_DOM_QUERY_SELECTOR_ALL,
+                length: 1,
+            },
+            Method {
+                name: "getElementsByTagName",
+                id: N_DOM_GET_BY_TAG_NAME,
+                length: 1,
+            },
+            Method {
+                name: "getElementsByClassName",
+                id: N_DOM_GET_BY_CLASS_NAME,
+                length: 1,
+            },
+            Method {
+                name: "matches",
+                id: N_DOM_MATCHES,
+                length: 1,
+            },
+            Method {
+                name: "closest",
+                id: N_DOM_CLOSEST,
+                length: 1,
+            },
+            // Engine extension: WHATWG DOM §4.5 scope-limits `getElementById` to
+            // `NonElementParentNode`, but element-scoped lookup through the bridge is
+            // requested by the selectors lane and behaves like a descendant-only search.
+            Method {
+                name: "getElementById",
+                id: N_DOM_GET_BY_ID_IN,
+                length: 1,
+            },
         ],
     )?;
     def_accessor(scope, element_proto, "id", N_DOM_ID, function_proto)?;
@@ -11491,6 +11551,27 @@ pub(crate) fn install_dom(
                 id: N_DOM_GET_BY_ID,
                 length: 1,
             },
+            // WHATWG DOM §4.2.6: `ParentNode` members Document shares with Element.
+            Method {
+                name: "querySelector",
+                id: N_DOM_QUERY_SELECTOR,
+                length: 1,
+            },
+            Method {
+                name: "querySelectorAll",
+                id: N_DOM_QUERY_SELECTOR_ALL,
+                length: 1,
+            },
+            Method {
+                name: "getElementsByTagName",
+                id: N_DOM_GET_BY_TAG_NAME,
+                length: 1,
+            },
+            Method {
+                name: "getElementsByClassName",
+                id: N_DOM_GET_BY_CLASS_NAME,
+                length: 1,
+            },
         ],
     )?;
     def_accessor(
@@ -11501,9 +11582,28 @@ pub(crate) fn install_dom(
         function_proto,
     )?;
 
-    // `DocumentFragment` (WHATWG DOM §4.12): Node members only.
+    // `DocumentFragment` (WHATWG DOM §4.12): Node members plus the `ParentNode` queries.
     let fragment_proto = ordinary(scope)?;
     set_proto(scope, fragment_proto, node_proto)?;
+    install(
+        scope,
+        fragment_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "querySelector",
+                id: N_DOM_QUERY_SELECTOR,
+                length: 1,
+            },
+            Method {
+                name: "querySelectorAll",
+                id: N_DOM_QUERY_SELECTOR_ALL,
+                length: 1,
+            },
+        ],
+    )?;
 
     // `Comment` (WHATWG DOM §4.14) and `Text` (§4.10) share `CharacterData.data`.
     let text_proto = ordinary(scope)?;

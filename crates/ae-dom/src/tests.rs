@@ -1858,3 +1858,24 @@ fn set_inner_html_coalesces_adjacent_text_as_the_parser_does() -> Result<(), Dom
     assert_eq!(doc.inner_html(div)?, "a&amp;b c");
     Ok(())
 }
+
+#[test]
+fn element_local_name_and_namespace_report_stored_data() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("DIV")?;
+    assert_eq!(doc.element_local_name(html)?, "div");
+    assert_eq!(doc.element_namespace(html)?, Namespace::Html);
+
+    let svg = doc.create_element_ns(Namespace::Svg, "linearGradient")?;
+    assert_eq!(doc.element_local_name(svg)?, "linearGradient");
+    assert_eq!(doc.element_namespace(svg)?, Namespace::Svg);
+
+    let text = doc.create_text("x")?;
+    assert_eq!(
+        doc.element_local_name(text),
+        Err(DomError::TypeMismatch),
+        "text nodes are not elements"
+    );
+    assert_eq!(doc.element_namespace(text), Err(DomError::TypeMismatch));
+    Ok(())
+}

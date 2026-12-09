@@ -187,6 +187,9 @@ pub enum DomHostError {
     /// The operation is not supported for this node
     /// (`NotSupportedError`, WHATWG DOM §4.2.2 and §4.4).
     NotSupported(String),
+    /// A selector argument failed to parse
+    /// (`SyntaxError`, WHATWG DOM §4.2.6 and §4.6).
+    Syntax(String),
     /// Any other embedder failure (`UnknownError`).
     Host(String),
 }
@@ -199,6 +202,7 @@ impl std::fmt::Display for DomHostError {
             | Self::HierarchyRequest(message)
             | Self::InvalidCharacter(message)
             | Self::NotSupported(message)
+            | Self::Syntax(message)
             | Self::Host(message) => formatter.write_str(message),
         }
     }
@@ -215,7 +219,10 @@ impl std::error::Error for DomHostError {}
 /// interpret. A handle the VM did not receive from this host is rejected by
 /// the host, never dereferenced by the VM.
 ///
-/// This lane deliberately excludes `innerHTML`, selectors, and layout. The VM
+/// This lane deliberately excludes `innerHTML` and layout. Selector queries
+/// (`querySelector`, `querySelectorAll`, `getElementsBy*`, `matches`, `closest`) are
+/// host services: the VM owns receiver checks, argument conversion, and error names,
+/// and the host owns parsing and matching. The VM
 /// owns `Event`/`CustomEvent`, the listener registry, and dispatch; the host
 /// reports tree facts only, and `parent` is the single method dispatch needs
 /// beyond the node accessors. The boundary is the method list below.
@@ -253,6 +260,57 @@ pub trait DomHost {
     fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError>;
     /// `Document.getElementById(id)`.
     fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError>;
+
+    /// `getElementById` restricted to descendants of `scope`.
+    ///
+    /// Spec: WHATWG DOM §4.5 gives Document and DocumentFragment this member; the
+    /// element-scoped form is this engine's extension. The default walks the subtree with
+    /// the primitives above, so a host with no faster index still answers correctly.
+    fn get_element_by_id_in(&mut self, scope: u64, id: &str) -> Result<Option<u64>, DomHostError> {
+        let mut stack: Vec<u64> = self.children(scope)?.into_iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            if self.get_attribute(node, "id")?.as_deref() == Some(id) {
+                return Ok(Some(node));
+            }
+            for child in self.children(node)?.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(None)
+    }
+
+    /// `ParentNode.querySelector`, WHATWG DOM §4.2.6.
+    ///
+    /// `scope` is the document or element the query runs on; the host decides the
+    /// candidate set (descendants only) and whether `:scope` names the element. An
+    /// invalid selector list is [`DomHostError::Syntax`].
+    fn query_selector(&mut self, scope: u64, selector: &str) -> Result<Option<u64>, DomHostError>;
+
+    /// `ParentNode.querySelectorAll`, WHATWG DOM §4.2.6. Results are in tree order.
+    fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError>;
+
+    /// `Element.matches`, WHATWG DOM §4.6. `:scope` names the element itself.
+    fn matches_selector(&mut self, element: u64, selector: &str) -> Result<bool, DomHostError>;
+
+    /// `Element.closest`, WHATWG DOM §4.6: the first element in the inclusive ancestor
+    /// chain that matches.
+    fn closest(&mut self, element: u64, selector: &str) -> Result<Option<u64>, DomHostError>;
+
+    /// `getElementsByTagName`, WHATWG DOM §4.2.6. `"*"` matches every descendant element.
+    fn get_elements_by_tag_name(
+        &mut self,
+        scope: u64,
+        name: &str,
+    ) -> Result<Vec<u64>, DomHostError>;
+
+    /// `getElementsByClassName`, WHATWG DOM §4.2.6. Every ASCII-whitespace-separated token
+    /// in `names` must be present on the element.
+    fn get_elements_by_class_name(
+        &mut self,
+        scope: u64,
+        names: &str,
+    ) -> Result<Vec<u64>, DomHostError>;
+
     /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6.
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError>;
     /// `Element.getAttribute(name)`; `None` means no such attribute.
@@ -6231,6 +6289,264 @@ mod dom_tests {
         }
     }
 
+    /// One compound of the test-only selector subset: tag, `.class`, `#id`,
+    /// `[attr]`/`[attr=value]`, and `:scope`, with `>`/descendant combinators.
+    ///
+    /// Real selector parsing and matching belong to `ae-css`/`ae-style` and are exercised in
+    /// the `ae-runtime` adapter; the VM tests only need a host that distinguishes scopes,
+    /// orders results, and reports invalid syntax.
+    #[derive(Debug, Default)]
+    struct Compound {
+        tag: Option<String>,
+        id: Option<String>,
+        classes: Vec<String>,
+        attrs: Vec<(String, Option<String>)>,
+        scope: bool,
+    }
+
+    #[derive(Debug)]
+    struct Part {
+        child: bool,
+        compound: Compound,
+    }
+
+    fn selector_ident(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+        let mut ident = String::new();
+        while let Some(ch) = chars.peek() {
+            if ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_' {
+                ident.push(*ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        (!ident.is_empty()).then_some(ident)
+    }
+
+    fn flush_part(
+        parts: &mut Vec<Part>,
+        compound: &mut Compound,
+        fresh: &mut bool,
+        pending_child: &mut bool,
+    ) {
+        if *fresh {
+            parts.push(Part {
+                child: *pending_child,
+                compound: std::mem::take(compound),
+            });
+            *fresh = false;
+            *pending_child = false;
+        }
+    }
+
+    fn parse_selector(text: &str) -> Option<Vec<Part>> {
+        let mut parts: Vec<Part> = Vec::new();
+        let mut compound = Compound::default();
+        let mut fresh = false;
+        let mut pending_child = false;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '>' => {
+                    flush_part(&mut parts, &mut compound, &mut fresh, &mut pending_child);
+                    if parts.is_empty() {
+                        return None;
+                    }
+                    pending_child = true;
+                }
+                ch if ch.is_ascii_whitespace() => {
+                    flush_part(&mut parts, &mut compound, &mut fresh, &mut pending_child);
+                }
+                '*' => fresh = true,
+                '.' => {
+                    compound.classes.push(selector_ident(&mut chars)?);
+                    fresh = true;
+                }
+                '#' => {
+                    compound.id = Some(selector_ident(&mut chars)?);
+                    fresh = true;
+                }
+                ':' => {
+                    if selector_ident(&mut chars)? != "scope" {
+                        return None;
+                    }
+                    compound.scope = true;
+                    fresh = true;
+                }
+                '[' => {
+                    let mut body = String::new();
+                    loop {
+                        match chars.next()? {
+                            ']' => break,
+                            other => body.push(other),
+                        }
+                    }
+                    let (name, value) = match body.split_once('=') {
+                        Some((name, value)) => (
+                            name.trim().to_owned(),
+                            Some(value.trim().trim_matches(['"', '\'']).to_owned()),
+                        ),
+                        None => (body.trim().to_owned(), None),
+                    };
+                    if name.is_empty() {
+                        return None;
+                    }
+                    compound.attrs.push((name, value));
+                    fresh = true;
+                }
+                ch if ch.is_ascii_alphabetic() => {
+                    let mut tag = String::from(ch);
+                    tag.push_str(&selector_ident(&mut chars).unwrap_or_default());
+                    compound.tag = Some(tag);
+                    fresh = true;
+                }
+                _ => return None,
+            }
+        }
+        if fresh {
+            parts.push(Part {
+                child: pending_child,
+                compound,
+            });
+            pending_child = false;
+        }
+        if parts.is_empty() || pending_child {
+            return None;
+        }
+        Some(parts)
+    }
+
+    impl TestDom {
+        fn attr(&self, node: u64, name: &str) -> Option<String> {
+            let index = self.node_index(node)?;
+            self.nodes[index]
+                .attrs
+                .iter()
+                .find(|attr| attr.0 == name)
+                .map(|attr| attr.1.clone())
+        }
+
+        fn parent_element_of(&self, node: u64) -> Option<u64> {
+            let parent = self
+                .nodes
+                .get(usize::try_from(node).ok()?)
+                .and_then(|n| n.parent)?;
+            let index = self.node_index(parent)?;
+            (self.nodes[index].kind == 1).then_some(parent)
+        }
+
+        /// Descendant elements in document order, excluding `scope` itself.
+        fn descendant_elements_of(&self, scope: u64) -> Vec<u64> {
+            let Some(index) = self.node_index(scope) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut stack: Vec<u64> = self.nodes[index].children.clone();
+            stack.reverse();
+            while let Some(node) = stack.pop() {
+                let Some(index) = self.node_index(node) else {
+                    continue;
+                };
+                if self.nodes[index].kind == 1 {
+                    out.push(node);
+                }
+                for child in self.nodes[index].children.iter().rev() {
+                    stack.push(*child);
+                }
+            }
+            out
+        }
+
+        fn compound_matches(&self, compound: &Compound, node: u64, scope: Option<u64>) -> bool {
+            let Some(index) = self.node_index(node) else {
+                return false;
+            };
+            if self.nodes[index].kind != 1 {
+                return false;
+            }
+            if let Some(tag) = &compound.tag
+                && !self.nodes[index].name.eq_ignore_ascii_case(tag)
+            {
+                return false;
+            }
+            if compound.scope && scope != Some(node) {
+                return false;
+            }
+            if let Some(id) = &compound.id
+                && self.attr(node, "id").as_deref() != Some(id.as_str())
+            {
+                return false;
+            }
+            for class in &compound.classes {
+                let has = self.attr(node, "class").is_some_and(|classes| {
+                    classes.split_ascii_whitespace().any(|token| token == class)
+                });
+                if !has {
+                    return false;
+                }
+            }
+            for (name, value) in &compound.attrs {
+                let Some(actual) = self.attr(node, name) else {
+                    return false;
+                };
+                if value.as_ref().is_some_and(|value| actual != *value) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn part_matches(
+            &self,
+            parts: &[Part],
+            index: usize,
+            node: u64,
+            scope: Option<u64>,
+        ) -> bool {
+            if !self.compound_matches(&parts[index].compound, node, scope) {
+                return false;
+            }
+            if index == 0 {
+                return true;
+            }
+            if parts[index].child {
+                return self
+                    .parent_element_of(node)
+                    .is_some_and(|parent| self.part_matches(parts, index - 1, parent, scope));
+            }
+            let mut ancestor = self.parent_element_of(node);
+            while let Some(current) = ancestor {
+                if self.part_matches(parts, index - 1, current, scope) {
+                    return true;
+                }
+                ancestor = self.parent_element_of(current);
+            }
+            false
+        }
+
+        fn select(&self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError> {
+            let parts = parse_selector(selector).ok_or_else(|| {
+                DomHostError::Syntax(format!("invalid test selector: {selector}"))
+            })?;
+            let bound = self
+                .node_index(scope)
+                .filter(|index| self.nodes[*index].kind == 1)
+                .map(|_| scope);
+            Ok(self
+                .descendant_elements_of(scope)
+                .into_iter()
+                .filter(|node| self.part_matches(&parts, parts.len() - 1, *node, bound))
+                .collect())
+        }
+
+        fn matches_in_scope(&self, element: u64, selector: &str) -> Result<bool, DomHostError> {
+            let parts = parse_selector(selector).ok_or_else(|| {
+                DomHostError::Syntax(format!("invalid test selector: {selector}"))
+            })?;
+            Ok(self.part_matches(&parts, parts.len() - 1, element, Some(element)))
+        }
+    }
+
     impl DomHost for TestDom {
         fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
             Ok(self.element(name))
@@ -6476,6 +6792,78 @@ mod dom_tests {
                 .iter()
                 .find(|attr| attr.0 == name)
                 .map(|attr| attr.1.clone()))
+        }
+
+        fn query_selector(
+            &mut self,
+            scope: u64,
+            selector: &str,
+        ) -> Result<Option<u64>, DomHostError> {
+            Ok(self.select(scope, selector)?.into_iter().next())
+        }
+
+        fn query_selector_all(
+            &mut self,
+            scope: u64,
+            selector: &str,
+        ) -> Result<Vec<u64>, DomHostError> {
+            self.select(scope, selector)
+        }
+
+        fn matches_selector(&mut self, element: u64, selector: &str) -> Result<bool, DomHostError> {
+            self.matches_in_scope(element, selector)
+        }
+
+        fn closest(&mut self, element: u64, selector: &str) -> Result<Option<u64>, DomHostError> {
+            let parts = parse_selector(selector).ok_or_else(|| {
+                DomHostError::Syntax(format!("invalid test selector: {selector}"))
+            })?;
+            let mut current = Some(element);
+            while let Some(node) = current {
+                if self.part_matches(&parts, parts.len() - 1, node, Some(element)) {
+                    return Ok(Some(node));
+                }
+                current = self.parent_element_of(node);
+            }
+            Ok(None)
+        }
+
+        fn get_elements_by_tag_name(
+            &mut self,
+            scope: u64,
+            name: &str,
+        ) -> Result<Vec<u64>, DomHostError> {
+            let all = name == "*";
+            Ok(self
+                .descendant_elements_of(scope)
+                .into_iter()
+                .filter(|node| {
+                    all || self
+                        .node_index(*node)
+                        .is_some_and(|index| self.nodes[index].name.eq_ignore_ascii_case(name))
+                })
+                .collect())
+        }
+
+        fn get_elements_by_class_name(
+            &mut self,
+            scope: u64,
+            names: &str,
+        ) -> Result<Vec<u64>, DomHostError> {
+            let tokens: Vec<&str> = names.split_ascii_whitespace().collect();
+            if tokens.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(self
+                .descendant_elements_of(scope)
+                .into_iter()
+                .filter(|node| {
+                    self.attr(*node, "class").is_some_and(|classes| {
+                        let classes: Vec<&str> = classes.split_ascii_whitespace().collect();
+                        tokens.iter().all(|token| classes.contains(token))
+                    })
+                })
+                .collect())
         }
 
         fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {
@@ -7372,6 +7760,130 @@ mod dom_tests {
             "connected",
             "childFlags",
             "wrongData",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_selector_queries_scope_order_and_identity() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var app = document.createElement('div');
+            app.setAttribute('id', 'app');
+            app.setAttribute('class', 'root');
+            document.body.appendChild(app);
+            var list = document.createElement('section');
+            list.setAttribute('id', 'list');
+            list.setAttribute('class', 'item');
+            list.setAttribute('data-x', '1');
+            app.appendChild(list);
+            var span = document.createElement('span');
+            span.setAttribute('class', 'item leaf');
+            list.appendChild(span);
+            var em = document.createElement('em');
+            app.appendChild(em);
+            var first = document.querySelectorAll('.item')[0];
+            var scopeKids = app.querySelectorAll(':scope > *');
+            var closestCard = span.closest('.root');
+            var shape = typeof document.querySelector === 'function'
+              && typeof document.querySelectorAll === 'function'
+              && typeof document.getElementsByTagName === 'function'
+              && typeof document.getElementsByClassName === 'function'
+              && typeof app.querySelector === 'function'
+              && typeof app.querySelectorAll === 'function'
+              && typeof app.getElementsByTagName === 'function'
+              && typeof app.getElementsByClassName === 'function'
+              && typeof app.matches === 'function'
+              && typeof app.closest === 'function'
+              && typeof app.getElementById === 'function';
+            ",
+        )?;
+        for source in [
+            "shape",
+            "first === list",
+            "document.querySelectorAll('.item').length === 2",
+            "document.querySelectorAll('div span')[0] === span",
+            "document.querySelector('div span') === span",
+            "document.querySelector('#missing') === null",
+            // An Element query never returns the scope element itself…
+            "app.querySelectorAll('div').length === 0",
+            // …but `:scope` still names it inside a larger selector.
+            "app.querySelector(':scope') === null",
+            "scopeKids.length === 2 && scopeKids[0] === list && scopeKids[1] === em",
+            "app.querySelector(':scope > em') === em",
+            "app.getElementById('list') === list",
+            "span.getElementById('list') === null",
+            "closestCard === app",
+            "span.closest('.item') === span",
+            "span.closest(':scope') === span",
+            "span.closest('body') === document.body",
+            "em.closest('.missing') === null",
+            "span.matches('.item.leaf') === true",
+            "span.matches('.item.leaf[data-x]') === false",
+            "list.matches('[data-x=\"1\"]') === true",
+            "app.getElementsByTagName('*').length === 3",
+            "document.getElementsByTagName('SPAN').length === 1",
+            "document.getElementsByTagName('span')[0] === span",
+            "document.getElementsByClassName('item').length === 2",
+            "document.getElementsByClassName('item leaf')[0] === span",
+            "document.getElementsByClassName('item missing').length === 0",
+            "app.getElementsByClassName('leaf').length === 1",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_selector_errors_are_syntax_and_type_errors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var text = document.createTextNode('x');
+             function errorName(fn) {
+               try { fn(); return 'none'; } catch (error) { return error.name; }
+             }
+             function throwsType(fn) {
+               try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+             }",
+        )?;
+        for source in [
+            "errorName(function () { document.querySelectorAll('div['); }) === 'SyntaxError'",
+            "errorName(function () { document.querySelector(''); }) === 'SyntaxError'",
+            "errorName(function () { document.body.matches('div['); }) === 'SyntaxError'",
+            "errorName(function () { document.body.closest('>'); }) === 'SyntaxError'",
+            "errorName(function () { document.getElementsByClassName; document.querySelectorAll('div:unknown'); }) === 'SyntaxError'",
+            // Query receivers must be ParentNode; element-only members must be Elements.
+            "throwsType(function () { document.querySelector.call(text, 'div'); })",
+            "throwsType(function () { document.querySelectorAll.call(text, 'div'); })",
+            "throwsType(function () { document.getElementsByTagName.call(text, '*'); })",
+            "throwsType(function () { document.getElementsByClassName.call(text, 'x'); })",
+            // Fragments are ParentNode but not Document or Element.
+            "throwsType(function () {
+               document.getElementsByTagName.call(document.createDocumentFragment(), '*');
+             })",
+            "throwsType(function () { document.body.matches.call(document, 'div'); })",
+            "throwsType(function () { document.body.closest.call(text, 'div'); })",
+            "throwsType(function () { document.body.getElementById.call(text, 'x'); })",
+            "document.body.matches('body') === true",
+            // DocumentFragment is a ParentNode, so queries are valid on it.
+            "(function () {
+               var fragment = document.createDocumentFragment();
+               fragment.appendChild(document.createElement('i'));
+               return fragment.querySelector('i') !== null
+                 && fragment.querySelectorAll('*').length === 1
+                 && fragment.matches === undefined;
+             })()",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

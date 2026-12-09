@@ -553,3 +553,137 @@ fn script_appends_prepends_and_replaces_children_with_strings() -> TestResult {
     assert_eq!(document.first_child(host)?, None);
     Ok(())
 }
+
+/// The tree the selector tests share: two `div.item[data-x]` elements, one inside the
+/// scoped container and one outside it.
+///
+/// Spec: WHATWG DOM §4.2.6 fixtures for `querySelector(All)` scoping and tree order.
+const SELECTOR_TREE: &str = r"
+    var app = document.createElement('div');
+    app.setAttribute('id', 'app');
+    document.body.appendChild(app);
+    var card = document.createElement('div');
+    card.setAttribute('class', 'item');
+    card.setAttribute('data-x', '1');
+    app.appendChild(card);
+    var note = document.createElement('span');
+    note.setAttribute('id', 'note');
+    note.setAttribute('class', 'label');
+    card.appendChild(note);
+    var tail = document.createElement('p');
+    tail.setAttribute('class', 'item');
+    app.appendChild(tail);
+    var outside = document.createElement('div');
+    outside.setAttribute('class', 'item');
+    outside.setAttribute('data-x', '1');
+    document.body.appendChild(outside);
+
+    function errorName(fn) {
+      try { fn(); return 'none'; } catch (error) { return error.name; }
+    }
+    function throwsType(fn) {
+      try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+    }
+";
+
+fn selectors_window() -> TestResult<WindowProxy> {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(SELECTOR_TREE)?;
+    Ok(window)
+}
+
+#[test]
+fn selectors_query_the_runtime_tree_with_real_scope_and_order() -> TestResult {
+    let mut window = selectors_window()?;
+
+    for source in [
+        // WHATWG DOM §4.2.6: tree-order results from a real Selectors 4 matcher.
+        "document.querySelectorAll('div.item[data-x] > span').length === 1",
+        "document.querySelector('div.item[data-x] > span') === note",
+        "document.querySelectorAll('.item')[0] === card",
+        "document.querySelectorAll('.item')[1] === tail",
+        "document.querySelector('#missing') === null",
+        "document.querySelectorAll('span')[0] === note",
+        // Scoping: the scope element is not a candidate and results stay inside it.
+        "app.querySelectorAll('div.item[data-x] > span').length === 1",
+        "app.querySelectorAll('div.item').length === 1",
+        "document.querySelectorAll('div.item').length === 2",
+        "tail.querySelectorAll('div.item').length === 0",
+        "app.querySelector(':scope') === null",
+        "app.querySelectorAll(':scope > *')[0] === card",
+        "app.getElementById('note') === note",
+        "card.getElementById('note') === note",
+        "app.getElementById('app') === null",
+        "card.getElementById('app') === null",
+        // WHATWG DOM §4.6: matches and closest.
+        "note.matches('span.label') === true",
+        "note.matches('.item') === false",
+        "card.matches('div[data-x=\"1\"]') === true",
+        "note.closest('.item') === card",
+        "card.closest(':scope') === card",
+        "tail.closest('.item') === tail",
+        "note.closest('.absent') === null",
+        // getElementsBy* rules.
+        "document.getElementsByClassName('item').length === 3",
+        "app.getElementsByClassName('item').length === 2",
+        "document.getElementsByClassName('item item').length === 3",
+        "document.getElementsByTagName('div').length === 3",
+        "app.getElementsByTagName('*').length === 3",
+        "document.getElementsByTagName('SPAN')[0] === note",
+        // Errors: invalid selector text is SyntaxError, a bad receiver is TypeError.
+        "errorName(function () { document.querySelectorAll('div['); }) === 'SyntaxError'",
+        "errorName(function () { note.closest('>'); }) === 'SyntaxError'",
+        "throwsType(function () {
+           document.querySelectorAll.call(document.createTextNode('x'), '*');
+         })",
+        "throwsType(function () { note.matches.call(document, 'div'); })",
+        // Wrappers keep one identity per node.
+        "document.querySelector('#app') === app",
+        "document.querySelector('.label') === note",
+        "app.querySelectorAll(':scope > *')[1] === tail",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn selectors_read_the_same_nodes_through_the_runtime_document() -> TestResult {
+    let window = selectors_window()?;
+
+    // The same results read straight out of the runtime's `ae-dom` tree.
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let body = document
+        .first_child(document.root())?
+        .and_then(|html| document.first_child(html).ok().flatten())
+        .ok_or_else(|| missing("no body"))?;
+    let app = document
+        .first_child(body)?
+        .ok_or_else(|| missing("body has no app element"))?;
+    assert_eq!(document.node_name(app)?, "DIV");
+    assert_eq!(document.attribute(app, "id")?, Some("app"));
+    let card = document
+        .first_child(app)?
+        .ok_or_else(|| missing("app has no card"))?;
+    assert_eq!(document.node_name(card)?, "DIV");
+    assert_eq!(document.attribute(card, "data-x")?, Some("1"));
+    assert_eq!(document.attribute(card, "class")?, Some("item"));
+    let note = document
+        .first_child(card)?
+        .ok_or_else(|| missing("card has no note"))?;
+    assert_eq!(document.node_name(note)?, "SPAN");
+    assert_eq!(document.attribute(note, "id")?, Some("note"));
+    let tail = document
+        .next_sibling(card)?
+        .ok_or_else(|| missing("card has no sibling"))?;
+    assert_eq!(document.node_name(tail)?, "P");
+    let outside = document
+        .next_sibling(app)?
+        .ok_or_else(|| missing("app has no sibling"))?;
+    assert_eq!(document.node_name(outside)?, "DIV");
+    assert_eq!(document.attribute(outside, "class")?, Some("item"));
+    Ok(())
+}

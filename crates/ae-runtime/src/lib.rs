@@ -14,7 +14,9 @@
 //! platform objects to the browsing-context storage service in [`storage`]. The DOM
 //! is the second: [`WindowProxy::install_dom`] connects host-installed `document`
 //! and node wrappers to an owned [`ae_dom::Document`]; this lane has no
-//! `innerHTML`, selectors, layout, or HTML parser. `Event`/`CustomEvent`,
+//! `innerHTML`, layout, or HTML parser. Selector queries (`querySelector(All)`,
+//! `getElementsByTagName`, `getElementsByClassName`, `matches`, `closest`) run the
+//! `ae-css` parser and the `ae-style` matcher through the private `dom::selectors` module. `Event`/`CustomEvent`,
 //! `addEventListener`, and `dispatchEvent` are implemented by the VM on top of
 //! the wrappers, so listener callbacks run in the same realm and see the real
 //! tree. A task's `microtasks` field is the embedder's record of jobs the task
@@ -198,7 +200,9 @@ impl WindowProxy {
     /// owns wrapper capability and identity; this window keeps a shared handle
     /// so embedders can inspect the tree with [`WindowProxy::document`].
     ///
-    /// This lane has no `innerHTML`, selectors, or layout. Events are
+    /// Selector queries are real: `querySelector(All)`, `getElementsByTagName`,
+    /// `getElementsByClassName`, `matches`, and `closest` parse with `ae-css` and match
+    /// with `ae-style` over this document. This lane has no `innerHTML` or layout. Events are
     /// VM-owned: a listener's `currentTarget` and the dispatch path come from
     /// the same wrappers, and the host contributes only `Node.parentNode`.
     ///

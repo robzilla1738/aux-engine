@@ -86,27 +86,49 @@ const CAN_BLOCK_PRELUDE: &str = r#"(function() {
 })();
 "#;
 
-/// Deterministic single-process `$262.agent` host for the Test262 harness.
+/// Deterministic `$262.agent` host with cooperative agent scheduling.
 ///
-/// Agents are ordinary functions in the current realm that `broadcast` starts.
+/// A Test262 agent is a cooperative green thread: `$262.agent.start` rewrites
+/// the broadcast callback into a generator whose `Atomics.wait` call sites
+/// yield a suspension request and whose loop bodies yield a pulse. `broadcast`
+/// runs every agent round-robin until it suspends, finishes, or parks after a
+/// fixed step budget. `waitUntil`, `tryYield`, `sleep`, `getReport`, and
+/// `Atomics.notify` drive the same scheduler, so a spinning agent cannot starve
+/// the main script and a suspended agent resumes exactly where it stopped.
+///
 /// Every `Atomics.wait`/`Atomics.waitAsync` that matches the value registers a
-/// waiter: a matching `Atomics.notify` settles it as `"ok"`, and a finite
-/// timeout settles as `"timed-out"` when the host clock advances. Because one
-/// agent cannot suspend another, a synchronous wait returns a lazy outcome that
-/// reports its settled state, and reports of that outcome are queued when it
-/// settles. The clock is virtual (`monotonicNow`, `sleep`, `trySleep`, and
-/// `setTimeout` advance it) so timing-sensitive wake counts stay reproducible.
+/// waiter in a single FIFO list: a matching `Atomics.notify` settles it as
+/// `"ok"` and a finite timeout settles as `"timed-out"` when the virtual clock
+/// (`monotonicNow`, `sleep`, `trySleep`, `setTimeout`) reaches its deadline.
+/// The clock advances event by event, so an agent that times out observes
+/// elapsed time equal to its deadline, which the no-spurious-wakeup tests
+/// require. A script whose callback cannot be rewritten safely keeps a legacy
+/// lazy outcome that reports its settled state instead of suspending.
 const AGENT_PRELUDE: &str = r#"(function() {
   if (typeof $262 === "undefined" || $262.agent) return;
   var reports = [];
   var agents = [];
   var waiters = [];
   var clock = 0;
+  var events = 0;
   var nativeNotify = Atomics.notify;
   var nativeWait = Atomics.wait;
   var nativeWaitAsync = Atomics.waitAsync;
   var hasBigInt64 = typeof BigInt64Array === "function";
   var BIGINT64_PROTO = hasBigInt64 ? BigInt64Array.prototype : null;
+  // Loop iterations and immediate wait outcomes hand control back to the
+  // scheduler through this unique sentinel; a rewritten agent calls
+  // `yield __auxPulse` once per loop iteration.
+  var PULSE = { __auxPulse: true };
+  // Upper bound on generator resumptions per scheduling round. A spinning
+  // agent is parked for the rest of the round when it exhausts the budget, so
+  // the main script (and other agents) keep running.
+  var STEP_BUDGET = 2000;
+  // Non-zero while the scheduler is stepping an agent. The main script may
+  // itself spin on a shared location (the harness `waitUntil` does), so every
+  // `Atomics.load` it performs is a scheduling point; re-entrant drives from
+  // agent code are suppressed by this depth.
+  var schedulerDepth = 0;
 
   function elementSize(typedArray) {
     return (hasBigInt64 && Object.getPrototypeOf(typedArray) === BIGINT64_PROTO) ? 8 : 4;
@@ -123,9 +145,15 @@ const AGENT_PRELUDE: &str = r#"(function() {
     return typedArray.byteOffset + elementIndex(index) * elementSize(typedArray);
   }
 
-  function advance(ms) {
-    clock += ms > 0 ? ms : 1;
-    expire();
+  function earliestDeadline() {
+    var next = Infinity;
+    for (var i = 0; i < waiters.length; i++) {
+      var waiter = waiters[i];
+      if (waiter.state === "pending" && waiter.deadline < next) {
+        next = waiter.deadline;
+      }
+    }
+    return next;
   }
 
   function expire() {
@@ -137,11 +165,22 @@ const AGENT_PRELUDE: &str = r#"(function() {
     }
   }
 
+  // A settled waiter either releases the suspended agent that registered it
+  // (its continuation resumes with the outcome) or resolves a `waitAsync`
+  // promise. Reports of legacy lazy outcomes are flushed at the same point.
   function settle(waiter, state) {
     if (waiter.state !== "pending") return;
     waiter.state = state;
+    events += 1;
     for (var i = 0; i < waiter.pendingReports; i++) reports.push(state);
     waiter.pendingReports = 0;
+    if (waiter.owner !== null) {
+      var owner = waiter.owner;
+      waiter.owner = null;
+      owner.waiter = null;
+      owner.resume = state;
+      if (owner.status !== "done") owner.status = "runnable";
+    }
     if (waiter.resolve !== null) {
       var resolve = waiter.resolve;
       waiter.resolve = null;
@@ -149,25 +188,26 @@ const AGENT_PRELUDE: &str = r#"(function() {
     }
   }
 
-  function register(typedArray, index, t, resolve) {
+  function register(typedArray, index, t, resolve, owner) {
     var waiter = {
       buffer: typedArray.buffer,
       offset: waiterOffset(typedArray, index),
       state: "pending",
       deadline: t === Infinity ? Infinity : clock + t,
       pendingReports: 0,
-      resolve: resolve
+      resolve: resolve,
+      owner: owner
     };
+    if (owner !== null) owner.waiter = waiter;
     waiters.push(waiter);
+    events += 1;
     return waiter;
   }
 
-  // A pending synchronous wait cannot return a primitive: the wake decision
-  // only exists after `notify` or a host timeout. The outcome therefore
-  // stringifies optimistically as "ok"; a report of it is deferred and uses
-  // the settled result. String concatenation inside agent code freezes the
-  // value before the decision, so it can only agree with a wait that a later
-  // `notify` wakes.
+  // Legacy lazy outcome retained for agent code that reaches `Atomics.wait`
+  // through a shape the source rewrite cannot suspend (for example a nested
+  // function or a separately compiled helper). Its primitive conversion is
+  // optimistic and its report is deferred until the waiter settles.
   function outcome(waiter) {
     var o = Object.create(null);
     o.__auxAtomicsWaiter = waiter;
@@ -176,22 +216,290 @@ const AGENT_PRELUDE: &str = r#"(function() {
     return o;
   }
 
-  function nextReport() {
-    if (reports.length > 0) return reports.shift();
-    // No agent has reported yet: deterministically advance the host clock to
-    // the earliest finite waiter deadline, which is the only event a
-    // single-process host can deliver while the test polls for a report.
-    var next = Infinity;
-    for (var i = 0; i < waiters.length; i++) {
-      if (waiters[i].state === "pending" && waiters[i].deadline < next) {
-        next = waiters[i].deadline;
+  function blockableWait(typedArray, index, value, timeout) {
+    var hasTimeout = arguments.length >= 4;
+    // The native wait validates the view, index, and value in spec order and
+    // answers the zero-timeout outcome without coercing the caller's timeout.
+    var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+    var q = hasTimeout ? +timeout : NaN;
+    var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+    if (probe !== "timed-out") return probe;
+    if (t === 0) return "timed-out";
+    return outcome(register(typedArray, index, t, null, null));
+  }
+
+  // Suspension point compiled into a rewritten agent: validation, comparison,
+  // and timeout coercion happen before control leaves the agent, exactly in
+  // the order ECMA-262 §25.4.11 specifies.
+  function agentWait(args) {
+    var typedArray = args[0];
+    var index = args[1];
+    var value = args[2];
+    var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
+    var q = args.length >= 4 ? +args[3] : NaN;
+    if (probe !== "timed-out") return { request: "wait", pending: false, state: probe };
+    var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
+    if (t === 0) return { request: "wait", pending: false, state: "timed-out" };
+    return { request: "wait", pending: true, typedArray: typedArray, index: index, t: t };
+  }
+
+
+  // ---- source rewrite -----------------------------------------------------
+  // Test262 agent scripts are plain strings. A cooperative scheduler cannot
+  // suspend a synchronous call, so the host rewrites the broadcast callback
+  // into a generator: `Atomics.wait` becomes a yield of a suspension request
+  // and every loop iteration yields a pulse. The rewrite is purely syntactic,
+  // declines any shape it cannot prove safe, and the result is parse-checked
+  // before use; an unrewritten script keeps the legacy lazy host behaviour.
+
+  function auxIsIdStart(c) {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_" || c === "$";
+  }
+
+  function auxIsIdPart(c) {
+    return auxIsIdStart(c) || (c >= "0" && c <= "9");
+  }
+
+  function auxIsDigit(c) {
+    return c >= "0" && c <= "9";
+  }
+
+  // Whether a `/` after this token is a division operator rather than a
+  // regular expression literal.
+  function auxClosesExpression(prev) {
+    if (prev === ")" || prev === "]" || prev === "}") return true;
+    if (prev === "num" || prev === "str") return true;
+    if (prev === "") return false;
+    return prev !== "return" && prev !== "typeof" && prev !== "instanceof"
+        && prev !== "in" && prev !== "of" && prev !== "new" && prev !== "delete"
+        && prev !== "void" && prev !== "throw" && prev !== "case" && prev !== "else"
+        && prev !== "yield" && prev !== "await";
+  }
+
+  function auxTokenize(src) {
+    var toks = [];
+    var i = 0;
+    var n = src.length;
+    var prev = "";
+    while (i < n) {
+      var c = src.charAt(i);
+      if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f"
+          || c === "\v" || c === "\u00a0" || c === "\ufeff") {
+        i += 1;
+        continue;
+      }
+      if (c === "/" && src.charAt(i + 1) === "/") {
+        while (i < n && src.charAt(i) !== "\n") i += 1;
+        continue;
+      }
+      if (c === "/" && src.charAt(i + 1) === "*") {
+        var closeComment = src.indexOf("*/", i + 2);
+        if (closeComment < 0) return null;
+        i = closeComment + 2;
+        continue;
+      }
+      var start = i;
+      if (c === "\"" || c === "'") {
+        i += 1;
+        var closed = false;
+        while (i < n) {
+          var ch = src.charAt(i);
+          if (ch === "\\") { i += 2; continue; }
+          if (ch === c) { i += 1; closed = true; break; }
+          if (ch === "\n") return null;
+          i += 1;
+        }
+        if (!closed) return null;
+        toks.push({ t: "str", s: start, e: i });
+        prev = "str";
+        continue;
+      }
+      if (c === "`") return null;
+      if (auxIsIdStart(c)) {
+        i += 1;
+        while (i < n && auxIsIdPart(src.charAt(i))) i += 1;
+        toks.push({ t: "id", v: src.slice(start, i), s: start, e: i });
+        prev = toks[toks.length - 1].v;
+        continue;
+      }
+      if (auxIsDigit(c) || (c === "." && auxIsDigit(src.charAt(i + 1)))) {
+        i += 1;
+        while (i < n) {
+          var d = src.charAt(i);
+          if (auxIsIdPart(d) || d === ".") { i += 1; continue; }
+          if ((d === "+" || d === "-")
+              && (src.charAt(i - 1) === "e" || src.charAt(i - 1) === "E")) {
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        toks.push({ t: "num", s: start, e: i });
+        prev = "num";
+        continue;
+      }
+      if (c === "/") {
+        if (!auxClosesExpression(prev)) return null;
+        toks.push({ t: "p", v: "/", s: start, e: i + 1 });
+        prev = "/";
+        i += 1;
+        continue;
+      }
+      toks.push({ t: "p", v: c, s: start, e: i + 1 });
+      prev = c;
+      i += 1;
+    }
+    return toks;
+  }
+
+  function auxIsP(tok, value) {
+    return !!tok && tok.t === "p" && tok.v === value;
+  }
+
+  function auxIsId(tok, value) {
+    return !!tok && tok.t === "id" && tok.v === value;
+  }
+
+  function auxMatch(toks, open, opener, closer) {
+    var depth = 0;
+    for (var i = open; i < toks.length; i += 1) {
+      if (auxIsP(toks[i], opener)) depth += 1;
+      else if (auxIsP(toks[i], closer)) {
+        depth -= 1;
+        if (depth === 0) return i;
       }
     }
-    if (next !== Infinity && next > clock) {
-      clock = next;
-      expire();
+    return -1;
+  }
+
+  function auxPulseEdit(toks, body) {
+    if (!toks[body]) return null;
+    if (auxIsP(toks[body], "{")) {
+      if (auxMatch(toks, body, "{", "}") < 0) return null;
+      return { s: toks[body].e, e: toks[body].e, text: " yield __auxPulse; " };
+    }
+    if (auxIsP(toks[body], ";")) {
+      return { s: toks[body].s, e: toks[body].e, text: "{ yield __auxPulse; }" };
+    }
+    return null;
+  }
+
+  function instrumentAgentScript(src) {
+    var toks = auxTokenize(src);
+    if (toks === null) return null;
+    var found = -1;
+    for (var i = 0; i < toks.length; i += 1) {
+      if (auxIsId(toks[i], "receiveBroadcast")) {
+        if (found >= 0) return null;
+        found = i;
+      }
+    }
+    if (found < 0 || !auxIsP(toks[found + 1], "(")) return null;
+    var callClose = auxMatch(toks, found + 1, "(", ")");
+    if (callClose < 0) return null;
+    var first = found + 2;
+    if (!auxIsId(toks[first], "function")) return null;
+    var cursor = first + 1;
+    if (auxIsP(toks[cursor], "*")) return null;
+    if (toks[cursor] && toks[cursor].t === "id") cursor += 1;
+    if (!auxIsP(toks[cursor], "(")) return null;
+    var paramsClose = auxMatch(toks, cursor, "(", ")");
+    if (paramsClose < 0) return null;
+    if (!auxIsP(toks[paramsClose + 1], "{")) return null;
+    var bodyOpen = paramsClose + 1;
+    var bodyClose = auxMatch(toks, bodyOpen, "{", "}");
+    if (bodyClose < 0 || bodyClose !== callClose - 1) return null;
+    for (var scan = bodyOpen + 1; scan < bodyClose; scan += 1) {
+      var probe = toks[scan];
+      if (probe.t === "id"
+          && (probe.v === "function" || probe.v === "class" || probe.v === "do"
+              || probe.v === "yield" || probe.v === "await")) {
+        return null;
+      }
+      if (auxIsP(probe, "=") && auxIsP(toks[scan + 1], ">")
+          && probe.e === toks[scan + 1].s) {
+        return null;
+      }
+    }
+    var edits = [];
+    for (var k = bodyOpen + 1; k < bodyClose; k += 1) {
+      var tok = toks[k];
+      if (auxIsId(tok, "Atomics") && auxIsP(toks[k + 1], ".") && auxIsId(toks[k + 2], "wait")
+          && auxIsP(toks[k + 3], "(")) {
+        var argsClose = auxMatch(toks, k + 3, "(", ")");
+        if (argsClose < 0) return null;
+        var args = src.slice(toks[k + 3].e, toks[argsClose].s);
+        if (args.indexOf("...") >= 0) return null;
+        edits.push({
+          s: tok.s,
+          e: toks[argsClose].e,
+          text: "(yield __auxAgentWait([" + args + "]))"
+        });
+        k = argsClose;
+        continue;
+      }
+      if (auxIsId(tok, "while") || auxIsId(tok, "for")) {
+        if (!auxIsP(toks[k + 1], "(")) return null;
+        var headClose = auxMatch(toks, k + 1, "(", ")");
+        if (headClose < 0) return null;
+        var pulse = auxPulseEdit(toks, headClose + 1);
+        if (pulse === null) return null;
+        edits.push(pulse);
+        k = headClose;
+        continue;
+      }
+    }
+    var out = src;
+    edits.sort(function(a, b) { return b.s - a.s; });
+    for (var e = 0; e < edits.length; e += 1) {
+      out = out.slice(0, edits[e].s) + edits[e].text + out.slice(edits[e].e);
+    }
+    var starAt = toks[first].e;
+    return out.slice(0, starAt) + "*" + out.slice(starAt);
+  }
+
+  function nextReport() {
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (reports.length > 0) return reports.shift();
+      var before = events;
+      drive();
+      if (reports.length > 0) return reports.shift();
+      if (events !== before) continue;
+      // No agent made observable progress: the earliest finite waiter
+      // deadline is the only event this host can still deliver.
+      var next = earliestDeadline();
+      if (next !== Infinity && next > clock) {
+        clock = next;
+        expire();
+        continue;
+      }
+      if (next !== Infinity) {
+        expire();
+        continue;
+      }
+      return null;
     }
     return reports.length > 0 ? reports.shift() : null;
+  }
+
+  // Advances the virtual clock, settling every waiter whose deadline passes.
+  // Resumed agents run as each deadline is crossed so their observed elapsed
+  // time is exactly the deadline, never a later instant.
+  function advance(ms) {
+    var delta = ms > 0 ? ms : 1;
+    var target = clock + delta;
+    for (;;) {
+      var next = earliestDeadline();
+      if (next !== Infinity && next <= target) {
+        if (next > clock) clock = next;
+        expire();
+        drive();
+        continue;
+      }
+      clock = target;
+      break;
+    }
+    drive();
   }
 
   function sleep(ms) {
@@ -206,9 +514,11 @@ const AGENT_PRELUDE: &str = r#"(function() {
         return;
       }
       reports.push(waiter.state);
+      events += 1;
       return;
     }
     reports.push(String(value));
+    events += 1;
   }
 
   function schedule(callback, delay) {
@@ -227,40 +537,142 @@ const AGENT_PRELUDE: &str = r#"(function() {
     if (t === 0) return { async: false, value: "timed-out" };
     var resolve = null;
     var promise = new Promise((res) => { resolve = res; });
-    register(typedArray, index, t, resolve);
+    register(typedArray, index, t, resolve, null);
     return { async: true, value: promise };
   };
   Object.defineProperty(waitAsync, "name", { value: "waitAsync" });
   Object.defineProperty(waitAsync, "length", { value: 4 });
   Atomics.waitAsync = waitAsync;
 
-  function runAgent(agent, buffer) {
-    if (!agent.callback) return;
+  function startAgent(agent, buffer) {
+    if (!agent.callback) {
+      agent.status = "done";
+      return;
+    }
+    agent.status = "running";
     var savedWait = Atomics.wait;
-    Atomics.wait = function(typedArray, index, value, timeout) {
-      var hasTimeout = arguments.length >= 4;
-      // The native wait validates the view, index, and value in spec order and
-      // answers the zero-timeout outcome without coercing the caller's timeout.
-      var probe = nativeWait.call(Atomics, typedArray, index, value, 0);
-      var q = hasTimeout ? +timeout : NaN;
-      var t = isNaN(q) ? Infinity : (q > 0 ? q : 0);
-      if (probe !== "timed-out") return probe;
-      if (t === 0) return "timed-out";
-      return outcome(register(typedArray, index, t, null));
-    };
+    Atomics.wait = blockableWait;
+    var result;
     try {
-      agent.callback(buffer);
+      result = agent.callback(buffer);
     } finally {
       Atomics.wait = savedWait;
     }
+    if (result !== null && typeof result === "object" && typeof result.next === "function") {
+      agent.gen = result;
+      agent.status = "runnable";
+      events += 1;
+      return;
+    }
+    // The callback was not machine-rewritable (an async agent, or a shape the
+    // rewriter declines) and already ran to its first suspension point.
+    agent.status = "done";
+    events += 1;
+  }
+
+  function step(agent) {
+    agent.status = "running";
+    for (var guard = 0; guard < STEP_BUDGET; guard++) {
+      var savedWait = Atomics.wait;
+      Atomics.wait = blockableWait;
+      var result;
+      try {
+        result = agent.gen.next(agent.resume);
+        agent.resume = undefined;
+      } finally {
+        Atomics.wait = savedWait;
+      }
+      if (result.done) {
+        agent.gen = null;
+        agent.status = "done";
+        events += 1;
+        return;
+      }
+      var value = result.value;
+      if (value === PULSE) {
+        agent.status = "runnable";
+        return;
+      }
+      if (!value || value.request !== "wait") {
+        agent.status = "runnable";
+        return;
+      }
+      if (!value.pending) {
+        // not-equal and zero-timeout waits never suspend; deliver the outcome
+        // immediately so the agent continues without an extra scheduling turn.
+        agent.resume = value.state;
+        continue;
+      }
+      register(value.typedArray, value.index, value.t, null, agent);
+      agent.status = "waiting";
+      return;
+    }
+    // A generator that only produced immediate outcomes for a whole budget is
+    // parked like a spinning agent; it resumes on the next scheduling round.
+    agent.status = "blocked";
+  }
+
+  // Runs agents round-robin until every one is suspended, finished, or parked
+  // by the step budget. Parking is deterministic and reversible: the next
+  // round revives every parked agent.
+  function drive(budget) {
+    if (schedulerDepth > 0) return false;
+    schedulerDepth += 1;
+    try {
+      return driveUninterrupted(budget);
+    } finally {
+      schedulerDepth -= 1;
+    }
+  }
+
+  function driveUninterrupted(budget) {
+    var remaining = budget === undefined ? STEP_BUDGET : budget;
+    var moved = false;
+    for (var i = 0; i < agents.length; i++) {
+      if (agents[i].status === "blocked") agents[i].status = "runnable";
+    }
+    while (remaining > 0) {
+      var ran = false;
+      for (var j = 0; j < agents.length && remaining > 0; j++) {
+        var agent = agents[j];
+        if (agent.status !== "runnable") continue;
+        ran = true;
+        moved = true;
+        remaining -= 1;
+        step(agent);
+      }
+      if (!ran) break;
+    }
+    for (var k = 0; k < agents.length; k++) {
+      if (agents[k].status === "runnable") agents[k].status = "blocked";
+    }
+    return moved;
   }
 
   function broadcast(buffer) {
-    for (var i = 0; i < agents.length; i++) runAgent(agents[i], buffer);
+    for (var i = 0; i < agents.length; i++) {
+      if (agents[i].status === "pending") startAgent(agents[i], buffer);
+    }
+    drive();
   }
 
   function waitUntil(typedArray, index, expected) {
-    while (Atomics.load(typedArray, index) !== expected) {}
+    var starved = 0;
+    for (var attempt = 0; attempt < 100000; attempt++) {
+      if (Atomics.load(typedArray, index) === expected) return;
+      var before = events;
+      drive();
+      if (events !== before) {
+        starved = 0;
+        continue;
+      }
+      if (starved < 8) {
+        starved += 1;
+        continue;
+      }
+      throw new Error("$262.agent.waitUntil could not observe the expected value");
+    }
+    throw new Error("$262.agent.waitUntil exceeded its scheduling budget");
   }
 
   function getReportAsync() {
@@ -279,7 +691,13 @@ const AGENT_PRELUDE: &str = r#"(function() {
   }
 
   function start(script) {
-    var agent = { callback: null };
+    var agent = {
+      callback: null,
+      gen: null,
+      status: "pending",
+      resume: undefined,
+      waiter: null
+    };
     agents.push(agent);
     var local = {
       agent: {
@@ -289,7 +707,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
         sleep: sleep,
         monotonicNow: function() { return clock; },
         setTimeout: hostTimer,
-        tryYield: function() {},
+        tryYield: function() { drive(); },
         trySleep: sleep,
         getReport: nextReport,
         getReportAsync: getReportAsync,
@@ -301,29 +719,67 @@ const AGENT_PRELUDE: &str = r#"(function() {
         timeouts: { yield: 100, small: 200, long: 1000, huge: 10000 }
       }
     };
-    (function($262) { eval(script); })(local);
+    // Rewriting turns the broadcast callback into a generator whose
+    // `Atomics.wait` calls suspend at the scheduling point. `new Function`
+    // rejects a rewrite that is not valid JavaScript, in which case the
+    // agent runs through the legacy lazy path instead.
+    var rewritten = null;
+    var runner = null;
+    try {
+      rewritten = instrumentAgentScript(script);
+    } catch (instrumentError) {
+      rewritten = null;
+    }
+    if (rewritten !== null) {
+      try {
+        runner = new Function("$262", "__auxAgentWait", "__auxPulse", rewritten);
+      } catch (rewriteSyntaxError) {
+        runner = null;
+      }
+    }
+    if (runner !== null) {
+      runner(local, agentWait, PULSE);
+    } else {
+      (function($262) { eval(script); })(local);
+    }
   }
 
-  // A matching notification wakes pending waiters in registration order, which
-  // is the FIFO order the waiter-list tests require. Native validation runs
-  // first so a bad view/index/count throws before any waiter is settled.
+  // The main agent observes shared memory through `Atomics.load`; each call
+  // first gives the cooperative agents a turn, which keeps the harness
+  // `waitUntil` spin loop from starving them. The native operation still
+  // produces the returned value and every error.
+  var nativeLoad = Atomics.load;
+  // An arrow keeps the wrapper non-constructable like the built-in.
+  var load = (typedArray, index) => {
+    drive();
+    return nativeLoad.call(Atomics, typedArray, index);
+  };
+  Object.defineProperty(load, "name", { value: "load" });
+  Object.defineProperty(load, "length", { value: 2 });
+  Atomics.load = load;
+
+  // A matching notification releases pending waiters in registration order,
+  // which is the FIFO order the waiter-list tests require. Native validation
+  // runs first so a bad view/index/count throws before any waiter is settled,
+  // and the already-validated index and count are not coerced a second time
+  // while nothing is waiting (the immutable-buffer ordering tests).
   var notify = (typedArray, index, count) => {
     nativeNotify.call(Atomics, typedArray, index, count);
+    // Let cooperatively scheduled agents reach their suspension points so the
+    // count reflects every waiter that is observable at this instant.
+    drive();
     var pending = false;
     for (var i = 0; i < waiters.length; i++) {
       if (waiters[i].state === "pending") { pending = true; break; }
     }
-    // With no registered waiter there is nothing to wake, and re-coercing the
-    // already-validated index and count would duplicate user-visible side
-    // effects (the immutable-buffer ordering test).
     if (!pending) return 0;
     var offset = waiterOffset(typedArray, index);
     var limit = count === undefined ? Infinity : +count;
     limit = isNaN(limit) ? 0 : Math.trunc(limit);
     if (limit < 0) limit = 0;
     var woken = 0;
-    for (var i = 0; i < waiters.length && woken < limit; i++) {
-      var waiter = waiters[i];
+    for (var j = 0; j < waiters.length && woken < limit; j++) {
+      var waiter = waiters[j];
       if (waiter.state === "pending" && waiter.buffer === typedArray.buffer
           && waiter.offset === offset) {
         settle(waiter, "ok");
@@ -358,7 +814,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
     getReport: nextReport,
     getReportAsync: getReportAsync,
     monotonicNow: function() { return clock; },
-    tryYield: function() {},
+    tryYield: function() { drive(); },
     trySleep: sleep,
     safeBroadcast: function(typedArray) { broadcast(typedArray.buffer); },
     safeBroadcastAsync: safeBroadcastAsync,
@@ -1683,6 +2139,131 @@ if ((y = 1) + y !== 2) {
             Err(ref error) if error.message.contains("escapes the harness")
         ));
         assert!(!Path::new("../outside.js").is_absolute());
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_agent_observes_its_timeout_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("agent-timeout")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            r"/*---
+description: a suspended agent resumes once its timeout has elapsed
+---*/
+var i32a = new Int32Array(new SharedArrayBuffer(8));
+$262.agent.start(`
+  $262.agent.receiveBroadcast(function(sab) {
+    var a = new Int32Array(sab);
+    var before = $262.agent.monotonicNow();
+    var status = Atomics.wait(a, 0, 0, 200);
+    $262.agent.report($262.agent.monotonicNow() - before);
+    $262.agent.report(status);
+  });
+`);
+$262.agent.broadcast(i32a.buffer);
+assert.sameValue($262.agent.getReport() >= 200, true, 'elapsed time >= timeout');
+assert.sameValue($262.agent.getReport(), 'timed-out', 'wait timed out');
+assert.sameValue(Atomics.notify(i32a, 0), 0, 'no waiter remains');
+",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn notification_resumes_waiters_in_registration_order() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("agent-fifo")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            r#"/*---
+description: matching notifications release suspended agents in FIFO order
+---*/
+var i32a = new Int32Array(new SharedArrayBuffer(8));
+for (var i = 0; i < 2; i++) {
+  $262.agent.start(`
+    $262.agent.receiveBroadcast(function(sab) {
+      var a = new Int32Array(sab);
+      Atomics.add(a, 1, 1);
+      $262.agent.report("before " + ${i});
+      $262.agent.report("status " + Atomics.wait(a, 0, 0) + " " + ${i});
+    });
+  `);
+}
+$262.agent.broadcast(i32a.buffer);
+$262.agent.waitUntil(i32a, 1, 2);
+assert.sameValue($262.agent.getReport(), 'before 0', 'first waiter registered');
+assert.sameValue($262.agent.getReport(), 'before 1', 'second waiter registered');
+for (var j = 0; j < 2; j++) {
+  assert.sameValue(Atomics.notify(i32a, 0, 1), 1, 'one waiter woken at a time');
+  assert.sameValue(
+    $262.agent.getReport(),
+    'status ok ' + j,
+    'the oldest suspended agent resumed'
+  );
+}
+"#,
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn spinning_agent_yields_to_the_main_script() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("agent-spin")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            r"/*---
+description: a spinning agent is preempted and resumes after the store
+---*/
+var i32a = new Int32Array(new SharedArrayBuffer(8));
+$262.agent.start(`
+  $262.agent.receiveBroadcast(function(sab) {
+    var a = new Int32Array(sab);
+    Atomics.add(a, 1, 1);
+    while (Atomics.load(a, 0) === 0) {
+      /* spin until the main script stores the release value */
+    }
+    $262.agent.report('released ' + Atomics.load(a, 0));
+  });
+`);
+$262.agent.broadcast(i32a.buffer);
+$262.agent.waitUntil(i32a, 1, 1);
+assert.sameValue(Atomics.store(i32a, 0, 7), 7, 'store release value');
+assert.sameValue($262.agent.getReport(), 'released 7', 'the agent observed the store');
+",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn unrewritable_agent_shapes_keep_the_legacy_wait_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("agent-legacy")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            r"/*---
+description: a helper outside the callback keeps the lazy wait result
+---*/
+var i32a = new Int32Array(new SharedArrayBuffer(8));
+$262.agent.start(`
+  function probe(view) {
+    return Atomics.wait(view, 0, 1, 0);
+  }
+  $262.agent.receiveBroadcast(function(sab) {
+    $262.agent.report(probe(new Int32Array(sab)));
+  });
+`);
+$262.agent.broadcast(i32a.buffer);
+assert.sameValue($262.agent.getReport(), 'not-equal', 'mismatched value does not suspend');
+",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
         Ok(())
     }
 }

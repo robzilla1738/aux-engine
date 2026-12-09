@@ -86,6 +86,13 @@ pub(crate) fn operand_decimal(slots: &Slots, value: f64) -> Decimal {
     significant_decimal(slots, value).0
 }
 
+/// The formatted digits of `value` as CLDR plural operands for the CLDR 49
+/// supplement's generated cardinal rule sets.
+fn supplement_operands(slots: &Slots, value: f64) -> super::cldr49::Operands {
+    let (rounded, _) = Formatter::new(slots).significand(&Dec::from_f64(value.abs()));
+    super::cldr49::Operands::from_parts(&rounded.integer, &rounded.fraction)
+}
+
 /// The plural operands of `value`, including the compact exponent operand
 /// `c` of CLDR plurals (ECMA-402 §17.5.1 PluralRuleSelect). Compact notation
 /// selects the plural form of the compact significand, e.g. `1.5` at
@@ -153,8 +160,16 @@ pub(super) fn call<'gc>(
             )?;
             let number = vm.to_number(c.arg(0))?;
             let category = if number.is_finite() {
-                let Ok(rules) =
-                    PluralRules::try_new((&data_locale(&slots)).into(), rule_type(&slots).into())
+                let locale = data_locale(&slots);
+                if rule_type(&slots) == PluralRuleType::Cardinal
+                    && let Some(category) = super::cldr49::plural_category(
+                        &locale,
+                        &supplement_operands(&slots, number),
+                    )
+                {
+                    return vm.new_string(category);
+                }
+                let Ok(rules) = PluralRules::try_new(locale.into(), rule_type(&slots).into())
                 else {
                     return Err(crate::exec::host("plural rules data is unavailable"));
                 };
@@ -227,19 +242,31 @@ pub(super) fn call<'gc>(
             else {
                 return Err(crate::exec::host("plural rules data is unavailable"));
             };
-            let present: Vec<PluralCategory> = rules.categories().collect();
-            let categories: Vec<String> = [
-                PluralCategory::Zero,
-                PluralCategory::One,
-                PluralCategory::Two,
-                PluralCategory::Few,
-                PluralCategory::Many,
-                PluralCategory::Other,
-            ]
-            .into_iter()
-            .filter(|category| present.contains(category))
-            .map(|category| category_name(category).to_owned())
-            .collect();
+            // The CLDR supplement carries the cardinal rule sets that ICU4X
+            // 2.4 omits; other locales keep ICU4X's category enumeration.
+            let categories: Vec<String> = match (
+                rule_type(&slots),
+                super::cldr49::plural_categories(&data_locale(&slots)),
+            ) {
+                (PluralRuleType::Cardinal, Some(categories)) => {
+                    categories.iter().map(|name| (*name).to_owned()).collect()
+                }
+                _ => {
+                    let present: Vec<PluralCategory> = rules.categories().collect();
+                    [
+                        PluralCategory::Zero,
+                        PluralCategory::One,
+                        PluralCategory::Two,
+                        PluralCategory::Few,
+                        PluralCategory::Many,
+                        PluralCategory::Other,
+                    ]
+                    .into_iter()
+                    .filter(|category| present.contains(category))
+                    .map(|category| category_name(category).to_owned())
+                    .collect()
+                }
+            };
             let array = array_from_strings(vm, &categories)?;
             vm.create_data_str(object, "pluralCategories", array)?;
             define_resolved(

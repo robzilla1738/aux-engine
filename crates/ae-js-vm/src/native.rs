@@ -3655,30 +3655,32 @@ pub(crate) fn call<'gc>(
             let n = vm.to_number(arg(0))?;
             Ok(Val::bool(n.is_finite()))
         }
+        // The Annex B and URI codecs are exact over UTF-16 code units: an
+        // unpaired surrogate is data, not a replacement character
+        // (ECMA-262 §6.1.4).
         N_ESCAPE => {
             let units = vm.string_units(arg(0))?;
-            vm.new_string(&escape_units(&units))
+            vm.new_string_units(&escape_units(&units))
         }
         N_UNESCAPE => {
-            let text = vm.to_string(arg(0))?;
-            let raw = unescape_js(&text);
-            vm.new_string(&raw)
+            let units = vm.string_units(arg(0))?;
+            vm.new_string_units(&unescape_units(&units))
         }
         N_ENCODE_URI => {
-            let text = vm.to_string(arg(0))?;
-            encode(vm, &text, false)
+            let units = vm.string_units(arg(0))?;
+            encode(vm, &units, false)
         }
         N_DECODE_URI => {
-            let text = vm.to_string(arg(0))?;
-            decode(vm, &text, false)
+            let units = vm.string_units(arg(0))?;
+            decode(vm, &units, false)
         }
         N_ENCODE_URI_COMPONENT => {
-            let text = vm.to_string(arg(0))?;
-            encode(vm, &text, true)
+            let units = vm.string_units(arg(0))?;
+            encode(vm, &units, true)
         }
         N_DECODE_URI_COMPONENT => {
-            let text = vm.to_string(arg(0))?;
-            decode(vm, &text, true)
+            let units = vm.string_units(arg(0))?;
+            decode(vm, &units, true)
         }
         // Direct eval is only this realm's `%eval%` reached through the
         // identifier `eval`. Another realm's eval shares the native id but
@@ -9063,16 +9065,24 @@ fn json_stringify<'gc>(
     }
 }
 
-fn encode<'gc>(vm: &mut Interp<'gc>, text: &str, component: bool) -> Result<Val<'gc>, Fail<'gc>> {
-    match percent_encode(text, component) {
-        Ok(text) => vm.new_string(&text),
+fn encode<'gc>(
+    vm: &mut Interp<'gc>,
+    units: &[u16],
+    component: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    match percent_encode(units, component) {
+        Ok(units) => vm.new_string_units(&units),
         Err(message) => Err(vm.uri_error(message)),
     }
 }
 
-fn decode<'gc>(vm: &mut Interp<'gc>, text: &str, component: bool) -> Result<Val<'gc>, Fail<'gc>> {
-    match percent_decode(text, component) {
-        Ok(text) => vm.new_string(&text),
+fn decode<'gc>(
+    vm: &mut Interp<'gc>,
+    units: &[u16],
+    component: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    match percent_decode(units, component) {
+        Ok(units) => vm.new_string_units(&units),
         Err(message) => Err(vm.uri_error(message)),
     }
 }
@@ -9585,103 +9595,143 @@ fn parse_float_js(text: &str) -> f64 {
     text[..end + full_end].parse().unwrap_or(f64::NAN)
 }
 
-fn escape_units(units: &[u16]) -> String {
-    let mut out = String::new();
+/// `escape` (Annex B.2.1.1): the unescaped set passes through, everything below
+/// 256 becomes `%XX`, and every other code unit — surrogate pairs included —
+/// becomes `%uXXXX`. The result is ASCII.
+fn escape_units(units: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
     for &unit in units {
-        let code = u32::from(unit);
         if matches!(
             unit,
             0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x40 | 0x2A | 0x5F | 0x2B | 0x2D | 0x2E | 0x2F
         ) {
-            // The unescaped set is ASCII, so the code unit is a scalar.
-            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            out.push(unit);
         } else if unit < 256 {
-            out.push('%');
-            out.push(hex(code >> 4));
-            out.push(hex(code & 0xf));
+            out.push(u16::from(b'%'));
+            out.push(hex(u32::from(unit) >> 4));
+            out.push(hex(u32::from(unit) & 0xf));
         } else {
-            out.push_str("%u");
-            out.push(hex((code >> 12) & 0xf));
-            out.push(hex((code >> 8) & 0xf));
-            out.push(hex((code >> 4) & 0xf));
-            out.push(hex(code & 0xf));
+            out.push(u16::from(b'%'));
+            out.push(u16::from(b'u'));
+            out.push(hex(u32::from(unit) >> 12));
+            out.push(hex((u32::from(unit) >> 8) & 0xf));
+            out.push(hex((u32::from(unit) >> 4) & 0xf));
+            out.push(hex(u32::from(unit) & 0xf));
         }
     }
     out
 }
 
-fn unescape_js(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::new();
+/// `unescape` (Annex B.2.1.2). `%uXXXX` yields that code unit — an unpaired
+/// surrogate included — and `%XX` yields that code unit; anything else,
+/// including an incomplete or non-hexadecimal escape, is copied verbatim.
+fn unescape_units(units: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
     let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if bytes.get(index + 1) == Some(&b'u') {
-                if let Some(n) = hex4(bytes, index + 2) {
-                    if let Some(ch) = char::from_u32(n) {
-                        out.push(ch);
-                        index += 6;
-                        continue;
-                    }
-                }
-            } else if let Some(n) = hex2(bytes, index + 1) {
-                out.push(char::from(n));
+    while let Some(&unit) = units.get(index) {
+        if unit == u16::from(b'%') {
+            if units.get(index + 1) == Some(&u16::from(b'u'))
+                && let Some(unit) = hex4_units(units, index + 2)
+            {
+                out.push(unit);
+                index += 6;
+                continue;
+            }
+            if let Some(byte) = hex2_units(units, index + 1) {
+                out.push(u16::from(byte));
                 index += 3;
                 continue;
             }
         }
-        let ch = text[index..].chars().next().unwrap_or('\u{FFFD}');
-        out.push(ch);
-        index += ch.len_utf8();
+        out.push(unit);
+        index += 1;
     }
     out
 }
 
-fn percent_encode(text: &str, component: bool) -> Result<String, &'static str> {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if uri_unescaped(ch, component) {
-            out.push(ch);
-        } else {
-            let mut buf = [0u8; 4];
-            for byte in ch.encode_utf8(&mut buf).as_bytes() {
-                out.push('%');
-                out.push(hex(u32::from(*byte) >> 4));
-                out.push(hex(u32::from(*byte) & 0xf));
+/// `Encode` (ECMA-262 §19.2.6.1.2): the unescaped set passes through, and every
+/// other code point is percent-encoded as its UTF-8 octets. A leading surrogate
+/// must be followed by a trailing one, and a lone trailing surrogate has no
+/// encoding at all — both raise `URIError`.
+fn percent_encode(units: &[u16], component: bool) -> Result<Vec<u16>, &'static str> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while let Some(&unit) = units.get(index) {
+        index += 1;
+        if uri_unescaped(unit, component) {
+            out.push(unit);
+            continue;
+        }
+        let code_point = match unit {
+            0xD800..=0xDBFF => {
+                let low = units.get(index).copied().ok_or("URI malformed")?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err("URI malformed");
+                }
+                index += 1;
+                let high = u32::from(unit - 0xD800);
+                let low = u32::from(low - 0xDC00);
+                0x1_0000 + (high << 10) + low
             }
+            0xDC00..=0xDFFF => return Err("URI malformed"),
+            _ => u32::from(unit),
+        };
+        // A surrogate-free code point always exists for a unit or a valid pair.
+        let scalar = char::from_u32(code_point).ok_or("URI malformed")?;
+        let mut buf = [0u8; 4];
+        for &octet in scalar.encode_utf8(&mut buf).as_bytes() {
+            out.push(u16::from(b'%'));
+            out.push(hex(u32::from(octet) >> 4));
+            out.push(hex(u32::from(octet) & 0xf));
         }
     }
     Ok(out)
 }
 
-fn percent_decode(text: &str, component: bool) -> Result<String, &'static str> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
+/// `Decode` (ECMA-262 §19.2.6.1.3): a run of `%XX` escapes gathers into UTF-8
+/// octets and decodes back to code points, while every other code unit — an
+/// unpaired surrogate included — passes through unchanged. A `%XX` that names a
+/// reserved character ends the run under `decodeURI`, so that character keeps
+/// its escaped spelling.
+fn percent_decode(units: &[u16], component: bool) -> Result<Vec<u16>, &'static str> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut octets = Vec::new();
     let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let Some(hi) = hex_val(*bytes.get(index + 1).ok_or("URI malformed")?) else {
-                return Err("URI malformed");
-            };
-            let Some(lo) = hex_val(*bytes.get(index + 2).ok_or("URI malformed")?) else {
-                return Err("URI malformed");
-            };
-            let decoded = (hi << 4) | lo;
-            // ECMA-262 §19.2.6.1.2: `decodeURI` keeps the reserved set escaped.
-            if !component && uri_reserved(decoded) {
-                out.push(b'%');
-                out.push(bytes[index + 1]);
-                out.push(bytes[index + 2]);
-            } else {
-                out.push(decoded);
-            }
-            index += 3;
-        } else {
-            out.push(bytes[index]);
+    while let Some(&unit) = units.get(index) {
+        if unit != u16::from(b'%') {
+            out.push(unit);
             index += 1;
+            continue;
         }
+        let start = index;
+        while units.get(index) == Some(&u16::from(b'%')) {
+            let octet = percent_octet(units, index)?;
+            if !component && uri_reserved(octet) {
+                break;
+            }
+            octets.push(octet);
+            index += 3;
+        }
+        if octets.is_empty() {
+            // The run opened with a reserved character that stays escaped.
+            let escape = units.get(start..start + 3).ok_or("URI malformed")?;
+            out.extend_from_slice(escape);
+            index = start + 3;
+            continue;
+        }
+        let text = std::str::from_utf8(&octets).map_err(|_| "URI malformed")?;
+        out.extend(text.encode_utf16());
+        octets.clear();
     }
-    String::from_utf8(out).map_err(|_| "URI malformed")
+    Ok(out)
+}
+
+/// The octet a `%XX` escape at `index` names, or `URIError` when either unit is
+/// missing or is not a hexadecimal digit.
+fn percent_octet(units: &[u16], index: usize) -> Result<u8, &'static str> {
+    let high = hex_unit(units, index + 1).ok_or("URI malformed")?;
+    let low = hex_unit(units, index + 2).ok_or("URI malformed")?;
+    Ok((high << 4) | low)
 }
 
 fn uri_reserved(byte: u8) -> bool {
@@ -9691,25 +9741,30 @@ fn uri_reserved(byte: u8) -> bool {
     )
 }
 
-fn uri_unescaped(ch: char, component: bool) -> bool {
-    if ch.is_ascii_alphanumeric()
-        || matches!(ch, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
+fn uri_unescaped(unit: u16, component: bool) -> bool {
+    // Both unescaped sets are ASCII, so a non-ASCII unit is always escaped.
+    let Ok(byte) = u8::try_from(unit) else {
+        return false;
+    };
+    if byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
     {
         return true;
     }
     !component
         && matches!(
-            ch,
-            ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#'
+            byte,
+            b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
         )
 }
 
-fn hex(n: u32) -> char {
-    const DIGITS: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
-    ];
+fn hex(n: u32) -> u16 {
+    const DIGITS: [u8; 16] = *b"0123456789ABCDEF";
     let index = usize::from(u8::try_from(n & 0xf).unwrap_or(0));
-    DIGITS.get(index).copied().unwrap_or('0')
+    u16::from(DIGITS.get(index).copied().unwrap_or(b'0'))
 }
 
 fn hex_val(byte: u8) -> Option<u8> {
@@ -9721,8 +9776,22 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-fn hex2(bytes: &[u8], index: usize) -> Option<u8> {
-    Some((hex_val(*bytes.get(index)?)? << 4) | hex_val(*bytes.get(index + 1)?)?)
+/// A hexadecimal digit's value from one code unit. A unit above ASCII — even
+/// one that a byte cast would wrap onto a digit — is not a digit.
+fn hex_unit(units: &[u16], index: usize) -> Option<u8> {
+    u8::try_from(*units.get(index)?).ok().and_then(hex_val)
+}
+
+fn hex2_units(units: &[u16], index: usize) -> Option<u8> {
+    Some((hex_unit(units, index)? << 4) | hex_unit(units, index + 1)?)
+}
+
+fn hex4_units(units: &[u16], index: usize) -> Option<u16> {
+    let a = u16::from(hex_unit(units, index)?);
+    let b = u16::from(hex_unit(units, index + 1)?);
+    let c = u16::from(hex_unit(units, index + 2)?);
+    let d = u16::from(hex_unit(units, index + 3)?);
+    Some((a << 12) | (b << 8) | (c << 4) | d)
 }
 
 fn hex4(bytes: &[u8], index: usize) -> Option<u32> {
@@ -13026,4 +13095,89 @@ pub(crate) fn def_str<'gc>(
         cell
     })?;
     def_gc(scope, obj, key, value, writable, enumerable, configurable)
+}
+
+#[cfg(test)]
+mod uri_codec_tests {
+    use super::{percent_decode, percent_encode, unescape_units};
+
+    const LONE_HIGH: u16 = 0xD800;
+    const LONE_LOW: u16 = 0xDC00;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn decode_passes_unpaired_surrogates_through() {
+        assert_eq!(percent_decode(&[LONE_HIGH], false), Ok(vec![LONE_HIGH]));
+        assert_eq!(percent_decode(&[LONE_LOW], true), Ok(vec![LONE_LOW]));
+        // Escapes on either side decode without disturbing the surrogate;
+        // the input below spells `%41`, U+D800, `%42` in code units.
+        let input = [0x25, 0x34, 0x31, LONE_HIGH, 0x25, 0x34, 0x32];
+        assert_eq!(
+            percent_decode(&input, false),
+            Ok(vec![0x41, LONE_HIGH, 0x42])
+        );
+    }
+
+    #[test]
+    fn encode_rejects_unpaired_surrogates() {
+        assert!(percent_encode(&[LONE_HIGH], false).is_err());
+        assert!(percent_encode(&[LONE_LOW], false).is_err());
+        assert!(percent_encode(&[LONE_HIGH, 0x41], true).is_err());
+        assert!(percent_encode(&[0x41, LONE_LOW], true).is_err());
+    }
+
+    #[test]
+    fn astral_code_points_round_trip() {
+        let emoji = [0xD83D, 0xDE00];
+        assert_eq!(percent_encode(&emoji, true), Ok(units("%F0%9F%98%80")));
+        assert_eq!(
+            percent_decode(&units("%F0%9F%98%80"), true),
+            Ok(emoji.to_vec())
+        );
+        // Every astral code point is escaped, since none is in an unescaped set.
+        let astral = [0xD801, 0xDC01];
+        assert_eq!(percent_encode(&astral, false), Ok(units("%F0%90%90%81")));
+        assert_eq!(
+            percent_decode(&units("%F0%90%90%81"), false),
+            Ok(astral.to_vec())
+        );
+    }
+
+    #[test]
+    fn malformed_escapes_are_uri_errors() {
+        for malformed in ["%", "%4", "%G0", "%4G", "%C3", "%E0%80%80", "%ED%A0%80"] {
+            assert!(
+                percent_decode(&units(malformed), true).is_err(),
+                "{malformed} must not decode"
+            );
+        }
+        // A non-ASCII unit is not a hexadecimal digit even though a byte cast
+        // would make its low byte one.
+        assert!(percent_decode(&units("%\u{0141}1"), true).is_err());
+    }
+
+    #[test]
+    fn decode_uri_keeps_reserved_characters_escaped() {
+        assert_eq!(percent_decode(&units("%3B"), false), Ok(units("%3B")));
+        assert_eq!(percent_decode(&units("%3b"), false), Ok(units("%3b")));
+        assert_eq!(percent_decode(&units("%3B"), true), Ok(units(";")));
+        // A reserved escape in the middle of a run ends it and survives.
+        assert_eq!(
+            percent_decode(&units("%41%3B%42"), false),
+            Ok(units("A%3BB"))
+        );
+    }
+
+    #[test]
+    fn unescape_yields_surrogate_code_units() {
+        assert_eq!(unescape_units(&units("%uD800")), vec![LONE_HIGH]);
+        assert_eq!(unescape_units(&units("%udc00")), vec![LONE_LOW]);
+        assert_eq!(unescape_units(&units("%41%u0042%C3")), units("AB\u{C3}"));
+        // An incomplete or non-hexadecimal escape is copied verbatim.
+        assert_eq!(unescape_units(&units("%u00")), units("%u00"));
+        assert_eq!(unescape_units(&units("%zz")), units("%zz"));
+    }
 }

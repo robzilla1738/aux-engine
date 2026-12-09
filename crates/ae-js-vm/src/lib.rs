@@ -5226,6 +5226,67 @@ mod language_edge_tests {
         assert_eq!(realm.eval("typeof late")?.value, "undefined");
         Ok(())
     }
+
+    /// ECMA-262 §19.2.6.1.3: an unpaired surrogate is a code unit the decoder
+    /// passes through, not an error and not U+FFFD.
+    #[test]
+    fn uri_decoders_return_unpaired_surrogates_unchanged() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm
+            .eval(
+                r"var lone = String.fromCharCode(0xD800), low = String.fromCharCode(0xDC00);
+                   [decodeURI(lone) === lone,
+                    decodeURIComponent(low) === low,
+                    decodeURI('a' + lone + '%41') === 'a' + lone + 'A',
+                    unescape('%uD800') === lone,
+                    unescape('%uDC00') === low].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true,true");
+        Ok(())
+    }
+
+    /// ECMA-262 §19.2.6.1.2 step 6.c: a lone surrogate has no UTF-8 encoding.
+    #[test]
+    fn uri_encoders_reject_unpaired_surrogates() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm
+            .eval(
+                r"function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof URIError; } }
+                   var lone = String.fromCharCode(0xD800), low = String.fromCharCode(0xDC00);
+                   [throws(() => encodeURI(lone)),
+                    throws(() => encodeURI(low)),
+                    throws(() => encodeURIComponent(lone + 'A')),
+                    throws(() => encodeURIComponent('A' + low)),
+                    encodeURI(lone + low) === '%F0%90%80%80'].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn uri_codecs_round_trip_astral_code_points() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = realm
+            .eval(
+                r"function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof URIError; } }
+                   var astral = '\u{1F600}';
+                   [encodeURIComponent(astral) === '%F0%9F%98%80',
+                    decodeURIComponent(encodeURIComponent(astral)) === astral,
+                    encodeURI(astral) === '%F0%9F%98%80',
+                    decodeURI('%F0%9F%98%80') === astral,
+                    throws(() => decodeURI('%')),
+                    throws(() => decodeURIComponent('%G0')),
+                    throws(() => decodeURI('%ED%A0%80')),
+                    throws(() => decodeURIComponent('%F4%90%80%80')),
+                    decodeURI('%3B') === '%3B',
+                    decodeURIComponent('%3B') === ';'].join(',')",
+            )?
+            .value;
+        assert_eq!(value, "true,true,true,true,true,true,true,true,true,true");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

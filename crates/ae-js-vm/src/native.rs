@@ -384,6 +384,52 @@ pub(crate) const N_DOM_NEXT_SIBLING: u32 = 495;
 pub(crate) const N_DOM_DOCUMENT_ELEMENT: u32 = 496;
 /// `document.body` getter.
 pub(crate) const N_DOM_BODY: u32 = 497;
+/// `EventTarget.addEventListener`.
+pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
+/// `EventTarget.removeEventListener`.
+pub(crate) const N_DOM_REMOVE_LISTENER: u32 = 901;
+/// `EventTarget.dispatchEvent`.
+pub(crate) const N_DOM_DISPATCH_EVENT: u32 = 902;
+/// `Event` constructor.
+pub(crate) const N_DOM_EVENT: u32 = 903;
+/// `CustomEvent` constructor.
+pub(crate) const N_DOM_CUSTOM_EVENT: u32 = 904;
+/// `Event.preventDefault`.
+pub(crate) const N_EVENT_PREVENT_DEFAULT: u32 = 905;
+/// `Event.stopPropagation`.
+pub(crate) const N_EVENT_STOP_PROPAGATION: u32 = 906;
+/// `Event.stopImmediatePropagation`.
+pub(crate) const N_EVENT_STOP_IMMEDIATE: u32 = 907;
+/// `Event.composedPath`.
+pub(crate) const N_EVENT_COMPOSED_PATH: u32 = 908;
+/// `Event.type` getter.
+pub(crate) const N_EVENT_TYPE: u32 = 909;
+/// `Event.target` getter.
+pub(crate) const N_EVENT_TARGET: u32 = 910;
+/// `Event.currentTarget` getter.
+pub(crate) const N_EVENT_CURRENT_TARGET: u32 = 911;
+/// `Event.eventPhase` getter.
+pub(crate) const N_EVENT_PHASE: u32 = 912;
+/// `Event.bubbles` getter.
+pub(crate) const N_EVENT_BUBBLES: u32 = 913;
+/// `Event.cancelable` getter.
+pub(crate) const N_EVENT_CANCELABLE: u32 = 914;
+/// `Event.defaultPrevented` getter.
+pub(crate) const N_EVENT_DEFAULT_PREVENTED: u32 = 915;
+/// `Event.isTrusted` getter.
+pub(crate) const N_EVENT_IS_TRUSTED: u32 = 916;
+/// `Event.timeStamp` getter.
+pub(crate) const N_EVENT_TIME_STAMP: u32 = 917;
+/// `CustomEvent.detail` getter.
+pub(crate) const N_EVENT_DETAIL: u32 = 918;
+/// Legacy `Event.cancelBubble` getter.
+pub(crate) const N_EVENT_CANCEL_BUBBLE: u32 = 919;
+/// Legacy `Event.cancelBubble` setter.
+pub(crate) const N_EVENT_CANCEL_BUBBLE_SET: u32 = 920;
+/// Legacy `Event.returnValue` getter.
+pub(crate) const N_EVENT_RETURN_VALUE: u32 = 921;
+/// Legacy `Event.returnValue` setter.
+pub(crate) const N_EVENT_RETURN_VALUE_SET: u32 = 922;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
@@ -457,6 +503,14 @@ pub(crate) const DOM_NODE_PROTO_ROOT: &str = "web.dom.node.proto";
 pub(crate) const DOM_ELEMENT_PROTO_ROOT: &str = "web.dom.element.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
+/// Hidden root of the `Event.prototype` object.
+pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
+/// Hidden root of the `CustomEvent.prototype` object.
+pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto";
+/// Hidden root of the event listener registry (one record array per listener).
+pub(crate) const DOM_LISTENERS_ROOT: &str = "web.dom.listeners";
+/// Hidden root holding the most recent listener exception as one-element array.
+pub(crate) const DOM_LAST_ERROR_ROOT: &str = "web.dom.lastError";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     id == N_AB_TRANSFER_IMMUTABLE
@@ -4355,6 +4409,33 @@ pub(crate) fn call<'gc>(
         N_DOM_NEXT_SIBLING => vm.dom_next_sibling(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
+        N_DOM_ADD_LISTENER => vm.dom_add_listener(this, arg(0), arg(1), arg(2), args.len()),
+        N_DOM_REMOVE_LISTENER => vm.dom_remove_listener(this, arg(0), arg(1), arg(2), args.len()),
+        N_DOM_DISPATCH_EVENT => vm.dom_dispatch_event(this, arg(0), args.len()),
+        N_DOM_EVENT => {
+            vm.dom_event_constructor(arg(0), arg(1), new_target, construct, false, args.len())
+        }
+        N_DOM_CUSTOM_EVENT => {
+            vm.dom_event_constructor(arg(0), arg(1), new_target, construct, true, args.len())
+        }
+        N_EVENT_PREVENT_DEFAULT => vm.dom_event_prevent_default(this),
+        N_EVENT_STOP_PROPAGATION => vm.dom_event_stop_propagation(this),
+        N_EVENT_STOP_IMMEDIATE => vm.dom_event_stop_immediate(this),
+        N_EVENT_COMPOSED_PATH => vm.dom_event_composed_path(this),
+        N_EVENT_TYPE => vm.dom_event_type(this),
+        N_EVENT_TARGET => vm.dom_event_target(this, false),
+        N_EVENT_CURRENT_TARGET => vm.dom_event_target(this, true),
+        N_EVENT_PHASE => vm.dom_event_phase_value(this),
+        N_EVENT_BUBBLES => vm.dom_event_bubbles(this),
+        N_EVENT_CANCELABLE => vm.dom_event_cancelable(this),
+        N_EVENT_DEFAULT_PREVENTED => vm.dom_event_default_prevented(this),
+        N_EVENT_IS_TRUSTED => vm.dom_event_is_trusted(this),
+        N_EVENT_TIME_STAMP => vm.dom_event_time_stamp(this),
+        N_EVENT_DETAIL => vm.dom_event_detail_value(this),
+        N_EVENT_CANCEL_BUBBLE => vm.dom_event_cancel_bubble(this),
+        N_EVENT_CANCEL_BUBBLE_SET => vm.dom_event_set_cancel_bubble(this, arg(0)),
+        N_EVENT_RETURN_VALUE => vm.dom_event_return_value(this),
+        N_EVENT_RETURN_VALUE_SET => vm.dom_event_set_return_value(this, arg(0)),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -11103,6 +11184,10 @@ pub(crate) struct InstalledDom {
     pub node_proto: Root<JsCell>,
     pub element_proto: Root<JsCell>,
     pub text_proto: Root<JsCell>,
+    pub event_proto: Root<JsCell>,
+    pub custom_event_proto: Root<JsCell>,
+    pub listeners: Root<JsCell>,
+    pub last_error: Root<JsCell>,
 }
 
 /// Installs the global `document`, the wrapper prototypes, and the handle cache.
@@ -11143,6 +11228,21 @@ pub(crate) fn install_dom(
             Method {
                 name: "removeChild",
                 id: N_DOM_REMOVE_CHILD,
+                length: 1,
+            },
+            Method {
+                name: "addEventListener",
+                id: N_DOM_ADD_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "removeEventListener",
+                id: N_DOM_REMOVE_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "dispatchEvent",
+                id: N_DOM_DISPATCH_EVENT,
                 length: 1,
             },
         ],
@@ -11207,6 +11307,163 @@ pub(crate) fn install_dom(
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, node_proto)?;
 
+    // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
+    // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
+    let event_proto = ordinary(scope)?;
+    set_proto(scope, event_proto, object_proto)?;
+    for (key, id) in [
+        ("type", N_EVENT_TYPE),
+        ("target", N_EVENT_TARGET),
+        ("currentTarget", N_EVENT_CURRENT_TARGET),
+        ("eventPhase", N_EVENT_PHASE),
+        ("bubbles", N_EVENT_BUBBLES),
+        ("cancelable", N_EVENT_CANCELABLE),
+        ("defaultPrevented", N_EVENT_DEFAULT_PREVENTED),
+        ("isTrusted", N_EVENT_IS_TRUSTED),
+        ("timeStamp", N_EVENT_TIME_STAMP),
+    ] {
+        def_accessor(scope, event_proto, key, id, function_proto)?;
+    }
+    for (key, id) in [
+        ("cancelBubble", N_EVENT_CANCEL_BUBBLE_SET),
+        ("returnValue", N_EVENT_RETURN_VALUE_SET),
+    ] {
+        let setter = make_fn(scope, &format!("set {key}"), 1, id, function_proto, false)?;
+        let getter_id = if key == "cancelBubble" {
+            N_EVENT_CANCEL_BUBBLE
+        } else {
+            N_EVENT_RETURN_VALUE
+        };
+        let getter = make_fn(
+            scope,
+            &format!("get {key}"),
+            0,
+            getter_id,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair(scope, event_proto, key, Some(getter), Some(setter))?;
+    }
+    install(
+        scope,
+        event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "preventDefault",
+                id: N_EVENT_PREVENT_DEFAULT,
+                length: 0,
+            },
+            Method {
+                name: "stopPropagation",
+                id: N_EVENT_STOP_PROPAGATION,
+                length: 0,
+            },
+            Method {
+                name: "stopImmediatePropagation",
+                id: N_EVENT_STOP_IMMEDIATE,
+                length: 0,
+            },
+            Method {
+                name: "composedPath",
+                id: N_EVENT_COMPOSED_PATH,
+                length: 0,
+            },
+        ],
+    )?;
+    def_brand(scope, event_proto, string_proto, "Event")?;
+
+    let event_ctor = make_fn(scope, "Event", 1, N_DOM_EVENT, function_proto, true)?;
+    def_gc(
+        scope,
+        event_ctor,
+        "prototype",
+        event_proto,
+        false,
+        false,
+        false,
+    )?;
+    for (name, value) in [
+        ("NONE", 0.0),
+        ("CAPTURING_PHASE", 1.0),
+        ("AT_TARGET", 2.0),
+        ("BUBBLING_PHASE", 3.0),
+    ] {
+        def_num(
+            scope,
+            event_ctor,
+            name,
+            value::float_bits(value),
+            false,
+            false,
+            false,
+        )?;
+        def_num(
+            scope,
+            event_proto,
+            name,
+            value::float_bits(value),
+            false,
+            false,
+            false,
+        )?;
+    }
+
+    let custom_event_proto = ordinary(scope)?;
+    set_proto(scope, custom_event_proto, event_proto)?;
+    def_accessor(
+        scope,
+        custom_event_proto,
+        "detail",
+        N_EVENT_DETAIL,
+        function_proto,
+    )?;
+    def_brand(scope, custom_event_proto, string_proto, "CustomEvent")?;
+    let custom_event_ctor = make_fn(
+        scope,
+        "CustomEvent",
+        1,
+        N_DOM_CUSTOM_EVENT,
+        function_proto,
+        true,
+    )?;
+    // Web IDL: an interface object inherits the parent interface object, so
+    // `CustomEvent.CAPTURING_PHASE` resolves through `Event`.
+    set_proto(scope, custom_event_ctor, event_ctor)?;
+    def_gc(
+        scope,
+        custom_event_ctor,
+        "prototype",
+        custom_event_proto,
+        false,
+        false,
+        false,
+    )?;
+
+    let array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
+    let listeners = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell
+    })?;
+    let last_error = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell
+    })?;
+    def_gc(scope, global, "Event", event_ctor, true, false, true)?;
+    def_gc(
+        scope,
+        global,
+        "CustomEvent",
+        custom_event_ctor,
+        true,
+        false,
+        true,
+    )?;
+
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
 
@@ -11270,6 +11527,10 @@ pub(crate) fn install_dom(
         node_proto: scope.root(node_proto)?,
         element_proto: scope.root(element_proto)?,
         text_proto: scope.root(text_proto)?,
+        event_proto: scope.root(event_proto)?,
+        custom_event_proto: scope.root(custom_event_proto)?,
+        listeners: scope.root(listeners)?,
+        last_error: scope.root(last_error)?,
     })
 }
 

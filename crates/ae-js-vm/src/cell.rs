@@ -144,6 +144,13 @@ pub(crate) const KIND_INTL: u8 = 40;
 /// the full `u64` is exact; `proto` selects `Node`, `Element`, or `Text`
 /// wrapper behavior. The host, not the VM, interprets the handle.
 pub(crate) const KIND_DOM_NODE: u8 = 42;
+/// Host-backed DOM event (`Event` or `CustomEvent`). `text` is the event type,
+/// `primitive_id` packs the boolean and phase slots, `number` is `timeStamp`,
+/// `keys` stores the target and current-target node handles as decimal, and
+/// `promise_result` is `CustomEvent.detail` (unused, hence `undefined`, for a
+/// plain `Event`). The listener registry lives in a hidden VM root, so the
+/// event cell owns no callback list.
+pub(crate) const KIND_DOM_EVENT: u8 = 43;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

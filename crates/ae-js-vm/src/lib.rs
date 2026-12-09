@@ -211,8 +211,10 @@ impl std::error::Error for DomHostError {}
 /// interpret. A handle the VM did not receive from this host is rejected by
 /// the host, never dereferenced by the VM.
 ///
-/// This lane deliberately excludes `innerHTML`, events, selectors, and layout.
-/// Hosts report tree facts only; the boundary is the method list below.
+/// This lane deliberately excludes `innerHTML`, selectors, and layout. The VM
+/// owns `Event`/`CustomEvent`, the listener registry, and dispatch; the host
+/// reports tree facts only, and `parent` is the single method dispatch needs
+/// beyond the node accessors. The boundary is the method list below.
 pub trait DomHost {
     /// `Document.createElement(name)`; returns the new element handle.
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError>;
@@ -6418,6 +6420,329 @@ mod dom_tests {
             "errorName(function () { document.body.removeChild(document.createElement('p')); })",
             "NotFoundError",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_events_construct_with_real_slots() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "function throwsType(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+             var plain = new Event('x');
+             var bubbling = new Event('x', { bubbles: true, cancelable: true });
+             var custom = new CustomEvent('x', { detail: { a: 1 } });",
+        )?;
+
+        for source in [
+            "typeof Event === 'function'",
+            "typeof CustomEvent === 'function'",
+            "plain instanceof Event",
+            "custom instanceof Event",
+            "custom instanceof CustomEvent",
+            "Object.getPrototypeOf(plain) === Event.prototype",
+            "Object.getPrototypeOf(custom) === CustomEvent.prototype",
+            "Object.getPrototypeOf(CustomEvent.prototype) === Event.prototype",
+            "Object.getPrototypeOf(CustomEvent) === Event",
+            "Event.NONE === 0 && Event.CAPTURING_PHASE === 1 && Event.AT_TARGET === 2 && Event.BUBBLING_PHASE === 3",
+            "CustomEvent.AT_TARGET === 2",
+            "plain.type === 'x'",
+            "plain.bubbles === false",
+            "bubbling.bubbles === true",
+            "plain.cancelable === false",
+            "bubbling.cancelable === true",
+            "plain.defaultPrevented === false",
+            "plain.isTrusted === false",
+            "plain.target === null",
+            "plain.currentTarget === null",
+            "plain.eventPhase === 0",
+            "plain.timeStamp === 0",
+            "custom.detail.a === 1",
+            "new CustomEvent('y').detail === null",
+            "typeof plain.preventDefault === 'function'",
+            "typeof plain.stopPropagation === 'function'",
+            "typeof plain.stopImmediatePropagation === 'function'",
+            "typeof plain.composedPath === 'function'",
+            "plain.composedPath().length === 0",
+            "plain.cancelBubble === false && plain.returnValue === true",
+            "document.createElement('div').dispatchEvent(new Event('noListeners')) === true",
+            "var lonely = new Event('lonely'); document.body.dispatchEvent(lonely); lonely.target === document.body",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Constructors reject calls without `new`, empty types, and primitive
+        // init dictionaries. `preventDefault` needs `cancelable`.
+        eval(
+            &mut realm,
+            "var uncanceled = new Event('u');
+             uncanceled.preventDefault();
+             var canceled = new Event('c', { cancelable: true });
+             var returned = canceled.preventDefault();",
+        )?;
+        for source in [
+            "throwsType(function () { Event('x'); })",
+            "throwsType(function () { CustomEvent('x'); })",
+            "throwsType(function () { new Event(); })",
+            "throwsType(function () { new CustomEvent(); })",
+            "throwsType(function () { new Event(''); })",
+            "throwsType(function () { new CustomEvent(''); })",
+            "throwsType(function () { new Event('x', 7); })",
+            "uncanceled.defaultPrevented === false",
+            "canceled.defaultPrevented === true",
+            "returned === undefined",
+            "var bubbleEvent = new Event('x'); bubbleEvent.cancelBubble = true; bubbleEvent.cancelBubble === true",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_events_dispatch_order_and_phases() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var div = document.createElement('div');
+            var span = document.createElement('span');
+            div.appendChild(span);
+            document.body.appendChild(div);
+            var log = [];
+            function label(node) {
+              return node === span ? 'span'
+                : node === div ? 'div'
+                : node === document.body ? 'body'
+                : node === document ? 'document' : 'other';
+            }
+            function record(name) {
+              return function (event) {
+                log.push(name + ':' + event.eventPhase + ':' + label(event.currentTarget)
+                  + ':' + (event.target === span) + ':' + (event.currentTarget === null));
+              };
+            }
+            document.addEventListener('ping', record('doc-c'), true);
+            document.body.addEventListener('ping', record('body-c'), true);
+            div.addEventListener('ping', record('div-c'), true);
+            document.addEventListener('ping', record('doc-b'));
+            document.body.addEventListener('ping', record('body-b'));
+            div.addEventListener('ping', record('div-b'));
+            span.addEventListener('ping', record('span-c'), true);
+            span.addEventListener('ping', record('span-b'));
+            var event = new Event('ping', { bubbles: true });
+            var dispatched = span.dispatchEvent(event);
+            var order = log.join(',');
+            var phases = event.eventPhase + ':' + (event.target === span) + ':'
+              + (event.currentTarget === null) + ':' + dispatched;
+            ",
+        )?;
+
+        assert_eval(
+            &mut realm,
+            "order",
+            "doc-c:1:document:true:false,body-c:1:body:true:false,\
+             div-c:1:div:true:false,span-c:2:span:true:false,\
+             span-b:2:span:true:false,div-b:3:div:true:false,\
+             body-b:3:body:true:false,doc-b:3:document:true:false",
+        )?;
+        assert_eval(&mut realm, "phases", "0:true:true:true")?;
+
+        // A non-bubbling event still visits capture listeners on the ancestor
+        // path; only the bubble pass stops at the target.
+        assert_eval(
+            &mut realm,
+            "log.length = 0;
+             var plain = new Event('ping');
+             span.dispatchEvent(plain);
+             log.join('|')",
+            "doc-c:1:document:true:false|body-c:1:body:true:false|\
+             div-c:1:div:true:false|span-c:2:span:true:false|\
+             span-b:2:span:true:false",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_events_once_stop_prevent_and_remove() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var node = document.createElement('div');
+            document.body.appendChild(node);
+            var onceCount = 0;
+            node.addEventListener('tick', function () { onceCount++; }, { once: true });
+            node.dispatchEvent(new Event('tick'));
+            node.dispatchEvent(new Event('tick'));
+            node.dispatchEvent(new Event('tick'));
+
+            var order = [];
+            var immediate = [];
+            document.addEventListener('stop', function (event) {
+              order.push('document');
+              event.stopPropagation();
+            }, true);
+            node.addEventListener('stop', function () { order.push('target'); });
+            node.dispatchEvent(new Event('stop', { bubbles: true }));
+
+            var stopped = [];
+            node.addEventListener('imm', function (event) {
+              stopped.push('first');
+              event.stopImmediatePropagation();
+            });
+            node.addEventListener('imm', function () { stopped.push('second'); });
+            node.dispatchEvent(new Event('imm'));
+
+            var cancelable = new Event('cancel', { cancelable: true });
+            node.addEventListener('cancel', function (event) { event.preventDefault(); });
+            var cancelableResult = node.dispatchEvent(cancelable);
+            var plainResult = node.dispatchEvent(new Event('cancel'));
+            ",
+        )?;
+        for source in [
+            "onceCount === 1",
+            "order.join(',') === 'document'",
+            "stopped.join(',') === 'first'",
+            "cancelableResult === false",
+            "cancelable.defaultPrevented === true",
+            "plainResult === true",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Duplicate registrations are independent records; one removal leaves
+        // the other. Capture is part of the identity.
+        eval(
+            &mut realm,
+            r"
+            var count = 0;
+            function handler() { count++; }
+            var node = document.createElement('div');
+            node.addEventListener('dup', handler);
+            node.addEventListener('dup', handler);
+            node.dispatchEvent(new Event('dup'));
+            var afterBoth = count;
+            node.removeEventListener('dup', handler);
+            node.dispatchEvent(new Event('dup'));
+            var afterOneRemoval = count;
+            var captureCount = 0;
+            function captureHandler() { captureCount++; }
+            node.addEventListener('cap', captureHandler, true);
+            node.removeEventListener('cap', captureHandler, false);
+            node.dispatchEvent(new Event('cap'));
+            var stillCapture = captureCount;
+            node.removeEventListener('cap', captureHandler, true);
+            node.dispatchEvent(new Event('cap'));
+            var afterCaptureRemoval = captureCount;
+            ",
+        )?;
+        for source in [
+            "afterBoth === 2",
+            "afterOneRemoval === 3",
+            "stillCapture === 1",
+            "afterCaptureRemoval === 1",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_events_document_listener_and_isolated_exceptions() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function throwsType(fn) { try { fn(); return false; } catch (error) { return error instanceof TypeError; } }
+            var deep = document.createElement('div');
+            var leaf = document.createElement('span');
+            deep.appendChild(leaf);
+            document.body.appendChild(deep);
+            var seen = [];
+            document.addEventListener('deep', function (event) {
+              seen.push((event.target === leaf) + ':' + (event.currentTarget === document));
+            });
+            var dispatched = leaf.dispatchEvent(new Event('deep', { bubbles: true }));
+            var documentSeen = seen.join(',');
+
+            var afterThrow = [];
+            leaf.addEventListener('boom', function () { throw new Error('listener'); });
+            leaf.addEventListener('boom', function () { afterThrow.push('ran'); });
+            var survived = leaf.dispatchEvent(new Event('boom'));
+
+            var badArgument = (function () {
+              try { leaf.dispatchEvent({}); return false; }
+              catch (error) { return error instanceof TypeError; }
+            })();
+            var badReceiver = (function () {
+              try {
+                var dispatch = Object.getPrototypeOf(leaf).dispatchEvent;
+                dispatch.call({}, new Event('boom'));
+                return false;
+              } catch (error) { return error instanceof TypeError; }
+            })();
+
+            var innerName = '';
+            var reentrant = new Event('reenter');
+            leaf.addEventListener('reenter', function (event) {
+              try { leaf.dispatchEvent(event); }
+              catch (error) { innerName = error.name; }
+            });
+            leaf.dispatchEvent(reentrant);
+            ",
+        )?;
+        for source in [
+            "documentSeen === 'true:true'",
+            "dispatched === true",
+            "afterThrow.join(',') === 'ran'",
+            "survived === true",
+            "badArgument",
+            "badReceiver",
+            "innerName === 'InvalidStateError'",
+            "throwsType(function () { leaf.dispatchEvent(); })",
+            "throwsType(function () { leaf.addEventListener('x'); })",
+            "throwsType(function () { leaf.removeEventListener('x'); })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_event_listeners_survive_major_collection() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var host = document.createElement('div');
+             document.body.appendChild(host);
+             var calls = 0;
+             function listener() { calls++; }
+             host.addEventListener('gc', listener);
+             var saved = new CustomEvent('gc', { detail: 'kept' });",
+        )?;
+        realm.collect_major()?;
+        eval(
+            &mut realm,
+            "host.dispatchEvent(saved);
+             host.dispatchEvent(new Event('gc'));",
+        )?;
+        assert_eval(&mut realm, "calls", "2")?;
+        assert_eval(&mut realm, "saved.detail", "kept")?;
         Ok(())
     }
 }

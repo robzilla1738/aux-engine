@@ -155,3 +155,134 @@ fn text_content_and_tree_errors_are_visible_to_script() -> TestResult {
     assert_eq!(document.text_content(document.root())?, "");
     Ok(())
 }
+
+#[test]
+fn events_follow_capture_and_bubble_order_with_real_phases() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var div = document.createElement('div');
+        var span = document.createElement('span');
+        div.appendChild(span);
+        document.body.appendChild(div);
+        var log = [];
+        function which(node) {
+          return node === span ? 'span'
+            : node === div ? 'div'
+            : node === document.body ? 'body' : 'document';
+        }
+        function note(name) {
+          return function (event) {
+            log.push(name + ':' + event.eventPhase + ':' + which(event.currentTarget));
+          };
+        }
+        document.addEventListener('press', note('doc-c'), true);
+        document.body.addEventListener('press', note('body-c'), true);
+        div.addEventListener('press', note('div-c'), true);
+        document.addEventListener('press', note('doc-b'));
+        document.body.addEventListener('press', note('body-b'));
+        div.addEventListener('press', note('div-b'));
+        span.addEventListener('press', note('span-c'), true);
+        span.addEventListener('press', note('span-b'));
+        var press = new Event('press', { bubbles: true });
+        var returned = span.dispatchEvent(press);
+        var order = log.join(',');
+        var targetOk = press.target === span;
+        var currentOk = press.currentTarget === null;
+        var phaseOk = press.eventPhase === 0;
+        var typeOk = press.type === 'press';
+        var trustedOk = press.isTrusted === false;
+        ",
+    )?;
+
+    assert_eq!(
+        window.eval("order")?.value,
+        "doc-c:1:document,body-c:1:body,div-c:1:div,span-c:2:span,\
+         span-b:2:span,div-b:3:div,body-b:3:body,doc-b:3:document"
+    );
+    assert_eq!(window.eval("returned")?.value, "true");
+    assert_eq!(window.eval("targetOk")?.value, "true");
+    assert_eq!(window.eval("currentOk")?.value, "true");
+    assert_eq!(window.eval("phaseOk")?.value, "true");
+    assert_eq!(window.eval("typeOk")?.value, "true");
+    assert_eq!(window.eval("trustedOk")?.value, "true");
+    Ok(())
+}
+
+#[test]
+fn events_once_stop_propagation_and_remove_listener() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        document.body.appendChild(host);
+        var onceCount = 0;
+        host.addEventListener('once', function () { onceCount++; }, { once: true });
+        host.dispatchEvent(new Event('once'));
+        host.dispatchEvent(new Event('once'));
+
+        var trace = [];
+        document.addEventListener('halt', function (event) {
+          trace.push('document');
+          event.stopPropagation();
+        }, true);
+        host.addEventListener('halt', function () { trace.push('host'); });
+        host.dispatchEvent(new Event('halt', { bubbles: true }));
+
+        var count = 0;
+        function handler() { count++; }
+        host.addEventListener('dup', handler);
+        host.addEventListener('dup', handler);
+        host.dispatchEvent(new Event('dup'));
+        var afterBoth = count;
+        host.removeEventListener('dup', handler);
+        host.dispatchEvent(new Event('dup'));
+        var afterOne = count;
+        ",
+    )?;
+
+    assert_eq!(window.eval("onceCount")?.value, "1");
+    assert_eq!(window.eval("trace.join(',')")?.value, "document");
+    assert_eq!(window.eval("afterBoth")?.value, "2");
+    assert_eq!(window.eval("afterOne")?.value, "3");
+    Ok(())
+}
+
+#[test]
+fn events_prevent_default_and_custom_event_detail_reach_script() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        document.body.appendChild(host);
+        var cancellable = new Event('cancel', { cancelable: true });
+        var plain = new Event('cancel');
+        host.addEventListener('cancel', function (event) { event.preventDefault(); });
+        var cancelled = host.dispatchEvent(cancellable);
+        var untouched = host.dispatchEvent(plain);
+
+        var details = [];
+        document.addEventListener('custom', function (event) {
+          details.push(event.detail.answer + ':' + event.detail.ok + ':' + (event.target === host));
+        });
+        var custom = new CustomEvent('custom', { bubbles: true, detail: { answer: 42, ok: true } });
+        var customReturned = host.dispatchEvent(custom);
+        ",
+    )?;
+
+    assert_eq!(window.eval("cancelled")?.value, "false");
+    assert_eq!(window.eval("cancellable.defaultPrevented")?.value, "true");
+    assert_eq!(window.eval("untouched")?.value, "true");
+    assert_eq!(window.eval("plain.defaultPrevented")?.value, "false");
+    assert_eq!(window.eval("details.join(',')")?.value, "42:true:true");
+    assert_eq!(window.eval("customReturned")?.value, "true");
+    assert_eq!(window.eval("custom.detail.answer")?.value, "42");
+    assert_eq!(
+        window.eval("custom.composedPath()[0] === host")?.value,
+        "true"
+    );
+    Ok(())
+}

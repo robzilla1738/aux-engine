@@ -14,11 +14,13 @@
 //! names no memory.
 //!
 //! The interpreter executes the same instruction set over its shared store in
-//! `exec`. This module names the encoding and the value semantics, so
-//! embedders and tests can decode and exercise them without building a module.
-//! Wait and notify are decoded here; suspension remains the shared store's
-//! job because a single-agent byte view has no other agent to notify it.
+//! `exec`. This module names the encoding, the value semantics, and the
+//! [`WaiterQueue`] that orders suspended agents, so embedders and tests can
+//! decode and exercise them without building a module. Wait and notify are
+//! decoded here; suspension remains the shared store's job because a
+//! single-agent byte view has no other agent to notify it.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use crate::error::{Error, Trap};
@@ -103,6 +105,100 @@ impl SharedMemoryType {
             shared: true,
             pagesize: SHARED_PAGE_BYTES,
         }
+    }
+}
+
+/// Identity of one waiter in a [`WaiterQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WaiterId(u64);
+
+/// One agent suspended by `memory.atomic.wait32/64`.
+#[derive(Clone, Copy, Debug)]
+struct Waiter {
+    id: u64,
+    address: u64,
+    woken: bool,
+}
+
+/// FIFO queue of agents suspended on shared-memory addresses.
+///
+/// Spec: WebAssembly threads proposal (wait and notify). `notify` marks the
+/// oldest unmarked waiters at one effective address, up to its count. A marked
+/// waiter stays queued until its own agent resumes, so a later notify never
+/// counts it again and waiters behind it keep their arrival order. A waiter
+/// whose timeout expires leaves the queue without a wake.
+#[derive(Debug, Default)]
+pub(crate) struct WaiterQueue {
+    waiters: VecDeque<Waiter>,
+    next_id: u64,
+}
+
+impl WaiterQueue {
+    /// An empty queue.
+    pub(crate) const fn new() -> Self {
+        Self {
+            waiters: VecDeque::new(),
+            next_id: 0,
+        }
+    }
+
+    /// Queue a waiter on `address` and return its identity.
+    pub(crate) fn enqueue(&mut self, address: u64) -> WaiterId {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.waiters.push_back(Waiter {
+            id,
+            address,
+            woken: false,
+        });
+        WaiterId(id)
+    }
+
+    /// Whether `id` is queued and has been marked by a notify.
+    pub(crate) fn is_woken(&self, id: WaiterId) -> bool {
+        self.waiters
+            .iter()
+            .any(|waiter| waiter.id == id.0 && waiter.woken)
+    }
+
+    /// Remove `id` and report whether it had been marked by a notify.
+    pub(crate) fn remove(&mut self, id: WaiterId) -> bool {
+        match self.waiters.iter().position(|waiter| waiter.id == id.0) {
+            Some(position) => self
+                .waiters
+                .remove(position)
+                .is_some_and(|waiter| waiter.woken),
+            None => false,
+        }
+    }
+
+    /// Mark up to `count` unmarked waiters at `address` in arrival order and
+    /// return how many were marked. A zero count marks nobody.
+    pub(crate) fn notify(&mut self, address: u64, count: u32) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let mut woken = 0u32;
+        for waiter in &mut self.waiters {
+            if waiter.address == address && !waiter.woken {
+                waiter.woken = true;
+                woken = woken.wrapping_add(1);
+                if woken >= count {
+                    break;
+                }
+            }
+        }
+        woken
+    }
+
+    /// Waiters queued on `address`, including marked ones that have not yet
+    /// resumed. Test instrumentation; the proposal exposes no waiter count.
+    #[cfg(test)]
+    pub(crate) fn len_at(&self, address: u64) -> usize {
+        self.waiters
+            .iter()
+            .filter(|waiter| waiter.address == address)
+            .count()
     }
 }
 
@@ -547,9 +643,14 @@ fn write_bits(dst: &mut [u8], bits: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicAccess, AtomicInstruction, AtomicMemory, RmwOp, SharedMemoryType};
+    use super::{
+        AtomicAccess, AtomicInstruction, AtomicMemory, RmwOp, SharedMemoryType, WaiterQueue,
+    };
     use crate::error::{Error, Trap};
     use crate::types::MemType;
+    use crate::{ImportValue, Instance, MemoryCoreHandle, Module, SharedMemory, Value};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn shared(minimum: u64, maximum: u64, memory64: bool) -> MemType {
         MemType {
@@ -896,6 +997,616 @@ mod tests {
                 detail: "atomic operands"
             })
         );
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Wait/notify queues and shared-memory execution across agents.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn waiter_queue_marks_fifo_waiters_once_per_notify() {
+        let mut queue = WaiterQueue::new();
+        let first = queue.enqueue(0);
+        let second = queue.enqueue(0);
+        let third = queue.enqueue(0);
+
+        assert_eq!(queue.len_at(0), 3);
+        assert_eq!(queue.notify(0, 2), 2);
+        assert!(queue.is_woken(first));
+        assert!(queue.is_woken(second));
+        assert!(!queue.is_woken(third));
+        // A marked waiter stays queued but is never marked a second time.
+        assert_eq!(queue.notify(0, 8), 1);
+        assert!(queue.is_woken(third));
+        assert_eq!(queue.notify(0, 8), 0);
+
+        assert!(queue.remove(first));
+        assert!(queue.remove(second));
+        assert!(queue.remove(third));
+        assert!(!queue.remove(third));
+        assert_eq!(queue.len_at(0), 0);
+    }
+
+    #[test]
+    fn waiter_queue_scopes_notify_by_address_and_count() {
+        let mut queue = WaiterQueue::new();
+        let low = queue.enqueue(0);
+        let high = queue.enqueue(8);
+
+        assert_eq!(queue.notify(0, 0), 0);
+        assert!(!queue.is_woken(low));
+        assert_eq!(queue.notify(8, 1), 1);
+        assert!(queue.is_woken(high));
+        assert!(!queue.is_woken(low));
+        assert_eq!(queue.notify(0, 1), 1);
+        assert!(queue.is_woken(low));
+
+        assert_eq!(queue.len_at(8), 1);
+        queue.remove(high);
+        assert_eq!(queue.len_at(8), 0);
+        assert_eq!(queue.len_at(0), 1);
+    }
+
+    #[test]
+    fn waiter_queue_timeout_removal_is_not_a_wake() {
+        let mut queue = WaiterQueue::new();
+        let timed_out = queue.enqueue(16);
+        assert!(!queue.is_woken(timed_out));
+        assert!(!queue.remove(timed_out));
+        assert_eq!(queue.notify(16, 1), 0);
+    }
+
+    const FUNCTIONS: [&str; 9] = [
+        "load32", "load8", "store32", "store8", "rmw_add", "cas32", "notify", "wait32", "wait64",
+    ];
+
+    const BODIES: [&[u8]; 9] = [
+        &[0x00, 0x20, 0x00, 0xFE, 0x10, 0x02, 0x00, 0x0B],
+        &[0x00, 0x20, 0x00, 0xFE, 0x12, 0x00, 0x00, 0x0B],
+        &[0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x17, 0x02, 0x00, 0x0B],
+        &[0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x19, 0x00, 0x00, 0x0B],
+        &[0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x1E, 0x02, 0x00, 0x0B],
+        &[
+            0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x48, 0x02, 0x00, 0x0B,
+        ],
+        &[0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x00, 0x02, 0x00, 0x0B],
+        &[
+            0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x01, 0x02, 0x00, 0x0B,
+        ],
+        &[
+            0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x02, 0x03, 0x00, 0x0B,
+        ],
+    ];
+
+    fn leb(mut value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = u8::try_from(value & 0x7F).unwrap_or(0);
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                return out;
+            }
+        }
+    }
+
+    fn section(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        out.extend(leb(u32::try_from(payload.len()).unwrap_or(0)));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn wasm(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    fn type_section() -> Vec<u8> {
+        section(
+            1,
+            &[
+                6, 0x60, 1, 0x7F, 1, 0x7F, // (i32) -> i32
+                0x60, 2, 0x7F, 0x7F, 0x00, // (i32, i32) -> ()
+                0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F, // (i32, i32, i32) -> i32
+                0x60, 2, 0x7F, 0x7F, 1, 0x7F, // (i32, i32) -> i32
+                0x60, 3, 0x7F, 0x7F, 0x7E, 1, 0x7F, // (i32, i32, i64) -> i32
+                0x60, 3, 0x7F, 0x7E, 0x7E, 1, 0x7F, // (i32, i64, i64) -> i32
+            ],
+        )
+    }
+
+    fn function_section() -> Vec<u8> {
+        let mut payload = leb(9);
+        payload.extend([0, 0, 1, 1, 3, 2, 3, 4, 5]);
+        section(3, &payload)
+    }
+
+    fn export_section(with_memory: bool) -> Vec<u8> {
+        let mut payload = leb(if with_memory { 10 } else { 9 });
+        if with_memory {
+            payload.push(3);
+            payload.extend_from_slice(b"mem");
+            payload.push(0x02);
+            payload.push(0);
+        }
+        for (index, name) in FUNCTIONS.iter().enumerate() {
+            payload.push(u8::try_from(name.len()).unwrap_or(0));
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0x00);
+            payload.push(u8::try_from(index).unwrap_or(0));
+        }
+        section(7, &payload)
+    }
+
+    fn code_section() -> Vec<u8> {
+        let mut payload = leb(9);
+        for body in BODIES {
+            payload.extend(leb(u32::try_from(body.len()).unwrap_or(0)));
+            payload.extend_from_slice(body);
+        }
+        section(10, &payload)
+    }
+
+    /// One module that defines its own 64 KiB linear memory, shared or not,
+    /// and exports the memory plus the atomic access and wait/notify helpers.
+    fn owner_module(shared: bool) -> Vec<u8> {
+        let memory = if shared {
+            section(5, &[1, 0x03, 1, 1])
+        } else {
+            section(5, &[1, 0x00, 1])
+        };
+        wasm(&[
+            type_section(),
+            function_section(),
+            memory,
+            export_section(true),
+            code_section(),
+        ])
+    }
+
+    /// The same helpers over an imported memory, with a matching shared or
+    /// unshared import declaration.
+    fn importer_module(shared: bool) -> Vec<u8> {
+        let import = if shared {
+            section(
+                2,
+                &[
+                    1, 3, b'e', b'n', b'v', 3, b'm', b'e', b'm', 0x02, 0x03, 1, 1,
+                ],
+            )
+        } else {
+            section(
+                2,
+                &[1, 3, b'e', b'n', b'v', 3, b'm', b'e', b'm', 0x02, 0x00, 1],
+            )
+        };
+        wasm(&[
+            type_section(),
+            import,
+            function_section(),
+            export_section(false),
+            code_section(),
+        ])
+    }
+
+    fn bits(value: u32) -> i32 {
+        i32::from_ne_bytes(value.to_ne_bytes())
+    }
+
+    fn value_i32(value: i32) -> Value {
+        Value::I32(u32::from_ne_bytes(value.to_ne_bytes()))
+    }
+
+    fn value_i64(value: i64) -> Value {
+        Value::I64(u64::from_ne_bytes(value.to_ne_bytes()))
+    }
+
+    fn only_i32(values: Vec<Value>) -> Result<i32, Error> {
+        match values.as_slice() {
+            [Value::I32(raw)] => Ok(i32::from_ne_bytes(raw.to_ne_bytes())),
+            _ => Err(Error::invalid("result")),
+        }
+    }
+
+    fn expect_trap(result: Result<Vec<Value>, Error>, trap: Trap) -> Result<(), Error> {
+        match result {
+            Err(Error::Trap(actual)) => {
+                assert_eq!(actual, trap);
+                Ok(())
+            }
+            Err(other) => Err(other),
+            Ok(_) => Err(Error::invalid("expected a trap")),
+        }
+    }
+
+    fn started() -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        mpsc::channel()
+    }
+
+    fn spin_until(mut ready: impl FnMut() -> bool) {
+        let mut settled = false;
+        for _ in 0..2_000_000 {
+            if ready() {
+                settled = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(settled, "cross-agent state did not settle");
+    }
+
+    /// Run one exported helper in a fresh agent that imports `handle`'s memory.
+    fn spawn_agent(
+        handle: MemoryCoreHandle,
+        function: &'static str,
+        args: Vec<Value>,
+        shared: bool,
+        started: mpsc::Sender<()>,
+        results: mpsc::Sender<Result<Vec<Value>, Error>>,
+    ) -> std::thread::JoinHandle<()> {
+        let bytes = importer_module(shared);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<Value>, Error> {
+                let module = Module::parse(&bytes)?;
+                let memory = SharedMemory::from_core_handle(&handle);
+                let mut instance =
+                    Instance::instantiate(&module, vec![ImportValue::SharedMemory(memory)])?;
+                started.send(()).map_err(|_| Error::broken("agent start"))?;
+                instance.invoke(function, &args)
+            })();
+            let _ = results.send(result);
+        })
+    }
+
+    fn await_result(
+        results: &mpsc::Receiver<Result<Vec<Value>, Error>>,
+    ) -> Result<Vec<Value>, Error> {
+        results
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent result"))?
+    }
+
+    #[test]
+    fn shared_memory_writes_and_read_modify_writes_cross_agents() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let mut owner = Instance::instantiate(&module, Vec::new())?;
+        let handle = owner.shared_memory("mem")?.core_handle();
+
+        let (started_tx, started_rx) = started();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let worker_bytes = importer_module(true);
+        let worker = std::thread::spawn(move || -> Result<(), Error> {
+            let module = Module::parse(&worker_bytes)?;
+            let memory = SharedMemory::from_core_handle(&handle);
+            let mut instance =
+                Instance::instantiate(&module, vec![ImportValue::SharedMemory(memory)])?;
+            instance.invoke("store32", &[value_i32(0), value_i32(bits(0x1122_3344))])?;
+            instance.invoke("store8", &[value_i32(4), value_i32(0x7F)])?;
+            started_tx
+                .send(())
+                .map_err(|_| Error::broken("agent start"))?;
+            proceed_rx
+                .recv()
+                .map_err(|_| Error::broken("agent resume"))?;
+            let seen = only_i32(instance.invoke("load32", &[value_i32(8)])?)?;
+            seen_tx
+                .send(seen)
+                .map_err(|_| Error::broken("agent report"))?;
+            Ok(())
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent start"))?;
+        assert_eq!(
+            only_i32(owner.invoke("load32", &[value_i32(0)])?)?,
+            bits(0x1122_3344)
+        );
+        assert_eq!(only_i32(owner.invoke("load8", &[value_i32(4)])?)?, 0x7F);
+        assert_eq!(
+            only_i32(owner.invoke("rmw_add", &[value_i32(0), value_i32(2)])?)?,
+            bits(0x1122_3344)
+        );
+        assert_eq!(
+            only_i32(owner.invoke("load32", &[value_i32(0)])?)?,
+            bits(0x1122_3346)
+        );
+        assert_eq!(
+            only_i32(owner.invoke(
+                "cas32",
+                &[
+                    value_i32(0),
+                    value_i32(bits(0x1122_3346)),
+                    value_i32(bits(0x5566_7788)),
+                ]
+            )?)?,
+            bits(0x1122_3346)
+        );
+        assert_eq!(
+            only_i32(owner.invoke("load32", &[value_i32(0)])?)?,
+            bits(0x5566_7788)
+        );
+
+        owner.invoke("store32", &[value_i32(8), value_i32(bits(0xAABB_CCDD))])?;
+        proceed_tx
+            .send(())
+            .map_err(|_| Error::broken("agent resume"))?;
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| Error::broken("agent report"))?,
+            bits(0xAABB_CCDD)
+        );
+        worker.join().map_err(|_| Error::broken("agent join"))??;
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_wait_reports_not_equal_and_timeouts_without_suspending() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let mut owner = Instance::instantiate(&module, Vec::new())?;
+        let handle = owner.shared_memory("mem")?.core_handle();
+
+        assert_eq!(
+            only_i32(owner.invoke("wait32", &[value_i32(0), value_i32(1), value_i64(-1),])?)?,
+            1
+        );
+        assert_eq!(
+            only_i32(owner.invoke("wait64", &[value_i32(8), value_i64(1), value_i64(-1),])?)?,
+            1
+        );
+        owner.invoke("store32", &[value_i32(0), value_i32(7)])?;
+        assert_eq!(
+            only_i32(owner.invoke("wait32", &[value_i32(0), value_i32(7), value_i64(0),])?)?,
+            2
+        );
+        assert_eq!(
+            only_i32(owner.invoke(
+                "wait32",
+                &[value_i32(0), value_i32(7), value_i64(1_000_000),]
+            )?)?,
+            2
+        );
+        assert_eq!(handle.waiter_count(0), 0);
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn notify_wakes_a_waiter_on_another_agent() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let mut owner = Instance::instantiate(&module, Vec::new())?;
+        let handle = owner.shared_memory("mem")?.core_handle();
+
+        let (started_tx, started_rx) = started();
+        let (results_tx, results_rx) = mpsc::channel();
+        let waiter = spawn_agent(
+            handle.clone(),
+            "wait32",
+            vec![value_i32(0), value_i32(0), value_i64(-1)],
+            true,
+            started_tx,
+            results_tx,
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent start"))?;
+        spin_until(|| handle.waiter_count(0) == 1);
+
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            1
+        );
+        assert_eq!(only_i32(await_result(&results_rx)?)?, 0);
+        spin_until(|| handle.waiter_count(0) == 0);
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            0
+        );
+        waiter.join().map_err(|_| Error::broken("agent join"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn notify_wakes_waiters_in_arrival_order_and_counts_them() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let mut owner = Instance::instantiate(&module, Vec::new())?;
+        let handle = owner.shared_memory("mem")?.core_handle();
+
+        let (first_started_tx, first_started_rx) = started();
+        let (first_tx, first_rx) = mpsc::channel();
+        let first = spawn_agent(
+            handle.clone(),
+            "wait32",
+            vec![value_i32(0), value_i32(0), value_i64(-1)],
+            true,
+            first_started_tx,
+            first_tx,
+        );
+        first_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent start"))?;
+        spin_until(|| handle.waiter_count(0) == 1);
+
+        let (second_started_tx, second_started_rx) = started();
+        let (second_tx, second_rx) = mpsc::channel();
+        let second = spawn_agent(
+            handle.clone(),
+            "wait32",
+            vec![value_i32(0), value_i32(0), value_i64(-1)],
+            true,
+            second_started_tx,
+            second_tx,
+        );
+        second_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent start"))?;
+        spin_until(|| handle.waiter_count(0) == 2);
+
+        // A notify for a different address, or a zero count, wakes nobody.
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(8), value_i32(1)])?)?,
+            0
+        );
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(0)])?)?,
+            0
+        );
+        assert_eq!(handle.waiter_count(0), 2);
+
+        // The first notify marks only the oldest waiter.
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            1
+        );
+        assert_eq!(only_i32(await_result(&first_rx)?)?, 0);
+        assert_eq!(handle.waiter_count(0), 1);
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            1
+        );
+        assert_eq!(only_i32(await_result(&second_rx)?)?, 0);
+        assert_eq!(handle.waiter_count(0), 0);
+
+        first.join().map_err(|_| Error::broken("agent join"))?;
+        second.join().map_err(|_| Error::broken("agent join"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn expired_wait_leaves_the_queue_and_a_wait64_is_woken() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let mut owner = Instance::instantiate(&module, Vec::new())?;
+        let handle = owner.shared_memory("mem")?.core_handle();
+
+        // A finite timeout that expires with no notifier reports 2 and removes
+        // the waiter, so a later notify counts nothing.
+        let (started_tx, started_rx) = started();
+        let (results_tx, results_rx) = mpsc::channel();
+        let timed = spawn_agent(
+            handle.clone(),
+            "wait32",
+            vec![value_i32(0), value_i32(0), value_i64(1_000_000)],
+            true,
+            started_tx,
+            results_tx,
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent start"))?;
+        assert_eq!(only_i32(await_result(&results_rx)?)?, 2);
+        spin_until(|| handle.waiter_count(0) == 0);
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            0
+        );
+        timed.join().map_err(|_| Error::broken("agent join"))?;
+
+        // wait64 suspends on an eight-byte cell and is woken by a notify at
+        // the same effective address.
+        let (started_tx, started_rx) = started();
+        let (results_tx, results_rx) = mpsc::channel();
+        let wide = spawn_agent(
+            handle.clone(),
+            "wait64",
+            vec![value_i32(8), value_i64(0), value_i64(-1)],
+            true,
+            started_tx,
+            results_tx,
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| Error::broken("agent start"))?;
+        spin_until(|| handle.waiter_count(8) == 1);
+        assert_eq!(
+            only_i32(owner.invoke("notify", &[value_i32(8), value_i32(1)])?)?,
+            1
+        );
+        assert_eq!(only_i32(await_result(&results_rx)?)?, 0);
+        spin_until(|| handle.waiter_count(8) == 0);
+        wide.join().map_err(|_| Error::broken("agent join"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_wait_and_notify_trap_on_alignment_bounds_and_unshared_memory() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let mut shared = Instance::instantiate(&module, Vec::new())?;
+        expect_trap(
+            shared.invoke("wait32", &[value_i32(2), value_i32(0), value_i64(-1)]),
+            Trap::UnalignedAtomic,
+        )?;
+        expect_trap(
+            shared.invoke("wait64", &[value_i32(4), value_i64(0), value_i64(-1)]),
+            Trap::UnalignedAtomic,
+        )?;
+        expect_trap(
+            shared.invoke("notify", &[value_i32(2), value_i32(1)]),
+            Trap::UnalignedAtomic,
+        )?;
+        expect_trap(
+            shared.invoke("wait32", &[value_i32(65_536), value_i32(0), value_i64(-1)]),
+            Trap::OutOfBoundsMemory,
+        )?;
+        expect_trap(
+            shared.invoke("notify", &[value_i32(65_536), value_i32(1)]),
+            Trap::OutOfBoundsMemory,
+        )?;
+
+        let module = Module::parse(&owner_module(false))?;
+        let mut unshared = Instance::instantiate(&module, Vec::new())?;
+        expect_trap(
+            unshared.invoke("wait32", &[value_i32(0), value_i32(0), value_i64(-1)]),
+            Trap::UnsharedMemory,
+        )?;
+        expect_trap(
+            unshared.invoke("wait64", &[value_i32(0), value_i64(0), value_i64(-1)]),
+            Trap::UnsharedMemory,
+        )?;
+        // No wasm agent can be waiting on unshared memory.
+        assert_eq!(
+            only_i32(unshared.invoke("notify", &[value_i32(0), value_i32(1)])?)?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_memory_imports_require_matching_declarations() -> Result<(), Error> {
+        let module = Module::parse(&owner_module(true))?;
+        let shared = Instance::instantiate(&module, Vec::new())?.shared_memory("mem")?;
+        let unshared_import = Module::parse(&importer_module(false))?;
+        assert!(matches!(
+            Instance::instantiate(
+                &unshared_import,
+                vec![ImportValue::SharedMemory(shared.clone())]
+            ),
+            Err(Error::Link {
+                detail: "memory import"
+            })
+        ));
+
+        let module = Module::parse(&owner_module(false))?;
+        let unshared = Instance::instantiate(&module, Vec::new())?.shared_memory("mem")?;
+        let shared_import = Module::parse(&importer_module(true))?;
+        assert!(matches!(
+            Instance::instantiate(&shared_import, vec![ImportValue::SharedMemory(unshared)]),
+            Err(Error::Link {
+                detail: "memory import"
+            })
+        ));
         Ok(())
     }
 }

@@ -206,6 +206,20 @@ impl SharedMemory {
 #[derive(Clone, Debug)]
 pub struct MemoryCoreHandle(std::sync::Arc<MemoryCore>);
 
+#[cfg(test)]
+impl MemoryCoreHandle {
+    /// Waiters queued on `address`. Test instrumentation for the FIFO queue
+    /// assertions; the threads proposal exposes no host-visible waiter count.
+    pub(crate) fn waiter_count(&self, address: u64) -> usize {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .waiters
+            .len_at(address)
+    }
+}
+
 /// Shared storage for one linked table.
 ///
 /// Function entries are store-wide function instance addresses, so a table can
@@ -341,18 +355,7 @@ impl fmt::Debug for HostFn {
 struct MemoryState {
     bytes: Vec<u8>,
     pages: u64,
-    waiters: std::collections::VecDeque<WaiterEntry>,
-    next_waiter: u64,
-}
-
-/// One suspended `memory.atomic.wait` call. Entries leave the queue only
-/// when their own agent resumes, so a notify marks entries in FIFO order
-/// and the woken count is exact.
-#[derive(Debug)]
-struct WaiterEntry {
-    id: u64,
-    addr: u64,
-    woken: bool,
+    waiters: crate::threads::WaiterQueue,
 }
 
 /// The shareable core of one linear memory. Instances in different agents
@@ -389,8 +392,7 @@ impl LinearMemory {
                 state: std::sync::Mutex::new(MemoryState {
                     bytes,
                     pages,
-                    waiters: std::collections::VecDeque::new(),
-                    next_waiter: 0,
+                    waiters: crate::threads::WaiterQueue::new(),
                 }),
                 waiters_cv: std::sync::Condvar::new(),
                 maximum,
@@ -586,6 +588,10 @@ impl LinearMemory {
     /// this entry or the deadline passes. Returns 1 when the memory value
     /// differs from `expected`, 0 when woken, 2 on timeout; `None` when the
     /// address is out of bounds. A `None` timeout waits indefinitely.
+    ///
+    /// Timeouts are waited in bounded steps so a large `i64` nanosecond value
+    /// cannot overflow the platform's absolute deadline. A `timeout` of zero
+    /// reports the timeout immediately, as the proposal requires.
     /// Spec: WebAssembly threads proposal (wait and notify).
     fn atomic_wait(
         &self,
@@ -599,42 +605,36 @@ impl LinearMemory {
         if read_bits(bytes, size) != expected {
             return Some(1);
         }
-        let id = state.next_waiter;
-        state.next_waiter = state.next_waiter.wrapping_add(1);
-        state.waiters.push_back(WaiterEntry {
-            id,
-            addr: start as u64,
-            woken: false,
-        });
-        let deadline = timeout_nanos
-            .map(|nanos| std::time::Instant::now() + std::time::Duration::from_nanos(nanos));
+        let id = state.waiters.enqueue(start as u64);
+        let mut remaining = timeout_nanos.map(std::time::Duration::from_nanos);
         loop {
-            if let Some(pos) = state.waiters.iter().position(|entry| entry.id == id) {
-                if state.waiters.get(pos).is_some_and(|entry| entry.woken) {
-                    state.waiters.remove(pos);
-                    return Some(0);
-                }
+            if state.waiters.is_woken(id) {
+                state.waiters.remove(id);
+                return Some(0);
             }
-            if let Some(deadline) = deadline {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    if let Some(pos) = state.waiters.iter().position(|entry| entry.id == id) {
-                        state.waiters.remove(pos);
-                    }
-                    return Some(2);
+            match remaining {
+                None => {
+                    state = self
+                        .core
+                        .waiters_cv
+                        .wait(state)
+                        .unwrap_or_else(|err| err.into_inner());
                 }
-                let (guard, _) = self
-                    .core
-                    .waiters_cv
-                    .wait_timeout(state, deadline - now)
-                    .unwrap_or_else(|err| err.into_inner());
-                state = guard;
-            } else {
-                state = self
-                    .core
-                    .waiters_cv
-                    .wait(state)
-                    .unwrap_or_else(|err| err.into_inner());
+                Some(left) => {
+                    if left.is_zero() {
+                        state.waiters.remove(id);
+                        return Some(2);
+                    }
+                    let step = left.min(MAX_WAIT_STEP);
+                    let started = std::time::Instant::now();
+                    let (guard, _) = self
+                        .core
+                        .waiters_cv
+                        .wait_timeout(state, step)
+                        .unwrap_or_else(|err| err.into_inner());
+                    state = guard;
+                    remaining = Some(left.saturating_sub(started.elapsed()));
+                }
             }
         }
     }
@@ -642,27 +642,19 @@ impl LinearMemory {
     /// `memory.atomic.notify`: mark up to `count` waiters at `start` in FIFO
     /// order and return how many were marked. A count of zero wakes nobody.
     fn atomic_notify(&self, start: usize, count: u32) -> u32 {
-        if count == 0 {
-            return 0;
-        }
         let mut state = self.lock();
-        let addr = start as u64;
-        let mut woken = 0u32;
-        for entry in &mut state.waiters {
-            if entry.addr == addr && !entry.woken {
-                entry.woken = true;
-                woken = woken.wrapping_add(1);
-                if woken >= count {
-                    break;
-                }
-            }
-        }
+        let woken = state.waiters.notify(start as u64, count);
         if woken > 0 {
             self.core.waiters_cv.notify_all();
         }
         woken
     }
 }
+
+/// Upper bound on one condition-variable wait step. Recomputing the remaining
+/// time keeps an `i64` nanosecond timeout exact without forming an absolute
+/// deadline that could overflow the platform clock.
+const MAX_WAIT_STEP: std::time::Duration = std::time::Duration::from_hours(24);
 
 fn bits_mask(size: usize) -> u64 {
     match size {

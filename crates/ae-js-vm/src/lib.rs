@@ -7374,7 +7374,9 @@ mod dom_tests {
 
         eval(
             &mut realm,
-            "var elementProto = Object.getPrototypeOf(document.createElement('div'));
+            "var divProto = Object.getPrototypeOf(document.createElement('div'));
+             var htmlProto = Object.getPrototypeOf(divProto);
+             var elementProto = Object.getPrototypeOf(htmlProto);
              var nodeProto = Object.getPrototypeOf(elementProto);
              var text = document.createTextNode('x');
              var innerHtml = Object.getOwnPropertyDescriptor(elementProto, 'innerHTML');
@@ -7635,9 +7637,11 @@ mod dom_tests {
         realm.install_dom(Box::new(dom))?;
         eval(
             &mut realm,
-            "var elementProto = Object.getPrototypeOf(document.createElement('div'));
+            "var divProto = Object.getPrototypeOf(document.createElement('div'));
+             var elementProto = Object.getPrototypeOf(Object.getPrototypeOf(divProto));
+             var nodeProto = Object.getPrototypeOf(elementProto);
              var setAttribute = elementProto.setAttribute;
-             var appendChild = Object.getPrototypeOf(document.createElement('div')).appendChild;
+             var appendChild = nodeProto.appendChild;
              var text = document.createTextNode('x');
              function throwsType(fn) {
                try { fn(); return false; } catch (e) { return e instanceof TypeError; }
@@ -7658,7 +7662,7 @@ mod dom_tests {
             "throwsType(function () { appendChild.call({}, text); })",
             // Handles are not numbers: a forged primitive names no wrapper.
             "throwsType(function () {
-               var getter = Object.getOwnPropertyDescriptor(elementProto, 'nodeType').get;
+               var getter = Object.getOwnPropertyDescriptor(nodeProto, 'nodeType').get;
                return getter.call(1);
              })",
             // A forged wrapper is an ordinary object, not the DOM brand.
@@ -8399,6 +8403,204 @@ mod dom_tests {
                  && fragment.querySelectorAll('*').length === 1
                  && fragment.matches === undefined;
              })()",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// Web IDL interface objects and the static `NodeList`/`HTMLCollection`
+    /// shapes the bridge hands to script.
+    ///
+    /// Spec: WHATWG Web IDL §3.7.1 (interface objects, illegal constructors),
+    /// WHATWG DOM §4.4 (`Node`), §4.5 (`Document`), §4.6 (`Element`), §4.8
+    /// (`NodeList`), §4.9 (`HTMLCollection`), §4.10 (`CharacterData`), §4.13
+    /// (`DocumentType`) and WHATWG HTML §4.4 (`HTMLElement`).
+    #[test]
+    fn dom_interface_objects_and_collection_shapes() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r#"
+            var div = document.createElement('div');
+            document.body.appendChild(div);
+            div.innerHTML = '<span class="x">a</span><i class="x">b</i>';
+            var span = div.firstChild;
+            var list = div.querySelectorAll('.x');
+            var tags = document.getElementsByTagName('div');
+            var kids = div.childNodes;
+            var elems = div.children;
+            var text = document.createTextNode('t');
+            var comment = document.createComment('c');
+            var fragment = document.createDocumentFragment();
+            var doctype = document.createDocumentType('html', '', '');
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            function errorMessage(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.message; }
+            }
+            var foreachSeen = [];
+            list.forEach(function (node, index, collection) {
+              foreachSeen.push(index + ':' + (node === list[index]) + ':' + (collection === list));
+            });
+            "#,
+        )?;
+
+        for source in [
+            // Interface objects exist and are functions.
+            "typeof Node === 'function'",
+            "typeof Document === 'function'",
+            "typeof DocumentFragment === 'function'",
+            "typeof Element === 'function'",
+            "typeof CharacterData === 'function'",
+            "typeof Text === 'function'",
+            "typeof Comment === 'function'",
+            "typeof DocumentType === 'function'",
+            "typeof HTMLElement === 'function'",
+            "typeof HTMLDivElement === 'function'",
+            "typeof HTMLSpanElement === 'function'",
+            "typeof HTMLUnknownElement === 'function'",
+            "typeof NodeList === 'function'",
+            "typeof HTMLCollection === 'function'",
+            // Instances and the prototype chains.
+            "document instanceof Document",
+            "document instanceof Node",
+            "document.documentElement instanceof Element",
+            "document.documentElement instanceof HTMLElement",
+            "document.body instanceof HTMLElement",
+            "div instanceof HTMLDivElement",
+            "div instanceof HTMLElement",
+            "div instanceof Element",
+            "div instanceof Node",
+            "span instanceof HTMLSpanElement",
+            "text instanceof Text",
+            "text instanceof CharacterData",
+            "text instanceof Node",
+            "comment instanceof Comment",
+            "comment instanceof CharacterData",
+            "comment instanceof Node",
+            "fragment instanceof DocumentFragment",
+            "fragment instanceof Node",
+            "doctype instanceof DocumentType",
+            "doctype instanceof Node",
+            "Object.getPrototypeOf(HTMLElement.prototype) === Element.prototype",
+            "Object.getPrototypeOf(HTMLDivElement.prototype) === HTMLElement.prototype",
+            "Object.getPrototypeOf(HTMLSpanElement.prototype) === HTMLElement.prototype",
+            "Object.getPrototypeOf(HTMLUnknownElement.prototype) === HTMLElement.prototype",
+            "Object.getPrototypeOf(Element.prototype) === Node.prototype",
+            "Object.getPrototypeOf(CharacterData.prototype) === Node.prototype",
+            "Object.getPrototypeOf(Text.prototype) === CharacterData.prototype",
+            "Object.getPrototypeOf(Comment.prototype) === CharacterData.prototype",
+            "Object.getPrototypeOf(Document.prototype) === Node.prototype",
+            "Object.getPrototypeOf(DocumentFragment.prototype) === Node.prototype",
+            "Object.getPrototypeOf(DocumentType.prototype) === Node.prototype",
+            "Object.getPrototypeOf(HTMLDivElement) === HTMLElement",
+            "Object.getPrototypeOf(NodeList.prototype) === Object.prototype",
+            "Node.prototype.constructor === Node",
+            "Element.prototype.constructor === Element",
+            "HTMLElement.prototype.constructor === HTMLElement",
+            "HTMLDivElement.prototype.constructor === HTMLDivElement",
+            "Text.prototype.constructor === Text",
+            "Comment.prototype.constructor === Comment",
+            "Document.prototype.constructor === Document",
+            "DocumentType.prototype.constructor === DocumentType",
+            "NodeList.prototype.constructor === NodeList",
+            "HTMLCollection.prototype.constructor === HTMLCollection",
+            // Web IDL §3.7.1 attributes: `prototype` is non-writable,
+            // non-enumerable, non-configurable.
+            "Object.getOwnPropertyDescriptor(Node, 'prototype').writable === false",
+            "Object.getOwnPropertyDescriptor(Node, 'prototype').enumerable === false",
+            "Object.getOwnPropertyDescriptor(Node, 'prototype').configurable === false",
+            "Object.getOwnPropertyDescriptor(Document, 'prototype').writable === false",
+            "Object.getOwnPropertyDescriptor(NodeList, 'prototype').value === NodeList.prototype",
+            // Calling or constructing an interface object is illegal.
+            "throwsType(function () { Node(); })",
+            "throwsType(function () { new Node(); })",
+            "throwsType(function () { Document(); })",
+            "throwsType(function () { new Document(); })",
+            "throwsType(function () { DocumentFragment(); })",
+            "throwsType(function () { new DocumentFragment(); })",
+            "throwsType(function () { Element(); })",
+            "throwsType(function () { new Element(); })",
+            "throwsType(function () { CharacterData(); })",
+            "throwsType(function () { new CharacterData(); })",
+            "throwsType(function () { Text(); })",
+            "throwsType(function () { new Text(); })",
+            "throwsType(function () { Comment(); })",
+            "throwsType(function () { new Comment(); })",
+            "throwsType(function () { DocumentType(); })",
+            "throwsType(function () { new DocumentType(); })",
+            "throwsType(function () { HTMLElement(); })",
+            "throwsType(function () { new HTMLDivElement(); })",
+            "throwsType(function () { new NodeList(); })",
+            "throwsType(function () { new HTMLCollection(); })",
+            "errorMessage(function () { Node(); }) === 'Illegal constructor'",
+            "errorMessage(function () { new Document(); }) === 'Illegal constructor'",
+            "errorMessage(function () { new HTMLDivElement(); }) === 'Illegal constructor'",
+            // `querySelectorAll` is a NodeList, not an Array.
+            "list instanceof NodeList",
+            "list instanceof NodeList && !(list instanceof HTMLCollection)",
+            "Array.isArray(list) === false",
+            "list.length === 2",
+            "list[0] === span",
+            "list[1] === span.nextSibling",
+            "list.item(0) === span",
+            "list.item(1) === span.nextSibling",
+            "list.item(2) === null",
+            "list.item(-1) === null",
+            "list[5] === undefined",
+            "Object.keys(list).join(',') === '0,1'",
+            "list.hasOwnProperty('0') === true",
+            "foreachSeen.join(',') === '0:true:true,1:true:true'",
+            "typeof list.forEach === 'function'",
+            "typeof list.values === 'function'",
+            "typeof list.keys === 'function'",
+            "typeof list.entries === 'function'",
+            "typeof NodeList.prototype.item === 'function'",
+            "typeof Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get === 'function'",
+            "[...list][0] === span && [...list].length === 2",
+            "list.values().next().value === span",
+            "list.keys().next().value === 0",
+            "list.entries().next().value[0] === 0 && list.entries().next().value[1] === span",
+            // `getElementsBy*` and `children` are HTMLCollections.
+            "tags instanceof HTMLCollection",
+            "tags instanceof HTMLCollection && !(tags instanceof NodeList)",
+            "Array.isArray(tags) === false",
+            "tags[0] === div",
+            "tags.item(0) === div",
+            "tags.item(99) === null",
+            "typeof HTMLCollection.prototype.item === 'function'",
+            "typeof HTMLCollection.prototype.namedItem === 'function'",
+            "HTMLCollection.prototype.namedItem.call(tags, 'anything') === null",
+            "typeof Object.getOwnPropertyDescriptor(HTMLCollection.prototype, 'length').get === 'function'",
+            "elems instanceof HTMLCollection",
+            "elems.length === 2",
+            "elems[0] === span",
+            "elems.item(1) === span.nextSibling",
+            "document.body.children instanceof HTMLCollection",
+            "document.children instanceof HTMLCollection",
+            // `childNodes` is a NodeList snapshot.
+            "kids instanceof NodeList",
+            "Array.isArray(kids) === false",
+            "kids.length === 2",
+            "kids[0] === span",
+            "kids.item(1) === span.nextSibling",
+            "document.childNodes instanceof NodeList",
+            // Wrapper identity survives the collection copy.
+            "list[0] === div.querySelector('.x')",
+            "document.querySelectorAll('.x')[0] === span",
+            "div.querySelectorAll('.x').item(1) === span.nextSibling",
+            // Membership requires the collection brand, not just its prototype.
+            "throwsType(function () { NodeList.prototype.item.call({}, 0); })",
+            "throwsType(function () { NodeList.prototype.item.call(span, 0); })",
+            "throwsType(function () {
+               var length = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
+               length.call({});
+             })",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

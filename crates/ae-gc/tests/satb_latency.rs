@@ -25,6 +25,9 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[derive(Debug)]
 struct Node {
     child: GcField<Node>,
+    /// Allocation payload; the pause probe never reads it, but distinct
+    /// values keep the allocations from being folded by the optimizer.
+    #[allow(dead_code)]
     value: AtomicU64,
 }
 

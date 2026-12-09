@@ -2,10 +2,8 @@
 
 use std::cell::RefCell;
 use std::error::Error;
-use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ae_base::SlotAllocator;
 use ae_gc::cage::{CAGE_CHUNK_SIZE, CAGE_SIZE, CompressedPtr};

@@ -313,6 +313,42 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
+        self.with(|document| document.remove_attribute(unpack(handle), name))
+    }
+
+    fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError> {
+        self.read(|document| document.attribute_names(unpack(handle)))
+    }
+
+    fn local_name(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| {
+            document
+                .element_local_name(unpack(handle))
+                .map(str::to_owned)
+        })
+    }
+
+    fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
+        self.read(|document| {
+            document
+                .element_namespace(unpack(handle))
+                .map(|namespace| Some(namespace.as_uri().to_owned()))
+        })
+    }
+
+    fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| document.inner_html(unpack(handle)))
+    }
+
+    fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
+        self.with(|document| document.set_inner_html(unpack(handle), html))
+    }
+
+    fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| document.outer_html(unpack(handle)))
+    }
+
     fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {
         self.read(|document| document.text_content(unpack(handle)))
     }

@@ -1032,6 +1032,22 @@ impl Document {
         Ok(self.attribute_at(index, &stored))
     }
 
+    /// Ordered attribute names for an element, as stored.
+    ///
+    /// Spec: WHATWG DOM §4.6 `Element.getAttributeNames`. Names are the
+    /// qualified names, so a parser-imported foreign attribute keeps its prefix
+    /// (`xlink:href`, `xml:lang`) and round-trips through [`Self::attribute`].
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn attribute_names(&self, element: NodeSlot) -> Result<Vec<String>, DomError> {
+        Ok(self
+            .attribute_pairs(element)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
     /// Ordered `(name, value)` pairs for an element, as stored.
     ///
     /// Parser-imported elements keep their qualified foreign attribute names

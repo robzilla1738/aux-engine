@@ -3,14 +3,34 @@
 //! `HarfRust` shaping with per-grapheme fallback.
 //!
 //! Spec: CSS Fonts 4 §5.2 and §8 (fallback must not drop missing clusters);
-//! UAX #29 grapheme boundaries; UAX #9 levels from [`crate::resolved_levels`].
+//! CSS Fonts 4 §6.3–§6.5 (`font-variant-ligatures` and `font-feature-settings`
+//! map to the `liga`, `clig`, `dlig`, `calt`, `kern`, and `locl` features);
+//! UAX #29 grapheme boundaries; UAX #44 general categories (a combining mark
+//! attaches to its base with zero advance); UAX #9 levels from
+//! [`crate::resolved_levels`].
+//!
 //! A cluster the font does not cover stays in the output with `missing` set.
-//! Its advance is the `.notdef` advance when the sentinel glyph has none.
+//! Its advance is the `.notdef` advance when the sentinel glyph has none, except
+//! for a combining mark, which keeps zero advance so it does not open a gap
+//! after its base.
+//!
+//! Glyphs are assigned to the cluster whose byte range contains the glyph's
+//! reported cluster index, not by output position. `HarfRust` emits a
+//! right-to-left run in visual order, and a ligature glyph carries the cluster
+//! of its first component, so positional assignment would drop RTL glyphs and
+//! attach ligature glyphs to the wrong grapheme.
 
 use std::str::FromStr;
 
-use harfrust::{Buffer, Direction, Language, Script, ShapeOptions, ShaperFont, shape};
-use icu_properties::props::{EnumeratedProperty, NamedEnumeratedProperty, Script as IcuScript};
+use harfrust::{
+    Buffer, ClusterLevel, Direction, Feature, Language, Script, ShapeOptions, ShaperFont, Tag,
+    shape,
+};
+use icu_properties::CodePointSetData;
+use icu_properties::props::{
+    DefaultIgnorableCodePoint, EnumeratedProperty, GeneralCategory, NamedEnumeratedProperty,
+    Script as IcuScript,
+};
 
 use crate::bidi::{BidiParams, resolved_levels};
 use crate::error::TextError;
@@ -18,6 +38,104 @@ use crate::face::{Face, FontQuery, FontSet};
 use crate::linebreak::{grapheme_boundaries, is_mandatory_break, line_break_opportunities};
 
 const MISSING_GLYPH: u32 = u32::MAX;
+
+/// OpenType feature switches for one shaping call.
+///
+/// Spec: CSS Fonts 4 §6.3 `font-variant-ligatures` (`liga`, `clig`, `dlig`),
+/// §6.5 `font-feature-settings` (`calt`, `kern`), and §6.5 `locl` for the
+/// element language. Script-required features (`rlig` for Arabic, `akhn` for
+/// Devanagari, `init`/`medi`/`fina`, and so on) are staged by `HarfRust`'s script
+/// shaper and cannot be switched off here.
+#[allow(clippy::struct_excessive_bools)] // Independent CSS switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeFeatures {
+    /// Standard ligatures, `liga`.
+    pub ligatures: bool,
+    /// Contextual ligatures, `clig`.
+    pub contextual_ligatures: bool,
+    /// Discretionary ligatures, `dlig`. Off by default, as in CSS.
+    pub discretionary_ligatures: bool,
+    /// Contextual alternates, `calt`.
+    pub contextual_alternates: bool,
+    /// Pair kerning, `kern`.
+    pub kerning: bool,
+    /// Language-specific forms, `locl`.
+    pub localized_forms: bool,
+}
+
+impl Default for ShapeFeatures {
+    fn default() -> Self {
+        Self {
+            ligatures: true,
+            contextual_ligatures: true,
+            discretionary_ligatures: false,
+            contextual_alternates: true,
+            kerning: true,
+            localized_forms: true,
+        }
+    }
+}
+
+impl ShapeFeatures {
+    /// Every switch on, including discretionary ligatures.
+    #[must_use]
+    pub fn all() -> Self {
+        Self {
+            ligatures: true,
+            contextual_ligatures: true,
+            discretionary_ligatures: true,
+            contextual_alternates: true,
+            kerning: true,
+            localized_forms: true,
+        }
+    }
+
+    /// `HarfRust` features for the switches that differ from the OpenType
+    /// defaults, so a default request adds no feature records.
+    fn harf(self) -> Vec<Feature> {
+        let switches = [
+            (b"liga", self.ligatures, true),
+            (b"clig", self.contextual_ligatures, true),
+            (b"calt", self.contextual_alternates, true),
+            (b"dlig", self.discretionary_ligatures, false),
+            (b"kern", self.kerning, true),
+            (b"locl", self.localized_forms, true),
+        ];
+        switches
+            .into_iter()
+            .filter(|(_, enabled, default_on)| enabled != default_on)
+            .map(|(tag, enabled, _)| Feature::new(Tag::new(tag), u32::from(enabled), ..))
+            .collect()
+    }
+}
+
+/// ISO 15924 script tag of a shaping run, such as `Latn` or `Arab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScriptTag([u8; 4]);
+
+impl ScriptTag {
+    /// The four tag bytes.
+    #[must_use]
+    pub const fn as_bytes(self) -> [u8; 4] {
+        self.0
+    }
+
+    /// The tag as text, or `Zzzz` when the bytes are not ASCII.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("Zzzz")
+    }
+
+    fn from_script(script: Script) -> Self {
+        Self(script.tag().to_be_bytes())
+    }
+}
+
+impl std::fmt::Display for ScriptTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// One glyph after shaping. Offsets are y-up, in CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +152,11 @@ pub struct ShapedGlyph {
     pub y_offset: f64,
     /// The font had no glyph for this character. The cluster was not deleted.
     pub missing: bool,
+    /// The glyph draws a combining mark (general category Mn or Me).
+    ///
+    /// A mark does not take the `.notdef` advance when the font is missing it,
+    /// and it carries its `GPOS` placement in the offsets above.
+    pub mark: bool,
 }
 
 /// One grapheme cluster (or a ligature's continuation) in logical order.
@@ -71,6 +194,16 @@ pub struct Cluster {
     pub missing: bool,
     /// U+000A / U+000D / U+2028 / U+2029. Layout does not draw these.
     pub is_newline: bool,
+    /// Glyphs that draw a combining mark (Mn/Me), already placed by `GPOS`.
+    pub mark_count: usize,
+    /// First cluster of a ligature: the following `ligature_continuation`
+    /// clusters were absorbed into a glyph in this cluster.
+    pub ligature_start: bool,
+    /// This grapheme was absorbed into a ligature glyph in an earlier cluster.
+    /// Such a cluster has no glyphs and no advance of its own.
+    pub ligature_continuation: bool,
+    /// Script of the shaping run that produced this cluster.
+    pub script: Option<ScriptTag>,
 }
 
 /// Shaped paragraph content in logical cluster order.
@@ -80,12 +213,26 @@ pub struct ShapedText {
     pub clusters: Vec<Cluster>,
 }
 
-/// Shapes `text` with `query` against `fonts`.
+/// Shapes `text` with the default [`ShapeFeatures`].
 ///
 /// # Errors
 /// Returns [`TextError::Shape`] when no face is available, and
 /// [`TextError::InvalidFont`] when a chosen face cannot be parsed.
 pub fn shape_text(text: &str, query: &FontQuery, fonts: &FontSet) -> Result<ShapedText, TextError> {
+    shape_text_with(text, query, fonts, ShapeFeatures::default())
+}
+
+/// Shapes `text` with explicit OpenType feature switches.
+///
+/// # Errors
+/// Returns [`TextError::Shape`] when no face is available, and
+/// [`TextError::InvalidFont`] when a chosen face cannot be parsed.
+pub fn shape_text_with(
+    text: &str,
+    query: &FontQuery,
+    fonts: &FontSet,
+    features: ShapeFeatures,
+) -> Result<ShapedText, TextError> {
     if fonts.is_empty() {
         return Err(TextError::Shape("font set is empty".to_owned()));
     }
@@ -94,8 +241,9 @@ pub fn shape_text(text: &str, query: &FontQuery, fonts: &FontSet) -> Result<Shap
         unicode_bidi: query.unicode_bidi,
     };
     let levels = resolved_levels(text, params);
+    let char_starts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
     let level_of = |byte: usize| -> u8 {
-        let chars_before = text[..byte].chars().count();
+        let chars_before = char_starts.partition_point(|start| *start < byte);
         levels.get(chars_before).copied().unwrap_or(0)
     };
     let boundaries = grapheme_boundaries(text);
@@ -119,6 +267,7 @@ pub fn shape_text(text: &str, query: &FontQuery, fonts: &FontSet) -> Result<Shap
             missing_face: missing,
         });
     }
+    let harf_features = features.harf();
     let mut clusters = Vec::new();
     let mut index = 0;
     while index < pieces.len() {
@@ -129,10 +278,12 @@ pub fn shape_text(text: &str, query: &FontQuery, fonts: &FontSet) -> Result<Shap
             fonts,
             &pieces[index..end],
             &opportunities,
+            &harf_features,
             &mut clusters,
         )?;
         index = end;
     }
+    mark_ligatures(&mut clusters);
     Ok(ShapedText { clusters })
 }
 
@@ -167,6 +318,7 @@ fn shape_piece_run(
     fonts: &FontSet,
     pieces: &[Piece],
     opportunities: &[usize],
+    features: &[Feature],
     out: &mut Vec<Cluster>,
 ) -> Result<(), TextError> {
     let Some(first) = pieces.first() else {
@@ -181,27 +333,24 @@ fn shape_piece_run(
         first.level,
         first.script,
         first.start,
+        features,
     )?;
     let (ascent, descent, line_gap) = pixel_metrics(face, query.size_px);
-    let mut glyph_index = 0;
+    let script = first.script.map(ScriptTag::from_script);
+    let mut buckets = distribute_glyphs(glyphs, pieces);
     for (offset, piece) in pieces.iter().enumerate() {
         let slice = &text[piece.start..piece.end];
         let newline = slice.chars().all(is_newline_char) && !slice.is_empty();
-        let mut owned = Vec::new();
-        while glyph_index < glyphs.len() {
-            let cluster = usize::try_from(glyphs[glyph_index].cluster).unwrap_or(piece.start);
-            if cluster >= piece.end {
-                break;
-            }
-            if cluster >= piece.start || offset == 0 && cluster < piece.end {
-                owned.push(glyphs[glyph_index].clone());
-                glyph_index += 1;
-            } else {
-                break;
-            }
-        }
-        let continuation = owned.is_empty() && !newline && offset > 0;
-        let advance = if newline || continuation {
+        let owned = buckets
+            .get_mut(offset)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        // An empty bucket is one of three things: a newline, a grapheme whose
+        // glyphs were absorbed by a preceding ligature, or a grapheme made only
+        // of default-ignorable characters, which `HarfRust` may drop.
+        let removed = owned.is_empty() && !newline && is_ignorable(slice);
+        let continuation = owned.is_empty() && !newline && offset > 0 && !removed;
+        let advance = if newline || continuation || removed {
             0.0
         } else {
             owned.iter().map(|glyph| glyph.advance).sum()
@@ -212,19 +361,57 @@ fn shape_piece_run(
             end: piece.end,
             level: piece.level,
             face_index: piece.face_index,
+            mark_count: owned.iter().filter(|glyph| glyph.mark).count(),
             glyphs: if newline { Vec::new() } else { owned },
             advance,
             ascent,
             descent,
             line_gap,
-            break_before: !continuation && opportunities.contains(&piece.start),
+            break_before: !continuation && opportunities.binary_search(&piece.start).is_ok(),
             mandatory_break: newline || is_mandatory_break(text, piece.start),
             is_space: !newline && slice.chars().all(is_space_char) && !slice.is_empty(),
             missing,
             is_newline: newline,
+            ligature_start: false,
+            ligature_continuation: continuation,
+            script,
         });
     }
     Ok(())
+}
+
+/// Puts every glyph in the piece whose byte range contains its cluster.
+///
+/// The buckets keep `HarfRust`'s glyph order, which is visual. Ligature glyphs
+/// carry the lowest component cluster, so the absorbed graphemes end up empty.
+/// `glyphs` is consumed; every glyph lands in exactly one bucket.
+fn distribute_glyphs(glyphs: Vec<ShapedGlyph>, pieces: &[Piece]) -> Vec<Vec<ShapedGlyph>> {
+    let mut buckets = vec![Vec::new(); pieces.len()];
+    for glyph in glyphs {
+        let cluster = usize::try_from(glyph.cluster).unwrap_or(0);
+        let index = pieces
+            .partition_point(|piece| piece.start <= cluster)
+            .saturating_sub(1)
+            .min(pieces.len().saturating_sub(1));
+        if let Some(bucket) = buckets.get_mut(index) {
+            bucket.push(glyph);
+        }
+    }
+    buckets
+}
+
+/// Flags the first cluster of every ligature run.
+fn mark_ligatures(clusters: &mut [Cluster]) {
+    let mut start: Option<usize> = None;
+    for index in 0..clusters.len() {
+        if clusters[index].ligature_continuation {
+            if let Some(first) = start {
+                clusters[first].ligature_start = true;
+            }
+        } else {
+            start = Some(index);
+        }
+    }
 }
 
 fn shape_font_run(
@@ -234,6 +421,7 @@ fn shape_font_run(
     level: u8,
     script: Option<Script>,
     byte_offset: usize,
+    features: &[Feature],
 ) -> Result<Vec<ShapedGlyph>, TextError> {
     if text.is_empty() {
         return Ok(Vec::new());
@@ -256,24 +444,32 @@ fn shape_font_run(
     {
         buffer.set_language(Some(lang));
     }
+    buffer.set_cluster_level(ClusterLevel::MonotoneCharacters);
     buffer.set_not_found_glyph(Some(MISSING_GLYPH));
     buffer.set_not_found_variation_selector_glyph(Some(MISSING_GLYPH));
     buffer.guess_segment_properties();
-    shape(&shaper, &mut buffer, ShapeOptions::default())
-        .map_err(|err| TextError::Shape(err.to_string()))?;
+    shape(
+        &shaper,
+        &mut buffer,
+        ShapeOptions::default().features(features),
+    )
+    .map_err(|err| TextError::Shape(err.to_string()))?;
     let notdef = face.notdef_advance();
     let upem = f64::from(face.units_per_em().max(1));
     let scale = query.size_px / upem;
     let mut glyphs = Vec::new();
     for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let missing = info.glyph_id == MISSING_GLYPH;
+        let char_index = usize::try_from(info.cluster).unwrap_or(0);
+        let mark = text
+            .get(char_index..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(is_combining_mark);
         let mut units = f64::from(pos.x_advance);
-        if missing && units.abs() <= f64::EPSILON {
+        if missing && !mark && units.abs() <= f64::EPSILON {
             units = notdef;
         }
-        let cluster = usize::try_from(info.cluster)
-            .unwrap_or(0)
-            .saturating_add(byte_offset);
+        let cluster = char_index.saturating_add(byte_offset);
         glyphs.push(ShapedGlyph {
             glyph_id: info.glyph_id,
             cluster: u32::try_from(cluster).unwrap_or(u32::MAX),
@@ -281,6 +477,7 @@ fn shape_font_run(
             x_offset: f64::from(pos.x_offset) * scale,
             y_offset: f64::from(pos.y_offset) * scale,
             missing,
+            mark,
         });
     }
     Ok(glyphs)
@@ -324,4 +521,598 @@ fn is_newline_char(ch: char) -> bool {
 
 fn is_space_char(ch: char) -> bool {
     ch.is_whitespace() && !is_newline_char(ch)
+}
+
+/// Mn and Me attach to the preceding base and carry no advance of their own
+/// (UAX #44; CSS Fonts 4 §8). Mc is a spacing mark and keeps its advance.
+fn is_combining_mark(ch: char) -> bool {
+    let category = GeneralCategory::for_char(ch);
+    category == GeneralCategory::NonspacingMark || category == GeneralCategory::EnclosingMark
+}
+
+/// True when every scalar in `slice` is `Default_Ignorable_Code_Point` (UAX #44),
+/// which `HarfRust` may remove from the glyph stream.
+fn is_ignorable(slice: &str) -> bool {
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    !slice.is_empty() && slice.chars().all(|ch| ignorable.contains(ch))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Shaping edges: cluster order, mark attachment, ligatures, features, and
+    //! script itemization, over the builtin face and a face assembled here with
+    //! `GSUB`/`GPOS`/`GDEF`.
+
+    use super::*;
+    use crate::builtin::builtin_mono_font;
+    use crate::face::builtin_face;
+
+    // Glyph ids of Aux Mono: U+0020..=U+007E map to 1..=95 (`ch - 31`).
+    const GLYPH_A: u16 = 34;
+    const GLYPH_B: u16 = 35;
+    const GLYPH_GRAVE: u16 = 65;
+    const GLYPH_A_LOWER: u16 = 66;
+    const GLYPH_F: u16 = 71;
+    const GLYPH_I: u16 = 74;
+    const GLYPH_X: u16 = 89;
+    const GLYPH_Y: u16 = 90;
+
+    /// Fixture table sizes fit `u16`; a saturated value makes the font
+    /// unparsable instead of quietly producing a wrong table.
+    fn fits(value: usize) -> u16 {
+        u16::try_from(value).unwrap_or(u16::MAX)
+    }
+
+    fn query(size: f64) -> FontQuery {
+        FontQuery {
+            families: vec!["Aux Mono".to_owned()],
+            size_px: size,
+            ..FontQuery::default()
+        }
+    }
+
+    fn fonts(bytes: &[u8]) -> Result<FontSet, String> {
+        let face = Face::from_bytes(bytes, 0).map_err(|err| err.to_string())?;
+        Ok(FontSet::new(vec![face]))
+    }
+
+    fn builtin() -> Result<FontSet, String> {
+        fonts(&builtin_mono_font().map_err(|err| err.to_string())?)
+    }
+
+    fn shape(text: &str, fonts: &FontSet) -> Result<Vec<Cluster>, String> {
+        Ok(shape_text(text, &query(20.0), fonts)
+            .map_err(|err| err.to_string())?
+            .clusters)
+    }
+
+    fn near(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() <= 0.01
+    }
+
+    // ----- SFNT assembly for the layout-feature face -----
+
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend(value.to_be_bytes());
+    }
+
+    fn push_i16(out: &mut Vec<u8>, value: i16) {
+        out.extend(value.to_be_bytes());
+    }
+
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend(value.to_be_bytes());
+    }
+
+    fn read_u16(bytes: &[u8], at: usize) -> u16 {
+        u16::from_be_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    fn read_u32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    type Table = ([u8; 4], Vec<u8>);
+
+    fn base_tables() -> Result<Vec<Table>, String> {
+        let font = builtin_mono_font().map_err(|err| err.to_string())?;
+        let count = usize::from(read_u16(&font, 4));
+        let mut tables = Vec::new();
+        for index in 0..count {
+            let record = 12 + index * 16;
+            let tag = [
+                font[record],
+                font[record + 1],
+                font[record + 2],
+                font[record + 3],
+            ];
+            let offset = read_u32(&font, record + 8) as usize;
+            let length = read_u32(&font, record + 12) as usize;
+            tables.push((tag, font[offset..offset + length].to_vec()));
+        }
+        Ok(tables)
+    }
+
+    fn assemble(tables: &[Table]) -> Vec<u8> {
+        let mut sorted = tables.to_vec();
+        sorted.sort_by_key(|(tag, _)| *tag);
+        let count = sorted.len();
+        let mut offsets = Vec::with_capacity(count);
+        let mut cursor = 12 + count * 16;
+        for (_, data) in &sorted {
+            cursor = (cursor + 3) & !3;
+            offsets.push(cursor);
+            cursor += data.len();
+        }
+        let mut font = Vec::with_capacity(cursor);
+        push_u32(&mut font, 0x0001_0000);
+        push_u16(&mut font, fits(count));
+        push_u16(&mut font, 0);
+        push_u16(&mut font, 0);
+        push_u16(&mut font, 0);
+        for (index, (tag, data)) in sorted.iter().enumerate() {
+            font.extend_from_slice(tag);
+            // Skrifa does not verify table checksums; the directory keeps zeros.
+            push_u32(&mut font, 0);
+            push_u32(&mut font, fits(offsets[index]).into());
+            push_u32(&mut font, fits(data.len()).into());
+        }
+        for (index, (_, data)) in sorted.iter().enumerate() {
+            while font.len() < offsets[index] {
+                font.push(0);
+            }
+            font.extend_from_slice(data);
+        }
+        font
+    }
+
+    fn coverage(glyph: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, glyph);
+        out
+    }
+
+    /// `LigatureSubst` format 1 for one first glyph and its ligature set.
+    fn ligature_subst(first: u16, ligatures: &[(u16, u16)]) -> Vec<u8> {
+        let mut set = Vec::new();
+        push_u16(&mut set, fits(ligatures.len()));
+        let bodies_start = 2 + 2 * ligatures.len();
+        let mut bodies = Vec::new();
+        for (second, ligature) in ligatures {
+            push_u16(&mut set, fits(bodies_start + bodies.len()));
+            push_u16(&mut bodies, *ligature);
+            push_u16(&mut bodies, 2);
+            push_u16(&mut bodies, *second);
+        }
+        set.extend_from_slice(&bodies);
+
+        let coverage = coverage(first);
+        // substFormat, coverageOffset, ligatureSetCount, ligatureSetOffsets[1].
+        let header = 6 + 2;
+        let mut sub = Vec::new();
+        push_u16(&mut sub, 1);
+        push_u16(&mut sub, fits(header));
+        push_u16(&mut sub, 1);
+        push_u16(&mut sub, fits(header + coverage.len()));
+        sub.extend_from_slice(&coverage);
+        sub.extend_from_slice(&set);
+        sub
+    }
+
+    fn lookup(lookup_type: u16, subtable: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, lookup_type);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 8);
+        out.extend_from_slice(subtable);
+        out
+    }
+
+    /// `GSUB`/`GPOS` with one `latn` script whose default language system
+    /// references every feature, each feature pointing at one lookup.
+    fn layout_table(features: &[([u8; 4], u16)], lookups: &[Vec<u8>]) -> Vec<u8> {
+        let mut lang_sys = Vec::new();
+        push_u16(&mut lang_sys, 0);
+        push_u16(&mut lang_sys, 0xFFFF);
+        push_u16(&mut lang_sys, fits(features.len()));
+        for index in 0..features.len() {
+            push_u16(&mut lang_sys, fits(index));
+        }
+
+        let mut script = Vec::new();
+        push_u16(&mut script, 4);
+        push_u16(&mut script, 0);
+        script.extend_from_slice(&lang_sys);
+
+        let mut script_list = Vec::new();
+        push_u16(&mut script_list, 1);
+        script_list.extend_from_slice(b"latn");
+        push_u16(&mut script_list, 8);
+        script_list.extend_from_slice(&script);
+
+        let records = 2 + 6 * features.len();
+        let mut feature_list = Vec::new();
+        push_u16(&mut feature_list, fits(features.len()));
+        let mut feature_bodies = Vec::new();
+        for (tag, lookup_index) in features {
+            feature_list.extend_from_slice(tag);
+            push_u16(&mut feature_list, fits(records + feature_bodies.len()));
+            push_u16(&mut feature_bodies, 0);
+            push_u16(&mut feature_bodies, 1);
+            push_u16(&mut feature_bodies, *lookup_index);
+        }
+        feature_list.extend_from_slice(&feature_bodies);
+
+        let lookup_bodies_start = 2 + 2 * lookups.len();
+        let mut lookup_list = Vec::new();
+        push_u16(&mut lookup_list, fits(lookups.len()));
+        let mut lookup_bodies = Vec::new();
+        for entry in lookups {
+            push_u16(
+                &mut lookup_list,
+                fits(lookup_bodies_start + lookup_bodies.len()),
+            );
+            lookup_bodies.extend_from_slice(entry);
+        }
+        lookup_list.extend_from_slice(&lookup_bodies);
+
+        let mut table = Vec::new();
+        push_u16(&mut table, 1);
+        push_u16(&mut table, 0);
+        push_u16(&mut table, 10);
+        push_u16(&mut table, fits(10 + script_list.len()));
+        push_u16(
+            &mut table,
+            fits(10 + script_list.len() + feature_list.len()),
+        );
+        table.extend_from_slice(&script_list);
+        table.extend_from_slice(&feature_list);
+        table.extend_from_slice(&lookup_list);
+        table
+    }
+
+    /// Mark-to-base subtable with one mark class and anchor format 1.
+    fn mark_base_subst(
+        mark: u16,
+        base: u16,
+        mark_anchor: (i16, i16),
+        base_anchor: (i16, i16),
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 12);
+        push_u16(&mut out, 18);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 24);
+        push_u16(&mut out, 36);
+        out.extend_from_slice(&coverage(mark));
+        out.extend_from_slice(&coverage(base));
+        // MarkArray: one record whose anchor offset is relative to the array.
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 6);
+        push_u16(&mut out, 1);
+        push_i16(&mut out, mark_anchor.0);
+        push_i16(&mut out, mark_anchor.1);
+        // BaseArray: one base, one class, anchor offset relative to the array.
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 4);
+        push_u16(&mut out, 1);
+        push_i16(&mut out, base_anchor.0);
+        push_i16(&mut out, base_anchor.1);
+        out
+    }
+
+    /// `GDEF` glyph classes from `(first, last, class)` ranges.
+    fn gdef(classes: &[(u16, u16, u16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 12);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 2);
+        push_u16(&mut out, fits(classes.len()));
+        for (first, last, class) in classes {
+            push_u16(&mut out, *first);
+            push_u16(&mut out, *last);
+            push_u16(&mut out, *class);
+        }
+        out
+    }
+
+    /// Format 4 `cmap` that also maps U+0301 to the mark glyph.
+    fn cmap_with_mark() -> Vec<u8> {
+        let segments: [(u16, u16, i16); 3] = [
+            (0x0020, 0x007E, -31),
+            (
+                0x0301,
+                0x0301,
+                i16::try_from(GLYPH_GRAVE).unwrap_or(0) - 0x0301,
+            ),
+            (0xFFFF, 0xFFFF, 1),
+        ];
+        let mut sub = Vec::new();
+        push_u16(&mut sub, 4);
+        push_u16(&mut sub, fits(16 + 8 * segments.len()));
+        push_u16(&mut sub, 0);
+        push_u16(&mut sub, fits(2 * segments.len()));
+        push_u16(&mut sub, 4);
+        push_u16(&mut sub, 1);
+        push_u16(&mut sub, fits(2 * segments.len() - 4));
+        for (_, end, _) in segments {
+            push_u16(&mut sub, end);
+        }
+        push_u16(&mut sub, 0);
+        for (start, _, _) in segments {
+            push_u16(&mut sub, start);
+        }
+        for (_, _, delta) in segments {
+            push_u16(&mut sub, u16::from_be_bytes(delta.to_be_bytes()));
+        }
+        for _ in segments {
+            push_u16(&mut sub, 0);
+        }
+        let mut table = Vec::new();
+        push_u16(&mut table, 0);
+        push_u16(&mut table, 1);
+        push_u16(&mut table, 3);
+        push_u16(&mut table, 1);
+        push_u32(&mut table, 12);
+        table.extend_from_slice(&sub);
+        table
+    }
+
+    /// Aux Mono plus `liga` (f+i), `dlig` (x+y), `mark` (U+0301 on `a`), and the
+    /// glyph classes that make the mark attaching and zero-advance.
+    fn layout_font() -> Result<Vec<u8>, String> {
+        let gsub = layout_table(
+            &[(*b"liga", 0), (*b"dlig", 1)],
+            &[
+                lookup(4, &ligature_subst(GLYPH_F, &[(GLYPH_I, GLYPH_A)])),
+                lookup(4, &ligature_subst(GLYPH_X, &[(GLYPH_Y, GLYPH_B)])),
+            ],
+        );
+        let gpos = layout_table(
+            &[(*b"mark", 0)],
+            &[lookup(
+                4,
+                &mark_base_subst(GLYPH_GRAVE, GLYPH_A_LOWER, (0, 0), (500, 700)),
+            )],
+        );
+        let classes = gdef(&[
+            (GLYPH_A, GLYPH_B, 1),
+            (GLYPH_GRAVE, GLYPH_GRAVE, 3),
+            (GLYPH_A_LOWER, GLYPH_A_LOWER, 1),
+        ]);
+        let mut tables = base_tables()?;
+        tables.retain(|(tag, _)| tag != b"cmap");
+        tables.push((*b"cmap", cmap_with_mark()));
+        tables.push((*b"GSUB", gsub));
+        tables.push((*b"GPOS", gpos));
+        tables.push((*b"GDEF", classes));
+        Ok(assemble(&tables))
+    }
+
+    // ----- clusters and fallback -----
+
+    #[test]
+    fn right_to_left_run_keeps_every_glyph() -> Result<(), String> {
+        let clusters = shape("אב", &builtin()?)?;
+        assert_eq!(clusters.len(), 2, "{clusters:?}");
+        assert_eq!(clusters[0].start, 0);
+        assert_eq!(clusters[1].start, 2);
+        for cluster in &clusters {
+            assert!(cluster.missing);
+            assert_eq!(cluster.glyphs.len(), 1, "{cluster:?}");
+            assert!(near(cluster.advance, 20.0), "{cluster:?}");
+        }
+        assert_eq!(clusters[0].glyphs[0].cluster, 0);
+        assert_eq!(clusters[1].glyphs[0].cluster, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_continuation_is_not_a_second_advance() -> Result<(), String> {
+        let clusters = shape("fi", &fonts(&layout_font()?)?)?;
+        assert_eq!(clusters.len(), 2, "{clusters:?}");
+        assert_eq!(clusters[0].glyphs.len(), 1);
+        assert_eq!(clusters[0].glyphs[0].glyph_id, u32::from(GLYPH_A));
+        assert!(near(clusters[0].advance, 20.0));
+        assert!(clusters[0].ligature_start);
+        assert!(!clusters[0].ligature_continuation);
+        assert!(clusters[1].ligature_continuation);
+        assert!(!clusters[1].ligature_start);
+        assert_eq!(clusters[1].glyphs.len(), 0);
+        assert!(near(clusters[1].advance, 0.0));
+        assert!(!clusters[1].missing);
+        Ok(())
+    }
+
+    #[test]
+    fn ligatures_can_be_disabled() -> Result<(), String> {
+        let fonts = fonts(&layout_font()?)?;
+        let clusters = shape_text_with(
+            "fi",
+            &query(20.0),
+            &fonts,
+            ShapeFeatures {
+                ligatures: false,
+                ..ShapeFeatures::default()
+            },
+        )
+        .map_err(|err| err.to_string())?
+        .clusters;
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].glyphs[0].glyph_id, u32::from(GLYPH_F));
+        assert_eq!(clusters[1].glyphs[0].glyph_id, u32::from(GLYPH_I));
+        assert!(near(clusters[0].advance + clusters[1].advance, 40.0));
+        assert!(!clusters[0].ligature_start);
+        Ok(())
+    }
+
+    #[test]
+    fn discretionary_ligatures_are_opt_in() -> Result<(), String> {
+        let fonts = fonts(&layout_font()?)?;
+        let default = shape("xy", &fonts)?;
+        assert_eq!(default.len(), 2);
+        assert_eq!(default[0].glyphs[0].glyph_id, u32::from(GLYPH_X));
+        let all = shape_text_with("xy", &query(20.0), &fonts, ShapeFeatures::all())
+            .map_err(|err| err.to_string())?
+            .clusters;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].glyphs.len(), 1);
+        assert_eq!(all[0].glyphs[0].glyph_id, u32::from(GLYPH_B));
+        assert!(all[0].ligature_start);
+        assert!(all[1].ligature_continuation);
+        Ok(())
+    }
+
+    #[test]
+    fn feature_switches_follow_opentype_defaults() {
+        assert_eq!(ShapeFeatures::default().harf().len(), 0);
+        let tags: Vec<[u8; 4]> = ShapeFeatures {
+            ligatures: false,
+            discretionary_ligatures: true,
+            kerning: false,
+            ..ShapeFeatures::default()
+        }
+        .harf()
+        .iter()
+        .map(|feature| feature.tag.to_be_bytes())
+        .collect();
+        assert_eq!(tags, vec![*b"liga", *b"dlig", *b"kern"]);
+    }
+
+    // ----- mark attachment -----
+
+    #[test]
+    fn missing_mark_does_not_add_notdef_advance() -> Result<(), String> {
+        let clusters = shape("a\u{0301}", &builtin()?)?;
+        assert_eq!(clusters.len(), 1, "{clusters:?}");
+        let cluster = &clusters[0];
+        assert_eq!(cluster.start, 0);
+        assert_eq!(cluster.end, 3);
+        assert_eq!(cluster.glyphs.len(), 2, "{cluster:?}");
+        assert_eq!(cluster.mark_count, 1);
+        assert!(cluster.glyphs[1].mark);
+        assert!(near(cluster.glyphs[1].advance, 0.0));
+        assert!(near(cluster.advance, 20.0), "{cluster:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn gpos_places_an_attached_mark_at_its_base_anchor() -> Result<(), String> {
+        let clusters = shape("a\u{0301}", &fonts(&layout_font()?)?)?;
+        assert_eq!(clusters.len(), 1, "{clusters:?}");
+        let cluster = &clusters[0];
+        assert_eq!(cluster.glyphs.len(), 2, "{cluster:?}");
+        assert_eq!(cluster.mark_count, 1);
+        let mark = &cluster.glyphs[1];
+        assert!(mark.mark);
+        assert!(!mark.missing);
+        assert_eq!(mark.glyph_id, u32::from(GLYPH_GRAVE));
+        // GPOS offsets are relative to the pen after the glyphs before the mark,
+        // so the base anchor (500, 700) minus the base's 1000-unit advance gives
+        // -500 units, and 700 units up, at 20px over a 1000-unit em.
+        assert!(near(mark.x_offset, -10.0), "{mark:?}");
+        assert!(near(mark.y_offset, 14.0), "{mark:?}");
+        assert!(near(mark.advance, 0.0), "{mark:?}");
+        assert!(near(cluster.advance, 20.0), "{cluster:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_marks_are_not_combining_marks() {
+        // U+093F Devanagari vowel sign i is Mc: it is a mark glyph but keeps its
+        // own advance, so it must not be classified as an attaching mark.
+        assert!(!is_combining_mark('\u{093F}'));
+        assert!(is_combining_mark('\u{0301}'));
+        assert!(is_combining_mark('\u{20DD}'));
+        assert!(!is_combining_mark('a'));
+    }
+
+    // ----- zero-advance clusters -----
+
+    #[test]
+    fn invisible_cluster_is_not_a_ligature_tail() -> Result<(), String> {
+        // U+00AD is Default_Ignorable_Code_Point: HarfRust keeps one invisible,
+        // zero-advance glyph. That is not a ligature tail and must not mark the
+        // preceding cluster as a ligature start.
+        let clusters = shape("a\u{00AD}b", &builtin()?)?;
+        assert_eq!(clusters.len(), 3, "{clusters:?}");
+        assert_eq!(clusters[1].glyphs.len(), 1, "{clusters:?}");
+        assert!(near(clusters[1].advance, 0.0));
+        assert!(near(clusters[1].glyphs[0].advance, 0.0));
+        assert!(!clusters[1].ligature_continuation);
+        assert!(!clusters[0].ligature_start);
+        assert!(!clusters[1].ligature_start);
+        assert!(is_ignorable("\u{00AD}"));
+        assert!(!is_ignorable("a"));
+        Ok(())
+    }
+
+    // ----- script itemization -----
+
+    #[test]
+    fn script_tags_follow_the_run() -> Result<(), String> {
+        let clusters = shape("A", &builtin()?)?;
+        assert_eq!(
+            clusters[0].script.as_ref().map(ScriptTag::as_str),
+            Some("Latn")
+        );
+        let clusters = shape("あ", &builtin()?)?;
+        assert_eq!(
+            clusters[0].script.as_ref().map(ScriptTag::as_str),
+            Some("Hira")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn common_characters_inherit_the_preceding_script() -> Result<(), String> {
+        let clusters = shape("ا1", &builtin()?)?;
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(
+            clusters[0].script.as_ref().map(ScriptTag::as_str),
+            Some("Arab")
+        );
+        assert_eq!(
+            clusters[1].script.as_ref().map(ScriptTag::as_str),
+            Some("Arab")
+        );
+        let clusters = shape("1א", &builtin()?)?;
+        assert_eq!(clusters[0].script, None);
+        assert_eq!(
+            clusters[1].script.as_ref().map(ScriptTag::as_str),
+            Some("Hebr")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn script_tag_renders_as_four_bytes() {
+        let tag = ScriptTag(*b"Latn");
+        assert_eq!(tag.as_str(), "Latn");
+        assert_eq!(tag.as_bytes(), *b"Latn");
+        assert_eq!(tag.to_string(), "Latn");
+    }
+
+    #[test]
+    fn empty_font_set_is_an_error() {
+        let empty = FontSet::new(Vec::new());
+        assert!(matches!(
+            shape_text("A", &query(20.0), &empty),
+            Err(TextError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn builtin_face_is_available_to_the_module() {
+        assert!(builtin_face().is_ok());
+    }
 }

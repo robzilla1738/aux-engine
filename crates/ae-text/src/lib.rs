@@ -23,4 +23,6 @@ pub use discovery::{SystemFont, discover_system_fonts};
 pub use error::TextError;
 pub use face::{Face, FontQuery, FontSet, Variation, builtin_face};
 pub use linebreak::line_break_opportunities;
-pub use shape::{Cluster, ShapedGlyph, ShapedText, shape_text};
+pub use shape::{
+    Cluster, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, shape_text, shape_text_with,
+};

@@ -64,6 +64,19 @@
 //! Each file runs in the production `GcConfig` cage (the small embedder cage in
 //! [`WindowProxy::new`] is too small for this corpus) with a finite instruction
 //! budget, so a runaway test becomes a host-error row rather than a hang.
+//!
+//! # Ratchet evidence
+//!
+//! Every report carries [`DirectoryCounts`] for each directory of the test tree
+//! (the file's parent path relative to `--tests`, `.` for root files), so the
+//! evidence shows where passes, failures, errors, and unsupported rows live
+//! rather than only run-wide totals. [`baseline_json`] serialises those counts as
+//! a deterministic baseline document; [`parse_baseline`] and [`compare_ratchet`]
+//! turn a committed baseline into a merge gate that blocks any per-directory
+//! `PASS` drop, directory disappearance, file loss, or subtest-denominator shrink.
+//!
+//! Spec: `SPEC.md` §1 (North-Star Targets, "WPT per directory": any regression
+//! blocks merge) and §29 rule 5 (ratchet-only CI).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -78,6 +91,12 @@ use ae_specgen::{JsonValue, parse_json, to_json_string_pretty};
 ///
 /// Kept as a JavaScript asset so the harness reads as one reviewable unit.
 pub const HARNESS_PRELUDE: &str = include_str!("wpt_dom_prelude.js");
+
+/// Harness identity written into every report and baseline document.
+pub const HARNESS_NAME: &str = "aux-engine/wpt-dom-testharness";
+
+/// Version of the per-directory counts and ratchet baseline schema.
+pub const RATCHET_SCHEMA: usize = 1;
 
 /// Per-script bytecode budget. Generous for any `dom/nodes` test, small enough
 /// that a runaway loop becomes a deterministic host-error row instead of a hang.
@@ -158,6 +177,63 @@ impl FileResult {
     }
 }
 
+/// Subtest status counts for one directory of the test tree.
+///
+/// The directory is the file's parent path relative to `--tests`, with `.` for
+/// files at the root, so the key stays stable whether a run selects one file or
+/// the whole tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectoryCounts {
+    /// Files selected in this directory.
+    pub files: usize,
+    /// Subtest rows across those files.
+    pub subtests: usize,
+    /// `PASS` rows.
+    pub pass: usize,
+    /// `FAIL` rows.
+    pub fail: usize,
+    /// `ERROR` rows.
+    pub error: usize,
+    /// `UNSUPPORTED` rows.
+    pub unsupported: usize,
+}
+
+impl DirectoryCounts {
+    /// `true` when the four status totals add up to [`Self::subtests`].
+    #[must_use]
+    pub const fn is_consistent(self) -> bool {
+        self.pass + self.fail + self.error + self.unsupported == self.subtests
+    }
+}
+
+/// Aggregates per-file rows into per-directory status counts.
+///
+/// Directories are sorted, so iteration and JSON output are deterministic.
+#[must_use]
+pub fn directory_counts(files: &[FileResult]) -> BTreeMap<String, DirectoryCounts> {
+    let mut directories: BTreeMap<String, DirectoryCounts> = BTreeMap::new();
+    for file in files {
+        let counts = directories
+            .entry(directory_of(&file.path).to_owned())
+            .or_default();
+        counts.files += 1;
+        counts.subtests += file.subtests.len();
+        counts.pass += file.count(SubtestStatus::Pass);
+        counts.fail += file.count(SubtestStatus::Fail);
+        counts.error += file.count(SubtestStatus::Error);
+        counts.unsupported += file.count(SubtestStatus::Unsupported);
+    }
+    directories
+}
+
+/// Returns the directory part of a `/`-separated test label, or `.` at the root.
+fn directory_of(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((directory, _)) if !directory.is_empty() => directory,
+        _ => ".",
+    }
+}
+
 /// A missing bridge API observed by one or more subtests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingApi {
@@ -206,6 +282,8 @@ pub struct RunReport {
     pub limit: Option<usize>,
     /// Per-file rows sorted by path.
     pub files: Vec<FileResult>,
+    /// Per-directory status counts, sorted by directory.
+    pub directories: BTreeMap<String, DirectoryCounts>,
     /// Missing bridge surface, sorted by name.
     pub missing_apis: Vec<MissingApi>,
     /// Totals.
@@ -230,6 +308,8 @@ pub enum WptDomError {
     Io(String),
     /// The caller supplied an unusable path.
     Usage(String),
+    /// A ratchet baseline document is malformed or incompatible.
+    Baseline(String),
 }
 
 impl std::fmt::Display for WptDomError {
@@ -237,6 +317,7 @@ impl std::fmt::Display for WptDomError {
         match self {
             Self::Io(message) => write!(formatter, "WPT DOM I/O error: {message}"),
             Self::Usage(message) => write!(formatter, "WPT DOM usage error: {message}"),
+            Self::Baseline(message) => write!(formatter, "WPT DOM baseline error: {message}"),
         }
     }
 }
@@ -563,6 +644,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
         tests: options.tests.display().to_string(),
         filter: options.filter.clone(),
         limit: options.limit,
+        directories: directory_counts(&results),
         missing_apis: collect_missing_apis(&results),
         files: results,
         totals,
@@ -1024,6 +1106,341 @@ pub fn js_string_literal(text: &str) -> String {
     literal
 }
 
+/// A per-directory counts baseline used by the ratchet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RatchetBaseline {
+    /// Baseline counts keyed by directory, sorted.
+    pub directories: BTreeMap<String, DirectoryCounts>,
+}
+
+/// A directory whose `PASS` count dropped below its baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryRegression {
+    /// Directory whose pass count dropped.
+    pub directory: String,
+    /// Baseline `PASS` count.
+    pub baseline_pass: usize,
+    /// Current `PASS` count.
+    pub current_pass: usize,
+}
+
+/// A structural ratchet violation that is not a `PASS`-count drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatchetViolation {
+    /// Machine-stable violation kind.
+    pub kind: &'static str,
+    /// Directory concerned.
+    pub directory: String,
+    /// Deterministic human-readable detail.
+    pub detail: String,
+}
+
+/// Deterministic comparison of a run against a baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatchetOutcome {
+    /// Baseline that was applied.
+    pub baseline: RatchetBaseline,
+    /// Current per-directory counts.
+    pub current: BTreeMap<String, DirectoryCounts>,
+    /// Directories whose `PASS` count dropped.
+    pub regressions: Vec<DirectoryRegression>,
+    /// Structural violations: missing directories and shrunken denominators.
+    pub violations: Vec<RatchetViolation>,
+}
+
+impl RatchetOutcome {
+    /// `true` when nothing blocks the merge.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.regressions.is_empty() && self.violations.is_empty()
+    }
+}
+
+/// Serialises per-directory counts as a deterministic baseline document.
+#[must_use]
+pub fn baseline_json(directories: &BTreeMap<String, DirectoryCounts>) -> String {
+    let mut root = BTreeMap::new();
+    root.insert("schema".to_owned(), json_u64(RATCHET_SCHEMA));
+    root.insert(
+        "harness".to_owned(),
+        JsonValue::String(HARNESS_NAME.to_owned()),
+    );
+    root.insert("directories".to_owned(), directory_counts_json(directories));
+    format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+/// Parses and validates a baseline document produced by [`baseline_json`].
+///
+/// # Errors
+/// Returns [`WptDomError::Baseline`] when the document is not JSON, carries a
+/// different harness or schema, has unknown or missing fields, uses non-integer
+/// counts, or has status counts that do not sum to its subtest total.
+pub fn parse_baseline(json: &str) -> Result<RatchetBaseline, WptDomError> {
+    let root = parse_json(json).map_err(|error| baseline_error(format!("JSON: {error}")))?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| baseline_error("baseline must be a JSON object"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "schema" | "harness" | "directories") {
+            return Err(baseline_error(format!(
+                "baseline has unknown field '{key}'"
+            )));
+        }
+    }
+    match object.get("schema").and_then(JsonValue::as_u64) {
+        Some(value) if usize::try_from(value).ok() == Some(RATCHET_SCHEMA) => {}
+        Some(other) => {
+            return Err(baseline_error(format!(
+                "unsupported baseline schema {other}, expected {RATCHET_SCHEMA}"
+            )));
+        }
+        None => return Err(baseline_error("baseline schema must be an integer")),
+    }
+    match object.get("harness").and_then(JsonValue::as_str) {
+        Some(HARNESS_NAME) => {}
+        Some(other) => {
+            return Err(baseline_error(format!(
+                "baseline harness '{other}' is not '{HARNESS_NAME}'"
+            )));
+        }
+        None => return Err(baseline_error("baseline harness must be a string")),
+    }
+    let directories = object
+        .get("directories")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| baseline_error("baseline directories must be an object"))?;
+    let mut parsed = BTreeMap::new();
+    for (directory, value) in directories {
+        if directory.is_empty() {
+            return Err(baseline_error("baseline directory names must be nonempty"));
+        }
+        parsed.insert(directory.clone(), parse_directory_counts(directory, value)?);
+    }
+    Ok(RatchetBaseline {
+        directories: parsed,
+    })
+}
+
+fn baseline_error(message: impl Into<String>) -> WptDomError {
+    WptDomError::Baseline(message.into())
+}
+
+/// Fields of one baseline directory row; any other field is a typo, not data.
+const DIRECTORY_FIELDS: [&str; 6] = ["error", "fail", "files", "pass", "subtests", "unsupported"];
+
+fn parse_directory_counts(
+    directory: &str,
+    value: &JsonValue,
+) -> Result<DirectoryCounts, WptDomError> {
+    let object = value.as_object().ok_or_else(|| {
+        baseline_error(format!(
+            "baseline directory '{directory}' must be an object"
+        ))
+    })?;
+    for key in object.keys() {
+        if !DIRECTORY_FIELDS.contains(&key.as_str()) {
+            return Err(baseline_error(format!(
+                "baseline directory '{directory}' has unknown field '{key}'"
+            )));
+        }
+    }
+    let counts = DirectoryCounts {
+        files: baseline_count(directory, "files", object.get("files"))?,
+        subtests: baseline_count(directory, "subtests", object.get("subtests"))?,
+        pass: baseline_count(directory, "pass", object.get("pass"))?,
+        fail: baseline_count(directory, "fail", object.get("fail"))?,
+        error: baseline_count(directory, "error", object.get("error"))?,
+        unsupported: baseline_count(directory, "unsupported", object.get("unsupported"))?,
+    };
+    if !counts.is_consistent() {
+        return Err(baseline_error(format!(
+            "baseline directory '{directory}' status counts do not sum to its subtest total"
+        )));
+    }
+    Ok(counts)
+}
+
+fn baseline_count(
+    directory: &str,
+    field: &str,
+    value: Option<&JsonValue>,
+) -> Result<usize, WptDomError> {
+    let value = value.ok_or_else(|| {
+        baseline_error(format!(
+            "baseline directory '{directory}' is missing '{field}'"
+        ))
+    })?;
+    let number = value.as_u64().ok_or_else(|| {
+        baseline_error(format!(
+            "baseline directory '{directory}' field '{field}' must be a non-negative integer"
+        ))
+    })?;
+    usize::try_from(number).map_err(|_| {
+        baseline_error(format!(
+            "baseline directory '{directory}' field '{field}' is out of range"
+        ))
+    })
+}
+
+/// Compares current per-directory counts against a baseline.
+///
+/// Every baseline directory must still exist. Its file count, subtest
+/// denominator, and `PASS` count may not shrink; new directories and improved
+/// counts are allowed. Failures, errors, and unsupported rows are already
+/// reflected in the `PASS` count, so a change that keeps passes level is not a
+/// conformance regression. Record and compare with the same `--tests`,
+/// `--filter`, and `--limit` selection: a narrower run shrinks denominators.
+#[must_use]
+pub fn compare_ratchet(
+    baseline: &RatchetBaseline,
+    current: &BTreeMap<String, DirectoryCounts>,
+) -> RatchetOutcome {
+    let mut regressions = Vec::new();
+    let mut violations = Vec::new();
+    for (directory, base) in &baseline.directories {
+        let Some(counts) = current.get(directory) else {
+            violations.push(RatchetViolation {
+                kind: "missing-directory",
+                directory: directory.clone(),
+                detail: format!(
+                    "baseline directory with {} files and {} subtests is absent",
+                    base.files, base.subtests
+                ),
+            });
+            if base.pass > 0 {
+                regressions.push(DirectoryRegression {
+                    directory: directory.clone(),
+                    baseline_pass: base.pass,
+                    current_pass: 0,
+                });
+            }
+            continue;
+        };
+        if counts.files < base.files {
+            violations.push(RatchetViolation {
+                kind: "file-count-shrink",
+                directory: directory.clone(),
+                detail: format!("files shrank from {} to {}", base.files, counts.files),
+            });
+        }
+        if counts.subtests < base.subtests {
+            violations.push(RatchetViolation {
+                kind: "denominator-shrink",
+                directory: directory.clone(),
+                detail: format!(
+                    "subtests shrank from {} to {}",
+                    base.subtests, counts.subtests
+                ),
+            });
+        }
+        if counts.pass < base.pass {
+            regressions.push(DirectoryRegression {
+                directory: directory.clone(),
+                baseline_pass: base.pass,
+                current_pass: counts.pass,
+            });
+        }
+    }
+    violations.sort_by(|left, right| {
+        (left.kind, &left.directory, &left.detail).cmp(&(
+            right.kind,
+            &right.directory,
+            &right.detail,
+        ))
+    });
+    RatchetOutcome {
+        baseline: baseline.clone(),
+        current: current.clone(),
+        regressions,
+        violations,
+    }
+}
+
+/// Serialises a ratchet outcome as deterministic pretty JSON for CI evidence.
+#[must_use]
+pub fn ratchet_json(outcome: &RatchetOutcome) -> String {
+    let mut root = BTreeMap::new();
+    root.insert("schema".to_owned(), json_u64(RATCHET_SCHEMA));
+    root.insert(
+        "harness".to_owned(),
+        JsonValue::String(HARNESS_NAME.to_owned()),
+    );
+    root.insert("clean".to_owned(), JsonValue::Bool(outcome.is_clean()));
+    root.insert(
+        "baseline".to_owned(),
+        directory_counts_json(&outcome.baseline.directories),
+    );
+    root.insert(
+        "current".to_owned(),
+        directory_counts_json(&outcome.current),
+    );
+    root.insert(
+        "regressions".to_owned(),
+        JsonValue::Array(
+            outcome
+                .regressions
+                .iter()
+                .map(|regression| {
+                    let mut row = BTreeMap::new();
+                    row.insert(
+                        "directory".to_owned(),
+                        JsonValue::String(regression.directory.clone()),
+                    );
+                    row.insert(
+                        "baseline_pass".to_owned(),
+                        json_u64(regression.baseline_pass),
+                    );
+                    row.insert("current_pass".to_owned(), json_u64(regression.current_pass));
+                    JsonValue::Object(row)
+                })
+                .collect(),
+        ),
+    );
+    root.insert(
+        "violations".to_owned(),
+        JsonValue::Array(
+            outcome
+                .violations
+                .iter()
+                .map(|violation| {
+                    let mut row = BTreeMap::new();
+                    row.insert(
+                        "kind".to_owned(),
+                        JsonValue::String(violation.kind.to_owned()),
+                    );
+                    row.insert(
+                        "directory".to_owned(),
+                        JsonValue::String(violation.directory.clone()),
+                    );
+                    row.insert(
+                        "detail".to_owned(),
+                        JsonValue::String(violation.detail.clone()),
+                    );
+                    JsonValue::Object(row)
+                })
+                .collect(),
+        ),
+    );
+    format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+fn directory_counts_json(directories: &BTreeMap<String, DirectoryCounts>) -> JsonValue {
+    let rows = directories
+        .iter()
+        .map(|(directory, counts)| {
+            let mut row = BTreeMap::new();
+            row.insert("files".to_owned(), json_u64(counts.files));
+            row.insert("subtests".to_owned(), json_u64(counts.subtests));
+            row.insert("pass".to_owned(), json_u64(counts.pass));
+            row.insert("fail".to_owned(), json_u64(counts.fail));
+            row.insert("error".to_owned(), json_u64(counts.error));
+            row.insert("unsupported".to_owned(), json_u64(counts.unsupported));
+            (directory.clone(), JsonValue::Object(row))
+        })
+        .collect();
+    JsonValue::Object(rows)
+}
+
 /// Renders the report as deterministic pretty JSON.
 #[must_use]
 pub fn report_json(report: &RunReport) -> String {
@@ -1031,7 +1448,7 @@ pub fn report_json(report: &RunReport) -> String {
     root.insert("schema".to_owned(), json_u64(1));
     root.insert(
         "harness".to_owned(),
-        JsonValue::String("aux-engine/wpt-dom-testharness".to_owned()),
+        JsonValue::String(HARNESS_NAME.to_owned()),
     );
     root.insert("tests".to_owned(), JsonValue::String(report.tests.clone()));
     root.insert(
@@ -1048,6 +1465,10 @@ pub fn report_json(report: &RunReport) -> String {
     root.insert(
         "files".to_owned(),
         JsonValue::Array(report.files.iter().map(file_json).collect()),
+    );
+    root.insert(
+        "directories".to_owned(),
+        directory_counts_json(&report.directories),
     );
     root.insert(
         "missing_apis".to_owned(),
@@ -1393,20 +1814,22 @@ test(function () { assert_true(true); }, "upper case tag");
 
     #[test]
     fn report_json_is_deterministic_and_complete() {
+        let files = vec![FileResult {
+            path: "a.html".to_owned(),
+            executed_scripts: 1,
+            skipped_external: vec!["/resources/testharness.js".to_owned()],
+            notes: vec!["no-inline-scripts".to_owned()],
+            subtests: vec![
+                subtest("passes", SubtestStatus::Pass, ""),
+                subtest("fails", SubtestStatus::Fail, "assert_equals"),
+            ],
+        }];
         let report = RunReport {
             tests: "corpus".to_owned(),
             filter: Some("nodes".to_owned()),
             limit: Some(2),
-            files: vec![FileResult {
-                path: "a.html".to_owned(),
-                executed_scripts: 1,
-                skipped_external: vec!["/resources/testharness.js".to_owned()],
-                notes: vec!["no-inline-scripts".to_owned()],
-                subtests: vec![
-                    subtest("passes", SubtestStatus::Pass, ""),
-                    subtest("fails", SubtestStatus::Fail, "assert_equals"),
-                ],
-            }],
+            directories: directory_counts(&files),
+            files,
             missing_apis: vec![MissingApi {
                 name: "Text".to_owned(),
                 occurrences: 1,
@@ -1439,11 +1862,25 @@ test(function () { assert_true(true); }, "upper case tag");
             "\"skipped_by_extension\": 3",
             "\"path\": \"a.html\"",
             "\"counts\"",
+            "\"directories\"",
             "\"missing_apis\"",
             "\"Text\"",
         ] {
             assert!(first.contains(needle), "missing {needle} in\n{first}");
         }
+        // The directory projection mirrors the file rows.
+        assert!(first.contains("\".\": {"), "root directory counts");
+        assert_eq!(
+            report.directories.get("."),
+            Some(&DirectoryCounts {
+                files: 1,
+                subtests: 2,
+                pass: 1,
+                fail: 1,
+                error: 0,
+                unsupported: 0,
+            })
+        );
     }
 
     /// Runs `source` through the same prelude, pump, and finish path as a real
@@ -1860,6 +2297,224 @@ promise_test(function () {
         )?;
         let row = single_row(&rows);
         assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
+    }
+
+
+    fn file(path: &str, statuses: &[SubtestStatus]) -> FileResult {
+        FileResult {
+            path: path.to_owned(),
+            executed_scripts: 1,
+            skipped_external: Vec::new(),
+            notes: Vec::new(),
+            subtests: statuses
+                .iter()
+                .enumerate()
+                .map(|(index, status)| subtest(&format!("case {index}"), *status, ""))
+                .collect(),
+        }
+    }
+
+    fn counts(
+        files: usize,
+        subtests: usize,
+        pass: usize,
+        fail: usize,
+        error: usize,
+        unsupported: usize,
+    ) -> DirectoryCounts {
+        DirectoryCounts {
+            files,
+            subtests,
+            pass,
+            fail,
+            error,
+            unsupported,
+        }
+    }
+
+    #[test]
+    fn directory_counts_group_files_by_parent_directory() {
+        let files = vec![
+            file(
+                "dom/nodes/attributes.html",
+                &[
+                    SubtestStatus::Pass,
+                    SubtestStatus::Pass,
+                    SubtestStatus::Fail,
+                ],
+            ),
+            file("dom/nodes/fragments.any.js", &[SubtestStatus::Unsupported]),
+            file("dom/events/click.html", &[SubtestStatus::Error]),
+            file("root.html", &[SubtestStatus::Pass]),
+            file("no-subtests.html", &[]),
+        ];
+        let directories = directory_counts(&files);
+        assert_eq!(
+            directories.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                ".".to_owned(),
+                "dom/events".to_owned(),
+                "dom/nodes".to_owned()
+            ]
+        );
+        assert_eq!(directories["."], counts(2, 1, 1, 0, 0, 0));
+        assert_eq!(directories["dom/events"], counts(1, 1, 0, 0, 1, 0));
+        assert_eq!(directories["dom/nodes"], counts(2, 4, 2, 1, 0, 1));
+        for value in directories.values() {
+            assert!(value.is_consistent(), "inconsistent counts: {value:?}");
+        }
+        // A file with no subtests still counts toward its directory's file row.
+        assert_eq!(directories["."].files, 2);
+    }
+
+    const BASELINE: &str = r#"{
+  "schema": 1,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "directories": {
+    ".": {"files": 1, "subtests": 3, "pass": 2, "fail": 1, "error": 0, "unsupported": 0},
+    "dom/nodes": {"files": 2, "subtests": 5, "pass": 3, "fail": 1, "error": 0, "unsupported": 1}
+  }
+}"#;
+
+    #[test]
+    fn baseline_json_round_trips_and_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
+        let directories = BTreeMap::from([
+            (".".to_owned(), counts(1, 3, 2, 1, 0, 0)),
+            ("dom/nodes".to_owned(), counts(2, 5, 3, 1, 0, 1)),
+        ]);
+        let first = baseline_json(&directories);
+        assert_eq!(first, baseline_json(&directories));
+        assert!(first.ends_with("}\n"));
+        assert!(first.contains("\"schema\": 1"));
+        assert!(first.contains("\"harness\": \"aux-engine/wpt-dom-testharness\""));
+        let parsed = parse_baseline(&first)?;
+        assert_eq!(parsed.directories, directories);
+        assert_eq!(parsed.directories["dom/nodes"].unsupported, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_baselines() {
+        for document in [
+            "not json",
+            "[]",
+            r#"{"schema": 2, "harness": "aux-engine/wpt-dom-testharness", "directories": {}}"#,
+            r#"{"schema": "1", "directories": {}}"#,
+            r#"{"schema": 1, "directories": {}}"#,
+            r#"{"schema": 1, "harness": "other", "directories": {}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness"}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": [], "extra": 1}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {"": {"files": 1, "subtests": 0, "pass": 0, "fail": 0, "error": 0, "unsupported": 0}}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {".": {"files": 1, "subtests": 0, "pass": 0, "fail": 0, "error": 0}}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {".": {"files": 1, "subtests": 0, "pass": 0, "fail": 0, "error": 0, "unsupported": 0, "notes": 0}}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {".": {"files": 1, "subtests": 0, "pass": 0, "fail": 0, "error": 0, "unsupported": 0.5}}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {".": {"files": 1, "subtests": 2, "pass": 1, "fail": 0, "error": 0, "unsupported": 0}}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {".": {"files": -1, "subtests": 0, "pass": 0, "fail": 0, "error": 0, "unsupported": 0}}}"#,
+            r#"{"schema": 1, "harness": "aux-engine/wpt-dom-testharness", "directories": {".": 7}}"#,
+        ] {
+            let error = parse_baseline(document).err();
+            assert!(
+                matches!(error, Some(WptDomError::Baseline(_))),
+                "expected a baseline error for {document}, got {error:?}"
+            );
+        }
+        let parsed = parse_baseline(BASELINE);
+        assert!(parsed.is_ok(), "the reference baseline must parse");
+    }
+
+    #[test]
+    fn ratchet_is_clean_for_equal_or_improved_counts() -> Result<(), Box<dyn std::error::Error>> {
+        let baseline = parse_baseline(BASELINE)?;
+        let current = BTreeMap::from([
+            // Equal.
+            (".".to_owned(), counts(1, 3, 2, 1, 0, 0)),
+            // A failure became a pass; the denominator held.
+            ("dom/nodes".to_owned(), counts(2, 5, 4, 0, 0, 1)),
+            // A brand new directory is an improvement, never a regression.
+            ("dom/events".to_owned(), counts(1, 2, 2, 0, 0, 0)),
+        ]);
+        let outcome = compare_ratchet(&baseline, &current);
+        assert!(outcome.is_clean(), "{outcome:?}");
+        assert_eq!(outcome.regressions, []);
+        assert_eq!(outcome.violations, []);
+        assert_eq!(outcome.baseline, baseline);
+        assert_eq!(outcome.current, current);
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_blocks_pass_drops_missing_directories_and_shrunken_denominators()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let baseline = parse_baseline(BASELINE)?;
+        let current = BTreeMap::from([("dom/nodes".to_owned(), counts(1, 4, 2, 1, 0, 1))]);
+        let outcome = compare_ratchet(&baseline, &current);
+        assert!(!outcome.is_clean());
+        assert_eq!(
+            outcome.regressions,
+            vec![
+                DirectoryRegression {
+                    directory: ".".to_owned(),
+                    baseline_pass: 2,
+                    current_pass: 0,
+                },
+                DirectoryRegression {
+                    directory: "dom/nodes".to_owned(),
+                    baseline_pass: 3,
+                    current_pass: 2,
+                },
+            ]
+        );
+        assert_eq!(
+            outcome
+                .violations
+                .iter()
+                .map(|violation| (violation.kind, violation.directory.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("denominator-shrink", "dom/nodes"),
+                ("file-count-shrink", "dom/nodes"),
+                ("missing-directory", "."),
+            ]
+        );
+        assert_eq!(outcome.violations[0].detail, "subtests shrank from 5 to 4");
+        assert_eq!(outcome.violations[1].detail, "files shrank from 2 to 1");
+        assert_eq!(
+            outcome.violations[2].detail,
+            "baseline directory with 1 files and 3 subtests is absent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_json_reports_blocking_rows_deterministically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let baseline = parse_baseline(BASELINE)?;
+        let current = BTreeMap::from([("dom/nodes".to_owned(), counts(2, 5, 2, 2, 0, 1))]);
+        let outcome = compare_ratchet(&baseline, &current);
+        let json = ratchet_json(&outcome);
+        assert_eq!(json, ratchet_json(&outcome));
+        assert!(json.ends_with("}\n"));
+        for needle in [
+            "\"schema\": 1",
+            "\"clean\": false",
+            "\"baseline\"",
+            "\"current\"",
+            "\"regressions\"",
+            "\"directory\": \"dom/nodes\"",
+            "\"baseline_pass\": 3",
+            "\"current_pass\": 2",
+            "\"kind\": \"missing-directory\"",
+            "\"detail\": \"baseline directory with 1 files and 3 subtests is absent\"",
+        ] {
+            assert!(json.contains(needle), "missing {needle} in\n{json}");
+        }
+
+        let clean = compare_ratchet(&baseline, &baseline.directories);
+        let clean_json = ratchet_json(&clean);
+        assert!(clean_json.contains("\"clean\": true"));
+        assert!(clean_json.contains("\"regressions\": []"));
+        assert!(clean_json.contains("\"violations\": []"));
         Ok(())
     }
 }

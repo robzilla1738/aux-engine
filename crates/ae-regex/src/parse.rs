@@ -22,11 +22,16 @@ struct Parser {
     total_groups: u16,
     /// Next capturing-group index to assign.
     next_group: u16,
-    /// Canonical names for every named capture in the pattern, including captures
-    /// after a forward named backreference.
-    name_indices: HashMap<String, u16>,
+    /// Capture indices for every named group in the pattern, in capture order.
+    /// A name may occur more than once (disjoint alternatives), so a forward
+    /// named backreference resolves to a candidate list.
+    name_indices: HashMap<String, Vec<u16>>,
     /// Metadata in capture-opening order.
     named_groups: Vec<NamedCapture>,
+    /// Candidate capture indices behind each `\k<name>` slot.
+    named_refs: Vec<Vec<u16>>,
+    /// Intern table so repeated `\k<name>` references share a slot.
+    named_ref_slots: HashMap<String, u16>,
     /// Name sets of the alternatives currently open, innermost last. A name
     /// may repeat across alternatives of one disjunction and must be unique
     /// inside a single alternative (ECMA-262 duplicate named groups).
@@ -47,6 +52,8 @@ impl Parser {
             next_group: 0,
             name_indices: prescan.names,
             named_groups: Vec::new(),
+            named_refs: Vec::new(),
+            named_ref_slots: HashMap::new(),
             alt_names: vec![HashSet::new()],
             next_id: 1,
             has_backref: false,
@@ -99,6 +106,7 @@ impl Parser {
             groups: self.total_groups,
             has_backref: self.has_backref,
             named_groups: self.named_groups,
+            named_refs: self.named_refs,
         })
     }
 
@@ -1253,14 +1261,23 @@ impl Parser {
         let scanned = scan_group_name(&self.units, open)
             .map_err(|error| self.err_at(error.index, error.message))?;
         self.i = scanned.end;
-        let Some(index) = self.name_indices.get(&scanned.name).copied() else {
+        let Some(indices) = self.name_indices.get(&scanned.name).cloned() else {
             return Err(self.err_at(
                 open,
                 format!("unknown capture group name '{}'", scanned.name),
             ));
         };
+        let slot = if let Some(slot) = self.named_ref_slots.get(&scanned.name) {
+            *slot
+        } else {
+            let slot = u16::try_from(self.named_refs.len())
+                .map_err(|_| self.err("too many named backreferences"))?;
+            self.named_refs.push(indices);
+            self.named_ref_slots.insert(scanned.name, slot);
+            slot
+        };
         self.has_backref = true;
-        Ok(self.node(Kind::BackRef(index)))
+        Ok(self.node(Kind::NamedBackRef(slot)))
     }
 
     fn backref_or_octal(&mut self) -> Result<Node, RegexError> {
@@ -1764,7 +1781,8 @@ pub(crate) fn parse(pattern: &str, flags: Flags) -> Result<Parsed, RegexError> {
 /// set (ECMA-262 §22.2.1.1).
 struct GroupPrescan {
     groups: u16,
-    names: HashMap<String, u16>,
+    /// Every capture index per name, in capture-opening order.
+    names: HashMap<String, Vec<u16>>,
 }
 
 /// Scans capture openings without interpreting their bodies. This is lexical
@@ -1773,7 +1791,7 @@ struct GroupPrescan {
 fn prescan_groups(units: &[u32]) -> GroupPrescan {
     let mut i = 0;
     let mut groups = 0u16;
-    let mut names = HashMap::new();
+    let mut names: HashMap<String, Vec<u16>> = HashMap::new();
     let mut in_class = false;
     while i < units.len() {
         let cp = units[i];
@@ -1819,7 +1837,7 @@ fn prescan_groups(units: &[u32]) -> GroupPrescan {
             if let Some(open) = name_open
                 && let Ok(scanned) = scan_group_name(units, open)
             {
-                names.entry(scanned.name).or_insert(groups);
+                names.entry(scanned.name).or_default().push(groups);
             }
         }
         i = i.saturating_add(1);

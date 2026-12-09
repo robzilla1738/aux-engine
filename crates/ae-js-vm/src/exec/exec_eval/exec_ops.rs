@@ -9718,9 +9718,12 @@ impl<'gc> Interp<'gc> {
         } else {
             let groups_obj = self.new_object()?;
             self.set_prototype(groups_obj, Val::null(), true)?;
-            for (index, name) in &found.names {
-                let slot = usize::from(index.saturating_sub(1));
-                let value = match found.groups.get(slot).and_then(|g| g.as_ref()) {
+            for name in named_group_order(&found.names) {
+                let value = match resolved_named_capture(&found.names, name, |index| {
+                    capture_text(&found.groups, index).is_some()
+                })
+                .and_then(|index| capture_text(&found.groups, index))
+                {
                     Some(text) => self.new_string(text)?,
                     None => Val::undef(),
                 };
@@ -9751,13 +9754,16 @@ impl<'gc> Interp<'gc> {
             } else {
                 let groups_obj = self.new_object()?;
                 self.set_prototype(groups_obj, Val::null(), true)?;
-                for (index, name) in &found.names {
-                    let capture = usize::from(*index);
-                    let value = match found.spans.get(capture).and_then(|span| span.as_ref()) {
+                for name in named_group_order(&found.names) {
+                    let value = match resolved_named_capture(&found.names, name, |index| {
+                        capture_span(&found.spans, index).is_some()
+                    })
+                    .and_then(|index| capture_span(&found.spans, index))
+                    {
                         Some((start, end)) => {
                             let pair = self.new_array()?;
-                            let s32 = u32::try_from(*start).unwrap_or(u32::MAX);
-                            let e32 = u32::try_from(*end).unwrap_or(u32::MAX);
+                            let s32 = u32::try_from(start).unwrap_or(u32::MAX);
+                            let e32 = u32::try_from(end).unwrap_or(u32::MAX);
                             self.create_data_index(pair, 0, Val::number(f64::from(s32)))?;
                             self.create_data_index(pair, 1, Val::number(f64::from(e32)))?;
                             pair
@@ -13564,6 +13570,47 @@ fn is_ecma_whitespace(cp: u32) -> bool {
             | 0x3000
             | 0xFEFF
     ) || (0x2000..=0x200A).contains(&cp)
+}
+
+/// Distinct capture names in first-occurrence (RegExp source) order. This is
+/// the property order of the result's `groups` object even when a name is
+/// shared by duplicate groups (ECMA-262 §22.2.7.1 step 33-35).
+fn named_group_order(names: &[(u16, String)]) -> Vec<&str> {
+    let mut order: Vec<&str> = Vec::new();
+    for (_, name) in names {
+        if !order.contains(&name.as_str()) {
+            order.push(name);
+        }
+    }
+    order
+}
+
+/// Resolves a capture name to the capture that participates in the match.
+///
+/// Duplicate names are legal in disjoint alternatives (ECMA-262 §22.2.1.1
+/// Note 2), so a name maps to the last participating capture in capture order;
+/// `None` when no capture with that name matched.
+fn resolved_named_capture(
+    names: &[(u16, String)],
+    name: &str,
+    participated: impl Fn(u16) -> bool,
+) -> Option<u16> {
+    names
+        .iter()
+        .rev()
+        .find(|(index, candidate)| candidate == name && participated(*index))
+        .map(|(index, _)| *index)
+}
+
+/// Capture text for a 1-based group index.
+fn capture_text(groups: &[Option<String>], index: u16) -> Option<&String> {
+    let slot = usize::from(index).checked_sub(1)?;
+    groups.get(slot).and_then(Option::as_ref)
+}
+
+/// Capture span for a group index, where slot 0 is the full match.
+fn capture_span(spans: &[Option<(usize, usize)>], index: u16) -> Option<(usize, usize)> {
+    spans.get(usize::from(index)).copied().flatten()
 }
 
 fn to_rematch(item: &ae_regex::Match, compiled: &RegExp) -> ReMatch {

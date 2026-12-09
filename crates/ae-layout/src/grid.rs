@@ -20,6 +20,7 @@
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
+use crate::flex::{self, BaselineGroup};
 use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
@@ -677,6 +678,14 @@ enum ItemAlign {
     Start,
     Center,
     End,
+    FirstBaseline,
+    LastBaseline,
+}
+
+impl ItemAlign {
+    fn is_baseline(self) -> bool {
+        matches!(self, Self::FirstBaseline | Self::LastBaseline)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1858,6 +1867,7 @@ fn subgrid_row_blocks(
             start: item.row + row,
             end: item.row + row_end,
             outer: outer.max(0.0),
+            baseline: None,
         });
     }
     Ok(blocks)
@@ -2389,6 +2399,17 @@ struct BlockSpan {
     start: usize,
     end: usize,
     outer: f64,
+    /// Baseline participation of a single-row item (CSS Box Alignment 3 §9.2).
+    baseline: Option<RowBaseline>,
+}
+
+/// One grid item's baseline preference and offset from its block-start margin edge.
+#[derive(Clone, Copy)]
+struct RowBaseline {
+    /// The item participates in last-baseline alignment instead of first.
+    last: bool,
+    /// Distance from the block-start margin edge to the chosen baseline.
+    offset: f64,
 }
 
 fn measure(
@@ -2413,13 +2434,98 @@ fn measure(
         // Spec: CSS Grid 1 §10.2. Auto margins are zero while track sizes
         // are calculated; definite margins still contribute.
         let outer = laid.fragment.rect.height + margins.top.fixed + margins.bottom.fixed;
+        let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
+        let baseline = row_baseline(item, align_h, &laid.fragment, &margins);
         blocks.push(BlockSpan {
             start: item.row,
             end: item.row_end,
             outer,
+            baseline,
         });
     }
+    apply_row_baselines(&mut blocks);
     Ok(Measured { blocks })
+}
+
+/// Resolves one grid item's block-axis baseline metric.
+///
+/// Spec: CSS Box Alignment 3 §9.1 and §9.2. A block container with no line box
+/// synthesizes its baseline from the line-under border edge; only items that
+/// occupy a single row join that row's baseline-sharing group.
+fn row_baseline(
+    item: &Placed<'_>,
+    align: ItemAlign,
+    fragment: &Fragment,
+    margins: &GridMargins,
+) -> Option<RowBaseline> {
+    if !align.is_baseline() || item.row_end != item.row + 1 {
+        return None;
+    }
+    // A subgrid's own size comes from its adopted tracks; it has no single
+    // border-box baseline to contribute here.
+    if establishes_subgrid(item.element.style, "grid-template-rows") {
+        return None;
+    }
+    let top = fragment.rect.y;
+    let (first, last) = flex::first_last_baseline(fragment).map_or(
+        (fragment.rect.height, fragment.rect.height),
+        |(first, last)| (first - top, last - top),
+    );
+    let last_align = align == ItemAlign::LastBaseline;
+    let inside = if last_align { last } else { first };
+    Some(RowBaseline {
+        last: last_align,
+        offset: margins.top.fixed + inside,
+    })
+}
+
+/// Grows baseline-aligned items to their row's baseline-group extent.
+///
+/// Spec: CSS Box Alignment 3 §9.3 and CSS Grid 1 §11.5. Baseline alignment can
+/// make a row taller than the items' own outer sizes ("baseline shim"), so the
+/// group's extent replaces each member's extent while its rows are sized.
+fn apply_row_baselines(blocks: &mut [BlockSpan]) {
+    let rows = blocks.iter().map(|span| span.end).max().unwrap_or(0);
+    let mut first = vec![None::<BaselineGroup>; rows];
+    let mut last = vec![None::<BaselineGroup>; rows];
+    for span in blocks.iter() {
+        let Some(baseline) = span.baseline else {
+            continue;
+        };
+        let slot = if baseline.last { &mut last } else { &mut first };
+        if let Some(row) = slot.get_mut(span.start) {
+            let group = row.get_or_insert(BaselineGroup::default());
+            group.add(baseline.offset, span.outer - baseline.offset);
+        }
+    }
+    for span in blocks.iter_mut() {
+        let Some(baseline) = span.baseline else {
+            continue;
+        };
+        let group = if baseline.last {
+            last.get(span.start).copied().flatten()
+        } else {
+            first.get(span.start).copied().flatten()
+        };
+        if let Some(group) = group {
+            span.outer = span.outer.max(group.span());
+        }
+    }
+}
+
+/// A laid-out grid item that still needs its area offset.
+struct PendingItem {
+    index: usize,
+    row: usize,
+    laid: crate::block::LaidBox,
+    area_x: f64,
+    area_y: f64,
+    area_w: f64,
+    area_h: f64,
+    align_w: ItemAlign,
+    align_h: ItemAlign,
+    margins: GridMargins,
+    baseline: Option<RowBaseline>,
 }
 
 fn put_items(
@@ -2436,60 +2542,26 @@ fn put_items(
         ctx.env.style.border.left + ctx.env.metrics.padding.left
     };
     let origin_y = if ctx.row_sub.lock { 0.0 } else { origin_y };
+    let mut pending = Vec::with_capacity(items.len());
     for item in items {
-        let used = resolve(item.element.style, &ctx.inherited)?;
-        let span_w = span_size(
-            tracks.columns,
-            item.col,
-            item.col_end,
-            ctx.col_gap,
-            tracks.col_collapsed,
-        );
-        let (lead_x, tail_x) = axis_insets(
-            &ctx.column_sub,
-            item.col,
-            item.col_end,
-            tracks.columns.len(),
-        );
-        let area_w = (span_w - lead_x - tail_x).max(0.0);
-        let margins = item_margins(&used, area_w);
-        let span_h = span_size(
-            tracks.rows,
-            item.row,
-            item.row_end,
-            ctx.row_gap,
-            tracks.row_collapsed,
-        );
-        let (lead_y, tail_y) = axis_insets(&ctx.row_sub, item.row, item.row_end, tracks.rows.len());
-        let area_h = (span_h - lead_y - tail_y).max(0.0);
-        let align_w = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
-        let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
-        let width = force_width(item.element, &used, area_w, align_w, ctx, &margins)?;
-        let height = force_height(item.element, &used, area_h, align_h, &margins, area_w);
-        let adopted = adopted_grid(item, ctx, tracks);
-        let mut laid = layout_item(item, ctx, width, height, area_w, adopted)?;
-        let area_x = origin_x
-            + track_offset(tracks.columns, item.col, ctx.col_gap, tracks.col_collapsed)
-            + lead_x;
-        let area_y = origin_y
-            + track_offset(tracks.rows, item.row, ctx.row_gap, tracks.row_collapsed)
-            + lead_y;
-        let x = area_x
+        pending.push(prepare_item(item, ctx, tracks, origin_x, origin_y)?);
+    }
+    // Spec: CSS Grid 1 §10.4 and CSS Box Alignment 3 §9.3. Items that share a
+    // row and a baseline preference form a group; a first-baseline group sits
+    // at the row's block-start edge and a last-baseline group at its block-end.
+    let first = row_baseline_groups(&pending, false);
+    let last = row_baseline_groups(&pending, true);
+    for item in pending {
+        let x = item.area_x
             + axis_border_offset(
-                area_w,
-                laid.fragment.rect.width,
-                margins.left,
-                margins.right,
-                align_w,
+                item.area_w,
+                item.laid.fragment.rect.width,
+                item.margins.left,
+                item.margins.right,
+                item.align_w,
             );
-        let y = area_y
-            + axis_border_offset(
-                area_h,
-                laid.fragment.rect.height,
-                margins.top,
-                margins.bottom,
-                align_h,
-            );
+        let y = item.area_y + block_offset(&item, &first, &last);
+        let mut laid = item.laid;
         shift_fragment(&mut laid.fragment, x, y);
         for container in &mut laid.containers {
             container.path.insert(0, item.index);
@@ -2498,6 +2570,131 @@ fn put_items(
         fragments.push(laid.fragment);
     }
     Ok(())
+}
+
+/// Lays out one grid item and records where its grid area starts.
+///
+/// Spec: CSS Grid 1 §6.2 and §6.4. The grid area is the item's containing
+/// block, so its percentage margins and padding resolve against the area's
+/// inline size.
+fn prepare_item(
+    item: &Placed<'_>,
+    ctx: &GridCtx<'_>,
+    tracks: &Tracks<'_>,
+    origin_x: f64,
+    origin_y: f64,
+) -> Result<PendingItem, LayoutError> {
+    let used = resolve(item.element.style, &ctx.inherited)?;
+    let span_w = span_size(
+        tracks.columns,
+        item.col,
+        item.col_end,
+        ctx.col_gap,
+        tracks.col_collapsed,
+    );
+    let (lead_x, tail_x) = axis_insets(
+        &ctx.column_sub,
+        item.col,
+        item.col_end,
+        tracks.columns.len(),
+    );
+    let area_w = (span_w - lead_x - tail_x).max(0.0);
+    let margins = item_margins(&used, area_w);
+    let span_h = span_size(
+        tracks.rows,
+        item.row,
+        item.row_end,
+        ctx.row_gap,
+        tracks.row_collapsed,
+    );
+    let (lead_y, tail_y) = axis_insets(&ctx.row_sub, item.row, item.row_end, tracks.rows.len());
+    let area_h = (span_h - lead_y - tail_y).max(0.0);
+    let align_w = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
+    let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
+    let width = force_width(item.element, &used, area_w, align_w, ctx, &margins)?;
+    let height = force_height(item.element, &used, area_h, align_h, &margins, area_w);
+    let adopted = adopted_grid(item, ctx, tracks);
+    let laid = layout_item(item, ctx, width, height, area_w, adopted)?;
+    let area_x = origin_x
+        + track_offset(tracks.columns, item.col, ctx.col_gap, tracks.col_collapsed)
+        + lead_x;
+    let area_y =
+        origin_y + track_offset(tracks.rows, item.row, ctx.row_gap, tracks.row_collapsed) + lead_y;
+    let baseline = row_baseline(item, align_h, &laid.fragment, &margins);
+    Ok(PendingItem {
+        index: item.index,
+        row: item.row,
+        laid,
+        area_x,
+        area_y,
+        area_w,
+        area_h,
+        align_w,
+        align_h,
+        margins,
+        baseline,
+    })
+}
+
+/// Block-axis offset of an item's border box inside its grid area.
+///
+/// Spec: CSS Box Alignment 3 §9.3. A baseline-aligned item is shifted so its
+/// chosen baseline sits on its row's baseline; otherwise the item self-aligns.
+fn block_offset(
+    item: &PendingItem,
+    first: &[Option<BaselineGroup>],
+    last: &[Option<BaselineGroup>],
+) -> f64 {
+    let height = item.laid.fragment.rect.height;
+    let Some(baseline) = item.baseline else {
+        return axis_border_offset(
+            item.area_h,
+            height,
+            item.margins.top,
+            item.margins.bottom,
+            item.align_h,
+        );
+    };
+    let groups = if baseline.last { last } else { first };
+    let Some(group) = groups.get(item.row).copied().flatten() else {
+        return axis_border_offset(
+            item.area_h,
+            height,
+            item.margins.top,
+            item.margins.bottom,
+            item.align_h,
+        );
+    };
+    let edge = if baseline.last {
+        item.area_h - group.end
+    } else {
+        group.start
+    };
+    edge - baseline.offset + item.margins.top.fixed
+}
+
+/// Extents of each row's baseline-sharing group for one preference.
+///
+/// Spec: CSS Box Alignment 3 §9.3. The group's extent is the largest baseline
+/// offset plus the largest descent below the baseline among its members.
+fn row_baseline_groups(pending: &[PendingItem], last: bool) -> Vec<Option<BaselineGroup>> {
+    let rows = pending.iter().map(|item| item.row + 1).max().unwrap_or(0);
+    let mut groups = vec![None::<BaselineGroup>; rows];
+    for item in pending {
+        let Some(baseline) = item.baseline else {
+            continue;
+        };
+        if baseline.last != last {
+            continue;
+        }
+        if let Some(slot) = groups.get_mut(item.row) {
+            let outer =
+                item.laid.fragment.rect.height + item.margins.top.fixed + item.margins.bottom.fixed;
+            slot.get_or_insert(BaselineGroup::default())
+                .add(baseline.offset, outer - baseline.offset);
+        }
+    }
+    groups
 }
 
 /// Lays out an item with the grid area as its percentage inline-size basis.
@@ -2696,8 +2893,13 @@ fn axis_border_offset(
     if free > flow::EPS && auto_count != 0 {
         return start.with_auto_share(free / unit_px(auto_count));
     }
+    // Spec: CSS Box Alignment 3 §9.3. Baseline alignment is resolved by the
+    // caller; anywhere else the group's fallback is start.
     let alignment_offset = match align {
-        ItemAlign::Stretch | ItemAlign::Start => 0.0,
+        ItemAlign::Stretch
+        | ItemAlign::Start
+        | ItemAlign::FirstBaseline
+        | ItemAlign::LastBaseline => 0.0,
         ItemAlign::Center => free / 2.0,
         ItemAlign::End => free,
     };
@@ -2721,15 +2923,25 @@ fn edge_sum(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
 }
 
 fn axis_alignment(style: &ComputedStyle, name: &str) -> Result<ItemAlign, LayoutError> {
-    item_align_keyword(name, &used::keyword_of(style, name, "normal")?)
+    let keyword = flex::align_value(style, name)?;
+    // Spec: CSS Box Alignment 3 §9.2. Only the block axis (align-*) forms
+    // baseline groups; inline-axis baseline alignment is not implemented.
+    item_align_keyword(name, &keyword, name == "align-items")
 }
 
-fn item_align_keyword(name: &str, keyword: &str) -> Result<ItemAlign, LayoutError> {
+fn item_align_keyword(
+    name: &str,
+    keyword: &str,
+    block_axis: bool,
+) -> Result<ItemAlign, LayoutError> {
     match keyword {
         "normal" | "stretch" => Ok(ItemAlign::Stretch),
         "start" | "flex-start" | "self-start" | "left" => Ok(ItemAlign::Start),
         "center" => Ok(ItemAlign::Center),
         "end" | "flex-end" | "self-end" | "right" => Ok(ItemAlign::End),
+        // Spec: CSS Box Alignment 3 §4.2. `baseline` computes to `first baseline`.
+        "baseline" | "first baseline" if block_axis => Ok(ItemAlign::FirstBaseline),
+        "last baseline" if block_axis => Ok(ItemAlign::LastBaseline),
         other => Err(LayoutError::unsupported(name, other)),
     }
 }
@@ -2752,14 +2964,14 @@ fn self_alignment(
     container: ItemAlign,
 ) -> Result<ItemAlign, LayoutError> {
     let keyword = match style.get(name) {
-        None => "auto",
-        Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
-        Some(other) => return Err(LayoutError::unsupported(name, &other.serialize())),
+        None => "auto".to_owned(),
+        Some(PropertyValue::Keyword(keyword)) => keyword.clone(),
+        Some(_) => flex::align_value(style, name)?,
     };
     if keyword == "auto" {
         return Ok(container);
     }
-    item_align_keyword(name, keyword)
+    item_align_keyword(name, &keyword, name == "align-self")
 }
 
 #[derive(Clone)]

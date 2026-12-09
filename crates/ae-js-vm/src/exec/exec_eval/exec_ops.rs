@@ -13550,9 +13550,7 @@ fn string_length(text: &str) -> f64 {
 
 fn index_char(text: &str, key: &PKey) -> Option<u16> {
     let PKey::Index(index) = key else { return None };
-    utf16_units(text)
-        .get(value::u32_as_usize(*index))
-        .copied()
+    utf16_units(text).get(value::u32_as_usize(*index)).copied()
 }
 
 fn is_length(key: &PKey) -> bool {

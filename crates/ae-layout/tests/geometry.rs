@@ -1242,6 +1242,176 @@ fn fragmentainer_splits_a_nested_block_and_resumes() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn fragmentainer_continuation_drops_the_top_margin() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let lead_style = styles(&[("display", "block"), ("height", "40px")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §5.2 and §5.4. A break slices the box: the
+    // continuation starts without the margin that was already used above the
+    // first fragment.
+    let text_style = styles(&[
+        ("display", "block"),
+        ("line-height", "20px"),
+        ("margin-top", "10px"),
+        ("orphans", "1"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&lead_style, Vec::new())),
+            Node::Element(three_line_block(&text_style, &atomic)),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(70.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 70.0)?;
+    let block = first
+        .fragment_tree
+        .root
+        .children
+        .last()
+        .ok_or("missing block")?;
+    near("first block y", block.rect.y, 50.0)?;
+    if first.break_token.is_none() {
+        return Err("expected a break".to_owned());
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    near("second height", second.fragment_tree.root.rect.height, 40.0)?;
+    let block = second
+        .fragment_tree
+        .root
+        .children
+        .first()
+        .ok_or("missing resumed block")?;
+    near("second block y", block.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_orphans_keep_a_short_block_together() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let pre_style = styles(&[("display", "block"), ("height", "30px")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §3.3. The block has only three lines, so it keeps
+    // them all together and waits for the next fragmentainer.
+    let text_style = styles(&[
+        ("display", "block"),
+        ("line-height", "20px"),
+        ("orphans", "5"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&pre_style, Vec::new())),
+            Node::Element(three_line_block(&text_style, &atomic)),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(50.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 30.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    near("second height", second.fragment_tree.root.rect.height, 40.0)?;
+    if second.break_token.is_none() {
+        return Err("expected a continued break".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_orphans_yield_to_a_short_fragmentainer() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §4.4. When no break point satisfies `orphans`, the
+    // rule is dropped so each fragmentainer still takes content.
+    let text_style = styles(&[
+        ("display", "block"),
+        ("line-height", "20px"),
+        ("orphans", "5"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(three_line_block(&text_style, &atomic))],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(20.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 20.0)?;
+    let block = first
+        .fragment_tree
+        .root
+        .children
+        .first()
+        .ok_or("missing block")?;
+    if block.line_count() != 1 {
+        return Err(format!("{} first lines", block.line_count()));
+    }
+    if first.break_token.is_none() {
+        return Err("expected a break".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_break_inside_avoid_still_splits_a_tall_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §4.4. `avoid` is only a preference: a box at the
+    // start of the fragmentainer still fills it instead of looping forever.
+    let text_style = styles(&[
+        ("display", "block"),
+        ("line-height", "20px"),
+        ("break-inside", "avoid"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(three_line_block(&text_style, &atomic))],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(20.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 20.0)?;
+    if first.break_token.is_none() {
+        return Err("expected a break".to_owned());
+    }
+    Ok(())
+}
+
 fn find_box(fragment: &Fragment, width: f64, height: f64) -> Result<&Fragment, String> {
     let mut all = Vec::new();
     collect(fragment, &mut all);
@@ -1250,6 +1420,290 @@ fn find_box(fragment: &Fragment, width: f64, height: f64) -> Result<&Fragment, S
             (item.rect.width - width).abs() <= 0.01 && (item.rect.height - height).abs() <= 0.01
         })
         .ok_or_else(|| format!("missing box {width}x{height}"))
+}
+
+/// A block container with six 40px atomic inlines in a 100px line: three 20px lines.
+fn three_line_block<'a>(style: &'a ComputedStyle, atomic: &'a ComputedStyle) -> ElementNode<'a> {
+    element(
+        style,
+        (0..6)
+            .map(|_| Node::Element(element(atomic, Vec::new())))
+            .collect(),
+    )
+}
+
+fn line_ys(fragment: &Fragment) -> Vec<f64> {
+    let mut out = Vec::new();
+    for child in &fragment.children {
+        if matches!(child.kind, FragmentKind::Line) {
+            out.push(child.rect.y);
+        }
+        out.extend(line_ys(child));
+    }
+    out
+}
+
+#[test]
+fn fragmentainer_orphans_move_a_line_block_to_the_next_fragment() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let pre_style = styles(&[("display", "block"), ("height", "30px")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §3.3. Only one of the block's three lines fits in
+    // the 20px left, which is fewer than the initial `orphans: 2`, so the whole
+    // block waits for the next fragmentainer.
+    let text_style = styles(&[("display", "block"), ("line-height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&pre_style, Vec::new())),
+            Node::Element(three_line_block(&text_style, &atomic)),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(50.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 30.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    near("second height", second.fragment_tree.root.rect.height, 40.0)?;
+    match &second.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: Some(inner),
+        }) => match inner.as_ref() {
+            BreakToken::Block {
+                inner: Some(line), ..
+            } => match line.as_ref() {
+                BreakToken::Line { item_index: 4, .. } => {}
+                other => return Err(format!("line token {other:?}")),
+            },
+            other => return Err(format!("inner token {other:?}")),
+        },
+        other => return Err(format!("second token {other:?}")),
+    }
+    let third = layout_with_break(&root, &fonts, &constraint, second.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if third.break_token.is_some() {
+        return Err(format!("third token {:?}", third.break_token));
+    }
+    near("third height", third.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_widows_pull_a_line_into_the_next_fragment() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §3.3. Two lines fit in the fragmentainer, which
+    // would leave a single widowed line, so the break moves one line earlier.
+    let text_style = styles(&[
+        ("display", "block"),
+        ("line-height", "20px"),
+        ("orphans", "1"),
+        ("widows", "2"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(three_line_block(&text_style, &atomic))],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(50.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    let block = first
+        .fragment_tree
+        .root
+        .children
+        .first()
+        .ok_or("missing block")?;
+    if block.line_count() != 1 {
+        return Err(format!("{} first lines", block.line_count()));
+    }
+    near(
+        "first line y",
+        block.line_block_end(1).unwrap_or_default(),
+        20.0,
+    )?;
+    near("first height", first.fragment_tree.root.rect.height, 20.0)?;
+    match &first.break_token {
+        Some(BreakToken::Block {
+            child_index: 0,
+            inner: Some(inner),
+        }) => match inner.as_ref() {
+            BreakToken::Block {
+                inner: Some(line), ..
+            } => match line.as_ref() {
+                BreakToken::Line { item_index: 2, .. } => {}
+                other => return Err(format!("line token {other:?}")),
+            },
+            other => return Err(format!("inner token {other:?}")),
+        },
+        other => return Err(format!("token {other:?}")),
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if second.break_token.is_some() {
+        return Err(format!("second token {:?}", second.break_token));
+    }
+    near("second height", second.fragment_tree.root.rect.height, 40.0)?;
+    let lines = line_ys(&second.fragment_tree.root);
+    if lines.len() != 2 {
+        return Err(format!("second lines {lines:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_break_inside_avoid_moves_the_whole_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let pre_style = styles(&[("display", "block"), ("height", "30px")]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "40px"),
+        ("height", "4px"),
+    ]);
+    // Spec: CSS Fragmentation 3 §4.4. The box fits in a fresh fragmentainer, so
+    // `break-inside: avoid` moves it instead of splitting it after one line.
+    let text_style = styles(&[
+        ("display", "block"),
+        ("line-height", "20px"),
+        ("break-inside", "avoid"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&pre_style, Vec::new())),
+            Node::Element(three_line_block(&text_style, &atomic)),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(50.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 30.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if second.break_token.is_none() {
+        return Err("expected a continued break".to_owned());
+    }
+    near("second height", second.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_forced_break_after_a_nested_last_child_breaks_the_parent() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let section_style = styles(&[("display", "block")]);
+    let box_style = styles(&[("display", "block"), ("height", "20px")]);
+    let page_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("break-after", "page"),
+    ]);
+    // Spec: CSS Fragmentation 3 §3.1. The forced break after the section's last
+    // child also ends the fragmentainer between the section and the next block.
+    let section = element(
+        &section_style,
+        vec![Node::Element(element(&page_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(section),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(200.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 20.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if second.break_token.is_some() {
+        return Err(format!("second token {:?}", second.break_token));
+    }
+    near("second height", second.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn fragmentainer_forced_break_before_a_nested_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let box_style = styles(&[("display", "block"), ("height", "20px")]);
+    let page_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("break-before", "page"),
+    ]);
+    // Spec: CSS Fragmentation 3 §3.1. A forced break on a nested block ends the
+    // current fragmentainer before the outer block around it.
+    let section_style = styles(&[("display", "block")]);
+    let section = element(
+        &section_style,
+        vec![Node::Element(element(&page_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&box_style, Vec::new())),
+            Node::Element(section),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(100.0);
+    constraint.fragmentainer_block_size = Some(200.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 20.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if second.break_token.is_some() {
+        return Err(format!("second token {:?}", second.break_token));
+    }
+    near("second height", second.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
 }
 
 #[test]
@@ -8237,7 +8691,6 @@ fn flex_nested_flex_item_minimum_sums_a_single_line_container() -> Result<(), St
     Ok(())
 }
 
-
 // --- Inline formatting edges ------------------------------------------------
 //
 // Spec: CSS 2.2 §9.10 (bidi reordering of a line), §10.8 (line height and
@@ -8856,7 +9309,6 @@ fn vertical_align_top_aligns_with_the_line_box_top() -> Result<(), String> {
     Ok(())
 }
 
-
 fn span_styles(
     pairs: &[(&str, &str)],
     colspan: Option<&str>,
@@ -9392,7 +9844,6 @@ fn colspan_and_rowspan_compose_in_one_grid() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn grid_auto_flow_dense_backfills_an_earlier_hole() -> Result<(), String> {
     // Spec: CSS Grid 1 §8.5 step 4. The default sparse packing keeps a
@@ -9805,7 +10256,6 @@ fn a_grid_without_a_template_has_one_implicit_column() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn math_limit_arity_is_explicit() -> Result<(), String> {
     let root_style = math_style("block math");
@@ -10178,7 +10628,6 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
     Ok(())
 }
-
 
 // Block margin collapsing edges.
 //

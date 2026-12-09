@@ -134,6 +134,34 @@ impl Fragment {
             scrollport: false,
         }
     }
+
+    /// Line boxes directly inside this fragment, in flow order.
+    ///
+    /// Spec: CSS 2.2 §9.4.2. A block container's own lines are its direct line
+    /// children; lines of a nested block belong to that block.
+    pub fn line_boxes(&self) -> impl Iterator<Item = &Self> {
+        self.children
+            .iter()
+            .filter(|child| matches!(child.kind, FragmentKind::Line))
+    }
+
+    /// Number of line boxes this fragment placed directly.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.line_boxes().count()
+    }
+
+    /// Block end of the `count`-th direct line box, in this fragment's border-box
+    /// space (`y` measured from the border-box top).
+    ///
+    /// Returns `None` when fewer than `count` lines were placed. Fragmentation uses
+    /// this to pull a line back into the next fragmentainer for `widows`.
+    #[must_use]
+    pub fn line_block_end(&self, count: usize) -> Option<f64> {
+        self.line_boxes()
+            .nth(count.checked_sub(1)?)
+            .map(|line| line.rect.y + line.rect.height)
+    }
 }
 
 /// The root fragment of one layout fragment.

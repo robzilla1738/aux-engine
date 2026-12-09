@@ -6,7 +6,9 @@
 //! §9.3.1, §9.6, §9.7 (absolute), §9.5 and §9.5.2 (floats and clearance),
 //! §10.1.4, §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7,
 //! §17.2.1 (anonymous table objects);
-//! CSS Display 3 §2.7 (blockification); CSS Fragmentation 3 §4 (break tokens).
+//! CSS Display 3 §2.7 (blockification); CSS Fragmentation 3 §3.1–§3.3, §4.1,
+//! §4.3–§4.4, and §5.2 (break points, break tokens, `orphans`/`widows`, and
+//! margins at breaks).
 
 use std::collections::BTreeMap;
 
@@ -107,12 +109,26 @@ pub(crate) struct LaidBox {
     pub through: bool,
     pub floats: Vec<Fragment>,
     pub break_token: Option<BreakToken>,
+    /// Line counts when this box's inline content broke.
+    pub line_split: Option<LineSplit>,
     pub containers: Vec<LaidQueryContainer>,
     static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
     /// Border box of each explicit table row, keyed by its element path.
     row_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
     /// Padding box of a relative inline that generated one box.
     inline_bounds: BTreeMap<Vec<usize>, PhysicalRect>,
+}
+
+/// How one fragment of a block container's line boxes divided them.
+///
+/// Fragmentation uses this for `orphans` and `widows`: the fragment placed
+/// [`Self::placed`] lines and left [`Self::remaining`] for later fragments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LineSplit {
+    /// Line boxes this fragment placed.
+    pub placed: usize,
+    /// Line boxes after the break, counted without a fragmentainer limit.
+    pub remaining: usize,
 }
 
 pub(crate) struct FloatPlace<'a> {
@@ -279,6 +295,7 @@ pub(crate) struct FlowState {
     pub pending: Collapse,
     pub exported_top: Option<Collapse>,
     pub break_token: Option<BreakToken>,
+    pub line_split: Option<LineSplit>,
     pub placed_in_flow: bool,
     pub saw_clearance: bool,
     pub saw_line: bool,
@@ -308,6 +325,7 @@ impl FlowState {
             pending: Collapse::zero(),
             exported_top: None,
             break_token: None,
+            line_split: None,
             placed_in_flow: false,
             saw_clearance: false,
             saw_line: false,
@@ -571,17 +589,55 @@ fn layout_as_ifc(
         state.saw_line = true;
         state.placed_in_flow = true;
     }
+    let placed = lines.lines.len();
+    let break_token = lines.break_token;
     state.children.extend(lines.lines);
     state.floats.extend(lines.floats);
     for (path, rect) in lines.inline_bounds {
         state.inline_bounds.insert(path, rect);
     }
     state.cursor = lines.end_y;
-    state.break_token = lines.break_token.map(|token| BreakToken::Block {
+    if let Some(token) = break_token.as_ref() {
+        state.line_split = Some(line_split(&items, &line_ctx, exclusions, placed, token)?);
+    }
+    state.break_token = break_token.map(|token| BreakToken::Block {
         child_index: items.first().map_or(0, |item| item.origin),
         inner: Some(Box::new(token)),
     });
     Ok(())
+}
+
+/// Counts the lines a break leaves for later fragments.
+///
+/// Spec: CSS Fragmentation 3 §3.3. The remainder is laid out with the same
+/// inline content and exclusions but without a fragmentainer limit, so the count
+/// is the block's own line total after the break.
+fn line_split(
+    items: &[InlineItem<'_>],
+    ctx: &LineContext<'_>,
+    exclusions: &ExclusionSpace,
+    placed: usize,
+    token: &BreakToken,
+) -> Result<LineSplit, LayoutError> {
+    let unbounded = ConstraintSpace {
+        fragmentainer_block_size: None,
+        ..*ctx.constraint
+    };
+    let rest_ctx = LineContext {
+        block: ctx.block,
+        constraint: &unbounded,
+        fonts: ctx.fonts,
+        inherited: ctx.inherited,
+        content_width: ctx.content_width,
+        content_x: ctx.content_x,
+        content_y: ctx.content_y,
+    };
+    let mut probe = exclusions.clone();
+    let rest = inline::layout_lines(items, &rest_ctx, &mut probe, Some(token))?;
+    Ok(LineSplit {
+        placed,
+        remaining: rest.lines.len(),
+    })
 }
 
 pub(crate) struct BoxEnv<'a> {
@@ -1126,12 +1182,10 @@ fn place_block_child(
 ) -> Result<(), LayoutError> {
     let ctx = env.ctx;
     let style = env.style;
-    let used = resolve(element.style, &ctx.inherited.child(style))?;
-    if should_break_before(state, ctx, &used) {
-        state.break_token = Some(BreakToken::Block {
-            child_index: index,
-            inner: None,
-        });
+    let child_inherited = ctx.inherited.child(style);
+    let used = resolve(element.style, &child_inherited)?;
+    if should_break_before(element, &child_inherited, state, ctx, &used)? {
+        break_before(state, index, None);
         return Ok(());
     }
     let inner = if resume_index(ctx.resume) == index {
@@ -1140,26 +1194,83 @@ fn place_block_child(
         None
     };
     let snapshot = exclusions.clone();
-    let laid = layout_child(element, env, exclusions, state, Role::InFlow, inner)?;
+    let mut laid = layout_child(element, env, exclusions, state, Role::InFlow, inner)?;
+    if inner.is_some() {
+        // Spec: CSS Fragmentation 3 §5.2 and §5.4. A continuation is sliced at the
+        // break: the margin above the break is truncated instead of repeating at
+        // the top of the new fragmentainer.
+        laid.margin_top = Collapse::zero();
+    }
+    let at_start = !state.placed_in_flow && state.children.is_empty();
+    if laid.break_token.is_some() {
+        match fragmentation_plan(&laid, &used, at_start) {
+            // Spec: CSS Fragmentation 3 §3.2, §3.3, and §4.4. The box either keeps
+            // itself out of this fragment or leaves a line to the next one.
+            Some(Plan::Defer) => {
+                *exclusions = snapshot;
+                break_before(state, index, inner);
+                return Ok(());
+            }
+            Some(Plan::PullLines(keep)) => {
+                let after_original = exclusions.clone();
+                *exclusions = snapshot.clone();
+                if let Some(limit) = laid.fragment.line_block_end(keep) {
+                    let retried = layout_child_in(
+                        element,
+                        env,
+                        exclusions,
+                        state,
+                        Role::InFlow,
+                        inner,
+                        Some(limit),
+                    )?;
+                    let pulled = retried.line_split.is_some_and(|split| {
+                        split.placed <= keep && split.remaining >= used.widows
+                    });
+                    if pulled && retried.break_token.is_some() {
+                        laid = retried;
+                    } else {
+                        *exclusions = after_original;
+                    }
+                } else {
+                    *exclusions = after_original;
+                }
+            }
+            None => {}
+        }
+    }
     if let Some(limit) = ctx.constraint.fragmentainer_block_size {
         let end =
             state.cursor + state.pending.adjoin(laid.margin_top).size() + laid.fragment.rect.height;
-        let at_start = !state.placed_in_flow && state.children.is_empty();
         if !at_start && end > limit + EPS && laid.break_token.is_none() {
             *exclusions = snapshot;
-            state.break_token = Some(BreakToken::Block {
-                child_index: index,
-                inner: None,
-            });
+            break_before(state, index, inner);
             return Ok(());
         }
     }
-    if laid.break_token.is_some() {
-        let token = laid.break_token.clone();
+    if let Some(token) = laid.break_token.clone() {
+        // A forced break at the end of the child's own content belongs after the
+        // child, so the parent resumes with the child's next sibling.
+        //
+        // Spec: CSS Fragmentation 3 §3.1 and §3.1.1 (child to parent propagation).
+        let at_content_end = matches!(
+            &token,
+            BreakToken::Block {
+                child_index,
+                inner: None,
+            } if *child_index >= element.children.len()
+        );
         adopt_child(laid, path_index, used.clear, env, exclusions, state);
-        state.break_token = Some(BreakToken::Block {
-            child_index: index,
-            inner: token.map(Box::new),
+        state.break_token = Some(if at_content_end {
+            BreakToken::Block {
+                child_index: index.saturating_add(1),
+                inner: None,
+            }
+        } else {
+            BreakToken::Block {
+                child_index: index,
+                inner: Some(Box::new(token)),
+            }
         });
         return Ok(());
     }
@@ -1174,22 +1285,122 @@ fn place_block_child(
     Ok(())
 }
 
-fn should_break_before(state: &FlowState, ctx: &BlockContext<'_>, used: &UsedStyle) -> bool {
+/// Ends the current fragment before `child_index`.
+///
+/// `resume` keeps a partially placed child's own resume point, so a deferred box
+/// does not restart from its first child.
+fn break_before(state: &mut FlowState, child_index: usize, resume: Option<&BreakToken>) {
+    state.break_token = Some(BreakToken::Block {
+        child_index,
+        inner: resume.cloned().map(Box::new),
+    });
+}
+
+/// What fragmentation does with a child that broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// Keep the whole box for the next fragmentainer.
+    Defer,
+    /// Place at most this many lines before the break.
+    PullLines(usize),
+}
+
+/// Decides whether `orphans`, `widows`, or `break-inside: avoid` move a break.
+///
+/// Spec: CSS Fragmentation 3 §3.2 and §4.4 rule 4 (`break-inside: avoid`),
+/// §3.3 and §4.4 rule 3 (`orphans`, `widows`). A block with fewer lines than
+/// either minimum keeps all its lines together (§3.3). `at_start` is true when
+/// nothing was placed in this fragmentainer yet: moving the box then cannot gain
+/// space, and §4.4 requires at least some content per fragmentainer, so a break
+/// is accepted.
+fn fragmentation_plan(laid: &LaidBox, used: &UsedStyle, at_start: bool) -> Option<Plan> {
+    if !at_start && used.break_inside == BreakMode::Avoid {
+        return Some(Plan::Defer);
+    }
+    let split = laid.line_split?;
+    let total = split.placed + split.remaining;
+    if total == 0 {
+        return None;
+    }
+    let orphans = used.orphans.min(total);
+    let widows = used.widows.min(total);
+    if !at_start && split.placed < orphans {
+        return Some(Plan::Defer);
+    }
+    if split.remaining < widows {
+        let keep = total - widows;
+        if keep < orphans {
+            return (!at_start).then_some(Plan::Defer);
+        }
+        if keep < split.placed {
+            return Some(Plan::PullLines(keep));
+        }
+    }
+    None
+}
+
+fn should_break_before(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    state: &FlowState,
+    ctx: &BlockContext<'_>,
+    used: &UsedStyle,
+) -> Result<bool, LayoutError> {
     let Some(limit) = ctx.constraint.fragmentainer_block_size else {
-        return false;
+        return Ok(false);
     };
     let at_start = !state.placed_in_flow && state.children.is_empty();
     if at_start {
-        return false;
+        return Ok(false);
     }
-    if used.break_before == BreakMode::Forced {
-        return true;
+    if used.break_before == BreakMode::Forced || starts_with_forced_break(element, inherited, used)?
+    {
+        return Ok(true);
     }
     let Some(height) = metrics_border_height(used, ctx) else {
-        return false;
+        return Ok(false);
     };
-    let end = state.cursor + height;
-    used.break_inside == BreakMode::Avoid && end > limit + EPS
+    let end = state.cursor + state.pending.size() + height;
+    Ok(used.break_inside == BreakMode::Avoid && end > limit + EPS)
+}
+
+/// Whether a forced break sits before this box's first in-flow content.
+///
+/// Spec: CSS Fragmentation 3 §3.1.1 (child to parent break propagation). A forced
+/// break before the first child of a block ends the fragmentainer before the block
+/// itself, so wrapping boxes do not swallow the break.
+fn starts_with_forced_break(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    used: &UsedStyle,
+) -> Result<bool, LayoutError> {
+    if used.break_before == BreakMode::Forced {
+        return Ok(true);
+    }
+    let child_inherited = inherited.child(used);
+    let Some(first) = first_in_flow_block(element, &child_inherited)? else {
+        return Ok(false);
+    };
+    let first_used = resolve(first.style, &child_inherited)?;
+    starts_with_forced_break(first, &child_inherited, &first_used)
+}
+
+/// The first child that starts this box's block content, if any.
+///
+/// Floats, out-of-flow boxes, and inline content start the content themselves, so
+/// a break inside a later block sibling does not propagate through them.
+fn first_in_flow_block<'a>(
+    element: &'a ElementNode<'a>,
+    inherited: &Inherited,
+) -> Result<Option<&'a ElementNode<'a>>, LayoutError> {
+    for child in &element.children {
+        match classify(child, element, inherited)? {
+            ChildKind::Skip => {}
+            ChildKind::Block(node) => return Ok(Some(node)),
+            ChildKind::Float(_) | ChildKind::Inline(_) | ChildKind::Text(_) => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 fn metrics_border_height(used: &UsedStyle, ctx: &BlockContext<'_>) -> Option<f64> {
@@ -1246,6 +1457,28 @@ fn layout_child(
     role: Role,
     resume: Option<&BreakToken>,
 ) -> Result<LaidBox, LayoutError> {
+    let fragmentainer = env
+        .ctx
+        .constraint
+        .fragmentainer_block_size
+        .map(|limit| (limit - state.cursor).max(0.0));
+    layout_child_in(element, env, exclusions, state, role, resume, fragmentainer)
+}
+
+/// Lays out one child with an explicit fragmentainer limit in its own border-box
+/// space.
+///
+/// The `widows` rule re-runs a child with a limit at an earlier line so the next
+/// fragmentainer keeps enough lines (CSS Fragmentation 3 §3.3).
+fn layout_child_in(
+    element: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    exclusions: &mut ExclusionSpace,
+    state: &FlowState,
+    role: Role,
+    resume: Option<&BreakToken>,
+    fragmentainer: Option<f64>,
+) -> Result<LaidBox, LayoutError> {
     let ctx = env.ctx;
     let style = env.style;
     let metrics = env.metrics;
@@ -1259,10 +1492,7 @@ fn layout_child(
             .or(ctx.constraint.percentage_block_basis),
         bfc_inline_offset: bfc_origin.0 + style.border.left + metrics.padding.left,
         bfc_block_offset: bfc_origin.1 + state.cursor,
-        fragmentainer_block_size: ctx
-            .constraint
-            .fragmentainer_block_size
-            .map(|limit| (limit - state.cursor).max(0.0)),
+        fragmentainer_block_size: fragmentainer,
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
@@ -1527,6 +1757,7 @@ fn finish_box(
         through,
         floats: if is_bfc { Vec::new() } else { state.floats },
         break_token: state.break_token,
+        line_split: state.line_split,
         containers: state.containers,
         static_anchors: if style.position == Position::Static && ctx.role != Role::Root {
             state.static_anchors
@@ -2611,6 +2842,7 @@ fn empty_box() -> LaidBox {
         through: true,
         floats: Vec::new(),
         break_token: None,
+        line_split: None,
         containers: Vec::new(),
         static_anchors: BTreeMap::new(),
         row_bounds: BTreeMap::new(),

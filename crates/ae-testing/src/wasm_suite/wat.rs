@@ -148,47 +148,28 @@ fn atom(items: &[Sexp], at: usize) -> Option<&str> {
 /// or `0x` hexadecimal digits with underscores between digits. Tokens that
 /// merely start with a digit but contain other letters are keywords, not
 /// numerals, so they must not be consumed as index operands.
+///
+/// Spec: WebAssembly 3.0 §6.1.1 (Text Format — Numbers). An underscore is a
+/// digit separator only, so it may not lead, trail, or repeat.
 fn is_numeral(text: &str) -> bool {
     let (body, hex) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(hex) => (hex, true),
         None => (text, false),
     };
-    !body.is_empty()
-        && body.chars().next().is_some_and(|first| first != '_')
-        && body
-            .chars()
-            .all(|ch| ch == '_' || ch.is_ascii_digit() || (hex && ch.is_ascii_hexdigit()))
-}
-
-/// Text-format identifier characters after the `$` sigil.
-/// Spec: WebAssembly 3.0 §6.1.1 (Text Format — Names).
-fn is_id_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        || matches!(
-            ch,
-            '!' | '#'
-                | '$'
-                | '%'
-                | '&'
-                | '\''
-                | '*'
-                | '+'
-                | '-'
-                | '.'
-                | '/'
-                | ':'
-                | '<'
-                | '='
-                | '>'
-                | '?'
-                | '@'
-                | '\\'
-                | '^'
-                | '_'
-                | '`'
-                | '|'
-                | '~'
-        )
+    let mut previous_digit = false;
+    for ch in body.chars() {
+        if ch == '_' {
+            if !previous_digit {
+                return false;
+            }
+            previous_digit = false;
+        } else if ch.is_ascii_digit() || (hex && ch.is_ascii_hexdigit()) {
+            previous_digit = true;
+        } else {
+            return false;
+        }
+    }
+    previous_digit
 }
 
 fn is_index_atom(atom: &str) -> bool {
@@ -199,11 +180,34 @@ fn malformed_integer() -> WatError {
     WatError::malformed("malformed integer")
 }
 
+/// Remove digit separators while rejecting quantities outside the numeral
+/// grammar. The reference lexer classifies `1_`, `1__0`, and `0x_1` as
+/// unknown operators rather than conversion failures.
+///
+/// Spec: WebAssembly 3.0 §6.1.1 (Text Format — Numbers).
+fn clean_numeric_text(text: &str) -> Result<String, WatError> {
+    let chars: Vec<char> = text.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '_' {
+            continue;
+        }
+        let before = index
+            .checked_sub(1)
+            .and_then(|prior| chars.get(prior))
+            .is_some_and(char::is_ascii_hexdigit);
+        let after = chars.get(index + 1).is_some_and(char::is_ascii_hexdigit);
+        if !before || !after {
+            return Err(WatError::malformed("unknown operator"));
+        }
+    }
+    Ok(chars.into_iter().filter(|ch| *ch != '_').collect())
+}
+
 /// Memory limit numeral: a well-formed numeral that overflows `u64` is a
 /// range error, matching the upstream memory64 diagnostic; genuinely
-/// malformed text remains an integer error.
+/// malformed text remains a lexical error.
 fn parse_memory_limit_text(text: &str) -> Result<u64, WatError> {
-    let clean: String = text.chars().filter(|ch| *ch != '_').collect();
+    let clean = clean_numeric_text(text)?;
     let numeric = if let Some(hex) = clean
         .strip_prefix("0x")
         .or_else(|| clean.strip_prefix("0X"))
@@ -212,7 +216,7 @@ fn parse_memory_limit_text(text: &str) -> Result<u64, WatError> {
     } else {
         !clean.is_empty() && clean.chars().all(|ch| ch.is_ascii_digit())
     };
-    match parse_u64_text(text) {
+    match parse_clean_u64(&clean) {
         Ok(value) => Ok(value),
         Err(_) if numeric => Err(WatError::malformed("i64 constant out of range")),
         Err(err) => Err(err),
@@ -220,7 +224,10 @@ fn parse_memory_limit_text(text: &str) -> Result<u64, WatError> {
 }
 
 fn parse_u64_text(text: &str) -> Result<u64, WatError> {
-    let clean: String = text.chars().filter(|ch| *ch != '_').collect();
+    parse_clean_u64(&clean_numeric_text(text)?)
+}
+
+fn parse_clean_u64(clean: &str) -> Result<u64, WatError> {
     if let Some(hex) = clean
         .strip_prefix("0x")
         .or_else(|| clean.strip_prefix("0X"))
@@ -234,7 +241,7 @@ fn parse_u64_text(text: &str) -> Result<u64, WatError> {
 /// Unsigned 32-bit text numeral. Values outside the range are not grammar
 /// errors upstream: the conversion itself fails with a range diagnostic.
 fn parse_u32_text(text: &str) -> Result<u32, WatError> {
-    let clean: String = text.chars().filter(|ch| *ch != '_').collect();
+    let clean = clean_numeric_text(text)?;
     let (digits, radix) = match clean
         .strip_prefix("0x")
         .or_else(|| clean.strip_prefix("0X"))
@@ -527,6 +534,11 @@ enum TypeEntry {
     Rec(Vec<SubType>),
 }
 
+/// Collect explicit type identifiers for forward references. This pass is
+/// deliberately non-failing: ordering diagnostics belong to `analyze`, which
+/// visits module fields in source order. Otherwise a duplicate or malformed
+/// later type field would preempt an earlier unknown operator at the module
+/// boundary, unlike the reference reader.
 fn scan_type_names(fields: &[Sexp]) -> Result<(BTreeMap<String, u32>, u32), WatError> {
     let mut names = BTreeMap::new();
     let mut count = 0u32;
@@ -536,11 +548,8 @@ fn scan_type_names(fields: &[Sexp]) -> Result<(BTreeMap<String, u32>, u32), WatE
         };
         match head(items) {
             Some("type") => {
-                let mut at = 1;
-                if let Some(id) = read_id(items, &mut at)? {
-                    if names.insert(id, count).is_some() {
-                        return Err(WatError::malformed("duplicate identifier"));
-                    }
+                if let Some(id) = peek_id(items) {
+                    names.entry(id.to_string()).or_insert(count);
                 }
                 count = count
                     .checked_add(1)
@@ -549,16 +558,13 @@ fn scan_type_names(fields: &[Sexp]) -> Result<(BTreeMap<String, u32>, u32), WatE
             Some("rec") => {
                 for inner in &items[1..] {
                     let Some(inner_items) = inner.as_list() else {
-                        return Err(WatError::malformed("unexpected token"));
+                        continue;
                     };
                     if head(inner_items) != Some("type") {
-                        return Err(WatError::malformed("unexpected token"));
+                        continue;
                     }
-                    let mut at = 1;
-                    if let Some(id) = read_id(inner_items, &mut at)? {
-                        if names.insert(id, count).is_some() {
-                            return Err(WatError::malformed("duplicate identifier"));
-                        }
+                    if let Some(id) = peek_id(inner_items) {
+                        names.entry(id.to_string()).or_insert(count);
                     }
                     count = count
                         .checked_add(1)
@@ -569,6 +575,15 @@ fn scan_type_names(fields: &[Sexp]) -> Result<(BTreeMap<String, u32>, u32), WatE
         }
     }
     Ok((names, count))
+}
+
+/// Non-failing identifier peek used by the forward-reference pass. A bare `$`
+/// stays for `read_id` to reject in source order.
+fn peek_id(items: &[Sexp]) -> Option<&str> {
+    match items.get(1)? {
+        Sexp::Atom(atom) => atom.strip_prefix('$').filter(|id| !id.is_empty()),
+        _ => None,
+    }
 }
 
 fn parse_type_use_index(
@@ -893,16 +908,13 @@ impl Idx {
         match node {
             Sexp::Atom(text) => {
                 if let Some(name) = text.strip_prefix('$') {
-                    // Whitespace or control characters can only reach an atom
-                    // through a quoted identifier, where any bytes are valid;
-                    // accept those verbatim. Otherwise characters outside the
-                    // identifier grammar are not label operands at all — the
-                    // reference lexer reports them as unknown operators.
-                    let quoted_only = name
-                        .chars()
-                        .any(|ch| ch.is_whitespace() || ch.is_control() || !ch.is_ascii());
-                    if name.is_empty() || (!quoted_only && !name.chars().all(is_id_char)) {
-                        return Err(WatError::malformed("unknown operator"));
+                    // Every bare `$...` atom is validated against the
+                    // identifier grammar by the lexer. Anything else arrived
+                    // through a quoted identifier, whose whole purpose is
+                    // carrying characters the bare grammar cannot spell.
+                    // Spec: WebAssembly 3.0 §6.1.1 (Text Format — Names).
+                    if name.is_empty() {
+                        return Err(WatError::malformed("empty identifier"));
                     }
                     Ok(Self::Name(name.to_string()))
                 } else {
@@ -1077,6 +1089,8 @@ impl Compiler {
         let mut exports = Vec::new();
         let mut start = None;
         let mut datacount = None;
+        let mut datacount_seen = false;
+        let mut seen_type_ids = BTreeSet::new();
         let mut first_definition: Option<&'static str> = None;
 
         for field in fields {
@@ -1086,7 +1100,14 @@ impl Compiler {
             match head(items) {
                 Some("type") => {
                     let mut at = 1;
-                    let _ = read_id(items, &mut at)?;
+                    if let Some(id) = read_id(items, &mut at)? {
+                        // Duplicate type names are section-local, so they are
+                        // diagnosed here in source order rather than by the
+                        // forward-reference scan.
+                        if !seen_type_ids.insert(id) {
+                            return Err(WatError::malformed("duplicate identifier"));
+                        }
+                    }
                     let subtype = parse_subtype(&items[at..], &type_names)?;
                     struct_field_seeds.push(struct_field_map(&subtype));
                     type_entries.push(TypeEntry::One(subtype));
@@ -1101,7 +1122,11 @@ impl Compiler {
                             return Err(WatError::malformed("unexpected token"));
                         }
                         let mut at = 1;
-                        let _ = read_id(inner_items, &mut at)?;
+                        if let Some(id) = read_id(inner_items, &mut at)? {
+                            if !seen_type_ids.insert(id) {
+                                return Err(WatError::malformed("duplicate identifier"));
+                            }
+                        }
                         group.push(parse_subtype(&inner_items[at..], &type_names)?);
                     }
                     // An empty rec group is a no-op in the text format; the
@@ -1295,6 +1320,13 @@ impl Compiler {
                     start = Some(Idx::parse(&items[1])?);
                 }
                 Some("datacount") => {
+                    // The binary format has at most one data count section.
+                    // A second one is trailing content, matching the decoder's
+                    // section-order diagnostic.
+                    if datacount_seen {
+                        return Err(WatError::malformed("unexpected content after last section"));
+                    }
+                    datacount_seen = true;
                     if items.len() != 2 {
                         return Err(WatError::malformed("unexpected token"));
                     }
@@ -5432,4 +5464,176 @@ fn plain_opcode(name: &str) -> Option<u8> {
         "i64.extend32_s" => 0xC4,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(source: &str) -> Result<Vec<u8>, WatError> {
+        let tokens = lex_wast(source).map_err(|err| WatError::malformed(err.message))?;
+        let sexps = parse_sexpressions(&tokens).map_err(|err| WatError::malformed(err.message))?;
+        let Some(module) = sexps.first() else {
+            return Err(WatError::malformed("unexpected token"));
+        };
+        compile_module_sexp(module)
+    }
+
+    fn lex_error(source: &str) -> Option<String> {
+        lex_wast(source).err().map(|err| err.message)
+    }
+
+    #[test]
+    fn field_diagnostics_precede_the_forward_type_scan() {
+        // The forward-reference pass must not report a later type-section
+        // problem before the in-order module-field diagnostic.
+        assert_eq!(
+            compile("(module (bogus) (type $t (func)) (type $t (func)))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+        assert_eq!(
+            compile("(module (bogus) (rec nope))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+        assert_eq!(
+            compile("(module (bogus) (type $t (func (param nope))))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+    }
+
+    #[test]
+    fn duplicate_type_identifiers_are_reported_in_source_order() {
+        assert_eq!(
+            compile("(module (type $t (func)) (type $t (func)))"),
+            Err(WatError::malformed("duplicate identifier"))
+        );
+        assert_eq!(
+            compile("(module (rec (type $t (func)) (type $t (func))))"),
+            Err(WatError::malformed("duplicate identifier"))
+        );
+        assert!(compile("(module (type $t (func)) (type $u (func)))").is_ok());
+    }
+
+    #[test]
+    fn singleton_sections_reject_duplicates() {
+        assert_eq!(
+            compile("(module (func) (start 0) (start 0))"),
+            Err(WatError::malformed("multiple start sections"))
+        );
+        // A second data count section is trailing content in the binary
+        // section order, mirroring the decoder's section-boundary message.
+        assert_eq!(
+            compile("(module (datacount 0) (datacount 0))"),
+            Err(WatError::malformed("unexpected content after last section"))
+        );
+        assert!(compile("(module (data \"x\") (datacount 1))").is_ok());
+    }
+
+    #[test]
+    fn malformed_digit_separators_are_lexical_errors() {
+        assert_eq!(
+            compile("(module (memory 1_))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+        assert_eq!(
+            compile("(module (memory 0x_1))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+        assert_eq!(
+            compile("(module (func (local.get 1__0)))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+        assert_eq!(
+            compile("(module (func (local.get 1_)))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+    }
+
+    #[test]
+    fn index_and_limit_overflow_reports_the_conversion_range() {
+        assert_eq!(
+            compile("(module (func (local.get 4294967296)))"),
+            Err(WatError::malformed("i32 constant out of range"))
+        );
+        assert_eq!(
+            compile("(module (func (local.get 0x1_0000_0000)))"),
+            Err(WatError::malformed("i32 constant out of range"))
+        );
+        assert_eq!(
+            compile("(module (memory 0x1_0000_0000_0000_0000))"),
+            Err(WatError::malformed("i64 constant out of range"))
+        );
+        assert_eq!(
+            compile("(module (datacount 4294967296))"),
+            Err(WatError::malformed("i32 constant out of range"))
+        );
+    }
+
+    #[test]
+    fn quoted_identifiers_keep_ascii_punctuation() {
+        assert!(compile("(module (func $\"a,b\") (func (call $\"a,b\")))").is_ok());
+        assert!(compile("(module (func $\"a b\") (func (call $\"a b\")))").is_ok());
+        assert!(
+            compile(
+                "(module (func $!?@#a$%^&*-+_.:9'`|/\\<=>~) \
+             (func (call $!?@#a$%^&*-+_.:9'`|/\\<=>~)))"
+            )
+            .is_ok()
+        );
+        // Punctuation outside the bare identifier grammar is not a bare name.
+        assert_eq!(
+            compile("(module (func $a,b))"),
+            Err(WatError::malformed("unknown operator"))
+        );
+    }
+
+    #[test]
+    fn canonical_leb128_encodes_index_and_section_boundaries() {
+        // Unsigned values use the shortest form at each 7-bit boundary; a
+        // would-be sixth byte is never produced for u32.
+        let mut out = Vec::new();
+        uleb(&mut out, 0);
+        uleb(&mut out, 0x7F);
+        uleb(&mut out, 0x80);
+        uleb(&mut out, u32::MAX);
+        assert_eq!(out, [0x00, 0x7F, 0x80, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+
+        // Signed values stop only when the remaining bits are a sign
+        // extension, so -65 needs two bytes while 63 needs one.
+        let mut signed = Vec::new();
+        sleb(&mut signed, -1);
+        sleb(&mut signed, -65);
+        sleb(&mut signed, 63);
+        assert_eq!(signed, [0x7F, 0xBF, 0x7F, 0x3F]);
+
+        let mut wide = Vec::new();
+        uleb64(&mut wide, u64::MAX);
+        assert_eq!(
+            wide,
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
+        );
+    }
+
+    #[test]
+    fn malformed_names_are_rejected_while_lexing() {
+        assert_eq!(
+            lex_error("(module (func $))").as_deref(),
+            Some("empty identifier")
+        );
+        assert_eq!(
+            lex_error("(module (func $\"\"))").as_deref(),
+            Some("empty identifier")
+        );
+        assert_eq!(
+            lex_error("(module (func $a,b))").as_deref(),
+            Some("unknown operator")
+        );
+        assert_eq!(
+            lex_error("(module (func $\"\\ef\"))").as_deref(),
+            Some("malformed UTF-8 encoding")
+        );
+        // Whitespace separates distinct bare atoms, so this is not a lexical
+        // identifier failure.
+        assert!(lex_error("(module (func $a b))").is_none());
+    }
 }

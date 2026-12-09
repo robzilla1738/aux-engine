@@ -60,6 +60,7 @@
 
 use crate::binary::Reader;
 use crate::error::Error;
+use crate::memory64::Memory64;
 use crate::op::Op;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
@@ -1336,7 +1337,15 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     if shared && max.is_none() {
         return Err(Error::invalid("shared memory must have maximum"));
     }
-    check_memory_limits_pagesize(min, max, memory64, 65_536).map(|ty| MemType { shared, ..ty })
+    // A 64-bit memory's limits are validated in the 64-bit index space by the
+    // memory64 model; the 32-bit path keeps the core limits check.
+    // Spec: memory64 proposal (limits validation).
+    let ty = if memory64 {
+        Memory64::new(min, max)?.memory_type()
+    } else {
+        check_memory_limits_pagesize(min, max, false, 65_536)?
+    };
+    Ok(MemType { shared, ..ty })
 }
 
 fn parse_globaltype(reader: &mut Reader<'_>, types: &[DefType]) -> Result<GlobalType, Error> {

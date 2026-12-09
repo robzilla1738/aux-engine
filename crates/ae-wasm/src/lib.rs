@@ -147,17 +147,20 @@
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.
-//! Memory64 (`0x04` and `0x05` limits flags), array values, GC opcodes, and
-//! machine code are outside this slice.
-//! Shared memory types and the atomic instruction encoding are exposed through
-//! [`SharedMemoryType`] and [`AtomicInstruction`], with the atomic value
-//! semantics in [`AtomicMemory`]. Spec: WebAssembly threads proposal.
+//! Memory64 memories (limits flags `0x04` and `0x05`) execute with `i64`
+//! address, size, grow, and bulk-memory operands. [`Memory64`] exposes their
+//! validated 64-bit limits, growth arithmetic, and checked effective-address
+//! arithmetic. Array values, GC opcodes, and machine code are outside this
+//! slice. Shared memory types and the atomic instruction encoding are exposed
+//! through [`SharedMemoryType`] and [`AtomicInstruction`], with the atomic
+//! value semantics in [`AtomicMemory`]. Spec: WebAssembly threads proposal.
 //! This crate does not run the WebAssembly specification suite or WPT.
 
 mod binary;
 mod error;
 mod exec;
 mod gc;
+mod memory64;
 mod module;
 mod op;
 mod threads;
@@ -172,6 +175,9 @@ pub use exec::{
 pub use gc::{
     CanonicalType, Engine, I31Ref, StructInit, StructRef, array_subtype, canonical_type,
     struct_subtype,
+};
+pub use memory64::{
+    MAX_MEMORY64_PAGES, MEMORY64_PAGE_SIZE, Memory64, effective_address, range_fits,
 };
 pub use module::{Export, ExportKind, Import, ImportKind, Module};
 pub use threads::{AtomicAccess, AtomicInstruction, AtomicMemory, RmwOp, SharedMemoryType};

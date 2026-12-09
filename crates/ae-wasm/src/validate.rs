@@ -37,6 +37,7 @@
 
 use crate::binary::Reader;
 use crate::error::Error;
+use crate::memory64;
 use crate::module::{
     ElemKind, ElemMode, ElemSegment, Func, FuncKind, Global, Table, parse_heap, parse_valtype,
     to_index,
@@ -1641,7 +1642,7 @@ impl Checker<'_> {
         if !alignment_ok(align, access) {
             return Err(Error::invalid("alignment"));
         }
-        if !self.memory_type(mem)?.memory64 && offset > u64::from(u32::MAX) {
+        if !memory64::offset_fits(self.memory_type(mem)?.memory64, offset) {
             return Err(Error::invalid("offset out of range"));
         }
         Ok((mem, offset))
@@ -3361,7 +3362,7 @@ impl Checker<'_> {
         if 1u64.checked_shl(align).unwrap_or(0) != u64::from(access) {
             return Err(Error::invalid("atomic alignment"));
         }
-        if !self.memory_type(mem)?.memory64 && offset > u64::from(u32::MAX) {
+        if !memory64::offset_fits(self.memory_type(mem)?.memory64, offset) {
             return Err(Error::invalid("offset out of range"));
         }
         Ok((mem, offset))

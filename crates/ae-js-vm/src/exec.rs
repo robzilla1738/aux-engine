@@ -1316,6 +1316,9 @@ struct Meta {
     no_arguments: bool,
     mapped_params: Vec<String>,
     non_simple_params: bool,
+    /// `[[SourceText]]` of a user-defined function; `None` for
+    /// engine-created functions (ECMA-262 §20.2.3.5).
+    source: Option<String>,
 }
 
 /// Per-module state for Cyclic Module evaluation (ECMA-262 §16.2.1.6).

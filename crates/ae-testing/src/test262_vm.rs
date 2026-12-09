@@ -57,7 +57,12 @@ const PRINT_PRELUDE: &str = r#"(function(output) {
 /// Host declaration for `flags: [CanBlockIsFalse]`: `Atomics.wait` must throw
 /// a `TypeError` instead of suspending on the main agent.
 const CANNOT_BLOCK_PRELUDE: &str = r#"if (typeof Atomics === "object") {
-  Atomics.wait = function() { throw new TypeError("Atomics.wait cannot suspend on this agent"); };
+  // A bound function exotic object has no `[[SourceText]]`, so the shim keeps
+  // reporting native code through `Function.prototype.toString` like the
+  // built-in it replaces.
+  Atomics.wait = function() {
+    throw new TypeError("Atomics.wait cannot suspend on this agent");
+  }.bind(null);
 }
 "#;
 
@@ -82,7 +87,9 @@ const CAN_BLOCK_PRELUDE: &str = r#"(function() {
   };
   Object.defineProperty(wait, "name", { value: "wait" });
   Object.defineProperty(wait, "length", { value: 4 });
-  Atomics.wait = wait;
+  // Bound so `Function.prototype.toString` reports native code rather than the
+  // shim's own source text, matching the built-in it replaces.
+  Atomics.wait = wait.bind(null);
 })();
 "#;
 
@@ -106,6 +113,14 @@ const CAN_BLOCK_PRELUDE: &str = r#"(function() {
 /// lazy outcome that reports its settled state instead of suspending.
 const AGENT_PRELUDE: &str = r#"(function() {
   if (typeof $262 === "undefined" || $262.agent) return;
+  // The host replaces built-in `Atomics` methods with shims written in
+  // JavaScript. A host function is a built-in function object of this host,
+  // so it must keep presenting the observable surface of the built-in it
+  // replaces: non-constructable where the built-in is, and reported as
+  // native code by `Function.prototype.toString` (a bound function exotic
+  // object has no `[[SourceText]]`, so only a bound shim reports native
+  // code rather than the shim's own source text).
+  var hostFunction = function(fn) { return fn.bind(null); };
   var reports = [];
   var agents = [];
   var waiters = [];
@@ -526,7 +541,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
     Promise.resolve().then(callback);
   }
 
-  var waitAsync = (typedArray, index, value, timeout) => {
+  var waitAsync = hostFunction((typedArray, index, value, timeout) => {
     var result = nativeWaitAsync.call(Atomics, typedArray, index, value, timeout);
     if (result.async !== true) return result;
     // A pending native result means the value matched; the timeout argument
@@ -539,7 +554,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
     var promise = new Promise((res) => { resolve = res; });
     register(typedArray, index, t, resolve, null);
     return { async: true, value: promise };
-  };
+  });
   Object.defineProperty(waitAsync, "name", { value: "waitAsync" });
   Object.defineProperty(waitAsync, "length", { value: 4 });
   Atomics.waitAsync = waitAsync;
@@ -750,10 +765,10 @@ const AGENT_PRELUDE: &str = r#"(function() {
   // produces the returned value and every error.
   var nativeLoad = Atomics.load;
   // An arrow keeps the wrapper non-constructable like the built-in.
-  var load = (typedArray, index) => {
+  var load = hostFunction((typedArray, index) => {
     drive();
     return nativeLoad.call(Atomics, typedArray, index);
-  };
+  });
   Object.defineProperty(load, "name", { value: "load" });
   Object.defineProperty(load, "length", { value: 2 });
   Atomics.load = load;
@@ -763,7 +778,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
   // runs first so a bad view/index/count throws before any waiter is settled,
   // and the already-validated index and count are not coerced a second time
   // while nothing is waiting (the immutable-buffer ordering tests).
-  var notify = (typedArray, index, count) => {
+  var notify = hostFunction((typedArray, index, count) => {
     nativeNotify.call(Atomics, typedArray, index, count);
     // Let cooperatively scheduled agents reach their suspension points so the
     // count reflects every waiter that is observable at this instant.
@@ -787,7 +802,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
       }
     }
     return woken;
-  };
+  });
   Object.defineProperty(notify, "name", { value: "notify" });
   Object.defineProperty(notify, "length", { value: 3 });
   Atomics.notify = notify;

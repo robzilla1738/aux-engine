@@ -4381,6 +4381,10 @@ impl<'gc> Interp<'gc> {
             None
         };
         let name = meta.name.clone();
+        // The closure carries its `[[SourceText]]` so `Function.prototype
+        // .toString` stays correct even after the program that produced it is
+        // no longer the running one (eval, other realms, snapshots).
+        let source = meta.source.clone().unwrap_or_default();
         let length = f64::from(meta.length);
         let strict = meta.strict;
         let arrow = meta.arrow;
@@ -4406,6 +4410,7 @@ impl<'gc> Interp<'gc> {
             cell.env = token.field_option(env);
             cell.func_id = func;
             cell.name = name;
+            cell.text = source;
             cell.length = length;
             cell.strict = strict;
             cell.arrow = arrow;
@@ -9996,6 +10001,23 @@ impl<'gc> Interp<'gc> {
             return Ok(String::new());
         };
         Ok(self.scope.get(cell).map_err(fail_gc)?.name.clone())
+    }
+
+    /// `[[SourceText]]` of a user-defined function (ECMA-262 §20.2.3.5).
+    ///
+    /// Only ordinary function objects created from parsed source carry it:
+    /// built-ins (`native_id != 0`), bound functions, proxies, and the
+    /// engine's synthetic function objects have none, so they fall through to
+    /// the NativeFunction form.
+    pub(crate) fn function_source(&self, func: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+        let Some(cell) = func.cell else {
+            return Ok(None);
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        if object.kind != KIND_FUNCTION || object.native_id != 0 || object.text.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(object.text.clone()))
     }
 
     pub(crate) fn binary(

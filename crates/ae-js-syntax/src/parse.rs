@@ -208,6 +208,9 @@ pub fn parse_dynamic_function(
         is_async,
         is_generator,
         strict: directive,
+        // The parameter and body texts were parsed separately; there is no
+        // single production in the original source to slice.
+        source: None,
     })
 }
 
@@ -216,11 +219,15 @@ struct Mark {
     template: bool,
     cur: Token,
     braces: usize,
+    last_end: usize,
 }
 
 struct Parser<'a> {
     lex: Lexer<'a>,
     cur: Token,
+    /// Byte offset just past the most recently consumed token. A function's
+    /// `[[SourceText]]` ends here once its closing brace has been consumed.
+    last_end: usize,
     in_async: bool,
     /// Module goal. `await` is reserved as a binding name in every nested
     /// function, not only in async functions.
@@ -272,6 +279,7 @@ impl<'a> Parser<'a> {
         Ok(Self {
             lex,
             cur,
+            last_end: 0,
             in_async: false,
             in_module: false,
             module_top: false,
@@ -305,6 +313,7 @@ impl<'a> Parser<'a> {
             template,
             cur: self.cur.clone(),
             braces: self.brace_stack.len(),
+            last_end: self.last_end,
         }
     }
 
@@ -312,6 +321,7 @@ impl<'a> Parser<'a> {
         self.lex.rewind(mark.i, mark.template);
         self.cur = mark.cur;
         self.brace_stack.truncate(mark.braces);
+        self.last_end = mark.last_end;
     }
 
     fn advance(&mut self) -> Result<(), SyntaxError> {
@@ -331,9 +341,19 @@ impl<'a> Parser<'a> {
         if matches!(self.cur.kind, Tok::LBrace) {
             self.brace_stack.push(self.last_regex_flag);
         }
+        self.last_end = self.cur.end;
         self.cur = self.lex.read(regex)?;
         self.last_regex_flag = regex;
         Ok(())
+    }
+
+    /// Source text between byte offsets `start` and `end`, exactly as written.
+    ///
+    /// Offsets always fall on token boundaries, so the slice is a valid UTF-8
+    /// substring; `None` only for an out-of-range range, which the parser
+    /// never produces.
+    fn source_slice(&self, start: usize, end: usize) -> Option<String> {
+        self.lex.source().get(start..end).map(str::to_owned)
     }
 
     fn bump_if(&mut self, expected: Tok) -> Result<bool, SyntaxError> {
@@ -843,12 +863,20 @@ impl<'a> Parser<'a> {
     fn parse_export_default(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         if self.cur_is_exact("async") {
             let mark = self.mark();
+            let async_start = self.cur.offset;
             self.advance()?;
             if self.at_kw(Kw::Function) && !self.cur.newline_before {
                 self.advance()?;
                 let is_generator = self.bump_if(Tok::Star)?;
-                let mut func =
-                    self.parse_function(depth + 1, true, true, false, true, is_generator)?;
+                let mut func = self.parse_function(
+                    depth + 1,
+                    true,
+                    true,
+                    false,
+                    true,
+                    is_generator,
+                    async_start,
+                )?;
                 if func.name.is_none() {
                     func.name = Some("*default*".to_owned());
                 }
@@ -863,10 +891,11 @@ impl<'a> Parser<'a> {
             self.rewind(mark);
         }
         if self.at_kw(Kw::Function) {
+            let start = self.cur.offset;
             self.advance()?;
             let is_generator = self.bump_if(Tok::Star)?;
             let mut func =
-                self.parse_function(depth + 1, true, true, false, false, is_generator)?;
+                self.parse_function(depth + 1, true, true, false, false, is_generator, start)?;
             if func.name.is_none() {
                 func.name = Some("*default*".to_owned());
             }
@@ -879,8 +908,9 @@ impl<'a> Parser<'a> {
             }));
         }
         if self.at_kw(Kw::Class) {
+            let start = self.cur.offset;
             self.advance()?;
-            let class = self.parse_class(depth + 1, true, Vec::new())?;
+            let class = self.parse_class(depth + 1, true, Vec::new(), start)?;
             return Ok(Stmt::Module(ModuleItem::ExportDefault {
                 decl: Some(Box::new(Stmt::Class(class))),
                 expr: None,
@@ -943,13 +973,21 @@ impl<'a> Parser<'a> {
                 if self.no_fn_decl {
                     return Err(self.err("function declarations are not valid with bodies"));
                 }
+                let start = self.cur.offset;
                 self.advance()?;
                 let is_generator = self.cur.kind == Tok::Star;
                 if is_generator {
                     self.advance()?;
                 }
-                let func =
-                    self.parse_function(depth + 1, false, false, false, false, is_generator)?;
+                let func = self.parse_function(
+                    depth + 1,
+                    false,
+                    false,
+                    false,
+                    false,
+                    is_generator,
+                    start,
+                )?;
                 Ok(Stmt::Function {
                     func,
                     annex_b: annex_ok,
@@ -961,11 +999,13 @@ impl<'a> Parser<'a> {
                         self.err("class declarations are not valid single-statement bodies")
                     );
                 }
+                let start = self.cur.offset;
                 self.advance()?;
                 Ok(Stmt::Class(self.parse_class(
                     depth + 1,
                     false,
                     Vec::new(),
+                    start,
                 )?))
             }
             // ClassDeclaration : DecoratorList? class BindingIdentifier ClassTail
@@ -975,6 +1015,7 @@ impl<'a> Parser<'a> {
                         self.err("class declarations are not valid single-statement bodies")
                     );
                 }
+                let start = self.cur.offset;
                 let decorators = self.parse_decorators(depth + 1)?;
                 if !self.at_kw(Kw::Class) {
                     return Err(self.err("decorators are only valid on classes"));
@@ -984,6 +1025,7 @@ impl<'a> Parser<'a> {
                     depth + 1,
                     false,
                     decorators,
+                    start,
                 )?))
             }
             Tok::Kw(Kw::If) => self.parse_if(depth),
@@ -1018,6 +1060,7 @@ impl<'a> Parser<'a> {
             Tok::Ident(_) => {
                 if self.cur_is_exact("async") {
                     let mark = self.mark();
+                    let async_start = self.cur.offset;
                     self.advance()?;
                     // Annex-B function statements predate async functions, so
                     // no single-statement body ever contains one — the with
@@ -1044,6 +1087,7 @@ impl<'a> Parser<'a> {
                             false,
                             true,
                             is_generator,
+                            async_start,
                         )?;
                         return Ok(Stmt::Function {
                             func,
@@ -2403,6 +2447,10 @@ impl<'a> Parser<'a> {
             Tok::Ident(name) => {
                 if name == "async" && self.cur_is_exact("async") {
                     let mark = self.mark();
+                    // `async` is part of an AsyncArrowFunction's and
+                    // AsyncFunctionExpression's production text, so the
+                    // offset is captured before the token is consumed.
+                    let async_start = self.cur.offset;
                     self.advance()?;
                     if self.at_kw(Kw::Function) && !self.cur.newline_before {
                         self.advance()?;
@@ -2417,6 +2465,7 @@ impl<'a> Parser<'a> {
                             false,
                             true,
                             is_generator,
+                            async_start,
                         )?));
                     }
                     if !self.cur.newline_before {
@@ -2436,6 +2485,7 @@ impl<'a> Parser<'a> {
                                     }],
                                     None,
                                     true,
+                                    async_start,
                                 );
                             }
                             self.rewind(arrow_mark);
@@ -2444,7 +2494,7 @@ impl<'a> Parser<'a> {
                             && self.cur.kind == Tok::LParen
                             && self.async_paren_is_arrow()?
                         {
-                            return self.parse_paren(depth + 1, true);
+                            return self.parse_paren(depth + 1, Some(async_start));
                         }
                     }
                     self.rewind(mark);
@@ -2467,6 +2517,7 @@ impl<'a> Parser<'a> {
                         self.err("'yield' is not a valid identifier reference in a generator")
                     );
                 }
+                let ident_start = self.cur.offset;
                 self.advance()?;
                 if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                     self.advance()?;
@@ -2478,6 +2529,7 @@ impl<'a> Parser<'a> {
                         }],
                         None,
                         false,
+                        ident_start,
                     );
                 }
                 Ok(Expr::Ident(owned))
@@ -2503,6 +2555,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Bool(false))
             }
             Tok::Kw(Kw::Function) => {
+                let start = self.cur.offset;
                 self.advance()?;
                 let is_generator = self.cur.kind == Tok::Star;
                 if is_generator {
@@ -2515,18 +2568,22 @@ impl<'a> Parser<'a> {
                     false,
                     false,
                     is_generator,
+                    start,
                 )?))
             }
             Tok::Kw(Kw::Class) => {
+                let start = self.cur.offset;
                 self.advance()?;
                 Ok(Expr::Class(self.parse_class(
                     depth + 1,
                     true,
                     Vec::new(),
+                    start,
                 )?))
             }
             // ClassExpression : DecoratorList? class ClassTail
             Tok::At => {
+                let start = self.cur.offset;
                 let decorators = self.parse_decorators(depth + 1)?;
                 if !self.at_kw(Kw::Class) {
                     return Err(self.err("decorators are only valid on classes"));
@@ -2536,6 +2593,7 @@ impl<'a> Parser<'a> {
                     depth + 1,
                     true,
                     decorators,
+                    start,
                 )?))
             }
             Tok::Number { value, legacy } => {
@@ -2567,7 +2625,7 @@ impl<'a> Parser<'a> {
             Tok::Template { cooked, raw, tail } => {
                 self.parse_template(depth + 1, cooked, raw, tail)
             }
-            Tok::LParen => self.parse_paren(depth + 1, false),
+            Tok::LParen => self.parse_paren(depth + 1, None),
             Tok::LBrack => self.parse_array(depth + 1),
             Tok::LBrace => self.parse_object(depth + 1),
             Tok::EscapedKw(name) if escaped_kw_ident_valid(&name) => {
@@ -2586,6 +2644,7 @@ impl<'a> Parser<'a> {
                     return Err(self
                         .err("'await' is not a valid identifier reference in an async function"));
                 }
+                let ident_start = self.cur.offset;
                 self.advance()?;
                 if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                     self.advance()?;
@@ -2597,6 +2656,7 @@ impl<'a> Parser<'a> {
                         }],
                         None,
                         false,
+                        ident_start,
                     );
                 }
                 Ok(Expr::Ident(owned))
@@ -2613,6 +2673,7 @@ impl<'a> Parser<'a> {
                         self.err("'yield' is not a valid identifier reference in a generator")
                     );
                 }
+                let ident_start = self.cur.offset;
                 self.advance()?;
                 // A keyword-spelled sloppy identifier introduces a
                 // single-parameter arrow exactly as an ordinary identifier
@@ -2627,6 +2688,7 @@ impl<'a> Parser<'a> {
                         }],
                         None,
                         false,
+                        ident_start,
                     );
                 }
                 Ok(Expr::Ident(name))
@@ -2664,12 +2726,19 @@ impl<'a> Parser<'a> {
         Ok(yes)
     }
 
-    fn parse_paren(&mut self, depth: u32, is_async: bool) -> Result<Expr, SyntaxError> {
+    /// Parses a parenthesized expression or parameter-cover list.
+    ///
+    /// `async_start` is the offset of the `async` token when this is the head
+    /// of an `AsyncArrowFunction`; the arrow's source text then begins there
+    /// rather than at the `(`.
+    fn parse_paren(&mut self, depth: u32, async_start: Option<usize>) -> Result<Expr, SyntaxError> {
+        let is_async = async_start.is_some();
+        let start = async_start.unwrap_or(self.cur.offset);
         self.expect(Tok::LParen, "'('")?;
         if self.bump_if(Tok::RParen)? {
             if self.allow_arrow && self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                 self.advance()?;
-                return self.parse_arrow(depth + 1, Vec::new(), None, is_async);
+                return self.parse_arrow(depth + 1, Vec::new(), None, is_async, start);
             }
             return Err(self.err("empty parentheses are not an expression"));
         }
@@ -2710,7 +2779,7 @@ impl<'a> Parser<'a> {
             for item in items {
                 params.push(self.cover_element(item)?);
             }
-            return self.parse_arrow(depth + 1, params, rest, is_async);
+            return self.parse_arrow(depth + 1, params, rest, is_async, start);
         }
         if rest.is_some() {
             return Err(self.err("spread is not valid in a parenthesized expression"));
@@ -2732,6 +2801,7 @@ impl<'a> Parser<'a> {
         params: Vec<BindingElement>,
         rest: Option<Box<Binding>>,
         is_async: bool,
+        start: usize,
     ) -> Result<Expr, SyntaxError> {
         if is_async && async_params_are_invalid(&params, rest.as_deref()) {
             return Err(self.err("'await' is not valid in async arrow parameters"));
@@ -2765,6 +2835,10 @@ impl<'a> Parser<'a> {
         self.module_top = outer_module_top;
         self.active_labels = outer_labels_arrow;
         let (mut body, expression, strict) = parsed?;
+        // The arrow's [[SourceText]] ends at its block's closing brace or at
+        // the last token of its expression body (ECMA-262 §20.2.3.5 —
+        // `ArrowFunction` / `AsyncArrowFunction`).
+        let source = self.source_slice(start, self.last_end);
         if strict && params_are_non_simple(&params, rest.as_deref()) {
             return Err(
                 self.err("strict directive is not allowed in an arrow with non-simple parameters")
@@ -2794,6 +2868,7 @@ impl<'a> Parser<'a> {
             is_async,
             is_generator: false,
             strict,
+            source,
         }))
     }
 
@@ -2878,6 +2953,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_obj_prop(&mut self, depth: u32) -> Result<ObjProp, SyntaxError> {
+        // First token of the property definition: `async`, `*`, `get`, `set`,
+        // or the key itself. A method's [[SourceText]] starts here.
+        let start = self.cur.offset;
         if self.cur_is_exact("async") {
             let mark = self.mark();
             self.advance()?;
@@ -2893,7 +2971,8 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     let (gen_key, gen_name) = self.parse_obj_lit_key(depth)?;
                     if self.cur.kind == Tok::LParen {
-                        let func = self.parse_method_body(depth + 1, gen_name, true, true)?;
+                        let func =
+                            self.parse_method_body(depth + 1, gen_name, true, true, start)?;
                         return Ok(ObjProp::Method {
                             key: gen_key,
                             func,
@@ -2904,7 +2983,7 @@ impl<'a> Parser<'a> {
                 }
                 let (async_key, async_name) = self.parse_obj_lit_key(depth)?;
                 if self.cur.kind == Tok::LParen {
-                    let func = self.parse_method_body(depth + 1, async_name, true, false)?;
+                    let func = self.parse_method_body(depth + 1, async_name, true, false, start)?;
                     return Ok(ObjProp::Method {
                         key: async_key,
                         func,
@@ -2918,7 +2997,7 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let (gen_key, gen_name) = self.parse_obj_lit_key(depth)?;
             if self.cur.kind == Tok::LParen {
-                let func = self.parse_method_body(depth + 1, gen_name, false, true)?;
+                let func = self.parse_method_body(depth + 1, gen_name, false, true, start)?;
                 return Ok(ObjProp::Method {
                     key: gen_key,
                     func,
@@ -2943,7 +3022,7 @@ impl<'a> Parser<'a> {
             || (self.cur_is("set") && self.cur_is_exact("set"));
         let (key, method_name) = self.parse_obj_lit_key(depth)?;
         if self.cur.kind == Tok::LParen {
-            let func = self.parse_method_body(depth + 1, method_name, false, false)?;
+            let func = self.parse_method_body(depth + 1, method_name, false, false, start)?;
             return Ok(ObjProp::Method {
                 key,
                 func,
@@ -2963,7 +3042,7 @@ impl<'a> Parser<'a> {
                     MethodKind::Setter
                 };
                 let (real_key, method_name) = self.parse_obj_lit_key(depth)?;
-                let func = self.parse_method_body(depth + 1, method_name, false, false)?;
+                let func = self.parse_method_body(depth + 1, method_name, false, false, start)?;
                 // ECMA-262 §14.3.8/§14.3.9 early errors: getters take no
                 // formal parameters (even defaulted) and setters exactly one.
                 if kind == MethodKind::Getter && !func.params.is_empty() {
@@ -3156,6 +3235,7 @@ impl<'a> Parser<'a> {
         method: bool,
         is_async: bool,
         is_generator: bool,
+        start: usize,
     ) -> Result<Func, SyntaxError> {
         let outer_async = self.in_async;
         // The static-block await reservation does not cross the function
@@ -3233,6 +3313,9 @@ impl<'a> Parser<'a> {
         self.active_labels = outer_labels;
         let mut body = body_result?;
         self.expect(Tok::RBrace, "'}'")?;
+        // `last_end` is now the offset just past the closing brace, so the
+        // slice covers the whole production without trailing trivia.
+        let source = self.source_slice(start, self.last_end);
         let directive = has_use_strict(&body);
         if directive && params_are_non_simple(&params, rest.as_deref()) {
             return Err(self
@@ -3278,6 +3361,7 @@ impl<'a> Parser<'a> {
             is_async,
             is_generator,
             strict,
+            source,
         })
     }
 
@@ -3287,8 +3371,10 @@ impl<'a> Parser<'a> {
         name: Option<String>,
         is_async: bool,
         is_generator: bool,
+        start: usize,
     ) -> Result<Func, SyntaxError> {
-        let mut func = self.parse_function(depth, true, false, true, is_async, is_generator)?;
+        let mut func =
+            self.parse_function(depth, true, false, true, is_async, is_generator, start)?;
         func.name = name;
         // Object-literal methods inherit the surrounding strictness like any
         // function — only class bodies impose strict mode, and that arrives
@@ -3767,6 +3853,7 @@ impl<'a> Parser<'a> {
         depth: u32,
         expression: bool,
         decorators: Vec<Expr>,
+        start: usize,
     ) -> Result<Class, SyntaxError> {
         let name = if expression {
             if self.ident_text().is_some()
@@ -3874,6 +3961,10 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
+            // First token of the `MethodDefinition` production: the `static`
+            // modifier is a `ClassElement` prefix, not part of the method's
+            // [[SourceText]], while `*`, `async`, `get`, and `set` are.
+            let method_start = self.cur.offset;
             let method_generator = if self.cur.kind == Tok::Star {
                 self.advance()?;
                 true
@@ -3981,8 +4072,13 @@ impl<'a> Parser<'a> {
                     }
                     seen_constructor = true;
                 }
-                let func =
-                    self.parse_method_body(depth + 1, name_hint, method_async, method_generator)?;
+                let func = self.parse_method_body(
+                    depth + 1,
+                    name_hint,
+                    method_async,
+                    method_generator,
+                    method_start,
+                )?;
                 // ECMA-262 §14.3.8/§14.3.9 early errors: getters take no
                 // formal parameters (even defaulted) and setters exactly one.
                 if kind == MethodKind::Getter && !func.params.is_empty() {
@@ -4001,6 +4097,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Tok::RBrace, "'}'")?;
+        // The class's own text ends at its closing brace and is the
+        // `[[SourceText]]` its constructor exposes (ECMA-262 §20.2.3.5).
+        let source = self.source_slice(start, self.last_end);
         // ECMA-262 §15.7: class bodies are strict mode code regardless of
         // the surrounding context — propagate strictness into every element
         // and run the strict early-error pass here rather than relying on
@@ -4010,6 +4109,7 @@ impl<'a> Parser<'a> {
             super_class,
             decorators,
             elements,
+            source,
         };
         propagate_strict_class(&mut class);
         enforce_class(&class)?;

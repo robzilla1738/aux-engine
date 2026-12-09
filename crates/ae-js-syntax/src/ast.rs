@@ -118,6 +118,15 @@ pub struct Func {
     pub is_generator: bool,
     /// Inherited strictness or a `"use strict"` prologue.
     pub strict: bool,
+    /// Exact source text of the production that created this function
+    /// (`FunctionDeclaration`, `MethodDefinition`, `ArrowFunction`, ...),
+    /// byte-for-byte and with line terminators unnormalised. This is the
+    /// `[[SourceText]]` that `Function.prototype.toString` returns for a
+    /// user-defined function (ECMA-262 §20.2.3.5). `None` for functions the
+    /// engine synthesizes without source text (the `Function` constructor
+    /// and eval's parameter/body split), which fall back to the
+    /// NativeFunction form.
+    pub source: Option<String>,
 }
 
 /// Class declaration or expression.
@@ -132,6 +141,10 @@ pub struct Class {
     pub decorators: Vec<Expr>,
     /// Methods and fields in source order.
     pub elements: Vec<ClassElement>,
+    /// Exact source text of the `ClassDeclaration` / `ClassExpression`,
+    /// decorators included. A class constructor's `[[SourceText]]` is the
+    /// class itself, not its `constructor` method (ECMA-262 §20.2.3.5).
+    pub source: Option<String>,
 }
 
 /// One class element.

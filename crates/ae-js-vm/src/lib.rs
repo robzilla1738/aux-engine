@@ -3901,6 +3901,38 @@ probe(function() {
     }
 
     #[test]
+    fn function_to_string_reports_source_text_and_native_form() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.2.3.5 — a user-defined function returns the exact
+        // source text of its production, while built-ins and bound functions
+        // (no `[[SourceText]]`) return a string with NativeFunction syntax. A
+        // class constructor reports the class production, not `constructor`.
+        let value = eval(
+            &mut realm,
+            "var out = [];\n\
+             function decl(a) { return a; }\n\
+             var expr = function /*c*/ named() { return 1; };\n\
+             var arrow = (x) => x * 2;\n\
+             var obj = { /*b*/ m ( ) { } };\n\
+             class C { constructor() {} static s() {} }\n\
+             out.push(decl.toString(), expr.toString(), arrow.toString(), obj.m.toString(), C.toString(), C.s.toString());\n\
+             out.push(Array.prototype.map.toString().indexOf('[native code]') >= 0);\n\
+             out.push(decl.bind(null).toString().indexOf('[native code]') >= 0);\n\
+             out.join('|')",
+        )?;
+        assert_eq!(
+            value,
+            "function decl(a) { return a; }|\
+             function /*c*/ named() { return 1; }|\
+             (x) => x * 2|\
+             m ( ) { }|\
+             class C { constructor() {} static s() {} }|\
+             s() {}|true|true"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_async_function_constructor_and_eval_environment_after_await() -> Result<(), VmError>
     {
         let mut realm = realm()?;

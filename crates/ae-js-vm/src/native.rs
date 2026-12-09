@@ -5591,8 +5591,63 @@ fn fn_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<String, Fai
     if !vm.is_callable(this)? {
         return Err(vm.type_error("Function.prototype.toString requires a function"));
     }
-    let name = vm.function_name(this)?;
-    Ok(format!("function {name}() {{ [native code] }}"))
+    // ECMA-262 §20.2.3.5 step 2: a function object with a non-empty
+    // `[[SourceText]]` returns that text verbatim — user-defined functions,
+    // methods, accessors, arrows, generators, async functions, and class
+    // constructors all carry the exact source slice.
+    if let Some(text) = vm.function_source(this)? {
+        return Ok(text);
+    }
+    // Steps 3–5: built-ins, bound functions, proxies, and every other
+    // callable without source text return an implementation-defined string
+    // with NativeFunction syntax.
+    Ok(native_function_source(&vm.function_name(this)?))
+}
+
+/// `function <accessor?> <name?> ( ) { [native code] }` for a built-in or
+/// source-less callable.
+///
+/// The `name` is only emitted when it keeps the string inside the
+/// NativeFunction grammar (ECMA-262 §20.2.3.5 steps 3–5): the legacy RegExp
+/// statics are named `get $&` and the like, whose name is not an
+/// `IdentifierName`, so it is dropped rather than making the result
+/// unparseable as a NativeFunction.
+fn native_function_source(name: &str) -> String {
+    for accessor in ["get", "set"] {
+        let rest = name
+            .strip_prefix(accessor)
+            .and_then(|rest| rest.strip_prefix(' '));
+        if let Some(rest) = rest
+            && native_name_ok(rest)
+        {
+            return format!("function {accessor} {rest}() {{ [native code] }}");
+        }
+    }
+    if native_name_ok(name) {
+        format!("function {name}() {{ [native code] }}")
+    } else {
+        "function () { [native code] }".to_owned()
+    }
+}
+
+/// Whether `text` is a `PropertyName` the NativeFunction grammar accepts:
+/// an ASCII `IdentifierName`, or a computed `[ ... ]` name as the test262
+/// matcher handles it. Built-in names are ASCII, so a wider Unicode check is
+/// unnecessary; anything else falls back to an anonymous form, which the
+/// grammar always allows.
+fn native_name_ok(text: &str) -> bool {
+    if let Some(inner) = text.strip_prefix('[') {
+        let Some(name) = inner.strip_suffix(']') else {
+            return false;
+        };
+        return !name.contains(']');
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 fn array_push<'gc>(

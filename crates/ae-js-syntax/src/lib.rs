@@ -119,6 +119,65 @@ mod tests {
     }
 
     #[test]
+    fn function_nodes_carry_exact_source_text() -> Result<(), SyntaxError> {
+        // Spec: ECMA-262 §20.2.3.5 — a function's `[[SourceText]]` is the
+        // exact text of its own production, comments and all, starting at the
+        // first token (`static` excluded from a class method) and ending at the
+        // closing brace; trailing trivia never belongs to it.
+        let parsed = script(
+            "/*a*/function /*b*/ f /*c*/ ( ) /*d*/ { /*e*/ }/*f*/\
+             class C { static /*g*/ s ( ) { } }\n\
+             var arrow = ( x ) /*h*/ => x/*i*/;",
+        )?;
+        let Some(Stmt::Function { func, .. }) = parsed.body.first() else {
+            return Err(SyntaxError {
+                message: "expected a function declaration".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        assert_eq!(
+            func.source.as_deref(),
+            Some("function /*b*/ f /*c*/ ( ) /*d*/ { /*e*/ }")
+        );
+        let Some(Stmt::Class(class)) = parsed.body.get(1) else {
+            return Err(SyntaxError {
+                message: "expected a class declaration".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        let Some(ClassElement::Method { func, .. }) = class.elements.first() else {
+            return Err(SyntaxError {
+                message: "expected a class method".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        assert_eq!(func.source.as_deref(), Some("s ( ) { }"));
+        assert_eq!(
+            class.source.as_deref(),
+            Some("class C { static /*g*/ s ( ) { } }")
+        );
+        let Some(Stmt::Var { decls, .. }) = parsed.body.get(2) else {
+            return Err(SyntaxError {
+                message: "expected a variable statement".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        let Some(Expr::Arrow(func)) = decls.first().and_then(|decl| decl.init.as_ref()) else {
+            return Err(SyntaxError {
+                message: "expected an arrow function".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        assert_eq!(func.source.as_deref(), Some("( x ) /*h*/ => x"));
+        Ok(())
+    }
+
+    #[test]
     fn template_substitutions_use_expression_lexing() -> Result<(), SyntaxError> {
         // Spec: ECMA-262 §12.8.6. The closing brace of a substitution is the
         // first unmatched `}` in expression mode; template scanning resumes only after it.

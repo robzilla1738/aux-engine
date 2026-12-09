@@ -276,6 +276,13 @@ pub(crate) struct UsedStyle {
     pub break_before: BreakMode,
     pub break_after: BreakMode,
     pub break_inside: BreakMode,
+    /// Minimum line boxes left before a fragmentation break.
+    ///
+    /// Spec: CSS Fragmentation 3 §3.3 (`orphans`, `widows`): inherited positive
+    /// integers, initial 2.
+    pub orphans: usize,
+    /// Minimum line boxes left after a fragmentation break.
+    pub widows: usize,
     pub tab_size: f64,
     pub container: Option<ContainerKind>,
     pub container_names: Vec<String>,
@@ -349,6 +356,8 @@ pub(crate) fn resolve(
         break_before: break_mode(style, "break-before", "page-break-before")?,
         break_after: break_mode(style, "break-after", "page-break-after")?,
         break_inside: break_mode(style, "break-inside", "page-break-inside")?,
+        orphans: line_count(style, "orphans")?,
+        widows: line_count(style, "widows")?,
         tab_size: tab_size_of(style, font_size, inherited.root_font_size)?,
         container: container_kind_of(style)?,
         container_names: container_names_of(style)?,
@@ -1209,15 +1218,25 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
             }
         }
     }
-    expect_number(style, "widows", 2.0)?;
-    expect_number(style, "orphans", 2.0)?;
     Ok(())
 }
 
-fn expect_number(style: &ComputedStyle, name: &str, initial: f64) -> Result<(), LayoutError> {
+/// `orphans` and `widows` line-box minimums.
+///
+/// Spec: CSS Fragmentation 3 §3.3. The computed value is a positive integer and
+/// both properties are inherited, so the element's own computed style already
+/// carries the value. Zero and negative values are invalid declarations, which
+/// the cascade drops before this point.
+fn line_count(style: &ComputedStyle, name: &str) -> Result<usize, LayoutError> {
     match style.get(name) {
-        None => Ok(()),
-        Some(PropertyValue::Number(value)) if (value - initial).abs() <= 0.01 => Ok(()),
+        None => Ok(2),
+        Some(PropertyValue::Number(value)) => {
+            let count = finite_integer(*value).filter(|count| *count >= 1);
+            match count.and_then(|count| usize::try_from(count).ok()) {
+                Some(count) => Ok(count),
+                None => Err(LayoutError::unsupported(name, &value.to_string())),
+            }
+        }
         Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
     }
 }

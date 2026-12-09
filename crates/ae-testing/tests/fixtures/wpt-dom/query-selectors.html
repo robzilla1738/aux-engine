@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Selectors</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  var app = document.createElement("div");
+  app.setAttribute("id", "app");
+  document.body.appendChild(app);
+  var card = document.createElement("div");
+  card.setAttribute("class", "item");
+  app.appendChild(card);
+  var note = document.createElement("span");
+  note.setAttribute("id", "note");
+  card.appendChild(note);
+
+  assert_equals(document.querySelector("#note"), note);
+  assert_equals(app.querySelector("div.item"), card);
+  assert_equals(app.querySelectorAll("div").length, 1);
+  assert_true(note.matches("span"));
+  assert_equals(note.closest(".item"), card);
+  assert_equals(app.querySelector("#missing"), null);
+}, "querySelector(All), matches, closest");
+</script>

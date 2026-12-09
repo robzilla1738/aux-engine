@@ -226,6 +226,15 @@ impl WindowProxy {
     pub fn document(&self) -> Option<Ref<'_, Document>> {
         self.dom.as_ref().map(dom::borrow)
     }
+
+    /// Sets the per-eval bytecode instruction budget for this realm.
+    ///
+    /// [`Realm::set_instruction_fuel`]'s embedder hook. `u64::MAX` (the default)
+    /// is effectively unlimited; conformance harnesses use a finite budget so a
+    /// runaway test becomes a host error instead of a hung process.
+    pub fn set_instruction_fuel(&mut self, fuel: u64) {
+        self.realm.set_instruction_fuel(fuel);
+    }
 }
 
 struct RuntimeStorageHost {

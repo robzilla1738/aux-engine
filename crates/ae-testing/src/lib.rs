@@ -13,6 +13,7 @@ pub mod test262_vm;
 pub mod url_suite;
 pub mod wasm_suite;
 pub mod wpt;
+pub mod wpt_dom;
 
 /// Pass/total summary for a single test directory (for example `css-break` or `dom`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

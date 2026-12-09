@@ -1,0 +1,1304 @@
+//! First WPT execution harness for DOM tests over the JavaScript DOM bridge.
+//!
+//! Spec: WHATWG DOM §4 (nodes, attributes, selectors) and WHATWG HTML §7.3
+//! (`Window.document`), exercised through [`ae_runtime::WindowProxy`]. Subtest
+//! reporting follows the `web-platform-tests` `testharness.js` contract for the
+//! synchronous surface plus `promise_test`.
+//!
+//! A run is one realm per test file: install the bridge, evaluate
+//! [`HARNESS_PRELUDE`] (engine code, not vendored WPT), then evaluate each inline
+//! script block in source order. The prelude records subtest rows in
+//! `__wpt.results`; the runner reads them back with `JSON.stringify` and parses
+//! them with `ae-specgen`, so a harness bug cannot silently become a pass.
+//!
+//! Status policy, applied uniformly to every file:
+//! * `PASS` — the prelude completed the subtest without an exception.
+//! * `FAIL` — an assertion failed, a `promise_test` rejected, or a test body
+//!   returned the wrong shape.
+//! * `ERROR` — the harness itself could not run the subtest: an exception escaped
+//!   a script block with no active test, the prelude could not be evaluated, or the
+//!   results were unreadable.
+//! * `UNSUPPORTED` — the subtest could not execute because the bridge lacks an
+//!   API (`ReferenceError`/`TypeError` naming a missing global or callable), or
+//!   the test declared an optional feature unsupported.
+//!
+//! `async_test` is reported `UNSUPPORTED` rather than faked, and a `promise_test`
+//! that never settles is `FAIL`. Nothing is skipped silently: a file with no
+//! inline script still gets a file row with `executed_scripts: 0` and a note.
+//!
+//! `missing_apis` is collected from `UNSUPPORTED` subtest rows only: those are the
+//! rows where a test could not run because the bridge lacks the surface. An
+//! `ERROR` row's full message is retained in the file row, so an uncaught
+//! top-level `ReferenceError` is still visible; it is not folded into the API
+//! list because skipped external helper scripts produce the same shape.
+//!
+//! Each file runs in the production `GcConfig` cage (the small embedder cage in
+//! [`WindowProxy::new`] is too small for this corpus) with a finite instruction
+//! budget, so a runaway test becomes a host-error row rather than a hang.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ae_gc::GcConfig;
+use ae_runtime::WindowProxy;
+use ae_specgen::{JsonValue, parse_json, to_json_string_pretty};
+
+/// Engine-owned `testharness.js` subset evaluated before every test file.
+///
+/// Kept as a JavaScript asset so the harness reads as one reviewable unit.
+pub const HARNESS_PRELUDE: &str = include_str!("wpt_dom_prelude.js");
+
+/// Per-script bytecode budget. Generous for any `dom/nodes` test, small enough
+/// that a runaway loop becomes a deterministic host-error row instead of a hang.
+pub const INSTRUCTION_FUEL: u64 = 50_000_000;
+
+/// Machine-readable subtest status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SubtestStatus {
+    /// Assertions passed and the subtest completed.
+    Pass,
+    /// An assertion failed or a promise rejected.
+    Fail,
+    /// The harness could not run the subtest.
+    Error,
+    /// The bridge surface needed by the subtest is absent.
+    Unsupported,
+}
+
+impl SubtestStatus {
+    /// Canonical uppercase spelling used in JSON evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Error => "ERROR",
+            Self::Unsupported => "UNSUPPORTED",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "PASS" => Some(Self::Pass),
+            "FAIL" => Some(Self::Fail),
+            "ERROR" => Some(Self::Error),
+            "UNSUPPORTED" => Some(Self::Unsupported),
+            _ => None,
+        }
+    }
+}
+
+/// One subtest row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtestResult {
+    /// Test name as written by the test file.
+    pub name: String,
+    /// Outcome.
+    pub status: SubtestStatus,
+    /// Diagnostic message; empty for a clean pass.
+    pub message: String,
+    /// Thrown error's `name`, used only to classify missing bridge surface.
+    pub error_name: String,
+}
+
+/// One executed (or deliberately not executed) test file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileResult {
+    /// Path relative to the `--tests` root, with `/` separators.
+    pub path: String,
+    /// Number of inline script blocks evaluated.
+    pub executed_scripts: usize,
+    /// External `<script src=...>` includes skipped by design.
+    pub skipped_external: Vec<String>,
+    /// Structural notes such as skipped module scripts or a missing inline script.
+    pub notes: Vec<String>,
+    /// Subtest rows in registration order, followed by harness rows.
+    pub subtests: Vec<SubtestResult>,
+}
+
+impl FileResult {
+    /// Count of rows with `status`.
+    #[must_use]
+    pub fn count(&self, status: SubtestStatus) -> usize {
+        self.subtests
+            .iter()
+            .filter(|row| row.status == status)
+            .count()
+    }
+}
+
+/// A missing bridge API observed by one or more subtests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingApi {
+    /// Global or callable the tests expected to exist.
+    pub name: String,
+    /// Number of subtest rows that reported it.
+    pub occurrences: usize,
+    /// Files that reported it, sorted.
+    pub files: Vec<String>,
+}
+
+/// Whole-run totals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Files matched by `--filter`/`--limit` and selected for execution.
+    pub files_selected: usize,
+    /// Files that evaluated at least one inline script.
+    pub files_executed: usize,
+    /// Files that produced at least one subtest row.
+    pub files_with_subtests: usize,
+    /// Total subtest rows.
+    pub subtests: usize,
+    /// `PASS` rows.
+    pub pass: usize,
+    /// `FAIL` rows.
+    pub fail: usize,
+    /// `ERROR` rows.
+    pub error: usize,
+    /// `UNSUPPORTED` rows.
+    pub unsupported: usize,
+    /// `UNSUPPORTED` rows whose missing API could not be named (the VM reports
+    /// `Value is not a function` without the property that was absent).
+    pub unresolved_unsupported: usize,
+    /// Candidate files in the tests tree whose extension this harness does not run.
+    pub skipped_by_extension: usize,
+}
+
+/// Aggregated run report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunReport {
+    /// `--tests` path as supplied by the caller.
+    pub tests: String,
+    /// `--filter` substring, when supplied.
+    pub filter: Option<String>,
+    /// `--limit`, when supplied.
+    pub limit: Option<usize>,
+    /// Per-file rows sorted by path.
+    pub files: Vec<FileResult>,
+    /// Missing bridge surface, sorted by name.
+    pub missing_apis: Vec<MissingApi>,
+    /// Totals.
+    pub totals: Totals,
+}
+
+/// Options for [`run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Directory or single file to execute.
+    pub tests: PathBuf,
+    /// Only run paths containing this substring.
+    pub filter: Option<String>,
+    /// Maximum number of files to execute after filtering.
+    pub limit: Option<usize>,
+}
+
+/// Loader or usage failure. Conformance outcomes never produce an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WptDomError {
+    /// The tests path could not be read.
+    Io(String),
+    /// The caller supplied an unusable path.
+    Usage(String),
+}
+
+impl std::fmt::Display for WptDomError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(message) => write!(formatter, "WPT DOM I/O error: {message}"),
+            Self::Usage(message) => write!(formatter, "WPT DOM usage error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for WptDomError {}
+
+/// One inline script block extracted from a test file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptBlock {
+    /// 1-based ordinal among all `<script>` elements in the file.
+    pub ordinal: usize,
+    /// 1-based line where the block's content begins.
+    pub line: usize,
+    /// JavaScript source of the block.
+    pub source: String,
+}
+
+/// Result of extracting the runnable scripts of one test file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractedScripts {
+    /// Runnable inline blocks in source order.
+    pub blocks: Vec<ScriptBlock>,
+    /// `<script src=...>` includes, which this lane does not load.
+    pub skipped_external: Vec<String>,
+    /// Module scripts, which this lane does not load.
+    pub skipped_modules: usize,
+    /// Scripts with a non-JavaScript `type`.
+    pub skipped_types: usize,
+}
+
+/// Extracts the runnable scripts of `path` from `source`.
+///
+/// `.any.js` files are one script block. `.html` files contribute inline
+/// `<script>` blocks without `src`; module scripts and non-JavaScript `type`
+/// values are recorded as skipped instead of being executed as classic scripts.
+#[must_use]
+pub fn extract_test_source(path: &Path, source: &str) -> ExtractedScripts {
+    if is_any_js(path) {
+        return ExtractedScripts {
+            blocks: vec![ScriptBlock {
+                ordinal: 1,
+                line: 1,
+                source: source.to_owned(),
+            }],
+            ..ExtractedScripts::default()
+        };
+    }
+    extract_html_scripts(source)
+}
+
+fn is_any_js(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".any.js"))
+}
+
+/// Extracts inline classic `<script>` blocks from an HTML document.
+#[must_use]
+pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
+    let lower = source.to_ascii_lowercase();
+    let mut extracted = ExtractedScripts::default();
+    let mut cursor = 0usize;
+    let mut ordinal = 0usize;
+    while let Some(offset) = lower[cursor..].find("<script") {
+        let tag_start = cursor + offset;
+        let after_name = tag_start + "<script".len();
+        let boundary = lower[after_name..].chars().next();
+        let is_tag = boundary.is_some_and(|ch| ch.is_ascii_whitespace() || ch == '>' || ch == '/');
+        if !is_tag {
+            cursor = after_name;
+            continue;
+        }
+        let Some(open_end_offset) = lower[after_name..].find('>') else {
+            break;
+        };
+        let open_end = after_name + open_end_offset;
+        let attributes = &lower[after_name..open_end];
+        let Some(close_offset) = lower[open_end..].find("</script") else {
+            break;
+        };
+        let close_start = open_end + close_offset;
+        let content_start = open_end + 1;
+        let content = &source[content_start..close_start];
+        let content_line = 1 + source[..content_start]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        ordinal += 1;
+
+        if let Some(src) = attribute_value(attributes, "src") {
+            extracted.skipped_external.push(src.to_owned());
+            cursor = close_start + "</script".len();
+            continue;
+        }
+        match attribute_value(attributes, "type") {
+            Some(kind) if is_module_type(kind) => extracted.skipped_modules += 1,
+            Some(kind) if !is_classic_script_type(kind) => extracted.skipped_types += 1,
+            _ if !content.trim().is_empty() => extracted.blocks.push(ScriptBlock {
+                ordinal,
+                line: content_line,
+                source: content.to_owned(),
+            }),
+            _ => {}
+        }
+        cursor = close_start + "</script".len();
+    }
+    extracted
+}
+
+fn is_module_type(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("module")
+}
+
+fn is_classic_script_type(kind: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    kind.is_empty()
+        || kind == "text/javascript"
+        || kind == "application/javascript"
+        || kind == "text/ecmascript"
+        || kind == "application/ecmascript"
+        || kind == "application/x-javascript"
+}
+
+/// Returns the raw value of the `name` attribute in a lowercased tag attribute list.
+fn attribute_value<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attributes.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        if bytes[index] == b'/' {
+            index += 1;
+            continue;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && bytes[index] != b'='
+            && bytes[index] != b'/'
+        {
+            index += 1;
+        }
+        let attribute = &attributes[name_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            let value = if index < bytes.len() && (bytes[index] == b'"' || bytes[index] == b'\'') {
+                let quote = bytes[index];
+                index += 1;
+                let value_start = index;
+                while index < bytes.len() && bytes[index] != quote {
+                    index += 1;
+                }
+                let value = &attributes[value_start..index.min(bytes.len())];
+                if index < bytes.len() {
+                    index += 1;
+                }
+                value
+            } else {
+                let value_start = index;
+                while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                    index += 1;
+                }
+                &attributes[value_start..index]
+            };
+            if attribute.eq_ignore_ascii_case(name) {
+                return Some(value);
+            }
+        } else if attribute.eq_ignore_ascii_case(name) {
+            return Some("");
+        }
+    }
+    None
+}
+
+/// Executes every selected test file and aggregates the report.
+///
+/// # Errors
+/// Returns [`WptDomError`] when `options.tests` cannot be read or is neither a
+/// directory nor a file.
+pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
+    let (mut files, skipped_by_extension) = collect_test_files(&options.tests)?;
+    files.sort();
+    let mut selected: Vec<(PathBuf, String)> = Vec::new();
+    for file in files {
+        let label = relative_label(&options.tests, &file);
+        if let Some(filter) = &options.filter
+            && !label.contains(filter.as_str())
+        {
+            continue;
+        }
+        selected.push((file, label));
+    }
+    if let Some(limit) = options.limit {
+        selected.truncate(limit);
+    }
+
+    let mut results = Vec::with_capacity(selected.len());
+    for (path, label) in &selected {
+        results.push(run_file(path, label));
+    }
+
+    let mut totals = Totals {
+        files_selected: results.len(),
+        skipped_by_extension,
+        ..Totals::default()
+    };
+    for result in &results {
+        if result.executed_scripts > 0 {
+            totals.files_executed += 1;
+        }
+        if !result.subtests.is_empty() {
+            totals.files_with_subtests += 1;
+        }
+        totals.subtests += result.subtests.len();
+        totals.pass += result.count(SubtestStatus::Pass);
+        totals.fail += result.count(SubtestStatus::Fail);
+        totals.error += result.count(SubtestStatus::Error);
+        totals.unsupported += result.count(SubtestStatus::Unsupported);
+        totals.unresolved_unsupported += result
+            .subtests
+            .iter()
+            .filter(|row| {
+                row.status == SubtestStatus::Unsupported && missing_api_name(&row.message).is_none()
+            })
+            .count();
+    }
+
+    Ok(RunReport {
+        tests: options.tests.display().to_string(),
+        filter: options.filter.clone(),
+        limit: options.limit,
+        missing_apis: collect_missing_apis(&results),
+        files: results,
+        totals,
+    })
+}
+
+fn relative_label(root: &Path, file: &Path) -> String {
+    if root.is_file() {
+        return file.file_name().map_or_else(
+            || file.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    }
+    let relative = file.strip_prefix(root).unwrap_or(file);
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn collect_test_files(root: &Path) -> Result<(Vec<PathBuf>, usize), WptDomError> {
+    if root.is_file() {
+        return Ok((vec![root.to_path_buf()], 0));
+    }
+    if !root.is_dir() {
+        return Err(WptDomError::Usage(format!(
+            "--tests path {} is neither a file nor a directory",
+            root.display()
+        )));
+    }
+    let mut tests = Vec::new();
+    let mut other = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|error| WptDomError::Io(format!("read {}: {error}", directory.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                WptDomError::Io(format!("entry in {}: {error}", directory.display()))
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if is_supported_test(&path) {
+                tests.push(path);
+            } else {
+                other += 1;
+            }
+        }
+    }
+    Ok((tests, other))
+}
+
+fn is_supported_test(path: &Path) -> bool {
+    if is_any_js(path) {
+        return true;
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
+}
+
+fn run_file(path: &Path, label: &str) -> FileResult {
+    let mut result = FileResult {
+        path: label.to_owned(),
+        executed_scripts: 0,
+        skipped_external: Vec::new(),
+        notes: Vec::new(),
+        subtests: Vec::new(),
+    };
+    let Some(source) = read_source(path, &mut result) else {
+        return result;
+    };
+    let extracted = extract_test_source(path, &source);
+    record_extraction(&mut result, &extracted);
+    if extracted.blocks.is_empty() {
+        return result;
+    }
+    let Some(mut window) = open_window(&mut result) else {
+        return result;
+    };
+    if !install_harness(&mut window, &mut result, label) {
+        return result;
+    }
+    let mut harness_rows = Vec::new();
+    evaluate_blocks(
+        &mut window,
+        &extracted.blocks,
+        &mut result,
+        &mut harness_rows,
+    );
+    finish_harness(&mut window, &mut result, &mut harness_rows);
+    result.subtests.extend(harness_rows);
+    result
+}
+
+fn read_source(path: &Path, result: &mut FileResult) -> Option<String> {
+    let Ok(bytes) = fs::read(path) else {
+        result.notes.push("read-error".to_owned());
+        result.subtests.push(harness_row(
+            "<file>",
+            SubtestStatus::Error,
+            format!("cannot read {}", path.display()),
+        ));
+        return None;
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            result.notes.push("invalid-utf8".to_owned());
+            Some(String::from_utf8_lossy(error.as_bytes()).into_owned())
+        }
+    }
+}
+
+fn record_extraction(result: &mut FileResult, extracted: &ExtractedScripts) {
+    result
+        .skipped_external
+        .clone_from(&extracted.skipped_external);
+    if extracted.skipped_modules > 0 {
+        result.notes.push(format!(
+            "skipped-module-scripts: {}",
+            extracted.skipped_modules
+        ));
+    }
+    if extracted.skipped_types > 0 {
+        result.notes.push(format!(
+            "skipped-non-js-scripts: {}",
+            extracted.skipped_types
+        ));
+    }
+    if extracted.blocks.is_empty() {
+        result.notes.push(if extracted.skipped_external.is_empty() {
+            "no-inline-scripts".to_owned()
+        } else {
+            "only-external-scripts".to_owned()
+        });
+    }
+}
+
+fn open_window(result: &mut FileResult) -> Option<WindowProxy> {
+    let Ok(mut window) = WindowProxy::with_config(GcConfig::default()) else {
+        result.subtests.push(harness_row(
+            "<realm>",
+            SubtestStatus::Error,
+            "the JavaScript realm could not be created".to_owned(),
+        ));
+        return None;
+    };
+    window.set_instruction_fuel(INSTRUCTION_FUEL);
+    if let Err(error) = window.install_dom() {
+        result.subtests.push(harness_row(
+            "<realm>",
+            SubtestStatus::Error,
+            format!("the DOM bridge could not be installed: {error}"),
+        ));
+        return None;
+    }
+    Some(window)
+}
+
+fn install_harness(window: &mut WindowProxy, result: &mut FileResult, label: &str) -> bool {
+    if let Err(message) = evaluate(window, HARNESS_PRELUDE) {
+        result.subtests.push(harness_row(
+            "<harness>",
+            SubtestStatus::Error,
+            format!("harness prelude failed: {message}"),
+        ));
+        return false;
+    }
+    let set_file = format!("__wpt.file = {};", js_string_literal(label));
+    if let Err(message) = evaluate(window, &set_file) {
+        result.subtests.push(harness_row(
+            "<harness>",
+            SubtestStatus::Error,
+            format!("harness prelude could not be named: {message}"),
+        ));
+        return false;
+    }
+    true
+}
+
+fn evaluate_blocks(
+    window: &mut WindowProxy,
+    blocks: &[ScriptBlock],
+    result: &mut FileResult,
+    harness_rows: &mut Vec<SubtestResult>,
+) {
+    for block in blocks {
+        result.executed_scripts += 1;
+        let Err(error) = window.eval(&block.source) else {
+            continue;
+        };
+        let (name, message) = vm_error_parts(&error);
+        let single = evaluate(window, "__wpt.single !== null").is_ok_and(|value| value == "true");
+        if !single || fold_single_error(window, &name, &message).is_err() {
+            harness_rows.push(harness_row(
+                &script_label(block),
+                SubtestStatus::Error,
+                format!("{name}: {message}"),
+            ));
+        }
+    }
+}
+
+fn fold_single_error(window: &mut WindowProxy, name: &str, message: &str) -> Result<(), String> {
+    let script = format!(
+        "__wpt.singleError({}, {});",
+        js_string_literal(name),
+        js_string_literal(message)
+    );
+    evaluate(window, &script).map(|_| ())
+}
+
+fn finish_harness(
+    window: &mut WindowProxy,
+    result: &mut FileResult,
+    harness_rows: &mut Vec<SubtestResult>,
+) {
+    if let Err(message) = evaluate(window, "__wpt.finish()") {
+        harness_rows.push(harness_row(
+            "<harness>",
+            SubtestStatus::Error,
+            format!("harness could not finish: {message}"),
+        ));
+    }
+    match evaluate(window, "JSON.stringify(__wpt.results)") {
+        Ok(json) => match parse_results(&json) {
+            Ok(rows) => result.subtests.extend(rows),
+            Err(message) => harness_rows.push(harness_row(
+                "<harness>",
+                SubtestStatus::Error,
+                format!("unreadable harness results: {message}"),
+            )),
+        },
+        Err(message) => harness_rows.push(harness_row(
+            "<harness>",
+            SubtestStatus::Error,
+            format!("unreadable harness results: {message}"),
+        )),
+    }
+    if result.subtests.is_empty() && harness_rows.is_empty() {
+        result.notes.push("no-subtests".to_owned());
+    }
+}
+
+fn script_label(block: &ScriptBlock) -> String {
+    format!("<script #{} line {}>", block.ordinal, block.line)
+}
+
+fn harness_row(name: &str, status: SubtestStatus, message: String) -> SubtestResult {
+    SubtestResult {
+        name: name.to_owned(),
+        status,
+        message,
+        error_name: String::new(),
+    }
+}
+
+fn evaluate(window: &mut WindowProxy, source: &str) -> Result<String, String> {
+    window
+        .eval(source)
+        .map(|outcome| outcome.value)
+        .map_err(|error| error.to_string())
+}
+
+/// Parses the prelude's `__wpt.results` JSON into subtest rows.
+///
+/// A `FAIL` row whose error names missing bridge surface becomes `UNSUPPORTED`;
+/// this is the single place where that policy is applied.
+fn parse_results(json: &str) -> Result<Vec<SubtestResult>, String> {
+    let value = parse_json(json).map_err(|error| format!("JSON: {error}"))?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "harness results must be a JSON array".to_owned())?;
+    let mut results = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("results[{index}] must be an object"))?;
+        let name = object
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("<unnamed>")
+            .to_owned();
+        let raw_status = object
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("ERROR");
+        let message = object
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let error_name = object
+            .get("error_name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut status = SubtestStatus::parse(raw_status)
+            .ok_or_else(|| format!("results[{index}] has unknown status '{raw_status}'"))?;
+        if status == SubtestStatus::Fail && is_missing_surface(&error_name, &message) {
+            status = SubtestStatus::Unsupported;
+        }
+        results.push(SubtestResult {
+            name,
+            status,
+            message,
+            error_name,
+        });
+    }
+    Ok(results)
+}
+
+fn is_missing_surface(error_name: &str, message: &str) -> bool {
+    matches!(error_name, "ReferenceError" | "TypeError") && has_missing_surface_pattern(message)
+}
+
+fn has_missing_surface_pattern(message: &str) -> bool {
+    message.contains(" is not defined")
+        || message.contains(" is not a function")
+        || message.contains(" is not a constructor")
+        || message.contains("Cannot read properties of null or undefined")
+        || message.contains("Cannot set properties of null or undefined")
+}
+
+/// Extracts the named global or callable from a missing-surface message.
+fn missing_api_name(message: &str) -> Option<String> {
+    for suffix in [
+        " is not defined",
+        " is not a constructor",
+        " is not a function",
+    ] {
+        if let Some(index) = message.find(suffix) {
+            let prefix = message[..index].trim_end();
+            let start = prefix
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| !is_identifier_char(*ch))
+                .map_or(0, |(index, ch)| index + ch.len_utf8());
+            let token = &prefix[start..];
+            if token.is_empty() || token == "Value" {
+                return None;
+            }
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+fn is_identifier_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '.')
+}
+
+fn collect_missing_apis(files: &[FileResult]) -> Vec<MissingApi> {
+    let mut by_name: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    for file in files {
+        for row in &file.subtests {
+            if row.status != SubtestStatus::Unsupported {
+                continue;
+            }
+            let Some(name) = missing_api_name(&row.message) else {
+                continue;
+            };
+            let entry = by_name.entry(name).or_insert_with(|| (0, Vec::new()));
+            entry.0 += 1;
+            if !entry.1.iter().any(|existing| existing == &file.path) {
+                entry.1.push(file.path.clone());
+            }
+        }
+    }
+    by_name
+        .into_iter()
+        .map(|(name, (occurrences, mut files))| {
+            files.sort();
+            MissingApi {
+                name,
+                occurrences,
+                files,
+            }
+        })
+        .collect()
+}
+
+fn vm_error_parts(error: &ae_js_vm::VmError) -> (String, String) {
+    match error {
+        ae_js_vm::VmError::Exception { name, message } => (name.clone(), message.clone()),
+        ae_js_vm::VmError::Syntax(message) => ("SyntaxError".to_owned(), message.clone()),
+        ae_js_vm::VmError::Compile(message) => ("CompileError".to_owned(), message.clone()),
+        ae_js_vm::VmError::Resolution(message) => ("ResolutionError".to_owned(), message.clone()),
+        ae_js_vm::VmError::Host(message) => ("HostError".to_owned(), message.clone()),
+    }
+}
+
+/// Escapes `text` as a JavaScript string literal, including quotes and newlines.
+#[must_use]
+pub fn js_string_literal(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len() + 2);
+    literal.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => literal.push_str("\\\""),
+            '\\' => literal.push_str("\\\\"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            other if u32::from(other) < 0x20 => {
+                let _ = write!(literal, "\\u{:04x}", u32::from(other));
+            }
+            other => literal.push(other),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+/// Renders the report as deterministic pretty JSON.
+#[must_use]
+pub fn report_json(report: &RunReport) -> String {
+    let mut root = BTreeMap::new();
+    root.insert("schema".to_owned(), json_u64(1));
+    root.insert(
+        "harness".to_owned(),
+        JsonValue::String("aux-engine/wpt-dom-testharness".to_owned()),
+    );
+    root.insert("tests".to_owned(), JsonValue::String(report.tests.clone()));
+    root.insert(
+        "filter".to_owned(),
+        report
+            .filter
+            .as_ref()
+            .map_or(JsonValue::Null, |value| JsonValue::String(value.clone())),
+    );
+    root.insert(
+        "limit".to_owned(),
+        report.limit.map_or(JsonValue::Null, json_u64),
+    );
+    root.insert(
+        "files".to_owned(),
+        JsonValue::Array(report.files.iter().map(file_json).collect()),
+    );
+    root.insert(
+        "missing_apis".to_owned(),
+        JsonValue::Array(
+            report
+                .missing_apis
+                .iter()
+                .map(|api| {
+                    let mut row = BTreeMap::new();
+                    row.insert("name".to_owned(), JsonValue::String(api.name.clone()));
+                    row.insert("occurrences".to_owned(), json_u64(api.occurrences));
+                    row.insert(
+                        "files".to_owned(),
+                        JsonValue::Array(
+                            api.files
+                                .iter()
+                                .map(|file| JsonValue::String(file.clone()))
+                                .collect(),
+                        ),
+                    );
+                    JsonValue::Object(row)
+                })
+                .collect(),
+        ),
+    );
+    let totals = &report.totals;
+    let mut totals_object = BTreeMap::new();
+    totals_object.insert("files_selected".to_owned(), json_u64(totals.files_selected));
+    totals_object.insert("files_executed".to_owned(), json_u64(totals.files_executed));
+    totals_object.insert(
+        "files_with_subtests".to_owned(),
+        json_u64(totals.files_with_subtests),
+    );
+    totals_object.insert("subtests".to_owned(), json_u64(totals.subtests));
+    totals_object.insert("pass".to_owned(), json_u64(totals.pass));
+    totals_object.insert("fail".to_owned(), json_u64(totals.fail));
+    totals_object.insert("error".to_owned(), json_u64(totals.error));
+    totals_object.insert("unsupported".to_owned(), json_u64(totals.unsupported));
+    totals_object.insert(
+        "unresolved_unsupported".to_owned(),
+        json_u64(totals.unresolved_unsupported),
+    );
+    totals_object.insert(
+        "skipped_by_extension".to_owned(),
+        json_u64(totals.skipped_by_extension),
+    );
+    root.insert("totals".to_owned(), JsonValue::Object(totals_object));
+    format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+fn file_json(file: &FileResult) -> JsonValue {
+    let mut object = BTreeMap::new();
+    object.insert("path".to_owned(), JsonValue::String(file.path.clone()));
+    object.insert(
+        "executed_scripts".to_owned(),
+        json_u64(file.executed_scripts),
+    );
+    object.insert(
+        "skipped_external".to_owned(),
+        JsonValue::Array(
+            file.skipped_external
+                .iter()
+                .map(|src| JsonValue::String(src.clone()))
+                .collect(),
+        ),
+    );
+    object.insert(
+        "notes".to_owned(),
+        JsonValue::Array(
+            file.notes
+                .iter()
+                .map(|note| JsonValue::String(note.clone()))
+                .collect(),
+        ),
+    );
+    let mut counts = BTreeMap::new();
+    for status in [
+        SubtestStatus::Pass,
+        SubtestStatus::Fail,
+        SubtestStatus::Error,
+        SubtestStatus::Unsupported,
+    ] {
+        counts.insert(status.as_str().to_owned(), json_u64(file.count(status)));
+    }
+    object.insert("counts".to_owned(), JsonValue::Object(counts));
+    object.insert(
+        "subtests".to_owned(),
+        JsonValue::Array(
+            file.subtests
+                .iter()
+                .map(|row| {
+                    let mut row_object = BTreeMap::new();
+                    row_object.insert("name".to_owned(), JsonValue::String(row.name.clone()));
+                    row_object.insert(
+                        "status".to_owned(),
+                        JsonValue::String(row.status.as_str().to_owned()),
+                    );
+                    row_object.insert("message".to_owned(), JsonValue::String(row.message.clone()));
+                    if !row.error_name.is_empty() {
+                        row_object.insert(
+                            "error_name".to_owned(),
+                            JsonValue::String(row.error_name.clone()),
+                        );
+                    }
+                    JsonValue::Object(row_object)
+                })
+                .collect(),
+        ),
+    );
+    JsonValue::Object(object)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn json_u64(value: usize) -> JsonValue {
+    JsonValue::Number(value as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = r#"<!doctype html>
+<title>fixture</title>
+<script src="/resources/testharness.js"></script>
+<div id="log"></div>
+<script>
+test(function () { assert_true(true); }, "inline");
+</script>
+<script type="module">import "./helper.js";</script>
+<script type="text/template"><b>not javascript</b></script>
+<SCRIPT type="text/javascript">
+test(function () { assert_true(true); }, "upper case tag");
+</SCRIPT>
+"#;
+
+    fn block_sources(extracted: &ExtractedScripts) -> Vec<&str> {
+        extracted
+            .blocks
+            .iter()
+            .map(|block| block.source.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn extracts_inline_classic_scripts_and_records_skips() {
+        let extracted = extract_html_scripts(PAGE);
+        assert_eq!(extracted.blocks.len(), 2);
+        assert_eq!(
+            extracted.skipped_external,
+            vec!["/resources/testharness.js"]
+        );
+        assert_eq!(extracted.skipped_modules, 1);
+        assert_eq!(extracted.skipped_types, 1);
+        let sources = block_sources(&extracted);
+        assert!(sources[0].contains("inline"));
+        assert!(sources[1].contains("upper case tag"));
+        // Ordinals count every `<script>` element; the module and template
+        // scripts are not renumbered away.
+        assert_eq!(extracted.blocks[0].ordinal, 2);
+        assert_eq!(extracted.blocks[1].ordinal, 5);
+        assert!(extracted.blocks[1].line > extracted.blocks[0].line);
+    }
+
+    #[test]
+    fn empty_inline_scripts_are_not_blocks() {
+        let extracted = extract_html_scripts("<script>\n\n</script><script src='x.js'></script>");
+        assert_eq!(extracted.blocks, []);
+        assert_eq!(extracted.skipped_external, vec!["x.js"]);
+    }
+
+    #[test]
+    fn reads_quoted_and_bare_attributes() {
+        assert_eq!(
+            attribute_value(" src = \"/a.js\" id=log", "src"),
+            Some("/a.js")
+        );
+        assert_eq!(attribute_value(" src='/b.js'", "src"), Some("/b.js"));
+        assert_eq!(attribute_value(" type=module", "type"), Some("module"));
+        assert_eq!(attribute_value(" data-src=\"y\"", "src"), None);
+        assert_eq!(attribute_value(" id=log", "src"), None);
+        assert_eq!(attribute_value(" src", "src"), Some(""));
+        assert_eq!(attribute_value(" srcdoc=\"<p>\"", "src"), None);
+    }
+
+    #[test]
+    fn any_js_is_one_block_and_html_is_scanned() {
+        let any = extract_test_source(Path::new("nodes/case.any.js"), "test(function () {});");
+        assert_eq!(any.blocks.len(), 1);
+        assert_eq!(any.skipped_external.len(), 0);
+        let html = extract_test_source(Path::new("nodes/case.html"), PAGE);
+        assert_eq!(html.blocks.len(), 2);
+    }
+
+    #[test]
+    fn parses_prelude_rows_and_upgrades_missing_surface_to_unsupported()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let json = r#"[
+            {"name": "passes", "status": "PASS", "message": "", "error_name": ""},
+            {"name": "asserts", "status": "FAIL", "message": "assert_equals: expected 1 but got 2", "error_name": "AssertionError"},
+            {"name": "missing global", "status": "FAIL", "message": "ReferenceError: Element is not defined", "error_name": "ReferenceError"},
+            {"name": "missing method", "status": "FAIL", "message": "TypeError: Value is not a function", "error_name": "TypeError"},
+            {"name": "missing member", "status": "FAIL", "message": "TypeError: Cannot read properties of null or undefined", "error_name": "TypeError"},
+            {"name": "optional", "status": "UNSUPPORTED", "message": "assert_implements_optional: optional feature is not implemented", "error_name": "OptionalFeatureUnsupportedError"}
+        ]"#;
+        let rows = parse_results(json)?;
+        assert_eq!(rows[0].status, SubtestStatus::Pass);
+        assert_eq!(rows[1].status, SubtestStatus::Fail);
+        assert_eq!(rows[2].status, SubtestStatus::Unsupported);
+        assert_eq!(rows[3].status, SubtestStatus::Unsupported);
+        assert_eq!(rows[4].status, SubtestStatus::Unsupported);
+        assert_eq!(rows[5].status, SubtestStatus::Unsupported);
+        assert_eq!(rows[2].error_name, "ReferenceError");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_harness_results() {
+        assert!(parse_results("{}").is_err());
+        assert!(parse_results("[1]").is_err());
+        assert!(parse_results(r#"[{"name": "x", "status": "PENDING"}]"#).is_err());
+        assert!(parse_results("not json").is_err());
+    }
+
+    #[test]
+    fn names_the_missing_global_from_a_reference_error() {
+        assert_eq!(
+            missing_api_name("ReferenceError: DocumentFragment is not defined"),
+            Some("DocumentFragment".to_owned())
+        );
+        assert_eq!(
+            missing_api_name("Text is not defined"),
+            Some("Text".to_owned())
+        );
+        assert_eq!(
+            missing_api_name("window.DOMParser is not a constructor"),
+            Some("window.DOMParser".to_owned())
+        );
+        // The VM reports a callee-less message for a missing method; there is no
+        // name to attribute, and the row stays visible but unnamed.
+        assert_eq!(missing_api_name("Value is not a function"), None);
+        assert_eq!(
+            missing_api_name("Cannot read properties of null or undefined"),
+            None
+        );
+        assert_eq!(
+            missing_api_name("assert_equals: expected 1 but got 2"),
+            None
+        );
+    }
+
+    #[test]
+    fn aggregates_missing_apis_by_name_and_file() {
+        let files = vec![
+            FileResult {
+                path: "a.html".to_owned(),
+                executed_scripts: 1,
+                skipped_external: Vec::new(),
+                notes: Vec::new(),
+                subtests: vec![
+                    subtest(
+                        "x",
+                        SubtestStatus::Unsupported,
+                        "ReferenceError: Text is not defined",
+                    ),
+                    subtest(
+                        "y",
+                        SubtestStatus::Unsupported,
+                        "TypeError: Value is not a function",
+                    ),
+                ],
+            },
+            FileResult {
+                path: "b.html".to_owned(),
+                executed_scripts: 1,
+                skipped_external: Vec::new(),
+                notes: Vec::new(),
+                subtests: vec![
+                    subtest(
+                        "z",
+                        SubtestStatus::Unsupported,
+                        "ReferenceError: Text is not defined",
+                    ),
+                    subtest(
+                        "w",
+                        SubtestStatus::Fail,
+                        "ReferenceError: Element is not defined",
+                    ),
+                ],
+            },
+        ];
+        let apis = collect_missing_apis(&files);
+        assert_eq!(apis.len(), 1);
+        assert_eq!(apis[0].name, "Text");
+        assert_eq!(apis[0].occurrences, 2);
+        assert_eq!(
+            apis[0].files,
+            vec!["a.html".to_owned(), "b.html".to_owned()]
+        );
+    }
+
+    fn subtest(name: &str, status: SubtestStatus, message: &str) -> SubtestResult {
+        SubtestResult {
+            name: name.to_owned(),
+            status,
+            message: message.to_owned(),
+            error_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn json_string_literal_escapes_javascript_hazards() {
+        assert_eq!(js_string_literal("plain"), "\"plain\"");
+        assert_eq!(js_string_literal("a\"b"), "\"a\\\"b\"");
+        assert_eq!(js_string_literal("a\\b"), "\"a\\\\b\"");
+        assert_eq!(js_string_literal("a\nb\tc\rd"), "\"a\\nb\\tc\\rd\"");
+        assert_eq!(js_string_literal("\u{1}"), "\"\\u0001\"");
+        assert_eq!(js_string_literal("資料"), "\"資料\"");
+    }
+
+    #[test]
+    fn report_json_is_deterministic_and_complete() {
+        let report = RunReport {
+            tests: "corpus".to_owned(),
+            filter: Some("nodes".to_owned()),
+            limit: Some(2),
+            files: vec![FileResult {
+                path: "a.html".to_owned(),
+                executed_scripts: 1,
+                skipped_external: vec!["/resources/testharness.js".to_owned()],
+                notes: vec!["no-inline-scripts".to_owned()],
+                subtests: vec![
+                    subtest("passes", SubtestStatus::Pass, ""),
+                    subtest("fails", SubtestStatus::Fail, "assert_equals"),
+                ],
+            }],
+            missing_apis: vec![MissingApi {
+                name: "Text".to_owned(),
+                occurrences: 1,
+                files: vec!["a.html".to_owned()],
+            }],
+            totals: Totals {
+                files_selected: 1,
+                files_executed: 1,
+                files_with_subtests: 1,
+                subtests: 2,
+                pass: 1,
+                fail: 1,
+                error: 0,
+                unsupported: 0,
+                unresolved_unsupported: 0,
+                skipped_by_extension: 3,
+            },
+        };
+        let first = report_json(&report);
+        let second = report_json(&report);
+        assert_eq!(first, second);
+        assert!(first.ends_with("}\n"));
+        for needle in [
+            "\"schema\": 1",
+            "\"subtests\": 2",
+            "\"pass\": 1",
+            "\"fail\": 1",
+            "\"unsupported\": 0",
+            "\"unresolved_unsupported\": 0",
+            "\"skipped_by_extension\": 3",
+            "\"path\": \"a.html\"",
+            "\"counts\"",
+            "\"missing_apis\"",
+            "\"Text\"",
+        ] {
+            assert!(first.contains(needle), "missing {needle} in\n{first}");
+        }
+    }
+
+    #[test]
+    fn prelude_exposes_the_documented_surface() {
+        for symbol in [
+            "function test(",
+            "function promise_test(",
+            "function async_test(",
+            "function setup(",
+            "function done(",
+            "function assert_true(",
+            "function assert_false(",
+            "function assert_equals(",
+            "function assert_not_equals(",
+            "function assert_array_equals(",
+            "function assert_throws_js(",
+            "function assert_throws_dom(",
+            "function assert_unreached(",
+            "function assert_own_property(",
+            "function assert_inherits(",
+            "function assert_idl_attribute(",
+            "function assert_readonly(",
+            "function assert_exists(",
+            "function assert_implements(",
+            "function assert_implements_optional(",
+            "function format_value(",
+            "window.__wpt = state",
+            "state.singleError",
+            "state.finish",
+            "window.test = test",
+            "window.assert_equals = assert_equals",
+            "window.assert_throws_dom = assert_throws_dom",
+        ] {
+            assert!(
+                HARNESS_PRELUDE.contains(symbol),
+                "prelude is missing {symbol}"
+            );
+        }
+    }
+}

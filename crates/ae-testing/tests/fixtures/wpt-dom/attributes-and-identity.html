@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Attributes and inherited interface members</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  var element = document.createElement("div");
+  element.setAttribute("id", "app");
+  element.setAttribute("data-state", "ready");
+  assert_equals(element.getAttribute("id"), "app");
+  assert_equals(element.getAttribute("data-state"), "ready");
+  assert_equals(element.getAttribute("missing"), null);
+  assert_equals(element.id, "app");
+}, "setAttribute, getAttribute, and the id accessor");
+
+test(function () {
+  var element = document.createElement("div");
+  assert_inherits(element, "nodeType");
+  assert_idl_attribute(element, "childNodes");
+  assert_readonly(element, "nodeType");
+  assert_equals(element.nodeType, Node.ELEMENT_NODE);
+  assert_equals(element.nodeName, "DIV");
+}, "interface members are inherited and readonly");
+
+test(function () {
+  var holder = { own: 1 };
+  assert_exists(holder, "own");
+  assert_equals(holder.own, 1);
+}, "assert_exists sees own properties");
+</script>

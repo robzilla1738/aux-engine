@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Single-test file</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+"use strict";
+
+setup({ single_test: true });
+
+var fragment = document.createDocumentFragment();
+fragment.appendChild(document.createElement("div"));
+assert_array_equals(fragment.querySelectorAll("img"), [], "before modification");
+
+fragment.appendChild(document.createElement("div"));
+assert_array_equals(fragment.querySelectorAll("img"), [], "after modification");
+
+done();
+</script>

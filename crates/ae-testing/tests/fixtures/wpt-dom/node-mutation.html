@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Node mutation</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  var host = document.createElement("div");
+  var alpha = document.createElement("a");
+  var beta = document.createElement("b");
+  host.appendChild(alpha);
+  host.insertBefore(beta, alpha);
+  assert_equals(host.childNodes.length, 2);
+  assert_equals(host.firstChild, beta);
+  assert_equals(beta.nextSibling, alpha);
+
+  var gamma = document.createElement("c");
+  var replaced = host.replaceChild(gamma, alpha);
+  assert_equals(replaced, alpha);
+  assert_equals(alpha.parentNode, null);
+  assert_equals(host.lastChild, gamma);
+  assert_true(host.contains(gamma));
+  assert_false(host.contains(alpha));
+}, "appendChild, insertBefore, replaceChild, contains");
+
+test(function () {
+  var host = document.createElement("div");
+  host.appendChild(document.createTextNode("one"));
+  host.appendChild(document.createComment("note"));
+  assert_equals(host.textContent, "one");
+  assert_equals(host.lastChild.data, "note");
+
+  var deep = host.cloneNode(true);
+  assert_equals(deep.childNodes.length, 2);
+  assert_equals(deep.firstChild.nodeType, Node.TEXT_NODE);
+  assert_equals(deep.lastChild.nodeType, Node.COMMENT_NODE);
+  assert_not_equals(deep.firstChild, host.firstChild);
+
+  host.removeChild(host.lastChild);
+  assert_equals(host.childNodes.length, 1);
+  host.lastChild.remove();
+  assert_equals(host.childNodes.length, 0);
+}, "textContent, cloneNode, removeChild, remove");
+</script>

@@ -13,6 +13,7 @@ pub mod container;
 pub mod dark_mode;
 pub mod element;
 pub mod invalidation;
+pub mod logical;
 pub mod matcher;
 pub mod properties;
 pub mod resolver;
@@ -39,6 +40,10 @@ pub use container::{
 };
 pub use element::{Element, ElementState, TestElement, TestTree};
 pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_stylesheet};
+pub use logical::{
+    Flow, LogicalAxis, LogicalBoxStyle, LogicalEdge, LogicalLonghand, PhysicalLonghand, SizeBound,
+    physical_longhands,
+};
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
 pub use resolver::{StyleResolver, SupportsEvaluator};
 pub use rule_tree::{RuleNode, RuleTree};

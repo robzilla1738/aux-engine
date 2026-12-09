@@ -210,7 +210,9 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "content" => "normal",
         "cursor" => "auto",
         "top" | "right" | "bottom" | "left" => "auto",
-        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" => "auto",
+        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+        | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"
+        | "max-inline-size" | "max-block-size" => "auto",
         "opacity" => return Some(PropertyValue::Number(1.0)),
         "font-size" => return Some(PropertyValue::Keyword("medium".to_owned())),
         _ => return None,
@@ -685,10 +687,28 @@ fn is_length_property(name: &str) -> bool {
             | "margin-right"
             | "margin-bottom"
             | "margin-left"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline-start"
+            | "margin-inline-end"
             | "padding-top"
             | "padding-right"
             | "padding-bottom"
             | "padding-left"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "min-block-size"
+            | "max-inline-size"
+            | "max-block-size"
             | "top"
             | "right"
             | "bottom"
@@ -929,6 +949,36 @@ mod tests {
         assert_eq!(
             inline_math,
             PropertyValue::Keyword("inline math".to_owned())
+        );
+    }
+
+    #[test]
+    fn logical_box_longhands_compute_typed_lengths() {
+        // CSS Logical Properties Level 1 §4.1–§4.4: logical box longhands share the grammar
+        // of their physical counterparts, so they reduce to typed lengths like `margin-top`.
+        for name in [
+            "margin-block-start",
+            "margin-inline-end",
+            "padding-block-end",
+            "padding-inline-start",
+            "inset-block-start",
+            "inset-inline-end",
+            "inline-size",
+            "block-size",
+            "min-inline-size",
+            "max-block-size",
+        ] {
+            assert!(
+                matches!(
+                    compute_value(name, &parse_component_values_str("12px")),
+                    PropertyValue::LengthPercentage(_)
+                ),
+                "{name} computes as a length"
+            );
+        }
+        assert_eq!(
+            initial_value("inline-size"),
+            Some(PropertyValue::Keyword("auto".to_owned()))
         );
     }
 

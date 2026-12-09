@@ -594,6 +594,25 @@ impl<'a> TreeBuilder<'a> {
         });
     }
 
+    /// Records one parse error per code point of a character token run.
+    ///
+    /// Spec: WHATWG HTML §13.2.6 (tree construction) — character tokens are code points; a
+    /// run carries one error per code point, positioned on that code point.
+    pub(super) fn parse_error_per_character(&mut self, code: &'static str, text: &str) {
+        for (offset, ch) in text.char_indices() {
+            let start = self
+                .tokenizer
+                .last_token_start_pos()
+                .map(|base| base + offset);
+            self.errors.push(HtmlParseError {
+                code,
+                mode: self.mode,
+                token_start_pos: start,
+                token_end_pos: start.map(|start| start + ch.len_utf8()),
+            });
+        }
+    }
+
     pub(super) fn unexpected(&mut self, _token: &TreeToken) -> ProcessResult {
         self.parse_error("unexpected-token");
         ProcessResult::Done
@@ -914,6 +933,11 @@ impl<'a> TreeBuilder<'a> {
             }
         }
         false
+    }
+
+    /// Whether a `template` element is currently on the stack of open elements.
+    pub(super) fn in_open_template_element(&self) -> bool {
+        self.in_html_elem_named("template")
     }
 
     /// Whether template parsing semantics apply. During fragment parsing the context element is
@@ -1598,7 +1622,11 @@ impl<'a> TreeBuilder<'a> {
             self.original_mode = Some(self.mode);
             ProcessResult::Reprocess(InsertionMode::InTableText, token)
         } else {
-            self.parse_error("unexpected-characters-in-table");
+            if let TreeToken::Characters(_, text) = &token {
+                self.parse_error_per_character("unexpected-characters-in-table", text);
+            } else {
+                self.parse_error("unexpected-characters-in-table");
+            }
             self.foster_parent_in_body(token)
         }
     }

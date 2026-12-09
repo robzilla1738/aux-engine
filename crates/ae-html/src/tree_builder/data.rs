@@ -85,39 +85,19 @@ fn has_prefix(haystack: &[&str], needle: &str) -> bool {
     haystack.iter().any(|prefix| needle.starts_with(prefix))
 }
 
-fn is_correct_html_doctype(doctype: &DoctypeToken) -> bool {
-    matches!(
-        (
-            doctype.name.as_deref(),
-            doctype.public_id.as_deref(),
-            doctype.system_id.as_deref()
-        ),
-        (
-            Some("html"),
-            None | Some("-//W3C//DTD HTML 4.0//EN" | "-//W3C//DTD HTML 4.01//EN"),
-            None
-        ) | (Some("html"), None, Some("about:legacy-compat"))
-            | (
-                Some("html"),
-                Some("-//W3C//DTD HTML 4.0//EN"),
-                Some("http://www.w3.org/TR/REC-html40/strict.dtd")
-            )
-            | (
-                Some("html"),
-                Some("-//W3C//DTD HTML 4.01//EN"),
-                Some("http://www.w3.org/TR/html4/strict.dtd")
-            )
-            | (
-                Some("html"),
-                Some("-//W3C//DTD XHTML 1.0 Strict//EN"),
-                Some("http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd")
-            )
-            | (
-                Some("html"),
-                Some("-//W3C//DTD XHTML 1.1//EN"),
-                Some("http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd")
-            )
-    )
+/// Conforming DOCTYPE test from the "initial" insertion mode.
+///
+/// Spec: WHATWG HTML §13.2.6.4.1 — a parse error occurs when the name is not `html`, when the
+/// public identifier is present, or when the system identifier is present and is not
+/// `about:legacy-compat`. Legacy HTML 4/XHTML DOCTYPEs carry public identifiers and therefore
+/// also produce a parse error; they only matter for the quirks-mode selection below.
+fn is_conforming_doctype(doctype: &DoctypeToken) -> bool {
+    doctype.name.as_deref() == Some("html")
+        && doctype.public_id.is_none()
+        && matches!(
+            doctype.system_id.as_deref(),
+            None | Some("about:legacy-compat")
+        )
 }
 
 /// Determines whether a DOCTYPE is conforming and which compatibility mode it selects.
@@ -128,7 +108,7 @@ pub(super) fn doctype_error_and_quirks(
     doctype: &DoctypeToken,
     iframe_srcdoc: bool,
 ) -> (bool, QuirksMode) {
-    let error = doctype.force_quirks || !is_correct_html_doctype(doctype);
+    let error = doctype.force_quirks || !is_conforming_doctype(doctype);
     let name = doctype.name.as_deref();
     let public = doctype.public_id.as_deref().map(str::to_ascii_lowercase);
     let system = doctype.system_id.as_deref().map(str::to_ascii_lowercase);

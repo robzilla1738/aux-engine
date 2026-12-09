@@ -847,6 +847,13 @@ impl TreeBuilder<'_> {
             match n {
                 "table" => {
                     if self.in_scope_named(Scope::Table, "table") {
+                        // html5lib-tests records the "generate implied end tags, then require the
+                        // current node to be the table" diagnostic for `</table>`; a fostered
+                        // element still open above the table is reported here.
+                        self.generate_implied_end_tags(false);
+                        if !self.current_node_named("table") {
+                            self.parse_error("end-tag-too-early-named");
+                        }
                         self.pop_until_named("table");
                         let mode = self.reset_insertion_mode();
                         self.set_mode(mode);
@@ -948,7 +955,11 @@ impl TreeBuilder<'_> {
                     SplitStatus::NotSplit => any_space(text),
                 });
                 if nonspace {
-                    self.parse_error("non-space-table-text");
+                    // Every pending character token is reprocessed through the in-table rules,
+                    // so each code point reports its own foster-parenting parse error.
+                    for (_, text) in &pending {
+                        self.parse_error_per_character("non-space-table-text", text);
+                    }
                     for (split, text) in pending {
                         let _ = self.foster_parent_in_body(TreeToken::Characters(split, text));
                     }
@@ -1026,12 +1037,16 @@ impl TreeBuilder<'_> {
                     }
                 }
             },
-            token @ TreeToken::Characters(..) => {
+            TreeToken::Characters(_, text) => {
                 if self.current_node_named("colgroup") {
                     self.pop();
-                    reprocess(InsertionMode::InTable, token)
+                    reprocess(
+                        InsertionMode::InTable,
+                        TreeToken::Characters(SplitStatus::NotSplit, text),
+                    )
                 } else {
-                    self.unexpected(&token)
+                    self.parse_error_per_character("unexpected-character-in-colgroup", &text);
+                    R::Done
                 }
             }
         }
@@ -1418,7 +1433,10 @@ impl TreeBuilder<'_> {
         }
         match token {
             TreeToken::Eof => {
-                if !self.in_template_contents() {
+                // Spec: WHATWG HTML §13.2.6.4.18 — with no template element on the stack of open
+                // elements (the fragment case) end-of-file stops parsing without an error. The
+                // fragment context element being a template does not put it on that stack.
+                if !self.in_open_template_element() {
                     return self.stop_parsing();
                 }
                 self.parse_error("eof-in-template");
@@ -1451,7 +1469,14 @@ impl TreeBuilder<'_> {
                 }
                 R::Done
             }
-            token => {
+            TreeToken::Characters(_, text) => {
+                self.parse_error_per_character("token-after-body", &text);
+                reprocess(
+                    InsertionMode::InBody,
+                    TreeToken::Characters(SplitStatus::NotSplit, text),
+                )
+            }
+            token @ TreeToken::Tag(_) => {
                 self.parse_error("token-after-body");
                 reprocess(InsertionMode::InBody, token)
             }
@@ -1494,7 +1519,10 @@ impl TreeBuilder<'_> {
                 (false, "noframes") => self.step_in_head(TreeToken::Tag(tag)),
                 _ => self.unexpected(&TreeToken::Tag(tag)),
             },
-            token @ TreeToken::Characters(..) => self.unexpected(&token),
+            TreeToken::Characters(_, text) => {
+                self.parse_error_per_character("unexpected-char-in-frameset", &text);
+                R::Done
+            }
         }
     }
 
@@ -1514,7 +1542,10 @@ impl TreeBuilder<'_> {
                 self.step_in_head(TreeToken::Tag(tag))
             }
             TreeToken::Tag(tag) => self.unexpected(&TreeToken::Tag(tag)),
-            token @ TreeToken::Characters(..) => self.unexpected(&token),
+            TreeToken::Characters(_, text) => {
+                self.parse_error_per_character("unexpected-char-after-frameset", &text);
+                R::Done
+            }
         }
     }
 
@@ -1528,7 +1559,14 @@ impl TreeBuilder<'_> {
             TreeToken::Comment(text) => self.append_comment_to_doc(text),
             TreeToken::Eof => self.stop_parsing(),
             TreeToken::Tag(tag) if start(&tag, &["html"]) => self.step_in_body(TreeToken::Tag(tag)),
-            token => {
+            TreeToken::Characters(_, text) => {
+                self.parse_error_per_character("token-after-after-body", &text);
+                reprocess(
+                    InsertionMode::InBody,
+                    TreeToken::Characters(SplitStatus::NotSplit, text),
+                )
+            }
+            token @ TreeToken::Tag(_) => {
                 self.parse_error("token-after-after-body");
                 reprocess(InsertionMode::InBody, token)
             }
@@ -1549,7 +1587,10 @@ impl TreeBuilder<'_> {
                 self.step_in_head(TreeToken::Tag(tag))
             }
             TreeToken::Tag(tag) => self.unexpected(&TreeToken::Tag(tag)),
-            token @ TreeToken::Characters(..) => self.unexpected(&token),
+            TreeToken::Characters(_, text) => {
+                self.parse_error_per_character("unexpected-char-after-frameset", &text);
+                R::Done
+            }
         }
     }
 

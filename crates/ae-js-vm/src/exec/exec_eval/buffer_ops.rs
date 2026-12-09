@@ -733,7 +733,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn make_typed(
+    pub(crate) fn make_typed(
         &mut self,
         kind: u32,
         buffer: Gc<'gc, JsCell>,
@@ -1215,7 +1215,7 @@ impl<'gc> Interp<'gc> {
         self.uint8_view_over(buffer, len)
     }
 
-    fn alloc_buffer(
+    pub(crate) fn alloc_buffer(
         &mut self,
         len: u64,
         max: Option<u64>,

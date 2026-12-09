@@ -1665,6 +1665,7 @@ mod dom_event;
 mod exec_eval;
 mod exec_run;
 mod promise;
+mod structured_clone;
 mod web_storage;
 
 pub(crate) use dom::DomConstructor;

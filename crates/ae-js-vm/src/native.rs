@@ -590,6 +590,8 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `structuredClone(value[, options])`, WHATWG HTML §2.7.11.
+pub(crate) const N_STRUCTURED_CLONE: u32 = 1033;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -3490,6 +3492,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             id: N_EVAL,
             length: 1,
         },
+        Method {
+            name: "structuredClone",
+            id: N_STRUCTURED_CLONE,
+            length: 1,
+        },
     ] {
         let func = make_fn(
             scope,
@@ -4620,6 +4627,7 @@ pub(crate) fn call<'gc>(
         N_AGEN_DELEGATE_YIELD_REJECT => vm.agen_delegate_yield_reject(callee, arg(0)),
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
         N_STORAGE => vm.storage_constructor(),
+        N_STRUCTURED_CLONE => vm.structured_clone(arg(0), arg(1)),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
         N_STORAGE_GET => vm.storage_get_method(this, arg(0)),

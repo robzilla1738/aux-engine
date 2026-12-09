@@ -25,6 +25,18 @@ pub(crate) fn valid_element_local_name(name: &str) -> bool {
     })
 }
 
+/// `true` when `name` is a valid namespace prefix.
+///
+/// Spec: WHATWG DOM §1.4 — length at least 1 and no ASCII whitespace, U+0000
+/// NULL, U+002F SOLIDUS, or U+003E GREATER-THAN SIGN.
+#[must_use]
+pub(crate) fn valid_namespace_prefix(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|character| {
+            character.is_ascii_whitespace() || matches!(character, '\0' | '/' | '>')
+        })
+}
+
 /// `true` when `name` is a valid attribute local name.
 ///
 /// Spec: WHATWG DOM §1.4.

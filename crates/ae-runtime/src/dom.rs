@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use ae_base::NodeSlot;
 use ae_dom::{Document, DomError};
-use ae_js_vm::{DomHost, DomHostError};
+use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError};
 
 mod selectors;
 
@@ -128,6 +128,9 @@ fn dom_host_error(error: DomError) -> DomHostError {
         DomError::InvalidCharacter => {
             DomHostError::InvalidCharacter("the name is not a valid DOM name".to_owned())
         }
+        DomError::Namespace => {
+            DomHostError::Namespace("the namespace or qualified name is not valid".to_owned())
+        }
         DomError::NotSupported => {
             DomHostError::NotSupported("the operation is not supported for this node".to_owned())
         }
@@ -150,6 +153,15 @@ fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlo
 impl DomHost for RuntimeDomHost {
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
         self.with(|document| document.create_element(name))
+            .map(pack)
+    }
+
+    fn create_element_ns(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<u64, DomHostError> {
+        self.with(|document| document.create_element_ns_uri(namespace, qualified_name))
             .map(pack)
     }
 
@@ -305,6 +317,37 @@ impl DomHost for RuntimeDomHost {
         self.with(|document| document.set_attribute(unpack(handle), name, value))
     }
 
+    fn set_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<(), DomHostError> {
+        self.with(|document| {
+            document.set_attribute_ns(unpack(handle), namespace, qualified_name, value)
+        })
+    }
+
+    fn create_attribute_ns(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<AttributeValue, DomHostError> {
+        self.read(|document| {
+            document
+                .create_attribute_ns(namespace, qualified_name, value)
+                .map(|attribute| AttributeValue {
+                    name: attribute.name,
+                    local_name: attribute.local_name,
+                    prefix: attribute.prefix,
+                    namespace: attribute.namespace,
+                    value: attribute.value,
+                })
+        })
+    }
+
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
         self.with(|document| {
             document
@@ -313,12 +356,52 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn get_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<Option<String>, DomHostError> {
+        self.read(|document| {
+            document
+                .get_attribute_ns(unpack(handle), namespace, local_name)
+                .map(|value| value.map(str::to_owned))
+        })
+    }
+
+    fn remove_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<(), DomHostError> {
+        self.with(|document| document.remove_attribute_ns(unpack(handle), namespace, local_name))
+    }
+
     fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
         self.with(|document| document.remove_attribute(unpack(handle), name))
     }
 
     fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError> {
         self.read(|document| document.attribute_names(unpack(handle)))
+    }
+
+    fn attribute_names_ns(&mut self, handle: u64) -> Result<Vec<AttributeName>, DomHostError> {
+        self.read(|document| {
+            document
+                .attribute_pairs_ns(unpack(handle))
+                .map(|attributes| {
+                    attributes
+                        .into_iter()
+                        .map(|attribute| AttributeName {
+                            name: attribute.name,
+                            local_name: attribute.local_name,
+                            prefix: attribute.prefix,
+                            namespace: attribute.namespace,
+                        })
+                        .collect()
+                })
+        })
     }
 
     fn local_name(&mut self, handle: u64) -> Result<String, DomHostError> {
@@ -332,8 +415,16 @@ impl DomHost for RuntimeDomHost {
     fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
         self.read(|document| {
             document
-                .element_namespace(unpack(handle))
-                .map(|namespace| Some(namespace.as_uri().to_owned()))
+                .element_namespace_uri(unpack(handle))
+                .map(|namespace| namespace.map(str::to_owned))
+        })
+    }
+
+    fn prefix(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
+        self.read(|document| {
+            document
+                .element_prefix(unpack(handle))
+                .map(|prefix| prefix.map(str::to_owned))
         })
     }
 

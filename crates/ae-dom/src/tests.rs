@@ -1919,3 +1919,274 @@ fn element_local_name_and_namespace_report_stored_data() -> Result<(), DomError>
     assert_eq!(doc.element_namespace(text), Err(DomError::TypeMismatch));
     Ok(())
 }
+
+#[test]
+fn create_element_ns_uri_splits_prefix_local_name_and_namespace() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let element = doc.create_element_ns_uri(Some("urn:example"), "p:div")?;
+    assert_eq!(doc.element_prefix(element)?, Some("p"));
+    assert_eq!(doc.element_local_name(element)?, "div");
+    assert_eq!(doc.element_qualified_name(element)?, "p:div");
+    assert_eq!(doc.element_namespace_uri(element)?, Some("urn:example"));
+    assert_eq!(doc.node_name(element)?, "p:div");
+    assert_eq!(
+        doc.element_namespace(element),
+        Err(DomError::NotSupported),
+        "an arbitrary URI has no Namespace enum value"
+    );
+
+    // Spec: WHATWG DOM §1.4 — only the first colon splits, so the local name
+    // may itself contain colons.
+    let deep = doc.create_element_ns_uri(Some("urn:example"), "f:o:o")?;
+    assert_eq!(doc.element_prefix(deep)?, Some("f"));
+    assert_eq!(doc.element_local_name(deep)?, "o:o");
+    assert_eq!(doc.node_name(deep)?, "f:o:o");
+    Ok(())
+}
+
+#[test]
+fn create_element_ns_uri_has_html_svg_null_and_arbitrary_forms() -> Result<(), DomError> {
+    let mut doc = document()?;
+
+    // The HTML URI takes the Namespace fast path, keeps the local name's case,
+    // and uppercases the whole qualified name for tagName/nodeName.
+    let html = doc.create_element_ns_uri(Some("http://www.w3.org/1999/xhtml"), "html:SPAN")?;
+    assert_eq!(doc.element_namespace(html)?, Namespace::Html);
+    assert_eq!(
+        doc.element_namespace_uri(html)?,
+        Some("http://www.w3.org/1999/xhtml")
+    );
+    assert_eq!(doc.element_prefix(html)?, Some("html"));
+    assert_eq!(doc.element_local_name(html)?, "SPAN");
+    assert_eq!(doc.node_name(html)?, "HTML:SPAN");
+
+    let svg = doc.create_element_ns_uri(Some("http://www.w3.org/2000/svg"), "s:svg")?;
+    assert_eq!(doc.element_namespace(svg)?, Namespace::Svg);
+    assert_eq!(doc.node_name(svg)?, "s:svg");
+
+    // `None` and the empty string are the null namespace.
+    let null = doc.create_element_ns_uri(None, "div")?;
+    assert_eq!(doc.element_namespace_uri(null)?, None);
+    assert_eq!(doc.element_prefix(null)?, None);
+    assert_eq!(doc.node_name(null)?, "div");
+    assert_eq!(
+        doc.element_namespace(null),
+        Err(DomError::NotSupported),
+        "the null namespace has no Namespace enum value"
+    );
+    let empty = doc.create_element_ns_uri(Some(""), "span")?;
+    assert_eq!(doc.element_namespace_uri(empty)?, None);
+    Ok(())
+}
+
+#[test]
+fn create_element_ns_uri_validates_qualified_names() -> Result<(), DomError> {
+    let mut doc = document()?;
+
+    for invalid in ["", "1foo", "-foo", ".foo", "foo>", "<foo", "fo o"] {
+        assert_eq!(
+            doc.create_element_ns_uri(None, invalid),
+            Err(DomError::InvalidCharacter),
+            "{invalid:?} is not a valid element local name"
+        );
+    }
+    for invalid in [":foo", " foo:bar", "foo\u{0}:bar"] {
+        assert_eq!(
+            doc.create_element_ns_uri(Some("urn:x"), invalid),
+            Err(DomError::InvalidCharacter),
+            "{invalid:?} has an invalid namespace prefix"
+        );
+    }
+    // A prefix requires a namespace, and the reserved prefixes are restricted.
+    for (namespace, name) in [
+        (None, "f:oo"),
+        (Some("urn:x"), "xml:foo"),
+        (None, "xmlns"),
+        (None, "xmlfoo:bar"),
+        (Some("urn:x"), "xmlns:foo"),
+        (Some("http://www.w3.org/2000/xmlns/"), "foo"),
+        (Some("http://www.w3.org/2000/xmlns/"), "foo:xmlns"),
+    ] {
+        assert_eq!(
+            doc.create_element_ns_uri(namespace, name),
+            Err(DomError::Namespace),
+            "{namespace:?} {name:?} violates a namespace constraint"
+        );
+    }
+    // The exceptions: `xml` in the XML namespace, `xmlns` in the XMLNS
+    // namespace, and a non-reserved case-sensitive prefix.
+    for (namespace, name) in [
+        (Some("http://www.w3.org/XML/1998/namespace"), "xml:foo"),
+        (Some("http://www.w3.org/2000/xmlns/"), "xmlns"),
+        (Some("http://www.w3.org/2000/xmlns/"), "xmlns:foo"),
+        (Some("urn:x"), "XML:foo"),
+        (Some("urn:x"), "XMLNS"),
+        (Some("urn:x"), "prefix::local"),
+    ] {
+        assert!(
+            doc.create_element_ns_uri(namespace, name).is_ok(),
+            "{namespace:?} {name:?} should be accepted"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn namespace_attributes_use_namespace_and_local_name_identity() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let element = doc.create_element_ns_uri(Some("urn:x"), "p:box")?;
+
+    doc.set_attribute_ns(element, Some("urn:one"), "a:name", "1")?;
+    doc.set_attribute_ns(element, Some("urn:two"), "b:name", "2")?;
+    doc.set_attribute_ns(element, Some("urn:one"), "a:name", "updated")?;
+
+    assert_eq!(
+        doc.get_attribute_ns(element, Some("urn:one"), "name")?,
+        Some("updated")
+    );
+    assert_eq!(
+        doc.get_attribute_ns(element, Some("urn:two"), "name")?,
+        Some("2")
+    );
+    assert!(
+        doc.has_attribute_ns(element, Some("urn:one"), "name")?,
+        "the same local name exists in urn:one"
+    );
+    assert!(
+        !doc.has_attribute_ns(element, Some("urn:three"), "name")?,
+        "an unknown namespace does not match"
+    );
+    assert_eq!(doc.attribute_names(element)?, ["a:name", "b:name"]);
+
+    // `setAttribute` compares qualified names, so it updates the first
+    // `a:name` attribute even though its namespace is `urn:one`.
+    doc.set_attribute(element, "a:name", "qualified")?;
+    assert_eq!(
+        doc.get_attribute_ns(element, Some("urn:one"), "name")?,
+        Some("qualified")
+    );
+    assert_eq!(doc.attribute(element, "a:name")?, Some("qualified"));
+
+    // A null-namespace attribute whose local name contains a colon is a
+    // different attribute from the namespaced one.
+    doc.set_attribute(element, "urn:one:name", "colon")?;
+    assert_eq!(
+        doc.get_attribute_ns(element, None, "urn:one:name")?,
+        Some("colon")
+    );
+    assert_eq!(
+        doc.attribute_names(element)?,
+        ["a:name", "b:name", "urn:one:name"]
+    );
+
+    doc.remove_attribute_ns(element, Some("urn:one"), "name")?;
+    assert!(!doc.has_attribute_ns(element, Some("urn:one"), "name")?);
+    assert_eq!(
+        doc.get_attribute_ns(element, Some("urn:two"), "name")?,
+        Some("2"),
+        "removing one namespace leaves the other"
+    );
+    assert_eq!(doc.attribute_names(element)?, ["b:name", "urn:one:name"]);
+
+    // `removeAttributeNS` takes a local name verbatim: `a:name` does not remove
+    // the attribute whose local name is `name`.
+    doc.set_attribute_ns(element, Some("urn:one"), "a:name", "1")?;
+    doc.remove_attribute_ns(element, Some("urn:one"), "a:name")?;
+    assert_eq!(
+        doc.get_attribute_ns(element, Some("urn:one"), "name")?,
+        Some("1")
+    );
+
+    let snapshot = doc.attribute_pairs_ns(element)?;
+    let name = snapshot
+        .iter()
+        .find(|attribute| attribute.namespace.as_deref() == Some("urn:one"))
+        .ok_or(DomError::InvalidNode)?;
+    assert_eq!(name.name, "a:name");
+    assert_eq!(name.local_name, "name");
+    assert_eq!(name.prefix.as_deref(), Some("a"));
+    assert_eq!(name.value, "1");
+    Ok(())
+}
+
+#[test]
+fn attribute_delete_and_creation_validate_like_their_interfaces() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let created = doc.create_attribute_ns(Some("urn:x"), "p:name", "v")?;
+    assert_eq!(created.name, "p:name");
+    assert_eq!(created.local_name, "name");
+    assert_eq!(created.namespace.as_deref(), Some("urn:x"));
+    assert_eq!(created.prefix.as_deref(), Some("p"));
+    assert_eq!(
+        doc.create_attribute_ns(None, "p:name", "v"),
+        Err(DomError::Namespace)
+    );
+    assert_eq!(
+        doc.create_attribute_ns(Some("urn:x"), "p:", "v"),
+        Err(DomError::InvalidCharacter)
+    );
+    let element = doc.create_element("div")?;
+    assert_eq!(
+        doc.create_attribute_ns(Some("urn:x"), "p:name", "v"),
+        Ok(created),
+        "creation does not need an element"
+    );
+    assert_eq!(doc.attribute_names(element)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn fragment_import_keeps_foreign_attribute_namespaces() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = doc.create_element("div")?;
+    doc.set_inner_html(div, r#"<svg><g xlink:href="v" class="c"></g></svg>"#)?;
+    let svg = doc.first_child(div)?.ok_or(DomError::InvalidNode)?;
+    let g = doc.first_child(svg)?.ok_or(DomError::InvalidNode)?;
+
+    assert_eq!(
+        doc.get_attribute_ns(g, Some("http://www.w3.org/1999/xlink"), "href")?,
+        Some("v")
+    );
+    assert_eq!(
+        doc.get_attribute_ns(g, None, "xlink:href")?,
+        None,
+        "the parser adjusted the attribute, so its local name is `href`"
+    );
+    let snapshot = doc.attribute_pairs_ns(g)?;
+    let href = snapshot
+        .iter()
+        .find(|attribute| attribute.local_name == "href")
+        .ok_or(DomError::InvalidNode)?;
+    assert_eq!(href.name, "xlink:href");
+    assert_eq!(href.prefix.as_deref(), Some("xlink"));
+    assert_eq!(
+        href.namespace.as_deref(),
+        Some("http://www.w3.org/1999/xlink")
+    );
+    assert_eq!(
+        doc.inner_html(div)?,
+        r#"<svg><g xlink:href="v" class="c"></g></svg>"#
+    );
+    Ok(())
+}
+
+#[test]
+fn arbitrary_namespace_elements_serialize_and_clone_with_their_prefix() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let element = doc.create_element_ns_uri(Some("urn:x"), "p:div")?;
+    let text = doc.create_text("x")?;
+    doc.append_child(element, text)?;
+    assert_eq!(doc.outer_html(element)?, "<p:div>x</p:div>");
+
+    let clone = doc.clone_node(element, true)?;
+    assert_eq!(doc.element_prefix(clone)?, Some("p"));
+    assert_eq!(doc.element_namespace_uri(clone)?, Some("urn:x"));
+    assert_eq!(doc.outer_html(clone)?, "<p:div>x</p:div>");
+
+    // An arbitrary-URI element's innerHTML parses with HTML rules (an AE
+    // limitation of the three-namespace fragment parser), so markup that
+    // contains a prefix is not reconstructed as an arbitrary-URI element.
+    doc.set_inner_html(element, "<b>y</b>")?;
+    assert_eq!(doc.inner_html(element)?, "<b>y</b>");
+    Ok(())
+}

@@ -184,6 +184,9 @@ pub enum DomHostError {
     /// A name failed the DOM character production
     /// (`InvalidCharacterError`, WHATWG DOM §4.6).
     InvalidCharacter(String),
+    /// A namespace or qualified name violated a DOM namespace constraint
+    /// (`NamespaceError`, WHATWG DOM §1.4 and §4.5).
+    Namespace(String),
     /// The operation is not supported for this node
     /// (`NotSupportedError`, WHATWG DOM §4.2.2 and §4.4).
     NotSupported(String),
@@ -201,6 +204,7 @@ impl std::fmt::Display for DomHostError {
             | Self::NotFound(message)
             | Self::HierarchyRequest(message)
             | Self::InvalidCharacter(message)
+            | Self::Namespace(message)
             | Self::NotSupported(message)
             | Self::Syntax(message)
             | Self::Host(message) => formatter.write_str(message),
@@ -209,6 +213,44 @@ impl std::fmt::Display for DomHostError {
 }
 
 impl std::error::Error for DomHostError {}
+
+/// One attribute's namespace-qualified identity.
+///
+/// Spec: WHATWG DOM §4.9 (`Attr.name`, `Attr.localName`, `Attr.prefix`,
+/// `Attr.namespaceURI`). [`DomHost::attribute_names_ns`] returns these so the VM
+/// can expose qualified names and `Attr`-shaped snapshots without an `Attr`
+/// wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeName {
+    /// Qualified name: `prefix:local` when the attribute has a prefix.
+    pub name: String,
+    /// Local name after the first colon, or the whole name.
+    pub local_name: String,
+    /// Namespace prefix, or `None`.
+    pub prefix: Option<String>,
+    /// Namespace URI, or `None` for the null namespace.
+    pub namespace: Option<String>,
+}
+
+/// A validated namespaced attribute value that is not attached to an element.
+///
+/// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract. The
+/// VM does not install `createAttributeNS` (an `Attr` is not a node in this
+/// host), so [`DomHost::create_attribute_ns`] exposes the validated data to
+/// embedders instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeValue {
+    /// Qualified name: `prefix:local` when the attribute has a prefix.
+    pub name: String,
+    /// Local name after the first colon, or the whole name.
+    pub local_name: String,
+    /// Namespace prefix, or `None`.
+    pub prefix: Option<String>,
+    /// Namespace URI, or `None` for the null namespace.
+    pub namespace: Option<String>,
+    /// Attribute value.
+    pub value: String,
+}
 
 /// Host owning the document behind the JavaScript `document` platform object.
 ///
@@ -230,6 +272,19 @@ impl std::error::Error for DomHostError {}
 pub trait DomHost {
     /// `Document.createElement(name)`; returns the new element handle.
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError>;
+
+    /// `Document.createElementNS(namespace, qualifiedName)`; returns the new
+    /// element handle. `namespace` is already converted to the nullable
+    /// `DOMString?` shape: `None` means the null namespace (the VM also maps the
+    /// empty string to `None`). The host validates the qualified name and
+    /// reports `InvalidCharacterError`/`NamespaceError`.
+    ///
+    /// Spec: WHATWG DOM §4.5 `createElementNS`, §1.4 validate and extract.
+    fn create_element_ns(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<u64, DomHostError>;
     /// `Document.createTextNode(data)`; returns the new text handle.
     fn create_text(&mut self, data: &str) -> Result<u64, DomHostError>;
     /// `Document.createDocumentFragment()`, WHATWG DOM §4.12.
@@ -318,8 +373,56 @@ pub trait DomHost {
 
     /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6.
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError>;
+    /// `Element.setAttributeNS(namespace, qualifiedName, value)`, WHATWG DOM §4.9.
+    ///
+    /// Identity is `(namespace, local name)`; the host validates the qualified
+    /// name and reports `InvalidCharacterError`/`NamespaceError`.
+    fn set_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<(), DomHostError>;
+    /// Validates a namespaced attribute without attaching it.
+    ///
+    /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract.
+    /// The VM does not install `createAttributeNS` because an `Attr` is not a
+    /// node in this host; this method gives embedders the same validation and
+    /// the reflected name parts.
+    fn create_attribute_ns(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<AttributeValue, DomHostError>;
     /// `Element.getAttribute(name)`; `None` means no such attribute.
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError>;
+    /// `Element.getAttributeNS(namespace, localName)`, WHATWG DOM §4.9.
+    fn get_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<Option<String>, DomHostError>;
+    /// `Element.hasAttributeNS(namespace, localName)`, WHATWG DOM §4.9.
+    fn has_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<bool, DomHostError> {
+        self.get_attribute_ns(handle, namespace, local_name)
+            .map(|value| value.is_some())
+    }
+    /// `Element.removeAttributeNS(namespace, localName)`, WHATWG DOM §4.9.
+    /// A missing attribute is a successful no-op.
+    fn remove_attribute_ns(
+        &mut self,
+        handle: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<(), DomHostError>;
 
     /// `Element.removeAttribute(name)`, WHATWG DOM §4.6. A missing attribute is
     /// a successful no-op, but an invalid name is still
@@ -330,6 +433,11 @@ pub trait DomHost {
     /// in insertion order, WHATWG DOM §4.6. A foreign attribute keeps its prefix
     /// (`xlink:href`), because that is also what `getAttribute` accepts.
     fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError>;
+
+    /// `Element.getAttributeNames()` with each attribute's namespace identity,
+    /// in insertion order, WHATWG DOM §4.9. The qualified name includes the
+    /// prefix, so `xlink:href` reports its prefix and XLink namespace.
+    fn attribute_names_ns(&mut self, handle: u64) -> Result<Vec<AttributeName>, DomHostError>;
 
     /// `Element.className` getter, WHATWG DOM §4.6: the `class` attribute, or the
     /// empty string when it is absent.
@@ -361,12 +469,13 @@ pub trait DomHost {
     /// `Element.namespaceURI`, WHATWG DOM §4.6: `None` means the null namespace.
     ///
     /// Elements parsed by this engine's HTML tree builder always have a
-    /// namespace; the nullable shape is the interface's, not an expectation. The
-    /// VM answers `null` for a non-element receiver.
+    /// namespace; `createElementNS` may create an element in the null namespace
+    /// or in any URI. The VM answers `null` for a non-element receiver.
     fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError>;
 
-    /// `Element.prefix` / `Node.prefix`, WHATWG DOM §4.4 and §4.6. Every node in
-    /// this tree is created without a prefix, so the default answers `None`.
+    /// `Element.prefix` / `Node.prefix`, WHATWG DOM §4.4 and §4.6. An element
+    /// created from a qualified name (`createElementNS('urn:x', 'p:div')`)
+    /// reports `p`; every other node reports `None`.
     fn prefix(&mut self, _handle: u64) -> Result<Option<String>, DomHostError> {
         Ok(None)
     }
@@ -6236,7 +6345,9 @@ mod regexp_duplicate_named_group_tests {
 
 #[cfg(test)]
 mod dom_tests {
-    use super::{DomHost, DomHostError, Realm, VmError, test_config};
+    use super::{
+        AttributeName, AttributeValue, DomHost, DomHostError, Realm, VmError, test_config,
+    };
 
     fn realm() -> Result<Realm, VmError> {
         Realm::with_config(test_config())
@@ -6251,12 +6362,36 @@ mod dom_tests {
     struct TestNode {
         kind: u16,
         name: String,
+        /// Element namespace URI; `None` is the null namespace.
+        namespace: Option<String>,
+        /// Element namespace prefix.
+        prefix: Option<String>,
         text: String,
         public_id: String,
         system_id: String,
-        attrs: Vec<(String, String)>,
+        attrs: Vec<TestAttr>,
         parent: Option<u64>,
         children: Vec<u64>,
+    }
+
+    /// One attribute of the test host, keyed by `(namespace, local_name)`.
+    #[derive(Debug, Clone)]
+    struct TestAttr {
+        name: String,
+        local_name: String,
+        namespace: Option<String>,
+        prefix: Option<String>,
+        value: String,
+    }
+
+    impl TestNode {
+        /// Qualified name for an element, or the stored name for other kinds.
+        fn qualified_name(&self) -> String {
+            match &self.prefix {
+                Some(prefix) => format!("{prefix}:{}", self.name),
+                None => self.name.clone(),
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -6270,6 +6405,8 @@ mod dom_tests {
                 nodes: vec![TestNode {
                     kind: 9,
                     name: "#document".to_owned(),
+                    namespace: None,
+                    prefix: None,
                     text: String::new(),
                     public_id: String::new(),
                     system_id: String::new(),
@@ -6291,6 +6428,8 @@ mod dom_tests {
             self.allocate(TestNode {
                 kind: 1,
                 name,
+                namespace: Some(Self::TEST_HTML_NAMESPACE.to_owned()),
+                prefix: None,
                 text: String::new(),
                 public_id: String::new(),
                 system_id: String::new(),
@@ -6324,6 +6463,8 @@ mod dom_tests {
             let clone = self.allocate(TestNode {
                 kind: source.kind,
                 name: source.name.clone(),
+                namespace: source.namespace.clone(),
+                prefix: source.prefix.clone(),
                 text: source.text.clone(),
                 public_id: source.public_id.clone(),
                 system_id: source.system_id.clone(),
@@ -6413,6 +6554,89 @@ mod dom_tests {
             Ok(())
         }
 
+        /// The DOM "validate and extract" step, test-only: splitting at the
+        /// first colon, the local-name production, and the namespace
+        /// constraints of WHATWG DOM §1.4.
+        fn namespace_parts(
+            namespace: Option<&str>,
+            qualified_name: &str,
+            attribute: bool,
+        ) -> Result<(Option<String>, Option<String>, String), DomHostError> {
+            const XML: &str = "http://www.w3.org/XML/1998/namespace";
+            const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+            let namespace = namespace
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let (prefix, local_name) = match qualified_name.find(':') {
+                Some(position) => {
+                    let prefix = &qualified_name[..position];
+                    let invalid = prefix.is_empty()
+                        || prefix
+                            .chars()
+                            .any(|ch| ch.is_ascii_whitespace() || matches!(ch, '\0' | '/' | '>'));
+                    if invalid {
+                        return Err(DomHostError::InvalidCharacter(
+                            "the namespace prefix is not valid".to_owned(),
+                        ));
+                    }
+                    (Some(prefix.to_owned()), &qualified_name[position + 1..])
+                }
+                None => (None, qualified_name),
+            };
+            let valid = if attribute {
+                !local_name.is_empty()
+                    && !local_name
+                        .chars()
+                        .any(|ch| ch.is_ascii_whitespace() || matches!(ch, '\0' | '/' | '=' | '>'))
+            } else {
+                let mut chars = local_name.chars();
+                match chars.next() {
+                    None => false,
+                    Some(first) if first.is_ascii_alphabetic() => !local_name
+                        .chars()
+                        .any(|ch| ch.is_ascii_whitespace() || matches!(ch, '\0' | '/' | '>')),
+                    Some(first) if matches!(first, ':' | '_') || (first as u32) >= 0x80 => chars
+                        .all(|ch| {
+                            ch.is_ascii_alphanumeric()
+                                || matches!(ch, '-' | '.' | ':' | '_')
+                                || (ch as u32) >= 0x80
+                        }),
+                    Some(_) => false,
+                }
+            };
+            if !valid {
+                return Err(DomHostError::InvalidCharacter(
+                    "the local name is not valid".to_owned(),
+                ));
+            }
+            if prefix.is_some() && namespace.is_none() {
+                return Err(DomHostError::Namespace(
+                    "a prefix requires a namespace".to_owned(),
+                ));
+            }
+            if prefix.as_deref() == Some("xml") && namespace.as_deref() != Some(XML) {
+                return Err(DomHostError::Namespace(
+                    "the xml prefix requires the XML namespace".to_owned(),
+                ));
+            }
+            if (qualified_name == "xmlns" || prefix.as_deref() == Some("xmlns"))
+                && namespace.as_deref() != Some(XMLNS)
+            {
+                return Err(DomHostError::Namespace(
+                    "xmlns requires the XMLNS namespace".to_owned(),
+                ));
+            }
+            if namespace.as_deref() == Some(XMLNS)
+                && qualified_name != "xmlns"
+                && prefix.as_deref() != Some("xmlns")
+            {
+                return Err(DomHostError::Namespace(
+                    "the XMLNS namespace only accepts xmlns names".to_owned(),
+                ));
+            }
+            Ok((namespace, prefix, local_name.to_owned()))
+        }
+
         /// Serializes nodes as HTML. Test-only: it is not a conforming
         /// serializer, just enough for the VM boundary tests. `ae-dom` owns the
         /// real `WHATWG HTML §13.3` implementation.
@@ -6424,19 +6648,20 @@ mod dom_tests {
                 let entry = &self.nodes[index];
                 match entry.kind {
                     1 => {
+                        let tag = entry.qualified_name();
                         out.push('<');
-                        out.push_str(&entry.name);
-                        for (name, value) in &entry.attrs {
+                        out.push_str(&tag);
+                        for attribute in &entry.attrs {
                             out.push(' ');
-                            out.push_str(name);
+                            out.push_str(&attribute.name);
                             out.push_str("=\"");
-                            Self::escape_into(value, '"', out);
+                            Self::escape_into(&attribute.value, '"', out);
                             out.push('"');
                         }
                         out.push('>');
                         self.serialize_nodes(&entry.children, out);
                         out.push_str("</");
-                        out.push_str(&entry.name);
+                        out.push_str(&tag);
                         out.push('>');
                     }
                     3 => Self::escape_into(&entry.text, '\0', out),
@@ -6498,9 +6723,13 @@ mod dom_tests {
                     for attribute in parts {
                         if let Some((key, value)) = attribute.split_once('=') {
                             let value = value.trim_matches('"').trim_matches('\'');
-                            self.nodes[entry]
-                                .attrs
-                                .push((key.to_owned(), value.to_owned()));
+                            self.nodes[entry].attrs.push(TestAttr {
+                                name: key.to_owned(),
+                                local_name: key.to_owned(),
+                                namespace: None,
+                                prefix: None,
+                                value: value.to_owned(),
+                            });
                         }
                     }
                     self.attach(&mut roots, &stack, element);
@@ -6655,8 +6884,8 @@ mod dom_tests {
             self.nodes[index]
                 .attrs
                 .iter()
-                .find(|attr| attr.0 == name)
-                .map(|attr| attr.1.clone())
+                .find(|attr| attr.name == name)
+                .map(|attr| attr.value.clone())
         }
 
         fn parent_element_of(&self, node: u64) -> Option<u64> {
@@ -6785,10 +7014,33 @@ mod dom_tests {
             Ok(self.element(name))
         }
 
+        fn create_element_ns(
+            &mut self,
+            namespace: Option<&str>,
+            qualified_name: &str,
+        ) -> Result<u64, DomHostError> {
+            let (namespace, prefix, local_name) =
+                Self::namespace_parts(namespace, qualified_name, false)?;
+            Ok(self.allocate(TestNode {
+                kind: 1,
+                name: local_name,
+                namespace,
+                prefix,
+                text: String::new(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
         fn create_text(&mut self, data: &str) -> Result<u64, DomHostError> {
             Ok(self.allocate(TestNode {
                 kind: 3,
                 name: "#text".to_owned(),
+                namespace: None,
+                prefix: None,
                 text: data.to_owned(),
                 public_id: String::new(),
                 system_id: String::new(),
@@ -6802,6 +7054,8 @@ mod dom_tests {
             Ok(self.allocate(TestNode {
                 kind: 11,
                 name: "#document-fragment".to_owned(),
+                namespace: None,
+                prefix: None,
                 text: String::new(),
                 public_id: String::new(),
                 system_id: String::new(),
@@ -6815,6 +7069,8 @@ mod dom_tests {
             Ok(self.allocate(TestNode {
                 kind: 8,
                 name: "#comment".to_owned(),
+                namespace: None,
+                prefix: None,
                 text: data.to_owned(),
                 public_id: String::new(),
                 system_id: String::new(),
@@ -6833,6 +7089,8 @@ mod dom_tests {
             Ok(self.allocate(TestNode {
                 kind: 10,
                 name: name.to_owned(),
+                namespace: None,
+                prefix: None,
                 text: String::new(),
                 public_id: public_id.to_owned(),
                 system_id: system_id.to_owned(),
@@ -6980,7 +7238,7 @@ mod dom_tests {
                     && node
                         .attrs
                         .iter()
-                        .any(|(name, value)| name == "id" && value == id)
+                        .any(|attr| attr.name == "id" && attr.value == id)
                 {
                     return Ok(Some(u64::try_from(index).unwrap_or(u64::MAX)));
                 }
@@ -7002,12 +7260,118 @@ mod dom_tests {
             }
             Self::check_attribute_name(name)?;
             let attrs = &mut self.nodes[index].attrs;
-            if let Some(attr) = attrs.iter_mut().find(|attr| attr.0 == name) {
-                attr.1 = value.to_owned();
+            if let Some(attr) = attrs.iter_mut().find(|attr| attr.name == name) {
+                attr.value = value.to_owned();
             } else {
-                attrs.push((name.to_owned(), value.to_owned()));
+                attrs.push(TestAttr {
+                    name: name.to_owned(),
+                    local_name: name.to_owned(),
+                    namespace: None,
+                    prefix: None,
+                    value: value.to_owned(),
+                });
             }
             Ok(())
+        }
+
+        fn set_attribute_ns(
+            &mut self,
+            handle: u64,
+            namespace: Option<&str>,
+            qualified_name: &str,
+            value: &str,
+        ) -> Result<(), DomHostError> {
+            let index = self.require_element(handle)?;
+            let (namespace, prefix, local_name) =
+                Self::namespace_parts(namespace, qualified_name, true)?;
+            let attrs = &mut self.nodes[index].attrs;
+            if let Some(attr) = attrs
+                .iter_mut()
+                .find(|attr| attr.namespace == namespace && attr.local_name == local_name)
+            {
+                attr.value = value.to_owned();
+                return Ok(());
+            }
+            let name = match &prefix {
+                Some(prefix) => format!("{prefix}:{local_name}"),
+                None => local_name.clone(),
+            };
+            attrs.push(TestAttr {
+                name,
+                local_name,
+                namespace,
+                prefix,
+                value: value.to_owned(),
+            });
+            Ok(())
+        }
+
+        fn get_attribute_ns(
+            &mut self,
+            handle: u64,
+            namespace: Option<&str>,
+            local_name: &str,
+        ) -> Result<Option<String>, DomHostError> {
+            let index = self.require_element(handle)?;
+            let namespace = namespace.filter(|value| !value.is_empty());
+            Ok(self.nodes[index]
+                .attrs
+                .iter()
+                .find(|attr| {
+                    attr.namespace.as_deref() == namespace && attr.local_name == local_name
+                })
+                .map(|attr| attr.value.clone()))
+        }
+
+        fn remove_attribute_ns(
+            &mut self,
+            handle: u64,
+            namespace: Option<&str>,
+            local_name: &str,
+        ) -> Result<(), DomHostError> {
+            let index = self.require_element(handle)?;
+            let namespace = namespace
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            self.nodes[index]
+                .attrs
+                .retain(|attr| !(attr.namespace == namespace && attr.local_name == local_name));
+            Ok(())
+        }
+
+        fn attribute_names_ns(&mut self, handle: u64) -> Result<Vec<AttributeName>, DomHostError> {
+            let index = self.require_element(handle)?;
+            Ok(self.nodes[index]
+                .attrs
+                .iter()
+                .map(|attr| AttributeName {
+                    name: attr.name.clone(),
+                    local_name: attr.local_name.clone(),
+                    prefix: attr.prefix.clone(),
+                    namespace: attr.namespace.clone(),
+                })
+                .collect())
+        }
+
+        fn create_attribute_ns(
+            &mut self,
+            namespace: Option<&str>,
+            qualified_name: &str,
+            value: &str,
+        ) -> Result<AttributeValue, DomHostError> {
+            let (namespace, prefix, local_name) =
+                Self::namespace_parts(namespace, qualified_name, true)?;
+            let name = match &prefix {
+                Some(prefix) => format!("{prefix}:{local_name}"),
+                None => local_name.clone(),
+            };
+            Ok(AttributeValue {
+                name,
+                local_name,
+                prefix,
+                namespace,
+                value: value.to_owned(),
+            })
         }
 
         fn get_attribute(
@@ -7025,8 +7389,8 @@ mod dom_tests {
             Ok(self.nodes[index]
                 .attrs
                 .iter()
-                .find(|attr| attr.0 == name)
-                .map(|attr| attr.1.clone()))
+                .find(|attr| attr.name == name)
+                .map(|attr| attr.value.clone()))
         }
 
         fn query_selector(
@@ -7153,7 +7517,12 @@ mod dom_tests {
             let index = self.any(handle)?;
             let node = &self.nodes[index];
             if node.kind == 1 {
-                Ok(node.name.to_ascii_uppercase())
+                let tag = node.qualified_name();
+                if node.namespace.as_deref() == Some(Self::TEST_HTML_NAMESPACE) {
+                    Ok(tag.to_ascii_uppercase())
+                } else {
+                    Ok(tag)
+                }
             } else {
                 Ok(node.name.clone())
             }
@@ -7207,7 +7576,7 @@ mod dom_tests {
         fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
             let index = self.require_element(handle)?;
             Self::check_attribute_name(name)?;
-            self.nodes[index].attrs.retain(|(attr, _)| attr != name);
+            self.nodes[index].attrs.retain(|attr| attr.name != name);
             Ok(())
         }
 
@@ -7216,7 +7585,7 @@ mod dom_tests {
             Ok(self.nodes[index]
                 .attrs
                 .iter()
-                .map(|(name, _)| name.clone())
+                .map(|attr| attr.name.clone())
                 .collect())
         }
 
@@ -7226,8 +7595,13 @@ mod dom_tests {
         }
 
         fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
-            self.require_element(handle)?;
-            Ok(Some(Self::TEST_HTML_NAMESPACE.to_owned()))
+            let index = self.require_element(handle)?;
+            Ok(self.nodes[index].namespace.clone())
+        }
+
+        fn prefix(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
+            let index = self.require_element(handle)?;
+            Ok(self.nodes[index].prefix.clone())
         }
 
         fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError> {
@@ -9017,6 +9391,81 @@ mod dom_tests {
                return outer.getElementById('inner') === inner && outer.getElementById('outer') === null;
              })()",
             "throwsType(function () { DocumentFragment.prototype.getElementById.call(new Text('x'), 'x'); })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn dom_namespace_element_and_attribute_surfaces() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var urn = 'urn:x';
+             var el = document.createElementNS(urn, 'p:div');
+             function throwsName(fn) {
+               try { fn(); return 'no throw'; } catch (e) { return e.name; }
+             }",
+        )?;
+
+        for source in [
+            // Method shape: two required arguments, spec names and lengths.
+            "typeof document.createElementNS === 'function'",
+            "document.createElementNS.length === 2",
+            "Element.prototype.setAttributeNS.length === 3",
+            "Element.prototype.getAttributeNS.length === 2",
+            "Element.prototype.removeAttributeNS.length === 2",
+            "Element.prototype.hasAttributeNS.length === 2",
+            // Arbitrary namespace data reaches prefix/localName/tagName/nodeName.
+            "el.prefix === 'p'",
+            "el.localName === 'div'",
+            "el.tagName === 'p:div'",
+            "el.nodeName === 'p:div'",
+            "el.namespaceURI === 'urn:x'",
+            "Object.getPrototypeOf(el) === Element.prototype",
+            // HTML namespace keeps the fast path and uppercases tagName.
+            "document.createElementNS('http://www.w3.org/1999/xhtml', 'span').tagName === 'SPAN'",
+            "document.createElementNS('http://www.w3.org/1999/xhtml', 'html:span').tagName === 'HTML:SPAN'",
+            "document.createElementNS('http://www.w3.org/1999/xhtml', 'html:span').prefix === 'html'",
+            "document.createElementNS('http://www.w3.org/1999/xhtml', 'html:span').localName === 'span'",
+            // Null and empty namespaces are the null namespace.
+            "document.createElementNS(null, 'div').namespaceURI === null",
+            "document.createElementNS(undefined, 'div').namespaceURI === null",
+            "document.createElementNS('', 'div').namespaceURI === null",
+            // Error mapping.
+            "throwsName(function () { document.createElementNS('urn:x', '1bad'); }) === 'InvalidCharacterError'",
+            "throwsName(function () { document.createElementNS(null, 'p:div'); }) === 'NamespaceError'",
+            "throwsName(function () { document.createElementNS('urn:x', 'xml:lang'); }) === 'NamespaceError'",
+            "throwsName(function () { document.createElement('div').setAttributeNS(null, 'p:a', 'v'); }) === 'NamespaceError'",
+            // Namespaced attribute identity and lookup.
+            "el.setAttributeNS('urn:one', 'a:name', '1'); el.setAttributeNS('urn:two', 'b:name', '2'); true",
+            "el.getAttributeNS('urn:one', 'name') === '1'",
+            "el.getAttributeNS('urn:two', 'name') === '2'",
+            "el.getAttributeNS('urn:three', 'name') === null",
+            "el.hasAttributeNS('urn:one', 'name') === true",
+            "el.hasAttributeNS('urn:three', 'name') === false",
+            "el.getAttributeNS('urn:one', 'a:name') === null",
+            "el.getAttributeNames().join(',') === 'a:name,b:name'",
+            // The snapshot carries the Attr-shaped reflection members.
+            "el.attributes.length === 2",
+            "el.attributes[0].name === 'a:name'",
+            "el.attributes[0].localName === 'name'",
+            "el.attributes[0].prefix === 'a'",
+            "el.attributes[0].namespaceURI === 'urn:one'",
+            "el.attributes[0].value === '1'",
+            // setAttribute compares qualified names across namespaces.
+            "el.setAttribute('a:name', 'qualified'); el.getAttributeNS('urn:one', 'name') === 'qualified'",
+            // Removal is by (namespace, local name).
+            "el.removeAttributeNS('urn:one', 'name'); el.hasAttributeNS('urn:one', 'name') === false && el.getAttributeNS('urn:two', 'name') === '2'",
+            // Wrong receivers are TypeErrors, not DOMExceptions.
+            "throwsName(function () { Document.prototype.createElementNS.call(document.body, 'urn:x', 'p:div'); }) === 'TypeError'",
+            "throwsName(function () { Element.prototype.setAttributeNS.call(document, 'urn:x', 'p:a', 'v'); }) === 'TypeError'",
+            "throwsName(function () { Element.prototype.getAttributeNS.call(document.createTextNode('x'), 'urn:x', 'a'); }) === 'TypeError'",
+            "throwsName(function () { Element.prototype.hasAttributeNS.call({}, 'urn:x', 'a'); }) === 'TypeError'",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

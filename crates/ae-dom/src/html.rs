@@ -29,6 +29,16 @@
 //! context element, which is not part of the returned fragment, so enabling it
 //! would drop markup. Such templates parse as ordinary templates and keep their
 //! contents.
+//!
+//! # Arbitrary namespaces
+//!
+//! An element created with [`ae_html::Namespace`] (`HTML`, `SVG`, `MathML`)
+//! parses and serializes through the three foreign-content modes. An element created by
+//! [`crate::Document::create_element_ns_uri`] with any other URI, or with the
+//! null namespace, serializes with its qualified name and prefix (WHATWG
+//! HTML §13.3), but a fragment parse still uses HTML tree construction because
+//! `ae-html` has no arbitrary-namespace mode. Markup written into such an
+//! element's `innerHTML` therefore does not round-trip a foreign prefix.
 
 use ae_base::NodeSlot;
 use ae_html::{
@@ -154,7 +164,26 @@ fn import_element_into(
     let created = document.create_element_ns(element.namespace, tag)?;
     for attribute in &element.attributes {
         let name = qualified_attribute_name(source, attribute)?;
-        document.write_attribute_raw(created, &name, &attribute.value)?;
+        let prefix = match attribute.prefix {
+            Some(prefix) => Some(source.resolve_atom(prefix).ok_or(DomError::InvalidNode)?),
+            None => None,
+        };
+        let local = source
+            .resolve_atom(attribute.local_name)
+            .ok_or(DomError::InvalidNode)?;
+        // Parser-adjusted foreign attributes (`xlink:*`, `xml:*`, `xmlns*`)
+        // keep their namespace identity so `getAttributeNS` can find them.
+        if attribute.namespace == ae_html::AttrNamespace::None {
+            document.write_attribute_raw(created, &name, &attribute.value)?;
+        } else {
+            document.write_attribute_ns_raw(
+                created,
+                attribute.namespace.as_uri(),
+                prefix,
+                local,
+                &attribute.value,
+            )?;
+        }
     }
     attach(document, destination_parent, created, top_level)?;
     if let Some(contents) = element.template_contents {
@@ -287,7 +316,11 @@ impl Document {
     /// processing-instruction input, or a capacity error.
     pub fn set_inner_html(&mut self, element: NodeSlot, html: &str) -> Result<(), DomError> {
         let index = self.require_element(element)?;
-        let namespace = self.columns.namespace[index].ok_or(DomError::InvalidNode)?;
+        // Fragment context. `ae-html` models the HTML, SVG, and MathML
+        // namespaces; an element in the null or an arbitrary namespace parses
+        // its markup with HTML rules here, so a foreign prefix in the input is
+        // not reconstructed as an arbitrary-namespace element.
+        let namespace = self.columns.namespace[index].unwrap_or(Namespace::Html);
         let context_tag = self.columns.local_name[index]
             .clone()
             .ok_or(DomError::InvalidNode)?;
@@ -431,9 +464,20 @@ impl Document {
         out: &mut String,
         steps: &mut Vec<SerializeStep>,
     ) -> Result<(), DomError> {
-        let tag = self.columns.local_name[index]
-            .clone()
-            .ok_or(DomError::InvalidNode)?;
+        // Spec: WHATWG HTML §13.3. An element in the HTML, SVG, or MathML
+        // namespace serializes with its local name; every other namespace (the
+        // null namespace and arbitrary URIs) serializes with its qualified name,
+        // so a `createElementNS('urn:x', 'p:div')` element keeps its prefix.
+        let tag = if matches!(
+            self.columns.namespace[index],
+            Some(Namespace::Html | Namespace::Svg | Namespace::MathMl)
+        ) {
+            self.columns.local_name[index]
+                .clone()
+                .ok_or(DomError::InvalidNode)?
+        } else {
+            self.element_qualified_name_inner(index)?
+        };
         out.push('<');
         out.push_str(&tag);
         for (name, value) in self.attribute_pairs(slot)? {

@@ -13,9 +13,14 @@ use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};
 use crate::error::DomError;
 use crate::name::{
     ascii_lowercase, valid_attribute_local_name, valid_custom_element_name,
-    valid_element_local_name, valid_shadow_host_name,
+    valid_element_local_name, valid_namespace_prefix, valid_shadow_host_name,
 };
 use crate::types::{CustomElementState, ReactionJob, ShadowOptions};
+
+/// The XML namespace, XML Names §3 and WHATWG DOM §1.4.
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+/// The XMLNS namespace, XML Names §3 and WHATWG DOM §1.4.
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 /// Node kind stored in the `SoA` kind column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +56,71 @@ pub(crate) struct DocumentTypeData {
     pub(crate) system_id: String,
 }
 
+/// One attribute in an element's attribute list.
+///
+/// Spec: WHATWG DOM §4.9. Identity is `(namespace, local_name)`, so the same
+/// local name can appear twice when the namespaces differ. `name` is the
+/// qualified name (`prefix:local`) that `getAttribute`, `hasAttribute`,
+/// `removeAttribute`, and serialization compare against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attr {
     name: String,
+    local_name: String,
+    namespace: Option<String>,
+    prefix: Option<String>,
     value: String,
+}
+
+/// A validated namespaced attribute value that is not attached to an element.
+///
+/// Spec: WHATWG DOM §4.9 (`createAttributeNS`, `getAttributeNames`, and the
+/// `Attr` interface's reflection members). [`Document::create_attribute_ns`]
+/// builds one from script input; [`Document::attribute_pairs_ns`] returns the
+/// attached attributes in this shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeValue {
+    /// Qualified name: `prefix:local` when a prefix is present.
+    pub name: String,
+    /// Local name after the first colon, or the whole qualified name.
+    pub local_name: String,
+    /// Namespace URI, or `None` for the null namespace.
+    pub namespace: Option<String>,
+    /// Namespace prefix, or `None` when the attribute has no prefix.
+    pub prefix: Option<String>,
+    /// Attribute value.
+    pub value: String,
+}
+
+impl Attr {
+    /// Builds an attribute from already-validated parts.
+    fn new(
+        namespace: Option<String>,
+        prefix: Option<String>,
+        local_name: String,
+        value: String,
+    ) -> Self {
+        let name = match &prefix {
+            Some(prefix) => format!("{prefix}:{local_name}"),
+            None => local_name.clone(),
+        };
+        Self {
+            name,
+            local_name,
+            namespace,
+            prefix,
+            value,
+        }
+    }
+
+    fn snapshot(&self) -> AttributeValue {
+        AttributeValue {
+            name: self.name.clone(),
+            local_name: self.local_name.clone(),
+            namespace: self.namespace.clone(),
+            prefix: self.prefix.clone(),
+            value: self.value.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +143,12 @@ pub(crate) struct Columns {
     pub(crate) previous: Vec<Option<NodeSlot>>,
     pub(crate) next: Vec<Option<NodeSlot>>,
     pub(crate) namespace: Vec<Option<Namespace>>,
+    /// Namespace URI for elements outside the [`Namespace`] fast path, or for
+    /// elements in the null namespace. `None` together with a `None`
+    /// [`Self::namespace`] row is the null namespace.
+    pub(crate) namespace_uri: Vec<Option<String>>,
+    /// Element namespace prefix, if the qualified name carried one.
+    pub(crate) prefix: Vec<Option<String>>,
     pub(crate) local_name: Vec<Option<String>>,
     pub(crate) text: Vec<Option<String>>,
     pub(crate) comment: Vec<Option<String>>,
@@ -102,6 +174,8 @@ impl Columns {
             previous: Vec::new(),
             next: Vec::new(),
             namespace: Vec::new(),
+            namespace_uri: Vec::new(),
+            prefix: Vec::new(),
             local_name: Vec::new(),
             text: Vec::new(),
             comment: Vec::new(),
@@ -133,6 +207,8 @@ impl Columns {
         self.previous.extend(std::iter::repeat_n(None, extra));
         self.next.extend(std::iter::repeat_n(None, extra));
         self.namespace.extend(std::iter::repeat_n(None, extra));
+        self.namespace_uri.extend(std::iter::repeat_n(None, extra));
+        self.prefix.extend(std::iter::repeat_n(None, extra));
         self.local_name.extend(std::iter::repeat_n(None, extra));
         self.text.extend(std::iter::repeat_n(None, extra));
         self.comment.extend(std::iter::repeat_n(None, extra));
@@ -313,21 +389,63 @@ impl Document {
         } else {
             name.to_owned()
         };
-        if !valid_element_local_name(&local) {
+        self.insert_element(Some(namespace), None, None, &local)
+    }
+
+    /// Creates an element from a namespace URI and a qualified name.
+    ///
+    /// Spec: WHATWG DOM §4.5 `createElementNS` and §1.4, validate and extract.
+    /// Unlike [`Self::create_element_ns`], the local name is kept verbatim (the
+    /// API does not lowercase it), the prefix is split at the first U+003A
+    /// COLON, and any namespace URI is accepted. The canonical `HTML`, `SVG`,
+    /// and `MathML` URIs take the [`Namespace`] fast path; every other non-null
+    /// URI is stored as an override. `None`, and the empty string, mean the null
+    /// namespace.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] when the prefix or local name is
+    /// not valid, [`DomError::Namespace`] when the prefix and namespace
+    /// combination violates WHATWG DOM §1.4, or a table allocation error.
+    pub fn create_element_ns_uri(
+        &mut self,
+        uri: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeSlot, DomError> {
+        let (namespace, prefix, local) =
+            validate_qualified_name(uri, qualified_name, QualifiedNameContext::Element)?;
+        let known = namespace.as_deref().and_then(Namespace::from_uri);
+        let namespace_uri = match known {
+            Some(_) => None,
+            None => namespace,
+        };
+        self.insert_element(known, namespace_uri, prefix, &local)
+    }
+
+    /// Creates one element row from already-validated parts.
+    fn insert_element(
+        &mut self,
+        namespace: Option<Namespace>,
+        namespace_uri: Option<String>,
+        prefix: Option<String>,
+        local: &str,
+    ) -> Result<NodeSlot, DomError> {
+        if !valid_element_local_name(local) {
             return Err(DomError::InvalidCharacter);
         }
         let slot = self.create_node(NodeKind::Element)?;
         let index = self.must(slot)?;
-        self.columns.namespace[index] = Some(namespace);
-        self.columns.local_name[index] = Some(local.clone());
-        if valid_custom_element_name(&local) {
+        self.columns.namespace[index] = namespace;
+        self.columns.namespace_uri[index] = namespace_uri;
+        self.columns.prefix[index] = prefix;
+        self.columns.local_name[index] = Some(local.to_owned());
+        if valid_custom_element_name(local) {
             self.columns.ce_state[index] = CustomElementState::Undefined;
-            if self.definitions_by_name.contains_key(&local) {
+            if self.definitions_by_name.contains_key(local) {
                 self.reactions
                     .push_back(ReactionJob::Upgrade { element: slot });
             }
         }
-        if namespace == Namespace::Html && local == "template" {
+        if namespace == Some(Namespace::Html) && local == "template" {
             let contents = self.create_document_fragment()?;
             self.columns.template[index] = Some(contents);
         }
@@ -557,13 +675,11 @@ impl Document {
                 Ok("#document-fragment".to_owned())
             }
             NodeKind::Element => {
-                let name = self.columns.local_name[index]
-                    .as_deref()
-                    .ok_or(DomError::InvalidNode)?;
+                let name = self.element_qualified_name_inner(index)?;
                 if self.columns.namespace[index] == Some(Namespace::Html) {
                     Ok(name.to_ascii_uppercase())
                 } else {
-                    Ok(name.to_owned())
+                    Ok(name)
                 }
             }
             NodeKind::Vacant => Err(DomError::InvalidNode),
@@ -586,17 +702,71 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
-    /// Element namespace.
+    /// Element namespace as the [`Namespace`] fast-path enum.
     ///
     /// Spec: WHATWG DOM §4.6 `Element.namespaceURI`. Every element is in a namespace in this
     /// tree; HTML-document elements created by [`Self::create_element`] use
-    /// [`Namespace::Html`].
+    /// [`Namespace::Html`]. An element in the null namespace or in an arbitrary
+    /// namespace has no enum value, so this reports [`DomError::NotSupported`];
+    /// use [`Self::element_namespace_uri`] for the full URI (including `None` for
+    /// the null namespace).
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not an element, or
+    /// [`DomError::NotSupported`] when the namespace is not `HTML`, `SVG`, or
+    /// `MathML`.
+    pub fn element_namespace(&self, node: NodeSlot) -> Result<Namespace, DomError> {
+        let index = self.require_element(node)?;
+        self.columns.namespace[index].ok_or(DomError::NotSupported)
+    }
+
+    /// Element namespace URI, or `None` for the null namespace.
+    ///
+    /// Spec: WHATWG DOM §4.6 `Element.namespaceURI`. Elements created by
+    /// [`Self::create_element_ns_uri`] with an arbitrary URI report that URI;
+    /// elements created with a `None` or empty namespace report `None`.
     ///
     /// # Errors
     /// Returns [`DomError::TypeMismatch`] when `node` is not an element.
-    pub fn element_namespace(&self, node: NodeSlot) -> Result<Namespace, DomError> {
+    pub fn element_namespace_uri(&self, node: NodeSlot) -> Result<Option<&str>, DomError> {
         let index = self.require_element(node)?;
-        self.columns.namespace[index].ok_or(DomError::InvalidNode)
+        if let Some(namespace) = self.columns.namespace[index] {
+            return Ok(Some(namespace.as_uri()));
+        }
+        Ok(self.columns.namespace_uri[index].as_deref())
+    }
+
+    /// Element namespace prefix, or `None` when the qualified name had none.
+    ///
+    /// Spec: WHATWG DOM §4.4 `Node.prefix` and §4.6 `Element.prefix`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not an element.
+    pub fn element_prefix(&self, node: NodeSlot) -> Result<Option<&str>, DomError> {
+        let index = self.require_element(node)?;
+        Ok(self.columns.prefix[index].as_deref())
+    }
+
+    /// Element qualified name: `prefix:local` when a prefix is present.
+    ///
+    /// Spec: WHATWG DOM §4.9 (an element's qualified name). `Element.tagName` and
+    /// `Node.nodeName` report this value, ASCII-uppercased for HTML elements.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not an element.
+    pub fn element_qualified_name(&self, node: NodeSlot) -> Result<String, DomError> {
+        let index = self.require_element(node)?;
+        self.element_qualified_name_inner(index)
+    }
+
+    pub(crate) fn element_qualified_name_inner(&self, index: usize) -> Result<String, DomError> {
+        let local = self.columns.local_name[index]
+            .as_deref()
+            .ok_or(DomError::InvalidNode)?;
+        Ok(match self.columns.prefix[index].as_deref() {
+            Some(prefix) => format!("{prefix}:{local}"),
+            None => local.to_owned(),
+        })
     }
 
     /// `Node.textContent` getter for a document, element, fragment, character data,
@@ -768,18 +938,22 @@ impl Document {
                 self.create_document_type(&data.name, &data.public_id, &data.system_id)?
             }
             NodeKind::Element => {
-                let namespace = self.columns.namespace[index].ok_or(DomError::InvalidNode)?;
+                let namespace = self.columns.namespace[index];
+                let namespace_uri = self.columns.namespace_uri[index].clone();
+                let prefix = self.columns.prefix[index].clone();
                 let name = self.columns.local_name[index]
                     .clone()
                     .ok_or(DomError::InvalidNode)?;
                 let clone = self.create_node(NodeKind::Element)?;
                 let clone_index = self.must(clone)?;
-                self.columns.namespace[clone_index] = Some(namespace);
+                self.columns.namespace[clone_index] = namespace;
+                self.columns.namespace_uri[clone_index] = namespace_uri;
+                self.columns.prefix[clone_index] = prefix;
                 self.columns.local_name[clone_index] = Some(name.clone());
                 self.columns.ce_state[clone_index] = self.columns.ce_state[index];
                 self.columns.ce_definition[clone_index] = self.columns.ce_definition[index];
                 self.copy_attributes(index, clone_index)?;
-                if namespace == Namespace::Html && name == "template" {
+                if namespace == Some(Namespace::Html) && name == "template" {
                     let contents = self.create_document_fragment()?;
                     self.columns.template[clone_index] = Some(contents);
                 }
@@ -960,7 +1134,7 @@ impl Document {
 
     /// Sets an unnamespaced attribute. HTML elements store an ASCII-lowercase name.
     ///
-    /// Spec: WHATWG DOM set an attribute, queue an attribute mutation record.
+    /// Spec: WHATWG DOM §4.9 `setAttribute` and the attribute change steps.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidCharacter`] for an invalid attribute name, or
@@ -973,30 +1147,120 @@ impl Document {
     ) -> Result<(), DomError> {
         let index = self.require_element(element)?;
         let stored = self.attribute_name(index, name)?;
-        let old = self.attribute_at(index, &stored).map(str::to_owned);
+        // Spec: WHATWG DOM §4.9 — `setAttribute` matches an existing attribute
+        // by qualified name even when that attribute is in a namespace, and
+        // changes only its value.
+        let located = self.locate_attribute_by_qualified_name(index, &stored)?;
+        let (old, local_name) = match &located {
+            Some((position, local_name)) => (
+                Some(self.attrs[*position].value.clone()),
+                local_name.clone(),
+            ),
+            None => (None, stored),
+        };
         if old.as_deref() == Some(value) {
             return Ok(());
         }
-        self.write_attribute(index, &stored, value)?;
-        self.queue_attribute(element, &stored, old.clone());
-        self.note_attribute(element, &stored, old.clone(), Some(value.to_owned()));
-        self.forms_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
-        if stored == "popover" {
+        match located {
+            Some((position, _)) => value.clone_into(&mut self.attrs[position].value),
+            None => self.write_attribute(index, &local_name, value)?,
+        }
+        self.queue_attribute(element, &local_name, old.clone());
+        self.note_attribute(element, &local_name, old.clone(), Some(value.to_owned()));
+        self.forms_attribute_changed(element, &local_name, old.as_deref(), Some(value))?;
+        if local_name == "popover" {
             self.popover_attribute_changed(element, old.as_deref(), Some(value))?;
         }
-        if stored == "open" {
+        if local_name == "open" {
             self.dialog_open_attribute_changed(element, old.as_deref(), Some(value))?;
         }
-        if stored == "open" || stored == "name" {
-            self.details_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
+        if local_name == "open" || local_name == "name" {
+            self.details_attribute_changed(element, &local_name, old.as_deref(), Some(value))?;
         }
-        self.html_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
+        self.html_attribute_changed(element, &local_name, old.as_deref(), Some(value))?;
+        Ok(())
+    }
+
+    /// Sets a namespaced attribute.
+    ///
+    /// Spec: WHATWG DOM §4.9 `setAttributeNS`, §1.4 validate and extract. The
+    /// prefix and local name are split at the first U+003A COLON and identity is
+    /// `(namespace, local name)`, so the same local name in two namespaces can
+    /// coexist. An existing attribute keeps its list position and prefix; only
+    /// its value changes.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] for an invalid prefix or local
+    /// name, [`DomError::Namespace`] for a namespace constraint violation, or
+    /// [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn set_attribute_ns(
+        &mut self,
+        element: NodeSlot,
+        uri: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let index = self.require_element(element)?;
+        let attribute = self.create_attribute_ns(uri, qualified_name, value)?;
+        let namespace = attribute.namespace.clone();
+        let old = self
+            .attribute_ns_at(index, namespace.as_deref(), &attribute.local_name)
+            .map(str::to_owned);
+        if old.as_deref() == Some(value) {
+            return Ok(());
+        }
+        self.write_attribute_ns(
+            index,
+            namespace.clone(),
+            attribute.prefix,
+            &attribute.local_name,
+            value,
+        )?;
+        // Spec: WHATWG DOM §4.9, an attribute mutation record carries the
+        // attribute's local name, not its qualified name.
+        self.queue_attribute(element, &attribute.local_name, old.clone());
+        self.note_attribute(
+            element,
+            &attribute.local_name,
+            old.clone(),
+            Some(value.to_owned()),
+        );
+        // WHATWG HTML's attribute change steps only act on attributes in no
+        // namespace; a namespaced `style` or `open` must not reach them.
+        if namespace.is_none() {
+            self.forms_attribute_changed(
+                element,
+                &attribute.local_name,
+                old.as_deref(),
+                Some(value),
+            )?;
+            if attribute.local_name == "popover" {
+                self.popover_attribute_changed(element, old.as_deref(), Some(value))?;
+            }
+            if attribute.local_name == "open" {
+                self.dialog_open_attribute_changed(element, old.as_deref(), Some(value))?;
+            }
+            if attribute.local_name == "open" || attribute.local_name == "name" {
+                self.details_attribute_changed(
+                    element,
+                    &attribute.local_name,
+                    old.as_deref(),
+                    Some(value),
+                )?;
+            }
+            self.html_attribute_changed(
+                element,
+                &attribute.local_name,
+                old.as_deref(),
+                Some(value),
+            )?;
+        }
         Ok(())
     }
 
     /// Removes an unnamespaced attribute. Missing names are a no-op.
     ///
-    /// Spec: WHATWG DOM remove an attribute.
+    /// Spec: WHATWG DOM §4.9 remove an attribute by name.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidCharacter`] or [`DomError::TypeMismatch`].
@@ -1022,7 +1286,48 @@ impl Document {
         Ok(())
     }
 
-    /// Attribute value, if present.
+    /// Removes a namespaced attribute. Missing attributes are a no-op.
+    ///
+    /// Spec: WHATWG DOM §4.9 remove an attribute by namespace and local name.
+    /// An empty namespace URI means the null namespace; the local name is used
+    /// verbatim, so `("urn:x", "p:name")` removes an attribute whose local name
+    /// is `p:name`, not one whose prefix is `p`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn remove_attribute_ns(
+        &mut self,
+        element: NodeSlot,
+        uri: Option<&str>,
+        local_name: &str,
+    ) -> Result<(), DomError> {
+        let index = self.require_element(element)?;
+        let namespace = normalize_namespace(uri);
+        let Some(old) = self.take_attribute_ns(index, namespace, local_name)? else {
+            return Ok(());
+        };
+        self.queue_attribute(element, local_name, Some(old.clone()));
+        self.note_attribute(element, local_name, Some(old.clone()), None);
+        if namespace.is_none() {
+            self.forms_attribute_changed(element, local_name, Some(&old), None)?;
+            if local_name == "popover" {
+                self.popover_attribute_changed(element, Some(&old), None)?;
+            }
+            if local_name == "open" {
+                self.dialog_open_attribute_changed(element, Some(&old), None)?;
+            }
+            if local_name == "open" || local_name == "name" {
+                self.details_attribute_changed(element, local_name, Some(&old), None)?;
+            }
+            self.html_attribute_changed(element, local_name, Some(&old), None)?;
+        }
+        Ok(())
+    }
+
+    /// Attribute value by qualified name, if present.
+    ///
+    /// Spec: WHATWG DOM §4.9 `getAttribute`: the HTML namespace lowercases the
+    /// name, and identity is the qualified name.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidCharacter`] or [`DomError::TypeMismatch`].
@@ -1030,6 +1335,60 @@ impl Document {
         let index = self.require_element(element)?;
         let stored = self.attribute_name(index, name)?;
         Ok(self.attribute_at(index, &stored))
+    }
+
+    /// Attribute value by namespace and local name, if present.
+    ///
+    /// Spec: WHATWG DOM §4.9 `getAttributeNS`: identity is
+    /// `(namespace, local name)`, and the empty namespace URI is the null
+    /// namespace.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn get_attribute_ns(
+        &self,
+        element: NodeSlot,
+        uri: Option<&str>,
+        local_name: &str,
+    ) -> Result<Option<&str>, DomError> {
+        let index = self.require_element(element)?;
+        Ok(self.attribute_ns_at(index, normalize_namespace(uri), local_name))
+    }
+
+    /// Whether an attribute with this namespace and local name exists.
+    ///
+    /// Spec: WHATWG DOM §4.9 `hasAttributeNS`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn has_attribute_ns(
+        &self,
+        element: NodeSlot,
+        uri: Option<&str>,
+        local_name: &str,
+    ) -> Result<bool, DomError> {
+        self.get_attribute_ns(element, uri, local_name)
+            .map(|value| value.is_some())
+    }
+
+    /// Validates a namespaced attribute without attaching it.
+    ///
+    /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract
+    /// with the `"attribute"` context. `Attr` wrappers are not part of this data
+    /// layer, so the result is a value rather than a node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] for an invalid prefix or local
+    /// name, or [`DomError::Namespace`] for a namespace constraint violation.
+    pub fn create_attribute_ns(
+        &self,
+        uri: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<AttributeValue, DomError> {
+        let (namespace, prefix, local_name) =
+            validate_qualified_name(uri, qualified_name, QualifiedNameContext::Attribute)?;
+        Ok(Attr::new(namespace, prefix, local_name, value.to_owned()).snapshot())
     }
 
     /// Ordered attribute names for an element, as stored.
@@ -1045,6 +1404,33 @@ impl Document {
             .attribute_pairs(element)?
             .into_iter()
             .map(|(name, _)| name)
+            .collect())
+    }
+
+    /// [`Self::attribute_names`] under the interface method's name.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn get_attribute_names(&self, element: NodeSlot) -> Result<Vec<String>, DomError> {
+        self.attribute_names(element)
+    }
+
+    /// Ordered namespaced attribute snapshots, for `Attr` reflection.
+    ///
+    /// Spec: WHATWG DOM §4.9 (`Attr.namespaceURI`, `Attr.prefix`,
+    /// `Attr.localName`, `Attr.name`, `Attr.value`).
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `element` is not an element.
+    pub fn attribute_pairs_ns(&self, element: NodeSlot) -> Result<Vec<AttributeValue>, DomError> {
+        let index = self.require_element(element)?;
+        let (start, end) = self.attribute_span(index)?;
+        Ok(self
+            .attrs
+            .get(start..end)
+            .ok_or(DomError::InvalidNode)?
+            .iter()
+            .map(Attr::snapshot)
             .collect())
     }
 
@@ -1067,7 +1453,7 @@ impl Document {
             .collect())
     }
 
-    /// Writes an already-qualified attribute name verbatim.
+    /// Writes an already-qualified unnamespaced attribute name verbatim.
     ///
     /// Used by the HTML fragment importer, whose attribute names were validated by
     /// the `ae-html` tokenizer and already carry the HTML lowercasing rule.
@@ -1079,6 +1465,29 @@ impl Document {
     ) -> Result<(), DomError> {
         let index = self.require_element(element)?;
         self.write_attribute(index, name, value)
+    }
+
+    /// Writes a parser-imported attribute with its foreign namespace identity.
+    ///
+    /// The tokenizer adjusted `xlink:*`, `xml:*`, and `xmlns*` attributes before
+    /// the fragment importer saw them, so the qualified name and the
+    /// `(namespace, local name)` identity both survive the import.
+    pub(crate) fn write_attribute_ns_raw(
+        &mut self,
+        element: NodeSlot,
+        namespace: Option<&str>,
+        prefix: Option<&str>,
+        local_name: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let index = self.require_element(element)?;
+        self.write_attribute_ns(
+            index,
+            normalize_namespace(namespace).map(str::to_owned),
+            prefix.map(str::to_owned),
+            local_name,
+            value,
+        )
     }
 
     /// Attaches a shadow root and returns it. Closed roots are returned here and hidden
@@ -1743,6 +2152,21 @@ impl Document {
             .map(|attr| attr.value.as_str())
     }
 
+    /// Attribute value by `(namespace, local name)` identity.
+    pub(crate) fn attribute_ns_at(
+        &self,
+        index: usize,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Option<&str> {
+        let (start, end) = self.attribute_span(index).ok()?;
+        self.attrs
+            .get(start..end)?
+            .iter()
+            .find(|attr| attr.namespace.as_deref() == namespace && attr.local_name == local_name)
+            .map(|attr| attr.value.as_str())
+    }
+
     fn attribute_span(&self, index: usize) -> Result<(usize, usize), DomError> {
         let start =
             usize::try_from(self.columns.attr_start[index]).map_err(|_| DomError::Capacity)?;
@@ -1756,35 +2180,66 @@ impl Document {
     }
 
     fn write_attribute(&mut self, index: usize, name: &str, value: &str) -> Result<(), DomError> {
+        self.write_attribute_ns(index, None, None, name, value)
+    }
+
+    /// Absolute attribute-list position and local name of the first attribute
+    /// whose qualified name is `name`.
+    fn locate_attribute_by_qualified_name(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Result<Option<(usize, String)>, DomError> {
         let (start, end) = self.attribute_span(index)?;
-        if let Some(existing) = self
+        Ok(self
             .attrs
-            .get_mut(start..end)
-            .and_then(|span| span.iter_mut().find(|attr| attr.name == name))
-        {
+            .get(start..end)
+            .ok_or(DomError::InvalidNode)?
+            .iter()
+            .position(|attr| attr.name == name)
+            .map(|offset| {
+                (
+                    start + offset,
+                    self.attrs[start + offset].local_name.clone(),
+                )
+            }))
+    }
+
+    /// Writes one attribute by `(namespace, local name)` identity.
+    ///
+    /// Spec: WHATWG DOM §4.9, set an attribute value: an existing attribute
+    /// keeps its position and prefix; otherwise a new one is appended.
+    fn write_attribute_ns(
+        &mut self,
+        index: usize,
+        namespace: Option<String>,
+        prefix: Option<String>,
+        local_name: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let (start, end) = self.attribute_span(index)?;
+        if let Some(existing) = self.attrs.get_mut(start..end).and_then(|span| {
+            span.iter_mut()
+                .find(|attr| attr.namespace == namespace && attr.local_name == local_name)
+        }) {
             value.clone_into(&mut existing.value);
             return Ok(());
         }
+        let attribute = Attr::new(namespace, prefix, local_name.to_owned(), value.to_owned());
         let count = end - start;
         if count == 0 || end == self.attrs.len() {
             if count == 0 {
                 self.columns.attr_start[index] =
                     u32::try_from(self.attrs.len()).map_err(|_| DomError::Capacity)?;
             }
-            self.attrs.push(Attr {
-                name: name.to_owned(),
-                value: value.to_owned(),
-            });
+            self.attrs.push(attribute);
             self.columns.attr_count[index] = self.columns.attr_count[index]
                 .checked_add(1)
                 .ok_or(DomError::Capacity)?;
             return Ok(());
         }
         let mut relocated = self.attrs[start..end].to_vec();
-        relocated.push(Attr {
-            name: name.to_owned(),
-            value: value.to_owned(),
-        });
+        relocated.push(attribute);
         self.store_span(index, relocated)
     }
 
@@ -1797,15 +2252,40 @@ impl Document {
             .ok_or(DomError::InvalidNode)?
             .to_vec();
         for attr in span {
-            self.write_attribute(to, &attr.name, &attr.value)?;
+            self.write_attribute_ns(
+                to,
+                attr.namespace,
+                attr.prefix,
+                &attr.local_name,
+                &attr.value,
+            )?;
         }
         Ok(())
     }
 
     fn take_attribute(&mut self, index: usize, name: &str) -> Result<Option<String>, DomError> {
+        self.take_attribute_where(index, |attr| attr.name == name)
+    }
+
+    fn take_attribute_ns(
+        &mut self,
+        index: usize,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<Option<String>, DomError> {
+        self.take_attribute_where(index, |attr| {
+            attr.namespace.as_deref() == namespace && attr.local_name == local_name
+        })
+    }
+
+    fn take_attribute_where(
+        &mut self,
+        index: usize,
+        matches: impl Fn(&Attr) -> bool,
+    ) -> Result<Option<String>, DomError> {
         let (start, end) = self.attribute_span(index)?;
         let span = self.attrs[start..end].to_vec();
-        let Some(position) = span.iter().position(|attr| attr.name == name) else {
+        let Some(position) = span.iter().position(matches) else {
             return Ok(None);
         };
         let old = span[position].value.clone();
@@ -1838,6 +2318,74 @@ impl Document {
             .get(index)
             .is_some_and(|definition| definition.disable_shadow))
     }
+}
+
+/// The DOM name production a qualified name's local part must satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualifiedNameContext {
+    /// `createElementNS`: valid element local name (WHATWG DOM §1.4).
+    Element,
+    /// `setAttributeNS`/`createAttributeNS`: valid attribute local name.
+    Attribute,
+}
+
+/// Maps an empty namespace URI to the null namespace.
+///
+/// Spec: WHATWG DOM §1.4 (`getAttributeNS`, `setAttributeNS`, and the namespace
+/// equality rules).
+fn normalize_namespace(uri: Option<&str>) -> Option<&str> {
+    uri.filter(|value| !value.is_empty())
+}
+
+/// Splits and validates a namespace and qualified name.
+///
+/// Spec: WHATWG DOM §1.4, validate and extract: an empty namespace is null, the
+/// prefix is everything before the first U+003A COLON, the prefix must be a
+/// valid namespace prefix, and the local name must satisfy the context
+/// production. The namespace constraint checks then reject a prefix without a
+/// namespace, the reserved `xml` prefix outside the XML namespace, and `xmlns`
+/// outside (or alone inside) the XMLNS namespace.
+fn validate_qualified_name(
+    uri: Option<&str>,
+    qualified_name: &str,
+    context: QualifiedNameContext,
+) -> Result<(Option<String>, Option<String>, String), DomError> {
+    let namespace = normalize_namespace(uri).map(str::to_owned);
+    let (prefix, local_name) = match qualified_name.find(':') {
+        Some(position) => {
+            let prefix = &qualified_name[..position];
+            if !valid_namespace_prefix(prefix) {
+                return Err(DomError::InvalidCharacter);
+            }
+            (Some(prefix.to_owned()), &qualified_name[position + 1..])
+        }
+        None => (None, qualified_name),
+    };
+    let valid_local = match context {
+        QualifiedNameContext::Element => valid_element_local_name(local_name),
+        QualifiedNameContext::Attribute => valid_attribute_local_name(local_name),
+    };
+    if !valid_local {
+        return Err(DomError::InvalidCharacter);
+    }
+    if prefix.is_some() && namespace.is_none() {
+        return Err(DomError::Namespace);
+    }
+    if prefix.as_deref() == Some("xml") && namespace.as_deref() != Some(XML_NAMESPACE) {
+        return Err(DomError::Namespace);
+    }
+    if (qualified_name == "xmlns" || prefix.as_deref() == Some("xmlns"))
+        && namespace.as_deref() != Some(XMLNS_NAMESPACE)
+    {
+        return Err(DomError::Namespace);
+    }
+    if namespace.as_deref() == Some(XMLNS_NAMESPACE)
+        && qualified_name != "xmlns"
+        && prefix.as_deref() != Some("xmlns")
+    {
+        return Err(DomError::Namespace);
+    }
+    Ok((namespace, prefix, local_name.to_owned()))
 }
 
 fn is_parent_kind(kind: NodeKind) -> bool {

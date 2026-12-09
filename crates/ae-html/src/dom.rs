@@ -41,6 +41,20 @@ impl Namespace {
             Self::MathMl => "math ",
         }
     }
+
+    /// The namespace named by a canonical namespace URI, if this enum models it.
+    ///
+    /// The comparison is exact: a URI that differs in case or by a trailing
+    /// slash is a different namespace, per WHATWG Infra §6.
+    #[must_use]
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        match uri {
+            "http://www.w3.org/1999/xhtml" => Some(Self::Html),
+            "http://www.w3.org/2000/svg" => Some(Self::Svg),
+            "http://www.w3.org/1998/Math/MathML" => Some(Self::MathMl),
+            _ => None,
+        }
+    }
 }
 
 /// Foreign attribute namespace adjustments per WHATWG HTML §13.2.6.5.

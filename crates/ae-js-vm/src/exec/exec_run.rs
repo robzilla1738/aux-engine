@@ -1737,10 +1737,18 @@ impl<'gc> Interp<'gc> {
                 dst,
                 pattern,
                 flags,
+                units,
             } => {
                 let pattern = self.const_str(pattern)?;
                 let flags = self.const_str(flags)?;
-                let value = self.new_regexp(&pattern, &flags)?;
+                let exact = match units {
+                    Some(units) => Some(self.const_units(units)?),
+                    None => None,
+                };
+                let value = match exact {
+                    Some(units) => self.new_regexp_units(&pattern, &units, &flags)?,
+                    None => self.new_regexp(&pattern, &flags)?,
+                };
                 self.write_reg(dst, value)
             }
             Op::RestObj { dst, src, keys } => {

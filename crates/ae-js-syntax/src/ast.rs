@@ -631,10 +631,13 @@ pub enum Expr {
     },
     /// Regular expression literal.
     Regex {
-        /// Pattern source.
+        /// Pattern source, lossy when `units` is present.
         pattern: String,
         /// Flags source.
         flags: String,
+        /// Exact UTF-16 pattern units when the literal contains an unpaired
+        /// surrogate. `RegExp.prototype.source` reports these verbatim.
+        units: Option<Vec<u16>>,
     },
     /// Array literal. `None` is a hole. `trailing_comma` distinguishes
     /// `[...x,]` from `[...x]`: the former is a valid literal but an invalid

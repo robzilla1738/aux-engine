@@ -7,6 +7,68 @@ use unicode_ident::{is_xid_continue, is_xid_start};
 use crate::ast::NumericLegacy;
 use crate::parse::SyntaxError;
 
+/// Stand-in for an unpaired surrogate in transcoded source text.
+///
+/// ECMAScript source text is a sequence of UTF-16 code units and may contain
+/// unpaired surrogates (ECMA-262 §11), but a Rust `String` cannot. The
+/// transcoder replaces every unpaired surrogate with this private-use
+/// noncharacter and records the exact unit positionally in [`Transcoded`], so
+/// the lexer recovers it in string, template, and regular expression literals
+/// while a real occurrence of the character stays unambiguous.
+pub(crate) const SURROGATE_SENTINEL: char = '\u{FDD0}';
+
+/// Source text transcoded from UTF-16 `code_units` that contain unpaired
+/// surrogates, plus the positional map back to the original units.
+pub(crate) struct Transcoded {
+    /// UTF-8 source text with each unpaired surrogate replaced by
+    /// [`SURROGATE_SENTINEL`].
+    pub(crate) text: String,
+    /// `(byte offset of the sentinel in `text`, original code unit)`, sorted.
+    sentinels: Vec<(usize, u16)>,
+}
+
+impl Transcoded {
+    /// Transcodes exact UTF-16 source text; every well-formed sequence keeps
+    /// its scalar form and every unpaired surrogate becomes one sentinel.
+    pub(crate) fn from_units(units: &[u16]) -> Self {
+        let mut text = String::with_capacity(units.len());
+        let mut sentinels = Vec::new();
+        let mut index = 0;
+        while let Some(&unit) = units.get(index) {
+            if let Some(pair) = units.get(index + 1).copied()
+                && (0xD800..=0xDBFF).contains(&unit)
+                && (0xDC00..=0xDFFF).contains(&pair)
+            {
+                let code =
+                    0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(pair) - 0xDC00);
+                if let Some(ch) = char::from_u32(code) {
+                    text.push(ch);
+                }
+                index += 2;
+                continue;
+            }
+            match char::from_u32(u32::from(unit)) {
+                Some(ch) => text.push(ch),
+                None => {
+                    sentinels.push((text.len(), unit));
+                    text.push(SURROGATE_SENTINEL);
+                }
+            }
+            index += 1;
+        }
+        Self { text, sentinels }
+    }
+
+    /// The original code unit standing at byte offset `offset`, when that
+    /// offset holds a sentinel rather than a real source character.
+    fn unit_at(&self, offset: usize) -> Option<u16> {
+        self.sentinels
+            .binary_search_by_key(&offset, |&(at, _)| at)
+            .ok()
+            .map(|index| self.sentinels[index].1)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kw {
     Break,
@@ -88,8 +150,13 @@ pub(crate) enum Tok {
         escaped: bool,
     },
     Regex {
+        /// Pattern source, lossy when `units` is present.
         pattern: String,
+        /// Flags source.
         flags: String,
+        /// Exact UTF-16 pattern units when the literal contains an unpaired
+        /// surrogate (ECMA-262 §22.2.6.13 `[[OriginalSource]]`).
+        units: Option<Vec<u16>>,
     },
     Template {
         /// `None` when the chunk contains an invalid escape sequence.
@@ -178,6 +245,9 @@ pub(crate) struct Token {
 
 pub(crate) struct Lexer<'a> {
     src: &'a str,
+    /// Set when `src` is transcoded source text: maps sentinel offsets back to
+    /// the exact unpaired surrogate units they stand for.
+    transcoded: Option<&'a Transcoded>,
     i: usize,
     template: bool,
     /// Whether any real token has been emitted — before the first one the
@@ -195,6 +265,20 @@ impl<'a> Lexer<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
         Self {
             src,
+            transcoded: None,
+            i: 0,
+            template: false,
+            seen_token: false,
+            ident_escaped: false,
+            allow_html_comments: true,
+        }
+    }
+
+    /// A lexer over source text transcoded from exact UTF-16 units.
+    pub(crate) fn from_transcoded(source: &'a Transcoded) -> Self {
+        Self {
+            src: &source.text,
+            transcoded: Some(source),
             i: 0,
             template: false,
             seen_token: false,
@@ -205,6 +289,53 @@ impl<'a> Lexer<'a> {
 
     pub(crate) fn source(&self) -> &'a str {
         self.src
+    }
+
+    /// Source text between byte offsets, mapping any transcoded sentinel back
+    /// to the replacement character a lossy `String` could hold.
+    pub(crate) fn source_text(&self, start: usize, end: usize) -> Option<String> {
+        let slice = self.src.get(start..end)?;
+        Some(if self.transcoded.is_some() {
+            slice.replace(SURROGATE_SENTINEL, "\u{FFFD}")
+        } else {
+            slice.to_owned()
+        })
+    }
+
+    /// The exact unpaired surrogate unit standing at byte offset `offset`.
+    fn surrogate_at(&self, offset: usize) -> Option<u16> {
+        self.transcoded.and_then(|source| source.unit_at(offset))
+    }
+
+    /// A literal template character. Template cooked and raw text are Rust
+    /// strings, so a transcoded sentinel keeps the lossy replacement-character
+    /// spelling a `String` source would have produced.
+    fn literal_char(&self, ch: char) -> char {
+        if ch == SURROGATE_SENTINEL && self.transcoded.is_some() {
+            '\u{FFFD}'
+        } else {
+            ch
+        }
+    }
+
+    /// The `TRV` of a template chunk between byte offsets.
+    fn template_raw(&self, start: usize, end: usize) -> String {
+        let slice = self.src.get(start..end).unwrap_or("");
+        let slice = if self.transcoded.is_some() {
+            slice.replace(SURROGATE_SENTINEL, "\u{FFFD}")
+        } else {
+            slice.to_owned()
+        };
+        normalize_trv(&slice)
+    }
+
+    /// Pushes the exact code units of `ch`, which starts at byte offset
+    /// `offset`. A sentinel stands for the unpaired surrogate recorded there.
+    fn push_exact(&self, units: &mut Vec<u16>, ch: char, offset: usize) {
+        match self.surrogate_at(offset) {
+            Some(unit) if ch == SURROGATE_SENTINEL => units.push(unit),
+            _ => push_scalar(units, ch),
+        }
     }
 
     pub(crate) fn error(&self, message: impl Into<String>) -> SyntaxError {
@@ -785,6 +916,7 @@ impl<'a> Lexer<'a> {
         let mut legacy = false;
         let mut escaped = false;
         loop {
+            let ch_start = self.i;
             let Some(ch) = self.bump() else {
                 return Err(self.error(if template {
                     "unterminated template"
@@ -797,6 +929,7 @@ impl<'a> Lexer<'a> {
             }
             if ch == '\\' {
                 escaped = true;
+                let esc_start = self.i;
                 let Some(esc) = self.bump() else {
                     return Err(self.error("unterminated escape"));
                 };
@@ -835,7 +968,7 @@ impl<'a> Lexer<'a> {
                             push_scalar(&mut units, self.octal_escape(c)?);
                         }
                     }
-                    other => push_scalar(&mut units, other),
+                    other => self.push_exact(&mut units, other, esc_start),
                 }
             } else if matches!(ch, '\n' | '\r') && !template {
                 // Since the JSON superset change, U+2028 and U+2029 may
@@ -843,7 +976,7 @@ impl<'a> Lexer<'a> {
                 // remain terminators there (ECMA-262 §12.9.4).
                 return Err(self.error("unterminated string"));
             } else {
-                push_scalar(&mut units, ch);
+                self.push_exact(&mut units, ch, ch_start);
             }
         }
         let (text, legacy_octal_escape, units) = finish_string_units(units, legacy);
@@ -908,13 +1041,18 @@ impl<'a> Lexer<'a> {
     fn read_regexp(&mut self) -> Result<Tok, SyntaxError> {
         self.bump();
         let mut pattern = String::new();
+        let mut units = Vec::new();
+        let mut exact_units = false;
         let mut in_class = false;
         loop {
+            let ch_start = self.i;
             let Some(ch) = self.bump() else {
                 return Err(self.error("unterminated regular expression"));
             };
             if ch == '\\' {
                 pattern.push('\\');
+                units.extend([u16::from(b'\\')]);
+                let next_start = self.i;
                 let Some(next) = self.bump() else {
                     return Err(self.error("unterminated regular expression"));
                 };
@@ -922,6 +1060,8 @@ impl<'a> Lexer<'a> {
                     return Err(self.error("unterminated regular expression"));
                 }
                 pattern.push(next);
+                exact_units |= self.surrogate_at(next_start).is_some();
+                self.push_exact(&mut units, next, next_start);
                 continue;
             }
             if is_line_terminator(ch) {
@@ -935,6 +1075,8 @@ impl<'a> Lexer<'a> {
                 break;
             }
             pattern.push(ch);
+            exact_units |= self.surrogate_at(ch_start).is_some();
+            self.push_exact(&mut units, ch, ch_start);
         }
         let mut flags = String::new();
         while self.peek().is_some_and(is_ident_continue) {
@@ -942,7 +1084,11 @@ impl<'a> Lexer<'a> {
                 flags.push(ch);
             }
         }
-        Ok(Tok::Regex { pattern, flags })
+        Ok(Tok::Regex {
+            pattern,
+            flags,
+            units: exact_units.then_some(units),
+        })
     }
 
     fn read_template_chunk(&mut self) -> Result<Token, SyntaxError> {
@@ -965,7 +1111,7 @@ impl<'a> Lexer<'a> {
             };
             if ch == '`' {
                 self.template = false;
-                let raw = normalize_trv(self.src.get(raw_start..self.i - 1).unwrap_or(""));
+                let raw = self.template_raw(raw_start, self.i - 1);
                 return Ok(Token {
                     kind: Tok::Template {
                         cooked: cooked_ok.then_some(cooked),
@@ -983,7 +1129,7 @@ impl<'a> Lexer<'a> {
                 // input until the parser reaches the closing brace and resumes
                 // template scanning (ECMA-262 §12.8.6).
                 self.template = false;
-                let raw = normalize_trv(self.src.get(raw_start..self.i - 2).unwrap_or(""));
+                let raw = self.template_raw(raw_start, self.i - 2);
                 return Ok(Token {
                     kind: Tok::Template {
                         cooked: cooked_ok.then_some(cooked),
@@ -1133,7 +1279,7 @@ impl<'a> Lexer<'a> {
                     }
                     other => {
                         if cooked_ok {
-                            cooked.push(other);
+                            cooked.push(self.literal_char(other));
                         }
                     }
                 }
@@ -1144,7 +1290,7 @@ impl<'a> Lexer<'a> {
                 self.eat('\n');
                 cooked.push('\n');
             } else {
-                cooked.push(ch);
+                cooked.push(self.literal_char(ch));
             }
         }
     }

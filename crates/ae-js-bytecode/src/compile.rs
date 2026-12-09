@@ -3,7 +3,7 @@
 //! Spec: ECMA-262 §8.1 (environment records), §13.1–§13.15 (statements and
 //! expressions), §14 (functions), §15 (classes), Annex B.3.3 (sloppy block functions).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use ae_js_syntax::{
     Arg, AssignOp, BinOp, Binding, Catch, Class, ClassElement, Expr, ForInit, ForLeft, Func,
@@ -870,19 +870,22 @@ impl Compiler {
     }
 
     fn load_units(&mut self, units: &[u16]) -> Result<u32, CompileError> {
-        let idx = if let Some(index) = self
+        let idx = self.intern_units(units)?;
+        let dst = self.reg()?;
+        self.emit(Op::LoadConst { dst, idx });
+        Ok(dst)
+    }
+
+    fn intern_units(&mut self, units: &[u16]) -> Result<u32, CompileError> {
+        if let Some(index) = self
             .constants
             .iter()
             .position(|constant| matches!(constant, Constant::Wtf16(found) if found == units))
         {
-            u32::try_from(index).map_err(|_| err("constant pool overflow"))?
-        } else {
-            self.constants.push(Constant::Wtf16(units.to_vec()));
-            u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))?
-        };
-        let dst = self.reg()?;
-        self.emit(Op::LoadConst { dst, idx });
-        Ok(dst)
+            return u32::try_from(index).map_err(|_| err("constant pool overflow"));
+        }
+        self.constants.push(Constant::Wtf16(units.to_vec()));
+        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
     }
 
     fn intern_number(&mut self, value: f64) -> Result<u32, CompileError> {
@@ -4765,21 +4768,34 @@ impl Compiler {
                 }
             }
             Expr::PrivateName(name) => self.load_private(name),
-            Expr::Regex { pattern, flags } => {
+            Expr::Regex {
+                pattern,
+                flags,
+                units,
+            } => {
                 // ECMA-262 §22.2.1: the regular expression grammar is validated
                 // when the enclosing script or module is parsed — the literal
                 // is a SyntaxError at compile time, not a lazy failure at its
                 // first execution.
-                if let Err(regex_err) = ae_regex::RegExp::compile(pattern, flags) {
+                let (text, exact) = match units {
+                    Some(units) => (regexp_pattern_text(units), Some(units)),
+                    None => (pattern.clone(), None),
+                };
+                if let Err(regex_err) = ae_regex::RegExp::compile(&text, flags) {
                     return Err(err(format!("invalid regular expression: {regex_err}")));
                 }
-                let pattern = self.intern_string(pattern)?;
+                let units = match exact {
+                    Some(units) => Some(self.intern_units(units)?),
+                    None => None,
+                };
+                let pattern = self.intern_string(&text)?;
                 let flags = self.intern_string(flags)?;
                 let dst = self.reg()?;
                 self.emit(Op::RegExp {
                     dst,
                     pattern,
                     flags,
+                    units,
                 });
                 Ok(dst)
             }
@@ -7821,4 +7837,46 @@ fn param_binding_names(binding: &Binding, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Renders exact UTF-16 regular expression pattern units as compilable
+/// pattern text. Every unpaired surrogate becomes its `\uXXXX` escape, which
+/// matches the same single code unit regardless of the `u`/`v` flags; when the
+/// surrogate is the operand of a backslash, that backslash becomes the escape
+/// introducer so the atom stays the surrogate rather than the letters after it.
+fn regexp_pattern_text(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut escaped = false;
+    let mut index = 0;
+    while let Some(&unit) = units.get(index) {
+        if (0xD800..=0xDBFF).contains(&unit)
+            && let Some(pair) = units
+                .get(index + 1)
+                .copied()
+                .filter(|pair| (0xDC00..=0xDFFF).contains(pair))
+        {
+            let code = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(pair) - 0xDC00);
+            if let Some(ch) = char::from_u32(code) {
+                out.push(ch);
+            }
+            escaped = false;
+            index += 2;
+            continue;
+        }
+        match char::from_u32(u32::from(unit)) {
+            Some(ch) => {
+                out.push(ch);
+                escaped = ch == '\\' && !escaped;
+            }
+            None => {
+                if escaped {
+                    out.pop();
+                }
+                let _ = write!(out, "\\u{unit:04x}");
+                escaped = false;
+            }
+        }
+        index += 1;
+    }
+    out
 }

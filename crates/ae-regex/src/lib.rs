@@ -945,6 +945,25 @@ mod tests {
     }
 
     #[test]
+    fn escaped_lone_surrogate_matches_its_code_unit() -> Result<(), RegexError> {
+        // A literal pattern with an unpaired surrogate is compiled from its
+        // `\uXXXX` spelling; the atom is the raw code unit.
+        let re = RegExp::compile(r"\uD800", "")?;
+        let found = re
+            .exec_units(&[0xD800], 0, false)?
+            .ok_or_else(|| RegexError {
+                message: "escaped lone surrogate must match one code unit".to_owned(),
+                offset: None,
+            })?;
+        assert_eq!((found.start, found.end), (0, 1));
+        // An identity-escaped surrogate (Annex B) is the same atom as its
+        // code-unit escape.
+        let escaped = RegExp::compile(r"\uDC00", "")?;
+        assert!(escaped.exec_units(&[0xDC00], 0, false)?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn catastrophic_nested_quantifier_is_linear() -> Result<(), RegexError> {
         let re = RegExp::compile(r"^(?:a+)+$", "")?;
         assert_eq!(re.engine_kind(), EngineKind::Linear);

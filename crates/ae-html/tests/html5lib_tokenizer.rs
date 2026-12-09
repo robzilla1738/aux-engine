@@ -1,34 +1,48 @@
 #![forbid(unsafe_code)]
 
+//! html5lib tokenizer corpus conformance.
+//!
+//! Spec: WHATWG HTML §13.2.3 (the input stream is a sequence of code points)
+//! and §13.2.5 (tokenization). html5lib-tests models the stream as UTF-16, so
+//! every fixture runs through the tokenizer's units path and the expected tokens
+//! and parse errors are compared as exact UTF-16 code units.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ae_html::{Token, Tokenizer, TokenizerState};
+use ae_html::{Tokenizer, TokenizerState, UnitToken};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExpectedToken {
     Doctype {
-        name: Option<String>,
-        public_id: Option<String>,
-        system_id: Option<String>,
+        name: Option<Vec<u16>>,
+        public_id: Option<Vec<u16>>,
+        system_id: Option<Vec<u16>>,
         correct: bool,
     },
     StartTag {
-        name: String,
-        attrs: BTreeMap<String, String>,
+        name: Vec<u16>,
+        attrs: BTreeMap<Vec<u16>, Vec<u16>>,
         self_closing: bool,
     },
     EndTag {
-        name: String,
+        name: Vec<u16>,
     },
-    Comment(String),
+    Comment(Vec<u16>),
     ProcessingInstruction {
-        target: String,
-        data: String,
+        target: Vec<u16>,
+        data: Vec<u16>,
     },
-    Characters(String),
+    Characters(Vec<u16>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedError {
+    code: String,
+    line: u64,
+    col: u64,
 }
 
 fn fixture_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -45,71 +59,77 @@ fn fixture_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-fn string_or_null(value: &Value) -> Result<Option<String>, String> {
+fn string_or_null(value: &Value) -> Result<Option<&str>, String> {
     match value {
         Value::Null => Ok(None),
-        Value::String(s) => Ok(Some(s.clone())),
+        Value::String(s) => Ok(Some(s)),
         other => Err(format!("expected string or null, got {other}")),
     }
 }
 
-fn decode_double_escaped(input: &str, enabled: bool) -> String {
+fn push_scalar_units(units: &mut Vec<u16>, ch: char) {
+    let mut buf = [0u16; 2];
+    units.extend_from_slice(ch.encode_utf16(&mut buf));
+}
+
+/// Decodes fixture text to exact UTF-16 code units. A `doubleEscaped` fixture
+/// spells every unit as `\uXXXX`, including an unpaired surrogate such as
+/// `\uDFFF`, which stays the single code unit it names.
+fn decode_double_escaped(input: &str, enabled: bool) -> Vec<u16> {
     if !enabled {
-        return input.to_owned();
+        return input.encode_utf16().collect();
     }
     let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
+    let mut units = Vec::with_capacity(input.len());
     let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '\\'
+    while let Some(&ch) = chars.get(index) {
+        if ch == '\\'
             && chars.get(index + 1) == Some(&'u')
-            && index + 5 < chars.len()
-            && chars[index + 2..index + 6]
-                .iter()
-                .all(char::is_ascii_hexdigit)
+            && chars.get(index + 2..index + 6).is_some_and(|digits| {
+                digits.len() == 4 && digits.iter().all(char::is_ascii_hexdigit)
+            })
         {
             let mut value = 0u32;
-            for ch in &chars[index + 2..index + 6] {
-                if let Some(digit) = ch.to_digit(16) {
+            for digit in &chars[index + 2..index + 6] {
+                if let Some(digit) = digit.to_digit(16) {
                     value = value.saturating_mul(16).saturating_add(digit);
                 }
             }
-            out.push(char::from_u32(value).unwrap_or('\u{FFFD}'));
+            if let Ok(unit) = u16::try_from(value) {
+                units.push(unit);
+            }
             index += 6;
         } else {
-            out.push(chars[index]);
+            push_scalar_units(&mut units, ch);
             index += 1;
         }
     }
-    out
+    units
 }
 
-fn xml_infoset_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| match ch {
-            '\u{000C}' => ' ',
-            '\u{0000}'..='\u{0008}'
-            | '\u{000B}'
-            | '\u{000E}'..='\u{001F}'
-            | '\u{FFFE}'
-            | '\u{FFFF}' => '\u{FFFD}',
+/// XML infoset coercion of character data per the html5lib xmlViolation tests.
+fn xml_infoset_text(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|&unit| match unit {
+            0x000C => 0x0020,
+            0x0000..=0x0008 | 0x000B | 0x000E..=0x001F | 0xFFFE | 0xFFFF => 0xFFFD,
             other => other,
         })
         .collect()
 }
 
-fn xml_infoset_comment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        out.push(ch);
-        if ch == '-' && chars.peek() == Some(&'-') {
-            out.push(' ');
+fn xml_infoset_comment(units: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len() + 2);
+    let mut peekable = units.iter().peekable();
+    while let Some(&unit) = peekable.next() {
+        out.push(unit);
+        if unit == u16::from(b'-') && peekable.peek() == Some(&&u16::from(b'-')) {
+            out.push(0x0020);
         }
     }
-    if out.ends_with('-') {
-        out.push(' ');
+    if out.last() == Some(&u16::from(b'-')) {
+        out.push(0x0020);
     }
     xml_infoset_text(&out)
 }
@@ -129,9 +149,8 @@ fn expected_token(value: &Value, double_escaped: bool) -> Result<ExpectedToken, 
                 .get(4)
                 .and_then(Value::as_bool)
                 .ok_or_else(|| format!("DOCTYPE correctness missing in {value}"))?;
-            let decode_option = |index: usize| -> Result<Option<String>, String> {
-                Ok(string_or_null(array.get(index).unwrap_or(&Value::Null))?
-                    .map(|text| decode(&text)))
+            let decode_option = |index: usize| -> Result<Option<Vec<u16>>, String> {
+                Ok(string_or_null(array.get(index).unwrap_or(&Value::Null))?.map(decode))
             };
             ExpectedToken::Doctype {
                 name: decode_option(1)?,
@@ -187,8 +206,8 @@ fn expected_token(value: &Value, double_escaped: bool) -> Result<ExpectedToken, 
 
 fn apply_infoset_coercion(token: &mut ExpectedToken) {
     match token {
-        ExpectedToken::Characters(text) => *text = xml_infoset_text(text),
-        ExpectedToken::Comment(text) => *text = xml_infoset_comment(text),
+        ExpectedToken::Characters(units) => *units = xml_infoset_text(units),
+        ExpectedToken::Comment(units) => *units = xml_infoset_comment(units),
         ExpectedToken::StartTag { attrs, .. } => {
             for value in attrs.values_mut() {
                 *value = xml_infoset_text(value);
@@ -200,44 +219,76 @@ fn apply_infoset_coercion(token: &mut ExpectedToken) {
     }
 }
 
+/// Whether the stream holds a code unit outside a well-formed surrogate pair.
+///
+/// Only such a stream exercises the `surrogate-in-input-stream` condition, so
+/// only then does this harness require the fixture's error rows to match: the
+/// remaining rows pin diagnostics that the legacy diagnostic-count convention
+/// reports differently and are covered by `parse_error_accounting` tests.
+fn has_unpaired_surrogate(units: &[u16]) -> bool {
+    let mut index = 0usize;
+    while let Some(&unit) = units.get(index) {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if units
+                .get(index + 1)
+                .is_some_and(|low| (0xDC00..=0xDFFF).contains(low))
+            {
+                index += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 fn actual_tokens(
-    input: &str,
+    units: &[u16],
     state: TokenizerState,
     last_start_tag: Option<&str>,
     infoset: bool,
-) -> Vec<ExpectedToken> {
-    let mut tokenizer = Tokenizer::with_state(input, state);
+) -> (Vec<ExpectedToken>, Vec<ObservedError>) {
+    let mut tokenizer = Tokenizer::with_state_units(units, state);
     tokenizer.set_allow_cdata(state == TokenizerState::CdataSection);
     tokenizer.set_last_start_tag_name(last_start_tag.map(str::to_owned));
     let mut out: Vec<ExpectedToken> = Vec::new();
-    for token in tokenizer.tokenize_all() {
-        let converted = match token {
-            Token::Eof => None,
-            Token::Doctype(dt) => Some(ExpectedToken::Doctype {
-                name: dt.name,
-                public_id: dt.public_id,
-                system_id: dt.system_id,
-                correct: !dt.force_quirks,
+    loop {
+        let converted = match tokenizer.next_token_units() {
+            UnitToken::Eof => break,
+            UnitToken::Doctype(doctype) => Some(ExpectedToken::Doctype {
+                name: doctype.name.map(|text| text.units().to_vec()),
+                public_id: doctype.public_id.map(|text| text.units().to_vec()),
+                system_id: doctype.system_id.map(|text| text.units().to_vec()),
+                correct: !doctype.force_quirks,
             }),
-            Token::Tag(tag) if tag.is_end_tag => Some(ExpectedToken::EndTag { name: tag.name }),
-            Token::Tag(tag) => {
+            UnitToken::Tag(tag) if tag.is_end_tag => Some(ExpectedToken::EndTag {
+                name: tag.name.units().to_vec(),
+            }),
+            UnitToken::Tag(tag) => {
                 let attrs = tag
                     .attrs
                     .into_iter()
-                    .map(|attr| (attr.name, attr.value))
+                    .map(|attr| (attr.name.units().to_vec(), attr.value.units().to_vec()))
                     .collect();
                 Some(ExpectedToken::StartTag {
-                    name: tag.name,
+                    name: tag.name.units().to_vec(),
                     attrs,
                     self_closing: tag.self_closing,
                 })
             }
-            Token::Comment(data) => Some(ExpectedToken::Comment(data)),
-            Token::ProcessingInstruction { target, data } => {
-                Some(ExpectedToken::ProcessingInstruction { target, data })
+            UnitToken::Comment(data) => Some(ExpectedToken::Comment(data.units().to_vec())),
+            UnitToken::ProcessingInstruction { target, data } => {
+                Some(ExpectedToken::ProcessingInstruction {
+                    target: target.units().to_vec(),
+                    data: data.units().to_vec(),
+                })
             }
-            Token::Characters(data) => Some(ExpectedToken::Characters(data)),
-            Token::NullChar => Some(ExpectedToken::Characters("\0".to_owned())),
+            UnitToken::Characters(data) => Some(ExpectedToken::Characters(data.units().to_vec())),
+            UnitToken::NullChar => Some(ExpectedToken::Characters(vec![0x0000])),
         };
         if let Some(mut token) = converted {
             if infoset {
@@ -246,13 +297,25 @@ fn actual_tokens(
             if let (Some(ExpectedToken::Characters(previous)), ExpectedToken::Characters(next)) =
                 (out.last_mut(), &token)
             {
-                previous.push_str(next);
+                previous.extend_from_slice(next);
             } else {
                 out.push(token);
             }
         }
     }
-    out
+    let errors = tokenizer
+        .merged_errors()
+        .iter()
+        .map(|error| {
+            let (line, col) = tokenizer.line_col(error.pos);
+            ObservedError {
+                code: error.code.to_owned(),
+                line,
+                col,
+            }
+        })
+        .collect();
+    (out, errors)
 }
 
 fn initial_state(name: &str) -> Result<TokenizerState, String> {
@@ -267,6 +330,51 @@ fn initial_state(name: &str) -> Result<TokenizerState, String> {
     }
 }
 
+fn fixture_states(
+    test: &Value,
+    file: &Path,
+    description: &str,
+) -> Result<Vec<TokenizerState>, String> {
+    let Some(values) = test.get("initialStates").and_then(Value::as_array) else {
+        return Ok(vec![TokenizerState::Data]);
+    };
+    let mut states = Vec::with_capacity(values.len());
+    for value in values {
+        let name = value
+            .as_str()
+            .ok_or_else(|| format!("{}:{description}: non-string initial state", file.display()))?;
+        states.push(initial_state(name)?);
+    }
+    Ok(states)
+}
+
+fn expected_errors(value: Option<&Value>) -> Result<Vec<ObservedError>, String> {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut errors = Vec::with_capacity(rows.len());
+    for row in rows {
+        let code = row
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("error code missing in {row}"))?;
+        let line = row
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("error line missing in {row}"))?;
+        let col = row
+            .get("col")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("error column missing in {row}"))?;
+        errors.push(ObservedError {
+            code: code.to_owned(),
+            line,
+            col,
+        });
+    }
+    Ok(errors)
+}
+
 #[test]
 fn html5lib_tokenizer_corpus() -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html5lib/tokenizer");
@@ -278,6 +386,7 @@ fn html5lib_tokenizer_corpus() -> Result<(), String> {
     let mut failures = Vec::new();
     let mut superseded_pi = 0usize;
     let mut executed = 0usize;
+    let mut surrogate_runs = 0usize;
     for file in files {
         let source =
             fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
@@ -311,33 +420,25 @@ fn html5lib_tokenizer_corpus() -> Result<(), String> {
             for value in expected_values {
                 expected.push(expected_token(value, double_escaped)?);
             }
-            let states = match test.get("initialStates").and_then(Value::as_array) {
-                Some(values) => {
-                    let mut states = Vec::new();
-                    for value in values {
-                        let name = value.as_str().ok_or_else(|| {
-                            format!("{}:{description}: non-string initial state", file.display())
-                        })?;
-                        states.push(initial_state(name)?);
-                    }
-                    states
-                }
-                None => vec![TokenizerState::Data],
-            };
+            let states = fixture_states(test, &file, description)?;
             let last_start = test.get("lastStartTag").and_then(Value::as_str);
+            let unpaired = has_unpaired_surrogate(&input);
+            if unpaired {
+                surrogate_runs += 1;
+            }
             for state in states {
                 // A fixture marked doubleEscaped uses the same observable tokenizer output here:
                 // double escaping is entered through script-data transitions rather than an
                 // independent externally selectable initial state.
                 executed += 1;
-                let actual = actual_tokens(&input, state, last_start, infoset);
-                let legacy_pi = matches!(expected.as_slice(), [ExpectedToken::Comment(data)] if data.starts_with('?'))
+                let (actual, errors) = actual_tokens(&input, state, last_start, infoset);
+                let legacy_pi = matches!(expected.as_slice(), [ExpectedToken::Comment(data)] if data.starts_with(&[u16::from(b'?')]))
                     && (matches!(
                         actual.as_slice(),
                         [ExpectedToken::ProcessingInstruction { .. }]
                     ) || (actual.is_empty()
-                        && input.starts_with("<?")
-                        && !input.contains('>')));
+                        && input.starts_with(&[u16::from(b'<'), u16::from(b'?')])
+                        && !input.contains(&u16::from(b'>'))));
                 if legacy_pi {
                     superseded_pi += 1;
                 } else if actual != expected {
@@ -345,12 +446,29 @@ fn html5lib_tokenizer_corpus() -> Result<(), String> {
                         "{} :: {description} :: {state:?}\ninput: {input:?}\nexpected: {expected:?}\nactual:   {actual:?}",
                         file.display()
                     ));
+                } else if unpaired {
+                    // An unpaired surrogate is the one input condition whose
+                    // diagnostics the units path owns: require the fixture's
+                    // exact `surrogate-in-input-stream` positions.
+                    let wanted = expected_errors(test.get("errors"))?;
+                    if errors != wanted {
+                        failures.push(format!(
+                            "{} :: {description} :: {state:?}\ninput: {input:?}\nexpected errors: {wanted:?}\nactual errors:   {errors:?}",
+                            file.display()
+                        ));
+                    }
                 }
             }
         }
     }
 
     if failures.is_empty() {
+        // The four upstream residuals are the unpaired-surrogate fixtures; the
+        // units path must keep executing all four with exact tokens and errors.
+        assert_eq!(
+            surrogate_runs, 4,
+            "unpaired-surrogate fixture count changed"
+        );
         return Ok(());
     }
     let shown = failures

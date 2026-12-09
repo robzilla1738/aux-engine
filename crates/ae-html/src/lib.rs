@@ -25,7 +25,10 @@ pub use html5lib_serialize::{
 };
 pub use preload::{Preload, PreloadKind, scan_preloads};
 pub use serializer::{serialize_children, serialize_document, serialize_node_html};
-pub use tokenizer::{DoctypeToken, RawAttribute, TagToken, Token, Tokenizer, TokenizerState};
+pub use tokenizer::{
+    DoctypeToken, RawAttribute, TagToken, Token, Tokenizer, TokenizerState, UnitAttribute,
+    UnitDoctypeToken, UnitTagToken, UnitToken, UnitsText,
+};
 pub use tree_builder::{
     HtmlParseError, HtmlParseResult, HtmlParserFailure, HtmlParserOptions, InsertionMode,
     parse_document, parse_document_with_options, parse_fragment, parse_fragment_with_options,

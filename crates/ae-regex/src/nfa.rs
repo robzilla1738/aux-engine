@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{Anchor, Class, Kind, Node};
+use crate::ast::{Anchor, Class, Kind, Node, capture_range, nullable};
 use crate::text::{self, anchor_matches, class_matches, prev_atom, read_atom};
 use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
 
@@ -44,6 +44,15 @@ enum State {
     },
     Save {
         slot: u16,
+        next: u32,
+    },
+    /// Clears the capture slots of a quantifier body before an iteration.
+    /// Spec: ECMA-262 §22.2.2.3 RepeatMatcher step 4.
+    ClearCaps {
+        /// First capture index, 1-based.
+        low: u16,
+        /// Last capture index, inclusive.
+        high: u16,
         next: u32,
     },
     Anchor {
@@ -247,6 +256,30 @@ impl Nfa {
                         mark_failed(&mut stack, &mut active, failed);
                     }
                 }
+                State::ClearCaps { low, high, next } => {
+                    if edge == 0 {
+                        bump_edge(&mut stack);
+                        let mut saves = saves_now;
+                        // Group `i` owns save slots `2i` (start) and `2i + 1`.
+                        let mut slot = usize::from(low).saturating_mul(2);
+                        let end = usize::from(high).saturating_add(1).saturating_mul(2);
+                        while slot < end {
+                            if let Some(cell) = saves.get_mut(slot) {
+                                *cell = None;
+                            }
+                            slot = slot.saturating_add(1);
+                        }
+                        stack.push(Frame {
+                            state: next,
+                            ip: at,
+                            edge: 0,
+                            saves,
+                            entered: false,
+                        });
+                    } else {
+                        mark_failed(&mut stack, &mut active, failed);
+                    }
+                }
                 State::Save { slot, next } => {
                     if edge == 0 {
                         bump_edge(&mut stack);
@@ -429,6 +462,7 @@ impl Compiler {
             State::Jump(hole)
             | State::Consume { next: hole, .. }
             | State::Save { next: hole, .. }
+            | State::ClearCaps { next: hole, .. }
             | State::Anchor { next: hole, .. }
             | State::Look { next: hole, .. } => {
                 *hole = next;
@@ -482,7 +516,7 @@ impl Compiler {
                 self.mods = saved;
                 out
             }
-            Kind::BackRef(_) => None,
+            Kind::BackRef(_) | Kind::NamedBackRef(_) => None,
             Kind::Concat(parts) => {
                 if parts.is_empty() {
                     return Some(self.empty());
@@ -564,6 +598,17 @@ impl Compiler {
             return None;
         }
         let min = u32::try_from(min).ok()?;
+        // An optional iteration whose body can match empty is discarded by
+        // ECMA-262 §22.2.2.3 RepeatMatcher step 2.a, and the captures that
+        // iteration wrote are discarded with it (step 11 restores the
+        // pre-iteration state). Detecting "this iteration consumed nothing"
+        // needs the position the iteration started at, which the unrolled
+        // automaton does not track, so decline: the backtracker keeps that
+        // state in its repetition counters and applies the rule exactly.
+        let needs_counting = max.is_none_or(|max| max > u128::from(min));
+        if needs_counting && nullable(body) {
+            return None;
+        }
         match max {
             Some(max) => {
                 let max = u32::try_from(max).ok()?;
@@ -591,13 +636,29 @@ impl Compiler {
         }
     }
 
+    /// One quantifier iteration: clear the body's captures, then match it.
+    /// Spec: ECMA-262 §22.2.2.3 RepeatMatcher step 4.
+    fn iteration(&mut self, body: &Node) -> Option<Frag> {
+        let mut frag = self.node(body)?;
+        let Some((low, high)) = capture_range(body) else {
+            return Some(frag);
+        };
+        let clear = self.add(State::ClearCaps {
+            low,
+            high,
+            next: frag.start,
+        });
+        frag.start = clear;
+        Some(frag)
+    }
+
     fn copies(&mut self, body: &Node, count: u32) -> Option<Frag> {
         if count == 0 {
             return Some(self.empty());
         }
-        let mut frag = self.node(body)?;
+        let mut frag = self.iteration(body)?;
         for _ in 1..count {
-            let next = self.node(body)?;
+            let next = self.iteration(body)?;
             self.patch(&frag.outs, next.start);
             frag.outs = next.outs;
         }
@@ -605,7 +666,7 @@ impl Compiler {
     }
 
     fn star(&mut self, body: &Node, lazy: bool) -> Option<Frag> {
-        let body = self.node(body)?;
+        let body = self.iteration(body)?;
         let split = self.add(State::Split(vec![u32::MAX, u32::MAX]));
         if lazy {
             self.set_split(split, 1, body.start);
@@ -621,7 +682,7 @@ impl Compiler {
     }
 
     fn optional(&mut self, body: &Node, lazy: bool) -> Option<Frag> {
-        let body = self.node(body)?;
+        let body = self.iteration(body)?;
         let split = self.add(State::Split(vec![u32::MAX, u32::MAX]));
         if lazy {
             self.set_split(split, 1, body.start);

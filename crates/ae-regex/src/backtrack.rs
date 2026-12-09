@@ -3,12 +3,15 @@
 //!
 //! Spec: ECMA-262 §22.2.2.7.2 (`BackreferenceMatcher`) and §22.2.2 (leftmost-first
 //! alternatives, greedy quantifiers tried before shorter ones). An unmatched
-//! backreference matches the empty string. Empty quantifier bodies do not
-//! spin: a repetition that makes no progress satisfies the rest of a nullable
-//! minimum logically and continues, which is what keeps a minimum above
-//! `u128` from hanging.
+//! backreference matches the empty string. Quantifier bodies that match empty
+//! do not spin: an iteration that consumes nothing is discarded once the
+//! minimum is satisfied (ECMA-262 §22.2.2.3 RepeatMatcher step 2.a) and
+//! otherwise counts against the minimum without looping the counter, which
+//! keeps a minimum above `u128` from hanging.
 
-use crate::ast::{Anchor, Class, Kind, Node};
+use std::collections::HashMap;
+
+use crate::ast::{Anchor, Class, Kind, Node, capture_range, nullable};
 use crate::text::{self, anchor_matches, class_matches, prev_atom, read_atom};
 use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
 
@@ -20,6 +23,8 @@ enum Ins {
     Dot(u8),
     Class(Class, u8),
     Anchor(Anchor, u8),
+    /// Backreference to `targets[id]` — one capture for `\1`, or every capture
+    /// sharing a `\k<name>` (duplicate named groups).
     BackRef(u16, u8),
     Split {
         prefer: u32,
@@ -27,6 +32,14 @@ enum Ins {
     },
     Jump(u32),
     Save(u16),
+    /// Clears the capture slots of the quantifier body before an iteration.
+    /// Spec: ECMA-262 §22.2.2.3 RepeatMatcher step 4.
+    ClearCaps {
+        /// First capture index, 1-based.
+        low: u16,
+        /// Last capture index, inclusive.
+        high: u16,
+    },
     Accept,
     CountEnter {
         id: u16,
@@ -44,7 +57,6 @@ enum Ins {
     CountNext {
         id: u16,
         choice: u32,
-        after: u32,
         min: u128,
         max: Option<u128>,
     },
@@ -86,9 +98,11 @@ pub(crate) struct BacktrackProgram {
     flags: Flags,
     slots: usize,
     counters: usize,
+    /// Capture-index lists behind each `Ins::BackRef` target.
+    targets: Vec<Box<[u16]>>,
 }
 
-struct Compiler {
+struct Compiler<'a> {
     code: Vec<Ins>,
     flags: Flags,
     /// Effective inline `i`/`m`/`s` bits at the emission point (bit 0
@@ -98,10 +112,19 @@ struct Compiler {
     backward: bool,
     swap_caps: bool,
     counters: usize,
+    targets: Vec<Box<[u16]>>,
+    numeric_targets: HashMap<u16, u16>,
+    named_targets: HashMap<u16, u16>,
+    named_refs: &'a [Vec<u16>],
 }
 
 impl BacktrackProgram {
-    pub(crate) fn compile(node: &Node, flags: Flags, groups: u16) -> Result<Self, RegexError> {
+    pub(crate) fn compile(
+        node: &Node,
+        flags: Flags,
+        groups: u16,
+        named_refs: &[Vec<u16>],
+    ) -> Result<Self, RegexError> {
         let mut compiler = Compiler {
             code: Vec::new(),
             flags,
@@ -109,6 +132,10 @@ impl BacktrackProgram {
             backward: false,
             swap_caps: false,
             counters: 0,
+            targets: Vec::new(),
+            numeric_targets: HashMap::new(),
+            named_targets: HashMap::new(),
+            named_refs,
         };
         compiler.emit(Ins::Save(0))?;
         compiler.node(node)?;
@@ -119,6 +146,7 @@ impl BacktrackProgram {
             flags,
             slots: usize::from(groups).saturating_add(1).saturating_mul(2),
             counters: compiler.counters,
+            targets: compiler.targets,
         })
     }
 
@@ -259,11 +287,15 @@ impl BacktrackProgram {
                         return Ok(None);
                     }
                 }
-                Ins::BackRef(group, mods) => {
+                Ins::BackRef(target, mods) => {
+                    let candidates = self
+                        .targets
+                        .get(usize::from(target))
+                        .map_or(&[][..], |list| &list[..]);
                     match eat_backref(
                         input,
                         thread.ip,
-                        group,
+                        candidates,
                         &thread.saves,
                         flags_with_mods(self.flags, mods),
                         backward,
@@ -279,6 +311,18 @@ impl BacktrackProgram {
                             }
                         }
                     }
+                }
+                Ins::ClearCaps { low, high } => {
+                    // Group `i` owns save slots `2i` (start) and `2i + 1` (end).
+                    let mut slot = usize::from(low).saturating_mul(2);
+                    let end = usize::from(high).saturating_add(1).saturating_mul(2);
+                    while slot < end {
+                        if let Some(cell) = thread.saves.get_mut(slot) {
+                            *cell = None;
+                        }
+                        slot = slot.saturating_add(1);
+                    }
+                    thread.pc = thread.pc.saturating_add(1);
                 }
                 Ins::CountEnter { id, choice } => {
                     if let Some(ctr) = thread.counters.get_mut(usize::from(id)) {
@@ -297,7 +341,7 @@ impl BacktrackProgram {
                     after,
                     nullable,
                 } => {
-                    let (count, remaining) = counter_view(&thread, id, input.len());
+                    let (count, remaining) = counter_view(&thread, id, input.len(), backward);
                     if !nullable && count.saturating_add(remaining) < min {
                         thread = match stack.pop() {
                             Some(next) => next,
@@ -340,7 +384,6 @@ impl BacktrackProgram {
                 Ins::CountNext {
                     id,
                     choice,
-                    after,
                     min,
                     max,
                 } => {
@@ -357,23 +400,39 @@ impl BacktrackProgram {
                         ctr.count = ctr.count.saturating_add(1);
                         ctr.last_ip = ip;
                         thread.pc = choice;
-                    } else {
-                        let mut count = ctr.count.saturating_add(1).max(min);
-                        if let Some(bound) = max {
-                            if ctr.count >= bound {
-                                thread = match stack.pop() {
-                                    Some(next) => next,
-                                    None => return Ok(None),
-                                };
-                                continue;
-                            }
-                            count = count.min(bound);
-                        }
-                        ctr.count = count;
-                        ctr.last_ip = ip;
-                        ctr.seen = true;
-                        thread.pc = after;
+                        continue;
                     }
+                    // An iteration that consumed nothing. ECMA-262 §22.2.2.3
+                    // RepeatMatcher step 2.a discards it once this invocation's
+                    // minimum is already satisfied: the iteration fails, and
+                    // the exit branch pushed by CountChoice — which holds the
+                    // state from before the iteration — carries the captures.
+                    if ctr.count >= min {
+                        thread = match stack.pop() {
+                            Some(next) => next,
+                            None => return Ok(None),
+                        };
+                        continue;
+                    }
+                    // The minimum is still owed. Count the empty iteration and
+                    // retry, which explores any non-empty alternatives the body
+                    // has left; the retry is bounded because the next empty
+                    // iteration satisfies the minimum.
+                    let mut count = min;
+                    if let Some(bound) = max {
+                        if ctr.count >= bound {
+                            thread = match stack.pop() {
+                                Some(next) => next,
+                                None => return Ok(None),
+                            };
+                            continue;
+                        }
+                        count = count.min(bound);
+                    }
+                    ctr.count = count;
+                    ctr.last_ip = ip;
+                    ctr.seen = true;
+                    thread.pc = choice;
                 }
                 Ins::Look {
                     positive,
@@ -407,14 +466,20 @@ impl BacktrackProgram {
     }
 }
 
-fn counter_view(thread: &Thread, id: u16, len: usize) -> (u128, u128) {
+fn counter_view(thread: &Thread, id: u16, len: usize, backward: bool) -> (u128, u128) {
     let count = thread
         .counters
         .get(usize::from(id))
         .map(|ctr| ctr.count)
         .unwrap_or(0);
-    let remaining = u128::try_from(len.saturating_sub(thread.ip)).unwrap_or(u128::MAX);
-    (count, remaining)
+    // A backward matcher (lookbehind body) consumes toward index zero, so the
+    // input it can still take is the prefix, not the suffix.
+    let left = if backward {
+        thread.ip
+    } else {
+        len.saturating_sub(thread.ip)
+    };
+    (count, u128::try_from(left).unwrap_or(u128::MAX))
 }
 
 fn eat_char(input: &[u16], ip: usize, cp: u32, flags: Flags, backward: bool) -> Option<usize> {
@@ -456,23 +521,28 @@ fn eat_class(
     }
 }
 
+/// Matches a backreference. `candidates` is one capture for `\1`, and every
+/// capture sharing a name for `\k<name>`: duplicate names are legal in
+/// disjoint alternatives, so the reference follows the participating capture —
+/// the last one set in capture order. An unset reference matches empty
+/// (ECMA-262 §22.2.2.7.2 `BackreferenceMatcher`).
 fn eat_backref(
     input: &[u16],
     ip: usize,
-    group: u16,
+    candidates: &[u16],
     saves: &[Option<usize>],
     flags: Flags,
     backward: bool,
 ) -> Option<usize> {
-    let base = usize::from(group).saturating_mul(2);
-    let start = saves.get(base).copied().flatten();
-    let end = saves.get(base.saturating_add(1)).copied().flatten();
-    let (Some(start), Some(end)) = (start, end) else {
+    let span = candidates.iter().rev().find_map(|group| {
+        let base = usize::from(*group).saturating_mul(2);
+        let start = saves.get(base).copied().flatten()?;
+        let end = saves.get(base.saturating_add(1)).copied().flatten()?;
+        (start <= end && end <= input.len()).then_some((start, end))
+    });
+    let Some((start, end)) = span else {
         return Some(ip);
     };
-    if start > end || end > input.len() {
-        return Some(ip);
-    }
     if flags.unicode_mode() {
         return eat_backref_unicode(input, ip, start, end, flags, backward);
     }
@@ -583,19 +653,39 @@ fn step_limit(code: usize, input_len: usize) -> u64 {
         .saturating_add(100_000)
 }
 
-fn nullable(node: &Node) -> bool {
-    match &node.kind {
-        Kind::Empty | Kind::Anchor(_) | Kind::Look { .. } | Kind::BackRef(_) => true,
-        Kind::Char(_) | Kind::Dot | Kind::Class(_) => false,
-        Kind::Concat(parts) => parts.iter().all(nullable),
-        Kind::Alt(parts) => parts.is_empty() || parts.iter().any(nullable),
-        Kind::Capture { body, .. } => nullable(body),
-        Kind::Modifier { body, .. } => nullable(body),
-        Kind::Repeat { min, body, max, .. } => *min == 0 || nullable(body) || max == &Some(0),
+impl Compiler<'_> {
+    /// Interns `\1` … so the emitted instruction carries a small target id
+    /// instead of cloning the capture list at every step.
+    fn numeric_target(&mut self, group: u16) -> u16 {
+        if let Some(target) = self.numeric_targets.get(&group) {
+            return *target;
+        }
+        let target = u16::try_from(self.targets.len()).unwrap_or(u16::MAX);
+        self.targets.push(Box::from([group]));
+        self.numeric_targets.insert(group, target);
+        target
     }
-}
 
-impl Compiler {
+    /// Interns `\k<name>`'s candidate captures.
+    fn named_target(&mut self, slot: u16) -> Result<u16, RegexError> {
+        if let Some(target) = self.named_targets.get(&slot) {
+            return Ok(*target);
+        }
+        let Some(indices) = self.named_refs.get(usize::from(slot)) else {
+            return Err(RegexError {
+                message: "missing named backreference target".to_owned(),
+                offset: None,
+            });
+        };
+        let target = u16::try_from(self.targets.len()).map_err(|_| RegexError {
+            message: "too many backreference targets".to_owned(),
+            offset: None,
+        })?;
+        self.targets.push(indices.as_slice().into());
+        self.named_targets.insert(slot, target);
+        Ok(target)
+    }
+
     fn emit(&mut self, ins: Ins) -> Result<u32, RegexError> {
         let pc = u32::try_from(self.code.len()).map_err(|_| RegexError {
             message: "pattern bytecode does not fit in u32".to_owned(),
@@ -639,7 +729,14 @@ impl Compiler {
             }
             Kind::BackRef(group) => {
                 let mods = self.mods;
-                self.emit(Ins::BackRef(*group, mods))?;
+                let target = self.numeric_target(*group);
+                self.emit(Ins::BackRef(target, mods))?;
+                Ok(())
+            }
+            Kind::NamedBackRef(slot) => {
+                let mods = self.mods;
+                let target = self.named_target(*slot)?;
+                self.emit(Ins::BackRef(target, mods))?;
                 Ok(())
             }
             Kind::Modifier { set, clear, body } => {
@@ -738,7 +835,7 @@ impl Compiler {
         })?;
         self.counters += 1;
         let min = if min_saturates { u128::MAX } else { min };
-        let body_nullable = nullable(body) || min_saturates && nullable(body);
+        let body_nullable = nullable(body);
         let enter = self.emit(Ins::CountEnter { id, choice: 0 })?;
         let choice = self.here()?;
         self.emit(Ins::CountChoice {
@@ -751,11 +848,15 @@ impl Compiler {
             nullable: body_nullable,
         })?;
         let body_pc = self.here()?;
+        // ECMA-262 §22.2.2.3 RepeatMatcher step 4: every iteration starts from a
+        // copy of the incoming captures with the body's own captures cleared.
+        if let Some((low, high)) = capture_range(body) {
+            self.emit(Ins::ClearCaps { low, high })?;
+        }
         self.node(body)?;
         self.emit(Ins::CountNext {
             id,
             choice,
-            after: 0,
             min,
             max,
         })?;
@@ -777,17 +878,6 @@ impl Compiler {
             *body_hole = body_pc;
             *after_hole = after;
         }
-        let next_pc = u32::try_from(usize::try_from(choice).unwrap_or(0).saturating_add(1))
-            .unwrap_or(u32::MAX);
-        // CountNext sits just before `after`.
-        let next_at = after.saturating_sub(1);
-        if let Some(Ins::CountNext { after: hole, .. }) = self
-            .code
-            .get_mut(usize::try_from(next_at).unwrap_or(usize::MAX))
-        {
-            *hole = after;
-        }
-        let _ = next_pc;
         Ok(())
     }
 

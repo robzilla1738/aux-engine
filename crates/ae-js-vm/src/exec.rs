@@ -1160,6 +1160,8 @@ pub(crate) struct ReMatch {
     pub groups: Vec<Option<String>>,
     /// Named captures as (1-based group index, canonical name) pairs in
     /// capture-opening order — empty when the pattern declares no names.
+    /// Duplicate names keep one entry per group (they are legal in disjoint
+    /// alternatives), so the result's `groups` object collapses them by name.
     pub names: Vec<(u16, String)>,
     /// Capture spans parallel to `groups` but INCLUDING group 0 at slot 0 —
     /// the `/d` result shape reads start/end positions directly.

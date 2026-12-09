@@ -249,11 +249,21 @@ impl RegExp {
         let parsed = parse::parse(pattern, flags)?;
         let groups = parsed.groups;
         let engine = if parsed.has_backref {
-            Engine::Backtrack(BacktrackProgram::compile(&parsed.node, flags, groups)?)
+            Engine::Backtrack(BacktrackProgram::compile(
+                &parsed.node,
+                flags,
+                groups,
+                &parsed.named_refs,
+            )?)
         } else if let Some(nfa) = Nfa::compile(&parsed.node, flags, groups) {
             Engine::Linear(nfa)
         } else {
-            Engine::Backtrack(BacktrackProgram::compile(&parsed.node, flags, groups)?)
+            Engine::Backtrack(BacktrackProgram::compile(
+                &parsed.node,
+                flags,
+                groups,
+                &parsed.named_refs,
+            )?)
         };
         Ok(Self {
             source: pattern.to_owned(),
@@ -310,13 +320,19 @@ impl RegExp {
     ///
     /// Names are canonical Unicode strings: escape sequences used inside the
     /// pattern's `GroupName` have been decoded as required by ECMA-262
-    /// §22.2.1.10 (`CapturingGroupName`).
+    /// §22.2.1.10 (`CapturingGroupName`). A name may appear more than once
+    /// when its groups sit in disjoint alternatives — see
+    /// ECMA-262 §22.2.1.1 Note 2 — and each occurrence keeps its own entry.
     #[must_use]
     pub fn named_groups(&self) -> &[NamedCapture] {
         &self.named_groups
     }
 
-    /// Looks up a canonical capture name and returns its 1-based group index.
+    /// Looks up a canonical capture name and returns its first 1-based group
+    /// index.
+    ///
+    /// A name shared by duplicate groups has one entry per group; which one
+    /// participates is only known after a match, so this returns the first.
     #[must_use]
     pub fn group_index(&self, name: &str) -> Option<u16> {
         self.named_groups
@@ -625,6 +641,145 @@ mod tests {
         assert_eq!(across.named_groups().len(), 2);
         let unknown = error_from(RegExp::compile(r"(?<a>x)\k<b>", ""), "compile")?;
         assert!(unknown.message.contains("unknown capture group name"));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_names_resolve_to_the_participating_capture() -> Result<(), RegexError> {
+        // ECMA-262 §22.2.1.1 Note 2 and the duplicate-named-groups proposal:
+        // a name may repeat across disjoint alternatives, and both `\k<name>`
+        // and the result's `groups` object follow whichever capture took part.
+        let alternation = RegExp::compile(r"(?<x>a)|(?<x>b)", "")?;
+        let found = require_exec(&alternation, "bab")?;
+        assert_eq!(group_text(&found, 1), None);
+        assert_eq!(group_text(&found, 2).as_deref(), Some("b"));
+        assert_eq!(alternation.named_groups().len(), 2);
+
+        let backref = RegExp::compile(r"(?:(?<x>a)|(?<x>b))\k<x>", "")?;
+        assert_eq!(
+            group_text(&require_exec(&backref, "aa")?, 1).as_deref(),
+            Some("a")
+        );
+        let found = require_exec(&backref, "bb")?;
+        assert_eq!(group_text(&found, 1), None);
+        assert_eq!(group_text(&found, 2).as_deref(), Some("b"));
+        assert_eq!(backref.exec("ab", 0)?, None);
+
+        // Three-way alternation, one of them capture-free: the reference to the
+        // duplicated name matches empty when no such capture participated.
+        assert_eq!(
+            matched(r"^(?:(?<a>x)|(?<a>y)|z)\k<a>$", "", "z")?.as_deref(),
+            Some("z")
+        );
+        assert_eq!(matched(r"^(?:(?<a>x)|(?<a>y)|z)\k<a>$", "", "zz")?, None);
+
+        // The reference inside a repetition reads the participating capture of
+        // the current iteration, so the previous iteration's value is gone.
+        assert_eq!(
+            matched(r"(?:(?:(?<x>a)|(?<x>b))\k<x>){2}", "", "aabb")?.as_deref(),
+            Some("aabb")
+        );
+        assert_eq!(
+            matched(r"(?:(?:(?<x>a)|(?<x>b))\k<x>){2}", "", "abab")?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_duplicate_names_stay_syntax_errors() -> Result<(), RegexError> {
+        // The name must be unique inside one alternative: the two disjunctions
+        // below can both participate in a single match.
+        for pattern in [
+            r"(?:(?<x>a)|(?<x>b))(?:(?<x>c)|(?<x>d))",
+            r"(?<x>a)(?:(?<x>b)|c)",
+            r"(?:(?<x>a)|b)(?<x>c)",
+        ] {
+            let error = error_from(RegExp::compile(pattern, ""), pattern)?;
+            assert!(error.message.contains("duplicate capture group name"));
+        }
+        // Disjoint alternatives, including a nested disjunction, are legal.
+        assert!(RegExp::compile(r"(?<x>a)|(?:(?<x>b)|(?<x>c))", "").is_ok());
+        assert!(RegExp::compile(r"(?<x>a)|(?<x>b)|(?<x>c)", "").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_quantifier_iterations_clear_their_captures() -> Result<(), RegexError> {
+        // ECMA-262 §22.2.2.3 RepeatMatcher step 4: an iteration starts from a
+        // copy of the incoming captures with the body's captures cleared, so a
+        // capture that did not participate in the last iteration is undefined.
+        let re = RegExp::compile("(z)((a+)?(b+)?(c))*", "")?;
+        let found = require_exec(&re, "zaacbbbcac")?;
+        assert_eq!(group_text(&found, 0).as_deref(), Some("zaacbbbcac"));
+        assert_eq!(group_text(&found, 1).as_deref(), Some("z"));
+        assert_eq!(group_text(&found, 2).as_deref(), Some("ac"));
+        assert_eq!(group_text(&found, 3).as_deref(), Some("a"));
+        // `(b+)` matched "bbb" two iterations ago and must not survive.
+        assert_eq!(group_text(&found, 4), None);
+        assert_eq!(group_text(&found, 5).as_deref(), Some("c"));
+        Ok(())
+    }
+
+    #[test]
+    fn optional_empty_iterations_are_discarded() -> Result<(), RegexError> {
+        // RepeatMatcher step 2.a: an optional iteration that consumed nothing
+        // fails, so its captures are discarded (step 11 restores the
+        // pre-iteration state) — even when the body is a lookahead.
+        let optional = RegExp::compile("(?:(?=(abc)))?a", "")?;
+        let found = require_exec(&optional, "abc")?;
+        assert_eq!(group_text(&found, 0).as_deref(), Some("a"));
+        assert_eq!(group_text(&found, 1), None);
+
+        let braced = RegExp::compile("(?:(?=(abc))){0,1}a", "")?;
+        assert_eq!(group_text(&require_exec(&braced, "abc")?, 1), None);
+
+        // A mandatory minimum keeps the capture: the iteration is not optional.
+        let mandatory = RegExp::compile("(?:(?=(abc))){1,1}a", "")?;
+        assert_eq!(
+            group_text(&require_exec(&mandatory, "abc")?, 1).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            group_text(&require_exec(&mandatory, "abc")?, 0).as_deref(),
+            Some("a")
+        );
+
+        // The discarded empty iteration still lets the body backtrack into a
+        // consuming alternative; `a?` empty plus `b??` consuming "b" is the
+        // only way to satisfy the second iteration of the star.
+        assert_eq!(matched("(a?b??)*", "", "ab")?.as_deref(), Some("ab"));
+        assert_eq!(matched("(?:a*)*", "", "aaa")?.as_deref(), Some("aaa"));
+        // A minimum that the body can only satisfy with empty iterations still
+        // terminates (and does not loop the counter).
+        assert_eq!(matched("(?:a?){1000000}", "", "")?.as_deref(), Some(""));
+        Ok(())
+    }
+
+    #[test]
+    fn lookbehind_backreference_reads_the_prefix() -> Result<(), RegexError> {
+        // Spec: ECMA-262 §22.2.2.3 Assertion :: (?<=Disjunction) matched with
+        // -1 as the direction. A backward backreference compares the captured
+        // text against the input before the assertion position, so the
+        // repetition's remaining-input estimate must count the prefix.
+        assert_eq!(
+            matched(r"^(f)oo(?<=^\1o+)$", "", "foo")?.as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            matched(r"^(f)oo(?<=^\1o+)$", "i", "foo")?.as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            matched(r"(?<=^abc)def", "", "abcdef")?.as_deref(),
+            Some("def")
+        );
+        // Three prefix code units, none in [a-c]: the assertion cannot hold.
+        assert_eq!(matched(r"(?<=^[^a-c]{3})def", "", "abcdef")?, None);
+        assert_eq!(
+            matched(r"(?<=^[a-c]{3})def", "", "abcdef")?.as_deref(),
+            Some("def")
+        );
         Ok(())
     }
 

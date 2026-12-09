@@ -28,9 +28,41 @@
 //! never re-entered through another hop in the same computation (§4.3.2 step
 //! 2.6 note: "each node in the subtree is consulted only once"). Content
 //! descent alone cannot cycle because the snapshot is a tree.
+//!
+//! Hiddenness (§4.3.2 step 2.1) is taken from the snapshot markup, because the
+//! snapshot carries no style:
+//!
+//! - `hidden` is a boolean attribute, so any value hides, including
+//!   `hidden="false"` and `hidden="until-found"` (WHATWG HTML §3.2.6.5). The
+//!   `aria-hidden="true"` state hides too; every other `aria-hidden` value is
+//!   the "undefined"/false default (WAI-ARIA 1.2 §6.1).
+//! - Hiddenness is inherited: a node inside a hidden subtree is hidden. A
+//!   reference or host-label target therefore counts as hidden when only an
+//!   ancestor is hidden, which activates the whole-subtree rule of §4.3.2
+//!   step 2.1 examples 1-2.
+//! - `aria-hidden` is ignored on `html` and `body` (HTML-AAM §3.5.18 and the
+//!   §3.5.53 `html` row; change log "User Agents ignore aria-hidden=true
+//!   on body and html elements"). The `hidden` attribute is honored there.
+//! - A hidden `legend` or `caption` does not name its `fieldset` or `table`
+//!   (HTML-AAM §3.5.40 and §3.5.22 notes); the next rendered `legend` is used.
+//!
+//! Presentational exposure (§4.3.2 step 2.5, WAI-ARIA 1.2 §5.2.7.3
+//! "presentation role" and "Presentational Roles Conflict Resolution"):
+//!
+//! - A node exposed as presentational contributes no text alternative and no
+//!   tooltip of its own, although its contents still contribute. An HTML
+//!   `img` is a single entity, so `role="presentation"`/`none` on it is
+//!   equivalent to `aria-hidden="true"` and contributes nothing at all.
+//! - Presentation is inherited by required owned children (list items, table
+//!   rows and cells, options) and by host-language labeling elements
+//!   (`legend`, `caption`, `figcaption`, `summary`).
+//! - Presentation is ignored, exposing the implicit role, when the element is
+//!   focusable, carries a global `aria-*` attribute, or when a required child
+//!   or the parent has an explicit non-presentational role. `presentation`
+//!   also has the "name from: prohibited" characteristic for the root node.
 
 use crate::role::{Role, mapped_role, role_in_context};
-use crate::snapshot::{Forest, SnapshotNode, attribute, flat, is_hidden, is_text, local_eq};
+use crate::snapshot::{Forest, SnapshotNode, attribute, flat, is_text, local_eq};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
@@ -198,8 +230,14 @@ fn enter(
         finish(walk, frames, out, &frame, String::new());
         return;
     };
-    let hidden = is_hidden(node);
     let hop = matches!(frame.entry, Entry::Reference | Entry::HostElement);
+    let hidden = if hop {
+        // §4.3.2 step 2.1 asks whether the node the relation references was
+        // hidden, so the answer includes hidden ancestors.
+        hidden_with_ancestors(forest, frame.id)
+    } else {
+        own_hidden(node)
+    };
     if hidden {
         if hop {
             // §4.3.2 step 2.1: include the whole subtree of a hidden node
@@ -230,7 +268,12 @@ fn enter(
         begin_contents(forest, walk, frames, out, frame);
         return;
     }
-    if matches!(frame.entry, Entry::Root) && mapped_role(node).is_some_and(Role::prohibits_naming) {
+    if matches!(frame.entry, Entry::Root)
+        && (mapped_role(node).is_some_and(Role::prohibits_naming)
+            // §4.3.2 step 1 also covers roles whose `nameFrom` is
+            // "prohibited": `presentation`/`none` (WAI-ARIA 1.2 §5.2.7.3).
+            || exposes_presentational(forest, frame.id))
+    {
         finish(walk, frames, out, &frame, String::new());
         return;
     }
@@ -461,10 +504,14 @@ fn host_pipeline(forest: &Forest<'_>, frame: &Frame) -> Vec<Source> {
     let Some(node) = forest.node(frame.id) else {
         return Vec::new();
     };
+    if let Some(sources) = presentational_sources(forest, frame.id) {
+        return sources;
+    }
+    let title = attribute(node, "title").map(str::to_owned);
+
     let mut sources = Vec::new();
     let labels = forest.labels_for(frame.id);
     let has_labels = !labels.is_empty();
-    let title = attribute(node, "title").map(str::to_owned);
 
     let name = node.local_name.to_ascii_lowercase();
     let input_kind = if name == "input" {
@@ -516,14 +563,16 @@ fn host_pipeline(forest: &Forest<'_>, frame: &Frame) -> Vec<Source> {
         }
         title_placed = push_title(&mut sources, &title);
     } else if name == "fieldset" {
-        // HTML-AAM §4.1.5: first legend child, then title.
-        if let Some(legend) = first_child_element(forest, frame.id, "legend") {
+        // HTML-AAM §4.1.5: first rendered legend child, then title. A hidden
+        // legend does not name the fieldset (§3.5.40 note).
+        if let Some(legend) = first_rendered_child_element(forest, frame.id, "legend") {
             sources.push(Source::Hops(vec![legend]));
         }
         title_placed = push_title(&mut sources, &title);
     } else if name == "table" {
-        // HTML-AAM §4.1.11: first caption child, then title.
-        if let Some(caption) = first_child_element(forest, frame.id, "caption") {
+        // HTML-AAM §4.1.11: first caption child, then title. A hidden caption
+        // does not name the table (§3.5.22 note).
+        if let Some(caption) = first_rendered_child_element(forest, frame.id, "caption") {
             sources.push(Source::Hops(vec![caption]));
         }
         title_placed = push_title(&mut sources, &title);
@@ -817,12 +866,16 @@ fn has_role_token(node: &SnapshotNode, token: &str) -> bool {
     })
 }
 
-/// First direct child element with the given local name.
-fn first_child_element(forest: &Forest<'_>, id: u32, local: &str) -> Option<u32> {
+/// First direct child element with the given local name that is rendered.
+/// HTML-AAM §3.5.40 calls for the "first instance of a rendered child
+/// `legend` element", and the §3.5.22 `caption` note makes a hidden caption
+/// contribute no name, so hidden children are skipped.
+fn first_rendered_child_element(forest: &Forest<'_>, id: u32, local: &str) -> Option<u32> {
     for child in forest.child_ids(id) {
         if let Some(node) = forest.node(*child)
             && !is_text(node)
             && local_eq(node, local)
+            && !own_hidden(node)
         {
             return Some(*child);
         }
@@ -859,6 +912,179 @@ fn figure_caption(forest: &Forest<'_>, id: u32) -> Option<u32> {
         return None;
     }
     caption
+}
+
+/// Whether `node` is hidden by its own markup, per the `AccName` §4.3.2 step
+/// 2.1 definition of hidden that a snapshot can answer.
+fn own_hidden(node: &SnapshotNode) -> bool {
+    // `hidden` is a boolean attribute (WHATWG HTML §3.2.6.5): presence hides,
+    // so `hidden="false"` and `hidden="until-found"` are hidden too.
+    if attribute(node, "hidden").is_some() {
+        return true;
+    }
+    // HTML-AAM §3.5.18/§3.5.53: user agents MUST ignore `aria-hidden` on
+    // `body` and `html`. The `hidden` attribute has no such exception.
+    if local_eq(node, "html") || local_eq(node, "body") {
+        return false;
+    }
+    // WAI-ARIA 1.2 §6.1: `aria-hidden` defaults to "undefined", which is not
+    // hidden, so only the `true` token hides.
+    attribute(node, "aria-hidden").is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Whether `id` is hidden, counting hidden ancestors. `AccName` §4.3.2 step
+/// 2.1 asks whether the node a relation references was hidden, and a hidden
+/// ancestor hides the referenced node with it.
+fn hidden_with_ancestors(forest: &Forest<'_>, id: u32) -> bool {
+    let mut cursor = Some(id);
+    while let Some(current) = cursor {
+        let Some(node) = forest.node(current) else {
+            return false;
+        };
+        if own_hidden(node) {
+            return true;
+        }
+        cursor = node.parent;
+    }
+    false
+}
+
+/// Whether `id` is exposed as presentational, so it has no text alternative
+/// (`AccName` §4.3.2 step 2.5).
+fn exposes_presentational(forest: &Forest<'_>, id: u32) -> bool {
+    let Some(node) = forest.node(id) else {
+        return false;
+    };
+    if !explicit_presentational(node) && !inherited_presentational(forest, id) {
+        return false;
+    }
+    // WAI-ARIA 1.2 §5.2.7.3 "Presentational Roles Conflict Resolution": the
+    // element keeps its implicit role when it is focusable or carries a
+    // global WAI-ARIA state or property.
+    !is_focusable(node) && !has_global_aria(node)
+}
+
+/// The sources of a node exposed as presentational, or `None` when it is not
+/// presentational.
+///
+/// `AccName` §4.3.2 step 2.5 gives a presentational node no host-language text
+/// alternative, and WAI-ARIA 1.2 §5.2.7.3 removes the element (role and
+/// properties) from the tree, so its `title` tooltip (step 2.9) is gone with
+/// it. Its contents still contribute (steps 2.6/2.8: presentation "does not
+/// affect the contents"). An HTML `img` is a single entity, so presentation on
+/// it is equivalent to `aria-hidden="true"` and contributes nothing.
+fn presentational_sources(forest: &Forest<'_>, id: u32) -> Option<Vec<Source>> {
+    if !exposes_presentational(forest, id) {
+        return None;
+    }
+    let node = forest.node(id)?;
+    if local_eq(node, "img") {
+        return Some(Vec::new());
+    }
+    Some(vec![Source::Contents])
+}
+
+/// Whether the node's `role` attribute resolves to `presentation` or `none`.
+///
+/// [`mapped_role`] already applies the token order (the first recognized
+/// token wins, unknown tokens are skipped), so a `presentation`/`none` token
+/// combined with no mapped role means presentation won.
+fn explicit_presentational(node: &SnapshotNode) -> bool {
+    let has_token = attribute(node, "role").is_some_and(|raw| {
+        raw.split_ascii_whitespace().any(|token| {
+            token.eq_ignore_ascii_case("presentation") || token.eq_ignore_ascii_case("none")
+        })
+    });
+    has_token && mapped_role(node).is_none()
+}
+
+/// Whether a presentational ancestor passes its presentation down to `id`
+/// (WAI-ARIA 1.2 §5.2.7.3). Inheritance follows the required-owned and
+/// host-language labeling child relations only, and stops at an element with
+/// an explicit non-presentational role.
+fn inherited_presentational(forest: &Forest<'_>, id: u32) -> bool {
+    let mut child = id;
+    while let Some(parent) = forest.parent_of(child) {
+        let Some(child_node) = forest.node(child) else {
+            return false;
+        };
+        if attribute(child_node, "role").is_some()
+            && (!explicit_presentational(child_node)
+                || is_focusable(child_node)
+                || has_global_aria(child_node))
+        {
+            // An explicit role of its own opts the child back into the tree.
+            return false;
+        }
+        let Some(parent_node) = forest.node(parent) else {
+            return false;
+        };
+        if !labeling_or_required_child(parent_node, child_node) {
+            return false;
+        }
+        if explicit_presentational(parent_node) {
+            return !is_focusable(parent_node) && !has_global_aria(parent_node);
+        }
+        child = parent;
+    }
+    false
+}
+
+/// Whether `child` is a required owned child, or a host-language labeling
+/// element, of `parent` for the purposes of presentation inheritance.
+/// WAI-ARIA 1.2 §5.2.7.3 names the list and table structure cases and the
+/// host-language labeling elements; the same rule covers the other HTML
+/// required-child relations.
+fn labeling_or_required_child(parent: &SnapshotNode, child: &SnapshotNode) -> bool {
+    let parent_name = parent.local_name.to_ascii_lowercase();
+    let child_name = child.local_name.to_ascii_lowercase();
+    match parent_name.as_str() {
+        "table" => matches!(
+            child_name.as_str(),
+            "caption" | "colgroup" | "col" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+        ),
+        "thead" | "tbody" | "tfoot" => matches!(child_name.as_str(), "tr" | "td" | "th"),
+        "tr" => matches!(child_name.as_str(), "td" | "th"),
+        "ul" | "ol" | "menu" | "dir" => child_name == "li",
+        "dl" => matches!(child_name.as_str(), "dt" | "dd"),
+        "select" => matches!(child_name.as_str(), "option" | "optgroup"),
+        "optgroup" => child_name == "option",
+        "figure" => child_name == "figcaption",
+        "fieldset" => child_name == "legend",
+        "details" => child_name == "summary",
+        _ => false,
+    }
+}
+
+/// Whether the element carries a global WAI-ARIA state or property. Every
+/// `aria-*` attribute is global (WAI-ARIA 1.2 §6.1).
+fn has_global_aria(node: &SnapshotNode) -> bool {
+    node.attributes
+        .iter()
+        .any(|attribute| attribute.name.to_ascii_lowercase().starts_with("aria-"))
+}
+
+/// Whether the element is focusable, per the focusable area list of WHATWG
+/// HTML §6.4 and the WAI-ARIA 1.2 definition of focusable (a valid `tabindex`,
+/// including a negative value, counts).
+fn is_focusable(node: &SnapshotNode) -> bool {
+    if attribute(node, "disabled").is_some() {
+        return false;
+    }
+    if attribute(node, "tabindex").is_some_and(|value| value.trim().parse::<i32>().is_ok()) {
+        return true;
+    }
+    if attribute(node, "contenteditable").is_some_and(|value| !value.eq_ignore_ascii_case("false"))
+    {
+        return true;
+    }
+    match node.local_name.to_ascii_lowercase().as_str() {
+        "a" | "area" => attribute(node, "href").is_some(),
+        "button" | "select" | "textarea" | "iframe" | "summary" => true,
+        "input" => !attribute(node, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")),
+        "audio" | "video" => attribute(node, "controls").is_some(),
+        _ => false,
+    }
 }
 
 /// Concatenate descendant text for embedded control values. Values are form
@@ -901,5 +1127,471 @@ impl Frame {
             source_index: 0,
             title_consumed: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accessible_description, accessible_name};
+    use crate::snapshot::Forest;
+    use crate::{Attribute, Snapshot, SnapshotNode, accessibility_tree};
+
+    fn attribute(name: &str, value: &str) -> Attribute {
+        Attribute {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    fn element(
+        id: u32,
+        parent: Option<u32>,
+        local_name: &str,
+        attributes: &[(&str, &str)],
+    ) -> SnapshotNode {
+        SnapshotNode {
+            id,
+            parent,
+            local_name: local_name.to_owned(),
+            attributes: attributes
+                .iter()
+                .map(|(name, value)| attribute(name, value))
+                .collect(),
+            text: String::new(),
+        }
+    }
+
+    fn text(id: u32, parent: u32, value: &str) -> SnapshotNode {
+        SnapshotNode {
+            id,
+            parent: Some(parent),
+            local_name: "#text".to_owned(),
+            attributes: Vec::new(),
+            text: value.to_owned(),
+        }
+    }
+
+    fn tree_of(nodes: Vec<SnapshotNode>) -> Vec<crate::AccessibleNode> {
+        let snapshot = Snapshot::new(nodes);
+        assert!(snapshot.is_ok(), "test snapshots are valid by construction");
+        match snapshot {
+            Ok(snapshot) => accessibility_tree(&snapshot),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Name computed by `AccName` §4.3.2 for `id`, bypassing the tree builder
+    /// so hidden roots and unreachable nodes can be exercised directly.
+    fn name_of(nodes: Vec<SnapshotNode>, id: u32) -> String {
+        let snapshot = Snapshot::new(nodes);
+        assert!(snapshot.is_ok(), "test snapshots are valid by construction");
+        match snapshot {
+            Ok(snapshot) => {
+                let forest = Forest::index(&snapshot);
+                accessible_name(&forest, id).text
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    fn description_of(nodes: Vec<SnapshotNode>, id: u32) -> String {
+        let snapshot = Snapshot::new(nodes);
+        assert!(snapshot.is_ok(), "test snapshots are valid by construction");
+        match snapshot {
+            Ok(snapshot) => {
+                let forest = Forest::index(&snapshot);
+                accessible_description(&forest, id, false)
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    fn find(tree: &[crate::AccessibleNode], id: u32) -> Option<&crate::AccessibleNode> {
+        let mut pending: Vec<&crate::AccessibleNode> = tree.iter().collect();
+        while let Some(node) = pending.pop() {
+            if node.id == id {
+                return Some(node);
+            }
+            for child in &node.children {
+                pending.push(child);
+            }
+        }
+        None
+    }
+
+    // --- `hidden` and `aria-hidden` (AccName §4.3.2 step 2.1) ---
+
+    #[test]
+    fn hidden_attribute_hides_for_every_value() {
+        // WHATWG HTML §3.2.6.5: `hidden` is a boolean attribute, so presence
+        // hides; `hidden="until-found"` is still out of the tree.
+        for value in ["", "false", "until-found", "true"] {
+            let tree = tree_of(vec![
+                element(1, None, "button", &[("hidden", value)]),
+                text(2, 1, "gone"),
+            ]);
+            assert!(tree.is_empty(), "hidden={value:?}");
+        }
+    }
+
+    #[test]
+    fn aria_hidden_hides_only_on_the_true_token() {
+        // WAI-ARIA 1.2 §6.1: the `aria-hidden` default is "undefined", so
+        // values other than `true` do not hide.
+        for (value, hidden) in [
+            ("true", true),
+            ("TRUE", true),
+            ("false", false),
+            ("", false),
+            ("yes", false),
+        ] {
+            let tree = tree_of(vec![
+                element(1, None, "button", &[("aria-hidden", value)]),
+                text(2, 1, "label"),
+            ]);
+            assert_eq!(tree.is_empty(), hidden, "aria-hidden={value:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_false_value_still_leaves_name_from_content() {
+        let nodes = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "span", &[("hidden", "false")]),
+            text(3, 2, "gone"),
+            text(4, 1, "Go"),
+        ];
+        assert_eq!(name_of(nodes, 1), "Go");
+    }
+
+    #[test]
+    fn aria_hidden_is_ignored_on_body_and_html_references() {
+        // HTML-AAM §3.5.18/§3.5.53: user agents MUST ignore `aria-hidden` on
+        // `body` and `html`, so neither is a hidden reference root and the
+        // traversal must not widen to individually hidden descendants.
+        let body = vec![
+            element(1, None, "html", &[]),
+            element(2, Some(1), "body", &[("id", "b"), ("aria-hidden", "true")]),
+            text(3, 2, "shown "),
+            element(4, Some(2), "span", &[("aria-hidden", "true")]),
+            text(5, 4, "secret"),
+            element(6, None, "button", &[("aria-labelledby", "b")]),
+        ];
+        assert_eq!(name_of(body, 6), "shown");
+        let html = vec![
+            element(1, None, "html", &[("id", "h"), ("aria-hidden", "true")]),
+            element(2, Some(1), "body", &[]),
+            text(3, 2, "shown "),
+            element(4, Some(2), "span", &[("aria-hidden", "true")]),
+            text(5, 4, "secret"),
+            element(6, None, "button", &[("aria-labelledby", "h")]),
+        ];
+        assert_eq!(name_of(html, 6), "shown");
+        // Control: any other hidden reference root does include its whole
+        // subtree (§4.3.2 step 2.1 clause 1).
+        let div = vec![
+            element(1, None, "div", &[("id", "d"), ("aria-hidden", "true")]),
+            text(2, 1, "shown "),
+            element(3, Some(1), "span", &[("aria-hidden", "true")]),
+            text(4, 3, "secret"),
+            element(5, None, "button", &[("aria-labelledby", "d")]),
+        ];
+        assert_eq!(name_of(div, 5), "shown secret");
+    }
+
+    #[test]
+    fn hidden_reference_root_includes_its_hidden_subtree() {
+        // AccName §4.3.2 step 2.1 example 1.
+        let nodes = vec![
+            element(1, None, "button", &[("aria-labelledby", "el2")]),
+            element(2, None, "span", &[("id", "el2"), ("hidden", "")]),
+            element(
+                3,
+                Some(2),
+                "span",
+                &[("id", "el3"), ("aria-hidden", "true")],
+            ),
+            text(4, 3, "hello"),
+        ];
+        assert_eq!(name_of(nodes, 1), "hello");
+    }
+
+    #[test]
+    fn visible_reference_root_excludes_hidden_descendants() {
+        // AccName §4.3.2 step 2.1 example 2.
+        let nodes = vec![
+            element(1, None, "button", &[("aria-labelledby", "el2")]),
+            element(2, None, "span", &[("id", "el2")]),
+            element(3, Some(2), "span", &[("aria-hidden", "true")]),
+            text(4, 3, "hello"),
+        ];
+        assert_eq!(name_of(nodes, 1), String::new());
+    }
+
+    #[test]
+    fn reference_root_hidden_by_an_ancestor_includes_its_subtree() {
+        // The referenced node is hidden because a subtree above it is hidden;
+        // §4.3.2 step 2.1 still applies the whole-subtree rule.
+        let nodes = vec![
+            element(1, None, "button", &[("aria-labelledby", "inner")]),
+            element(2, None, "div", &[("aria-hidden", "true")]),
+            element(3, Some(2), "span", &[("id", "inner")]),
+            element(4, Some(3), "span", &[("aria-hidden", "true")]),
+            text(5, 4, "deep"),
+        ];
+        assert_eq!(name_of(nodes, 1), "deep");
+    }
+
+    #[test]
+    fn hidden_host_label_still_names_its_control() {
+        // AccName §4.3.2 step 2.1 clause 2: a hidden host-language traversal
+        // root is used.
+        let nodes = vec![
+            element(1, None, "label", &[("for", "x"), ("hidden", "")]),
+            text(2, 1, "Name"),
+            element(3, None, "input", &[("id", "x"), ("type", "text")]),
+        ];
+        assert_eq!(name_of(nodes, 3), "Name");
+    }
+
+    #[test]
+    fn hidden_legend_and_caption_do_not_name_their_owners() {
+        // HTML-AAM §3.5.40 and §3.5.22 notes.
+        let fieldset = vec![
+            element(1, None, "fieldset", &[]),
+            element(2, Some(1), "legend", &[("hidden", "")]),
+            text(3, 2, "secret legend"),
+        ];
+        assert_eq!(name_of(fieldset, 1), String::new());
+        let table = vec![
+            element(1, None, "table", &[]),
+            element(2, Some(1), "caption", &[("aria-hidden", "true")]),
+            text(3, 2, "secret caption"),
+        ];
+        assert_eq!(name_of(table, 1), String::new());
+        // The first rendered legend still names the fieldset.
+        let two_legends = vec![
+            element(1, None, "fieldset", &[]),
+            element(2, Some(1), "legend", &[("hidden", "")]),
+            text(3, 2, "hidden legend"),
+            element(4, Some(1), "legend", &[]),
+            text(5, 4, "shown legend"),
+        ];
+        assert_eq!(name_of(two_legends, 1), "shown legend");
+    }
+
+    #[test]
+    fn describedby_hidden_root_includes_hidden_descendants() {
+        let nodes = vec![
+            element(1, None, "button", &[("aria-describedby", "hint")]),
+            text(2, 1, "Save"),
+            element(3, None, "div", &[("id", "hint"), ("hidden", "")]),
+            element(4, Some(3), "span", &[("aria-hidden", "true")]),
+            text(5, 4, "secret hint"),
+        ];
+        assert_eq!(description_of(nodes, 1), "secret hint");
+    }
+
+    #[test]
+    fn hidden_reference_inside_content_recursion_is_included() {
+        // A hidden reference followed while naming another node's content.
+        let nodes = vec![
+            element(1, None, "h3", &[]),
+            text(2, 1, "heading "),
+            element(3, Some(1), "span", &[("aria-labelledby", "t")]),
+            text(4, 3, "ignored"),
+            element(5, None, "span", &[("id", "t"), ("hidden", "")]),
+            text(6, 5, "image"),
+        ];
+        assert_eq!(name_of(nodes, 1), "heading image");
+    }
+
+    // --- Presentational roles (AccName §4.3.2 step 2.5) ---
+
+    #[test]
+    fn presentational_img_contributes_no_text_alternative() {
+        // WAI-ARIA 1.2 §5.2.7.3: `presentation`/`none` on an HTML `img` is
+        // equivalent to `aria-hidden="true"`, so neither `alt` nor `title`
+        // contributes, while the surrounding contents do.
+        for role in ["presentation", "none"] {
+            let nodes = vec![
+                element(1, None, "button", &[]),
+                element(2, Some(1), "img", &[("role", role), ("alt", "Save")]),
+                text(3, 1, "Go"),
+            ];
+            assert_eq!(name_of(nodes, 1), "Go", "role={role}");
+        }
+        let titled = vec![
+            element(1, None, "button", &[]),
+            element(
+                2,
+                Some(1),
+                "img",
+                &[("role", "presentation"), ("title", "Tip")],
+            ),
+        ];
+        assert_eq!(name_of(titled, 1), String::new());
+    }
+
+    #[test]
+    fn presentational_element_keeps_its_contents() {
+        // "It does not affect the contents": text still names the owner.
+        let nodes = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "span", &[("role", "presentation")]),
+            text(3, 2, "Go"),
+        ];
+        assert_eq!(name_of(nodes, 1), "Go");
+        // The element's own tooltip goes away with its role.
+        let tooltip = vec![
+            element(1, None, "button", &[]),
+            element(
+                2,
+                Some(1),
+                "span",
+                &[("role", "presentation"), ("title", "Tip")],
+            ),
+        ];
+        assert_eq!(name_of(tooltip, 1), String::new());
+        // At the root, `presentation` has the "name from: prohibited"
+        // characteristic (WAI-ARIA 1.2 §5.2.7.3), so it has no name.
+        let root = vec![
+            element(1, None, "h1", &[("role", "presentation")]),
+            text(2, 1, "Sample Content"),
+        ];
+        assert_eq!(name_of(root, 1), String::new());
+    }
+
+    #[test]
+    fn presentational_role_is_ignored_for_global_aria() {
+        // WAI-ARIA 1.2 §5.2.7.3 conflict resolution: a global `aria-*`
+        // attribute makes the presentational role be ignored.
+        let nodes = vec![
+            element(1, None, "button", &[]),
+            element(
+                2,
+                Some(1),
+                "img",
+                &[("role", "presentation"), ("aria-label", "Save")],
+            ),
+        ];
+        assert_eq!(name_of(nodes, 1), "Save");
+    }
+
+    #[test]
+    fn presentational_role_is_ignored_for_focusable_elements() {
+        // A focusable element keeps its implicit role, so its host-language
+        // alternative is used again.
+        let tabindex = vec![
+            element(1, None, "button", &[]),
+            element(
+                2,
+                Some(1),
+                "img",
+                &[("role", "presentation"), ("tabindex", "0"), ("alt", "Save")],
+            ),
+        ];
+        assert_eq!(name_of(tabindex, 1), "Save");
+        let anchor = vec![
+            element(1, None, "button", &[]),
+            element(
+                2,
+                Some(1),
+                "a",
+                &[("role", "presentation"), ("href", "#"), ("title", "Tip")],
+            ),
+        ];
+        assert_eq!(name_of(anchor, 1), "Tip");
+    }
+
+    #[test]
+    fn presentational_inheritance_reaches_required_children() {
+        // WAI-ARIA 1.2 §5.2.7.3: presentation applies to required owned
+        // children, so a presentational list item exposes no tooltip.
+        let inherited = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "ul", &[("role", "presentation")]),
+            element(3, Some(2), "li", &[("title", "Tip")]),
+        ];
+        assert_eq!(name_of(inherited, 1), String::new());
+        let control = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "ul", &[]),
+            element(3, Some(2), "li", &[("title", "Tip")]),
+        ];
+        assert_eq!(name_of(control, 1), "Tip");
+        // An explicit non-presentational role opts the child back in.
+        let explicit = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "ul", &[("role", "presentation")]),
+            element(3, Some(2), "li", &[("role", "listitem"), ("title", "Tip")]),
+        ];
+        assert_eq!(name_of(explicit, 1), "Tip");
+    }
+
+    #[test]
+    fn presentational_inheritance_reaches_table_structure() {
+        let nodes = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "table", &[("role", "presentation")]),
+            element(3, Some(2), "tbody", &[]),
+            element(4, Some(3), "tr", &[]),
+            element(5, Some(4), "td", &[("title", "Tip")]),
+        ];
+        assert_eq!(name_of(nodes, 1), String::new());
+    }
+
+    #[test]
+    fn presentational_inheritance_needs_a_required_child_relation() {
+        // A plain container is not a required-owned relation: only its own
+        // semantics are removed.
+        let nodes = vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "div", &[("role", "presentation")]),
+            element(3, Some(2), "span", &[("title", "Tip")]),
+        ];
+        assert_eq!(name_of(nodes, 1), "Tip");
+    }
+
+    #[test]
+    fn presentational_inheritance_stops_at_a_focusable_parent() {
+        let nodes = vec![
+            element(1, None, "button", &[]),
+            element(
+                2,
+                Some(1),
+                "ul",
+                &[("role", "presentation"), ("tabindex", "0")],
+            ),
+            element(3, Some(2), "li", &[("title", "Tip")]),
+        ];
+        assert_eq!(name_of(nodes, 1), "Tip");
+    }
+
+    #[test]
+    fn presentational_wrapper_flattens_in_the_tree() {
+        // The tree still keeps the contents, and the image inside a
+        // presentational wrapper keeps its own name.
+        let tree = tree_of(vec![
+            element(1, None, "div", &[("role", "presentation")]),
+            element(
+                2,
+                Some(1),
+                "img",
+                &[("role", "presentation"), ("alt", "decorative")],
+            ),
+        ]);
+        assert!(tree.is_empty(), "tree: {tree:?}");
+        let kept = tree_of(vec![
+            element(1, None, "button", &[]),
+            element(2, Some(1), "span", &[("role", "presentation")]),
+            text(3, 2, "Go"),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            find(&kept, 1).map(|node| node.name.as_str()),
+            Some("Go"),
+            "tree: {kept:?}"
+        );
     }
 }

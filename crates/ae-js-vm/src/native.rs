@@ -3358,6 +3358,15 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         string_proto,
         iterator_proto,
     )?;
+    // Spec: WebAssembly JS API §2 — the `WebAssembly` namespace over `ae-wasm`.
+    let wasm = crate::exec::wasm_api::install(
+        scope,
+        object_proto,
+        function_proto,
+        string_proto,
+        error_proto,
+        error_ctor,
+    )?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
         ("$262", host_262),
         ("Object", object_ctor),
@@ -3398,6 +3407,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Reflect", reflect),
         ("Proxy", proxy_ctor_cell),
         ("Intl", intl),
+        ("WebAssembly", wasm),
         ("ShadowRealm", shadow_realm_ctor),
     ];
     for (name, cell) in globals {
@@ -3829,6 +3839,17 @@ pub(crate) fn call<'gc>(
             vm,
             id,
             &crate::intl::Call {
+                callee,
+                this,
+                args,
+                new_target,
+                construct,
+            },
+        ),
+        id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
+            vm,
+            id,
+            &crate::exec::wasm_api::Call {
                 callee,
                 this,
                 args,

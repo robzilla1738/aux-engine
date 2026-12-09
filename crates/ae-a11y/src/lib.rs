@@ -22,14 +22,20 @@
 //! shadow DOM slots; the localized default strings of valueless
 //! `input type="submit"`/`reset`/`image`; the full HTML table header-cell
 //! inference (a `th` without `scope` is a column header); `grid`/`treegrid`
-//! and the presentational-conflict resolution. The `NSAccessibility`/`AT-SPI`
-//! bridges, OOPIF stitching, text ranges, and live regions are absent.
+//! and the presentational-conflict resolution. The owned macOS
+//! `NSAccessibility` adapter model is [`macos_tree`]; live `AppKit`
+//! linkage, the `AT-SPI` bridge, OOPIF stitching, text ranges, and live
+//! regions are absent.
 
 mod name;
+mod platform_macos;
 mod role;
 mod snapshot;
 mod tree;
 
+pub use platform_macos::{
+    MacAction, MacAttribute, MacNode, MacRole, MacValue, mac_actions, mac_role, macos_tree,
+};
 pub use role::{Role, mapped_role};
 pub use snapshot::{Attribute, Snapshot, SnapshotError, SnapshotNode};
 pub use tree::{AccessibleNode, Invalid, States, Toggle, accessibility_tree, panel_json};

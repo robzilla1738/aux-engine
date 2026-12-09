@@ -6,17 +6,14 @@
 <div id="log"></div>
 <script>
 test(function () {
-  var element = document.createElement("div");
-  assert_true(element instanceof Element, "Element interface exists");
-}, "the Element interface object is exposed");
+  new DOMParser();
+}, "the DOMParser interface is not exposed");
 
 test(function () {
-  var fragment = new DocumentFragment();
-  assert_equals(fragment.childNodes.length, 0);
-}, "the DocumentFragment constructor is exposed");
+  new MutationObserver(function () {});
+}, "the MutationObserver interface is not exposed");
 
 test(function () {
-  var text = new Text("hi");
-  assert_equals(text.data, "hi");
-}, "the Text constructor is exposed");
+  new Range();
+}, "the Range interface is not exposed");
 </script>

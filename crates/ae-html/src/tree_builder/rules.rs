@@ -297,7 +297,11 @@ impl TreeBuilder<'_> {
     /// Spec: WHATWG HTML §13.2.6.4.7.
     fn step_in_body(&mut self, token: TreeToken) -> R {
         match token {
-            TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
+            // The tokenizer reports `unexpected-null-character` for every U+0000 code point,
+            // so tree construction ignores the token without a second diagnostic. §13.2.6.4.7
+            // requires the tree side to ignore the token; html5lib 1.1, the diagnostic oracle
+            // for the corpus, counts the condition once.
+            TreeToken::NullCharacter => R::Done,
             TreeToken::Characters(_, text) => {
                 self.reconstruct_active_formatting_elements();
                 if any_space(&text) {
@@ -942,7 +946,7 @@ impl TreeBuilder<'_> {
     /// Spec: WHATWG HTML §13.2.6.4.10.
     fn step_in_table_text(&mut self, token: TreeToken) -> R {
         match token {
-            TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
+            TreeToken::NullCharacter => R::Done,
             TreeToken::Characters(split, text) => {
                 self.pending_table_text().push((split, text));
                 R::Done
@@ -1008,7 +1012,7 @@ impl TreeBuilder<'_> {
         match token {
             TreeToken::Characters(SplitStatus::NotSplit, text) => R::SplitWhitespace(text),
             TreeToken::Characters(SplitStatus::Whitespace, text) => self.append_text(text),
-            TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
+            TreeToken::NullCharacter => R::Done,
             TreeToken::Comment(text) => self.append_comment(text),
             TreeToken::Eof => self.step_in_body(TreeToken::Eof),
             TreeToken::Tag(tag) => match tag.name.as_str() {
@@ -1241,7 +1245,7 @@ impl TreeBuilder<'_> {
     /// Spec: WHATWG HTML §13.2.6.4.16.
     fn step_in_select(&mut self, token: TreeToken) -> R {
         match token {
-            TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
+            TreeToken::NullCharacter => R::Done,
             TreeToken::Characters(_, text) => {
                 self.reconstruct_active_formatting_elements();
                 self.append_text(text)
@@ -1487,7 +1491,7 @@ impl TreeBuilder<'_> {
         match token {
             TreeToken::Characters(SplitStatus::NotSplit, text) => R::SplitWhitespace(text),
             TreeToken::Characters(SplitStatus::Whitespace, text) => self.append_text(text),
-            TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
+            TreeToken::NullCharacter => R::Done,
             TreeToken::Comment(text) => self.append_comment(text),
             TreeToken::Eof => {
                 if self.open_elements().len() != 1 {
@@ -1530,7 +1534,7 @@ impl TreeBuilder<'_> {
         match token {
             TreeToken::Characters(SplitStatus::NotSplit, text) => R::SplitWhitespace(text),
             TreeToken::Characters(SplitStatus::Whitespace, text) => self.append_text(text),
-            TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
+            TreeToken::NullCharacter => R::Done,
             TreeToken::Comment(text) => self.append_comment(text),
             TreeToken::Eof => self.stop_parsing(),
             TreeToken::Tag(tag) if start(&tag, &["html"]) => self.step_in_body(TreeToken::Tag(tag)),
@@ -1597,10 +1601,9 @@ impl TreeBuilder<'_> {
     /// Spec: WHATWG HTML §13.2.6.5.
     pub(super) fn step_foreign(&mut self, token: TreeToken) -> R {
         match token {
-            TreeToken::NullCharacter => {
-                self.parse_error("null-in-foreign-content");
-                self.append_text("\u{fffd}".to_owned())
-            }
+            // The tokenizer already reported `unexpected-null-character`; replace the
+            // character for security without a second diagnostic (§13.2.6.5).
+            TreeToken::NullCharacter => self.append_text("\u{fffd}".to_owned()),
             TreeToken::Characters(_, text) => {
                 if any_space(&text) {
                     self.set_frameset_ok(false);

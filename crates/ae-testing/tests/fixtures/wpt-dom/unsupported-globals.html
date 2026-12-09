@@ -6,14 +6,14 @@
 <div id="log"></div>
 <script>
 test(function () {
-  new DOMParser();
-}, "the DOMParser interface is not exposed");
+  new FileReader();
+}, "the FileReader interface is not exposed");
 
 test(function () {
-  new MutationObserver(function () {});
-}, "the MutationObserver interface is not exposed");
+  new Worker("/worker.js");
+}, "the Worker interface is not exposed");
 
 test(function () {
-  new Range();
-}, "the Range interface is not exposed");
+  new WebSocket("ws://example.test/");
+}, "the WebSocket interface is not exposed");
 </script>

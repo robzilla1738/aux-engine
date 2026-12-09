@@ -80,7 +80,7 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
         .iter()
         .map(|api| api.name.as_str())
         .collect();
-    for expected in ["DOMParser", "MutationObserver", "Range"] {
+    for expected in ["FileReader", "Worker", "WebSocket"] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
 

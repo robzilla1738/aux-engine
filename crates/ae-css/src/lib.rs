@@ -11,6 +11,7 @@ pub mod color_mix;
 pub mod conditional;
 pub mod contain;
 pub mod counter_style;
+pub mod font_face;
 pub mod media;
 pub mod parser;
 pub mod property;
@@ -76,6 +77,12 @@ pub use counter_style::{
     CounterSymbol, CounterSystem, Negative, NoCounterStyleReason, Pad, RangeBound, SpeakAs,
     SpecifiedDescriptors, parse_additive_symbols, parse_counter_style_name, parse_negative,
     parse_pad, parse_range, parse_speak_as, parse_symbol, parse_symbols, parse_system,
+};
+
+pub use font_face::{
+    FontAxisRange, FontFaceDescriptors, FontFaceDiagnostic, FontFaceDisplay, FontFaceSource,
+    FontFaceStretch, FontFaceStyle, FontFaceWeight, FontObliqueRange, UnicodeRange,
+    parse_font_face_descriptors, parse_unicode_range,
 };
 
 pub use media::{

@@ -3,9 +3,11 @@
 //! Parsed face, CSS font matching, and the builtin test face.
 //!
 //! Spec: CSS Fonts 4 §2.1.5 (generic font families), §5.2 (matching font
-//! styles), §5.3 (cluster matching), and §5.4 (character handling). Weight,
+//! styles), §5.3 (cluster matching), §5.4 (character handling), §7.2 (feature
+//! and variation precedence), and §8 (`font-variation-settings`). Weight,
 //! stretch, and style come from Skrifa's OS/2-backed `Attributes`. Variable
-//! locations are applied with `instance_builder` at shape time.
+//! locations are applied with `instance_builder` at shape time, and `MVAR`
+//! moves the line metrics of the instance.
 
 use skrifa::font::attribute::Style;
 use skrifa::font::name::NameId;
@@ -17,6 +19,215 @@ use crate::error::TextError;
 
 /// One design-axis location, in the font's axis units (`wght` 700, `wdth` 100).
 pub type Variation = (String, f32);
+
+/// Registered OpenType axis for weight, which CSS `font-weight` sets
+/// (CSS Fonts 4 §2.2 and §7.2 step 2).
+const AXIS_WEIGHT: &str = "wght";
+
+/// Registered OpenType axis for width, which CSS `font-stretch` sets.
+const AXIS_WIDTH: &str = "wdth";
+
+/// Registered OpenType axis for optical size, which the initial
+/// `font-optical-sizing: auto` selects from the used font size
+/// (CSS Fonts 4 §8.1).
+const AXIS_OPTICAL_SIZE: &str = "opsz";
+
+/// Parses one CSS `font-variation-settings` value into design-axis locations.
+///
+/// Spec: CSS Fonts 4 §8.2. The value is `normal` or a comma-separated list of
+/// `<opentype-tag> <number>` pairs. The tag is a quoted, case-sensitive string
+/// of exactly four characters in the U+0020–U+007E range; a shorter, longer, or
+/// non-ASCII name invalidates the declaration. Values may be fractional or
+/// negative, and an axis the font lacks is ignored when the instance is built.
+///
+/// Returns `None` when any pair is invalid, which invalidates the whole
+/// declaration. A valid list comes back in its computed form: one entry per
+/// axis, the last value winning, sorted by code unit.
+///
+/// A value is a literal `<number>`: CSS math functions such as `calc()` are not
+/// evaluated here, so a math function rejects the declaration rather than
+/// resolving to an axis value.
+#[must_use]
+pub fn parse_variation_settings(value: &str) -> Option<Vec<Variation>> {
+    let mut rest = value.trim_matches(is_css_whitespace);
+    if rest.eq_ignore_ascii_case("normal") {
+        return Some(Vec::new());
+    }
+    let mut parsed: Vec<Variation> = Vec::new();
+    loop {
+        let (tag, after_tag) = parse_css_string(rest)?;
+        if tag.len() != 4 || !tag.chars().all(|ch| ('\u{20}'..='\u{7E}').contains(&ch)) {
+            return None;
+        }
+        let (number, after_number) =
+            parse_css_number(after_tag.trim_start_matches(is_css_whitespace))?;
+        parsed.push((tag, number));
+        rest = after_number.trim_start_matches(is_css_whitespace);
+        if rest.is_empty() {
+            return Some(computed_variations(parsed));
+        }
+        rest = rest
+            .strip_prefix(',')?
+            .trim_start_matches(is_css_whitespace);
+    }
+}
+
+/// The computed-value rules of CSS Fonts 4 §8.2: the last value for an axis
+/// wins, and the remaining axes sort in ascending order by code unit.
+fn computed_variations(parsed: Vec<Variation>) -> Vec<Variation> {
+    let mut kept: Vec<Variation> = Vec::with_capacity(parsed.len());
+    for entry in parsed.into_iter().rev() {
+        if !kept.iter().any(|(tag, _)| tag == &entry.0) {
+            kept.push(entry);
+        }
+    }
+    kept.reverse();
+    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    kept
+}
+
+/// Consumes one CSS string token and returns its value and the text after the
+/// closing quote. Escapes are decoded per CSS Syntax 3 §4.3.4.
+fn parse_css_string(text: &str) -> Option<(String, &str)> {
+    let mut chars = text.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut rest = chars.as_str();
+    let mut value = String::new();
+    loop {
+        let ch = rest.chars().next()?;
+        rest = &rest[ch.len_utf8()..];
+        if ch == quote {
+            return Some((value, rest));
+        }
+        if ch == '\\' {
+            match rest.chars().next()? {
+                // An escaped newline is a line continuation (CSS Syntax 3 §4.3.4).
+                '\n' | '\u{000C}' => rest = &rest[1..],
+                '\r' => rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]),
+                _ => {
+                    let (decoded, after) = parse_escape(rest)?;
+                    value.push(decoded);
+                    rest = after;
+                }
+            }
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\u{000C}') {
+            return None;
+        }
+        value.push(ch);
+    }
+}
+
+/// Decodes one escape sequence, `text` starting just after the backslash.
+///
+/// A hexadecimal escape is one to six digits, optionally followed by one CSS
+/// white space that belongs to it. A null or surrogate code point becomes
+/// U+FFFD, as CSS Syntax 3 §3.2 requires.
+fn parse_escape(text: &str) -> Option<(char, &str)> {
+    let first = text.chars().next()?;
+    let Some(mut code) = first.to_digit(16) else {
+        return Some((first, &text[first.len_utf8()..]));
+    };
+    let mut consumed = first.len_utf8();
+    let mut digits = 1;
+    while digits < 6 {
+        let Some(next) = text[consumed..].chars().next() else {
+            break;
+        };
+        let Some(digit) = next.to_digit(16) else {
+            break;
+        };
+        code = code * 16 + digit;
+        consumed += next.len_utf8();
+        digits += 1;
+    }
+    let mut rest = &text[consumed..];
+    let mut skip = 0;
+    if let Some(next) = rest.chars().next().filter(|ch| is_css_whitespace(*ch)) {
+        skip = next.len_utf8();
+        if next == '\r'
+            && let Some(after) = rest.strip_prefix("\r\n")
+        {
+            skip = rest.len() - after.len();
+        }
+    }
+    rest = &rest[skip..];
+    let decoded = char::from_u32(code)
+        .filter(|ch| *ch != '\0')
+        .unwrap_or('\u{FFFD}');
+    Some((decoded, rest))
+}
+
+/// Consumes one CSS number and returns its value and the text after it.
+///
+/// CSS Syntax 3 §4.3.3: an optional sign, digits, an optional fraction that
+/// needs a digit after the point, and an optional exponent.
+fn parse_css_number(text: &str) -> Option<(f32, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if bytes
+        .first()
+        .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+    {
+        index = 1;
+    }
+    let integer_start = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    let mut has_digits = index > integer_start;
+    if bytes.get(index) == Some(&b'.') && bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        has_digits = true;
+    }
+    if !has_digits {
+        return None;
+    }
+    if bytes
+        .get(index)
+        .is_some_and(|byte| matches!(byte, b'e' | b'E'))
+    {
+        let mut probe = index + 1;
+        if bytes
+            .get(probe)
+            .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+        {
+            probe += 1;
+        }
+        if bytes.get(probe).is_some_and(u8::is_ascii_digit) {
+            index = probe;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+        }
+    }
+    let number: f64 = text.get(..index)?.parse().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    Some((axis_number(number), text.get(index..)?))
+}
+
+/// CSS white space (CSS Syntax 3 §3.3).
+fn is_css_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+}
+
+/// Narrows an axis value to the `f32` the font layer uses. A design-axis range
+/// is far inside this, so only a wildly out-of-range CSS number is clamped
+/// before the font clamps it to the axis.
+#[allow(clippy::cast_possible_truncation)] // clamped into the `f32` range first
+fn axis_number(value: f64) -> f32 {
+    let clamped = value.clamp(f64::from(f32::MIN), f64::from(f32::MAX));
+    clamped as f32
+}
 
 /// CSS Fonts 4 §2.1.2 and §2.1.5 generic family keywords.
 ///
@@ -262,6 +473,34 @@ impl Default for FontQuery {
     }
 }
 
+impl FontQuery {
+    /// Design-axis locations for shaping and metrics.
+    ///
+    /// Spec: CSS Fonts 4 §7.2. The axes the high-level properties imply come
+    /// first: `wght` from `font-weight`, `wdth` from `font-stretch`, and `opsz`
+    /// from the used font size, which is what the initial
+    /// `font-optical-sizing: auto` selects (CSS Fonts 4 §8.1). The explicit
+    /// [`variations`](Self::variations) list follows, so a value it names
+    /// supersedes the property's value for that axis, which is the order §7.2
+    /// resolves them in. Axes the face lacks are dropped, and values outside an
+    /// axis range are clamped, when the instance is built.
+    ///
+    /// `slnt` and `ital` are not set here: a [`FontQuery`] records italic as a
+    /// face choice, while CSS maps `font-style` to one of the two axes depending
+    /// on whether the selected face is italic or oblique (§7.2 step 2), which
+    /// only the style layer can decide. `font-size-adjust` is not modelled, so
+    /// the used size is the size `opsz` follows.
+    #[must_use]
+    pub fn resolved_variations(&self) -> Vec<Variation> {
+        let mut axes = Vec::with_capacity(3 + self.variations.len());
+        axes.push((AXIS_WEIGHT.to_owned(), f32::from(self.weight)));
+        axes.push((AXIS_WIDTH.to_owned(), axis_number(self.stretch)));
+        axes.push((AXIS_OPTICAL_SIZE.to_owned(), axis_number(self.size_px)));
+        axes.extend(self.variations.iter().cloned());
+        axes
+    }
+}
+
 /// One OpenType face. Bytes are owned; Skrifa reparses them per call.
 #[derive(Clone)]
 pub struct Face {
@@ -380,10 +619,22 @@ impl Face {
         self.upem
     }
 
-    /// Horizontal line metrics in font units. Descent is negative or zero.
+    /// Horizontal line metrics in font units at the default location.
+    /// Descent is negative or zero. Use [`instance_line_box`](Self::instance_line_box)
+    /// for a variation instance, where `MVAR` can move these.
     #[must_use]
     pub fn line_box(&self) -> (f64, f64, f64) {
         (self.ascent, self.descent, self.line_gap)
+    }
+
+    /// Horizontal line metrics in font units at `variations`, with `MVAR`
+    /// applied. Descent is negative or zero.
+    ///
+    /// Spec: OpenType `MVAR`; CSS Fonts 4 §7.2 resolves variation values before
+    /// font metrics are read.
+    #[must_use]
+    pub fn instance_line_box(&self, variations: &[Variation]) -> (f64, f64, f64) {
+        line_metrics(&self.instantiate(variations))
     }
 
     /// Scales a font-unit distance to CSS pixels at `size_px`.
@@ -409,16 +660,26 @@ impl Face {
         f64::from(self.font.glyph_metrics().h_advance(GlyphId::NOTDEF))
     }
 
-    /// The face at `variations`, or the default instance when the list is empty.
+    /// The face at `variations`, or the default instance when the list is empty
+    /// or the face declares no variation axes.
+    ///
+    /// Spec: CSS Fonts 4 §8.2 leaves clamping to the font; the builder clamps
+    /// each value to its axis range and ignores axes the face does not define.
     #[must_use]
     pub fn instantiate(&self, variations: &[Variation]) -> Font {
-        if variations.is_empty() {
+        if variations.is_empty() || !self.is_variable() {
             return self.font.clone();
         }
         self.font
             .instance_builder()
             .variations(variations.iter().map(|(tag, value)| (tag.as_str(), *value)))
             .build()
+    }
+
+    /// Whether the face declares variation axes (`fvar`).
+    #[must_use]
+    pub fn is_variable(&self) -> bool {
+        !self.font.axes().is_empty()
     }
 }
 
@@ -715,8 +976,8 @@ fn css_weight(value: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Face, FontQuery, FontSet, GenericFamily, best_match, family_matches, stretch_prefer,
-        weight_rank,
+        Face, FontQuery, FontSet, GenericFamily, best_match, family_matches,
+        parse_variation_settings, stretch_prefer, weight_rank,
     };
 
     const ASCII_END: u16 = 0x7E;
@@ -995,5 +1256,125 @@ mod tests {
         let set = FontSet::new(Vec::new());
         assert_eq!(set.match_family(&query(&["Aux Mono"])), None);
         assert_eq!(set.face_for_cluster(&query(&["Aux Mono"]), "A"), None);
+    }
+
+    // ----- font-variation-settings -----
+
+    #[test]
+    fn variation_settings_parse_into_sorted_axes() {
+        assert_eq!(
+            parse_variation_settings("\"wght\" 700, \"wdth\" 87.5"),
+            Some(vec![("wdth".to_owned(), 87.5), ("wght".to_owned(), 700.0)])
+        );
+        // `normal` is the initial value: no axis moves.
+        assert_eq!(parse_variation_settings("normal"), Some(Vec::new()));
+        assert_eq!(parse_variation_settings(" NoRmAl "), Some(Vec::new()));
+        // Values may be fractional, negative, signed, or exponential (§8.2).
+        assert_eq!(
+            parse_variation_settings("'slnt' -10.5"),
+            Some(vec![("slnt".to_owned(), -10.5)])
+        );
+        assert_eq!(
+            parse_variation_settings("\"XXXX\" +1e2"),
+            Some(vec![("XXXX".to_owned(), 100.0)])
+        );
+        // White space between the tokens is free, and a tag may contain a space
+        // or a comma because it is a string, not an identifier split.
+        assert_eq!(
+            parse_variation_settings("  'wght'\t700\n"),
+            Some(vec![("wght".to_owned(), 700.0)])
+        );
+        assert_eq!(
+            parse_variation_settings("\"w ht\" 1, \"a,b \" 2"),
+            Some(vec![("a,b ".to_owned(), 2.0), ("w ht".to_owned(), 1.0)])
+        );
+        // CSS escapes decode before the tag is validated.
+        assert_eq!(
+            parse_variation_settings("\"wg\\68 t\" 700"),
+            Some(vec![("wght".to_owned(), 700.0)])
+        );
+        // Two tokens need no white space between them.
+        assert_eq!(
+            parse_variation_settings("\"wght\"700"),
+            Some(vec![("wght".to_owned(), 700.0)])
+        );
+    }
+
+    #[test]
+    fn variation_settings_keep_the_last_value_and_sort_by_code_unit() {
+        // §8.2: the last value for an axis wins, and the computed value sorts the
+        // remaining tags by code unit. Tags are case-sensitive, so `WGHT` and
+        // `wght` are different axes.
+        assert_eq!(
+            parse_variation_settings("\"wght\" 300, \"WGHT\" 900, \"wght\" 700"),
+            Some(vec![("WGHT".to_owned(), 900.0), ("wght".to_owned(), 700.0)])
+        );
+        assert_eq!(
+            parse_variation_settings("\"cstm\" 1, \"cstm\" 2"),
+            Some(vec![("cstm".to_owned(), 2.0)])
+        );
+    }
+
+    #[test]
+    fn invalid_variation_settings_are_rejected() {
+        for value in [
+            "",
+            " ",
+            "wght 700",      // the tag must be a string
+            "\"wght\"",      // the number is missing
+            "\"wght\" 700,", // trailing comma
+            "\"wght\" 700 \"wdth\" 75",
+            "\"wgt\" 700",      // three characters
+            "\"wghts\" 700",    // five characters
+            "\"\\7F wgh\" 700", // U+007F is outside U+20–7E
+            "\"wght\" 700 foo", // nothing follows the pair
+            "\"wght\" 1.",      // a fraction needs a digit
+            "\"wght\" .5x",
+            "\"wght\" inf",
+            "\"wght\" 1e",
+            "\"wght\" 700,, \"wdth\" 75",
+            "normal, \"wght\" 700",
+            "\"wght\" 700, normal",
+            "'wght\" 700", // mismatched quotes
+            "\"wght 700",  // the string is unclosed
+            "\"wght\" 700, \"wdth\" 75,",
+        ] {
+            assert_eq!(parse_variation_settings(value), None, "{value}");
+        }
+        // A string may not hold a raw newline (CSS Syntax 3 §4.3.4).
+        assert_eq!(parse_variation_settings("\"wg\nht\" 700"), None);
+    }
+
+    #[test]
+    fn resolved_variations_follow_the_property_order() -> Result<(), String> {
+        let mono = face("Aux Mono", 400, 100.0, false, ASCII_END)?;
+        let mut query = query(&["Aux Mono"]);
+        query.size_px = 20.0;
+        query.weight = 700;
+        query.stretch = 75.0;
+        assert_eq!(
+            query.resolved_variations(),
+            vec![
+                ("wght".to_owned(), 700.0),
+                ("wdth".to_owned(), 75.0),
+                ("opsz".to_owned(), 20.0),
+            ]
+        );
+        // §7.2 resolves `font-variation-settings` after the properties, and the
+        // instance builder uses the last value, so the explicit axis wins.
+        query.variations = vec![("wght".to_owned(), 300.0)];
+        assert_eq!(
+            query.resolved_variations(),
+            vec![
+                ("wght".to_owned(), 700.0),
+                ("wdth".to_owned(), 75.0),
+                ("opsz".to_owned(), 20.0),
+                ("wght".to_owned(), 300.0),
+            ]
+        );
+        // A static face has no axes, so instantiation keeps it as it is.
+        assert!(!mono.is_variable());
+        assert_eq!(mono.instance_line_box(&[]), mono.line_box());
+        Ok(())
     }
 }

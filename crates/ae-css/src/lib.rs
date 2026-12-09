@@ -10,6 +10,7 @@ pub mod color;
 pub mod color_mix;
 pub mod conditional;
 pub mod contain;
+pub mod font_face;
 pub mod media;
 pub mod parser;
 pub mod selector;
@@ -66,6 +67,12 @@ pub use contain::{
     ContainIntrinsicSize, ContainParseError, Containment, ContentVisibility, IntrinsicSize,
     parse_contain, parse_contain_intrinsic_size, parse_content_visibility,
     parse_intrinsic_size_axis,
+};
+
+pub use font_face::{
+    FontAxisRange, FontFaceDescriptors, FontFaceDiagnostic, FontFaceDisplay, FontFaceSource,
+    FontFaceStretch, FontFaceStyle, FontFaceWeight, FontObliqueRange, UnicodeRange,
+    parse_font_face_descriptors, parse_unicode_range,
 };
 
 pub use media::{

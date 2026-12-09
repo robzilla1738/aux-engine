@@ -101,3 +101,197 @@ pub use http1::{
 };
 pub use mime::MimeType;
 pub use partition::{ConnectionKey, NetworkPartitionKey};
+
+use ae_encoding::{Encoding, encoding_for_label};
+
+/// Parsed MIME edge accessors: parameters, media-range wildcards, and charset.
+///
+/// The parser itself lives in [`mime`]. These helpers expose the record fields
+/// with the comparison rules the standards require, without re-parsing.
+impl MimeType {
+    /// Returns the value of the first parameter named `name`.
+    ///
+    /// Names are compared ASCII case-insensitively. The parser ASCII-lowercases
+    /// parameter names and discards later duplicates, so the first occurrence
+    /// wins even when the input repeats a name with different casing.
+    ///
+    /// Spec: MIME Sniffing §4.1 (parameters) and §4.4 step 10 (`parse a MIME
+    /// type`).
+    #[must_use]
+    pub fn parameter(&self, name: &str) -> Option<&str> {
+        self.parameters
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Resolves the `charset` parameter to a WHATWG encoding.
+    ///
+    /// Returns `None` when the parameter is absent or its value is not a valid
+    /// encoding label. Quoted parameter values are already unquoted by the
+    /// parser, so `charset="UTF-8"` resolves exactly like `charset=UTF-8`.
+    ///
+    /// Spec: WHATWG Encoding §4.2 (`get an encoding`), applied to the MIME
+    /// Sniffing §4.1 `charset` parameter.
+    #[must_use]
+    pub fn charset_encoding(&self) -> Option<&'static Encoding> {
+        encoding_for_label(self.parameter("charset")?)
+    }
+
+    /// Whether either half of the essence is the `*` wildcard.
+    ///
+    /// Spec: HTTP Semantics RFC 9110 §8.3.1 (media ranges).
+    #[must_use]
+    pub fn is_wildcard(&self) -> bool {
+        self.type_name == "*" || self.subtype == "*"
+    }
+
+    /// Matches this record against a media range, honoring `*` wildcards.
+    ///
+    /// `*/*` matches every type. `type/*` matches every subtype of `type`, but
+    /// the `type` itself is compared ASCII case-insensitively. A range with a
+    /// concrete type and a `*` subtype wildcard is the only wildcard form;
+    /// `*/subtype` is not a valid media range and matches nothing.
+    ///
+    /// Only the essence is compared: parameters on either record are ignored,
+    /// as this helper answers the type-level question used by Accept matching.
+    ///
+    /// Spec: HTTP Semantics RFC 9110 §8.3.1.
+    #[must_use]
+    pub fn matches_media_range(&self, range: &Self) -> bool {
+        if range.type_name == "*" {
+            return range.subtype == "*";
+        }
+        self.type_name.eq_ignore_ascii_case(&range.type_name)
+            && (range.subtype == "*" || self.subtype.eq_ignore_ascii_case(&range.subtype))
+    }
+}
+
+#[cfg(test)]
+mod mime_edges_tests {
+    use ae_encoding::Encoding;
+    use ae_encoding::encoding_rs::{GBK, WINDOWS_1252};
+
+    use super::MimeType;
+
+    fn parameter(input: &str, name: &str) -> Option<String> {
+        MimeType::parse(input)
+            .as_ref()
+            .and_then(|mime| mime.parameter(name))
+            .map(str::to_owned)
+    }
+
+    fn serialized(input: &str) -> Option<String> {
+        MimeType::parse(input).map(|mime| mime.serialize())
+    }
+
+    fn matches(input: &str, range: &str) -> Option<bool> {
+        let record = MimeType::parse(input)?;
+        let range = MimeType::parse(range)?;
+        Some(record.matches_media_range(&range))
+    }
+
+    fn charset(input: &str) -> Option<&'static Encoding> {
+        MimeType::parse(input)
+            .as_ref()
+            .and_then(MimeType::charset_encoding)
+    }
+
+    #[test]
+    fn parameter_lookup_is_case_insensitive_and_keeps_the_first_duplicate() {
+        assert_eq!(
+            parameter("Text/HTML;CHARSET=gbk;charset=windows-1255", "Charset"),
+            Some("gbk".to_owned())
+        );
+        assert_eq!(
+            MimeType::parse("text/html;charset=gbk;charset=windows-1255")
+                .map(|mime| mime.parameters.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn quoted_parameter_values_unescape_and_reserialize_quoted() {
+        let escaped = r#"text/html;note="a;b\"c""#;
+        assert_eq!(parameter(escaped, "note"), Some("a;b\"c".to_owned()));
+        assert_eq!(serialized(escaped), Some(escaped.to_owned()));
+
+        let padded = r#"text/html;note=" a b ""#;
+        assert_eq!(parameter(padded, "note"), Some(" a b ".to_owned()));
+        assert_eq!(serialized(padded), Some(padded.to_owned()));
+    }
+
+    #[test]
+    fn empty_quoted_values_survive_but_empty_unquoted_values_are_dropped() {
+        let input = r#"x/x;a="";b="#;
+        assert_eq!(parameter(input, "a"), Some(String::new()));
+        assert_eq!(parameter(input, "b"), None);
+        assert_eq!(
+            MimeType::parse(input).map(|mime| mime.parameters.len()),
+            Some(1)
+        );
+        assert_eq!(serialized(input), Some("x/x;a=\"\"".to_owned()));
+    }
+
+    #[test]
+    fn invalid_parameter_names_are_dropped_before_the_duplicate_check() {
+        let input = "x/x;na me=1;ok=2";
+        assert_eq!(parameter(input, "na me"), None);
+        assert_eq!(parameter(input, "ok"), Some("2".to_owned()));
+        assert_eq!(
+            MimeType::parse(input).map(|mime| mime.parameters.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn wildcard_essences_parse_and_report_wildcard_status() {
+        assert_eq!(
+            MimeType::parse("IMAGE/*")
+                .map(|mime| { (mime.essence(), mime.is_wildcard(), mime.serialize()) }),
+            Some(("image/*".to_owned(), true, "image/*".to_owned()))
+        );
+        assert_eq!(
+            MimeType::parse("*/*").map(|mime| (mime.essence(), mime.is_wildcard())),
+            Some(("*/*".to_owned(), true))
+        );
+        assert_eq!(
+            MimeType::parse("text/html").map(|mime| mime.is_wildcard()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn media_range_matching_honors_type_and_subtype_wildcards() {
+        assert_eq!(matches("text/html", "*/*"), Some(true));
+        assert_eq!(matches("text/html", "TEXT/*"), Some(true));
+        assert_eq!(matches("text/html", "text/html"), Some(true));
+        assert_eq!(matches("text/html", "TEXT/HTML"), Some(true));
+        assert_eq!(matches("image/png", "image/*"), Some(true));
+        assert_eq!(matches("text/html", "image/*"), Some(false));
+        assert_eq!(matches("text/html", "text/plain"), Some(false));
+        // `*/subtype` is not a valid media range; only `*/*` may wildcard type.
+        assert_eq!(matches("application/json", "*/json"), Some(false));
+    }
+
+    #[test]
+    fn charset_parameter_resolves_whatwg_labels_and_rejects_invalid_ones() {
+        assert_eq!(charset(r#"text/html;charset="GBK""#), Some(GBK));
+        assert_eq!(charset("text/plain;charset=latin1"), Some(WINDOWS_1252));
+        assert_eq!(charset("text/html;charset=utf-32"), None);
+        assert_eq!(charset("text/html"), None);
+        assert_eq!(charset("text/html;charset="), None);
+    }
+
+    #[test]
+    fn duplicate_charset_parameters_use_the_first_value() {
+        assert_eq!(charset("text/html;charset=gbk;CHARSET=utf-8"), Some(GBK));
+    }
+
+    #[test]
+    fn parameter_lookup_preserves_high_bytes_and_rejects_missing_names() {
+        assert_eq!(parameter("x/x;name=ÿ", "name"), Some("ÿ".to_owned()));
+        assert_eq!(serialized("x/x;name=ÿ"), Some(r#"x/x;name="ÿ""#.to_owned()));
+        assert_eq!(parameter("x/x;name=1", ""), None);
+    }
+}

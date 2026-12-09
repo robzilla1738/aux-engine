@@ -10178,3 +10178,1077 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
     Ok(())
 }
+
+
+// Block margin collapsing edges.
+//
+// Spec: CSS 2.2 §8.3.1 (adjoining margins, collapse-through boxes) and §9.5.2
+// (clearance).
+
+fn block_at(fragment: &Fragment, index: usize) -> Result<&Fragment, String> {
+    fragment
+        .children
+        .iter()
+        .filter(|child| matches!(child.kind, FragmentKind::Block))
+        .nth(index)
+        .ok_or_else(|| format!("missing block {index}"))
+}
+
+fn float_box(fragment: &Fragment) -> Result<&Fragment, String> {
+    let mut all = Vec::new();
+    collect(fragment, &mut all);
+    all.into_iter()
+        .find(|item| matches!(item.kind, FragmentKind::Float { .. }))
+        .ok_or_else(|| "missing float".to_owned())
+}
+
+#[test]
+fn adjoining_sibling_margins_combine_positive_and_negative() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "-10px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 50.0)?;
+    let a = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("a y", a.rect.y, 0.0)?;
+    near("a height", a.rect.height, 20.0)?;
+    // max(20px, 0) + min(-10px, 0) = 10px.
+    near("b y", b.rect.y, 30.0)?;
+    near("b height", b.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn two_negative_sibling_margins_use_the_most_negative() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "-10px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "-20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let a = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("a y", a.rect.y, 0.0)?;
+    // min(-10px, -20px) = -20px, so b starts 20px above a's bottom edge.
+    near("b y", b.rect.y, 0.0)?;
+    near("root height", root_fragment.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn self_collapsing_sibling_joins_surrounding_margins() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "20px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 1)?;
+    let b = block_at(root_fragment, 2)?;
+    // The border edge sits where it would with a non-zero bottom border:
+    // 20px (a's bottom) + max(10px, 20px).
+    near("empty y", empty.rect.y, 40.0)?;
+    near("empty height", empty.rect.height, 0.0)?;
+    // All four adjoining margins become one: max(10px, 20px, 30px, 5px).
+    near("b y", b.rect.y, 50.0)?;
+    near("root height", root_fragment.rect.height, 70.0)?;
+    Ok(())
+}
+
+#[test]
+fn self_collapsing_first_child_border_edge_follows_its_top_margin() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[
+        ("display", "block"),
+        ("border-top-style", "solid"),
+        ("border-top-width", "2px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "10px"),
+        ("margin-top", "5px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(parent)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let parent_fragment = block_at(&tree.fragment_tree.root, 0)?;
+    near("parent height", parent_fragment.rect.height, 42.0)?;
+    let empty = block_at(parent_fragment, 0)?;
+    let b = block_at(parent_fragment, 1)?;
+    // The border-top keeps the margins out of the parent's top margin, so the
+    // box's border edge is content start + its own top margin.
+    near("empty y", empty.rect.y, 12.0)?;
+    near("b y", b.rect.y, 32.0)?;
+    Ok(())
+}
+
+#[test]
+fn zero_height_box_still_collapses_through() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "1px"),
+        ("padding-bottom", "1px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("height", "0"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("empty y", empty.rect.y, 11.0)?;
+    near("empty height", empty.rect.height, 0.0)?;
+    near("b y", b.rect.y, 41.0)?;
+    near("root height", root_fragment.rect.height, 62.0)?;
+    Ok(())
+}
+
+#[test]
+fn min_height_prevents_collapsing_through() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "1px"),
+        ("padding-bottom", "1px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("min-height", "5px"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let box0 = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("box y", box0.rect.y, 11.0)?;
+    near("box height", box0.rect.height, 5.0)?;
+    near("b y", b.rect.y, 56.0)?;
+    near("root height", root_fragment.rect.height, 77.0)?;
+    Ok(())
+}
+
+#[test]
+fn bottom_border_prevents_collapsing_through() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "1px"),
+        ("padding-bottom", "1px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("border-bottom-style", "solid"),
+        ("border-bottom-width", "1px"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let box0 = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("box y", box0.rect.y, 11.0)?;
+    near("box height", box0.rect.height, 1.0)?;
+    near("b y", b.rect.y, 52.0)?;
+    near("root height", root_fragment.rect.height, 73.0)?;
+    Ok(())
+}
+
+#[test]
+fn empty_bfc_keeps_its_own_margins_apart() -> Result<(), String> {
+    // Either trigger is enough to start a new block formatting context:
+    // `overflow` other than `visible`, or a flow-root display type.
+    for (display, overflow) in [("block", "hidden"), ("flow-root", "visible")] {
+        let root_style = styles(&[
+            ("display", "block"),
+            ("padding-top", "1px"),
+            ("padding-bottom", "1px"),
+        ]);
+        let empty_style = styles(&[
+            ("display", display),
+            ("overflow-x", overflow),
+            ("margin-top", "10px"),
+            ("margin-bottom", "40px"),
+        ]);
+        let b_style = styles(&[
+            ("display", "block"),
+            ("height", "20px"),
+            ("margin-top", "20px"),
+        ]);
+        let root = element(
+            &root_style,
+            vec![
+                Node::Element(element(&empty_style, Vec::new())),
+                Node::Element(element(&b_style, Vec::new())),
+            ],
+        );
+        let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let root_fragment = &tree.fragment_tree.root;
+        let box0 = block_at(root_fragment, 0)?;
+        let b = block_at(root_fragment, 1)?;
+        // Spec: CSS 2.2 §8.3.1. A new block formatting context never collapses
+        // through, so its top and bottom margins stay 10px and 40px apart.
+        near("box y", box0.rect.y, 11.0)?;
+        near("box height", box0.rect.height, 0.0)?;
+        near("b y", b.rect.y, 51.0)?;
+        near("root height", root_fragment.rect.height, 72.0)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_float_margins_stay_separate() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let clear_style = styles(&[("display", "block"), ("clear", "left"), ("height", "1px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&clear_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let float = float_box(root_fragment)?;
+    near("float y", float.rect.y, 10.0)?;
+    near("float height", float.rect.height, 0.0)?;
+    let cleared = block_at(root_fragment, 0)?;
+    // Spec: CSS 2.2 §8.3.1. Floats establish a BFC, so their margins never
+    // collapse: the margin box is 10px + 40px tall and clearance clears 50px.
+    near("cleared y", cleared.rect.y, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn clearance_blocks_parent_child_top_collapsing() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "60px"),
+    ]);
+    let parent_style = styles(&[("display", "block")]);
+    let clear_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "10px"),
+        ("height", "20px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&clear_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(parent),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    near("parent y", parent_fragment.rect.y, 0.0)?;
+    near("parent height", parent_fragment.rect.height, 80.0)?;
+    let cleared = block_at(parent_fragment, 0)?;
+    // Spec: CSS 2.2 §8.3.1. A child with clearance never collapses its top
+    // margin with the parent's top margin, so the parent's top margin stays
+    // zero instead of becoming the child's 10px.
+    near("cleared y", cleared.rect.y, 60.0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("b y", b.rect.y, 85.0)?;
+    near("root height", root_fragment.rect.height, 105.0)?;
+    Ok(())
+}
+
+#[test]
+fn clearance_separates_preceding_sibling_margins() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "50px"),
+    ]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let clear_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "10px"),
+        ("height", "5px"),
+    ]);
+    let b_style = styles(&[("display", "block"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&clear_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let a = block_at(root_fragment, 0)?;
+    let cleared = block_at(root_fragment, 1)?;
+    let b = block_at(root_fragment, 2)?;
+    near("a y", a.rect.y, 0.0)?;
+    // Spec: CSS 2.2 §9.5.2. Clearance is introduced because the hypothetical
+    // top border edge (20px + 10px = 30px) is above the float's bottom (50px).
+    near("cleared y", cleared.rect.y, 50.0)?;
+    near("b y", b.rect.y, 55.0)?;
+    near("root height", root_fragment.rect.height, 75.0)?;
+    Ok(())
+}
+
+#[test]
+fn cleared_self_collapsing_box_stops_at_the_float() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "50px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    // Spec: CSS 2.2 §8.3.1 and §9.5.2. The border edge is pushed to the float's
+    // bottom edge, and the resulting margin collapses with the following
+    // sibling's top margin but not with the box's own bottom margin.
+    near("empty y", empty.rect.y, 50.0)?;
+    near("empty height", empty.rect.height, 0.0)?;
+    near("b y", b.rect.y, 80.0)?;
+    near("root height", root_fragment.rect.height, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn cleared_self_collapsing_box_joins_following_margins_below_the_float() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "50px"),
+    ]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "0px"),
+        ("margin-bottom", "60px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 1)?;
+    let b = block_at(root_fragment, 2)?;
+    near("empty y", empty.rect.y, 50.0)?;
+    near("b y", b.rect.y, 110.0)?;
+    near("root height", root_fragment.rect.height, 130.0)?;
+    Ok(())
+}
+
+#[test]
+fn cleared_self_collapsing_box_keeps_its_top_margin_above_the_border() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "50px"),
+    ]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "20px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 1)?;
+    let b = block_at(root_fragment, 2)?;
+    near("empty y", empty.rect.y, 50.0)?;
+    // The collapsed margin (20px top, 40px bottom, 20px next top) straddles the
+    // border edge: 20px stays above it, so b is 20px below the border edge.
+    near("b y", b.rect.y, 70.0)?;
+    near("root height", root_fragment.rect.height, 90.0)?;
+    Ok(())
+}
+
+#[test]
+fn cleared_self_collapsing_box_with_negative_bottom_margin_pulls_next_box_up() -> Result<(), String>
+{
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "50px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "0px"),
+        ("margin-bottom", "-20px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("empty y", empty.rect.y, 50.0)?;
+    // max(0px, -20px, 20px) collapses to 0px between the border edge and b.
+    near("b y", b.rect.y, 50.0)?;
+    near("root height", root_fragment.rect.height, 70.0)?;
+    Ok(())
+}
+
+#[test]
+fn cleared_self_collapsing_box_with_negative_top_margin_adds_below_the_border() -> Result<(), String>
+{
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "50px"),
+    ]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("clear", "left"),
+        ("margin-top", "-10px"),
+        ("margin-bottom", "60px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 1)?;
+    let b = block_at(root_fragment, 2)?;
+    near("empty y", empty.rect.y, 50.0)?;
+    // The negative top margin shrinks the margin strut below the border edge.
+    near("b y", b.rect.y, 110.0)?;
+    Ok(())
+}
+
+#[test]
+fn first_child_margins_collapse_into_parent_top_margin() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[("display", "block"), ("margin-top", "5px")]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "10px"),
+        ("margin-top", "20px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(parent)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    let empty = block_at(parent_fragment, 0)?;
+    let b = block_at(parent_fragment, 1)?;
+    // The collapsing-through child's margins all join the parent's top margin:
+    // max(5px, 10px, 30px, 20px) = 30px, so the whole group sits above the
+    // parent's border edge.
+    near("parent y", parent_fragment.rect.y, 30.0)?;
+    near("parent height", parent_fragment.rect.height, 10.0)?;
+    near("empty y", empty.rect.y, 30.0)?;
+    near("b y", b.rect.y, 30.0)?;
+    near("root height", root_fragment.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn parent_with_bottom_border_absorbs_through_child_margins() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[
+        ("display", "block"),
+        ("border-bottom-style", "solid"),
+        ("border-bottom-width", "2px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&empty_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(parent),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    // The child's top and bottom margins both collapse with the parent's top
+    // margin, so the parent is only its bottom border tall.
+    near("parent y", parent_fragment.rect.y, 30.0)?;
+    near("parent height", parent_fragment.rect.height, 2.0)?;
+    near("empty y", block_at(parent_fragment, 0)?.rect.y, 30.0)?;
+    near("b y", b.rect.y, 37.0)?;
+    near("root height", root_fragment.rect.height, 57.0)?;
+    Ok(())
+}
+
+#[test]
+fn parent_min_height_still_collapses_first_child_top_margin() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[("display", "block"), ("min-height", "10px")]);
+    let c_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "20px"),
+        ("height", "10px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&c_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(parent)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let parent_fragment = block_at(&tree.fragment_tree.root, 0)?;
+    let c = block_at(parent_fragment, 0)?;
+    // Spec: CSS 2.2 §8.3.1. min-height does not block the parent/child top
+    // margin collapse; it only sizes the parent.
+    near("parent y", parent_fragment.rect.y, 20.0)?;
+    near("parent height", parent_fragment.rect.height, 10.0)?;
+    near("c y", c.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn specified_zero_height_still_collapses_first_child_top_margin() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[("display", "block"), ("height", "0")]);
+    let c_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "20px"),
+        ("height", "10px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&c_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(parent)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    near("parent y", parent_fragment.rect.y, 20.0)?;
+    near("parent height", parent_fragment.rect.height, 0.0)?;
+    // The child overflows the zero-height parent.
+    near("c y", block_at(parent_fragment, 0)?.rect.y, 20.0)?;
+    near("root height", root_fragment.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn root_box_margins_do_not_collapse_with_children() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("margin-top", "10px")]);
+    let c_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "20px"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&c_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let c = block_at(root_fragment, 0)?;
+    // Spec: CSS 2.2 §8.3.1. The root's margins never collapse, and the root
+    // establishes a BFC, so the child's top margin is inside it.
+    near("c y", c.rect.y, 20.0)?;
+    near("root height", root_fragment.rect.height, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn bfc_parent_contains_child_margins() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[
+        ("display", "block"),
+        ("overflow-x", "hidden"),
+        ("margin-top", "5px"),
+    ]);
+    let c_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "20px"),
+        ("height", "10px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&c_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(parent),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    // Spec: CSS 2.2 §8.3.1. A new BFC's margins do not collapse with its
+    // children's, so the parent's height contains both child margins.
+    near("parent y", parent_fragment.rect.y, 5.0)?;
+    near("parent height", parent_fragment.rect.height, 60.0)?;
+    near("c y", block_at(parent_fragment, 0)?.rect.y, 25.0)?;
+    near("b y", b.rect.y, 70.0)?;
+    near("root height", root_fragment.rect.height, 90.0)?;
+    Ok(())
+}
+
+#[test]
+fn last_child_bottom_margin_collapses_out_of_the_parent() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[("display", "block")]);
+    let c_style = styles(&[
+        ("display", "block"),
+        ("height", "10px"),
+        ("margin-bottom", "20px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "25px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&c_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(parent),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    // The child's bottom margin leaves the parent (auto height, no bottom
+    // border or padding) and collapses with the next sibling's top margin.
+    near("parent height", parent_fragment.rect.height, 10.0)?;
+    near("b y", b.rect.y, 35.0)?;
+    near("root height", root_fragment.rect.height, 55.0)?;
+    Ok(())
+}
+
+#[test]
+fn parent_padding_keeps_child_margins_inside() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "5px"),
+        ("padding-bottom", "6px"),
+    ]);
+    let c_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "20px"),
+        ("height", "10px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&c_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(parent),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let parent_fragment = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("parent height", parent_fragment.rect.height, 71.0)?;
+    near("c y", block_at(parent_fragment, 0)?.rect.y, 25.0)?;
+    near("b y", b.rect.y, 76.0)?;
+    near("root height", root_fragment.rect.height, 96.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsing_through_box_with_negative_margins() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "1px"),
+        ("padding-bottom", "1px"),
+    ]);
+    let a_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("margin-top", "-30px"),
+        ("margin-bottom", "40px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&empty_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let empty = block_at(root_fragment, 1)?;
+    let b = block_at(root_fragment, 2)?;
+    near("empty y", empty.rect.y, 1.0)?;
+    near("empty height", empty.rect.height, 0.0)?;
+    // max(10px, -30px, 40px, 10px) + min(...) = 10px.
+    near("b y", b.rect.y, 31.0)?;
+    near("root height", root_fragment.rect.height, 52.0)?;
+    Ok(())
+}
+
+#[test]
+fn line_content_prevents_collapsing_through() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let empty_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("margin-top", "10px"),
+        ("margin-bottom", "30px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&empty_style, vec![Node::Text("AB")])),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let box0 = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    near("box y", box0.rect.y, 10.0)?;
+    near("box height", box0.rect.height, 20.0)?;
+    near("b y", b.rect.y, 60.0)?;
+    near("root height", root_fragment.rect.height, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn clear_without_a_matching_float_does_not_add_clearance() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "10px"),
+        ("height", "30px"),
+    ]);
+    let negative_style = styles(&[
+        ("display", "block"),
+        ("clear", "right"),
+        ("margin-top", "-10px"),
+        ("height", "10px"),
+    ]);
+    let b_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "5px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&negative_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    let negative = block_at(root_fragment, 0)?;
+    let b = block_at(root_fragment, 1)?;
+    // The float is on the left and this box clears the right, so `clear` has no
+    // effect and the negative margin keeps pulling the box up.
+    near("negative y", negative.rect.y, -10.0)?;
+    near("b y", b.rect.y, 5.0)?;
+    // Spec: CSS 2.2 §10.6.7. The root is the BFC root, so its auto height also
+    // contains the 30px float even though the flow ends at 25px.
+    near("root height", root_fragment.rect.height, 30.0)?;
+    Ok(())
+}

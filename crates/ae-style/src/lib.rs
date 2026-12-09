@@ -16,6 +16,7 @@ pub mod matcher;
 pub mod properties;
 pub mod resolver;
 pub mod rule_tree;
+pub mod starting;
 pub mod ua;
 
 pub use bloom::StyleBloom;
@@ -27,4 +28,7 @@ pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_styleshee
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
 pub use resolver::{StyleResolver, SupportsEvaluator};
 pub use rule_tree::{RuleNode, RuleTree};
+pub use starting::{
+    StartingStyle, compute_starting_style, rule_is_starting_style, starting_style_rules,
+};
 pub use ua::ua_stylesheet;

@@ -1,9 +1,9 @@
 //! Host-backed DOM wrappers inside the interpreter.
 //!
 //! Spec: WHATWG DOM §4 (nodes), §4.4 (`Node`), §4.5 (`Document`), §4.6
-//! (`Element`) and WHATWG HTML §7.3 (`Window.document`). The VM owns object
-//! capability, receiver branding, wrapper identity, and error translation; the
-//! embedder-owned [`DomHost`] owns the tree.
+//! (`Element`), §2.9 (events) and WHATWG HTML §7.3 (`Window.document`). The VM
+//! owns object capability, receiver branding, wrapper identity, and error
+//! translation; the embedder-owned [`DomHost`] owns the tree.
 //!
 //! Every wrapper is a [`KIND_DOM_NODE`] cell whose `text` holds the host handle
 //! as decimal. That is GC-safe (an owned string, no heap edge) and exact for the
@@ -14,7 +14,8 @@
 //! strong reference, so a wrapper outlives its node after removal.
 //!
 //! `childNodes` returns a fresh array snapshot on every read. It is not live.
-//! `innerHTML`, events, selectors, and layout are outside this lane.
+//! Event dispatch lives in [`super::dom_event`]; `innerHTML`, selectors, and
+//! layout are outside this lane.
 
 use ae_gc::Gc;
 
@@ -32,7 +33,7 @@ const NODE_TYPE_DOCUMENT: u16 = 9;
 
 impl<'gc> Interp<'gc> {
     /// Wraps `handle`, returning the cached wrapper when one already exists.
-    fn dom_wrap(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_wrap(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
         let cache_cell = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
@@ -70,7 +71,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The receiver's handle, with the Web IDL brand check.
-    fn dom_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
@@ -279,7 +280,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn dom_host_call<T>(
+    pub(crate) fn dom_host_call<T>(
         &mut self,
         call: impl FnOnce(&mut dyn DomHost) -> Result<T, DomHostError>,
     ) -> Result<T, Fail<'gc>> {
@@ -300,7 +301,14 @@ impl<'gc> Interp<'gc> {
             DomHostError::InvalidCharacter(message) => ("InvalidCharacterError", message),
             DomHostError::Host(message) => ("UnknownError", message),
         };
-        match self.make_error(self.error_proto, name, &message) {
+        self.dom_exception(name, &message)
+    }
+
+    /// A `DOMException` with `name`, using the realm's `Error` prototype chain.
+    ///
+    /// Spec: WHATWG DOM §2.9 (`DOMException` names).
+    pub(crate) fn dom_exception(&mut self, name: &str, message: &str) -> Fail<'gc> {
+        match self.make_error(self.error_proto, name, message) {
             Ok(value) => {
                 // DOMException names are not on the Error prototype chain, so
                 // `name` installs as an own data property (WHATWG DOM §2.9).

@@ -14,16 +14,20 @@
 //! platform objects to the browsing-context storage service in [`storage`]. The DOM
 //! is the second: [`WindowProxy::install_dom`] connects host-installed `document`
 //! and node wrappers to an owned [`ae_dom::Document`]; this lane has no
-//! `innerHTML`, events, selectors, layout, or HTML parser. A task's
-//! `microtasks` field is the embedder's record of jobs the task queued; they are
+//! `innerHTML`, selectors, layout, or HTML parser. `Event`/`CustomEvent`,
+//! `addEventListener`, and `dispatchEvent` are implemented by the VM on top of
+//! the wrappers, so listener callbacks run in the same realm and see the real
+//! tree. A task's `microtasks` field is the embedder's record of jobs the task
+//! queued; they are
 //! appended only when the task script completes, then the checkpoint drains the live
 //! queue. Jobs enqueued during the checkpoint run in that same checkpoint.
 //!
 //! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no HTML parser,
 //! and no "update the rendering" step. Rejected-promise notification and
-//! mutation-observer delivery are empty because no environment is registered. DOM
-//! listener invocation is data-only in this tier, so storage events are delivered as
-//! standards-shaped event records rather than JavaScript callbacks.
+//! mutation-observer delivery are empty because no environment is registered.
+//! DOM `EventTarget` dispatch is real for script-dispatched events, but storage
+//! events are still delivered as standards-shaped records: the task source has
+//! no `StorageEvent` constructor or event target hook yet.
 
 use std::cell::Ref;
 use std::collections::VecDeque;
@@ -194,7 +198,9 @@ impl WindowProxy {
     /// owns wrapper capability and identity; this window keeps a shared handle
     /// so embedders can inspect the tree with [`WindowProxy::document`].
     ///
-    /// This lane has no `innerHTML`, events, selectors, or layout.
+    /// This lane has no `innerHTML`, selectors, or layout. Events are
+    /// VM-owned: a listener's `currentTarget` and the dispatch path come from
+    /// the same wrappers, and the host contributes only `Node.parentNode`.
     ///
     /// # Errors
     /// Returns [`RuntimeError::Dom`] when the document cannot be created, or

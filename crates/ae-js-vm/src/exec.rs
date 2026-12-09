@@ -262,7 +262,9 @@ impl Realm {
     /// stub. The wrapper cache is rooted on the heap, so a handle keeps the
     /// same JavaScript object for the life of the realm.
     ///
-    /// This lane has no `innerHTML`, events, selectors, or layout.
+    /// This lane has no `innerHTML`, selectors, or layout. Events are owned by
+    /// the VM: listeners and event objects live on the heap, and the host is
+    /// consulted only for `Node.parentNode` while building the dispatch path.
     ///
     /// # Errors
     /// Returns [`VmError::Host`] when the DOM is already installed, or when
@@ -307,6 +309,21 @@ impl Realm {
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_TEXT_PROTO_ROOT, &installed.text_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_CUSTOM_EVENT_PROTO_ROOT,
+                &installed.custom_event_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_LISTENERS_ROOT, &installed.listeners)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_LAST_ERROR_ROOT, &installed.last_error)
             .map_err(host_gc)?;
         self.dom_host = Some(host);
         Ok(())
@@ -1577,6 +1594,7 @@ pub(crate) struct Interp<'gc> {
 }
 
 mod dom;
+mod dom_event;
 mod exec_eval;
 mod exec_run;
 mod promise;

@@ -6,6 +6,11 @@
 //! `Runtime.evaluate`, `DOM.getDocument`, and `BiDi` `script.evaluate`.
 //! Unknown methods return a protocol error instead of panicking.
 //!
+//! `DOM.getDocument` reports the accessibility [`Snapshot`] by default. Attach a
+//! live runtime document with [`Session::attach_document`] and the same command
+//! reports that tree instead, mapped from WHATWG DOM node accessors
+//! (`w3c.github.io/dom/` §4.4 and §4.6) to CDP `DOM.Node` fields.
+//!
 //! `WebDriver` Classic, Perfetto, and the rest of CDP are absent.
 
 mod json;
@@ -15,7 +20,7 @@ use std::fmt;
 
 use ae_a11y::{Snapshot, SnapshotNode};
 use ae_gc::GcConfig;
-use ae_js_vm::{EvalOutcome, Realm, VmError};
+use ae_js_vm::{DomHostError, EvalOutcome, Realm, VmError};
 
 use json::Json;
 
@@ -23,12 +28,62 @@ const PARSE_ERROR: i64 = -32_700;
 const INVALID_REQUEST: i64 = -32_600;
 const METHOD_NOT_FOUND: i64 = -32_601;
 const INVALID_PARAMS: i64 = -32_602;
+/// CDP server error, used when the runtime document cannot be read.
+const SERVER_ERROR: i64 = -32_000;
 
 /// One devtools session. `JavaScript` state survives across evaluations.
-#[derive(Debug)]
 pub struct Session {
     snapshot: Snapshot,
     realm: Realm,
+    document: Option<Box<dyn DocumentBridge>>,
+}
+
+/// One runtime node as CDP `DOM.getDocument` needs it.
+///
+/// Spec: WHATWG DOM §4.4 (`nodeType`, `nodeName`, `nodeValue`, `childNodes`) and
+/// §4.6 (`localName`, attributes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeNode {
+    /// `Node.nodeType`, WHATWG DOM §4.4.
+    pub node_type: u16,
+    /// `Node.nodeName`, WHATWG DOM §4.4, already qualified per the interface.
+    pub node_name: String,
+    /// `Element.localName`, WHATWG DOM §4.6; `None` for a non-element.
+    pub local_name: Option<String>,
+    /// `Node.nodeValue`, WHATWG DOM §4.4; `None` where the interface is null.
+    pub node_value: Option<String>,
+    /// Element attributes in source order; empty for a non-element.
+    pub attributes: Vec<(String, String)>,
+    /// `Node.childNodes` in tree order, WHATWG DOM §4.4.
+    pub children: Vec<u64>,
+}
+
+/// Live runtime document behind CDP `DOM.getDocument`.
+///
+/// Spec: CDP `DOM.getDocument` reports the inspected document's `DOM.Node` tree.
+/// Handles are opaque to devtools and meaningful only to the bridge; an embedder
+/// whose runtime already implements `ae_js_vm::DomHost` adapts it here, so this
+/// crate never reads the `JavaScript` heap itself.
+pub trait DocumentBridge {
+    /// The runtime `Document` node.
+    fn document(&mut self) -> u64;
+    /// Read `handle` through the runtime node accessors.
+    ///
+    /// # Errors
+    /// The runtime rejected `handle`; `DOM.getDocument` then answers with a
+    /// CDP server error.
+    fn node(&mut self, handle: u64) -> Result<RuntimeNode, DomHostError>;
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Session")
+            .field("snapshot", &self.snapshot)
+            .field("realm", &self.realm)
+            .field("document_attached", &self.document.is_some())
+            .finish()
+    }
 }
 
 /// The `JavaScript` realm could not be created.
@@ -56,7 +111,20 @@ impl Session {
     /// The `JavaScript` realm could not be constructed.
     pub fn new(snapshot: Snapshot) -> Result<Self, SessionError> {
         let realm = Realm::with_config(session_cage()).map_err(SessionError::Realm)?;
-        Ok(Self { snapshot, realm })
+        Ok(Self {
+            snapshot,
+            realm,
+            document: None,
+        })
+    }
+
+    /// Report the live runtime document from `bridge` in `DOM.getDocument`
+    /// instead of the accessibility snapshot.
+    ///
+    /// Spec: CDP `DOM.getDocument` returns the `DOM.Node` tree of the inspected
+    /// document, which is the runtime tree, not the accessibility projection.
+    pub fn attach_document(&mut self, bridge: Box<dyn DocumentBridge>) {
+        self.document = Some(bridge);
     }
 
     /// Answer one CDP JSON-RPC message. Protocol failures are JSON errors.
@@ -84,9 +152,10 @@ impl Session {
         match method {
             "Browser.getVersion" => rpc_ok(id, browser_version()),
             "Runtime.evaluate" => self.cdp_evaluate(&request, id),
-            "DOM.getDocument" => {
-                rpc_ok(id, Json::object([("root", document_json(&self.snapshot))]))
-            }
+            "DOM.getDocument" => match self.document_root() {
+                Ok(root) => rpc_ok(id, Json::object([("root", root)])),
+                Err(error) => rpc_error(id, SERVER_ERROR, &error.to_string()),
+            },
             _ => rpc_error(id, METHOD_NOT_FOUND, "method not found"),
         }
     }
@@ -159,6 +228,16 @@ impl Session {
         match self.realm.eval(expression) {
             Ok(outcome) => Ok(script_value(&outcome)),
             Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn document_root(&mut self) -> Result<Json, DomHostError> {
+        match &mut self.document {
+            Some(bridge) => {
+                let root = bridge.document();
+                bridge_node(bridge.as_mut(), root)
+            }
+            None => Ok(snapshot_document(&self.snapshot)),
         }
     }
 }
@@ -283,7 +362,7 @@ fn browser_version() -> Json {
     ])
 }
 
-fn document_json(snapshot: &Snapshot) -> Json {
+fn snapshot_document(snapshot: &Snapshot) -> Json {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut roots = Vec::new();
     let mut by_id = BTreeMap::new();
@@ -380,10 +459,49 @@ fn dom_node(node: &SnapshotNode, children: Vec<Json>) -> Json {
 }
 
 fn attribute_list(node: &SnapshotNode) -> Json {
+    attribute_pairs(
+        node.attributes
+            .iter()
+            .map(|attribute| (attribute.name.clone(), attribute.value.clone())),
+    )
+}
+
+/// `DOM.Node` for one runtime handle. The bridge answers acyclic handles reached
+/// from the document, so the walk needs no cycle guard.
+fn bridge_node(bridge: &mut dyn DocumentBridge, handle: u64) -> Result<Json, DomHostError> {
+    let node = bridge.node(handle)?;
+    let mut children = Vec::new();
+    for child in node.children {
+        children.push(bridge_node(bridge, child)?);
+    }
+    let mut fields = vec![
+        ("nodeId".to_owned(), Json::number(&handle)),
+        ("backendNodeId".to_owned(), Json::number(&handle)),
+        ("nodeType".to_owned(), Json::number(&node.node_type)),
+        ("nodeName".to_owned(), Json::string(&node.node_name)),
+        (
+            "localName".to_owned(),
+            Json::string(&node.local_name.unwrap_or_default()),
+        ),
+        (
+            "nodeValue".to_owned(),
+            Json::string(&node.node_value.unwrap_or_default()),
+        ),
+    ];
+    if node.node_type == 1 {
+        fields.push(("attributes".to_owned(), attribute_pairs(node.attributes)));
+    }
+    fields.push(("childNodeCount".to_owned(), Json::number(&children.len())));
+    fields.push(("children".to_owned(), Json::Array(children)));
+    Ok(Json::Object(fields))
+}
+
+/// CDP `attributes`: a flat name, value array.
+fn attribute_pairs(attributes: impl IntoIterator<Item = (String, String)>) -> Json {
     let mut pairs = Vec::new();
-    for attribute in &node.attributes {
-        pairs.push(Json::String(attribute.name.clone()));
-        pairs.push(Json::String(attribute.value.clone()));
+    for (name, value) in attributes {
+        pairs.push(Json::String(name));
+        pairs.push(Json::String(value));
     }
     Json::Array(pairs)
 }
@@ -439,8 +557,10 @@ fn bidi_error(id: Json, error: &str, message: &str) -> Json {
 
 #[cfg(test)]
 mod tests {
-    use super::{Json, Session, json};
+    use super::{DocumentBridge, Json, RuntimeNode, Session, json};
     use ae_a11y::{Attribute, Snapshot, SnapshotNode};
+    use ae_js_vm::DomHostError;
+    use std::collections::BTreeMap;
 
     fn element(
         id: u32,
@@ -605,6 +725,214 @@ mod tests {
         let details = string_at(&thrown, &["result", "exceptionDetails", "text"])?;
         assert!(details.contains("ReferenceError"), "{details}");
         assert!(thrown.field("error").is_none());
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct FakeNode {
+        handle: u64,
+        node_type: u16,
+        name: String,
+        local_name: Option<String>,
+        value: Option<String>,
+        attributes: Vec<(String, String)>,
+        children: Vec<u64>,
+    }
+
+    #[derive(Debug)]
+    struct FakeDocument {
+        document: u64,
+        nodes: BTreeMap<u64, FakeNode>,
+    }
+
+    impl DocumentBridge for FakeDocument {
+        fn document(&mut self) -> u64 {
+            self.document
+        }
+
+        fn node(&mut self, handle: u64) -> Result<RuntimeNode, DomHostError> {
+            let node = self
+                .nodes
+                .get(&handle)
+                .ok_or_else(|| DomHostError::NotFound(format!("node {handle}")))?;
+            Ok(RuntimeNode {
+                node_type: node.node_type,
+                node_name: node.name.clone(),
+                local_name: node.local_name.clone(),
+                node_value: node.value.clone(),
+                attributes: node.attributes.clone(),
+                children: node.children.clone(),
+            })
+        }
+    }
+
+    fn fake_document(document: u64, nodes: Vec<FakeNode>) -> FakeDocument {
+        FakeDocument {
+            document,
+            nodes: nodes.into_iter().map(|node| (node.handle, node)).collect(),
+        }
+    }
+
+    fn document_node(handle: u64, children: &[u64]) -> FakeNode {
+        FakeNode {
+            handle,
+            node_type: 9,
+            name: "#document".to_owned(),
+            local_name: None,
+            value: None,
+            attributes: Vec::new(),
+            children: children.to_vec(),
+        }
+    }
+
+    fn element_node(
+        handle: u64,
+        name: &str,
+        attributes: &[(&str, &str)],
+        children: &[u64],
+    ) -> FakeNode {
+        FakeNode {
+            handle,
+            node_type: 1,
+            name: name.to_ascii_uppercase(),
+            local_name: Some(name.to_owned()),
+            value: None,
+            attributes: attributes
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            children: children.to_vec(),
+        }
+    }
+
+    fn text_node(handle: u64, data: &str) -> FakeNode {
+        FakeNode {
+            handle,
+            node_type: 3,
+            name: "#text".to_owned(),
+            local_name: None,
+            value: Some(data.to_owned()),
+            attributes: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn array_at<'value>(value: &'value Json, path: &[&str]) -> Result<&'value [Json], String> {
+        let mut cursor = value;
+        for key in path {
+            cursor = cursor.field(key).ok_or_else(|| format!("missing {key}"))?;
+        }
+        match cursor {
+            Json::Array(items) => Ok(items),
+            other => Err(format!("expected an array, got {other:?}")),
+        }
+    }
+
+    fn only_child<'value>(value: &'value Json, path: &[&str]) -> Result<&'value Json, String> {
+        let items = array_at(value, path)?;
+        match items {
+            [child] => Ok(child),
+            other => Err(format!("expected one child, got {}", other.len())),
+        }
+    }
+
+    #[test]
+    fn dom_get_document_reports_the_attached_runtime_document() -> Result<(), String> {
+        let mut session = session()?;
+        session.attach_document(Box::new(fake_document(
+            10,
+            vec![
+                document_node(10, &[11]),
+                element_node(11, "html", &[], &[12]),
+                element_node(12, "body", &[("id", "live")], &[13]),
+                element_node(13, "p", &[("class", "copy"), ("data-live", "yes")], &[14]),
+                text_node(14, "Live"),
+            ],
+        )));
+        let response = parsed(&session.cdp(r#"{"id":21,"method":"DOM.getDocument"}"#))?;
+        let root = response
+            .field("result")
+            .and_then(|result| result.field("root"))
+            .ok_or("missing document root")?;
+
+        assert_eq!(number_at(root, &["nodeId"])?, "10");
+        assert_eq!(number_at(root, &["backendNodeId"])?, "10");
+        assert_eq!(number_at(root, &["nodeType"])?, "9");
+        assert_eq!(string_at(root, &["nodeName"])?, "#document");
+        assert_eq!(string_at(root, &["localName"])?, "");
+        assert_eq!(string_at(root, &["nodeValue"])?, "");
+        assert_eq!(number_at(root, &["childNodeCount"])?, "1");
+        assert!(root.field("attributes").is_none());
+
+        let html = only_child(root, &["children"])?;
+        assert_eq!(number_at(html, &["nodeId"])?, "11");
+        assert_eq!(string_at(html, &["nodeName"])?, "HTML");
+        assert_eq!(string_at(html, &["localName"])?, "html");
+        assert_eq!(array_at(html, &["attributes"])?, []);
+
+        let body = only_child(html, &["children"])?;
+        assert_eq!(number_at(body, &["nodeId"])?, "12");
+        assert_eq!(
+            array_at(body, &["attributes"])?,
+            [
+                Json::String("id".to_owned()),
+                Json::String("live".to_owned()),
+            ]
+        );
+
+        let paragraph = only_child(body, &["children"])?;
+        assert_eq!(number_at(paragraph, &["nodeId"])?, "13");
+        assert_eq!(
+            array_at(paragraph, &["attributes"])?,
+            [
+                Json::String("class".to_owned()),
+                Json::String("copy".to_owned()),
+                Json::String("data-live".to_owned()),
+                Json::String("yes".to_owned()),
+            ]
+        );
+
+        let text = only_child(paragraph, &["children"])?;
+        assert_eq!(number_at(text, &["nodeId"])?, "14");
+        assert_eq!(number_at(text, &["nodeType"])?, "3");
+        assert_eq!(string_at(text, &["nodeName"])?, "#text");
+        assert_eq!(string_at(text, &["localName"])?, "");
+        assert_eq!(string_at(text, &["nodeValue"])?, "Live");
+        assert_eq!(number_at(text, &["childNodeCount"])?, "0");
+        assert_eq!(array_at(text, &["children"])?, []);
+        assert!(text.field("attributes").is_none());
+
+        assert!(!contains_string(root, "BUTTON"), "snapshot node leaked");
+        assert!(!contains_string(root, "Go"), "snapshot text leaked");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_get_document_keeps_an_empty_runtime_document_empty() -> Result<(), String> {
+        let mut session = session()?;
+        session.attach_document(Box::new(fake_document(1, vec![document_node(1, &[])])));
+        let response = parsed(&session.cdp(r#"{"id":22,"method":"DOM.getDocument"}"#))?;
+        let root = response
+            .field("result")
+            .and_then(|result| result.field("root"))
+            .ok_or("missing document root")?;
+        assert_eq!(number_at(root, &["nodeId"])?, "1");
+        assert_eq!(number_at(root, &["nodeType"])?, "9");
+        assert_eq!(number_at(root, &["childNodeCount"])?, "0");
+        assert_eq!(array_at(root, &["children"])?, []);
+        assert!(!contains_string(root, "BUTTON"), "snapshot node leaked");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_get_document_reports_a_broken_bridge_as_a_server_error() -> Result<(), String> {
+        let mut session = session()?;
+        session.attach_document(Box::new(fake_document(1, vec![document_node(1, &[99])])));
+        let response = parsed(&session.cdp(r#"{"id":23,"method":"DOM.getDocument"}"#))?;
+        assert!(response.field("result").is_none());
+        assert_eq!(number_at(&response, &["error", "code"])?, "-32000");
+        let message = string_at(&response, &["error", "message"])?;
+        assert!(message.contains("99"), "{message}");
         Ok(())
     }
 }

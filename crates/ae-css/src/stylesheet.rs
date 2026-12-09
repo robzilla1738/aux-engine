@@ -917,7 +917,7 @@ impl StylesheetBuilder {
             );
             return None;
         };
-        if !name.starts_with("--") || trimmed.len() != 1 {
+        if !name.starts_with("--") || name.len() == 2 || trimmed.len() != 1 {
             self.diagnostic(
                 "invalid @property prelude",
                 serialize_component_values(&at.prelude),
@@ -928,26 +928,30 @@ impl StylesheetBuilder {
             .block
             .as_ref()
             .map_or_else(Vec::new, |block| parse_declaration_list_from_values(block));
-        let mut syntax = "*".to_owned();
-        let mut inherits = false;
-        let mut initial_value = None;
-        for declaration in declarations {
-            match declaration.name.to_ascii_lowercase().as_str() {
-                "syntax" => syntax = token_stream_text(&declaration.value),
-                "inherits" => {
-                    inherits = token_stream_text(&declaration.value).eq_ignore_ascii_case("true");
-                }
-                "initial-value" => initial_value = Some(declaration.value),
-                other => {
-                    self.diagnostic("unknown @property descriptor preserved", other.to_owned());
-                }
+        // Spec: CSS Properties and Values API Level 1 §3 — `syntax` and `inherits` are
+        // required, and a non-universal syntax requires a matching, computationally
+        // independent `initial-value`. A rule that fails validation is discarded whole.
+        let registration = match crate::property::parse_property_descriptors(&declarations) {
+            Ok(registration) => registration,
+            Err(error) => {
+                self.diagnostic(
+                    format!("invalid @property rule: {error}"),
+                    format!("@property {name}"),
+                );
+                return None;
             }
+        };
+        for descriptor in &registration.ignored_descriptors {
+            self.diagnostic(
+                "unknown @property descriptor ignored",
+                format!("@property {name} {descriptor}"),
+            );
         }
         let rule = PropertyRule {
             name: name.clone(),
-            syntax: unquote_simple_string(&syntax),
-            inherits,
-            initial_value,
+            syntax: registration.syntax_text,
+            inherits: registration.inherits,
+            initial_value: registration.initial_value,
             conditions: context.conditions.clone(),
         };
         self.property_rules.push(rule.clone());
@@ -1430,22 +1434,6 @@ fn parse_keyframe_offsets(values: &[ComponentValue]) -> Vec<f64> {
         .collect()
 }
 
-fn token_stream_text(values: &[ComponentValue]) -> String {
-    serialize_component_values(values).trim().to_owned()
-}
-
-fn unquote_simple_string(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Drops compiled rules whose selectors reference undeclared namespace prefixes.
 ///
 /// Spec: CSS Namespaces Level 1 §2.1 and Selectors Level 4 §4.2 — `:is()` and `:where()`
@@ -1714,6 +1702,33 @@ mod tests {
             &[] as &[RuleCondition]
         );
         assert_eq!(sheet.property_rules[1].conditions.len(), 1);
+    }
+
+    #[test]
+    fn invalid_property_registrations_are_dropped_with_diagnostics() {
+        let sheet = Stylesheet::parse(
+            "@property --missing-inherits { syntax: '<length>'; initial-value: 0px; }
+             @property --missing-initial { syntax: '<length>'; inherits: false; }
+             @property --bad-syntax { syntax: '<nope>'; inherits: false; initial-value: 0px; }
+             @property --relative { syntax: '<length>'; inherits: false; initial-value: 1em; }
+             @property --ok { syntax: '*'; inherits: true; }
+             @property --unknown { syntax: '*'; inherits: false; future: 1; }",
+        );
+        assert_eq!(sheet.property_rules.len(), 2);
+        assert_eq!(sheet.property_rules[0].name, "--ok");
+        assert_eq!(sheet.property_rules[1].name, "--unknown");
+        assert!(sheet.properties.contains_key("--ok"));
+        assert!(!sheet.properties.contains_key("--relative"));
+        assert!(!sheet.properties.contains_key("--missing-initial"));
+        assert_eq!(
+            sheet
+                .rules
+                .iter()
+                .filter(|rule| matches!(rule, CssRule::Property(_)))
+                .count(),
+            2
+        );
+        assert!(sheet.diagnostics.len() >= 5);
     }
 
     #[test]

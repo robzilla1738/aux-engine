@@ -1,12 +1,32 @@
 //! Fixed and auto table layout for a row and cell grid.
 //!
-//! Spec: CSS 2.2 §17.3 (columns), §17.4 (captions), §17.5.2, and §17.6.1.
+//! Spec: CSS 2.2 §17.3 (columns), §17.4 (captions), §17.5.1 (spanned cells),
+//! §17.5.2.1 (fixed layout), §17.5.2.2 (automatic layout), and §17.6.1.
 //! Only `border-collapse: separate` is implemented. Each column box is one
 //! column. A definite column width sets that column in fixed layout and is a
 //! minimum in automatic layout. `visibility: collapse` removes a column or
 //! row after those widths are solved: the table shrinks by that track, and
 //! the other tracks keep their sizes. Captions are block boxes outside the
 //! table grid border. Cells are monolithic.
+//!
+//! # Spanned cells
+//!
+//! WHATWG HTML §4.9.11 gives `td`/`th` the `colspan` and `rowspan` content
+//! attributes. Layout never sees attributes, so the style layer carries them on
+//! the cell's computed style as the registered custom properties
+//! [`COLSPAN_PROPERTY`] and [`ROWSPAN_PROPERTY`] (declare them with
+//! `@property { syntax: '<integer>'; inherits: false }` so a nested table does
+//! not inherit its ancestor cell's span). Missing or invalid values mean `1`;
+//! `colspan` clamps to `1..=1000`, `rowspan` clamps to `0..=65534`, and
+//! `rowspan: 0` spans the remaining rows of the cell's row group
+//! (HTML §4.9.11.1). Cells are placed left-to-right into the first free grid
+//! slot, skipping columns already covered by an earlier rowspan.
+//!
+//! Automatic layout distributes a spanning cell's min/max contribution over
+//! the columns it covers (CSS 2.2 §17.5.2.2); fixed layout divides a definite
+//! first-row cell width over its columns (§17.5.2.1). A spanning cell's height
+//! is distributed over its rows only after single-row cell heights are known
+//! (§17.5.1).
 
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
@@ -20,6 +40,25 @@ use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
     self, Display, Inherited, Role, Specified, SpecifiedPx, UsedStyle, resolve, resolve_specified,
 };
+
+/// Custom property that carries the HTML `colspan` attribute into layout.
+///
+/// WHATWG HTML §4.9.11: a missing or unparsable value means `1`, and the value
+/// is clamped to `1..=1000`. Register it with `inherits: false`.
+pub(crate) const COLSPAN_PROPERTY: &str = "--ae-table-colspan";
+
+/// Custom property that carries the HTML `rowspan` attribute into layout.
+///
+/// WHATWG HTML §4.9.11: a missing or unparsable value means `1`, the value is
+/// clamped to `0..=65534`, and `0` means "all remaining rows in the row group".
+/// Register it with `inherits: false`.
+pub(crate) const ROWSPAN_PROPERTY: &str = "--ae-table-rowspan";
+
+/// Maximum `colspan` value (WHATWG HTML §4.9.11).
+const MAX_COLSPAN: i64 = 1000;
+
+/// Maximum `rowspan` value (WHATWG HTML §4.9.11).
+const MAX_ROWSPAN: i64 = 65_534;
 
 pub(crate) fn assign_auto_width(
     element: &ElementNode<'_>,
@@ -163,7 +202,7 @@ fn collapse_columns(mut widths: Vec<f64>, boxes: &[ColumnBox]) -> ColumnLayout {
 
 fn row_column_count(rows: &[RowRef<'_>], first_only: bool) -> usize {
     if first_only {
-        return rows.first().map_or(0, |row| row.cells.len());
+        return rows.first().map_or(0, row_extent);
     }
     column_count(rows)
 }
@@ -191,6 +230,17 @@ fn place(
     } else {
         (target - natural) / unit_px(rows.len())
     };
+    let final_heights: Vec<f64> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            if row.collapsed {
+                0.0
+            } else {
+                heights[index] + share
+            }
+        })
+        .collect();
     let mut fragments = Vec::new();
     let mut containers = Vec::new();
     let border_box = (env.metrics.solved.border_box - grid.removed).max(0.0);
@@ -203,7 +253,7 @@ fn place(
             y += grid.gap_y;
             continue;
         }
-        let height = heights[index] + share;
+        let height = final_heights[index];
         let mut row_box = Fragment::new(
             FragmentKind::TableRow,
             PhysicalRect::new(origin_x, y, content, height),
@@ -213,10 +263,13 @@ fn place(
             &mut laid_rows[index],
             &Pack {
                 columns: &grid.columns,
+                heights: &final_heights,
                 origin_x,
                 y,
                 gap_x: grid.gap_x,
+                gap_y: grid.gap_y,
                 share,
+                row: index,
             },
             &mut row_box,
             &mut containers,
@@ -276,19 +329,68 @@ fn measure_rows(
             heights.push(0.0);
             continue;
         }
-        let (cells, height) = lay_row(env, row, &grid.columns, &grid.collapsed)?;
+        let (cells, height) = lay_row(env, row, &grid.columns, &grid.collapsed, grid.gap_x)?;
         laid_rows.push(cells);
         heights.push(height);
     }
+    spread_rowspans(rows, &laid_rows, &mut heights, grid.gap_y);
     Ok((laid_rows, heights))
+}
+
+/// Grows spanned rows until each rowspan cell fits (CSS 2.2 §17.5.1).
+///
+/// Spanning cells are processed by increasing rowspan; a deficit is shared
+/// equally by the rows the cell covers.
+fn spread_rowspans(
+    rows: &[RowRef<'_>],
+    laid_rows: &[Vec<PlacedCell>],
+    heights: &mut [f64],
+    gap_y: f64,
+) {
+    let mut spanning: Vec<(usize, &PlacedCell)> = laid_rows
+        .iter()
+        .enumerate()
+        .flat_map(|(index, cells)| {
+            cells
+                .iter()
+                .filter(|cell| cell.row_span > 1)
+                .map(move |cell| (index, cell))
+        })
+        .collect();
+    spanning.sort_by_key(|(_, cell)| cell.row_span);
+    for (row_index, cell) in spanning {
+        let end = (row_index + cell.row_span).min(heights.len());
+        let span = end - row_index;
+        if span <= 1 {
+            continue;
+        }
+        let covered: f64 = heights[row_index..end].iter().sum::<f64>() + gap_y * unit_px(span - 1);
+        let need = cell.laid.fragment.rect.height + cell.margin_block;
+        let deficit = need - covered;
+        if deficit <= flow::EPS {
+            continue;
+        }
+        let targets: Vec<usize> = (row_index..end)
+            .filter(|index| !rows[*index].collapsed)
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let share = deficit / unit_px(targets.len());
+        for index in targets {
+            heights[index] += share;
+        }
+    }
 }
 
 struct PlacedCell {
     laid: LaidBox,
     margin_left: f64,
     margin_top: f64,
+    margin_block: f64,
     index: usize,
     column: usize,
+    row_span: usize,
 }
 
 fn lay_row(
@@ -296,19 +398,26 @@ fn lay_row(
     row: &RowRef<'_>,
     columns: &[f64],
     collapsed: &[bool],
+    gap_x: f64,
 ) -> Result<(Vec<PlacedCell>, f64), LayoutError> {
     let mut cells = Vec::new();
     let mut height = 0.0_f64;
-    for (column, (index, element)) in row.cells.iter().enumerate() {
-        if column >= columns.len() || collapsed.get(column) == Some(&true) {
+    for cell in &row.cells {
+        if cell.column >= columns.len() {
             continue;
         }
-        let used = resolve(element.style, &row.inherited)?;
+        let visible = (cell.column..(cell.column + cell.colspan).min(columns.len()))
+            .any(|column| !collapsed.get(column).copied().unwrap_or(false));
+        if !visible {
+            continue;
+        }
+        let used = resolve(cell.element.style, &row.inherited)?;
         reject_cell(&used)?;
         let basis = env.metrics.solved.content;
-        let content = (columns[column] - box_extra(&used, basis)).max(0.0);
+        let width = span_width(columns, cell.column, cell.colspan, gap_x);
+        let content = (width - box_extra(&used, basis)).max(0.0);
         let laid = block::layout_in_context(
-            element,
+            cell.element,
             env,
             &row.inherited,
             Role::TableCell,
@@ -316,24 +425,42 @@ fn lay_row(
             None,
         )?;
         let margin_top = margin_one(&used, true, true, basis);
-        height = height.max(laid.fragment.rect.height + margin_sum(&used, true, basis));
+        let margin_block = margin_sum(&used, true, basis);
+        if cell.rowspan == 1 {
+            height = height.max(laid.fragment.rect.height + margin_block);
+        }
         cells.push(PlacedCell {
             laid,
             margin_left: margin_one(&used, false, true, basis),
             margin_top,
-            index: *index,
-            column,
+            margin_block,
+            index: cell.index,
+            column: cell.column,
+            row_span: cell.rowspan,
         });
     }
     Ok((cells, height))
 }
 
+/// Width covered by `span` columns starting at `start`, including one
+/// `border-spacing` gutter between each pair of covered columns (CSS 2.2 §17.6.1).
+fn span_width(columns: &[f64], start: usize, span: usize, gap: f64) -> f64 {
+    let end = (start + span).min(columns.len());
+    if start >= end {
+        return 0.0;
+    }
+    columns[start..end].iter().sum::<f64>() + gap * unit_px(end - start - 1)
+}
+
 struct Pack<'a> {
     columns: &'a [f64],
+    heights: &'a [f64],
     origin_x: f64,
     y: f64,
     gap_x: f64,
+    gap_y: f64,
     share: f64,
+    row: usize,
 }
 
 fn pack_cells(
@@ -344,12 +471,18 @@ fn pack_cells(
     containers: &mut Vec<LaidQueryContainer>,
 ) {
     let mut pending = std::mem::take(cells);
+    let mut offsets = Vec::with_capacity(pack.columns.len());
     let mut x = pack.origin_x + pack.gap_x;
-    for (column, width) in pack.columns.iter().copied().enumerate() {
-        if pending.first().is_some_and(|cell| cell.column == column) {
-            place_packed(pending.remove(0), pack, row, x, row_box, containers);
-        }
+    for width in pack.columns {
+        offsets.push(x);
         x += width + pack.gap_x;
+    }
+    pending.sort_by_key(|cell| cell.column);
+    for cell in pending {
+        let Some(&x) = offsets.get(cell.column) else {
+            continue;
+        };
+        place_packed(cell, pack, row, x, row_box, containers);
     }
 }
 
@@ -361,7 +494,15 @@ fn place_packed(
     row_box: &mut Fragment,
     containers: &mut Vec<LaidQueryContainer>,
 ) {
-    cell.laid.fragment.rect.height += pack.share;
+    if cell.row_span > 1 {
+        let end = (pack.row + cell.row_span).min(pack.heights.len());
+        let span = end - pack.row;
+        let covered =
+            pack.heights[pack.row..end].iter().sum::<f64>() + pack.gap_y * unit_px(span - 1);
+        cell.laid.fragment.rect.height = (covered - cell.margin_block).max(0.0);
+    } else {
+        cell.laid.fragment.rect.height += pack.share;
+    }
     shift_fragment(
         &mut cell.laid.fragment,
         x + cell.margin_left,
@@ -393,6 +534,11 @@ struct Pref {
     max: f64,
 }
 
+/// Column min/max contributions from all cells.
+///
+/// CSS 2.2 §17.5.2.2: single-column cells contribute directly, then each
+/// spanning cell raises the columns it covers until their combined min (and
+/// then max) is at least the cell's own preference.
 fn column_prefs(
     rows: &[RowRef<'_>],
     count: usize,
@@ -402,13 +548,72 @@ fn column_prefs(
     let mut prefs = Vec::new();
     prefs.resize_with(count, || Pref { min: 0.0, max: 0.0 });
     for row in rows {
-        for (column, (_, element)) in row.cells.iter().enumerate().take(count) {
-            let (min, max) = cell_pref(element, &row.inherited, fonts, basis)?;
-            prefs[column].min = prefs[column].min.max(min);
-            prefs[column].max = prefs[column].max.max(max);
+        for cell in row.cells.iter().filter(|cell| cell.colspan == 1) {
+            if cell.column >= count {
+                continue;
+            }
+            let (min, max) = cell_pref(cell.element, &row.inherited, fonts, basis)?;
+            let pref = &mut prefs[cell.column];
+            pref.min = pref.min.max(min);
+            pref.max = pref.max.max(max);
+        }
+    }
+    let mut spanning: Vec<(&CellRef<'_>, &Inherited)> = rows
+        .iter()
+        .flat_map(|row| {
+            row.cells
+                .iter()
+                .filter(|cell| cell.colspan > 1)
+                .map(move |cell| (cell, &row.inherited))
+        })
+        .collect();
+    spanning.sort_by_key(|(cell, _)| cell.colspan);
+    for (cell, inherited) in spanning {
+        let end = (cell.column + cell.colspan).min(count);
+        if cell.column >= end {
+            continue;
+        }
+        let (min, max) = cell_pref(cell.element, inherited, fonts, basis)?;
+        raise_span_min(&mut prefs, cell.column, end, min);
+        raise_span_max(&mut prefs, cell.column, end, max);
+        for pref in &mut prefs[cell.column..end] {
+            pref.max = pref.max.max(pref.min);
         }
     }
     Ok(prefs)
+}
+
+/// Raises the combined minimum of `prefs[start..end]` to `target`, widening
+/// every covered column by the same amount (CSS 2.2 §17.5.2.2).
+fn raise_span_min(prefs: &mut [Pref], start: usize, end: usize, target: f64) {
+    let count = end - start;
+    if count == 0 {
+        return;
+    }
+    let sum: f64 = prefs[start..end].iter().map(|pref| pref.min).sum();
+    if sum + flow::EPS >= target {
+        return;
+    }
+    let share = (target - sum) / unit_px(count);
+    for pref in &mut prefs[start..end] {
+        pref.min += share;
+    }
+}
+
+/// Max-width counterpart of [`raise_span_min`].
+fn raise_span_max(prefs: &mut [Pref], start: usize, end: usize, target: f64) {
+    let count = end - start;
+    if count == 0 {
+        return;
+    }
+    let sum: f64 = prefs[start..end].iter().map(|pref| pref.max).sum();
+    if sum + flow::EPS >= target {
+        return;
+    }
+    let share = (target - sum) / unit_px(count);
+    for pref in &mut prefs[start..end] {
+        pref.max += share;
+    }
 }
 
 fn cell_pref(
@@ -445,19 +650,31 @@ fn fixed_columns(
     Ok(distribute_fixed(&specified, target))
 }
 
+/// Fixed layout column widths from the first row (CSS 2.2 §17.5.2.1).
+///
+/// A definite first-row cell width is divided over the columns the cell spans;
+/// columns that already have a `table-column` width keep it.
 fn fill_fixed_cells(
     row: &RowRef<'_>,
     basis: Option<f64>,
     specified: &mut [Option<f64>],
 ) -> Result<(), LayoutError> {
-    for (column, (_, element)) in row.cells.iter().enumerate().take(specified.len()) {
-        if specified[column].is_some() {
+    for cell in &row.cells {
+        if cell.column >= specified.len() {
             continue;
         }
-        let used = resolve(element.style, &row.inherited)?;
+        let used = resolve(cell.element.style, &row.inherited)?;
         reject_cell(&used)?;
-        if let Some(content) = block::definite_content_width(&used, basis) {
-            specified[column] = Some(content + box_extra(&used, basis.unwrap_or(0.0)));
+        let Some(content) = block::definite_content_width(&used, basis) else {
+            continue;
+        };
+        let outer = content + box_extra(&used, basis.unwrap_or(0.0));
+        let share = outer / unit_px(cell.colspan);
+        let end = (cell.column + cell.colspan).min(specified.len());
+        for slot in &mut specified[cell.column..end] {
+            if slot.is_none() {
+                *slot = Some(share);
+            }
         }
     }
     Ok(())
@@ -667,11 +884,32 @@ struct RowRef<'a> {
     anonymous: bool,
     collapsed: bool,
     inherited: Inherited,
-    cells: Vec<(usize, &'a ElementNode<'a>)>,
+    cells: Vec<CellRef<'a>>,
+}
+
+/// One cell with its resolved grid slot.
+struct CellRef<'a> {
+    /// Index in the row element's child list.
+    index: usize,
+    element: &'a ElementNode<'a>,
+    /// First column the cell covers.
+    column: usize,
+    /// Columns covered by the cell (`colspan`, at least 1).
+    colspan: usize,
+    /// Rows covered by the cell (`rowspan` with `0` expanded, at least 1).
+    rowspan: usize,
+}
+
+fn row_extent(row: &RowRef<'_>) -> usize {
+    row.cells
+        .iter()
+        .map(|cell| cell.column + cell.colspan)
+        .max()
+        .unwrap_or(0)
 }
 
 fn column_count(rows: &[RowRef<'_>]) -> usize {
-    rows.iter().map(|row| row.cells.len()).max().unwrap_or(0)
+    rows.iter().map(row_extent).max().unwrap_or(0)
 }
 
 struct ColumnBox {
@@ -851,18 +1089,30 @@ fn collect_rows<'a>(
     nested: bool,
 ) -> Result<Vec<RowRef<'a>>, LayoutError> {
     let mut rows = Vec::new();
+    gather_rows(element, inherited, place, nested, &mut rows)?;
+    resolve_grid(&mut rows);
+    Ok(rows)
+}
+
+fn gather_rows<'a>(
+    element: &'a ElementNode<'a>,
+    inherited: &Inherited,
+    place: &RowPlace,
+    nested: bool,
+    rows: &mut Vec<RowRef<'a>>,
+) -> Result<(), LayoutError> {
     let mut anon = Vec::new();
     for (index, child) in element.children.iter().enumerate() {
         match child {
             Node::Text(text) if is_blank(text) => {}
             Node::Text(_) => return Err(LayoutError::unsupported("display", "table-text")),
             Node::Element(child) => {
-                take_child(child, index, inherited, place, nested, &mut rows, &mut anon)?;
+                take_child(child, index, inherited, place, nested, rows, &mut anon)?;
             }
         }
     }
-    push_anon(&mut rows, &mut anon, 0, place, *inherited);
-    Ok(rows)
+    push_anon(rows, &mut anon, 0, place, *inherited);
+    Ok(())
 }
 
 fn take_child<'a>(
@@ -903,12 +1153,7 @@ fn take_child<'a>(
                 group: Some(index),
                 collapse,
             };
-            rows.extend(collect_rows(
-                child,
-                &inherited.child(&used),
-                &nested_place,
-                true,
-            )?);
+            gather_rows(child, &inherited.child(&used), &nested_place, true, rows)?;
             Ok(())
         }
         Display::TableCaption => {
@@ -935,7 +1180,7 @@ fn take_child<'a>(
 fn cells_of<'a>(
     row: &'a ElementNode<'a>,
     inherited: &Inherited,
-) -> Result<Vec<(usize, &'a ElementNode<'a>)>, LayoutError> {
+) -> Result<Vec<CellRef<'a>>, LayoutError> {
     let mut cells = Vec::new();
     for (index, child) in row.children.iter().enumerate() {
         match child {
@@ -957,12 +1202,110 @@ fn cells_of<'a>(
                     | Display::TableFooterGroup => {
                         return Err(LayoutError::unsupported("display", "table-internal"));
                     }
-                    _ => cells.push((index, child)),
+                    _ => {
+                        let (colspan, rowspan) = cell_span(child.style);
+                        cells.push(CellRef {
+                            index,
+                            element: child,
+                            column: 0,
+                            colspan,
+                            rowspan,
+                        });
+                    }
                 }
             }
         }
     }
     Ok(cells)
+}
+
+/// Reads the `colspan`/`rowspan` hint pair from a cell's computed style.
+///
+/// WHATWG HTML §4.9.11: `colspan` defaults to `1` and clamps to `1..=1000`;
+/// `rowspan` defaults to `1`, clamps to `0..=65534`, and `0` means the rest of
+/// the row group. Invalid values fall back to the default instead of failing
+/// layout, matching the attribute's error handling.
+fn cell_span(style: &ComputedStyle) -> (usize, usize) {
+    let colspan = integer_hint(style, COLSPAN_PROPERTY).map_or(1, |value| {
+        usize::try_from(value.clamp(1, MAX_COLSPAN)).unwrap_or(1)
+    });
+    let rowspan = integer_hint(style, ROWSPAN_PROPERTY).map_or(1, |value| {
+        if value < 0 {
+            1
+        } else {
+            usize::try_from(value.clamp(0, MAX_ROWSPAN)).unwrap_or(1)
+        }
+    });
+    (colspan, rowspan)
+}
+
+/// Parses one `<integer>` custom property value.
+///
+/// Returns `None` for a missing value, a number token without the CSS
+/// `"integer"` type flag (CSS Syntax 3 §4.3.3), or any other token sequence.
+fn integer_hint(style: &ComputedStyle, property: &str) -> Option<i64> {
+    let tokens = style.custom(property)?;
+    let mut value = None;
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Number { int_value, .. }) => {
+                if value.is_some() {
+                    return None;
+                }
+                value = Some((*int_value)?);
+            }
+            _ => return None,
+        }
+    }
+    value
+}
+
+/// Assigns each cell its grid column and effective rowspan.
+///
+/// Cells fill the first free slot left to right; slots covered by an earlier
+/// rowspan are skipped (WHATWG HTML §4.9.11.1 table processing model). The
+/// grid is resolved once over the flattened row list so `rowspan: 0` can reach
+/// the end of the cell's row group.
+fn resolve_grid(rows: &mut [RowRef<'_>]) {
+    let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); rows.len()];
+    for row_index in 0..rows.len() {
+        let mut cursor = 0;
+        for cell_index in 0..rows[row_index].cells.len() {
+            while occupied[row_index].get(cursor).copied().unwrap_or(false) {
+                cursor += 1;
+            }
+            let colspan = rows[row_index].cells[cell_index].colspan;
+            let rowspan = rows[row_index].cells[cell_index].rowspan;
+            let span = resolve_rowspan(rows, row_index, rowspan);
+            rows[row_index].cells[cell_index].column = cursor;
+            rows[row_index].cells[cell_index].rowspan = span;
+            for slots in &mut occupied[row_index..row_index + span] {
+                if slots.len() < cursor + colspan {
+                    slots.resize(cursor + colspan, false);
+                }
+                for slot in &mut slots[cursor..cursor + colspan] {
+                    *slot = true;
+                }
+            }
+            cursor += colspan;
+        }
+    }
+}
+
+/// Expands `rowspan: 0` to the rest of the cell's row group and clamps the
+/// span to the rows that exist.
+fn resolve_rowspan(rows: &[RowRef<'_>], row_index: usize, rowspan: usize) -> usize {
+    let remaining = rows.len() - row_index;
+    if rowspan == 0 {
+        let group = rows[row_index].group;
+        let mut end = row_index;
+        while end + 1 < rows.len() && rows[end + 1].group == group {
+            end += 1;
+        }
+        return end - row_index + 1;
+    }
+    rowspan.min(remaining)
 }
 
 fn push_anon<'a>(
@@ -975,13 +1318,26 @@ fn push_anon<'a>(
     if cells.is_empty() {
         return;
     }
+    let cells = std::mem::take(cells)
+        .into_iter()
+        .map(|(index, element)| {
+            let (colspan, rowspan) = cell_span(element.style);
+            CellRef {
+                index,
+                element,
+                column: 0,
+                colspan,
+                rowspan,
+            }
+        })
+        .collect();
     rows.push(RowRef {
         index,
         group: place.group,
         anonymous: true,
         collapsed: place.collapse,
         inherited,
-        cells: std::mem::take(cells),
+        cells,
     });
 }
 
@@ -1125,4 +1481,56 @@ fn margin_one(used: &UsedStyle, vertical: bool, start: bool, basis: f64) -> f64 
         (true, false) => &used.margin.bottom,
     };
     used::margin_px(spec, used.font_size, used.root_font_size, basis).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COLSPAN_PROPERTY, ROWSPAN_PROPERTY, cell_span};
+    use ae_css::parse_component_values_str;
+    use ae_style::computed::ComputedStyle;
+
+    fn style(property: &str, value: &str) -> ComputedStyle {
+        let mut style = ComputedStyle::default();
+        style
+            .custom_properties
+            .insert(property.to_owned(), parse_component_values_str(value));
+        style
+    }
+
+    #[test]
+    fn span_defaults_to_one_when_absent() {
+        assert_eq!(cell_span(&ComputedStyle::default()), (1, 1));
+    }
+
+    #[test]
+    fn span_reads_integer_custom_properties() {
+        let mut style = ComputedStyle::default();
+        style.custom_properties.insert(
+            COLSPAN_PROPERTY.to_owned(),
+            parse_component_values_str(" 3 "),
+        );
+        style
+            .custom_properties
+            .insert(ROWSPAN_PROPERTY.to_owned(), parse_component_values_str("2"));
+        assert_eq!(cell_span(&style), (3, 2));
+    }
+
+    #[test]
+    fn colspan_clamps_and_rejects_invalid_values() {
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "0")).0, 1);
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "1500")).0, 1000);
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "-3")).0, 1);
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "2.5")).0, 1);
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "2 3")).0, 1);
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "wide")).0, 1);
+        assert_eq!(cell_span(&style(COLSPAN_PROPERTY, "calc(1 + 1)")).0, 1);
+    }
+
+    #[test]
+    fn rowspan_allows_zero_and_clamps() {
+        assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "0")).1, 0);
+        assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "70000")).1, 65_534);
+        assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "-1")).1, 1);
+        assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "1.5")).1, 1);
+    }
 }

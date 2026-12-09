@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Refused includes</title>
+<script src="/resources/testharness.js"></script>
+<script src="https://example.com/remote.js"></script>
+<script src="../../outside-corpus.js"></script>
+<script src="support/missing.js"></script>
+<div id="log"></div>
+<script>
+test(function () {
+  assert_equals(typeof window.__srcRuns, "undefined", "no refused include ran");
+  assert_true(true, "the inline block still runs");
+}, "refused includes are recorded and never abort the file");
+</script>

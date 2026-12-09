@@ -1,0 +1,306 @@
+//! Shadow trees inside the interpreter.
+//!
+//! Spec: WHATWG DOM §4.8 (`ShadowRoot`, attach a shadow root) and §4.4
+//! (`Node.getRootNode`). The host owns the tree: the VM converts the
+//! `ShadowRootInit` dictionary, validates the enum members, and brands the
+//! receiver, while [`DomHost::attach_shadow`] decides whether the element may
+//! host a root. A shadow root's `parentNode` is `null`, so
+//! [`DomHost::shadow_root_info`] is the only way the VM can cross from a shadow
+//! tree back to its host for `getRootNode({composed:true})`.
+//!
+//! Wrappers created here are ordinary [`KIND_DOM_NODE`] cells, so a `ShadowRoot`
+//! is a real node wrapper: `appendChild`, `childNodes`, `textContent`,
+//! `addEventListener`, and the `ParentNode` queries all work through the
+//! `DocumentFragment.prototype` chain. The wrapper is cached in the hidden
+//! handle cache under the same key [`super::dom::Interp::dom_wrap`] uses, so the
+//! root keeps one JavaScript identity. `ShadowRoot.prototype` differs from
+//! `DocumentFragment.prototype` only by its `host`, `mode`, `slotAssignment`,
+//! and `innerHTML` members.
+//!
+//! Slot distribution is not performed by this engine (see `ae-dom`'s module
+//! documentation), so `slotAssignment` records and reports the requested
+//! assignment mode; assigned nodes are a later lane.
+
+use ae_gc::Gc;
+
+use super::exec_run::fail_gc;
+use super::{Fail, Interp, PKey, Val};
+use crate::ShadowRootInfo;
+use crate::cell::{JsCell, KIND_DOM_NODE};
+use crate::native::{DOM_CACHE_ROOT, DOM_SHADOW_ROOT_PROTO_ROOT};
+
+const NODE_TYPE_ELEMENT: u16 = 1;
+
+impl<'gc> Interp<'gc> {
+    /// Wraps `handle` as a `ShadowRoot`, returning the cached wrapper when one
+    /// already exists.
+    ///
+    /// Spec: WHATWG DOM §4.8. The wrapper is a normal node wrapper whose
+    /// prototype is `ShadowRoot.prototype`, and it shares the node-wrapper cache
+    /// key so every path to the same root returns the same object.
+    fn dom_shadow_wrap(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache_cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("n{handle}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_SHADOW_ROOT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_NODE);
+            cell.proto = token.field(proto);
+            cell.text = handle.to_string();
+            cell
+        })?;
+        let value = Val::from_cell(cell);
+        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        Ok(value)
+    }
+
+    /// The handle stored in a node wrapper, without the brand check.
+    fn dom_shadow_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        text.parse::<u64>()
+            .map_err(|_| super::host("DOM wrapper holds a corrupt handle"))
+    }
+
+    /// The receiver's handle as an element, with the Web IDL brand check.
+    fn dom_shadow_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(handle)
+    }
+
+    /// The receiver as a shadow root: its handle and host-reported identity.
+    ///
+    /// Spec: WHATWG DOM §4.8. Every `ShadowRoot` member brands the receiver as a
+    /// node *and* as a shadow root, so a `DocumentFragment` or element receiver
+    /// is `Illegal invocation`.
+    fn dom_shadow_receiver(&mut self, this: Val<'gc>) -> Result<(u64, ShadowRootInfo), Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_NODE {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let handle = self.dom_shadow_cell_handle(cell)?;
+        match self.dom_host_call(|host| host.shadow_root_info(handle))? {
+            Some(info) => Ok((handle, info)),
+            None => Err(self.type_error("Illegal invocation")),
+        }
+    }
+
+    /// Converts a Web IDL dictionary argument: `null`/`undefined` is the empty
+    /// dictionary, a non-object is a `TypeError`.
+    fn dom_shadow_dictionary(&mut self, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if self.is_nullish(value) {
+            return Ok(None);
+        }
+        if self.is_object(value)? {
+            return Ok(Some(value));
+        }
+        Err(self.type_error("The ShadowRootInit argument is not an object"))
+    }
+
+    /// Reads one dictionary member, with `undefined` meaning "not present".
+    fn dom_shadow_member(
+        &mut self,
+        dictionary: Option<Val<'gc>>,
+        name: &str,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let Some(dictionary) = dictionary else {
+            return Ok(None);
+        };
+        let value = self.get_str(dictionary, name)?;
+        if self.is_undefined(value) {
+            return Ok(None);
+        }
+        Ok(Some(value))
+    }
+
+    /// Reads a Web IDL enumeration member: stringify, then require one of
+    /// `allowed`, otherwise `TypeError`.
+    fn dom_shadow_enum(
+        &mut self,
+        dictionary: Option<Val<'gc>>,
+        name: &str,
+        type_name: &str,
+        allowed: &[&str],
+    ) -> Result<Option<String>, Fail<'gc>> {
+        let Some(value) = self.dom_shadow_member(dictionary, name)? else {
+            return Ok(None);
+        };
+        let text = self.to_string(value)?;
+        if !allowed.contains(&text.as_str()) {
+            return Err(self.type_error(&format!(
+                "The provided value '{text}' is not a valid enum value of type {type_name}"
+            )));
+        }
+        Ok(Some(text))
+    }
+
+    /// `Element.attachShadow(init)`.
+    ///
+    /// Spec: WHATWG DOM §4.8. `mode` is required; `delegatesFocus` defaults to
+    /// `false`; `slotAssignment` defaults to `"named"`. The host rejects an
+    /// element that cannot host a shadow tree or already has a root with
+    /// `NotSupportedError`.
+    pub(crate) fn dom_attach_shadow(
+        &mut self,
+        this: Val<'gc>,
+        init: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_shadow_element(this)?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let dictionary = self.dom_shadow_dictionary(init)?;
+        let mode = self
+            .dom_shadow_enum(dictionary, "mode", "ShadowRootMode", &["open", "closed"])?
+            .ok_or_else(|| self.type_error("Required member mode is undefined"))?;
+        let delegates_focus = match self.dom_shadow_member(dictionary, "delegatesFocus")? {
+            Some(value) => self.to_boolean(value)?,
+            None => false,
+        };
+        let slot_assignment = self
+            .dom_shadow_enum(
+                dictionary,
+                "slotAssignment",
+                "SlotAssignmentMode",
+                &["named", "manual"],
+            )?
+            .unwrap_or_else(|| "named".to_owned());
+        let root = self.dom_host_call(|host| {
+            host.attach_shadow(element, &mode, delegates_focus, &slot_assignment)
+        })?;
+        self.dom_shadow_wrap(root)
+    }
+
+    /// `Element.shadowRoot`: the open root, or `null`.
+    ///
+    /// Spec: WHATWG DOM §4.8. A closed root stays hidden, so the host answers
+    /// `None` for it.
+    pub(crate) fn dom_shadow_root(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_shadow_element(this)?;
+        match self.dom_host_call(|host| host.shadow_root(element))? {
+            Some(root) => self.dom_shadow_wrap(root),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `Node.getRootNode(options)`.
+    ///
+    /// Spec: WHATWG DOM §4.4. Without `composed`, the walk stops at the root of
+    /// the node's own tree (a shadow root for a node inside a shadow tree).
+    /// With `composed: true` it continues through the shadow-including chain to
+    /// the document. The returned node keeps its normal wrapper identity.
+    pub(crate) fn dom_get_root_node(
+        &mut self,
+        this: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let mut node = self.dom_handle(this)?;
+        let dictionary = self.dom_shadow_dictionary(options)?;
+        let composed = match self.dom_shadow_member(dictionary, "composed")? {
+            Some(value) => self.to_boolean(value)?,
+            None => false,
+        };
+        loop {
+            if let Some(parent) = self.dom_host_call(|host| host.parent(node))? {
+                node = parent;
+                continue;
+            }
+            if !composed {
+                break;
+            }
+            let Some(info) = self.dom_host_call(|host| host.shadow_root_info(node))? else {
+                break;
+            };
+            node = info.host;
+        }
+        if self
+            .dom_host_call(|host| host.shadow_root_info(node))?
+            .is_some()
+        {
+            self.dom_shadow_wrap(node)
+        } else {
+            self.dom_wrap(node)
+        }
+    }
+
+    /// `ShadowRoot.host`.
+    pub(crate) fn dom_shadow_host(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, info) = self.dom_shadow_receiver(this)?;
+        self.dom_wrap(info.host)
+    }
+
+    /// `ShadowRoot.mode`.
+    pub(crate) fn dom_shadow_mode(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, info) = self.dom_shadow_receiver(this)?;
+        self.new_string(&info.mode)
+    }
+
+    /// `ShadowRoot.slotAssignment`.
+    pub(crate) fn dom_shadow_slot_assignment(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (_, info) = self.dom_shadow_receiver(this)?;
+        self.new_string(&info.slot_assignment)
+    }
+
+    /// `ShadowRoot.innerHTML` getter.
+    pub(crate) fn dom_shadow_inner_html(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (root, _) = self.dom_shadow_receiver(this)?;
+        let html = self.dom_host_call(|host| host.shadow_inner_html(root))?;
+        self.new_string(&html)
+    }
+
+    /// `ShadowRoot.innerHTML` setter.
+    pub(crate) fn dom_set_shadow_inner_html(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (root, _) = self.dom_shadow_receiver(this)?;
+        let html = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_shadow_inner_html(root, &html))?;
+        Ok(Val::undef())
+    }
+
+    /// `Element.slot` getter (WHATWG HTML §4.4): the `slot` content attribute,
+    /// or the empty string when absent.
+    pub(crate) fn dom_slot(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_shadow_element(this)?;
+        let slot = self
+            .dom_host_call(|host| host.get_attribute(element, "slot"))?
+            .unwrap_or_default();
+        self.new_string(&slot)
+    }
+
+    /// `Element.slot` setter: an empty string removes the attribute, as the
+    /// reflected-content-attribute rules require (WHATWG HTML §2.6.5).
+    pub(crate) fn dom_set_slot(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_shadow_element(this)?;
+        let slot = self.to_string(value)?;
+        if slot.is_empty() {
+            self.dom_host_call(|host| host.remove_attribute(element, "slot"))?;
+        } else {
+            self.dom_host_call(|host| host.set_attribute(element, "slot", &slot))?;
+        }
+        Ok(Val::undef())
+    }
+}

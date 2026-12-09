@@ -252,6 +252,21 @@ pub struct AttributeValue {
     pub value: String,
 }
 
+/// One shadow root's identity as the VM exposes it.
+///
+/// Spec: WHATWG DOM §4.8 (`ShadowRoot.host`, `ShadowRoot.mode`,
+/// `ShadowRoot.slotAssignment`). A host that has no shadow trees reports
+/// `None` from [`DomHost::shadow_root_info`], so the VM never invents a root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowRootInfo {
+    /// The host element the root is attached to.
+    pub host: u64,
+    /// `"open"` or `"closed"`.
+    pub mode: String,
+    /// `"named"` or `"manual"`.
+    pub slot_assignment: String,
+}
+
 /// Host owning the document behind the JavaScript `document` platform object.
 ///
 /// Spec: WHATWG DOM §4 (nodes), §4.4 (`Node`), §4.5 (`Document`), §4.6
@@ -669,6 +684,63 @@ pub trait DomHost {
             }
         }
         Ok(None)
+    }
+
+    /// `Element.attachShadow(init)`: attach a shadow root to `host` and return
+    /// its handle.
+    ///
+    /// Spec: WHATWG DOM §4.8, attach a shadow root. `mode` is already converted
+    /// to `"open"`/`"closed"` and `slot_assignment` to `"named"`/`"manual"`. The
+    /// host reports [`DomHostError::NotSupported`] for an element that cannot
+    /// host a root or already has one. The default reports every host as
+    /// unsupported, and the VM then throws `NotSupportedError`.
+    fn attach_shadow(
+        &mut self,
+        _host: u64,
+        _mode: &str,
+        _delegates_focus: bool,
+        _slot_assignment: &str,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "the element does not support shadow trees".to_owned(),
+        ))
+    }
+
+    /// `Element.shadowRoot`: the host's open shadow root, or `None`.
+    ///
+    /// Spec: WHATWG DOM §4.8. A closed root stays hidden, so the default is the
+    /// whole getter for a host without shadow trees.
+    fn shadow_root(&mut self, _host: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// A shadow root's host, mode, and slot assignment; `None` when `root` is
+    /// not a shadow root.
+    ///
+    /// Spec: WHATWG DOM §4.8. [`DomHost::parent`] reports `None` for a shadow
+    /// root, so this is how the VM crosses from a shadow tree to its host for
+    /// `Node.getRootNode({composed: true})` and `ShadowRoot.host`.
+    fn shadow_root_info(&mut self, _root: u64) -> Result<Option<ShadowRootInfo>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `ShadowRoot.innerHTML` getter: the root's children serialized as HTML.
+    ///
+    /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.3.
+    fn shadow_inner_html(&mut self, _root: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "the node is not a shadow root".to_owned(),
+        ))
+    }
+
+    /// `ShadowRoot.innerHTML` setter: replace the root's children with a parse
+    /// of `html`.
+    ///
+    /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.2.6.
+    fn set_shadow_inner_html(&mut self, _root: u64, _html: &str) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "the node is not a shadow root".to_owned(),
+        ))
     }
 }
 

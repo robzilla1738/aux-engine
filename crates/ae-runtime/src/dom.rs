@@ -9,11 +9,12 @@
 //! `ae-style`'s `Element` trait and matches with `ae-css` selector lists.
 
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
-use ae_dom::{Document, DomError};
-use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError};
+use ae_dom::{Document, DomError, ShadowOptions, ShadowRootMode, SlotAssignmentMode};
+use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError, ShadowRootInfo};
 
 mod selectors;
 
@@ -21,6 +22,13 @@ mod selectors;
 #[derive(Debug)]
 pub(crate) struct RuntimeDomHost {
     document: Rc<RefCell<Document>>,
+    /// Shadow-root handle to host handle, for the roots this host attached.
+    ///
+    /// Spec: WHATWG DOM §4.8. `ae-dom` reports `parentNode = null` for a shadow
+    /// root and does not expose the reverse `host` edge, so the bridge records
+    /// the pair when it attaches a root. A stale handle reports `None` because
+    /// the document rejects the generation, exactly like a stale node handle.
+    shadow_hosts: HashMap<u64, u64>,
 }
 
 /// The embedder-visible half of an installed document.
@@ -47,6 +55,7 @@ impl RuntimeDomHost {
         Ok((
             Self {
                 document: Rc::clone(&document),
+                shadow_hosts: HashMap::new(),
             },
             document,
         ))
@@ -517,6 +526,123 @@ impl DomHost for RuntimeDomHost {
         self.read(|document| document.next_sibling(unpack(handle)))
             .map(|found| found.map(pack))
     }
+
+    fn attach_shadow(
+        &mut self,
+        host: u64,
+        mode: &str,
+        delegates_focus: bool,
+        slot_assignment: &str,
+    ) -> Result<u64, DomHostError> {
+        // Spec: WHATWG DOM §4.8. The VM has already rejected an unknown enum
+        // value with a `TypeError`, so these conversions only re-check the
+        // contract between the two halves.
+        let mode = match mode {
+            "open" => ShadowRootMode::Open,
+            "closed" => ShadowRootMode::Closed,
+            other => {
+                return Err(DomHostError::TypeMismatch(format!(
+                    "unknown shadow root mode '{other}'"
+                )));
+            }
+        };
+        let slot_assignment = match slot_assignment {
+            "named" => SlotAssignmentMode::Named,
+            "manual" => SlotAssignmentMode::Manual,
+            other => {
+                return Err(DomHostError::TypeMismatch(format!(
+                    "unknown slot assignment mode '{other}'"
+                )));
+            }
+        };
+        let options = ShadowOptions {
+            mode,
+            delegates_focus,
+            slot_assignment,
+            clonable: false,
+            serializable: false,
+        };
+        let root = self.with(|document| document.attach_shadow(unpack(host), options))?;
+        self.shadow_hosts.insert(pack(root), host);
+        Ok(pack(root))
+    }
+
+    fn shadow_root(&mut self, host: u64) -> Result<Option<u64>, DomHostError> {
+        self.read(|document| document.shadow_root(unpack(host)))
+            .map(|found| found.map(pack))
+    }
+
+    fn shadow_root_info(&mut self, root: u64) -> Result<Option<ShadowRootInfo>, DomHostError> {
+        let Some(host) = self.shadow_hosts.get(&root).copied() else {
+            return Ok(None);
+        };
+        self.read_host(|document| {
+            // A stale handle fails the generation check, and a root whose host
+            // slot was reused is no longer a shadow root.
+            let options = match document.shadow_options(unpack(root)) {
+                Ok(options) => options,
+                Err(DomError::TypeMismatch | DomError::InvalidNode) => return Ok(None),
+                Err(error) => return Err(dom_host_error(error)),
+            };
+            Ok(Some(ShadowRootInfo {
+                host,
+                mode: shadow_mode_name(options.mode).to_owned(),
+                slot_assignment: slot_assignment_name(options.slot_assignment).to_owned(),
+            }))
+        })
+    }
+
+    fn shadow_inner_html(&mut self, root: u64) -> Result<String, DomHostError> {
+        if !self.shadow_hosts.contains_key(&root) {
+            return Err(DomHostError::NotSupported(
+                "the node is not a shadow root".to_owned(),
+            ));
+        }
+        // `ae-dom`'s `inner_html` is an element service; the shadow root's
+        // children serialize exactly like a fragment's, which `outer_html`
+        // implements (WHATWG HTML §13.3).
+        self.read(|document| document.outer_html(unpack(root)))
+    }
+
+    fn set_shadow_inner_html(&mut self, root: u64, html: &str) -> Result<(), DomHostError> {
+        let Some(host) = self.shadow_hosts.get(&root).copied() else {
+            return Err(DomHostError::NotSupported(
+                "the node is not a shadow root".to_owned(),
+            ));
+        };
+        self.with(|document| {
+            let root = unpack(root);
+            // Spec: WHATWG HTML §13.2.6, fragment parsing. The shadow root is
+            // not an element, so parse into a context element named after the
+            // host and move the parsed children into the root.
+            let context_name = document.element_local_name(unpack(host))?.to_owned();
+            let context = document.create_element(&context_name)?;
+            document.set_inner_html(context, html)?;
+            while let Some(child) = document.first_child(root)? {
+                document.remove_child(root, child)?;
+            }
+            while let Some(child) = document.first_child(context)? {
+                document.append_child(root, child)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The VM-facing `ShadowRootMode` string.
+fn shadow_mode_name(mode: ShadowRootMode) -> &'static str {
+    match mode {
+        ShadowRootMode::Open => "open",
+        ShadowRootMode::Closed => "closed",
+    }
+}
+
+/// The VM-facing `SlotAssignmentMode` string.
+fn slot_assignment_name(mode: SlotAssignmentMode) -> &'static str {
+    match mode {
+        SlotAssignmentMode::Named => "named",
+        SlotAssignmentMode::Manual => "manual",
+    }
 }
 
 /// A borrowed runtime document for embedder assertions.
@@ -525,4 +651,270 @@ impl DomHost for RuntimeDomHost {
 /// borrow.
 pub(crate) fn borrow(document: &DocumentRef) -> Ref<'_, Document> {
     document.borrow()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::WindowProxy;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn window() -> TestResult<WindowProxy> {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        Ok(window)
+    }
+
+    /// Spec: WHATWG DOM §4.8, attach a shadow root and the `ShadowRoot` members.
+    #[test]
+    fn attach_shadow_builds_a_real_shadow_root() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             host.setAttribute('id', 'host');
+             document.body.appendChild(host);
+             var root = host.attachShadow({ mode: 'open' });",
+        )?;
+        for (source, expected) in [
+            ("root.nodeType", "11"),
+            ("root.parentNode", "null"),
+            ("root.host === host", "true"),
+            ("root.mode", "open"),
+            ("root.slotAssignment", "named"),
+            ("host.shadowRoot === root", "true"),
+            (
+                "Object.getPrototypeOf(root) === ShadowRoot.prototype",
+                "true",
+            ),
+            ("root instanceof DocumentFragment", "true"),
+            (
+                "Object.getPrototypeOf(ShadowRoot.prototype) === DocumentFragment.prototype",
+                "true",
+            ),
+            ("typeof ShadowRoot", "function"),
+            ("root.getRootNode() === root", "true"),
+            ("root.getRootNode({ composed: true }) === document", "true"),
+            ("host.getRootNode() === document", "true"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+
+        // The embedder sees the same root through the shared document.
+        let document = window.document().ok_or("no document")?;
+        let host = document
+            .get_element_by_id("host")?
+            .ok_or("host is not in the document")?;
+        let root = document.shadow_root(host)?.ok_or("no open shadow root")?;
+        assert_eq!(document.node_type(root)?, 11);
+        assert_eq!(document.parent(root)?, None);
+        let options = document.shadow_options(root)?;
+        assert_eq!(options.mode, ae_dom::ShadowRootMode::Open);
+        assert!(!options.delegates_focus);
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8, closed roots. `attachShadow` returns the root, but
+    /// `Element.shadowRoot` keeps it hidden.
+    #[test]
+    fn closed_shadow_root_stays_hidden() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var closedHost = document.createElement('div');
+             var closedRoot = closedHost.attachShadow({ mode: 'closed' });
+             var other = document.createElement('span');
+             var sphere = other.attachShadow({ mode: 'open', delegatesFocus: true, slotAssignment: 'manual' });",
+        )?;
+        for (source, expected) in [
+            ("closedRoot.mode", "closed"),
+            ("closedHost.shadowRoot", "null"),
+            ("closedRoot.host === closedHost", "true"),
+            ("sphere.mode", "open"),
+            ("sphere.slotAssignment", "manual"),
+            ("other.shadowRoot === sphere", "true"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8, attach a shadow root: the host must be a valid
+    /// shadow host and may only have one root.
+    #[test]
+    fn attach_shadow_rejects_invalid_hosts_and_double_attach() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var plain = document.createElement('b');
+             var plainError = null;
+             try { plain.attachShadow({ mode: 'open' }); } catch (e) { plainError = e; }
+             var host = document.createElement('div');
+             host.attachShadow({ mode: 'open' });
+             var againError = null;
+             try { host.attachShadow({ mode: 'open' }); } catch (e) { againError = e; }",
+        )?;
+        for (source, expected) in [
+            ("plainError.name", "NotSupportedError"),
+            ("typeof plainError.message", "string"),
+            ("againError.name", "NotSupportedError"),
+            // A `b` element can never host a tree, so the failure is host-side.
+            ("plain.shadowRoot", "null"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG Web IDL §3.2.4 and §3.2.16, the `ShadowRootInit` dictionary.
+    #[test]
+    fn attach_shadow_validates_the_init_dictionary() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var element = document.createElement('div');
+             function name(fn) { try { fn(); return 'no throw'; } catch (e) { return e.name; } }
+             var missing = name(function () { element.attachShadow(); });
+             var empty = name(function () { element.attachShadow({}); });
+             var wrong = name(function () { element.attachShadow({ mode: 'OPEN' }); });
+             var badSlot = name(function () { element.attachShadow({ mode: 'open', slotAssignment: 'auto' }); });
+             var notObject = name(function () { element.attachShadow('open'); });",
+        )?;
+        for (source, expected) in [
+            ("missing", "TypeError"),
+            ("empty", "TypeError"),
+            ("wrong", "TypeError"),
+            ("badSlot", "TypeError"),
+            ("notObject", "TypeError"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.3, `ShadowRoot.innerHTML`.
+    #[test]
+    fn shadow_root_inner_html_reads_and_writes_the_root_only() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             document.body.appendChild(host);
+             var root = host.attachShadow({ mode: 'open' });
+             root.innerHTML = '<span class=\"inside\">hi</span><!--note-->';
+             var span = root.querySelector('.inside');
+             var text = span.textContent;",
+        )?;
+        for (source, expected) in [
+            ("root.childNodes.length", "2"),
+            ("root.firstChild.nodeName", "SPAN"),
+            ("text", "hi"),
+            (
+                "root.innerHTML",
+                "<span class=\"inside\">hi</span><!--note-->",
+            ),
+            // The light tree is untouched.
+            ("host.innerHTML", ""),
+            ("host.childNodes.length", "0"),
+            // Scoped queries stay inside the shadow tree.
+            ("document.querySelector('.inside')", "null"),
+            ("root.querySelectorAll('span').length", "1"),
+            // Replacing the markup drops the previous children.
+            (
+                "root.innerHTML = '<b>second</b>'; root.querySelector('b').textContent",
+                "second",
+            ),
+            ("root.innerHTML", "<b>second</b>"),
+            ("root.textContent", "second"),
+            ("span.parentNode", "null"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8 and §4.4: children live in the shadow tree, and
+    /// `getRootNode` reports the shadow root or, composed, the document.
+    #[test]
+    fn shadow_children_have_the_root_as_their_root_node() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             host.setAttribute('id', 'host');
+             document.body.appendChild(host);
+             var root = host.attachShadow({ mode: 'open' });
+             var child = document.createElement('p');
+             child.textContent = 'inside';
+             root.appendChild(child);",
+        )?;
+        for (source, expected) in [
+            ("child.parentNode === root", "true"),
+            ("child.getRootNode() === root", "true"),
+            ("child.getRootNode({ composed: true }) === document", "true"),
+            ("root.getRootNode() === root", "true"),
+            ("root.getRootNode({ composed: true }) === document", "true"),
+            ("document.getElementById('host') === host", "true"),
+            ("document.querySelector('p')", "null"),
+            ("root.querySelector('p') === child", "true"),
+            ("root.getElementById('host')", "null"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §4.4, `Element.slot`. The light child's `slot`
+    /// attribute names the shadow `slot` it is distributed into, so the IDL
+    /// attribute reflects the content attribute in both directions.
+    #[test]
+    fn element_slot_reflects_the_content_attribute() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             var child = document.createElement('span');
+             host.appendChild(child);
+             child.slot = 'title';",
+        )?;
+        for (source, expected) in [
+            ("child.getAttribute('slot')", "title"),
+            ("child.slot", "title"),
+            ("host.slot", ""),
+            ("child.slot = ''; child.hasAttribute('slot')", "false"),
+            ("child.slot", ""),
+            (
+                "child.slot = 'body'; child.outerHTML",
+                "<span slot=\"body\"></span>",
+            ),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG Web IDL §3.7.3, interface brand checks. A `ShadowRoot`
+    /// member on any other node is `Illegal invocation`, and the interface
+    /// object has no constructor.
+    #[test]
+    fn shadow_root_members_brand_their_receiver() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var fragment = document.createDocumentFragment();
+             var descriptor = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host');
+             function name(fn) { try { fn(); return 'no throw'; } catch (e) { return e.name; } }
+             var onFragment = name(function () { descriptor.get.call(fragment); });
+             var constructed = name(function () { new ShadowRoot(); });
+             var childNodes = name(function () { descriptor.get.call(document.createElement('div')); });",
+        )?;
+        for (source, expected) in [
+            ("onFragment", "TypeError"),
+            ("childNodes", "TypeError"),
+            ("constructed", "TypeError"),
+            (
+                "Object.getOwnPropertyDescriptor(ShadowRoot, 'prototype').writable",
+                "false",
+            ),
+            (
+                "Object.getPrototypeOf(ShadowRoot) === DocumentFragment",
+                "true",
+            ),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
 }

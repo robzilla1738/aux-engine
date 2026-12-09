@@ -590,6 +590,26 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `Element.attachShadow(init)`, WHATWG DOM §4.8.
+pub(crate) const N_DOM_ATTACH_SHADOW: u32 = 1033;
+/// `Element.shadowRoot`.
+pub(crate) const N_DOM_SHADOW_ROOT: u32 = 1034;
+/// `Node.getRootNode(options)`.
+pub(crate) const N_DOM_GET_ROOT_NODE: u32 = 1035;
+/// `ShadowRoot.host`.
+pub(crate) const N_DOM_SHADOW_HOST: u32 = 1036;
+/// `ShadowRoot.mode`.
+pub(crate) const N_DOM_SHADOW_MODE: u32 = 1037;
+/// `ShadowRoot.slotAssignment`.
+pub(crate) const N_DOM_SHADOW_SLOT_ASSIGNMENT: u32 = 1038;
+/// `ShadowRoot.innerHTML` getter.
+pub(crate) const N_DOM_SHADOW_INNER_HTML: u32 = 1039;
+/// `ShadowRoot.innerHTML` setter.
+pub(crate) const N_DOM_SHADOW_INNER_HTML_SET: u32 = 1040;
+/// `Element.slot` getter, reflecting the `slot` content attribute.
+pub(crate) const N_DOM_SLOT: u32 = 1041;
+/// `Element.slot` setter.
+pub(crate) const N_DOM_SLOT_SET: u32 = 1042;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -727,6 +747,8 @@ pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 pub(crate) const DOM_DOCUMENT_PROTO_ROOT: &str = "web.dom.document.proto";
 /// Hidden root of `DocumentFragment.prototype`-shaped wrappers.
 pub(crate) const DOM_FRAGMENT_PROTO_ROOT: &str = "web.dom.fragment.proto";
+/// Hidden root of `ShadowRoot.prototype`-shaped wrappers (WHATWG DOM §4.8).
+pub(crate) const DOM_SHADOW_ROOT_PROTO_ROOT: &str = "web.dom.shadowRoot.proto";
 /// Hidden root of `Comment.prototype`-shaped wrappers.
 pub(crate) const DOM_COMMENT_PROTO_ROOT: &str = "web.dom.comment.proto";
 /// Hidden root of `DocumentType.prototype`-shaped wrappers.
@@ -4699,6 +4721,16 @@ pub(crate) fn call<'gc>(
         N_DOM_REMOVE_ATTRIBUTE => vm.dom_remove_attribute(this, arg(0)),
         N_DOM_GET_ATTRIBUTE_NAMES => vm.dom_get_attribute_names(this),
         N_DOM_TOGGLE_ATTRIBUTE => vm.dom_toggle_attribute(this, arg(0), arg(1)),
+        N_DOM_ATTACH_SHADOW => vm.dom_attach_shadow(this, arg(0), args.len()),
+        N_DOM_SHADOW_ROOT => vm.dom_shadow_root(this),
+        N_DOM_GET_ROOT_NODE => vm.dom_get_root_node(this, arg(0)),
+        N_DOM_SHADOW_HOST => vm.dom_shadow_host(this),
+        N_DOM_SHADOW_MODE => vm.dom_shadow_mode(this),
+        N_DOM_SHADOW_SLOT_ASSIGNMENT => vm.dom_shadow_slot_assignment(this),
+        N_DOM_SHADOW_INNER_HTML => vm.dom_shadow_inner_html(this),
+        N_DOM_SHADOW_INNER_HTML_SET => vm.dom_set_shadow_inner_html(this, arg(0)),
+        N_DOM_SLOT => vm.dom_slot(this),
+        N_DOM_SLOT_SET => vm.dom_set_slot(this, arg(0)),
         N_DOM_NODE_VALUE => vm.dom_node_value(this),
         N_DOM_NODE_VALUE_SET => vm.dom_set_node_value(this, arg(0)),
         N_DOM_TITLE => vm.dom_title(this),
@@ -11554,6 +11586,7 @@ pub(crate) struct InstalledDom {
     pub text_proto: Root<JsCell>,
     pub document_proto: Root<JsCell>,
     pub fragment_proto: Root<JsCell>,
+    pub shadow_root_proto: Root<JsCell>,
     pub comment_proto: Root<JsCell>,
     pub doctype_proto: Root<JsCell>,
     pub token_list_proto: Root<JsCell>,
@@ -11691,6 +11724,13 @@ pub(crate) fn install_dom(
             Method {
                 name: "cloneNode",
                 id: N_DOM_CLONE_NODE,
+                length: 0,
+            },
+            // WHATWG DOM §4.4: `getRootNode(options)` walks to the tree root and,
+            // with `composed`, crosses shadow boundaries through the root's host.
+            Method {
+                name: "getRootNode",
+                id: N_DOM_GET_ROOT_NODE,
                 length: 0,
             },
             Method {
@@ -11931,6 +11971,14 @@ pub(crate) fn install_dom(
                 id: N_DOM_CLOSEST,
                 length: 1,
             },
+            // WHATWG DOM §4.8: `attachShadow(init)` and `shadowRoot`. The host
+            // decides whether the element may host a tree; `shadowRoot` answers
+            // `null` for a closed root.
+            Method {
+                name: "attachShadow",
+                id: N_DOM_ATTACH_SHADOW,
+                length: 1,
+            },
             // Engine extension: WHATWG DOM §4.5 scope-limits `getElementById` to
             // `NonElementParentNode`, but element-scoped lookup through the bridge is
             // requested by the selectors lane and behaves like a descendant-only search.
@@ -12002,12 +12050,24 @@ pub(crate) fn install_dom(
     let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
     let id_setter = make_fn(scope, "set id", 1, N_DOM_ID_SET, function_proto, false)?;
     def_accessor_pair(scope, element_proto, "id", Some(id_getter), Some(id_setter))?;
+    // WHATWG HTML §4.4: `Element.slot` reflects the `slot` content attribute,
+    // which is the name a light child is distributed under (WHATWG DOM §4.8).
+    let slot_getter = make_fn(scope, "get slot", 0, N_DOM_SLOT, function_proto, false)?;
+    let slot_setter = make_fn(scope, "set slot", 1, N_DOM_SLOT_SET, function_proto, false)?;
+    def_accessor_pair(
+        scope,
+        element_proto,
+        "slot",
+        Some(slot_getter),
+        Some(slot_setter),
+    )?;
     // WHATWG DOM §4.6 element reflection. `outerHTML` is getter-only here: the
     // setter needs a parse-into-parent host service this lane does not have.
     for (key, id) in [
         ("tagName", N_DOM_TAG_NAME),
         ("outerHTML", N_DOM_OUTER_HTML),
         ("attributes", N_DOM_ATTRIBUTES),
+        ("shadowRoot", N_DOM_SHADOW_ROOT),
     ] {
         def_accessor(scope, element_proto, key, id, function_proto)?;
     }
@@ -12202,6 +12262,76 @@ pub(crate) fn install_dom(
                 length: 1,
             },
         ],
+    )?;
+
+    // `ShadowRoot` (WHATWG DOM §4.8) is a `DocumentFragment` whose `parentNode`
+    // is null and whose host is the element it was attached to. Every wrapper
+    // for a shadow root carries the `DocumentFragment` node members plus the
+    // root's own `host`/`mode`/`slotAssignment`/`innerHTML` members, so the
+    // prototype chains through `DocumentFragment.prototype`. Only the host
+    // creates an instance, so the interface object throws "Illegal constructor".
+    let shadow_root_proto = ordinary(scope)?;
+    set_proto(scope, shadow_root_proto, fragment_proto)?;
+    let shadow_root_ctor = def_interface(
+        scope,
+        "ShadowRoot",
+        shadow_root_proto,
+        function_proto,
+        Some(fragment_ctor),
+    )?;
+    install(
+        scope,
+        shadow_root_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "querySelector",
+                id: N_DOM_QUERY_SELECTOR,
+                length: 1,
+            },
+            Method {
+                name: "querySelectorAll",
+                id: N_DOM_QUERY_SELECTOR_ALL,
+                length: 1,
+            },
+            Method {
+                name: "getElementById",
+                id: N_DOM_GET_BY_ID_IN,
+                length: 1,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("host", N_DOM_SHADOW_HOST),
+        ("mode", N_DOM_SHADOW_MODE),
+        ("slotAssignment", N_DOM_SHADOW_SLOT_ASSIGNMENT),
+    ] {
+        def_accessor(scope, shadow_root_proto, key, id, function_proto)?;
+    }
+    let shadow_inner_html_get = make_fn(
+        scope,
+        "get innerHTML",
+        0,
+        N_DOM_SHADOW_INNER_HTML,
+        function_proto,
+        false,
+    )?;
+    let shadow_inner_html_set = make_fn(
+        scope,
+        "set innerHTML",
+        1,
+        N_DOM_SHADOW_INNER_HTML_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        shadow_root_proto,
+        "innerHTML",
+        Some(shadow_inner_html_get),
+        Some(shadow_inner_html_set),
     )?;
 
     // `CharacterData` (WHATWG DOM §4.10) is abstract and owns `data`, `length`,
@@ -12829,6 +12959,7 @@ pub(crate) fn install_dom(
         ("Comment", comment_ctor),
         ("Document", document_ctor),
         ("DocumentFragment", fragment_ctor),
+        ("ShadowRoot", shadow_root_ctor),
         ("DocumentType", doctype_ctor),
         ("DOMTokenList", token_list_ctor),
         ("DOMImplementation", implementation_ctor),
@@ -12850,6 +12981,7 @@ pub(crate) fn install_dom(
         text_proto: scope.root(text_proto)?,
         document_proto: scope.root(document_proto)?,
         fragment_proto: scope.root(fragment_proto)?,
+        shadow_root_proto: scope.root(shadow_root_proto)?,
         comment_proto: scope.root(comment_proto)?,
         doctype_proto: scope.root(doctype_proto)?,
         token_list_proto: scope.root(token_list_proto)?,

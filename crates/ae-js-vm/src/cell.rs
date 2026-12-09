@@ -313,6 +313,10 @@ pub(crate) struct Binding {
     pub mutable: bool,
     /// False while a `let` or `const` is in the temporal dead zone.
     pub initialized: bool,
+    /// Delete of an unqualified reference removes the binding. True only for
+    /// eval-instantiated declarations, which are created deletable
+    /// (ECMA-262 §19.2.1.1 CreateMutableBinding with D = true).
+    pub deletable: bool,
     /// Value.
     pub slot: Slot,
     /// Target environment of a [`BIND_IMPORT`] binding. Null for local bindings.
@@ -591,7 +595,7 @@ unsafe impl Trace for JsCell {
 impl SnapshotCodec for JsCell {
     fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AEJSCEL3");
+        out.extend_from_slice(b"AEJSCEL4");
         out.push(self.kind);
         out.push(u8::from(self.extensible));
         out.push(u8::from(self.strict));
@@ -640,6 +644,7 @@ impl SnapshotCodec for JsCell {
             out.push(binding.kind);
             out.push(u8::from(binding.mutable));
             out.push(u8::from(binding.initialized));
+            out.push(u8::from(binding.deletable));
             push_u64(&mut out, binding.slot.imm);
             push_u32(&mut out, binding.slot.edge.raw().raw());
             push_u32(&mut out, binding.alias_env.raw().raw());
@@ -717,6 +722,7 @@ impl SnapshotCodec for JsCell {
             b"AEJSCEL1" => 1,
             b"AEJSCEL2" => 2,
             b"AEJSCEL3" => 3,
+            b"AEJSCEL4" => 4,
             _ => return Err(SnapshotError::CodecError("bad JsCell magic".to_owned())),
         };
         let mut cell = Self::blank(cur.u8()?);
@@ -786,6 +792,7 @@ impl SnapshotCodec for JsCell {
             let kind = cur.u8()?;
             let mutable = cur.u8()? == 1;
             let initialized = cur.u8()? == 1;
+            let deletable = version >= 4 && cur.u8()? == 1;
             let imm = cur.u64()?;
             let edge = cur.u32()?;
             let (alias_env, alias_index) = if version >= 3 {
@@ -798,6 +805,7 @@ impl SnapshotCodec for JsCell {
                 kind,
                 mutable,
                 initialized,
+                deletable,
                 slot: Slot {
                     imm,
                     edge: edges.field(CompressedPtr::from_raw(edge)),

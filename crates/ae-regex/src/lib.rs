@@ -810,3 +810,31 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod astral_search_probe {
+    use super::{RegExp, RegexError};
+
+    #[test]
+    fn unicode_search_never_starts_inside_a_surrogate_pair() -> Result<(), RegexError> {
+        // A negated astral class cannot match the low surrogate half of the
+        // very code point it excludes: a `u` scan only starts at code point
+        // boundaries (ECMA-262 §22.2.2.2).
+        assert_eq!(matched(r"^[^🧡]", "u", "🧡")?, None);
+        assert_eq!(matched(r"[^🧡]$", "u", "🧡")?, None);
+        assert_eq!(matched(r"^[^👍]$", "u", "👍")?, None);
+        assert_eq!(matched(r"^[^🧡]", "u", "x")?.as_deref(), Some("x"));
+        Ok(())
+    }
+
+    fn matched(pattern: &str, flags: &str, text: &str) -> Result<Option<String>, RegexError> {
+        let re = RegExp::compile(pattern, flags)?;
+        Ok(re.exec(text, 0)?.and_then(|found| {
+            found
+                .groups
+                .first()
+                .and_then(|group| group.as_ref())
+                .map(|units| String::from_utf16_lossy(units))
+        }))
+    }
+}

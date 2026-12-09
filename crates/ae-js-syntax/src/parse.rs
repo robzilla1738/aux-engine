@@ -629,6 +629,37 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_import(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        let stmt = self.parse_import_inner(depth)?;
+        // ECMA-262 §16.2.1.1: it is a Syntax Error if the BoundNames of an
+        // ImportDeclaration contains duplicate entries. Checked here so the
+        // failure is a parse-phase SyntaxError, before module resolution.
+        if let Stmt::Module(ModuleItem::Import {
+            default_bind,
+            names,
+            namespace,
+            ..
+        }) = &stmt
+        {
+            let mut bound: Vec<&String> = Vec::new();
+            if let Some(name) = default_bind {
+                bound.push(name);
+            }
+            if let Some(name) = namespace {
+                bound.push(name);
+            }
+            for (_, local) in names {
+                bound.push(local);
+            }
+            for (index, name) in bound.iter().enumerate() {
+                if bound[..index].iter().any(|seen| seen == name) {
+                    return Err(self.err(format!("duplicate import binding '{name}'")));
+                }
+            }
+        }
+        Ok(stmt)
+    }
+
+    fn parse_import_inner(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.module_top_decl("import")?;
         self.advance()?;
         if self.cur.kind == Tok::LParen {

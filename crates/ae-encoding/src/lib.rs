@@ -3,18 +3,21 @@
 //! Tier 0 WHATWG Encoding implementation for Aux Engine.
 //!
 //! The crate provides exact label resolution, BOM handling, HTML's 1024-byte
-//! `<meta charset>` prescan, panic-free streaming decoder state machines, and the
-//! UTF-8 `TextEncoder` API. All byte-to-scalar conversion is delegated to the
-//! approved, audited pure-Rust `encoding_rs` leaf crate while preserving Aux
-//! Engine's infallible-on-untrusted-input error discipline.
+//! `<meta charset>` prescan, the parser-level encoding-change algorithm for
+//! declarations the prescan cannot reach, panic-free streaming decoder state
+//! machines, and the UTF-8 `TextEncoder` API. All byte-to-scalar conversion is
+//! delegated to the approved, audited pure-Rust `encoding_rs` leaf crate while
+//! preserving Aux Engine's infallible-on-untrusted-input error discipline.
 //!
 //! Spec: WHATWG Encoding (<https://encoding.spec.whatwg.org/>) and WHATWG HTML
 //! §13.2.3.2 (<https://html.spec.whatwg.org/multipage/parsing.html#determining-the-character-encoding>).
 
+pub mod change;
 pub mod labels;
 pub mod sniff;
 pub mod stream;
 
+pub use change::{EncodingChange, EncodingChangeKind, change_encoding_while_parsing};
 pub use encoding_rs;
 pub use encoding_rs::Encoding;
 pub use labels::{

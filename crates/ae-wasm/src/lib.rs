@@ -149,6 +149,9 @@
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.
 //! Memory64 (`0x04` and `0x05` limits flags), array values, GC opcodes, and
 //! machine code are outside this slice.
+//! Shared memory types and the atomic instruction encoding are exposed through
+//! [`SharedMemoryType`] and [`AtomicInstruction`], with the atomic value
+//! semantics in [`AtomicMemory`]. Spec: WebAssembly threads proposal.
 //! This crate does not run the WebAssembly specification suite or WPT.
 
 mod binary;
@@ -157,6 +160,7 @@ mod exec;
 mod gc;
 mod module;
 mod op;
+mod threads;
 mod types;
 mod validate;
 
@@ -166,6 +170,7 @@ pub use exec::{
 };
 pub use gc::{Engine, StructInit, StructRef};
 pub use module::{Export, ExportKind, Import, ImportKind, Module};
+pub use threads::{AtomicAccess, AtomicInstruction, AtomicMemory, RmwOp, SharedMemoryType};
 pub use types::{AbstractHeap, FuncType, GlobalType, HeapType, MemType, RefType, ValType};
 
 #[cfg(test)]

@@ -83,6 +83,8 @@ pub mod realtime;
 pub mod reputation;
 pub mod security;
 #[cfg(test)]
+mod test_http_server;
+#[cfg(test)]
 mod test_tls_fixture;
 pub mod tls;
 #[cfg(test)]

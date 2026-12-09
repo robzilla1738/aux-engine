@@ -1,6 +1,7 @@
 //! Blocking HTTP client integration: partitioned connection pool, protocol
 //! selection (HTTP/1.1 and clean-room HTTP/2), TLS termination, HSTS upgrades,
-//! cookie/cache integration, reputation hook, and redirect handling.
+//! cookie/cache integration, reputation hook, redirect handling, and per-stage
+//! wall-clock budgets ([`Timeouts`]) so no fetch can block indefinitely.
 //!
 //! This is the embedder-facing network API for Tier 0. It deliberately uses
 //! blocking I/O because the workspace has no async runtime yet; the connection
@@ -9,14 +10,15 @@
 //! connection here (correct, if not parallel); the pool reuses connections
 //! across requests per SPEC §6 keying.
 //!
-//! Spec: RFC 9110/9112/9113, SPEC.md §6 (partitioned networking).
+//! Spec: RFC 9110/9112/9113, Fetch §4.1 (request termination), SPEC.md §6
+//! (partitioned networking).
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ae_url::Url;
 use rustls::{ClientConnection, StreamOwned};
@@ -49,6 +51,8 @@ pub enum ClientError {
     BlockedByReputation,
     /// Too many redirects.
     RedirectLimit,
+    /// A [`Timeouts`] budget expired.
+    Timeout(TimeoutStage),
     /// TLS-specific failure.
     Tls(crate::tls::AuxTlsError),
 }
@@ -62,11 +66,96 @@ impl fmt::Display for ClientError {
             Self::Http2(e) => write!(f, "HTTP/2 error: {e}"),
             Self::BlockedByReputation => f.write_str("blocked by URL reputation verdict"),
             Self::RedirectLimit => f.write_str("redirect limit exceeded"),
+            Self::Timeout(stage) => write!(f, "network timeout during {stage}"),
             Self::Tls(e) => write!(f, "TLS error: {e}"),
         }
     }
 }
 impl std::error::Error for ClientError {}
+
+/// Which [`Timeouts`] budget expired.
+///
+/// Spec: Fetch §4.1 and §7.2 (`consume body` abort steps) — a fetch is
+/// terminated when its connect, read, write, or overall budget expires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutStage {
+    /// TCP connect or TLS handshake did not complete in time.
+    Connect,
+    /// The peer stopped sending before the message completed.
+    Read,
+    /// The peer stopped accepting request bytes.
+    Write,
+    /// The whole fetch (including redirects) exceeded its budget.
+    Total,
+}
+
+impl fmt::Display for TimeoutStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connect",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Total => "total budget",
+        })
+    }
+}
+
+/// Wall-clock budgets applied to every fetch.
+///
+/// A fetch is a sequence of blocking operations, so each stage needs its own
+/// bound. `total` bounds the whole sequence, including every redirect hop: it
+/// is re-checked before each hop, before each connect, and on every response
+/// read, so a trickling body cannot outlive it. The one documented overshoot is
+/// a single request-body write, which is bounded per syscall by `write`.
+///
+/// Spec: Fetch §4.1 (request termination) and RFC 9110 §9.1 (idempotent
+/// retry safety — an expired deadline must never be retried implicitly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// TCP connect plus TLS handshake budget.
+    pub connect: Duration,
+    /// Per-read budget while waiting for response bytes.
+    pub read: Duration,
+    /// Per-write budget while sending request bytes.
+    pub write: Duration,
+    /// Whole-fetch budget across redirects; `None` disables the total bound.
+    pub total: Option<Duration>,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(30),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(30),
+            total: Some(Duration::from_secs(120)),
+        }
+    }
+}
+
+impl Timeouts {
+    /// Budgets that never expire: blocks until the peer or OS gives up.
+    ///
+    /// This is intended for embedder-controlled loopback transports and for
+    /// reproducing legacy blocking behaviour; it is never a safe default.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            connect: Duration::from_hours(24),
+            read: Duration::from_hours(24),
+            write: Duration::from_hours(24),
+            total: None,
+        }
+    }
+}
+
+/// Whether an I/O error is a socket deadline rather than a transport failure.
+fn io_expired(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
 
 /// Which protocol served the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +247,20 @@ impl Transport {
             Self::Tls(s) => s.flush(),
         }
     }
+    /// Applies socket deadlines to the underlying TCP socket.
+    ///
+    /// TLS records are buffered by `rustls`, so a deadline that expires
+    /// mid-record surfaces as `WouldBlock` on the next read; the half-read
+    /// record stays inside the connection state and the connection is dropped
+    /// by the caller, never re-pooled.
+    fn set_timeouts(&self, read: Duration, write: Duration) {
+        let socket = match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => &s.sock,
+        };
+        drop(socket.set_read_timeout(Some(read)));
+        drop(socket.set_write_timeout(Some(write)));
+    }
 }
 
 /// Pooled connection state (opaque; internals are crate-private).
@@ -226,6 +329,8 @@ pub struct HttpClient {
     user_agent: UserAgent,
     /// Maximum redirects followed (Fetch uses 20).
     pub max_redirects: u8,
+    /// Wall-clock budgets applied to every fetch.
+    pub timeouts: Timeouts,
 }
 
 impl HttpClient {
@@ -250,6 +355,7 @@ impl HttpClient {
             tls_config,
             user_agent,
             max_redirects: 20,
+            timeouts: Timeouts::default(),
         }
     }
 
@@ -257,13 +363,18 @@ impl HttpClient {
     /// reputation → HSTS upgrade → cache → cookies → pool → protocol dispatch
     /// → response processing (set-cookie, HSTS, cache store) → redirects.
     ///
+    /// Every blocking stage is bounded by [`HttpClient::timeouts`]; an expired
+    /// budget returns [`ClientError::Timeout`] and the connection is discarded
+    /// (a timed-out transport is never re-pooled or implicitly retried).
+    ///
     /// # Errors
     /// Returns transport, protocol, or policy errors.
     pub fn fetch(&mut self, request: &FetchRequest) -> Result<FetchResponse, ClientError> {
         let mut current = request.clone();
         let mut redirects = 0u8;
+        let deadline = self.timeouts.total.map(|total| Instant::now() + total);
         loop {
-            let response = self.fetch_once(&current)?;
+            let response = self.fetch_once(&current, deadline)?;
             if is_redirect(response.status)
                 && let Some(location) = response.headers.get("location").and_then(|v| v.as_str())
             {
@@ -308,7 +419,14 @@ impl HttpClient {
         }
     }
 
-    fn fetch_once(&mut self, request: &FetchRequest) -> Result<FetchResponse, ClientError> {
+    fn fetch_once(
+        &mut self,
+        request: &FetchRequest,
+        deadline: Option<Instant>,
+    ) -> Result<FetchResponse, ClientError> {
+        // 0. Total budget: checked before every hop so a redirect chain cannot
+        // stretch a fetch past its overall deadline.
+        check_deadline(deadline)?;
         // 1. Reputation hook (off by default).
         if let Some(delegate) = &self.reputation
             && delegate.check_url(&request.url) == ReputationVerdict::Block
@@ -330,6 +448,7 @@ impl HttpClient {
             )));
         }
         let host = url.hostname();
+        let authority = url.host();
         let port = url
             .port_or_known_default()
             .ok_or_else(|| ClientError::InvalidUrl("no port".to_owned()))?;
@@ -378,8 +497,17 @@ impl HttpClient {
 
         // 5. Acquire connection and dispatch.
         let key = ConnectionKey::new(request.partition.clone(), &scheme, &host, port, None);
-        let (mut response, protocol, pooled) =
-            self.round_trip(&key, &host, port, secure, request, &target, cookie_headers)?;
+        let (mut response, protocol, pooled) = self.round_trip(
+            &key,
+            &host,
+            &authority,
+            port,
+            secure,
+            request,
+            &target,
+            cookie_headers,
+            deadline,
+        )?;
 
         // 6. Response processing: cookies, HSTS, cache.
         self.process_response_cookies(request, &host, &target, secure, &response.headers);
@@ -539,11 +667,13 @@ impl HttpClient {
         &mut self,
         key: &ConnectionKey,
         host: &str,
+        authority: &str,
         port: u16,
         secure: bool,
         request: &FetchRequest,
         target: &str,
         cookie_header: Option<String>,
+        deadline: Option<Instant>,
     ) -> Result<(FetchResponse, NegotiatedProtocol, Option<PooledConnection>), ClientError> {
         let pooled = self.pool.take(key).map(|conn| conn.0);
         match pooled {
@@ -554,10 +684,11 @@ impl HttpClient {
                 let result = self.h2_round_trip(
                     transport,
                     connection,
-                    host,
+                    authority,
                     target,
                     request,
                     cookie_header.as_deref(),
+                    deadline,
                 );
                 match result {
                     Ok((response, transport, connection)) => Ok((
@@ -572,8 +703,14 @@ impl HttpClient {
                 }
             }
             Some(PooledConnectionInner::H1 { transport }) => {
-                match self.h1_round_trip(transport, host, target, request, cookie_header.as_deref())
-                {
+                match self.h1_round_trip(
+                    transport,
+                    authority,
+                    target,
+                    request,
+                    cookie_header.as_deref(),
+                    deadline,
+                ) {
                     Ok((response, transport)) => Ok((
                         response,
                         NegotiatedProtocol::Http11,
@@ -585,17 +722,19 @@ impl HttpClient {
                 }
             }
             None => {
-                let (transport, protocol) = self.dial(key, host, port, secure)?;
+                let (transport, protocol) =
+                    self.dial(key, host, authority, port, secure, deadline)?;
                 match protocol {
                     NegotiatedProtocol::Http2 => {
                         let connection = Box::new(H2Connection::new(H2Role::Client));
                         let result = self.h2_round_trip(
                             transport,
                             connection,
-                            host,
+                            authority,
                             target,
                             request,
                             cookie_header.as_deref(),
+                            deadline,
                         );
                         result.map(|(response, transport, connection)| {
                             (
@@ -611,10 +750,11 @@ impl HttpClient {
                     NegotiatedProtocol::Http11 => {
                         match self.h1_round_trip(
                             transport,
-                            host,
+                            authority,
                             target,
                             request,
                             cookie_header.as_deref(),
+                            deadline,
                         ) {
                             Ok((response, transport)) => Ok((
                                 response,
@@ -632,31 +772,48 @@ impl HttpClient {
     }
 
     /// Dials TCP and optionally wraps TLS with ALPN negotiation.
+    ///
+    /// The connect budget is capped by whatever remains of the total budget, so
+    /// a chain of redirects cannot start a new connection it cannot afford.
     fn dial(
         &self,
         _key: &ConnectionKey,
         host: &str,
+        authority: &str,
         port: u16,
         secure: bool,
+        deadline: Option<Instant>,
     ) -> Result<(Transport, NegotiatedProtocol), ClientError> {
-        let stream = TcpStream::connect((host, port))
-            .map_err(|e| ClientError::Transport(format!("connect {host}:{port}: {e}")))?;
+        let stream = self.connect(host, authority, port, deadline)?;
         stream.set_nodelay(true).ok();
         if !secure {
             return Ok((Transport::Plain(stream), NegotiatedProtocol::Http11));
         }
+        // The TLS handshake completes before any HTTP bytes are exchanged, so it
+        // is charged to the connect budget rather than the read budget.
+        let handshake_budget = stage_budget(self.timeouts.connect, deadline)?;
+        drop(stream.set_read_timeout(Some(handshake_budget)));
+        drop(stream.set_write_timeout(Some(handshake_budget)));
         let name = tls::server_name(host).map_err(ClientError::Tls)?;
         let conn = ClientConnection::new(Arc::clone(&self.tls_config), name)
             .map_err(|e| ClientError::Tls(tls::AuxTlsError::Rustls(e)))?;
         let mut tls_stream = StreamOwned::new(conn, stream);
         // rustls handshakes lazily; ALPN is meaningless until the handshake completes,
         // so drive it explicitly before protocol selection. `StreamOwned` exposes its
-        // connection and socket fields for exactly this kind of integration.
+        // connection and socket fields for exactly this kind of integration. The
+        // socket carries the connect budget, so a silent peer fails the handshake
+        // with a timeout instead of hanging.
         while tls_stream.conn.is_handshaking() {
             tls_stream
                 .conn
                 .complete_io(&mut tls_stream.sock)
-                .map_err(|e| ClientError::Transport(format!("tls handshake: {e}")))?;
+                .map_err(|e| {
+                    if io_expired(&e) {
+                        ClientError::Timeout(TimeoutStage::Connect)
+                    } else {
+                        ClientError::Transport(format!("tls handshake: {e}"))
+                    }
+                })?;
         }
         let alpn = tls_stream.conn.alpn_protocol().map(<[u8]>::to_vec);
         let protocol = if alpn.as_deref() == Some(ALPN_H2) {
@@ -667,16 +824,58 @@ impl HttpClient {
         Ok((Transport::Tls(Box::new(tls_stream)), protocol))
     }
 
+    /// Resolves and connects, trying every address with the remaining connect
+    /// budget (RFC 8305 §3.1 shape without the parallel-delay machinery: the
+    /// workspace resolver is blocking, so fallback is sequential).
+    fn connect(
+        &self,
+        host: &str,
+        authority: &str,
+        port: u16,
+        deadline: Option<Instant>,
+    ) -> Result<TcpStream, ClientError> {
+        let address = format!("{host}:{port}");
+        let resolved: Vec<std::net::SocketAddr> = address
+            .to_socket_addrs()
+            .map_err(|e| ClientError::Transport(format!("resolve {address}: {e}")))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(ClientError::Transport(format!(
+                "resolve {address}: no address"
+            )));
+        }
+        let mut last_error = None;
+        for candidate in resolved {
+            let budget = stage_budget(self.timeouts.connect, deadline)?;
+            match TcpStream::connect_timeout(&candidate, budget) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    if io_expired(&error) {
+                        return Err(ClientError::Timeout(TimeoutStage::Connect));
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(ClientError::Transport(format!(
+            "connect {authority}: {}",
+            last_error.map_or_else(|| "no reachable address".to_owned(), |e| e.to_string())
+        )))
+    }
+
     fn h1_round_trip(
         &self,
         mut transport: Transport,
-        host: &str,
+        authority: &str,
         target: &str,
         request: &FetchRequest,
         cookie_header: Option<&str>,
+        deadline: Option<Instant>,
     ) -> Result<(FetchResponse, Option<Transport>), ClientError> {
         let mut headers = Headers::new();
-        drop(headers.append_str("host", host));
+        // RFC 9110 §7.2: the Host field is the URL host serialization, which
+        // includes a non-default port.
+        drop(headers.append_str("host", authority));
         drop(headers.append_str("user-agent", &self.user_agent.ua_string));
         drop(headers.append_str("accept", "*/*"));
         drop(headers.append_str("connection", "keep-alive"));
@@ -705,17 +904,23 @@ impl HttpClient {
         .map_err(ClientError::Http1)?;
         let mut wire = crate::http1::serialize_request_head(&head);
         wire.extend_from_slice(&request.body);
+        let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
+        transport.set_timeouts(read_budget, write_budget);
         transport
             .write_all(&wire)
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
         transport
             .flush()
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
 
-        let mut transport_read = TransportReadAdapter { transport };
+        let mut transport_read = TransportReadAdapter {
+            transport,
+            timeouts: self.timeouts,
+            deadline,
+        };
         let response =
             crate::http1::read_response(&mut transport_read, &request.method, 64 * 1024 * 1024)
-                .map_err(ClientError::Http1)?;
+                .map_err(|e| http1_to_client(e, deadline))?;
         let transport = transport_read.transport;
         // RFC 9112 §9.3: do NOT re-pool a connection after `Connection: close`,
         // HTTP/1.0 without `Connection: keep-alive`, or close-delimited body.
@@ -805,17 +1010,18 @@ impl HttpClient {
         &self,
         mut transport: Transport,
         mut connection: Box<H2Connection>,
-        host: &str,
+        authority: &str,
         target: &str,
         request: &FetchRequest,
         cookie_header: Option<&str>,
+        deadline: Option<Instant>,
     ) -> Result<(FetchResponse, Transport, Box<H2Connection>), ClientError> {
         let scheme = if matches!(transport, Transport::Tls(_)) {
             "https"
         } else {
             "http"
         };
-        let mut fields = request_headers(&request.method, scheme, host, target, None);
+        let mut fields = request_headers(&request.method, scheme, authority, target, None);
         fields.push(HpackField::new(
             b"user-agent".to_vec(),
             self.user_agent.ua_string.as_bytes().to_vec(),
@@ -836,21 +1042,25 @@ impl HttpClient {
                 .map_err(ClientError::Http2)?;
         }
         let pending = connection.take_output();
+        let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
+        transport.set_timeouts(read_budget, write_budget);
         transport
             .write_all(&pending)
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
         transport
             .flush()
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
 
         let mut status = 0u16;
         let mut headers = Headers::new();
         let mut body = Vec::new();
         let mut buf = [0u8; 16_384];
         for _ in 0..1000 {
+            let (read_budget, write_budget) = stage_budgets(self.timeouts, deadline)?;
+            transport.set_timeouts(read_budget, write_budget);
             let n = transport
                 .read(&mut buf)
-                .map_err(|e| ClientError::Transport(e.to_string()))?;
+                .map_err(|e| io_to_client(&e, TimeoutStage::Read, deadline))?;
             if n == 0 {
                 return Err(ClientError::Transport(
                     "unexpected EOF in h2 response".to_owned(),
@@ -875,7 +1085,7 @@ impl HttpClient {
                 if !updates.is_empty() {
                     transport
                         .write_all(&updates)
-                        .map_err(|e| ClientError::Transport(e.to_string()))?;
+                        .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
                 }
             }
             let done = Self::process_h2_response_events(
@@ -905,10 +1115,10 @@ impl HttpClient {
             if !out.is_empty() {
                 transport
                     .write_all(&out)
-                    .map_err(|e| ClientError::Transport(e.to_string()))?;
+                    .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
                 transport
                     .flush()
-                    .map_err(|e| ClientError::Transport(e.to_string()))?;
+                    .map_err(|e| io_to_client(&e, TimeoutStage::Write, deadline))?;
             }
         }
         Err(ClientError::Transport(
@@ -918,18 +1128,96 @@ impl HttpClient {
 }
 
 /// Adapter exposing [`Transport`] as [`Read`] for the http1 reader helpers.
+///
+/// Socket deadlines are refreshed before every read, so the absolute fetch
+/// deadline bounds a whole body read rather than each individual `read` call.
 struct TransportReadAdapter {
     transport: Transport,
+    timeouts: Timeouts,
+    deadline: Option<Instant>,
 }
 
 impl Read for TransportReadAdapter {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let (read_budget, write_budget) = stage_budgets(self.timeouts, self.deadline)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fetch deadline expired"))?;
+        self.transport.set_timeouts(read_budget, write_budget);
         self.transport.read(buf)
     }
 }
 
 fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Fails when the whole-fetch budget has already expired.
+fn check_deadline(deadline: Option<Instant>) -> Result<(), ClientError> {
+    match deadline {
+        Some(deadline) if Instant::now() >= deadline => {
+            Err(ClientError::Timeout(TimeoutStage::Total))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Returns the budget for one stage: the configured value, capped by whatever
+/// remains of the total budget.
+fn stage_budget(base: Duration, deadline: Option<Instant>) -> Result<Duration, ClientError> {
+    // `set_read_timeout(Some(ZERO))` is invalid on every supported platform, so
+    // a zero configured value is clamped to the smallest usable deadline.
+    let base = base.max(Duration::from_millis(1));
+    match deadline {
+        None => Ok(base),
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                Err(ClientError::Timeout(TimeoutStage::Total))
+            } else {
+                Ok(base.min(remaining))
+            }
+        }
+    }
+}
+
+/// Read/write budgets for the next blocking stage.
+fn stage_budgets(
+    timeouts: Timeouts,
+    deadline: Option<Instant>,
+) -> Result<(Duration, Duration), ClientError> {
+    Ok((
+        stage_budget(timeouts.read, deadline)?,
+        stage_budget(timeouts.write, deadline)?,
+    ))
+}
+
+/// Maps a socket I/O failure, distinguishing an expired deadline from a real
+/// transport failure. When the total budget is what expired, that stage is
+/// reported instead of the per-operation one.
+fn io_to_client(error: &io::Error, stage: TimeoutStage, deadline: Option<Instant>) -> ClientError {
+    if io_expired(error) {
+        ClientError::Timeout(expired_stage(stage, deadline))
+    } else {
+        ClientError::Transport(error.to_string())
+    }
+}
+
+/// Maps an HTTP/1.1 codec failure, surfacing read deadlines as timeouts.
+fn http1_to_client(error: crate::http1::Http1Error, deadline: Option<Instant>) -> ClientError {
+    match &error {
+        crate::http1::Http1Error::Io(io) if io_expired(io) => {
+            ClientError::Timeout(expired_stage(TimeoutStage::Read, deadline))
+        }
+        crate::http1::Http1Error::Io(io) => ClientError::Transport(io.to_string()),
+        _ => ClientError::Http1(error),
+    }
+}
+
+/// Which stage to blame when an operation's socket deadline fired.
+fn expired_stage(stage: TimeoutStage, deadline: Option<Instant>) -> TimeoutStage {
+    match deadline {
+        Some(deadline) if Instant::now() >= deadline => TimeoutStage::Total,
+        _ => stage,
+    }
 }
 
 /// Sets read/write timeouts — applied to pooled plaintext test sockets.
@@ -1173,5 +1461,279 @@ mod tests {
         s3.join()
             .map_err(|_| std::io::Error::other("s3 panicked"))??;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fetch_client_tests {
+    //! End-to-end HTTP/1.1 fetch tests over the deterministic scripted server:
+    //! methods, request fields, redirect semantics, and every timeout stage.
+    //!
+    //! Spec: RFC 9110 §9 (methods), §15 (status codes), RFC 9112 §9 (connection
+    //! management), Fetch §4.4 (HTTP-redirect fetch), and SPEC.md §6.
+
+    use std::time::Duration;
+
+    use super::{ClientError, FetchRequest, HttpClient, TimeoutStage, Timeouts};
+    use crate::partition::NetworkPartitionKey;
+    use crate::test_http_server::{ScriptedResponse, ScriptedServer};
+    use crate::ua::{Platform, UserAgent};
+    use ae_base::{SiteKey, StoragePartitionId};
+    use ae_url::{Host, Origin};
+
+    type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn partition() -> TestResult<NetworkPartitionKey> {
+        Ok(NetworkPartitionKey::new(
+            StoragePartitionId::new(1),
+            SiteKey::new("http", "127.0.0.1")?,
+            SiteKey::new("http", "127.0.0.1")?,
+            Origin::new_tuple("http", Host::parse("127.0.0.1", false)?, None),
+        ))
+    }
+
+    fn client() -> TestResult<HttpClient> {
+        Ok(HttpClient::new(UserAgent::chromium_compatible(
+            Platform::Linux,
+            131,
+        ))?)
+    }
+
+    #[test]
+    fn get_sends_authority_headers_and_returns_the_body() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"first".to_vec()).header("x-scripted", "yes"),
+        ])?;
+        let mut http = client()?;
+        let mut request = FetchRequest::get(&server.url("/probe?a=1"), partition()?);
+        request.headers.append_str("x-trace", "t-1")?;
+
+        let response = http.fetch(&request)?;
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"first");
+        assert_eq!(
+            response.headers.get("x-scripted").and_then(|v| v.as_str()),
+            Some("yes")
+        );
+        assert_eq!(response.url, server.url("/probe?a=1"));
+        assert!(!response.from_cache);
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let request = recorded.first().ok_or("no recorded request")?;
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/probe?a=1");
+        assert_eq!(request.version, crate::http1::HttpVersion::Http11);
+        assert_eq!(request.header("x-trace"), Some("t-1"));
+        // RFC 9110 §7.2: Host is the URL host serialization, non-default port included.
+        let expected_host = server.url("").trim_start_matches("http://").to_owned();
+        assert_eq!(request.header("host"), Some(expected_host.as_str()));
+        assert!(
+            request
+                .header("user-agent")
+                .is_some_and(|ua| ua.contains("Chrome")),
+            "configured User-Agent must be sent"
+        );
+        assert!(!request.has_header("content-length"));
+        Ok(())
+    }
+
+    #[test]
+    fn post_sends_body_and_content_length() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::with_status(201, b"created".to_vec()).reason("Made"),
+        ])?;
+        let mut http = client()?;
+        let mut request = FetchRequest::get(&server.url("/items"), partition()?);
+        "POST".clone_into(&mut request.method);
+        request.headers.append_str("content-type", "text/plain")?;
+        request.body = b"payload".to_vec();
+
+        let response = http.fetch(&request)?;
+
+        assert_eq!(response.status, 201);
+        assert_eq!(response.body, b"created");
+        let recorded = server.requests();
+        let request = recorded.first().ok_or("no recorded request")?;
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.body, b"payload");
+        assert_eq!(request.header("content-length"), Some("7"));
+        assert_eq!(request.header("content-type"), Some("text/plain"));
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_chain_follows_location_and_reports_the_final_url() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::redirect(302, "/second"),
+            ScriptedResponse::redirect(307, "/third"),
+            ScriptedResponse::ok(b"landed".to_vec()),
+        ])?;
+        let mut http = client()?;
+
+        let response = http.fetch(&FetchRequest::get(&server.url("/first"), partition()?))?;
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"landed");
+        assert_eq!(response.url, server.url("/third"));
+        let targets: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .collect();
+        assert_eq!(targets, ["/first", "/second", "/third"]);
+        Ok(())
+    }
+
+    #[test]
+    fn see_other_downgrades_a_post_to_a_bodyless_get() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::redirect(303, "/done"),
+            ScriptedResponse::ok(b"ok".to_vec()),
+        ])?;
+        let mut http = client()?;
+        let mut request = FetchRequest::get(&server.url("/submit"), partition()?);
+        "POST".clone_into(&mut request.method);
+        request.body = b"form=1".to_vec();
+
+        let response = http.fetch(&request)?;
+
+        assert_eq!(response.status, 200);
+        let recorded = server.requests();
+        let follow_up = recorded.get(1).ok_or("missing redirect request")?;
+        assert_eq!(follow_up.method, "GET");
+        assert_eq!(follow_up.target, "/done");
+        assert_eq!(follow_up.body, Vec::<u8>::new());
+        assert!(!follow_up.has_header("content-length"));
+        Ok(())
+    }
+
+    #[test]
+    fn read_deadline_surfaces_as_a_read_timeout() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"late".to_vec()).delayed(Duration::from_millis(400)),
+        ])?;
+        let mut http = client()?;
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(5),
+            read: Duration::from_millis(50),
+            write: Duration::from_secs(5),
+            total: Some(Duration::from_secs(10)),
+        };
+
+        let result = http.fetch(&FetchRequest::get(&server.url("/slow"), partition()?));
+
+        assert!(
+            matches!(result, Err(ClientError::Timeout(TimeoutStage::Read))),
+            "expected a read deadline, got {result:?}"
+        );
+        // The timed-out connection is dropped, never returned to the pool.
+        assert_eq!(http.pool.idle_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn total_budget_caps_a_generous_read_deadline() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"late".to_vec()).delayed(Duration::from_millis(400)),
+        ])?;
+        let mut http = client()?;
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(5),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(5),
+            total: Some(Duration::from_millis(100)),
+        };
+
+        let result = http.fetch(&FetchRequest::get(&server.url("/slow"), partition()?));
+
+        assert!(
+            matches!(result, Err(ClientError::Timeout(TimeoutStage::Total))),
+            "expected the total budget to be blamed, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_total_budget_fails_before_dialing() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![ScriptedResponse::ok(b"never".to_vec())])?;
+        let mut http = client()?;
+        http.timeouts = Timeouts {
+            total: Some(Duration::ZERO),
+            ..http.timeouts
+        };
+
+        let result = http.fetch(&FetchRequest::get(&server.url("/never"), partition()?));
+
+        assert!(matches!(
+            result,
+            Err(ClientError::Timeout(TimeoutStage::Total))
+        ));
+        assert_eq!(server.request_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn total_budget_bounds_a_trickling_body_not_each_read() -> TestResult<()> {
+        // 20 bytes at 15 ms each = 300 ms of data, but every single read arrives
+        // well inside the 200 ms read budget. Only the absolute deadline can
+        // stop this fetch.
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(vec![b'x'; 20]).dripped(Duration::from_millis(15)),
+        ])?;
+        let mut http = client()?;
+        http.timeouts = Timeouts {
+            connect: Duration::from_secs(5),
+            read: Duration::from_millis(200),
+            write: Duration::from_secs(5),
+            total: Some(Duration::from_millis(120)),
+        };
+
+        let result = http.fetch(&FetchRequest::get(&server.url("/drip"), partition()?));
+
+        assert!(
+            matches!(result, Err(ClientError::Timeout(TimeoutStage::Total))),
+            "expected the absolute deadline to fire, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_a_timeout_starts_a_fresh_connection() -> TestResult<()> {
+        let server = ScriptedServer::start(vec![
+            ScriptedResponse::ok(b"late".to_vec()).delayed(Duration::from_millis(300)),
+            ScriptedResponse::ok(b"second".to_vec()),
+        ])?;
+        let mut http = client()?;
+        http.timeouts = Timeouts {
+            read: Duration::from_millis(50),
+            ..http.timeouts
+        };
+
+        let first = http.fetch(&FetchRequest::get(&server.url("/one"), partition()?));
+        assert!(matches!(
+            first,
+            Err(ClientError::Timeout(TimeoutStage::Read))
+        ));
+        // A later fetch must dial again rather than reuse the dead socket.
+        http.timeouts = Timeouts::default();
+        let second = http.fetch(&FetchRequest::get(&server.url("/two"), partition()?))?;
+        assert_eq!(second.body, b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn unbounded_and_default_budgets_are_documented_shapes() {
+        let defaults = Timeouts::default();
+        assert!(defaults.total.is_some_and(|total| total > defaults.read));
+        let unbounded = Timeouts::unbounded();
+        assert!(unbounded.total.is_none());
+        assert!(unbounded.read >= Duration::from_secs(60));
+        // Stage names are stable embedder-facing diagnostics.
+        assert_eq!(TimeoutStage::Connect.to_string(), "connect");
+        assert_eq!(TimeoutStage::Read.to_string(), "read");
+        assert_eq!(TimeoutStage::Write.to_string(), "write");
+        assert_eq!(TimeoutStage::Total.to_string(), "total budget");
     }
 }

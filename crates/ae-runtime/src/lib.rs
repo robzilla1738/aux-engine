@@ -11,23 +11,29 @@
 //! through [`ae_js_vm::Realm::eval`]. This is the VM's embedder API. There is no
 //! second engine and no `queueMicrotask` builtin. Web Storage is the first web-facing
 //! host object family: [`WindowProxy::install_web_storage`] connects the VM's legacy
-//! platform objects to the browsing-context storage service in [`storage`]. A task's
+//! platform objects to the browsing-context storage service in [`storage`]. The DOM
+//! is the second: [`WindowProxy::install_dom`] connects host-installed `document`
+//! and node wrappers to an owned [`ae_dom::Document`]; this lane has no
+//! `innerHTML`, events, selectors, layout, or HTML parser. A task's
 //! `microtasks` field is the embedder's record of jobs the task queued; they are
 //! appended only when the task script completes, then the checkpoint drains the live
 //! queue. Jobs enqueued during the checkpoint run in that same checkpoint.
 //!
-//! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no document
-//! environment, and no "update the rendering" step. Rejected-promise notification and
+//! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no HTML parser,
+//! and no "update the rendering" step. Rejected-promise notification and
 //! mutation-observer delivery are empty because no environment is registered. DOM
 //! listener invocation is data-only in this tier, so storage events are delivered as
 //! standards-shaped event records rather than JavaScript callbacks.
 
+use std::cell::Ref;
 use std::collections::VecDeque;
 
+use ae_dom::Document;
 use ae_gc::GcConfig;
 use ae_js_vm::{EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError, WebStorageType};
 use ae_storage::StorageError;
 
+mod dom;
 mod storage;
 
 pub use storage::{
@@ -58,6 +64,9 @@ enum QueuedWork {
 #[derive(Debug)]
 pub struct WindowProxy {
     realm: Realm,
+    /// The document shared with the realm's DOM host. `None` until
+    /// [`WindowProxy::install_dom`] runs, and no `document` global exists then.
+    dom: Option<dom::DocumentRef>,
 }
 
 /// Task source used to pick a queue.
@@ -111,12 +120,21 @@ pub enum Turn {
 pub enum RuntimeError {
     /// The JavaScript realm could not be created.
     Realm(VmError),
+    /// The embedder document could not be created or mutated.
+    Dom(ae_dom::DomError),
+}
+
+impl From<ae_dom::DomError> for RuntimeError {
+    fn from(error: ae_dom::DomError) -> Self {
+        Self::Dom(error)
+    }
 }
 
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Realm(error) => write!(formatter, "realm error: {error}"),
+            Self::Dom(error) => write!(formatter, "document error: {error}"),
         }
     }
 }
@@ -141,6 +159,7 @@ impl WindowProxy {
     pub fn with_config(config: GcConfig) -> Result<Self, RuntimeError> {
         Ok(Self {
             realm: Realm::with_config(config).map_err(RuntimeError::Realm)?,
+            dom: None,
         })
     }
 
@@ -166,6 +185,36 @@ impl WindowProxy {
                 context: context.clone(),
             }))
             .map_err(RuntimeError::Realm)
+    }
+
+    /// Installs a real `document` bound to a fresh [`ae_dom::Document`].
+    ///
+    /// Spec: WHATWG HTML §7.3 (`Window.document`) and WHATWG DOM §4. The
+    /// document starts with the runtime's `<html><body>` skeleton. The realm
+    /// owns wrapper capability and identity; this window keeps a shared handle
+    /// so embedders can inspect the tree with [`WindowProxy::document`].
+    ///
+    /// This lane has no `innerHTML`, events, selectors, or layout.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] when the document cannot be created, or
+    /// [`RuntimeError::Realm`] when platform object installation fails.
+    pub fn install_dom(&mut self) -> Result<(), RuntimeError> {
+        let (host, document) = dom::RuntimeDomHost::new()?;
+        self.realm
+            .install_dom(Box::new(host))
+            .map_err(RuntimeError::Realm)?;
+        self.dom = Some(document);
+        Ok(())
+    }
+
+    /// The installed document, for embedder assertions.
+    ///
+    /// The borrow is held only while it is alive; JavaScript must not run
+    /// during that time. Returns `None` before [`WindowProxy::install_dom`].
+    #[must_use]
+    pub fn document(&self) -> Option<Ref<'_, Document>> {
+        self.dom.as_ref().map(dom::borrow)
     }
 }
 

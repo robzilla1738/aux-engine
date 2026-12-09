@@ -1073,3 +1073,45 @@ fn html_steps_and_rendering_update_follow_the_event_loop() -> Result<(), DomErro
     assert!(!doc.popover_open(pop)?);
     Ok(())
 }
+
+#[test]
+fn node_type_name_text_content_and_id_lookup_follow_the_interface() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let root = doc.root();
+    assert_eq!(doc.node_type(root)?, 9);
+    assert_eq!(doc.node_name(root)?, "#document");
+    assert_eq!(doc.text_content(root)?, "");
+
+    let html = doc.create_element("html")?;
+    doc.append_child(root, html)?;
+    let body = doc.create_element("body")?;
+    doc.append_child(html, body)?;
+    let div = doc.create_element("div")?;
+    doc.set_attribute(div, "id", "app")?;
+    doc.append_child(body, div)?;
+    let span = doc.create_element("span")?;
+    doc.append_child(div, span)?;
+    let text = doc.create_text("hi")?;
+    doc.append_child(span, text)?;
+
+    assert_eq!(doc.node_type(span)?, 1);
+    assert_eq!(doc.node_type(text)?, 3);
+    assert_eq!(doc.node_name(span)?, "SPAN");
+    assert_eq!(doc.node_name(text)?, "#text");
+    assert_eq!(doc.text_content(div)?, "hi");
+    assert_eq!(doc.text_content(text)?, "hi");
+    assert_eq!(doc.get_element_by_id("app")?, Some(div));
+    assert_eq!(doc.get_element_by_id("missing")?, None);
+
+    doc.set_text_content(text, "bye")?;
+    assert_eq!(doc.text_content(div)?, "bye");
+    doc.set_text_content(div, "replaced")?;
+    assert_eq!(doc.text_content(div)?, "replaced");
+    let only = doc.first_child(div)?.ok_or(DomError::InvalidNode)?;
+    assert_eq!(doc.node_type(only)?, 3);
+    assert_eq!(doc.next_sibling(only)?, None);
+    doc.set_text_content(div, "")?;
+    assert_eq!(doc.first_child(div)?, None);
+    assert_eq!(doc.text_content(div)?, "");
+    Ok(())
+}

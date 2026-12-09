@@ -140,6 +140,10 @@ pub(crate) const KIND_MODULE_SOURCE: u8 = 39;
 /// holds the internal slots as alternating name/value strings, and
 /// `iter_done` records that the slots are initialized.
 pub(crate) const KIND_INTL: u8 = 40;
+/// Host-backed DOM node wrapper. `text` stores the host handle as decimal so
+/// the full `u64` is exact; `proto` selects `Node`, `Element`, or `Text`
+/// wrapper behavior. The host, not the VM, interprets the handle.
+pub(crate) const KIND_DOM_NODE: u8 = 42;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

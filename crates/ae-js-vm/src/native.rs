@@ -9,8 +9,8 @@ use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
-    KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
-    KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
+    KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_DOM_NODE, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
+    KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
 use crate::exec::{CallMode, CombinatorKind, Fail, Hint, Interp, PKey, Val, host};
@@ -348,6 +348,42 @@ pub(crate) const N_STORAGE_SET: u32 = 247;
 pub(crate) const N_STORAGE_REMOVE: u32 = 248;
 pub(crate) const N_STORAGE_CLEAR: u32 = 249;
 pub(crate) const N_WINDOW_STORAGE: u32 = 250;
+/// `document.createElement`.
+pub(crate) const N_DOM_CREATE_ELEMENT: u32 = 480;
+/// `document.createTextNode`.
+pub(crate) const N_DOM_CREATE_TEXT: u32 = 481;
+/// `document.getElementById`.
+pub(crate) const N_DOM_GET_BY_ID: u32 = 482;
+/// `Node.appendChild`.
+pub(crate) const N_DOM_APPEND_CHILD: u32 = 483;
+/// `Node.removeChild`.
+pub(crate) const N_DOM_REMOVE_CHILD: u32 = 484;
+/// `Element.setAttribute`.
+pub(crate) const N_DOM_SET_ATTRIBUTE: u32 = 485;
+/// `Element.getAttribute`.
+pub(crate) const N_DOM_GET_ATTRIBUTE: u32 = 486;
+/// `Element.id` getter.
+pub(crate) const N_DOM_ID: u32 = 487;
+/// `Node.textContent` getter.
+pub(crate) const N_DOM_TEXT_CONTENT: u32 = 488;
+/// `Node.textContent` setter.
+pub(crate) const N_DOM_TEXT_CONTENT_SET: u32 = 489;
+/// `Node.nodeType` getter.
+pub(crate) const N_DOM_NODE_TYPE: u32 = 490;
+/// `Node.nodeName` getter.
+pub(crate) const N_DOM_NODE_NAME: u32 = 491;
+/// `Node.parentNode` getter.
+pub(crate) const N_DOM_PARENT: u32 = 492;
+/// `Node.childNodes` getter.
+pub(crate) const N_DOM_CHILD_NODES: u32 = 493;
+/// `Node.firstChild` getter.
+pub(crate) const N_DOM_FIRST_CHILD: u32 = 494;
+/// `Node.nextSibling` getter.
+pub(crate) const N_DOM_NEXT_SIBLING: u32 = 495;
+/// `document.documentElement` getter.
+pub(crate) const N_DOM_DOCUMENT_ELEMENT: u32 = 496;
+/// `document.body` getter.
+pub(crate) const N_DOM_BODY: u32 = 497;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
@@ -410,6 +446,17 @@ pub(crate) const N_AGEN_DELEGATE_YIELD_REJECT: u32 = 541;
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
 /// Hidden root of the realm's single session-storage object.
 pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
+
+/// Hidden root of the realm's `document` wrapper.
+pub(crate) const DOM_DOCUMENT_ROOT: &str = "web.dom.document";
+/// Hidden root of the handle-to-wrapper cache.
+pub(crate) const DOM_CACHE_ROOT: &str = "web.dom.cache";
+/// Hidden root of `Node.prototype`-shaped wrappers.
+pub(crate) const DOM_NODE_PROTO_ROOT: &str = "web.dom.node.proto";
+/// Hidden root of `Element.prototype`-shaped wrappers.
+pub(crate) const DOM_ELEMENT_PROTO_ROOT: &str = "web.dom.element.proto";
+/// Hidden root of `Text.prototype`-shaped wrappers.
+pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     id == N_AB_TRANSFER_IMMUTABLE
@@ -4290,6 +4337,24 @@ pub(crate) fn call<'gc>(
         N_STORAGE_REMOVE => vm.storage_remove_method(this, arg(0)),
         N_STORAGE_CLEAR => vm.storage_clear_method(this),
         N_WINDOW_STORAGE => vm.storage_window_getter(callee),
+        N_DOM_CREATE_ELEMENT => vm.dom_create_element(this, arg(0)),
+        N_DOM_CREATE_TEXT => vm.dom_create_text(this, arg(0)),
+        N_DOM_GET_BY_ID => vm.dom_get_element_by_id(this, arg(0)),
+        N_DOM_APPEND_CHILD => vm.dom_append_child(this, arg(0)),
+        N_DOM_REMOVE_CHILD => vm.dom_remove_child(this, arg(0)),
+        N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute(this, arg(0), arg(1)),
+        N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
+        N_DOM_ID => vm.dom_id(this),
+        N_DOM_TEXT_CONTENT => vm.dom_text_content(this),
+        N_DOM_TEXT_CONTENT_SET => vm.dom_set_text_content(this, arg(0)),
+        N_DOM_NODE_TYPE => vm.dom_node_type(this),
+        N_DOM_NODE_NAME => vm.dom_node_name(this),
+        N_DOM_PARENT => vm.dom_parent(this),
+        N_DOM_CHILD_NODES => vm.dom_child_nodes(this),
+        N_DOM_FIRST_CHILD => vm.dom_first_child(this),
+        N_DOM_NEXT_SIBLING => vm.dom_next_sibling(this),
+        N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
+        N_DOM_BODY => vm.dom_body(this),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -11028,6 +11093,183 @@ pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWe
     Ok(InstalledWebStorage {
         local: scope.root(local)?,
         session: scope.root(session)?,
+    })
+}
+
+/// Installed DOM object roots.
+pub(crate) struct InstalledDom {
+    pub document: Root<JsCell>,
+    pub cache: Root<JsCell>,
+    pub node_proto: Root<JsCell>,
+    pub element_proto: Root<JsCell>,
+    pub text_proto: Root<JsCell>,
+}
+
+/// Installs the global `document`, the wrapper prototypes, and the handle cache.
+///
+/// Spec: WHATWG HTML §7.3 (`Window.document`) and WHATWG DOM §4.4–§4.6. The
+/// wrapper prototypes are hidden roots rather than global constructors, so a
+/// script cannot construct a forged wrapper: only the host can supply a handle,
+/// and the receiver brand is the [`KIND_DOM_NODE`] cell kind.
+///
+/// `document_element` and `body` are defined only when the host reported them
+/// at installation. Their accessors call the host on every read, so they stay
+/// live; a host without either exposes no property rather than `null`.
+pub(crate) fn install_dom(
+    scope: &mut GcScope<'_>,
+    document_handle: u64,
+    document_element: Option<u64>,
+    body: Option<u64>,
+) -> Result<InstalledDom, GcError> {
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+
+    let node_proto = ordinary(scope)?;
+    set_proto(scope, node_proto, object_proto)?;
+    install(
+        scope,
+        node_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "appendChild",
+                id: N_DOM_APPEND_CHILD,
+                length: 1,
+            },
+            Method {
+                name: "removeChild",
+                id: N_DOM_REMOVE_CHILD,
+                length: 1,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("nodeType", N_DOM_NODE_TYPE),
+        ("nodeName", N_DOM_NODE_NAME),
+        ("parentNode", N_DOM_PARENT),
+        ("childNodes", N_DOM_CHILD_NODES),
+        ("firstChild", N_DOM_FIRST_CHILD),
+        ("nextSibling", N_DOM_NEXT_SIBLING),
+    ] {
+        def_accessor(scope, node_proto, key, id, function_proto)?;
+    }
+    let text_get = make_fn(
+        scope,
+        "get textContent",
+        0,
+        N_DOM_TEXT_CONTENT,
+        function_proto,
+        false,
+    )?;
+    let text_set = make_fn(
+        scope,
+        "set textContent",
+        1,
+        N_DOM_TEXT_CONTENT_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        node_proto,
+        "textContent",
+        Some(text_get),
+        Some(text_set),
+    )?;
+
+    let element_proto = ordinary(scope)?;
+    set_proto(scope, element_proto, node_proto)?;
+    install(
+        scope,
+        element_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "setAttribute",
+                id: N_DOM_SET_ATTRIBUTE,
+                length: 2,
+            },
+            Method {
+                name: "getAttribute",
+                id: N_DOM_GET_ATTRIBUTE,
+                length: 1,
+            },
+        ],
+    )?;
+    def_accessor(scope, element_proto, "id", N_DOM_ID, function_proto)?;
+
+    let text_proto = ordinary(scope)?;
+    set_proto(scope, text_proto, node_proto)?;
+
+    let cache = ordinary(scope)?;
+    set_proto(scope, cache, object_proto)?;
+
+    let document = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_DOM_NODE);
+        cell.proto = token.field(node_proto);
+        cell.text = document_handle.to_string();
+        cell
+    })?;
+    install(
+        scope,
+        document,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "createElement",
+                id: N_DOM_CREATE_ELEMENT,
+                length: 1,
+            },
+            Method {
+                name: "createTextNode",
+                id: N_DOM_CREATE_TEXT,
+                length: 1,
+            },
+            Method {
+                name: "getElementById",
+                id: N_DOM_GET_BY_ID,
+                length: 1,
+            },
+        ],
+    )?;
+    if document_element.is_some() {
+        def_accessor(
+            scope,
+            document,
+            "documentElement",
+            N_DOM_DOCUMENT_ELEMENT,
+            function_proto,
+        )?;
+    }
+    if body.is_some() {
+        def_accessor(scope, document, "body", N_DOM_BODY, function_proto)?;
+    }
+    def_gc_key(
+        scope,
+        cache,
+        Key::Str(format!("n{document_handle}")),
+        document,
+        true,
+        false,
+        false,
+    )?;
+    // `[SameObject] readonly attribute Document document` (WHATWG HTML §7.3):
+    // a non-writable data property is this tier's readonly attribute.
+    def_gc(scope, global, "document", document, false, false, true)?;
+    Ok(InstalledDom {
+        document: scope.root(document)?,
+        cache: scope.root(cache)?,
+        node_proto: scope.root(node_proto)?,
+        element_proto: scope.root(element_proto)?,
+        text_proto: scope.root(text_proto)?,
     })
 }
 

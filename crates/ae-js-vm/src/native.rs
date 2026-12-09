@@ -590,6 +590,24 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `Document.createNodeIterator(root, whatToShow, filter)`, WHATWG DOM §4.5.
+pub(crate) const N_DOM_CREATE_NODE_ITERATOR: u32 = 1033;
+/// `NodeIterator.root` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_ROOT: u32 = 1034;
+/// `NodeIterator.referenceNode` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_REFERENCE: u32 = 1035;
+/// `NodeIterator.pointerBeforeReferenceNode` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_POINTER_BEFORE: u32 = 1036;
+/// `NodeIterator.whatToShow` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_WHAT_TO_SHOW: u32 = 1037;
+/// `NodeIterator.filter` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_FILTER: u32 = 1038;
+/// `NodeIterator.nextNode()`.
+pub(crate) const N_DOM_NODE_ITERATOR_NEXT: u32 = 1039;
+/// `NodeIterator.previousNode()`.
+pub(crate) const N_DOM_NODE_ITERATOR_PREVIOUS: u32 = 1040;
+/// `NodeIterator.detach()`.
+pub(crate) const N_DOM_NODE_ITERATOR_DETACH: u32 = 1041;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -737,6 +755,8 @@ pub(crate) const DOM_TOKEN_LIST_PROTO_ROOT: &str = "web.dom.tokenList.proto";
 pub(crate) const DOM_TOKEN_LIST_CACHE_ROOT: &str = "web.dom.tokenList.cache";
 /// Hidden root of `DOMImplementation.prototype` (WHATWG DOM §4.7).
 pub(crate) const DOM_IMPLEMENTATION_PROTO_ROOT: &str = "web.dom.implementation.proto";
+/// Hidden root of `NodeIterator.prototype` (WHATWG DOM §6.1).
+pub(crate) const DOM_NODE_ITERATOR_PROTO_ROOT: &str = "web.dom.nodeIterator.proto";
 /// Hidden root of the realm document's single `DOMImplementation` object.
 pub(crate) const DOM_IMPLEMENTATION_ROOT: &str = "web.dom.implementation";
 /// Hidden root of the `Event.prototype` object.
@@ -4633,6 +4653,15 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_FRAGMENT => vm.dom_create_document_fragment(this),
         N_DOM_CREATE_COMMENT => vm.dom_create_comment(this, arg(0)),
         N_DOM_CREATE_DOCUMENT_TYPE => vm.dom_create_document_type(this, arg(0), arg(1), arg(2)),
+        N_DOM_CREATE_NODE_ITERATOR => vm.dom_create_node_iterator(this, arg(0), arg(1), arg(2)),
+        N_DOM_NODE_ITERATOR_ROOT => vm.dom_node_iterator_root(this),
+        N_DOM_NODE_ITERATOR_REFERENCE => vm.dom_node_iterator_reference(this),
+        N_DOM_NODE_ITERATOR_POINTER_BEFORE => vm.dom_node_iterator_pointer_before(this),
+        N_DOM_NODE_ITERATOR_WHAT_TO_SHOW => vm.dom_node_iterator_mask(this),
+        N_DOM_NODE_ITERATOR_FILTER => vm.dom_node_iterator_filter(this),
+        N_DOM_NODE_ITERATOR_NEXT => vm.dom_node_iterator_next(this),
+        N_DOM_NODE_ITERATOR_PREVIOUS => vm.dom_node_iterator_previous(this),
+        N_DOM_NODE_ITERATOR_DETACH => vm.dom_node_iterator_detach(this),
         N_DOM_DOCTYPE => vm.dom_doctype(this),
         N_DOM_GET_BY_ID => vm.dom_get_element_by_id(this, arg(0)),
         N_DOM_GET_BY_ID_IN => vm.dom_get_element_by_id_in(this, arg(0)),
@@ -11560,6 +11589,7 @@ pub(crate) struct InstalledDom {
     pub token_list_cache: Root<JsCell>,
     pub implementation_proto: Root<JsCell>,
     pub implementation: Root<JsCell>,
+    pub node_iterator_proto: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
@@ -12103,6 +12133,11 @@ pub(crate) fn install_dom(
                 length: 3,
             },
             Method {
+                name: "createNodeIterator",
+                id: N_DOM_CREATE_NODE_ITERATOR,
+                length: 1,
+            },
+            Method {
                 name: "getElementById",
                 id: N_DOM_GET_BY_ID,
                 length: 1,
@@ -12500,6 +12535,57 @@ pub(crate) fn install_dom(
         cell
     })?;
 
+    // `NodeIterator` (WHATWG DOM §6.1). The interface has no constructor: only
+    // `document.createNodeIterator` mints an instance. `root`, `referenceNode`,
+    // and `filter` are getters over the hidden iterator state; `nextNode` and
+    // `previousNode` walk the live host tree.
+    let node_iterator_proto = ordinary(scope)?;
+    set_proto(scope, node_iterator_proto, object_proto)?;
+    install(
+        scope,
+        node_iterator_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "nextNode",
+                id: N_DOM_NODE_ITERATOR_NEXT,
+                length: 0,
+            },
+            Method {
+                name: "previousNode",
+                id: N_DOM_NODE_ITERATOR_PREVIOUS,
+                length: 0,
+            },
+            Method {
+                name: "detach",
+                id: N_DOM_NODE_ITERATOR_DETACH,
+                length: 0,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("root", N_DOM_NODE_ITERATOR_ROOT),
+        ("referenceNode", N_DOM_NODE_ITERATOR_REFERENCE),
+        (
+            "pointerBeforeReferenceNode",
+            N_DOM_NODE_ITERATOR_POINTER_BEFORE,
+        ),
+        ("whatToShow", N_DOM_NODE_ITERATOR_WHAT_TO_SHOW),
+        ("filter", N_DOM_NODE_ITERATOR_FILTER),
+    ] {
+        def_accessor(scope, node_iterator_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, node_iterator_proto, string_proto, "NodeIterator")?;
+    let node_iterator_ctor = def_interface(
+        scope,
+        "NodeIterator",
+        node_iterator_proto,
+        function_proto,
+        None,
+    )?;
+
     // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) are static,
     // host-snapshotted collections. The prototype carries `length` and `item`;
     // indexed reads are own non-writable properties on each instance, which is
@@ -12832,6 +12918,7 @@ pub(crate) fn install_dom(
         ("DocumentType", doctype_ctor),
         ("DOMTokenList", token_list_ctor),
         ("DOMImplementation", implementation_ctor),
+        ("NodeIterator", node_iterator_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
     ] {
@@ -12856,6 +12943,7 @@ pub(crate) fn install_dom(
         token_list_cache: scope.root(token_list_cache)?,
         implementation_proto: scope.root(implementation_proto)?,
         implementation: scope.root(implementation)?,
+        node_iterator_proto: scope.root(node_iterator_proto)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         event_proto: scope.root(event_proto)?,

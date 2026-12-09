@@ -369,6 +369,12 @@ impl Realm {
             .register_named_root(native::DOM_IMPLEMENTATION_ROOT, &installed.implementation)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_NODE_ITERATOR_PROTO_ROOT,
+                &installed.node_iterator_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_NODE_LIST_PROTO_ROOT, &installed.node_list_proto)
             .map_err(host_gc)?;
         self.heap
@@ -1664,6 +1670,7 @@ mod dom;
 mod dom_event;
 mod exec_eval;
 mod exec_run;
+mod node_iterator;
 mod promise;
 mod web_storage;
 

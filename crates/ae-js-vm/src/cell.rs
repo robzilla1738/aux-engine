@@ -164,6 +164,12 @@ pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
 /// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
 /// instance and it holds no state, so the cell carries only its prototype.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
+/// Host-backed `NodeIterator` (WHATWG DOM §6.1). `text` stores the root node
+/// handle as decimal, `keys[0]` the reference node handle, `iter_index` the
+/// `whatToShow` bitmask, `primitive_id` the pointer-before-reference and active
+/// flags, and `promise_result` owns the filter value. The iterator keeps no
+/// node list: every step re-reads the live host tree.
+pub(crate) const KIND_DOM_NODE_ITERATOR: u8 = 47;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

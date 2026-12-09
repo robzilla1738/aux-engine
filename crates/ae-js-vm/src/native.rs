@@ -636,6 +636,12 @@ pub(crate) const N_EVENT_CANCEL_BUBBLE_SET: u32 = 920;
 pub(crate) const N_EVENT_RETURN_VALUE: u32 = 921;
 /// Legacy `Event.returnValue` setter.
 pub(crate) const N_EVENT_RETURN_VALUE_SET: u32 = 922;
+/// `Window.addEventListener`.
+pub(crate) const N_WINDOW_ADD_LISTENER: u32 = 923;
+/// `Window.removeEventListener`.
+pub(crate) const N_WINDOW_REMOVE_LISTENER: u32 = 924;
+/// `Window.dispatchEvent`.
+pub(crate) const N_WINDOW_DISPATCH_EVENT: u32 = 925;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
@@ -4775,6 +4781,11 @@ pub(crate) fn call<'gc>(
         N_DOM_ADD_LISTENER => vm.dom_add_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_REMOVE_LISTENER => vm.dom_remove_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_DISPATCH_EVENT => vm.dom_dispatch_event(this, arg(0), args.len()),
+        N_WINDOW_ADD_LISTENER => vm.window_add_listener(this, arg(0), arg(1), arg(2), args.len()),
+        N_WINDOW_REMOVE_LISTENER => {
+            vm.window_remove_listener(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_WINDOW_DISPATCH_EVENT => vm.window_dispatch_event(this, arg(0), args.len()),
         N_DOM_EVENT => {
             vm.dom_event_constructor(arg(0), arg(1), new_target, construct, false, args.len())
         }
@@ -12812,6 +12823,33 @@ pub(crate) fn install_dom(
     // conventional aliases point at it directly (WHATWG HTML §7.3).
     def_gc(scope, global, "window", global, false, true, false)?;
     def_gc(scope, global, "self", global, false, true, false)?;
+    // `Window` is an `EventTarget` (WHATWG HTML §7.3, WHATWG DOM §2.7). The
+    // global has no host handle, so these register in the shared listener
+    // registry under `window_event::WINDOW_TARGET_KEY`.
+    install(
+        scope,
+        global,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "addEventListener",
+                id: N_WINDOW_ADD_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "removeEventListener",
+                id: N_WINDOW_REMOVE_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "dispatchEvent",
+                id: N_WINDOW_DISPATCH_EVENT,
+                length: 1,
+            },
+        ],
+    )?;
     // Web IDL §3.7.1: each interface is a function object with a non-writable,
     // non-enumerable, non-configurable `prototype`; calling or constructing it
     // throws "Illegal constructor" because every instance is host-created.

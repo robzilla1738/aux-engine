@@ -3558,7 +3558,7 @@ impl<'gc> Interp<'gc> {
                 BIND_LET
             };
             let mutable = kind == DECL_LET;
-            return self.add_binding(env, name, bind_kind, mutable, false);
+            return self.add_binding(env, name, bind_kind, mutable, false, false);
         }
         if kind == DECL_VAR || kind == DECL_GLOBAL || kind == DECL_FUNCTION {
             let eval_target = self
@@ -3594,7 +3594,15 @@ impl<'gc> Interp<'gc> {
                             )));
                         }
                     } else {
-                        self.add_binding(env, name, BIND_VAR, true, true)?;
+                        // Eval-created variable declarations are deletable
+                        // (ECMA-262 §19.2.1.1 steps 13-14 use
+                        // CreateMutableBinding with D = true); ordinary
+                        // function locals are not.
+                        let deletable = self
+                            .frames
+                            .last()
+                            .is_some_and(|frame| frame.eval_frame && !frame.classic_script);
+                        self.add_binding(env, name, BIND_VAR, true, true, deletable)?;
                     }
                     return Ok(());
                 }
@@ -3900,6 +3908,13 @@ impl<'gc> Interp<'gc> {
             }
             return self.set_str(base, name, value, strict);
         }
+        // A null capsule means the reference was unresolvable when it was
+        // created. PutValue then throws for a strict reference regardless of
+        // any binding the right-hand side may have added since; sloppy code
+        // creates the global property (ECMA-262 §6.2.5.6 step 2).
+        if self.is_nullish(base) && self.frame_strict() {
+            return Err(self.reference_error(&format!("{name} is not defined")));
+        }
         self.set_name(name, value)
     }
 
@@ -3973,12 +3988,33 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn delete_name(&mut self, name: &str) -> Result<bool, Fail<'gc>> {
         match self.lookup(name)? {
-            Some(Found::Binding { .. }) => {
+            Some(Found::Binding { env, index }) => {
                 if self.frame_strict() {
-                    Err(self.syntax_error("Delete of an unqualified identifier in strict mode"))
-                } else {
-                    Ok(false)
+                    return Err(
+                        self.syntax_error("Delete of an unqualified identifier in strict mode")
+                    );
                 }
+                // Only eval-instantiated declarations are deletable; deleting
+                // one removes the binding so later resolution looks outward
+                // (ECMA-262 §9.1.1.1.7 with CreateMutableBinding D = true).
+                let deletable = self
+                    .scope
+                    .get(env)
+                    .map_err(fail_gc)?
+                    .bindings
+                    .get(index)
+                    .is_some_and(|binding| binding.deletable);
+                if !deletable {
+                    return Ok(false);
+                }
+                self.scope
+                    .mutate_cell(env, |cell, _| {
+                        if index < cell.bindings.len() {
+                            cell.bindings.remove(index);
+                        }
+                    })
+                    .map_err(fail_gc)?;
+                Ok(true)
             }
             Some(Found::Object(obj)) => self.delete(obj, parse_key(name), self.frame_strict()),
             None => {
@@ -11791,6 +11827,7 @@ impl<'gc> Interp<'gc> {
         kind: u8,
         mutable: bool,
         initialized: bool,
+        deletable: bool,
     ) -> Result<(), Fail<'gc>> {
         let owned = name.to_owned();
         self.scope
@@ -11800,6 +11837,7 @@ impl<'gc> Interp<'gc> {
                     kind,
                     mutable,
                     initialized,
+                    deletable,
                     slot: crate::cell::Slot::undef(),
                     alias_env: ae_gc::GcField::null(),
                     alias_index: 0,

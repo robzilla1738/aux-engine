@@ -142,6 +142,14 @@ pub(crate) fn read_atom(input: &[u16], ip: usize, unicode: bool) -> Option<(u32,
     Some((unit, 1))
 }
 
+/// Index of the next match-start position after `ip`. In Unicode mode the
+/// pattern is matched against a list of code points, so a scan never starts
+/// inside a surrogate pair (ECMA-262 §22.2.2.2 note — surrogate pairs are one
+/// `InputElement` under the `u` flag).
+pub(crate) fn next_start(input: &[u16], ip: usize, unicode: bool) -> usize {
+    ip.saturating_add(read_atom(input, ip, unicode).map_or(1, |(_, len)| len))
+}
+
 pub(crate) fn eat_dot(input: &[u16], ip: usize, flags: Flags) -> Option<usize> {
     let (cp, n) = read_atom(input, ip, flags.unicode_mode())?;
     if !flags.dot_all && is_line_terminator(cp) {

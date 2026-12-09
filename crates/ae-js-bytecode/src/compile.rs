@@ -6542,6 +6542,26 @@ impl Compiler {
                     // Exclusion tracks the evaluated key itself; computed keys
                     // exclude their runtime value exactly.
                     excluded.push(key);
+                    // `SingleNameBinding` resolves the target reference before
+                    // the property read, so a `with` scope observes the
+                    // binding lookup ahead of the getter; the memoized base
+                    // keeps that single resolution for the initialization
+                    // (ECMA-262 §14.3.3.7 `KeyedBindingInitialization`).
+                    // Restricted to `var`: a lexical binding is not yet
+                    // initialized here, and its resolution cannot be
+                    // intercepted by a `with` object anyway.
+                    let memo = match (&prop.binding, dest) {
+                        (Binding::Ident(name), Dest::Var) => {
+                            let base = self.reg()?;
+                            let name_id = self.name_id(name)?;
+                            self.emit(Op::ResolveNameRef {
+                                dst: base,
+                                name: name_id,
+                            });
+                            Some((name_id, base))
+                        }
+                        _ => None,
+                    };
                     let value = self.reg()?;
                     self.emit(Op::GetProp {
                         dst: value,
@@ -6553,7 +6573,15 @@ impl Compiler {
                         value,
                         Self::binding_hint(&prop.binding),
                     )?;
-                    self.bind(&prop.binding, value, dest)?;
+                    if let Some((name_id, base)) = memo {
+                        self.emit(Op::SetNameRef {
+                            name: name_id,
+                            ref_obj: base,
+                            src: value,
+                        });
+                    } else {
+                        self.bind(&prop.binding, value, dest)?;
+                    }
                 }
                 if let Some(rest) = rest {
                     let keys = self.reg()?;

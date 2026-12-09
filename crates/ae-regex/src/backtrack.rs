@@ -148,7 +148,7 @@ impl BacktrackProgram {
             if sticky || index == input.len() {
                 return Ok(None);
             }
-            index += 1;
+            index = text::next_start(input, index, self.flags.unicode_mode());
         }
     }
 

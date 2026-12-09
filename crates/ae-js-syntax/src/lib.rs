@@ -510,3 +510,24 @@ mod lexlangprobe {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod module_import_early_errors {
+    use super::*;
+
+    #[test]
+    fn duplicate_import_bound_names_are_parse_errors() -> Result<(), SyntaxError> {
+        // ECMA-262 §16.2.1.1: BoundNames of an ImportDeclaration are unique.
+        for source in [
+            "import { x, y as x } from 'z';",
+            "import x, { y as x } from 'z';",
+            "import x, * as x from 'z';",
+            "import { a as b, c as b } from 'z';",
+        ] {
+            assert!(parse_module(source).is_err(), "accepted: {source}");
+        }
+        parse_module("import { x, y as z } from 'z';")?;
+        parse_module("import d, { a as b } from 'z';")?;
+        Ok(())
+    }
+}

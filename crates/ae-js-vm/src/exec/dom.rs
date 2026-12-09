@@ -541,6 +541,17 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    pub(crate) fn dom_set_id(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let text = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute(handle, "id", &text))?;
+        Ok(Val::undef())
+    }
+
     pub(crate) fn dom_text_content(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;

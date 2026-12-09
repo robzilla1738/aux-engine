@@ -703,6 +703,8 @@ fn inner_html_and_element_reflection_reach_the_real_tree() -> TestResult {
         r#"
         var host = document.createElement('div');
         host.setAttribute('id', 'host');
+        host.id = 'renamed';
+        var idOk = host.id === 'renamed' && host.getAttribute('id') === 'renamed';
         host.className = 'alpha beta';
         document.body.appendChild(host);
         host.innerHTML = '<p data-k="v">one <em>two</em></p><svg><rect x="1"/></svg>';

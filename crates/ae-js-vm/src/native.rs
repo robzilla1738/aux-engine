@@ -364,6 +364,7 @@ pub(crate) const N_DOM_SET_ATTRIBUTE: u32 = 485;
 pub(crate) const N_DOM_GET_ATTRIBUTE: u32 = 486;
 /// `Element.id` getter.
 pub(crate) const N_DOM_ID: u32 = 487;
+pub(crate) const N_DOM_ID_SET: u32 = 982;
 /// `Node.textContent` getter.
 pub(crate) const N_DOM_TEXT_CONTENT: u32 = 488;
 /// `Node.textContent` setter.
@@ -4531,6 +4532,7 @@ pub(crate) fn call<'gc>(
         N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute(this, arg(0), arg(1)),
         N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
         N_DOM_ID => vm.dom_id(this),
+        N_DOM_ID_SET => vm.dom_set_id(this, arg(0)),
         N_DOM_DATA => vm.dom_data(this),
         N_DOM_TEXT_CONTENT => vm.dom_text_content(this),
         N_DOM_TEXT_CONTENT_SET => vm.dom_set_text_content(this, arg(0)),
@@ -11616,7 +11618,9 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
-    def_accessor(scope, element_proto, "id", N_DOM_ID, function_proto)?;
+    let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
+    let id_setter = make_fn(scope, "set id", 1, N_DOM_ID_SET, function_proto, false)?;
+    def_accessor_pair(scope, element_proto, "id", Some(id_getter), Some(id_setter))?;
     // WHATWG DOM §4.6 element reflection. `outerHTML` is getter-only here: the
     // setter needs a parse-into-parent host service this lane does not have.
     for (key, id) in [

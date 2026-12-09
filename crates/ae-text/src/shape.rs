@@ -19,6 +19,11 @@
 //! right-to-left run in visual order, and a ligature glyph carries the cluster
 //! of its first component, so positional assignment would drop RTL glyphs and
 //! attach ligature glyphs to the wrong grapheme.
+//!
+//! Vertical text metrics follow CSS Writing Modes 4 §5.1 (`text-orientation`),
+//! §5.1.1 (upright typesetting uses vertical metrics, sideways typesetting uses
+//! horizontal metrics), §5.1.2 and UAX #50 (per-character orientation), and
+//! §4.2 (central and alphabetic baselines).
 
 use std::str::FromStr;
 
@@ -26,11 +31,11 @@ use harfrust::{
     Buffer, ClusterLevel, Direction, Feature, Language, Script, ShapeOptions, ShaperFont, Tag,
     shape,
 };
-use icu_properties::CodePointSetData;
 use icu_properties::props::{
     DefaultIgnorableCodePoint, EnumeratedProperty, GeneralCategory, NamedEnumeratedProperty,
-    Script as IcuScript,
+    Script as IcuScript, VerticalOrientation,
 };
+use icu_properties::{CodePointMapData, CodePointSetData};
 
 use crate::bidi::{BidiParams, resolved_levels};
 use crate::error::TextError;
@@ -209,8 +214,246 @@ pub struct Cluster {
 /// Shaped paragraph content in logical cluster order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapedText {
+    /// The paragraph text the clusters cover, in logical order.
+    pub text: String,
+    /// Used font size in CSS pixels.
+    pub size_px: f64,
     /// Logical clusters covering `text`.
     pub clusters: Vec<Cluster>,
+}
+
+/// A CSS `text-orientation` value, used when resolving vertical text metrics.
+///
+/// Spec: CSS Writing Modes 4 §5.1. The property only has an effect in vertical
+/// typographic modes, so it is consulted only by
+/// [`ShapedText::vertical_metrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TextOrientation {
+    /// Vertical scripts stay upright while horizontal-only scripts are rotated
+    /// 90° clockwise. This is the initial value.
+    #[default]
+    Mixed,
+    /// Every typographic character unit is typeset upright, in its standard
+    /// horizontal orientation.
+    Upright,
+    /// Every typographic character unit is rotated 90° clockwise, as if a
+    /// horizontal layout were turned on its side.
+    Sideways,
+}
+
+impl TextOrientation {
+    /// Parses a CSS `text-orientation` keyword.
+    ///
+    /// `sideways-right` is accepted as a legacy alias for `sideways`, as
+    /// CSS Writing Modes 4 §5.1 permits. The match is ASCII case-insensitive.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("mixed") {
+            Some(Self::Mixed)
+        } else if value.eq_ignore_ascii_case("upright") {
+            Some(Self::Upright)
+        } else if value.eq_ignore_ascii_case("sideways")
+            || value.eq_ignore_ascii_case("sideways-right")
+        {
+            Some(Self::Sideways)
+        } else {
+            None
+        }
+    }
+
+    /// The canonical CSS keyword.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Upright => "upright",
+            Self::Sideways => "sideways",
+        }
+    }
+}
+
+/// The resolved orientation of one typographic character unit in vertical text.
+///
+/// Spec: CSS Writing Modes 4 §5.1.1: an upright unit keeps its standard
+/// orientation and is placed with vertical metrics; a sideways unit is rotated
+/// 90° clockwise and keeps its horizontal metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlyphOrientation {
+    /// The glyph is typeset as-is, stacked down the line.
+    Upright,
+    /// The glyph run is rotated 90° clockwise.
+    Sideways,
+}
+
+impl GlyphOrientation {
+    /// Whether the glyph is typeset upright.
+    #[must_use]
+    pub const fn is_upright(self) -> bool {
+        matches!(self, Self::Upright)
+    }
+}
+
+/// Resolves the orientation of `ch` in a vertical writing mode.
+///
+/// Spec: CSS Writing Modes 4 §5.1 (`upright` and `sideways` force every
+/// character) and §5.1.2 (under `mixed`, the orientation comes from the UAX #50
+/// `Vertical_Orientation` property: `U`, `Tu`, and `Tr` upright, `R` sideways).
+#[must_use]
+pub fn glyph_orientation(ch: char, text_orientation: TextOrientation) -> GlyphOrientation {
+    match text_orientation {
+        TextOrientation::Upright => GlyphOrientation::Upright,
+        TextOrientation::Mixed if upright_in_mixed(ch) => GlyphOrientation::Upright,
+        TextOrientation::Sideways | TextOrientation::Mixed => GlyphOrientation::Sideways,
+    }
+}
+
+/// The `Vertical_Orientation` classification used by `mixed` typesetting.
+fn upright_in_mixed(ch: char) -> bool {
+    let orientation = CodePointMapData::<VerticalOrientation>::new().get(ch);
+    orientation == VerticalOrientation::Upright
+        || orientation == VerticalOrientation::TransformedUpright
+        || orientation == VerticalOrientation::TransformedRotated
+}
+
+/// Metrics for one cluster placed on a vertical line.
+///
+/// Spec: CSS Writing Modes 4 §5.1.1 and §4.2. Sideways clusters are composed
+/// with horizontal metrics, so their vertical advance is the shaped horizontal
+/// advance and their line width is the horizontal content box. Upright clusters
+/// need vertical metrics; this crate synthesizes them as a one-em square per
+/// character, which §5.1.1 permits ("The UA must synthesize vertical font
+/// metrics for fonts that lack them").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VerticalCluster {
+    /// Index of the source cluster in [`ShapedText::clusters`].
+    pub index: usize,
+    /// Resolved orientation of the cluster.
+    pub orientation: GlyphOrientation,
+    /// Advance in the inline base direction, in CSS pixels. Zero for clusters
+    /// that shaped to no advance, such as a newline, a ligature continuation,
+    /// or a default-ignorable character.
+    pub advance: f64,
+    /// Width across the line, in CSS pixels, from the line-under (line-left)
+    /// edge to the line-over (line-right) edge. Zero when the cluster has no
+    /// advance.
+    pub width: f64,
+    /// Distance from the line-under (line-left) edge to the dominant baseline,
+    /// in CSS pixels. Spec: CSS Writing Modes 4 §4.2; the central baseline is
+    /// used for upright typesetting and the alphabetic baseline for sideways
+    /// typesetting.
+    pub baseline_offset: f64,
+}
+
+/// Vertical metrics for a whole shaped paragraph.
+///
+/// The clusters are parallel to [`ShapedText::clusters`]: same length, same
+/// order, and [`VerticalCluster::index`] repeats the position. Distances are
+/// magnitudes along the inline and line axes; mapping them to physical edges
+/// for `vertical-rl` or `vertical-lr` (CSS Writing Modes 4 §3.2) is the
+/// caller's job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerticalMetrics {
+    /// Per-cluster vertical metrics in logical cluster order.
+    pub clusters: Vec<VerticalCluster>,
+}
+
+impl VerticalMetrics {
+    /// Number of clusters.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.clusters.len()
+    }
+
+    /// Whether the paragraph has no clusters.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.clusters.is_empty()
+    }
+
+    /// Iterates the clusters in logical order.
+    pub fn iter(&self) -> std::slice::Iter<'_, VerticalCluster> {
+        self.clusters.iter()
+    }
+
+    /// Total advance along the inline base direction, in CSS pixels.
+    #[must_use]
+    pub fn total_advance(&self) -> f64 {
+        self.clusters.iter().map(|cluster| cluster.advance).sum()
+    }
+
+    /// Widest cluster across the line, in CSS pixels.
+    #[must_use]
+    pub fn line_extent(&self) -> f64 {
+        self.clusters
+            .iter()
+            .map(|cluster| cluster.width)
+            .fold(0.0, f64::max)
+    }
+}
+
+impl<'a> IntoIterator for &'a VerticalMetrics {
+    type Item = &'a VerticalCluster;
+    type IntoIter = std::slice::Iter<'a, VerticalCluster>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.clusters.iter()
+    }
+}
+
+impl ShapedText {
+    /// Resolves vertical metrics for every cluster.
+    ///
+    /// Spec: CSS Writing Modes 4 §5.1.1. In a vertical typographic mode each
+    /// character is typeset either upright, with a synthesized one-em vertical
+    /// advance and the central baseline halfway across the em box, or sideways,
+    /// keeping the shaped horizontal advance and the rotated alphabetic
+    /// baseline. The orientation comes from the first scalar of each cluster,
+    /// which is its base character because clusters are graphemes.
+    #[must_use]
+    pub fn vertical_metrics(&self, text_orientation: TextOrientation) -> VerticalMetrics {
+        let clusters = self
+            .clusters
+            .iter()
+            .enumerate()
+            .map(|(index, cluster)| {
+                let slice = self
+                    .text
+                    .get(cluster.start..cluster.end)
+                    .unwrap_or_default();
+                let orientation = slice
+                    .chars()
+                    .next()
+                    .map_or(GlyphOrientation::Sideways, |ch| {
+                        glyph_orientation(ch, text_orientation)
+                    });
+                if cluster.advance.abs() <= f64::EPSILON {
+                    return VerticalCluster {
+                        index,
+                        orientation,
+                        advance: 0.0,
+                        width: 0.0,
+                        baseline_offset: 0.0,
+                    };
+                }
+                let (advance, width, baseline_offset) = match orientation {
+                    GlyphOrientation::Upright => (self.size_px, self.size_px, self.size_px / 2.0),
+                    GlyphOrientation::Sideways => (
+                        cluster.advance,
+                        cluster.ascent + cluster.descent,
+                        cluster.descent,
+                    ),
+                };
+                VerticalCluster {
+                    index,
+                    orientation,
+                    advance,
+                    width,
+                    baseline_offset,
+                }
+            })
+            .collect();
+        VerticalMetrics { clusters }
+    }
 }
 
 /// Shapes `text` with the default [`ShapeFeatures`].
@@ -284,7 +527,11 @@ pub fn shape_text_with(
         index = end;
     }
     mark_ligatures(&mut clusters);
-    Ok(ShapedText { clusters })
+    Ok(ShapedText {
+        text: text.to_owned(),
+        size_px: query.size_px,
+        clusters,
+    })
 }
 
 struct Piece {
@@ -1114,5 +1361,187 @@ mod tests {
     #[test]
     fn builtin_face_is_available_to_the_module() {
         assert!(builtin_face().is_ok());
+    }
+
+    // ----- vertical metrics -----
+
+    /// Aux Mono with glyph 34 (`A`) narrowed to half an em, so a vertical
+    /// advance synthesized from the em box is distinguishable from the
+    /// shaped horizontal advance.
+    fn narrow_a_font() -> Result<Vec<u8>, String> {
+        let mut tables = base_tables()?;
+        let hmtx = tables
+            .iter_mut()
+            .find(|(tag, _)| tag == b"hmtx")
+            .ok_or("missing hmtx")?;
+        let at = usize::from(GLYPH_A) * 4;
+        hmtx.1
+            .get_mut(at..at + 2)
+            .ok_or("short hmtx")?
+            .copy_from_slice(&500u16.to_be_bytes());
+        Ok(assemble(&tables))
+    }
+
+    fn vertical(text: &str, orientation: TextOrientation) -> Result<VerticalMetrics, String> {
+        let shaped = shape_text(text, &query(20.0), &builtin()?).map_err(|err| err.to_string())?;
+        Ok(shaped.vertical_metrics(orientation))
+    }
+
+    #[test]
+    fn mixed_orientation_stands_cjk_up_and_lays_latin_sideways() -> Result<(), String> {
+        let metrics = vertical("日A", TextOrientation::Mixed)?;
+        assert_eq!(metrics.len(), 2, "{metrics:?}");
+        let cjk = metrics.clusters[0];
+        assert_eq!(cjk.index, 0);
+        assert_eq!(cjk.orientation, GlyphOrientation::Upright);
+        assert!(near(cjk.advance, 20.0), "{cjk:?}");
+        assert!(near(cjk.width, 20.0), "{cjk:?}");
+        assert!(near(cjk.baseline_offset, 10.0), "{cjk:?}");
+        let latin = metrics.clusters[1];
+        assert_eq!(latin.index, 1);
+        assert_eq!(latin.orientation, GlyphOrientation::Sideways);
+        // Sideways text keeps its horizontal advance across the line and its
+        // ascent+descent across the line, with the alphabetic baseline.
+        assert!(near(latin.advance, 20.0), "{latin:?}");
+        assert!(near(latin.width, 20.0), "{latin:?}");
+        assert!(near(latin.baseline_offset, 4.0), "{latin:?}");
+        assert!(near(metrics.total_advance(), 40.0), "{metrics:?}");
+        assert!(near(metrics.line_extent(), 20.0), "{metrics:?}");
+        assert_eq!(metrics.iter().count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn upright_mode_stands_every_script_up() -> Result<(), String> {
+        let metrics = vertical("A日", TextOrientation::Upright)?;
+        assert_eq!(metrics.len(), 2, "{metrics:?}");
+        for cluster in &metrics.clusters {
+            assert_eq!(cluster.orientation, GlyphOrientation::Upright);
+            assert!(near(cluster.advance, 20.0), "{cluster:?}");
+            assert!(near(cluster.width, 20.0), "{cluster:?}");
+            assert!(near(cluster.baseline_offset, 10.0), "{cluster:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sideways_mode_rotates_every_script() -> Result<(), String> {
+        let metrics = vertical("日A", TextOrientation::Sideways)?;
+        assert_eq!(metrics.len(), 2, "{metrics:?}");
+        for cluster in &metrics.clusters {
+            assert_eq!(cluster.orientation, GlyphOrientation::Sideways);
+            assert!(near(cluster.advance, 20.0), "{cluster:?}");
+            assert!(near(cluster.width, 20.0), "{cluster:?}");
+            assert!(near(cluster.baseline_offset, 4.0), "{cluster:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_orientation_uses_the_vertical_orientation_property() {
+        // U+65E5 HAN CHARACTER SUN is U; U+0041 LATIN CAPITAL LETTER A is R.
+        assert_eq!(
+            glyph_orientation('日', TextOrientation::Mixed),
+            GlyphOrientation::Upright
+        );
+        assert_eq!(
+            glyph_orientation('A', TextOrientation::Mixed),
+            GlyphOrientation::Sideways
+        );
+        // U+3002 IDEOGRAPHIC FULL STOP is Tu and U+300C LEFT CORNER BRACKET is
+        // Tr; CSS Writing Modes 4 §5.1.2 typesets both upright.
+        assert_eq!(
+            glyph_orientation('。', TextOrientation::Mixed),
+            GlyphOrientation::Upright
+        );
+        assert_eq!(
+            glyph_orientation('「', TextOrientation::Mixed),
+            GlyphOrientation::Upright
+        );
+        // U+2014 EM DASH is R and rotates.
+        assert_eq!(
+            glyph_orientation('—', TextOrientation::Mixed),
+            GlyphOrientation::Sideways
+        );
+        assert!(GlyphOrientation::Upright.is_upright());
+        assert!(!GlyphOrientation::Sideways.is_upright());
+    }
+
+    #[test]
+    fn upright_advance_comes_from_the_em_box_not_the_horizontal_advance() -> Result<(), String> {
+        let fonts = fonts(&narrow_a_font()?)?;
+        let shaped = shape_text("A", &query(20.0), &fonts).map_err(|err| err.to_string())?;
+        assert!(near(shaped.clusters[0].advance, 10.0), "{shaped:?}");
+        let upright = shaped.vertical_metrics(TextOrientation::Upright);
+        assert!(near(upright.clusters[0].advance, 20.0), "{upright:?}");
+        let sideways = shaped.vertical_metrics(TextOrientation::Sideways);
+        assert!(near(sideways.clusters[0].advance, 10.0), "{sideways:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_advance_clusters_take_no_vertical_space() -> Result<(), String> {
+        let fonts = fonts(&layout_font()?)?;
+        let shaped = shape_text("fi", &query(20.0), &fonts).map_err(|err| err.to_string())?;
+        assert!(near(shaped.clusters[0].advance, 20.0));
+        assert!(shaped.clusters[1].ligature_continuation);
+        let metrics = shaped.vertical_metrics(TextOrientation::Mixed);
+        assert_eq!(metrics.len(), 2);
+        let ligature = metrics.clusters[0];
+        assert_eq!(ligature.index, 0);
+        assert_eq!(ligature.orientation, GlyphOrientation::Sideways);
+        assert!(near(ligature.advance, 20.0), "{ligature:?}");
+        let tail = metrics.clusters[1];
+        assert_eq!(tail.index, 1);
+        assert!(near(tail.advance, 0.0), "{tail:?}");
+        assert!(near(tail.width, 0.0), "{tail:?}");
+        assert!(near(tail.baseline_offset, 0.0), "{tail:?}");
+        assert!(near(metrics.total_advance(), 20.0));
+        Ok(())
+    }
+
+    #[test]
+    fn newline_cluster_does_not_advance_a_vertical_line() -> Result<(), String> {
+        let metrics = vertical("A\nB", TextOrientation::Upright)?;
+        assert_eq!(metrics.len(), 3, "{metrics:?}");
+        assert!(near(metrics.clusters[1].advance, 0.0), "{metrics:?}");
+        assert!(near(metrics.clusters[1].width, 0.0), "{metrics:?}");
+        assert!(near(metrics.total_advance(), 40.0), "{metrics:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn text_orientation_parses_css_keywords() {
+        assert_eq!(
+            TextOrientation::parse("mixed"),
+            Some(TextOrientation::Mixed)
+        );
+        assert_eq!(
+            TextOrientation::parse("Upright"),
+            Some(TextOrientation::Upright)
+        );
+        assert_eq!(
+            TextOrientation::parse("sideways"),
+            Some(TextOrientation::Sideways)
+        );
+        // CSS Writing Modes 4 §5.1 accepts sideways-right as a legacy alias.
+        assert_eq!(
+            TextOrientation::parse("sideways-right"),
+            Some(TextOrientation::Sideways)
+        );
+        assert_eq!(TextOrientation::parse("vertical"), None);
+        assert_eq!(TextOrientation::default(), TextOrientation::Mixed);
+        assert_eq!(TextOrientation::Mixed.as_str(), "mixed");
+        assert_eq!(TextOrientation::Upright.as_str(), "upright");
+        assert_eq!(TextOrientation::Sideways.as_str(), "sideways");
+    }
+
+    #[test]
+    fn empty_shaped_text_has_no_vertical_metrics() -> Result<(), String> {
+        let metrics = vertical("", TextOrientation::Mixed)?;
+        assert!(metrics.is_empty());
+        assert!(near(metrics.total_advance(), 0.0));
+        assert!(near(metrics.line_extent(), 0.0));
+        Ok(())
     }
 }

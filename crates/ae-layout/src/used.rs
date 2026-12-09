@@ -1088,7 +1088,7 @@ fn columns_of(style: &ComputedStyle, font: f64, root: f64) -> Result<ColumnSpec,
 }
 
 fn reject_column_extras(style: &ComputedStyle) -> Result<(), LayoutError> {
-    reject_keyword(style, "column-span", &["none"])?;
+    // `column-span` stays readable: `multicol` treats `all` as a spanning box.
     reject_keyword(style, "column-rule-style", &["none"])?;
     match style.get("column-rule") {
         None => Ok(()),

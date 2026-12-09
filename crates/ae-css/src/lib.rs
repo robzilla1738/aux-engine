@@ -13,6 +13,7 @@ pub mod contain;
 pub mod counter_style;
 pub mod media;
 pub mod parser;
+pub mod property;
 pub mod selector;
 mod sha256;
 pub mod starting_style;
@@ -87,6 +88,10 @@ pub use parser::{
     StyleBlockItem, parse_an_plus_b, parse_an_plus_b_str, parse_component_values,
     parse_component_values_str, parse_declaration_list, parse_declaration_list_from_values,
     parse_rules_from_values, parse_style_block_contents, parse_stylesheet_rules,
+};
+pub use property::{
+    PropertyRegistration, PropertyRuleError, PropertySyntax, PropertySyntaxError, SyntaxComponent,
+    SyntaxComponentName, SyntaxDataType, SyntaxMultiplier, parse_property_descriptors,
 };
 pub use stylesheet::{
     CompiledStyleRule, CssRule, FontFaceRule, ImportRule, KeyframeBlock, KeyframesRule, LayerName,

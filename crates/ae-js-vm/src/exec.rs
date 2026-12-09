@@ -1153,11 +1153,13 @@ impl<'gc> PropertyDesc<'gc> {
     }
 }
 
-/// One regexp match. `groups` are captures after the full match.
+/// One regexp match. `groups` are captures after the full match, in exact
+/// UTF-16 code units — a capture may hold an unpaired surrogate, which a
+/// `String` could only spell lossily (ECMA-262 §6.1.4).
 pub(crate) struct ReMatch {
     pub start: usize,
     pub end: usize,
-    pub groups: Vec<Option<String>>,
+    pub groups: Vec<Option<Vec<u16>>>,
     /// Named captures as (1-based group index, canonical name) pairs in
     /// capture-opening order — empty when the pattern declares no names.
     pub names: Vec<(u16, String)>,

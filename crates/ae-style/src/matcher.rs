@@ -1098,4 +1098,84 @@ mod tests {
         }
         assert!(matches_selector_list(&list, &leaf_el, &no_bloom));
     }
+
+    #[test]
+    fn has_adjacent_sibling_with_descendant_subject() {
+        // Spec: Selectors 4 §4.5 — `:has(+ .x .y)` anchors `.y` below the sibling root `.x`,
+        // which must itself be the anchor's adjacent next sibling.
+        let (tree, ns) = setup();
+        let root = tree.add("main", None);
+        let anchor = tree.add("div", Some(root));
+        tree.element(anchor).add_class("a");
+        let x = tree.add("section", Some(root));
+        tree.element(x).add_class("x");
+        let y = tree.add("span", Some(x));
+        tree.element(y).add_class("y");
+        let tail = tree.add("aside", Some(root));
+        // A `.y` inside the anchor itself must never satisfy the sibling-relative selector.
+        let inner = tree.add("em", Some(anchor));
+        tree.element(inner).add_class("y");
+
+        let el = tree.element(anchor);
+        assert!(matches("div:has(+ .x .y)", &el, &ns));
+        assert!(matches("div:has(+ .x > .y)", &el, &ns));
+        assert!(matches("div:has(~ .x .y)", &el, &ns));
+        assert!(!matches("div:has(+ .x .missing)", &el, &ns));
+        assert!(!matches("div:has(+ .y .y)", &el, &ns));
+        assert!(!matches("aside:has(~ .x .y)", &tree.element(tail), &ns));
+    }
+
+    #[test]
+    fn has_sibling_chains_cross_into_sibling_subtrees() {
+        // main > div.a, section.x > span.y, aside.z > em.w
+        let (tree, ns) = setup();
+        let root = tree.add("main", None);
+        let anchor = tree.add("div", Some(root));
+        let x = tree.add("section", Some(root));
+        let y = tree.add("span", Some(x));
+        let z = tree.add("aside", Some(root));
+        let w = tree.add("em", Some(z));
+        tree.element(x).add_class("x");
+        tree.element(y).add_class("y");
+        tree.element(z).add_class("z");
+        tree.element(w).add_class("w");
+
+        let el = tree.element(anchor);
+        assert!(matches("div:has(+ .x > .y)", &el, &ns));
+        assert!(matches("div:has(~ .x .y)", &el, &ns));
+        assert!(matches("div:has(~ .z > .w)", &el, &ns));
+        assert!(!matches("div:has(+ .z > .w)", &el, &ns));
+        assert!(!matches("div:has(~ .missing .y)", &el, &ns));
+    }
+
+    #[test]
+    fn has_leading_sibling_chains_do_not_escape_the_shared_parent() {
+        // Spec: Selectors 4 §14 — sibling combinators only relate elements with the same parent.
+        let (tree, ns) = setup();
+        let root = tree.add("main", None);
+        let left = tree.add("div", Some(root));
+        let a = tree.add("p", Some(left));
+        let right = tree.add("div", Some(root));
+        let x = tree.add("p", Some(right));
+        tree.element(x).add_class("x");
+        assert!(!matches("p:has(+ .x)", &tree.element(a), &ns));
+        assert!(!matches("p:has(~ .x)", &tree.element(a), &ns));
+    }
+
+    #[test]
+    fn has_inside_functional_pseudo_classes_matches() {
+        let (tree, ns) = setup();
+        let root = tree.add("main", None);
+        let parent = tree.add("div", Some(root));
+        let child = tree.add("span", Some(parent));
+        tree.element(parent).add_class("a");
+        tree.element(child).add_class("b");
+        let el = tree.element(parent);
+        assert!(matches("div:is(:has(> .b))", &el, &ns));
+        assert!(matches("div:where(:has(> .b))", &el, &ns));
+        assert!(!matches("div:not(:has(> .b))", &el, &ns));
+        assert!(matches("div:not(:has(> .missing))", &el, &ns));
+        assert!(matches("div:nth-child(1 of :has(> .b))", &el, &ns));
+        assert!(!matches("div:nth-child(2 of :has(> .b))", &el, &ns));
+    }
 }

@@ -1069,6 +1069,23 @@ const ROOT_UNIT_SYMBOLS: &[(&str, &str)] = &[
     ("terabyte", "TB"),
 ];
 
+/// The CLDR plural category of `probe` under the locale's cardinal rules.
+fn plural_count(locale: &Locale, probe: &Decimal) -> String {
+    use icu_plurals::{PluralCategory, PluralOperands, PluralRules};
+    let Ok(rules) = PluralRules::try_new_cardinal(locale.into()) else {
+        return "other".to_owned();
+    };
+    match rules.category_for(PluralOperands::from(probe)) {
+        PluralCategory::Zero => "zero",
+        PluralCategory::One => "one",
+        PluralCategory::Two => "two",
+        PluralCategory::Few => "few",
+        PluralCategory::Many => "many",
+        PluralCategory::Other => "other",
+    }
+    .to_owned()
+}
+
 fn is_affix_literal(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{61c}' | '(' | ')')
 }
@@ -1549,6 +1566,15 @@ impl<'a> Formatter<'a> {
         const PLACEHOLDER: &str = "\u{fffc}";
         let unit = self.opt("unit");
         let width = self.opt("unitDisplay");
+        // CLDR's named compound patterns (`speed-kilometer-per-hour`) are a
+        // separate dataset that ICU4X 2.4 does not compile; the CLDR 49
+        // supplement carries them for the locales that need them.
+        let count = plural_count(&self.locale, probe);
+        if let Some(pattern) = super::cldr49::unit_pattern(&self.locale, unit, width, &count)
+            && let Some((prefix, suffix)) = pattern.split_once("{0}")
+        {
+            return (prefix.to_owned(), suffix.to_owned());
+        }
         let Some((numerator, denominator)) = unit.split_once("-per-") else {
             return self.single_unit_affixes(unit, width, probe);
         };
@@ -1625,6 +1651,11 @@ impl<'a> Formatter<'a> {
         // removed, as in "+$2.90–3.10".
         if matches!(self.opt("signDisplay"), "always" | "exceptZero") {
             collapse_explicit_sign(&mut first, &mut second);
+        } else {
+            // ICU collapses a currency/unit affix shared by both ends into the
+            // end of the range ("3–5 €"); prefix affixes stay repeated
+            // ("€3 – €5").
+            collapse_shared_suffix(&mut first, &second);
         }
         for part in &mut first {
             part.source = Some("startRange");
@@ -1632,15 +1663,19 @@ impl<'a> Formatter<'a> {
         for part in &mut second {
             part.source = Some("endRange");
         }
-        // CLDR root range pattern `{0}–{1}`, spaced when either adjoining
-        // part is not a digit run (ICU range spacing rule).
+        // The locale's CLDR `miscPatterns` range literal; ICU spaces it when
+        // either adjoining part is not a digit run.
+        let literal = super::cldr49::range_separator(&self.locale).unwrap_or(RANGE_SEPARATOR);
         let numeric_edge = |part: Option<&FPart>| {
             part.is_some_and(|p| matches!(p.kind, "integer" | "fraction" | "infinity"))
         };
-        let separator = if numeric_edge(first.last()) && numeric_edge(second.first()) {
-            RANGE_SEPARATOR.to_owned()
+        let separator = if numeric_edge(first.last()) && numeric_edge(second.first())
+            || literal.starts_with(' ')
+            || literal.ends_with(' ')
+        {
+            literal.to_owned()
         } else {
-            format!(" {RANGE_SEPARATOR} ")
+            format!(" {literal} ")
         };
         let mut out = first;
         out.push(FPart {
@@ -1652,6 +1687,35 @@ impl<'a> Formatter<'a> {
         out.extend(second);
         out
     }
+}
+
+/// Moves a trailing currency/unit affix shared by both range ends onto the
+/// end of the range, as ICU's number range formatter does for suffix patterns.
+fn collapse_shared_suffix(first: &mut Vec<FPart>, second: &[FPart]) {
+    let Some(start) = suffix_start(second) else {
+        return;
+    };
+    let tail = &second[start..];
+    if first.len() > tail.len() && first.ends_with(tail) {
+        first.truncate(first.len() - tail.len());
+    }
+}
+
+/// The index where a trailing `[literal] affix` run begins.
+fn suffix_start(parts: &[FPart]) -> Option<usize> {
+    let mut start = parts.len();
+    if !parts.last().is_some_and(is_style_affix) {
+        return None;
+    }
+    start -= 1;
+    if start > 0 && parts[start - 1].kind == "literal" {
+        start -= 1;
+    }
+    Some(start)
+}
+
+fn is_style_affix(part: &FPart) -> bool {
+    matches!(part.kind, "currency" | "unit")
 }
 
 /// Removes the repeated sign and style affixes that a range with an explicit

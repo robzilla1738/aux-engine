@@ -237,6 +237,9 @@ fn display_name<'gc>(
                     .filter(|symbol| symbol != code)
             }
         }
+        // ICU4X ships no CLDR calendar (or date-time-field) display names; the
+        // CLDR 49 supplement carries the calendar type names.
+        "calendar" => super::cldr49::calendar_name(&locale, code).map(str::to_owned),
         _ => None,
     })
 }

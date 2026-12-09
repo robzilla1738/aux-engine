@@ -24,6 +24,7 @@ use crate::cell::{JsCell, KIND_INTL, KIND_ORDINARY, Key};
 use crate::exec::{Fail, Interp, PKey, PropertyDesc, Val, fail_gc};
 use crate::native::{self, SYM_TO_STRING_TAG};
 
+mod cldr49;
 mod collator;
 pub(crate) mod datetime;
 mod digits;
@@ -794,6 +795,12 @@ pub(crate) const DEFAULT_LOCALE: &str = "en-US";
 pub(crate) fn is_available(id: &LanguageIdentifier) -> bool {
     if !id.variants.is_empty() || id.language.is_unknown() {
         return false;
+    }
+    // Languages whose CLDR data the bundled supplement provides (ICU4X 2.4
+    // omits their plural rules from its compiled data, so its display-name
+    // probe below would otherwise reject them).
+    if cldr49::has_language(id.language.as_str()) {
+        return true;
     }
     let data_locale = DataLocale::from(id);
     DataProvider::<icu_experimental::displaynames::provider::LocaleNamesLanguageV0>::load(

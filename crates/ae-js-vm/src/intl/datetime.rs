@@ -1626,8 +1626,9 @@ pub(crate) fn format_parts(
 }
 
 /// Replaces the AM/PM text ICU4X produces for a `B` pattern field with the
-/// locale's flexible day-period name (`DayPeriodNames::flexible_day_period`,
-/// whose fieldset-side support ICU4X has not landed yet).
+/// locale's flexible day-period name: ICU4X's day-period data when it carries
+/// one, else the CLDR supplement (ICU4X omits flexible names for locales whose
+/// CLDR skeletons do not use `B`, English among them).
 fn apply_flexible_day_period(
     parts: &mut [FPart],
     width: Option<usize>,
@@ -1635,7 +1636,9 @@ fn apply_flexible_day_period(
     hour: icu_time::Hour,
 ) {
     let Some(width) = width else { return };
-    let Some(name) = flexible_day_period(locale, width, hour) else {
+    let Some(name) = flexible_day_period(locale, width, hour)
+        .or_else(|| super::cldr49::day_period(locale, width, u8::from(hour)).map(str::to_owned))
+    else {
         return;
     };
     for part in parts {

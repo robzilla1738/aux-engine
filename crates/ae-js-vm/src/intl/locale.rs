@@ -161,19 +161,32 @@ pub(super) fn call<'gc>(
             }
         }
         // Spec: ECMA-402 §15.3.x Intl.Locale.prototype.getCalendars —
-        // the `ca` keyword, else the region's CLDR preferred calendar
-        // followed by the Gregorian calendar every region also uses.
+        // the `ca` keyword, else the region's ordered CLDR calendar
+        // preference list.
         N_GET_CALENDARS => {
             let list = match tag::keyword(&locale, tag::KEY_CA) {
                 Some(calendar) => vec![calendar],
                 None => {
-                    let preferred =
-                        super::datetime::default_calendar(&info_locale(&locale).to_string());
-                    let mut list = vec![preferred.to_owned()];
-                    if preferred != "gregory" {
-                        list.push("gregory".to_owned());
+                    let info = info_locale(&locale);
+                    let region = info
+                        .id
+                        .region
+                        .map_or_else(|| "001".to_owned(), |region| region.to_string());
+                    match super::cldr49::calendar_preference(&region) {
+                        Some(calendars) => {
+                            calendars.iter().map(|name| (*name).to_owned()).collect()
+                        }
+                        // Without preference data, report the preferred
+                        // calendar followed by the Gregorian one.
+                        None => {
+                            let preferred = super::datetime::default_calendar(&info.to_string());
+                            let mut list = vec![preferred.to_owned()];
+                            if preferred != "gregory" {
+                                list.push("gregory".to_owned());
+                            }
+                            list
+                        }
                     }
-                    list
                 }
             };
             super::array_from_strings(vm, &list)

@@ -1,5 +1,5 @@
 use ae_base::NodeSlot;
-use ae_html::{ShadowRootMode, SlotAssignmentMode};
+use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};
 
 use crate::{
     ClosedBy, CustomElementDefinition, CustomElementState, DialogPointer, Document, DomError,
@@ -1405,5 +1405,456 @@ fn element_text_content_skips_comments_but_child_offsets_count_them() -> Result<
     assert_eq!(doc.range_to_string(id)?, "cd");
     let whole = doc.create_range(div, 0, div, 3)?;
     assert_eq!(doc.range_to_string(whole)?, "abcd");
+    Ok(())
+}
+
+fn must_node(node: Option<NodeSlot>) -> Result<NodeSlot, DomError> {
+    node.ok_or(DomError::InvalidNode)
+}
+
+fn attached_div(doc: &mut Document) -> Result<NodeSlot, DomError> {
+    let div = doc.create_element("div")?;
+    doc.append_child(doc.root(), div)?;
+    Ok(div)
+}
+
+#[test]
+fn set_inner_html_parses_elements_text_entities_and_comments() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<b>a</b> &amp; <i>c</i><!--x-->")?;
+
+    let children = doc.children(div);
+    assert_eq!(children.len(), 4);
+    let bold = children[0];
+    assert_eq!(doc.node_name(bold)?, "B");
+    assert_eq!(doc.text(must_node(doc.first_child(bold)?)?)?, "a");
+    assert_eq!(doc.text(children[1])?, " & ");
+    assert_eq!(doc.node_name(children[2])?, "I");
+    assert_eq!(doc.node_type(children[3])?, 8);
+    assert_eq!(doc.character_data(children[3])?, "x");
+    assert_eq!(doc.inner_html(div)?, "<b>a</b> &amp; <i>c</i><!--x-->");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_table_context_foster_parents() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let table = doc.create_element("table")?;
+    doc.append_child(doc.root(), table)?;
+    doc.set_inner_html(table, "abc<tr><td>1</td></tr>")?;
+
+    let children = doc.children(table);
+    assert_eq!(children.len(), 2);
+    assert_eq!(doc.text(children[0])?, "abc");
+    assert_eq!(doc.node_name(children[1])?, "TBODY");
+    assert_eq!(
+        doc.inner_html(table)?,
+        "abc<tbody><tr><td>1</td></tr></tbody>"
+    );
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_table_body_context_keeps_rows() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let table = doc.create_element("table")?;
+    doc.append_child(doc.root(), table)?;
+    doc.set_inner_html(table, "<tbody id=body></tbody>")?;
+    let body = must_node(doc.first_child(table)?)?;
+    assert_eq!(doc.attribute(body, "id")?, Some("body"));
+
+    doc.set_inner_html(body, "<tr><td>y</td></tr>")?;
+    assert_eq!(doc.inner_html(body)?, "<tr><td>y</td></tr>");
+    assert_eq!(
+        doc.inner_html(table)?,
+        "<tbody id=\"body\"><tr><td>y</td></tr></tbody>"
+    );
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_select_context_keeps_options() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let select = doc.create_element("select")?;
+    doc.append_child(doc.root(), select)?;
+    doc.set_inner_html(
+        select,
+        "<option>a</option><optgroup><option>b</option></optgroup>",
+    )?;
+
+    assert_eq!(
+        doc.inner_html(select)?,
+        "<option>a</option><optgroup><option>b</option></optgroup>"
+    );
+    let option = must_node(doc.first_child(select)?)?;
+    let text = must_node(doc.first_child(option)?)?;
+    assert_eq!(doc.text(text)?, "a");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_imports_svg_foreign_content() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(
+        div,
+        "<svg viewBox=\"0 0 1 1\"><circle cx=\"1\"/><foreignObject><div>x</div></foreignObject><use xlink:href=\"#a\"/></svg>",
+    )?;
+
+    let svg = must_node(doc.first_child(div)?)?;
+    assert_eq!(doc.node_type(svg)?, 1);
+    assert_eq!(doc.node_name(svg)?, "svg");
+    assert_eq!(doc.attribute(svg, "viewBox")?, Some("0 0 1 1"));
+
+    let circle = must_node(doc.first_child(svg)?)?;
+    assert_eq!(doc.node_name(circle)?, "circle");
+    let foreign = must_node(doc.next_sibling(circle)?)?;
+    assert_eq!(doc.node_name(foreign)?, "foreignObject");
+    let html_div = must_node(doc.first_child(foreign)?)?;
+    assert_eq!(doc.node_name(html_div)?, "DIV");
+    let use_element = must_node(doc.next_sibling(foreign)?)?;
+    assert_eq!(doc.attribute(use_element, "xlink:href")?, Some("#a"));
+
+    assert_eq!(
+        doc.inner_html(div)?,
+        "<svg viewBox=\"0 0 1 1\"><circle cx=\"1\"></circle><foreignObject><div>x</div></foreignObject><use xlink:href=\"#a\"></use></svg>"
+    );
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_imports_mathml_foreign_content() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<math><mi>x</mi></math>")?;
+
+    let math = must_node(doc.first_child(div)?)?;
+    assert_eq!(doc.node_name(math)?, "math");
+    let mi = must_node(doc.first_child(math)?)?;
+    assert_eq!(doc.node_name(mi)?, "mi");
+    assert_eq!(doc.inner_html(div)?, "<math><mi>x</mi></math>");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_keeps_script_raw_text() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<script>if (a < b) x&y;</script>")?;
+
+    let script = must_node(doc.first_child(div)?)?;
+    let text = must_node(doc.first_child(script)?)?;
+    assert_eq!(doc.text(text)?, "if (a < b) x&y;");
+    assert_eq!(doc.inner_html(script)?, "if (a < b) x&y;");
+    assert_eq!(doc.inner_html(div)?, "<script>if (a < b) x&y;</script>");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_serializes_void_elements_without_end_tags() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<br><img src=x><input disabled>")?;
+
+    assert_eq!(
+        doc.inner_html(div)?,
+        "<br><img src=\"x\"><input disabled=\"\">"
+    );
+    let img = must_node(doc.next_sibling(must_node(doc.first_child(div)?)?)?)?;
+    assert_eq!(doc.node_name(img)?, "IMG");
+    assert_eq!(doc.first_child(img)?, None);
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_runs_adoption_agency_for_nested_formatting() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "a<b>b<i>c</b>d</i>e")?;
+
+    assert_eq!(doc.inner_html(div)?, "a<b>b<i>c</i></b><i>d</i>e");
+    let children = doc.children(div);
+    assert_eq!(children.len(), 4);
+    assert_eq!(doc.node_name(children[1])?, "B");
+    let inner_i = must_node(doc.last_child(children[1])?)?;
+    assert_eq!(doc.node_name(inner_i)?, "I");
+    assert_eq!(doc.node_name(children[2])?, "I");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_replaces_and_clears_children() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<i>old</i>")?;
+    let old = must_node(doc.first_child(div)?)?;
+
+    doc.set_inner_html(div, "<b>new</b>")?;
+    assert_eq!(doc.parent(old)?, None);
+    assert_eq!(doc.inner_html(div)?, "<b>new</b>");
+    assert_eq!(doc.children(div).len(), 1);
+
+    doc.set_inner_html(div, "")?;
+    assert_eq!(doc.children(div).len(), 0);
+    assert_eq!(doc.inner_html(div)?, "");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_rejects_non_element_receivers() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let text = doc.create_text("x")?;
+    let comment = doc.create_comment("x")?;
+    let fragment = doc.create_document_fragment()?;
+
+    assert!(matches!(
+        doc.set_inner_html(text, "a"),
+        Err(DomError::TypeMismatch)
+    ));
+    assert!(matches!(
+        doc.set_inner_html(comment, "a"),
+        Err(DomError::TypeMismatch)
+    ));
+    assert!(matches!(
+        doc.set_inner_html(fragment, "a"),
+        Err(DomError::TypeMismatch)
+    ));
+    assert!(matches!(
+        doc.set_inner_html(doc.root(), "a"),
+        Err(DomError::TypeMismatch)
+    ));
+    assert!(matches!(doc.inner_html(text), Err(DomError::TypeMismatch)));
+    assert!(matches!(
+        doc.inner_html(doc.root()),
+        Err(DomError::TypeMismatch)
+    ));
+    assert!(matches!(doc.outer_html(text), Err(DomError::TypeMismatch)));
+    assert!(matches!(
+        doc.outer_html(comment),
+        Err(DomError::TypeMismatch)
+    ));
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_rejects_stale_receivers() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let stale = NodeSlot::new(u32::MAX, 0);
+    assert!(matches!(
+        doc.set_inner_html(stale, "a"),
+        Err(DomError::InvalidNode)
+    ));
+    assert!(matches!(doc.inner_html(stale), Err(DomError::InvalidNode)));
+    assert!(matches!(doc.outer_html(stale), Err(DomError::InvalidNode)));
+    Ok(())
+}
+
+#[test]
+fn inner_html_escapes_text_attributes_and_non_ascii() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_text_content(div, "a&b<c>d\"e\u{a0}f é")?;
+    assert_eq!(doc.inner_html(div)?, "a&amp;b&lt;c&gt;d\"e&nbsp;f é");
+
+    doc.set_text_content(div, "")?;
+    doc.set_attribute(div, "title", "a&b\"c\u{a0}d<e")?;
+    doc.set_attribute(div, "z", "1")?;
+    assert_eq!(
+        doc.outer_html(div)?,
+        "<div title=\"a&amp;b&quot;c&nbsp;d<e\" z=\"1\"></div>"
+    );
+    Ok(())
+}
+
+#[test]
+fn outer_html_includes_element_and_fragment_children() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<b>x</b>")?;
+    assert_eq!(doc.outer_html(div)?, "<div><b>x</b></div>");
+
+    let fragment = doc.create_document_fragment()?;
+    let text = doc.create_text("x&")?;
+    let element = doc.create_element("em")?;
+    doc.append_child(fragment, text)?;
+    doc.append_child(fragment, element)?;
+    assert_eq!(doc.outer_html(fragment)?, "x&amp;<em></em>");
+    Ok(())
+}
+
+#[test]
+fn inner_html_round_trips_through_the_soa_dom() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    let source = "<p class=\"a\">one &amp; two</p><ul><li>x</li><li>y</li></ul><!--c-->";
+    doc.set_inner_html(div, source)?;
+    let first = doc.inner_html(div)?;
+    assert_eq!(first, source);
+
+    let other = doc.create_element("div")?;
+    doc.set_inner_html(other, &first)?;
+    assert_eq!(doc.inner_html(other)?, first);
+    Ok(())
+}
+
+#[test]
+fn template_inner_html_targets_template_contents() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<template><b>x</b></template>")?;
+
+    let template = must_node(doc.first_child(div)?)?;
+    assert_eq!(doc.node_name(template)?, "TEMPLATE");
+    assert_eq!(doc.children(template).len(), 0);
+    let contents = must_node(doc.template_contents(template)?)?;
+    assert_eq!(doc.children(contents).len(), 1);
+    assert_eq!(doc.inner_html(template)?, "<b>x</b>");
+    assert_eq!(doc.outer_html(template)?, "<template><b>x</b></template>");
+    assert_eq!(doc.inner_html(div)?, "<template><b>x</b></template>");
+
+    doc.set_inner_html(template, "<i>y</i>")?;
+    assert_eq!(doc.children(template).len(), 0);
+    assert_eq!(doc.inner_html(template)?, "<i>y</i>");
+    assert_eq!(doc.text_content(template)?, "y");
+    assert_eq!(doc.outer_html(template)?, "<template><i>y</i></template>");
+    Ok(())
+}
+
+#[test]
+fn nested_template_contents_survive_import_and_serialization() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(
+        div,
+        "<template><span>a</span><template><b>n</b></template></template>",
+    )?;
+
+    let template = must_node(doc.first_child(div)?)?;
+    let contents = must_node(doc.template_contents(template)?)?;
+    let inner_template = must_node(doc.last_child(contents)?)?;
+    assert_eq!(doc.node_name(inner_template)?, "TEMPLATE");
+    let inner_contents = must_node(doc.template_contents(inner_template)?)?;
+    assert_eq!(doc.outer_html(inner_contents)?, "<b>n</b>");
+    assert_eq!(
+        doc.outer_html(template)?,
+        "<template><span>a</span><template><b>n</b></template></template>"
+    );
+    Ok(())
+}
+
+#[test]
+fn cloned_template_keeps_its_contents() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<template><b>x</b></template>")?;
+    let template = must_node(doc.first_child(div)?)?;
+    let clone = doc.clone_node(template, true)?;
+
+    assert_eq!(doc.inner_html(clone)?, "<b>x</b>");
+    assert_eq!(doc.outer_html(clone)?, "<template><b>x</b></template>");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_updates_selection_through_remove_steps() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<b>hello</b>")?;
+    let bold = must_node(doc.first_child(div)?)?;
+    let text = must_node(doc.first_child(bold)?)?;
+    doc.set_selection(text, 1, text, 4)?;
+
+    doc.set_inner_html(div, "<i>new</i>")?;
+    let range = doc.selection().range().ok_or(DomError::NotFound)?;
+    assert_eq!(range.start().node, div);
+    assert_eq!(range.start().offset, 0);
+    assert_eq!(range.end().node, div);
+    assert_eq!(range.end().offset, 0);
+    assert!(range.is_collapsed());
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_rejects_processing_instruction_input() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "<b>keep</b>")?;
+    assert!(matches!(
+        doc.set_inner_html(div, "<?php x ?>"),
+        Err(DomError::NotSupported)
+    ));
+    // Import failed before mutation, so the previous children survive.
+    assert_eq!(doc.inner_html(div)?, "<b>keep</b>");
+    Ok(())
+}
+
+#[test]
+fn html_names_serialize_lowercase_and_foreign_names_keep_their_case() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(
+        div,
+        "<DIV CLASS=X><svg><linearGradient ID=g></linearGradient></svg></DIV>",
+    )?;
+
+    assert_eq!(
+        doc.inner_html(div)?,
+        "<div class=\"X\"><svg><linearGradient id=\"g\"></linearGradient></svg></div>"
+    );
+    let outer = must_node(doc.first_child(div)?)?;
+    assert_eq!(doc.node_name(outer)?, "DIV");
+    let svg = must_node(doc.first_child(outer)?)?;
+    let gradient = must_node(doc.first_child(svg)?)?;
+    assert_eq!(doc.node_name(gradient)?, "linearGradient");
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_uses_the_receiver_namespace_as_context() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let svg = doc.create_element_ns(Namespace::Svg, "g")?;
+    doc.append_child(doc.root(), svg)?;
+    doc.set_inner_html(svg, "<circle r=\"1\" /><text>hi</text>")?;
+
+    let circle = must_node(doc.first_child(svg)?)?;
+    assert_eq!(doc.node_name(circle)?, "circle");
+    assert_eq!(doc.attribute(circle, "r")?, Some("1"));
+    assert_eq!(
+        doc.inner_html(svg)?,
+        "<circle r=\"1\"></circle><text>hi</text>"
+    );
+    Ok(())
+}
+
+#[test]
+fn outer_html_serializes_document_children_and_doctypes() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let doctype = doc.create_document_type("html", "", "")?;
+    doc.append_child(doc.root(), doctype)?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let body = doc.create_element("body")?;
+    doc.append_child(html, body)?;
+    doc.set_text_content(body, "x")?;
+
+    assert_eq!(
+        doc.outer_html(doc.root())?,
+        "<!DOCTYPE html><html><body>x</body></html>"
+    );
+    Ok(())
+}
+
+#[test]
+fn set_inner_html_coalesces_adjacent_text_as_the_parser_does() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let div = attached_div(&mut doc)?;
+    doc.set_inner_html(div, "a&amp;b&#x20;c")?;
+
+    let children = doc.children(div);
+    assert_eq!(children.len(), 1);
+    assert_eq!(doc.node_type(children[0])?, 3);
+    assert_eq!(doc.text(children[0])?, "a&b c");
+    assert_eq!(doc.inner_html(div)?, "a&amp;b c");
     Ok(())
 }

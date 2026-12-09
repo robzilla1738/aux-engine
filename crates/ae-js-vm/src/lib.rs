@@ -9471,4 +9471,228 @@ mod dom_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn dom_tree_walker_traversal_and_node_filter() -> Result<(), VmError> {
+        // The walker sweep evaluates ~90 scripts in one realm, and linked
+        // bytecode is kept append-only, so this test needs more than the shared
+        // small cage.
+        let mut realm = Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 128 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            nursery_semi_space_bytes: 4 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            tenure_age: 2,
+        })?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        // body > (div#a > (span#a1 > "one", span#a2 > "two"), div#b > p)
+        eval(
+            &mut realm,
+            "var body = document.body;
+             function add(parent, name, text) {
+               var node = document.createElement(name);
+               parent.appendChild(node);
+               if (text !== undefined) node.appendChild(document.createTextNode(text));
+               return node;
+             }
+             var a = add(body, 'div');
+             var a1 = add(a, 'span', 'one');
+             var a2 = add(a, 'span', 'two');
+             var b = add(body, 'div');
+             var b1 = add(b, 'p');
+             function throwsName(fn) {
+               try { fn(); return 'no throw'; } catch (e) { return e.name; }
+             }
+             function collect(walker, step) {
+               var names = [], node;
+               while ((node = walker[step]())) names.push(node.nodeName);
+               return names.join(',');
+             }
+             function forward(root, show, filter) {
+               return collect(document.createTreeWalker(root, show, filter), 'nextNode');
+             }",
+        )?;
+
+        for source in [
+            // Interface surface (WHATWG DOM §6.2, §6.3).
+            "typeof TreeWalker === 'function'",
+            "typeof NodeFilter === 'function'",
+            "NodeFilter.FILTER_ACCEPT === 1",
+            "NodeFilter.FILTER_REJECT === 2",
+            "NodeFilter.FILTER_SKIP === 3",
+            "NodeFilter.SHOW_ALL === 0xFFFFFFFF",
+            "NodeFilter.SHOW_ELEMENT === 1",
+            "NodeFilter.SHOW_TEXT === 4",
+            "NodeFilter.SHOW_CDATA_SECTION === 8",
+            "NodeFilter.SHOW_COMMENT === 0x80",
+            "NodeFilter.SHOW_DOCUMENT === 0x100",
+            "NodeFilter.SHOW_DOCUMENT_FRAGMENT === 0x400",
+            "NodeFilter.prototype.FILTER_ACCEPT === 1",
+            "NodeFilter.prototype.SHOW_TEXT === 4",
+            "TreeWalker.prototype.nextNode.length === 0",
+            "document.createTreeWalker.length === 1",
+            "Object.prototype.toString.call(document.createTreeWalker(body)) === '[object TreeWalker]'",
+            // Defaults: current starts at root, SHOW_ALL, no filter.
+            "document.createTreeWalker(body).root === body",
+            "document.createTreeWalker(body).currentNode === body",
+            "document.createTreeWalker(body).whatToShow === 0xFFFFFFFF",
+            "document.createTreeWalker(body).filter === null",
+            "document.createTreeWalker(body, undefined).whatToShow === 0xFFFFFFFF",
+            "document.createTreeWalker(body, 0, null).filter === null",
+            "document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT, null).whatToShow === 1",
+            // `whatToShow` is an unsigned long: modulo 2^32, not clamped.
+            "document.createTreeWalker(body, 4294967296).whatToShow === 0",
+            "document.createTreeWalker(body, -1).whatToShow === 0xFFFFFFFF",
+            // The filter object is returned by identity.
+            "var keep = function () { return 1; }; document.createTreeWalker(body, 0, keep).filter === keep",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Full pre-order traversal, forward and backward.
+        assert_eval(
+            &mut realm,
+            "forward(body, NodeFilter.SHOW_ALL)",
+            "DIV,SPAN,#text,SPAN,#text,DIV,P",
+        )?;
+        assert_eval(
+            &mut realm,
+            "forward(body, NodeFilter.SHOW_ELEMENT)",
+            "DIV,SPAN,SPAN,DIV,P",
+        )?;
+        assert_eval(
+            &mut realm,
+            "forward(body, NodeFilter.SHOW_TEXT)",
+            "#text,#text",
+        )?;
+        assert_eval(
+            &mut realm,
+            "forward(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)",
+            "DIV,SPAN,#text,SPAN,#text,DIV,P",
+        )?;
+        assert_eval(&mut realm, "forward(body, NodeFilter.SHOW_COMMENT)", "")?;
+        assert_eval(
+            &mut realm,
+            "var wf = document.createTreeWalker(body);
+             collect(wf, 'nextNode');
+             collect(wf, 'previousNode')",
+            "DIV,#text,SPAN,#text,SPAN,DIV,BODY",
+        )?;
+
+        // FILTER_SKIP descends into the node, FILTER_REJECT prunes the subtree.
+        assert_eval(
+            &mut realm,
+            "var spans = function (node) {
+               if (node.nodeName === 'SPAN') return NodeFilter.FILTER_ACCEPT;
+               return node.nodeType === 1 ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_REJECT;
+             };
+             forward(body, NodeFilter.SHOW_ALL, spans)",
+            "SPAN,SPAN",
+        )?;
+        assert_eval(
+            &mut realm,
+            "var onlyP = function (node) {
+               return node.nodeName === 'P' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+             };
+             forward(body, NodeFilter.SHOW_ALL, onlyP)",
+            "",
+        )?;
+        assert_eval(
+            &mut realm,
+            "forward(body, NodeFilter.SHOW_ELEMENT, {
+               acceptNode: function (node) { return node.nodeName === 'P' ? 1 : 3; }
+             })",
+            "P",
+        )?;
+        // A filter that skips every node still visits the whole subtree.
+        assert_eval(
+            &mut realm,
+            "document.createTreeWalker(body, 0xFFFFFFFF, function () { return 3; }).nextNode() === null",
+            "true",
+        )?;
+        // The return value is an unsigned short: 1.7 truncates to FILTER_ACCEPT.
+        assert_eval(
+            &mut realm,
+            "document.createTreeWalker(body, 0xFFFFFFFF, function () { return 1.7; }).nextNode() === a",
+            "true",
+        )?;
+
+        // The whatToShow mask answers before the callback runs.
+        assert_eval(
+            &mut realm,
+            "var calls = 0;
+             document.createTreeWalker(body, NodeFilter.SHOW_TEXT, function () { calls++; return 1; }).nextNode();
+             calls === 1",
+            "true",
+        )?;
+
+        // Child and sibling traversal.
+        for source in [
+            "var we = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); we.firstChild() === a",
+            "var we2 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); we2.lastChild() === b",
+            "var we3 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); we3.currentNode = a; we3.nextSibling() === b",
+            "var we4 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); we4.currentNode = b; we4.previousSibling() === a",
+            "document.createTreeWalker(body, 0xFFFFFFFF, spans).firstChild() === a1",
+            "document.createTreeWalker(body, 0xFFFFFFFF, spans).lastChild() === a2",
+            "document.createTreeWalker(body, 0xFFFFFFFF, onlyP).firstChild() === null",
+            "document.createTreeWalker(body, 0xFFFFFFFF, onlyP).lastChild() === null",
+            // A rejected sibling prunes its subtree; a skipped one is descended.
+            "var wr = document.createTreeWalker(body, 0xFFFFFFFF, onlyP); wr.currentNode = a; wr.nextSibling() === null",
+            "var wskip = document.createTreeWalker(body, 0xFFFFFFFF, spans); wskip.currentNode = a1; wskip.nextSibling() === a2",
+            // parentNode walks up through accepted ancestors and can answer the root.
+            "var wp = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wp.currentNode = a1; wp.parentNode() === a",
+            "var wp2 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wp2.currentNode = a; wp2.parentNode() === body",
+            "var wp3 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wp3.currentNode = body; wp3.parentNode() === null",
+            "var wp4 = document.createTreeWalker(body, 0xFFFFFFFF, spans); wp4.currentNode = a1.firstChild; wp4.parentNode() === a1",
+            "var wp5 = document.createTreeWalker(body, 0xFFFFFFFF, spans); wp5.currentNode = a1; wp5.parentNode() === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `currentNode` is a writable Node attribute with no containment check.
+        for source in [
+            "var wc = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wc.currentNode = a2; wc.nextNode() === b",
+            "var wc2 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wc2.currentNode = a; wc2.currentNode === a",
+            "var wc3 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wc3.currentNode = document; wc3.currentNode === document",
+            "var wc4 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wc4.currentNode = document; wc4.nextNode() === document.documentElement",
+            "var wc5 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT); wc5.currentNode = a; throwsName(function () { wc5.currentNode = 5; }) === 'TypeError' && wc5.currentNode === a",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // The spec `is active` guard throws InvalidStateError on reentrancy.
+        assert_eval(
+            &mut realm,
+            "var reentrant = false;
+             var wr2 = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT, function (node) {
+               if (node.nodeName === 'SPAN') {
+                 try { wr2.nextNode(); } catch (e) { reentrant = e.name === 'InvalidStateError'; }
+               }
+               return NodeFilter.FILTER_ACCEPT;
+             });
+             wr2.nextNode();
+             wr2.nextNode();
+             reentrant && wr2.nextNode() === a2",
+            "true",
+        )?;
+
+        // Brands, constructors, and argument conversion.
+        for source in [
+            "throwsName(function () { new TreeWalker(); }) === 'TypeError'",
+            "throwsName(function () { TreeWalker(); }) === 'TypeError'",
+            "throwsName(function () { new NodeFilter(); }) === 'TypeError'",
+            "throwsName(function () { TreeWalker.prototype.nextNode.call({}); }) === 'TypeError'",
+            "throwsName(function () { TreeWalker.prototype.parentNode.call(document.body); }) === 'TypeError'",
+            "throwsName(function () { Document.prototype.createTreeWalker.call(body, body); }) === 'TypeError'",
+            "throwsName(function () { document.createTreeWalker(); }) === 'TypeError'",
+            "throwsName(function () { document.createTreeWalker({}); }) === 'TypeError'",
+            "throwsName(function () { document.createTreeWalker(body, 0, 5); }) === 'TypeError'",
+            "throwsName(function () { document.createTreeWalker(body, 0, { acceptNode: 1 }); }) === 'TypeError'",
+            "throwsName(function () { document.createTreeWalker(body, 0xFFFFFFFF, function () { return Symbol(); }).nextNode(); }) === 'TypeError'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
 }

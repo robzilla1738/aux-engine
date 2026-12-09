@@ -590,6 +590,32 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `Document.createTreeWalker(root, whatToShow, filter)`.
+pub(crate) const N_DOM_CREATE_TREE_WALKER: u32 = 1033;
+/// `TreeWalker.root` getter.
+pub(crate) const N_DOM_TREE_WALKER_ROOT: u32 = 1034;
+/// `TreeWalker.whatToShow` getter.
+pub(crate) const N_DOM_TREE_WALKER_WHAT_TO_SHOW: u32 = 1035;
+/// `TreeWalker.filter` getter.
+pub(crate) const N_DOM_TREE_WALKER_FILTER: u32 = 1036;
+/// `TreeWalker.currentNode` getter.
+pub(crate) const N_DOM_TREE_WALKER_CURRENT_NODE: u32 = 1037;
+/// `TreeWalker.currentNode` setter.
+pub(crate) const N_DOM_TREE_WALKER_CURRENT_NODE_SET: u32 = 1038;
+/// `TreeWalker.parentNode()`.
+pub(crate) const N_DOM_TREE_WALKER_PARENT_NODE: u32 = 1039;
+/// `TreeWalker.firstChild()`.
+pub(crate) const N_DOM_TREE_WALKER_FIRST_CHILD: u32 = 1040;
+/// `TreeWalker.lastChild()`.
+pub(crate) const N_DOM_TREE_WALKER_LAST_CHILD: u32 = 1041;
+/// `TreeWalker.previousSibling()`.
+pub(crate) const N_DOM_TREE_WALKER_PREVIOUS_SIBLING: u32 = 1042;
+/// `TreeWalker.nextSibling()`.
+pub(crate) const N_DOM_TREE_WALKER_NEXT_SIBLING: u32 = 1043;
+/// `TreeWalker.previousNode()`.
+pub(crate) const N_DOM_TREE_WALKER_PREVIOUS_NODE: u32 = 1044;
+/// `TreeWalker.nextNode()`.
+pub(crate) const N_DOM_TREE_WALKER_NEXT_NODE: u32 = 1045;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -743,6 +769,8 @@ pub(crate) const DOM_IMPLEMENTATION_ROOT: &str = "web.dom.implementation";
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
 pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto";
+/// Hidden root of `TreeWalker.prototype` (WHATWG DOM §6.2).
+pub(crate) const DOM_TREE_WALKER_PROTO_ROOT: &str = "web.dom.treeWalker.proto";
 /// Hidden root of the event listener registry (one record array per listener).
 pub(crate) const DOM_LISTENERS_ROOT: &str = "web.dom.listeners";
 /// Hidden root holding the most recent listener exception as one-element array.
@@ -4633,6 +4661,21 @@ pub(crate) fn call<'gc>(
         N_DOM_CREATE_FRAGMENT => vm.dom_create_document_fragment(this),
         N_DOM_CREATE_COMMENT => vm.dom_create_comment(this, arg(0)),
         N_DOM_CREATE_DOCUMENT_TYPE => vm.dom_create_document_type(this, arg(0), arg(1), arg(2)),
+        N_DOM_CREATE_TREE_WALKER => {
+            vm.dom_create_tree_walker(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_DOM_TREE_WALKER_ROOT => vm.dom_tree_walker_root(this),
+        N_DOM_TREE_WALKER_WHAT_TO_SHOW => vm.dom_tree_walker_what_to_show(this),
+        N_DOM_TREE_WALKER_FILTER => vm.dom_tree_walker_filter(this),
+        N_DOM_TREE_WALKER_CURRENT_NODE => vm.dom_tree_walker_current_node(this),
+        N_DOM_TREE_WALKER_CURRENT_NODE_SET => vm.dom_tree_walker_set_current_node(this, arg(0)),
+        N_DOM_TREE_WALKER_PARENT_NODE => vm.dom_tree_walker_parent_node(this),
+        N_DOM_TREE_WALKER_FIRST_CHILD => vm.dom_tree_walker_first_child(this),
+        N_DOM_TREE_WALKER_LAST_CHILD => vm.dom_tree_walker_last_child(this),
+        N_DOM_TREE_WALKER_PREVIOUS_SIBLING => vm.dom_tree_walker_previous_sibling(this),
+        N_DOM_TREE_WALKER_NEXT_SIBLING => vm.dom_tree_walker_next_sibling(this),
+        N_DOM_TREE_WALKER_PREVIOUS_NODE => vm.dom_tree_walker_previous_node(this),
+        N_DOM_TREE_WALKER_NEXT_NODE => vm.dom_tree_walker_next_node(this),
         N_DOM_DOCTYPE => vm.dom_doctype(this),
         N_DOM_GET_BY_ID => vm.dom_get_element_by_id(this, arg(0)),
         N_DOM_GET_BY_ID_IN => vm.dom_get_element_by_id_in(this, arg(0)),
@@ -11562,6 +11605,7 @@ pub(crate) struct InstalledDom {
     pub implementation: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
+    pub tree_walker_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
@@ -12128,6 +12172,12 @@ pub(crate) fn install_dom(
                 id: N_DOM_GET_BY_CLASS_NAME,
                 length: 1,
             },
+            // WHATWG DOM §4.5, `createTreeWalker`.
+            Method {
+                name: "createTreeWalker",
+                id: N_DOM_CREATE_TREE_WALKER,
+                length: 1,
+            },
         ],
     )?;
     def_accessor(
@@ -12616,6 +12666,120 @@ pub(crate) fn install_dom(
         None,
     )?;
 
+    // `NodeFilter` (WHATWG DOM §6.3) is a callback interface: the VM accepts a
+    // function or an object with `acceptNode`, so the interface carries only the
+    // constants, which Web IDL §3.7.6 places on both the interface object and
+    // its prototype object.
+    let node_filter_proto = ordinary(scope)?;
+    set_proto(scope, node_filter_proto, object_proto)?;
+    def_brand(scope, node_filter_proto, string_proto, "NodeFilter")?;
+    let node_filter_ctor =
+        def_interface(scope, "NodeFilter", node_filter_proto, function_proto, None)?;
+    for (name, value) in [
+        ("FILTER_ACCEPT", 1.0),
+        ("FILTER_REJECT", 2.0),
+        ("FILTER_SKIP", 3.0),
+        ("SHOW_ALL", 4_294_967_295.0),
+        ("SHOW_ELEMENT", 1.0),
+        ("SHOW_ATTRIBUTE", 2.0),
+        ("SHOW_TEXT", 4.0),
+        ("SHOW_CDATA_SECTION", 8.0),
+        ("SHOW_ENTITY_REFERENCE", 16.0),
+        ("SHOW_ENTITY", 32.0),
+        ("SHOW_PROCESSING_INSTRUCTION", 64.0),
+        ("SHOW_COMMENT", 128.0),
+        ("SHOW_DOCUMENT", 256.0),
+        ("SHOW_DOCUMENT_TYPE", 512.0),
+        ("SHOW_DOCUMENT_FRAGMENT", 1024.0),
+        ("SHOW_NOTATION", 2048.0),
+    ] {
+        let bits = value::float_bits(value);
+        def_num(scope, node_filter_ctor, name, bits, false, false, false)?;
+        def_num(scope, node_filter_proto, name, bits, false, false, false)?;
+    }
+
+    // `TreeWalker` (WHATWG DOM §6.2). Only `Document.createTreeWalker` creates
+    // one, so the interface object stays an illegal constructor.
+    let tree_walker_proto = ordinary(scope)?;
+    set_proto(scope, tree_walker_proto, object_proto)?;
+    install(
+        scope,
+        tree_walker_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "parentNode",
+                id: N_DOM_TREE_WALKER_PARENT_NODE,
+                length: 0,
+            },
+            Method {
+                name: "firstChild",
+                id: N_DOM_TREE_WALKER_FIRST_CHILD,
+                length: 0,
+            },
+            Method {
+                name: "lastChild",
+                id: N_DOM_TREE_WALKER_LAST_CHILD,
+                length: 0,
+            },
+            Method {
+                name: "previousSibling",
+                id: N_DOM_TREE_WALKER_PREVIOUS_SIBLING,
+                length: 0,
+            },
+            Method {
+                name: "nextSibling",
+                id: N_DOM_TREE_WALKER_NEXT_SIBLING,
+                length: 0,
+            },
+            Method {
+                name: "previousNode",
+                id: N_DOM_TREE_WALKER_PREVIOUS_NODE,
+                length: 0,
+            },
+            Method {
+                name: "nextNode",
+                id: N_DOM_TREE_WALKER_NEXT_NODE,
+                length: 0,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("root", N_DOM_TREE_WALKER_ROOT),
+        ("whatToShow", N_DOM_TREE_WALKER_WHAT_TO_SHOW),
+        ("filter", N_DOM_TREE_WALKER_FILTER),
+    ] {
+        def_accessor(scope, tree_walker_proto, key, id, function_proto)?;
+    }
+    let walker_current_get = make_fn(
+        scope,
+        "get currentNode",
+        0,
+        N_DOM_TREE_WALKER_CURRENT_NODE,
+        function_proto,
+        false,
+    )?;
+    let walker_current_set = make_fn(
+        scope,
+        "set currentNode",
+        1,
+        N_DOM_TREE_WALKER_CURRENT_NODE_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        tree_walker_proto,
+        "currentNode",
+        Some(walker_current_get),
+        Some(walker_current_set),
+    )?;
+    def_brand(scope, tree_walker_proto, string_proto, "TreeWalker")?;
+    let tree_walker_ctor =
+        def_interface(scope, "TreeWalker", tree_walker_proto, function_proto, None)?;
+
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
     let event_proto = ordinary(scope)?;
@@ -12834,6 +12998,8 @@ pub(crate) fn install_dom(
         ("DOMImplementation", implementation_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
+        ("NodeFilter", node_filter_ctor),
+        ("TreeWalker", tree_walker_ctor),
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
@@ -12858,6 +13024,7 @@ pub(crate) fn install_dom(
         implementation: scope.root(implementation)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
+        tree_walker_proto: scope.root(tree_walker_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         listeners: scope.root(listeners)?,

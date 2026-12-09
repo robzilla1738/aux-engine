@@ -1442,7 +1442,11 @@ fn parse_results(json: &str) -> Result<Vec<SubtestResult>, String> {
             .to_owned();
         let mut status = SubtestStatus::parse(raw_status)
             .ok_or_else(|| format!("results[{index}] has unknown status '{raw_status}'"))?;
-        if status == SubtestStatus::Fail && is_missing_surface(&error_name, &message) {
+        if matches!(status, SubtestStatus::Fail | SubtestStatus::Error)
+            && is_missing_surface(&error_name, &message)
+        {
+            // A bridge capability that is absent or explicitly refused is an
+            // unsupported surface even when it aborts a file's setup.
             status = SubtestStatus::Unsupported;
         }
         results.push(SubtestResult {
@@ -1456,6 +1460,9 @@ fn parse_results(json: &str) -> Result<Vec<SubtestResult>, String> {
 }
 
 fn is_missing_surface(error_name: &str, message: &str) -> bool {
+    if error_name == "NotSupportedError" {
+        return true;
+    }
     matches!(error_name, "ReferenceError" | "TypeError") && has_missing_surface_pattern(message)
 }
 
@@ -3206,7 +3213,6 @@ promise_test(function () {
         assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
         Ok(())
     }
-
 
     fn file_with(path: &str, statuses: &[SubtestStatus]) -> FileResult {
         FileResult {

@@ -426,6 +426,11 @@
     }
     var entry = begin(test_name(func, name), "async");
     var object = make_test_object(entry);
+    if (func === null) {
+      // testharness.js form: async_test(name).step(function () { ... }).
+      // The body is supplied through the test object; nothing runs yet.
+      return object;
+    }
     if (typeof func !== "function") {
       settle(entry, "ERROR", "async_test() requires a function", "TypeError");
       return object;

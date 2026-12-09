@@ -581,6 +581,12 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         }
         if kind == KIND_FUNCTION && is_named(&key, "name") && !self.fn_name_deleted(cell)? {
+            // ECMA-262 §10.2.4: %ThrowTypeError%'s virtualized `name` is the
+            // one non-configurable function name, so delete is rejected.
+            if self.scope.get(cell).map_err(fail_gc)?.native_id == crate::native::N_THROW_TYPE_ERROR
+            {
+                return self.reject_delete(strict);
+            }
             self.scope
                 .mutate_cell(cell, |object, _| object.fn_name_deleted = true)
                 .map_err(fail_gc)?;
@@ -4104,25 +4110,24 @@ impl<'gc> Interp<'gc> {
         iter_desc.enumerable = Some(false);
         iter_desc.configurable = Some(true);
         self.define_own_property(obj, &PKey::Sym(crate::native::SYM_ITERATOR), iter_desc)?;
-        // Sloppy arguments carry the callee as a non-enumerable data
-        // property; strict mode gets the throwing accessor pair instead —
-        // the same %ThrowTypeError% intrinsic backing Function.prototype's
-        // restricted properties, recovered through its caller descriptor.
-        let (callee, strict) = {
+        // Unmapped arguments objects — a strict function or any non-simple
+        // parameter list — carry the throwing `callee` accessor pair instead
+        // of a data property (ECMA-262 §10.4.4.7 step 15, §10.4.4.5 step 16).
+        // The accessor is the single %ThrowTypeError% of the callee's realm,
+        // so it is SameValue to that realm's %Function.prototype% poison.
+        let (callee, strict, non_simple) = {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
-            (frame.callee, self.meta(frame.func)?.strict)
+            let meta = self.meta(frame.func)?;
+            (frame.callee, meta.strict, meta.non_simple_params)
         };
-        if strict {
-            let fproto = Val::from_cell(self.function_proto);
-            if let Some(desc) = self.own_property(fproto, &PKey::Str("caller".to_owned()))? {
-                if let (Some(get), Some(set)) = (desc.getter, desc.setter) {
-                    let mut callee_desc = PropertyDesc::empty();
-                    callee_desc.getter = Some(get);
-                    callee_desc.setter = Some(set);
-                    callee_desc.enumerable = Some(false);
-                    callee_desc.configurable = Some(false);
-                    self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
-                }
+        if strict || non_simple {
+            if let Some((get, set)) = self.realm_throw_accessors(callee)? {
+                let mut callee_desc = PropertyDesc::empty();
+                callee_desc.getter = Some(get);
+                callee_desc.setter = Some(set);
+                callee_desc.enumerable = Some(false);
+                callee_desc.configurable = Some(false);
+                self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
             }
         } else {
             let mut callee_desc = PropertyDesc::data_value(callee);
@@ -4132,6 +4137,37 @@ impl<'gc> Interp<'gc> {
             self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
         }
         Ok(obj)
+    }
+
+    /// The realm's single %ThrowTypeError% accessor pair, recovered from the
+    /// `caller` accessor on that realm's %Function.prototype% (ECMA-262
+    /// §10.2.4). `callee` supplies only its function realm: an arguments
+    /// object built while another realm's function runs takes that realm's
+    /// thrower, keeping the intrinsics distinct across realms.
+    fn realm_throw_accessors(
+        &mut self,
+        callee: Val<'gc>,
+    ) -> Result<Option<(Val<'gc>, Val<'gc>)>, Fail<'gc>> {
+        let global = match callee.cell {
+            Some(cell) => self.realm_global_of(cell)?,
+            None => None,
+        };
+        let function_proto = match global {
+            Some(global) if global != self.global => self.realm_intrinsic(global, 3)?,
+            _ => Some(self.function_proto),
+        };
+        let Some(proto) = function_proto else {
+            return Ok(None);
+        };
+        let Some(desc) =
+            self.own_property(Val::from_cell(proto), &PKey::Str("caller".to_owned()))?
+        else {
+            return Ok(None);
+        };
+        Ok(match (desc.getter, desc.setter) {
+            (Some(get), Some(set)) => Some((get, set)),
+            _ => None,
+        })
     }
 
     fn array_proto_val(&self) -> Val<'gc> {
@@ -5489,7 +5525,9 @@ impl<'gc> Interp<'gc> {
     }
 
     /// String.prototype.isWellFormed / toWellFormed: Unicode well-formedness
-    /// is the absence of unpaired surrogates in the UTF-16 code-unit view.
+    /// is the absence of unpaired surrogates in the UTF-16 code-unit view. The
+    /// receiver is read as units, not as lossy text, so a lone surrogate stays
+    /// lone and reports `false`.
     pub(crate) fn str_well_formed(
         &mut self,
         this: Val<'gc>,
@@ -5498,8 +5536,7 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(this) {
             return Err(self.type_error("String.prototype method called on null or undefined"));
         }
-        let text = self.string_of(this)?;
-        let units: Vec<u16> = text.encode_utf16().collect();
+        let units = self.string_units(this)?;
         let mut well = true;
         let mut index = 0usize;
         while index < units.len() {
@@ -5522,34 +5559,30 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::bool(well));
         }
         if well {
-            return self.new_string(&text);
+            return self.new_string_units(&units);
         }
-        let mut out = String::new();
+        // ECMA-262 §22.1.3.35 step 4: every unpaired surrogate is replaced by
+        // U+FFFD; paired surrogates and ordinary units pass through.
+        let mut out: Vec<u16> = Vec::with_capacity(units.len());
         let mut index = 0usize;
         while index < units.len() {
             let unit = units[index];
             if (0xD800..0xDC00).contains(&unit) {
                 if index + 1 < units.len() && (0xDC00..0xE000).contains(&units[index + 1]) {
-                    out.push(
-                        char::from_u32(
-                            0x10000
-                                + (((u32::from(unit) - 0xD800) << 10)
-                                    | (u32::from(units[index + 1]) - 0xDC00)),
-                        )
-                        .unwrap_or('\u{FFFD}'),
-                    );
+                    out.push(unit);
+                    out.push(units[index + 1]);
                     index += 2;
                     continue;
                 }
-                out.push('\u{FFFD}');
+                out.push(0xFFFD);
             } else if (0xDC00..0xE000).contains(&unit) {
-                out.push('\u{FFFD}');
+                out.push(0xFFFD);
             } else {
-                out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+                out.push(unit);
             }
             index += 1;
         }
-        self.new_string(&out)
+        self.new_string_units(&out)
     }
 
     /// `String.prototype.normalize` (ECMA-262 §22.1.3.13). Accepts only the

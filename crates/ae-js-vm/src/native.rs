@@ -151,6 +151,7 @@ pub(crate) const N_STR_REPEAT: u32 = 476;
 pub(crate) const N_STR_CODE_POINT_AT: u32 = 477;
 pub(crate) const N_STR_LOCALE_COMPARE: u32 = 478;
 pub(crate) const N_STR_RAW: u32 = 479;
+pub(crate) const N_STR_ITER: u32 = 881;
 pub(crate) const N_GEN_NEXT: u32 = 356;
 pub(crate) const N_GEN_RETURN: u32 = 357;
 pub(crate) const N_GEN_THROW: u32 = 358;
@@ -997,7 +998,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // %ThrowTypeError% (ECMA-262 §10.2.4): one anonymous intrinsic whose only
     // behavior is throwing. It backs the legacy `caller`/`arguments` poison
     // pills on %Function.prototype% — strict and non-strict functions alike
-    // inherit the throwing accessors (ECMA-262 §20.2.5).
+    // inherit the throwing accessors (ECMA-262 §20.2.5). Bootstrap runs once
+    // per realm, so each realm owns a distinct function object and a TypeError
+    // it throws is branded with its own realm.
     let throw_type_error = make_fn(scope, "", 0, N_THROW_TYPE_ERROR, function_proto, false)?;
     mutate(scope, throw_type_error, |cell, _| {
         // ECMA-262 §10.2.4: %ThrowTypeError% is frozen at the intrinsic
@@ -1780,7 +1783,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         scope,
         "[Symbol.iterator]",
         0,
-        N_ARR_ITER,
+        N_STR_ITER,
         function_proto,
         false,
     )?;
@@ -3004,6 +3007,12 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     mutate(scope, function_proto, |cell, token| {
         cell.target = token.field(global);
     })?;
+    // %ThrowTypeError% belongs to this realm: the TypeError it raises binds
+    // this realm's %TypeError.prototype%, and arguments objects created by
+    // this realm's functions share this one accessor pair (ECMA-262 §10.2.4).
+    mutate(scope, throw_type_error, |cell, token| {
+        cell.realm = token.field(global);
+    })?;
     // Spec: ECMA-402 §8 — the `Intl` namespace and its service constructors.
     let intl = crate::intl::install(
         scope,
@@ -3952,17 +3961,17 @@ pub(crate) fn call<'gc>(
             if vm.is_nullish(this) {
                 return Err(vm.type_error("String.prototype method called on null or undefined"));
             }
-            let text = vm.string_of(this)?;
-            let piece = str_slice(&text, arg(0), arg(1), true, vm)?;
-            vm.new_string(&piece)
+            let units = vm.string_units(this)?;
+            let piece = str_slice(&units, arg(0), arg(1), true, vm)?;
+            vm.new_string_units(&piece)
         }
         N_STR_SUBSTRING => {
             if vm.is_nullish(this) {
                 return Err(vm.type_error("String.prototype method called on null or undefined"));
             }
-            let text = vm.string_of(this)?;
-            let piece = str_substring(&text, arg(0), arg(1), vm)?;
-            vm.new_string(&piece)
+            let units = vm.string_units(this)?;
+            let piece = str_substring(&units, arg(0), arg(1), vm)?;
+            vm.new_string_units(&piece)
         }
         N_STR_SUBSTR => {
             if vm.is_nullish(this) {
@@ -4055,6 +4064,7 @@ pub(crate) fn call<'gc>(
         N_STR_RAW => str_raw(vm, args),
         N_STR_PAD_START => str_pad(vm, this, arg(0), arg(1), true),
         N_STR_PAD_END => str_pad(vm, this, arg(0), arg(1), false),
+        N_STR_ITER => str_iterator(vm, this),
         N_STR_REPLACE => str_replace(vm, this, arg(0), arg(1)),
         N_STR_STARTS => str_edge(vm, this, arg(0), arg(1), true),
         N_STR_ENDS => str_edge(vm, this, arg(0), arg(1), false),
@@ -4085,7 +4095,9 @@ pub(crate) fn call<'gc>(
         N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
         N_RE_COMPILE => vm.regexp_compile_method(this, arg(0), arg(1)),
-        N_THROW_TYPE_ERROR => Err(vm.type_error("'caller' and 'arguments' are restricted")),
+        N_THROW_TYPE_ERROR => {
+            Err(vm.type_error_for_callee(callee, "'caller' and 'arguments' are restricted"))
+        }
         N_RE_EXEC => regexp_exec_builtin(vm, this, arg(0)),
         N_RE_TO_STRING => regexp_to_string(vm, this),
         N_MATH_ABS => Ok(Val::number(vm.to_number(arg(0))?.abs())),
@@ -8305,30 +8317,30 @@ fn create_html<'gc>(
 }
 
 fn str_slice<'gc>(
-    text: &str,
+    units: &[u16],
     start: Val<'gc>,
     end: Val<'gc>,
     has_end: bool,
     vm: &mut Interp<'gc>,
-) -> Result<String, Fail<'gc>> {
-    let units = utf16(text);
+) -> Result<Vec<u16>, Fail<'gc>> {
     let len = u32::try_from(units.len()).unwrap_or(u32::MAX);
-    let from = clamp_index(len, vm.to_integer(start)?);
-    let to = if vm.is_undefined(end) || !has_end {
+    let from_index = clamp_index(len, vm.to_integer(start)?);
+    let to_index = if vm.is_undefined(end) || !has_end {
         len
     } else {
         clamp_index(len, vm.to_integer(end)?)
     };
-    Ok(slice_units(&units, from, to.max(from)))
+    let from = value::u32_as_usize(from_index).min(units.len());
+    let to = value::u32_as_usize(to_index.max(from_index)).min(units.len());
+    Ok(units[from..to].to_vec())
 }
 
 fn str_substring<'gc>(
-    text: &str,
+    units: &[u16],
     start: Val<'gc>,
     end: Val<'gc>,
     vm: &mut Interp<'gc>,
-) -> Result<String, Fail<'gc>> {
-    let units = utf16(text);
+) -> Result<Vec<u16>, Fail<'gc>> {
     let len = u32::try_from(units.len()).unwrap_or(u32::MAX);
     // `ToIntegerOrInfinity` clamps against the length — the modular `ToUint32`
     // conversion must not apply, or `Infinity` drops to zero and huge values
@@ -8346,7 +8358,9 @@ fn str_substring<'gc>(
     if from > to {
         std::mem::swap(&mut from, &mut to);
     }
-    Ok(slice_units(&units, from, to))
+    let from = value::u32_as_usize(from).min(units.len());
+    let to = value::u32_as_usize(to).min(units.len());
+    Ok(units[from..to].to_vec())
 }
 
 fn str_substr<'gc>(
@@ -8856,7 +8870,9 @@ fn str_locale_compare<'gc>(
 /// Spec: ECMA-262 §22.1.3.15/16 — String.prototype.padStart/padEnd.
 /// Conversion order is exact: receiver coercion, then the length, then the
 /// fill string — a throwing fill `toString` must not fire before a throwing
-/// length `valueOf` has had its chance to propagate.
+/// length `valueOf` has had its chance to propagate. The result is assembled
+/// from UTF-16 code units, so a padding string cut in the middle of a
+/// surrogate pair keeps its lone code unit rather than a replacement scalar.
 fn str_pad<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -8867,35 +8883,41 @@ fn str_pad<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let text = vm.string_of(this)?;
+    let units = vm.string_units(this)?;
     let max_len = vm.to_integer(len)?.clamp(0.0, 9_007_199_254_740_991.0);
-    let fill = if vm.is_undefined(fill) {
-        " ".to_owned()
+    let fill_units = if vm.is_undefined(fill) {
+        vec![u16::from(b' ')]
     } else {
-        vm.to_string(fill)?
+        vm.string_units(fill)?
     };
-    let units = utf16(&text);
     let len_now = units.len() as f64;
-    if max_len <= len_now || fill.is_empty() {
-        return vm.new_string(&text);
+    if max_len <= len_now || fill_units.is_empty() {
+        return vm.new_string_units(&units);
     }
     let pad_len = (max_len - len_now) as usize;
-    let fill_units = utf16(&fill);
     let mut pad: Vec<u16> = Vec::with_capacity(pad_len);
     while pad.len() < pad_len {
-        for &unit in &fill_units {
-            if pad.len() >= pad_len {
-                break;
-            }
-            pad.push(unit);
-        }
+        let take = (pad_len - pad.len()).min(fill_units.len());
+        pad.extend_from_slice(&fill_units[..take]);
     }
     let padded: Vec<u16> = if start {
         pad.iter().chain(units.iter()).copied().collect()
     } else {
         units.iter().chain(pad.iter()).copied().collect()
     };
-    vm.new_string(&String::from_utf16_lossy(&padded))
+    vm.new_string_units(&padded)
+}
+
+/// `String.prototype[Symbol.iterator]` (ECMA-262 §22.1.3.36): the receiver is
+/// coerced with RequireObjectCoercible + ToString before the iterator exists,
+/// so a throwing `toString` propagates instead of being boxed away.
+fn str_iterator<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
+    let units = vm.string_units(this)?;
+    let text = vm.new_string_units(&units)?;
+    vm.make_iterator(text)
 }
 
 fn str_edge<'gc>(

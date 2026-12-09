@@ -1060,6 +1060,25 @@ pub(crate) const SYM_ASYNC_ITERATOR: u32 = 13;
 pub(crate) const SYM_DISPOSE: u32 = 14;
 pub(crate) const SYM_ASYNC_DISPOSE: u32 = 15;
 
+/// `new TextEncoder()`, WHATWG Encoding §7.4.
+pub(crate) const N_TEXT_ENCODER_CTOR: u32 = 1040;
+/// `TextEncoder.prototype.encoding` getter, WHATWG Encoding §7.3.
+pub(crate) const N_TEXT_ENCODER_ENCODING: u32 = 1041;
+/// `TextEncoder.prototype.encode`.
+pub(crate) const N_TEXT_ENCODER_ENCODE: u32 = 1042;
+/// `TextEncoder.prototype.encodeInto`.
+pub(crate) const N_TEXT_ENCODER_ENCODE_INTO: u32 = 1043;
+/// `new TextDecoder(label, options)`, WHATWG Encoding §7.2.
+pub(crate) const N_TEXT_DECODER_CTOR: u32 = 1044;
+/// `TextDecoder.prototype.encoding`, WHATWG Encoding §7.1.
+pub(crate) const N_TEXT_DECODER_ENCODING: u32 = 1045;
+/// `TextDecoder.prototype.fatal`.
+pub(crate) const N_TEXT_DECODER_FATAL: u32 = 1046;
+/// `TextDecoder.prototype.ignoreBOM`.
+pub(crate) const N_TEXT_DECODER_IGNORE_BOM: u32 = 1047;
+/// `TextDecoder.prototype.decode`.
+pub(crate) const N_TEXT_DECODER_DECODE: u32 = 1048;
+
 struct Method {
     name: &'static str,
     id: u32,
@@ -3358,6 +3377,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         string_proto,
         iterator_proto,
     )?;
+    // Spec: WHATWG Encoding §7 — `TextEncoder`/`TextDecoder` are exposed on
+    // every global scope and need no host services.
+    let (text_encoder_ctor, text_decoder_ctor) =
+        install_text_codec(scope, object_proto, string_proto, function_proto)?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
         ("$262", host_262),
         ("Object", object_ctor),
@@ -3398,6 +3421,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Reflect", reflect),
         ("Proxy", proxy_ctor_cell),
         ("Intl", intl),
+        ("TextEncoder", text_encoder_ctor),
+        ("TextDecoder", text_decoder_ctor),
         ("ShadowRealm", shadow_realm_ctor),
     ];
     for (name, cell) in globals {
@@ -3836,6 +3861,9 @@ pub(crate) fn call<'gc>(
                 construct,
             },
         ),
+        id if crate::exec::text_codec::owns(id) => {
+            crate::exec::text_codec::call(vm, id, this, args, new_target, construct)
+        }
         id if (N_RE_STATIC_GET..N_RE_STATIC_GET + 14).contains(&id) => {
             vm.regexp_static_getter(this, (id - N_RE_STATIC_GET) as usize)
         }
@@ -11538,6 +11566,92 @@ pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWe
         local: scope.root(local)?,
         session: scope.root(session)?,
     })
+}
+
+/// Installs the `TextEncoder` and `TextDecoder` interface objects
+/// (WHATWG Encoding §7) on the realm global and returns both constructors.
+fn install_text_codec<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+    // WHATWG Encoding §7.3–§7.4: `TextEncoder.prototype` carries the
+    // `encoding` getter plus `encode` and `encodeInto`.
+    let encoder_proto = ordinary(scope)?;
+    set_proto(scope, encoder_proto, object_proto)?;
+    let encoder_ctor = def_constructible_interface(
+        scope,
+        "TextEncoder",
+        0,
+        N_TEXT_ENCODER_CTOR,
+        encoder_proto,
+        function_proto,
+        None,
+    )?;
+    def_accessor(
+        scope,
+        encoder_proto,
+        "encoding",
+        N_TEXT_ENCODER_ENCODING,
+        function_proto,
+    )?;
+    install(
+        scope,
+        encoder_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "encode",
+                id: N_TEXT_ENCODER_ENCODE,
+                length: 1,
+            },
+            Method {
+                name: "encodeInto",
+                id: N_TEXT_ENCODER_ENCODE_INTO,
+                length: 2,
+            },
+        ],
+    )?;
+    def_brand(scope, encoder_proto, string_proto, "TextEncoder")?;
+
+    // WHATWG Encoding §7.1–§7.2: `TextDecoder.prototype` carries the three
+    // `TextDecoderCommon`/`TextDecoder` attributes and `decode`.
+    let decoder_proto = ordinary(scope)?;
+    set_proto(scope, decoder_proto, object_proto)?;
+    let decoder_ctor = def_constructible_interface(
+        scope,
+        "TextDecoder",
+        0,
+        N_TEXT_DECODER_CTOR,
+        decoder_proto,
+        function_proto,
+        None,
+    )?;
+    for (name, id) in [
+        ("encoding", N_TEXT_DECODER_ENCODING),
+        ("fatal", N_TEXT_DECODER_FATAL),
+        ("ignoreBOM", N_TEXT_DECODER_IGNORE_BOM),
+    ] {
+        def_accessor(scope, decoder_proto, name, id, function_proto)?;
+    }
+    install(
+        scope,
+        decoder_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "decode",
+            id: N_TEXT_DECODER_DECODE,
+            length: 0,
+        }],
+    )?;
+    def_brand(scope, decoder_proto, string_proto, "TextDecoder")?;
+
+    Ok((encoder_ctor, decoder_ctor))
 }
 
 /// Installed DOM object roots.

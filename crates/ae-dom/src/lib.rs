@@ -36,8 +36,8 @@ mod types;
 pub use dialog::dialog_command_valid;
 pub use document::Document;
 pub use editing::{
-    BoundaryPoint, CollapseTo, ContentEditableState, DragOperation, EffectAllowed, LiveRangeId,
-    Range, Selection,
+    BoundaryPoint, CollapseTo, CompareHow, ContentEditableState, DragOperation, EffectAllowed,
+    LiveRangeId, Range, Selection, StaticRange,
 };
 pub use error::DomError;
 pub use forms::{FormEntry, SelectPhase, SelectPopup, ValidationReport, ValidityState};

@@ -338,6 +338,73 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
+    /// A node's length: UTF-16 code units in character data, or the child count.
+    ///
+    /// Spec: WHATWG DOM §4.2, node length. This is the upper bound for a boundary
+    /// point anchored on `node`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot, [`DomError::Capacity`]
+    /// when the child count does not fit in `u32`, or an encoding error when the
+    /// stored text is not valid UTF-8.
+    pub fn node_length(&self, node: NodeSlot) -> Result<u32, DomError> {
+        let index = self.must(node)?;
+        if self.columns.kind[index] == NodeKind::Text {
+            let data = self.columns.text[index]
+                .as_deref()
+                .ok_or(DomError::InvalidNode)?;
+            return crate::editing::unit_len(data);
+        }
+        u32::try_from(self.children(node).len()).map_err(|_| DomError::Capacity)
+    }
+
+    /// Clones `node`, optionally including its subtree.
+    ///
+    /// Spec: WHATWG DOM §4.2.2, clone a node. Element attributes, namespace,
+    /// local name, text data, and custom element state and definition are copied.
+    /// Shadow roots are not cloned (spec throws `NotSupportedError`), and a
+    /// document is not clonable while this value owns one `GC` heap per document.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot, [`DomError::NotSupported`]
+    /// for a document or shadow root, or a table allocation error.
+    pub fn clone_node(&mut self, node: NodeSlot, subtree: bool) -> Result<NodeSlot, DomError> {
+        let index = self.must(node)?;
+        let clone = match self.columns.kind[index] {
+            NodeKind::Text => {
+                let data = self.columns.text[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                self.create_text(&data)?
+            }
+            NodeKind::Element => {
+                let namespace = self.columns.namespace[index].ok_or(DomError::InvalidNode)?;
+                let name = self.columns.local_name[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                let clone = self.create_node(NodeKind::Element)?;
+                let clone_index = self.must(clone)?;
+                self.columns.namespace[clone_index] = Some(namespace);
+                self.columns.local_name[clone_index] = Some(name);
+                self.columns.ce_state[clone_index] = self.columns.ce_state[index];
+                self.columns.ce_definition[clone_index] = self.columns.ce_definition[index];
+                self.copy_attributes(index, clone_index)?;
+                clone
+            }
+            NodeKind::DocumentFragment => self.create_document_fragment()?,
+            NodeKind::Document | NodeKind::ShadowRoot | NodeKind::Vacant => {
+                return Err(DomError::NotSupported);
+            }
+        };
+        if subtree {
+            for child in self.children(node) {
+                let child_clone = self.clone_node(child, true)?;
+                self.append_child(clone, child_clone)?;
+            }
+        }
+        Ok(clone)
+    }
+
     /// Parent, or `None` when the node is disconnected. A shadow root's parent is `None`.
     ///
     /// # Errors
@@ -793,7 +860,7 @@ impl Document {
         Ok(node)
     }
 
-    fn ensure_pre_insert(
+    pub(crate) fn ensure_pre_insert(
         &self,
         parent: NodeSlot,
         node: NodeSlot,
@@ -1102,6 +1169,20 @@ impl Document {
             value: value.to_owned(),
         });
         self.store_span(index, relocated)
+    }
+
+    /// Copies the attribute span of one element onto another without records.
+    fn copy_attributes(&mut self, from: usize, to: usize) -> Result<(), DomError> {
+        let (start, end) = self.attribute_span(from)?;
+        let span = self
+            .attrs
+            .get(start..end)
+            .ok_or(DomError::InvalidNode)?
+            .to_vec();
+        for attr in span {
+            self.write_attribute(to, &attr.name, &attr.value)?;
+        }
+        Ok(())
     }
 
     fn take_attribute(&mut self, index: usize, name: &str) -> Result<Option<String>, DomError> {

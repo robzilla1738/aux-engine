@@ -1,17 +1,19 @@
-//! Character data replacement and `Range.deleteContents`.
+//! Character data replacement, text splitting, and `Range.deleteContents`.
 //!
-//! Spec: WHATWG DOM replace data, and `deleteContents`. `characterData` records
-//! carry the previous data. Processing-instruction attribute updates and the
-//! children-changed extension point have no implementor here.
-//! `normalize()`, `splitText`, and `extractContents` are absent.
+//! Spec: WHATWG DOM replace data, split a `Text` node, and `deleteContents`.
+//! `characterData` records carry the previous data. Processing-instruction
+//! attribute updates and the children-changed extension point have no
+//! implementor here. `normalize()` is absent.
 
 use ae_base::NodeSlot;
 
 use crate::document::{Document, NodeKind};
 use crate::error::DomError;
 
+use super::live::RangeTarget;
 use super::{
-    BoundaryPoint, byte_index, contained, index_of_child, is_text, node_length, preorder, unit_len,
+    BoundaryPoint, Range, byte_index, contained, index_of_child, is_text, node_length, preorder,
+    unit_len,
 };
 
 impl Document {
@@ -54,6 +56,53 @@ impl Document {
         Ok(())
     }
 
+    /// Deletes `count` UTF-16 code units at `offset`, keeping the rest.
+    ///
+    /// Spec: WHATWG DOM delete data. This is replace data with empty data.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::replace_data`].
+    pub fn delete_data(&mut self, node: NodeSlot, offset: u32, count: u32) -> Result<(), DomError> {
+        self.replace_data(node, offset, count, "")
+    }
+
+    /// Splits a text node at `offset` and returns the new sibling node.
+    ///
+    /// Spec: WHATWG DOM §4.2.3, split a `Text` node. The original node keeps the
+    /// first `offset` code units, the new node takes the rest, live range points
+    /// past the split move to the new node, and a `characterData` record for the
+    /// shortened node is queued.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a text node,
+    /// [`DomError::InvalidState`] when `node` has no parent,
+    /// [`DomError::IndexSize`] when `offset` is past the text or would split a
+    /// scalar, and [`DomError::HierarchyRequest`] when the parent cannot hold a
+    /// text node.
+    pub fn split_text(&mut self, node: NodeSlot, offset: u32) -> Result<NodeSlot, DomError> {
+        let data = self.text_data(node)?;
+        let length = unit_len(&data)?;
+        if offset > length {
+            return Err(DomError::IndexSize);
+        }
+        let start = byte_index(&data, offset)?;
+        let parent = self.parent(node)?.ok_or(DomError::InvalidState)?;
+        let parent_index = self.must(parent)?;
+        if self.columns.kind[parent_index] == NodeKind::Document {
+            return Err(DomError::HierarchyRequest);
+        }
+        let new_node = self.create_text(&data[start..])?;
+        let next = self.next_sibling(node)?;
+        match next {
+            Some(reference) => self.insert_before(parent, new_node, reference)?,
+            None => self.append_child(parent, new_node)?,
+        };
+        self.live_range_split_text(node, new_node, offset)?;
+        let count = length.checked_sub(offset).ok_or(DomError::IndexSize)?;
+        self.replace_data(node, offset, count, "")?;
+        Ok(new_node)
+    }
+
     /// Deletes the selected contents and collapses the selection.
     ///
     /// Spec: WHATWG DOM `deleteContents`, applied to the document selection.
@@ -68,35 +117,56 @@ impl Document {
 
     pub(crate) fn delete_range_contents(&mut self) -> Result<(), DomError> {
         let range = self.selection.range.ok_or(DomError::NotFound)?;
-        if range.is_collapsed() {
+        self.delete_range(range, Some(RangeTarget::Selection))
+    }
+
+    /// Implements WHATWG DOM `deleteContents` for any ordered range.
+    ///
+    /// Spec: WHATWG DOM §5.6, `deleteContents`. A collapsed range is a no-op.
+    /// `target`, when present, receives the collapsing point before the partial
+    /// text is trimmed, matching the spec's mutation order.
+    pub(crate) fn delete_range(
+        &mut self,
+        range: Range,
+        target: Option<RangeTarget>,
+    ) -> Result<(), DomError> {
+        let start = super::validate_point(self, range.start().node, range.start().offset)?;
+        let end = super::validate_point(self, range.end().node, range.end().offset)?;
+        if self.tree_root(start.node)? != self.tree_root(end.node)? {
+            return Err(DomError::WrongDocument);
+        }
+        if start == end {
             return Ok(());
         }
-        let start_node = range.start().node;
-        let start_offset = range.start().offset;
-        let end_node = range.end().node;
-        let end_offset = range.end().offset;
-        if start_node == end_node && is_text(self, start_node)? {
-            let count = end_offset
-                .checked_sub(start_offset)
+        if start.node == end.node && is_text(self, start.node)? {
+            let count = end
+                .offset
+                .checked_sub(start.offset)
                 .ok_or(DomError::IndexSize)?;
-            return self.replace_data(start_node, start_offset, count, "");
+            return self.delete_data(start.node, start.offset, count);
         }
-        let nodes = self.contained_roots(range.start(), range.end())?;
-        let (new_node, new_offset) = self.deletion_caret(start_node, start_offset, end_node)?;
-        self.set_selection(new_node, new_offset, new_node, new_offset)?;
-        if is_text(self, start_node)? {
-            let length = node_length(self, start_node)?;
+        let nodes = self.contained_roots(start, end)?;
+        let (new_node, new_offset) = self.deletion_caret(start.node, start.offset, end.node)?;
+        if let Some(target) = target {
+            let point = BoundaryPoint {
+                node: new_node,
+                offset: new_offset,
+            };
+            self.set_range_target(target, Range::from_points(point, point))?;
+        }
+        if is_text(self, start.node)? {
+            let length = node_length(self, start.node)?;
             let count = length
-                .checked_sub(start_offset)
+                .checked_sub(start.offset)
                 .ok_or(DomError::IndexSize)?;
-            self.replace_data(start_node, start_offset, count, "")?;
+            self.delete_data(start.node, start.offset, count)?;
         }
         for node in nodes {
             let parent = self.parent(node)?.ok_or(DomError::NotFound)?;
             self.remove_child(parent, node)?;
         }
-        if start_node != end_node && is_text(self, end_node)? {
-            self.replace_data(end_node, 0, end_offset, "")?;
+        if start.node != end.node && is_text(self, end.node)? {
+            self.delete_data(end.node, 0, end.offset)?;
         }
         Ok(())
     }
@@ -133,7 +203,10 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
-    fn deletion_caret(
+    /// The collapsing point `deleteContents` leaves after removing the range.
+    ///
+    /// Spec: WHATWG DOM §5.6, `deleteContents`, the new node and new offset.
+    pub(crate) fn deletion_caret(
         &self,
         start_node: NodeSlot,
         start_offset: u32,
@@ -270,6 +343,54 @@ mod tests {
                 .offset,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn split_text_moves_points_after_the_split_and_queues_character_data() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let paragraph = document.create_element("p")?;
+        let text = document.create_text("abcdef")?;
+        let sibling = document.create_text("z")?;
+        document.append_child(paragraph, text)?;
+        document.append_child(paragraph, sibling)?;
+        document.append_child(document.root(), paragraph)?;
+        let inside = document.create_range(text, 4, text, 5)?;
+        let before = document.create_range(text, 1, text, 3)?;
+        let outer = document.create_range(paragraph, 0, paragraph, 2)?;
+        document.set_selection(text, 5, text, 6)?;
+
+        let tail = document.split_text(text, 3)?;
+        assert_eq!(document.text(text)?, "abc");
+        assert_eq!(document.text(tail)?, "def");
+        assert_eq!(document.next_sibling(text)?, Some(tail));
+        assert_eq!(document.range(inside)?.start().node, tail);
+        assert_eq!(document.range(inside)?.start().offset, 1);
+        assert_eq!(document.range(inside)?.end().offset, 2);
+        assert_eq!(document.range(before)?.start().node, text);
+        assert_eq!(document.range(before)?.end().offset, 3);
+        assert_eq!(document.range(outer)?.end().offset, 3);
+        let selection = document.selection().range().ok_or(DomError::NotFound)?;
+        assert_eq!(selection.start().node, tail);
+        assert_eq!(selection.start().offset, 2);
+
+        assert_eq!(document.split_text(text, 4), Err(DomError::IndexSize));
+        let detached = document.create_text("lonely")?;
+        assert_eq!(
+            document.split_text(detached, 1),
+            Err(DomError::InvalidState)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delete_data_trims_the_tail_and_keeps_the_rest() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let text = document.create_text("abcdef")?;
+        document.delete_data(text, 2, 3)?;
+        assert_eq!(document.text(text)?, "abf");
+        document.delete_data(text, 1, 10)?;
+        assert_eq!(document.text(text)?, "a");
         Ok(())
     }
 }

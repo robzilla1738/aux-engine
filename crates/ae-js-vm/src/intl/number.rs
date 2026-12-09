@@ -1546,22 +1546,28 @@ impl<'a> Formatter<'a> {
     /// The text before and after the number in the unit pattern selected by
     /// the plural category of `probe`.
     fn unit_affixes(&self, probe: &Decimal) -> (String, String) {
+        const PLACEHOLDER: &str = "\u{fffc}";
         let unit = self.opt("unit");
         let width = self.opt("unitDisplay");
-        let (numerator, denominator) = match unit.split_once("-per-") {
-            Some((numerator, denominator)) => (numerator, Some(denominator)),
-            None => (unit, None),
+        let Some((numerator, denominator)) = unit.split_once("-per-") else {
+            return self.single_unit_affixes(unit, width, probe);
         };
-        let (prefix, mut suffix) = self.single_unit_affixes(numerator, width, probe);
-        if let Some(denominator) = denominator {
-            // CLDR root compound pattern `{0}/{1}`; the denominator name is
-            // its unit pattern for the singular, without the placeholder.
+        // CLDR composes a compound unit through the locale's `per` pattern:
+        // `{0}` is the numerator's unit pattern and `{1}` the denominator's
+        // name in the singular. ICU4X carries the `per` text in its unit
+        // essentials data but no composed compound patterns.
+        let (num_prefix, num_suffix) = self.single_unit_affixes(numerator, width, probe);
+        let denominator = {
             let (before, after) = self.single_unit_affixes(denominator, width, &Decimal::from(1));
-            suffix.push('/');
-            suffix.push_str(before.trim());
-            suffix.push_str(after.trim());
+            format!("{}{}", before.trim(), after.trim())
+        };
+        let per = units::per_pattern(&self.locale, width).unwrap_or_else(|| "{0}/{1}".to_owned());
+        let numerator = format!("{num_prefix}{PLACEHOLDER}{num_suffix}");
+        let composed = per.replace("{1}", &denominator).replace("{0}", &numerator);
+        match composed.split_once(PLACEHOLDER) {
+            Some((prefix, suffix)) => (prefix.to_owned(), suffix.to_owned()),
+            None => (num_prefix, format!("{num_suffix}/{denominator}")),
         }
-        (prefix, suffix)
     }
 
     fn single_unit_affixes(&self, unit: &str, width: &str, probe: &Decimal) -> (String, String) {
@@ -1734,20 +1740,33 @@ mod units {
     use icu_plurals::PluralRules;
     use icu_provider::prelude::*;
 
-    fn load<M>(locale: &DataLocale, attribute: &DataMarkerAttributes) -> Option<DataPayload<M>>
+    /// Loads a unit pattern payload and reports whether it resolved to the
+    /// root locale. ICU4X organizes the unit patterns by *region preference*
+    /// (core/extended/outlier), so a marker that lacks the locale's own entry
+    /// still returns the `und` pattern; that root answer must not hide the
+    /// locale's data in another marker.
+    fn load<M>(
+        locale: &DataLocale,
+        attribute: &DataMarkerAttributes,
+    ) -> Option<(DataPayload<M>, bool)>
     where
         M: DataMarker<DataStruct = UnitsDisplayNames<'static>>,
         icu_experimental::provider::Baked: DataProvider<M>,
     {
         let mut metadata = DataRequestMetadata::default();
         metadata.silent = true;
-        icu_experimental::provider::Baked
+        let response = icu_experimental::provider::Baked
             .load(DataRequest {
                 id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attribute, locale),
                 metadata,
             })
-            .ok()
-            .map(|response| response.payload)
+            .ok()?;
+        let from_root = response
+            .metadata
+            .locale
+            .as_ref()
+            .is_some_and(|locale| locale.language.is_unknown());
+        Some((response.payload, from_root))
     }
 
     fn render<M>(
@@ -1766,6 +1785,26 @@ mod units {
             .to_string()
     }
 
+    /// The locale's CLDR compound-unit `per` pattern at `width` (`{0}` is the
+    /// numerator pattern, `{1}` the denominator name).
+    pub(super) fn per_pattern(locale: &Locale, width: &str) -> Option<String> {
+        use icu_experimental::dimension::provider::units::essentials::UnitsEssentialsV1;
+        let attribute = DataMarkerAttributes::try_from_str(width).ok()?;
+        let data_locale = DataLocale::from(&locale.id);
+        let mut metadata = DataRequestMetadata::default();
+        metadata.silent = true;
+        let response: DataResponse<UnitsEssentialsV1> = icu_experimental::provider::Baked
+            .load(DataRequest {
+                id: DataIdentifierBorrowed::for_marker_attributes_and_locale(
+                    attribute,
+                    &data_locale,
+                ),
+                metadata,
+            })
+            .ok()?;
+        Some(response.payload.get().per.to_string())
+    }
+
     /// The CLDR unit pattern for `unit` at `width`, selected by the plural
     /// category of `value`, with `placeholder` substituted for the number.
     pub(super) fn pattern(
@@ -1780,13 +1819,21 @@ mod units {
         let data_locale = DataLocale::from(&locale.id);
         let rules = PluralRules::try_new_cardinal(locale.into()).ok()?;
         macro_rules! lookup {
-            ($($marker:ident),*) => {
+            ($($marker:ident),*) => {{
+                let mut root: Option<String> = None;
                 $(
-                    if let Some(payload) = load::<names::$marker>(&data_locale, attribute) {
-                        return Some(render(&payload, &rules, value, placeholder));
+                    if let Some((payload, from_root)) = load::<names::$marker>(&data_locale, attribute) {
+                        if from_root {
+                            root.get_or_insert_with(|| render(&payload, &rules, value, placeholder));
+                        } else {
+                            return Some(render(&payload, &rules, value, placeholder));
+                        }
                     }
                 )*
-            };
+                if let Some(text) = root {
+                    return Some(text);
+                }
+            }};
         }
         match unit {
             "acre" | "hectare" => {
@@ -1923,6 +1970,52 @@ mod tests {
         collapse_explicit_sign(&mut first, &mut second);
         assert_eq!(texts(&first), ["+", "2"]);
         assert_eq!(texts(&second), ["-", "3"]);
+    }
+
+    fn unit_format(locale: &str, unit: &str, display: &str) -> String {
+        let mut slots = Slots::new();
+        slots.insert("dataLocale".to_owned(), locale.to_owned());
+        slots.insert("locale".to_owned(), locale.to_owned());
+        slots.insert("numberingSystem".to_owned(), "latn".to_owned());
+        slots.insert("style".to_owned(), "unit".to_owned());
+        slots.insert("unit".to_owned(), unit.to_owned());
+        slots.insert("unitDisplay".to_owned(), display.to_owned());
+        let formatter = Formatter::new(&slots);
+        parts_text(&formatter.format(&Numeric::Finite(Dec::from_f64(987.0))))
+    }
+
+    #[test]
+    fn compound_units_compose_through_the_locale_per_pattern() {
+        // CLDR composes `X-per-Y` as the numerator's unit pattern substituted
+        // into the locale's `per` pattern with the denominator's singular name.
+        // The `per` text lives in ICU4X's unit essentials data; ICU4X ships no
+        // composed compound patterns, so `kilometer-per-hour` must not fall
+        // back to a hardcoded `/` join when the locale words the ratio.
+        assert_eq!(
+            units::per_pattern(&icu_locale::locale!("en"), "long").as_deref(),
+            Some("{0} per {1}")
+        );
+        assert_eq!(
+            units::per_pattern(&icu_locale::locale!("de"), "long").as_deref(),
+            Some("{0} pro {1}")
+        );
+        assert_eq!(
+            units::per_pattern(&icu_locale::locale!("zh-Hant"), "long").as_deref(),
+            Some("每{1} {0}")
+        );
+
+        assert_eq!(
+            unit_format("en-US", "kilometer-per-hour", "long"),
+            "987 kilometers per hour"
+        );
+        assert_eq!(
+            unit_format("de-DE", "kilometer-per-hour", "long"),
+            "987 Kilometer pro Stunde"
+        );
+        assert_eq!(
+            unit_format("zh-TW", "kilometer-per-hour", "long"),
+            "每小時 987 公里"
+        );
     }
 }
 

@@ -3,8 +3,8 @@
 //! Spec: ECMA-402 §6.2 (Language Tags). Structural validity is decided by the
 //! `unicode_locale_id` grammar of UTS #35 §3.2; canonicalization is delegated
 //! to ICU4X (`LocaleCanonicalizer`, CLDR alias data) and completed with the
-//! `-u-` keyword value aliases of the CLDR `bcp47` key/type data that ICU4X
-//! does not carry.
+//! `-u-` keyword and `-t-` transform value aliases of the CLDR `bcp47` key/type
+//! data that ICU4X does not carry.
 
 use icu_locale::extensions::unicode::{Key, Value, key};
 use icu_locale::{Locale, LocaleCanonicalizer};
@@ -242,6 +242,37 @@ pub(crate) fn canonical_keyword_value(key: &str, value: &str) -> String {
         )
 }
 
+/// CLDR `common/bcp47/transform.xml` type aliases for the `-t-` extension's
+/// `m0` field, as `(alias, canonical)`. Every `-t-` alias in that file is an
+/// `m0` value; the others (`c`, `beta-metsehaf`, `ies-jes`, `tekie-alibekit`)
+/// cannot be spelled as a `tvalue`, which is a single 3-to-8 character
+/// alphanumeric subtag.
+const TRANSFORM_M0_ALIASES: &[(&str, &str)] = &[("names", "prprname")];
+
+/// The transform-extension `m0` field key.
+const TRANSFORM_M0: icu_locale::extensions::transform::Key =
+    icu_locale::extensions::transform::key!("m0");
+
+/// Applies the CLDR `bcp47/transform.xml` type aliases to the `-t-` extension's
+/// `m0` field. The `t` extension's fields are outside the `-u-` keyword map, so
+/// `LocaleCanonicalizer` leaves their values untouched.
+fn canonicalize_transform_fields(locale: &mut Locale) {
+    let fields = &mut locale.extensions.transform.fields;
+    let Some(value) = fields.get(&TRANSFORM_M0) else {
+        return;
+    };
+    let text = value.to_string();
+    let Some((_, canonical)) = TRANSFORM_M0_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == text)
+    else {
+        return;
+    };
+    if let Ok(value) = canonical.parse() {
+        fields.set(TRANSFORM_M0, value);
+    }
+}
+
 /// Applies the CLDR keyword value aliases to every `-u-` keyword of `locale`.
 fn canonicalize_keywords(locale: &mut Locale) {
     let updates: Vec<(Key, Value)> = locale
@@ -305,6 +336,7 @@ pub(crate) fn canonicalize(tag: &str) -> Option<Canonical> {
     if let Ok(mut locale) = tag.parse::<Locale>() {
         LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
         canonicalize_keywords(&mut locale);
+        canonicalize_transform_fields(&mut locale);
         return Some(Canonical {
             text: locale.to_string(),
             locale,
@@ -326,6 +358,7 @@ pub(crate) fn canonicalize(tag: &str) -> Option<Canonical> {
     };
     let mut locale: Locale = replaced.parse().ok()?;
     canonicalize_keywords(&mut locale);
+    canonicalize_transform_fields(&mut locale);
     let serialized = locale.to_string();
     let text = format!(
         "{language}{}",
@@ -449,5 +482,12 @@ mod tests {
         assert_eq!(canon("und-u-kn-yes").as_deref(), Some("und-u-kn"));
         assert_eq!(canon("und-u-tz-zulu").as_deref(), Some("und-u-tz-utc"));
         assert_eq!(canon("en-x-private").as_deref(), Some("en-x-private"));
+        // The `-t-` `m0` field takes the CLDR transform-extension aliases;
+        // tfields and tlang are canonicalized and ordered by ICU4X.
+        assert_eq!(
+            canon("und-Latn-t-und-hani-m0-names").as_deref(),
+            Some("und-Latn-t-und-hani-m0-prprname")
+        );
+        assert_eq!(canon("en-t-m0-true").as_deref(), Some("en-t-m0-true"));
     }
 }

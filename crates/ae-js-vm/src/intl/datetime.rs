@@ -306,11 +306,15 @@ enum Token {
 
 fn tokenize(pattern: &str) -> Vec<Token> {
     let mut tokens: Vec<Token> = Vec::new();
+    // CLDR 42 writes a narrow no-break space before a day period (`h:mm\u{202f}a`);
+    // ECMA-402 implementations emit the ordinary space ICU's pattern writer
+    // produces, so the literal is normalized here rather than in the data.
     let push_literal = |tokens: &mut Vec<Token>, text: &str| {
+        let text = text.replace('\u{202f}', " ");
         if let Some(Token::Literal(existing)) = tokens.last_mut() {
-            existing.push_str(text);
+            existing.push_str(&text);
         } else {
-            tokens.push(Token::Literal(text.to_owned()));
+            tokens.push(Token::Literal(text));
         }
     };
     let chars: Vec<char> = pattern.chars().collect();
@@ -2847,6 +2851,17 @@ mod tests {
         };
         assert_eq!(resolved("+00:00"), Some((true, 0)));
         assert_eq!(resolved("+05:30"), Some((false, 19_800)));
+    }
+
+    #[test]
+    fn day_period_patterns_use_the_ordinary_space() {
+        // CLDR writes a narrow no-break space before the day period; ICU's
+        // pattern writer emits an ordinary space, and ECMA-402 tests compare
+        // against that output.
+        let tokens = tokenize("h:mm:ss\u{202f}a");
+        assert_eq!(serialize(&tokens), "h:mm:ss a");
+        let tokens = tokenize("h\u{202f}a");
+        assert_eq!(serialize(&tokens), "h a");
     }
 
     #[test]

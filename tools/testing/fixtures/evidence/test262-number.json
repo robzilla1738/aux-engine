@@ -1,0 +1,32 @@
+{
+  "case_count": 4,
+  "divergent_cases": [],
+  "tier0_failures": [
+    {
+      "id": "isFinite/not-a-constructor.js",
+      "completion": "Throw { error_type: \"Error\", message: Some(\"Expected a TypeError to be thrown\") }"
+    }
+  ],
+  "tiers": {
+    "tier0-interpreter": {
+      "harness_errors": 0,
+      "passed": 3,
+      "total": 4
+    },
+    "tier1-baseline-jit": {
+      "harness_errors": 0,
+      "passed": 3,
+      "total": 4
+    },
+    "tier2-fast-optimizing-jit": {
+      "harness_errors": 0,
+      "passed": 3,
+      "total": 4
+    },
+    "tier3-peak-optimizing-compiler": {
+      "harness_errors": 0,
+      "passed": 3,
+      "total": 4
+    }
+  }
+}

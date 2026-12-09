@@ -155,6 +155,9 @@ fn compile_script_parts(
         construct: false,
         script: true,
         no_arguments,
+        // The script body is not a function production and has no
+        // `[[SourceText]]`.
+        source: None,
     });
     compiler.current = 0;
     compiler.env_depth = 1;
@@ -710,6 +713,8 @@ struct FuncMeta {
     construct: bool,
     script: bool,
     no_arguments: bool,
+    /// [[SourceText]] of the function's grammar production, when it has one.
+    source: Option<String>,
 }
 
 #[derive(Default)]
@@ -808,6 +813,7 @@ impl Compiler {
             private_names,
             mapped_params: Vec::new(),
             non_simple_params: false,
+            source: meta.source,
         });
         self.functions.len() - 1
     }
@@ -3233,6 +3239,11 @@ impl Compiler {
         } else {
             self.synthetic_constructor(derived, class.name.as_deref().or(hint))?
         };
+        // A class constructor's [[SourceText]] is the whole class production,
+        // never its `constructor` method (ECMA-262 §20.2.3.5 — the
+        // `ClassDeclaration` / `ClassExpression` text). This also covers the
+        // implicit constructor, which has no source of its own.
+        self.functions[ctor_idx].source.clone_from(&class.source);
         let ctor = self.reg()?;
         let ctor_id = u32::try_from(ctor_idx).map_err(|_| err("function index overflow"))?;
         self.emit(Op::Closure {
@@ -3583,6 +3594,7 @@ impl Compiler {
             construct: false,
             script: false,
             no_arguments: true,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -3911,6 +3923,7 @@ impl Compiler {
             construct: false,
             script: false,
             no_arguments: false,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -3949,6 +3962,7 @@ impl Compiler {
             construct: false,
             script: false,
             no_arguments: false,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -4005,6 +4019,7 @@ impl Compiler {
             construct: false,
             script: false,
             no_arguments: true,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -4100,6 +4115,7 @@ impl Compiler {
             construct: false,
             script: false,
             no_arguments: true,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -4187,6 +4203,7 @@ impl Compiler {
             construct: false,
             script: false,
             no_arguments: true,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -4224,6 +4241,7 @@ impl Compiler {
             construct: true,
             script: false,
             no_arguments: false,
+            source: None,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -4372,6 +4390,9 @@ impl Compiler {
             construct: construct && !func.is_async && !func.is_generator,
             script: false,
             no_arguments,
+            // The exact production text the parser sliced (ECMA-262
+            // §20.2.3.5 [[SourceText]]).
+            source: func.source.clone(),
         });
         let saved = self.snapshot();
         self.current = idx;

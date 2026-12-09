@@ -139,4 +139,22 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn function_source_text_round_trips() -> Result<(), String> {
+        let script = parse_script("function f() { return 1; }").map_err(|err| err.to_string())?;
+        let program = compile_script(&script).map_err(|err| err.to_string())?;
+        let decoded = Program::from_bytes(&program.to_bytes()).map_err(|err| err.to_string())?;
+        if program != decoded {
+            return Err("function source text did not round-trip".to_owned());
+        }
+        let source = decoded
+            .functions
+            .iter()
+            .find_map(|func| func.source.as_deref());
+        if source != Some("function f() { return 1; }") {
+            return Err(format!("unexpected function source text: {source:?}"));
+        }
+        Ok(())
+    }
 }

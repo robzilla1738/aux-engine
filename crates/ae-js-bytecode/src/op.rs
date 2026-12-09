@@ -76,6 +76,13 @@ pub struct ByteFunc {
     /// steps 19–22), which EvalDeclarationInstantiation rejects as a var
     /// hoisting conflict (§19.2.1.4 step 3.b).
     pub non_simple_params: bool,
+    /// Exact source text of the production that created this function — the
+    /// `[[SourceText]]` `Function.prototype.toString` returns for a
+    /// user-defined function (ECMA-262 §20.2.3.5). `None` for engine-created
+    /// functions that have no source text: the script body, field
+    /// initializers, static blocks, private installers, and the function
+    /// produced by the `Function` constructor.
+    pub source: Option<String>,
 }
 
 /// Compiled script and the functions it closes over.
@@ -914,7 +921,7 @@ impl Program {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AEJSBC01");
+        out.extend_from_slice(b"AEJSBC02");
         write_u32(&mut out, self.main);
         write_u32(&mut out, u32_len(self.constants.len()));
         for constant in &self.constants {
@@ -943,6 +950,7 @@ impl Program {
         write_u32(&mut out, u32_len(self.functions.len()));
         for func in &self.functions {
             write_opt_str(&mut out, func.name.as_deref());
+            write_opt_str(&mut out, func.source.as_deref());
             write_u32(&mut out, func.length);
             write_u32(&mut out, func.registers);
             out.push(u8::from(func.strict));
@@ -983,11 +991,17 @@ impl Program {
     /// # Errors
     /// Returns [`DecodeError`] when the image is truncated or tagged incorrectly.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if bytes.len() < 8 || &bytes[..8] != b"AEJSBC01" {
-            return Err(DecodeError {
-                message: "bad bytecode magic".to_owned(),
-            });
-        }
+        // `AEJSBC01` predates per-function source text; its images decode with
+        // no `[[SourceText]]` at all, which is exactly how they behaved.
+        let with_source = match bytes.get(..8) {
+            Some(b"AEJSBC02") => true,
+            Some(b"AEJSBC01") => false,
+            _ => {
+                return Err(DecodeError {
+                    message: "bad bytecode magic".to_owned(),
+                });
+            }
+        };
         let mut i = 8;
         let main = read_u32(bytes, &mut i)?;
         let const_len = read_u32(bytes, &mut i)?;
@@ -1022,6 +1036,11 @@ impl Program {
         let mut functions = Vec::new();
         for _ in 0..func_len {
             let name = read_opt_str(bytes, &mut i)?;
+            let source = if with_source {
+                read_opt_str(bytes, &mut i)?
+            } else {
+                None
+            };
             let length = read_u32(bytes, &mut i)?;
             let registers = read_u32(bytes, &mut i)?;
             let strict = read_u8(bytes, &mut i)? == 1;
@@ -1076,6 +1095,7 @@ impl Program {
                 private_names,
                 mapped_params,
                 non_simple_params,
+                source,
             });
         }
         if i != bytes.len() {

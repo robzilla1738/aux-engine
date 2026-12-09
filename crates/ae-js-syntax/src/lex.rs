@@ -168,6 +168,9 @@ pub(crate) struct Token {
     pub kind: Tok,
     pub newline_before: bool,
     pub offset: usize,
+    /// Byte offset just past the token's last byte. A function's
+    /// `[[SourceText]]` ends at the closing brace, whose end this records.
+    pub end: usize,
     /// The token's identifier text was written with a Unicode escape.
     /// Contextual keywords (`from`, `as`) reject that spelling.
     pub escaped: bool,
@@ -220,6 +223,7 @@ impl<'a> Lexer<'a> {
                 kind: Tok::Eof,
                 newline_before,
                 offset,
+                end: offset,
                 escaped: false,
             });
         };
@@ -240,6 +244,7 @@ impl<'a> Lexer<'a> {
             kind,
             newline_before,
             offset,
+            end: self.i,
             escaped: self.ident_escaped,
         })
     }
@@ -969,6 +974,7 @@ impl<'a> Lexer<'a> {
                     },
                     newline_before,
                     offset,
+                    end: self.i,
                     escaped: false,
                 });
             }
@@ -986,6 +992,7 @@ impl<'a> Lexer<'a> {
                     },
                     newline_before,
                     offset,
+                    end: self.i,
                     escaped: false,
                 });
             }

@@ -2162,6 +2162,7 @@ impl<'gc> Interp<'gc> {
             no_arguments: func.no_arguments,
             mapped_params: func.mapped_params.clone(),
             non_simple_params: func.non_simple_params,
+            source: func.source.clone(),
         })
     }
 

@@ -372,7 +372,10 @@ pub(crate) struct JsCell {
     pub number: f64,
     /// Function name, error name, or binding name cache.
     pub name: String,
-    /// String contents, error message, or regexp source.
+    /// String contents, error message, regexp source, or — for a function
+    /// cell — the exact source text of the production that created it
+    /// (`[[SourceText]]`, ECMA-262 §20.2.3.5). Empty for built-ins, bound
+    /// functions, and other engine-made callables.
     pub text: String,
     /// RegExp flags source.
     pub flags: String,

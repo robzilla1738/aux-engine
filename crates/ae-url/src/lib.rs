@@ -328,3 +328,858 @@ mod idna_regression_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod whatwg_parser_edge_tests {
+    //! WHATWG URL parser edge cases transcribed from the WPT `url` corpus pinned
+    //! in `corpus-pins.toml` (`url/resources/urltestdata.json`, revision
+    //! `e537cb40fa870f31d68471d5ba37d72342a5acb2`), grouped by the surfaces this
+    //! crate's parser owns: opaque paths, IPv4/IPv6 hosts, `file:` URLs, and
+    //! percent-encoding.
+    //!
+    //! Rows are copied verbatim (including C0 controls, backslashes, and
+    //! non-ASCII labels) so the parser sees the corpus bytes; `None` in the third
+    //! position is a case the corpus marks `"failure": true`.
+    //!
+    //! Spec: WHATWG URL §4.3 (basic URL parser), §4.4 (URL serializer), §3.5
+    //! (host parser), §3.6 (host serializer), §4.1 (opaque path), §1.3
+    //! (percent-encoded bytes).
+
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use ae_base::SiteKey;
+
+    use super::*;
+
+    /// One corpus row: `(input, base, expected href)`.
+    type WptCase = (&'static str, Option<&'static str>, Option<&'static str>);
+    /// `urltestdata.json` opaque-path (`cannot-be-a-base`) URLs: verbatim path serialization,
+    const OPAQUE_PATH_CASES: &[WptCase] = &[
+        ("lolscheme:x x#x x", None, Some("lolscheme:x x#x%20x")),
+        ("javascript:", None, Some("javascript:")),
+        ("JavaScript:Foo", None, Some("javascript:Foo")),
+        (
+            "javascript:alert(\t 1 \n\r)",
+            None,
+            Some("javascript:alert( 1 )"),
+        ),
+        (
+            "data:text/html,test#test",
+            Some("http://example.org/foo/bar"),
+            Some("data:text/html,test#test"),
+        ),
+        (
+            "tel:1234567890",
+            Some("http://example.org/foo/bar"),
+            Some("tel:1234567890"),
+        ),
+        ("urn:ietf:rfc:2648", None, Some("urn:ietf:rfc:2648")),
+        ("non-special:opaque  ", None, Some("non-special:opaque")),
+        (
+            "non-special:opaque  ?hi",
+            None,
+            Some("non-special:opaque %20?hi"),
+        ),
+        (
+            "non-special:opaque  #hi",
+            None,
+            Some("non-special:opaque %20#hi"),
+        ),
+        (
+            "non-special:opaque  x?hi",
+            None,
+            Some("non-special:opaque  x?hi"),
+        ),
+        (
+            "non-special:opaque \t\t  \t#hi",
+            None,
+            Some("non-special:opaque  %20#hi"),
+        ),
+        ("data:test# \u{bb}", None, Some("data:test#%20%C2%BB")),
+        ("wow:%NBD", None, Some("wow:%NBD")),
+        ("wow:%1G", None, Some("wow:%1G")),
+        ("wow:\u{ffff}", None, Some("wow:%EF%BF%BF")),
+        ("about:/../", None, Some("about:/")),
+        ("sc::a@example.net", None, Some("sc::a@example.net")),
+        ("non-spec:/.//path", None, Some("non-spec:/.//path")),
+        ("non-spec:/..//path", None, Some("non-spec:/.//path")),
+        ("non-spec:/a/..//path", None, Some("non-spec:/.//path")),
+        ("path", Some("non-spec:/..//p"), Some("non-spec:/.//path")),
+        ("../path", Some("non-spec:/.//p"), Some("non-spec:/path")),
+        ("", Some("non-spec:/..//p"), Some("non-spec:/.//p")),
+        ("#x", Some("mailto:x@x.com"), Some("mailto:x@x.com#x")),
+        ("#x", Some("data:,"), Some("data:,#x")),
+        ("#", Some("test:test"), Some("test:test#")),
+        ("?i", Some("sc:/pa/pa"), Some("sc:/pa/pa?i")),
+        ("#i", Some("sc:sd"), Some("sc:sd#i")),
+        ("i", Some("sc:sd"), None),
+        ("../i", Some("sc:sd"), None),
+        ("sc:", Some("https://example.org/foo/bar"), Some("sc:")),
+    ];
+
+    /// `urltestdata.json` IPv4 hosts: radix parsing, percent-encoded and fullwidth digits, overflow.
+    const IPV4_CASES: &[WptCase] = &[
+        ("http://192.0x00A80001", None, Some("http://192.168.0.1/")),
+        (
+            "http://%30%78%63%30%2e%30%32%35%30.01",
+            Some("http://other.com/"),
+            Some("http://192.168.0.1/"),
+        ),
+        (
+            "http://\u{ff10}\u{ff38}\u{ff43}\u{ff10}\u{ff0e}\u{ff10}\u{ff12}\u{ff15}\u{ff10}\u{ff0e}\u{ff10}\u{ff11}",
+            Some("http://other.com/"),
+            Some("http://192.168.0.1/"),
+        ),
+        (
+            "http://1.2.3.4./",
+            Some("http://other.com/"),
+            Some("http://1.2.3.4/"),
+        ),
+        (
+            "http://192.168.257",
+            Some("http://other.com/"),
+            Some("http://192.168.1.1/"),
+        ),
+        (
+            "http://256",
+            Some("http://other.com/"),
+            Some("http://0.0.1.0/"),
+        ),
+        (
+            "http://999999999",
+            Some("http://other.com/"),
+            Some("http://59.154.201.255/"),
+        ),
+        (
+            "http://4294967295",
+            Some("http://other.com/"),
+            Some("http://255.255.255.255/"),
+        ),
+        (
+            "http://0xffffffff",
+            Some("http://other.com/"),
+            Some("http://255.255.255.255/"),
+        ),
+        ("https://0x.0x.0", None, Some("https://0.0.0.0/")),
+        ("https://0x.0x.0x.0x", None, Some("https://0.0.0.0/")),
+        ("https://00.00.00.00", None, Some("https://0.0.0.0/")),
+        (
+            "https://0000000000000000000000000000000000000000177.0.0.1",
+            None,
+            Some("https://127.0.0.1/"),
+        ),
+        ("http://0x7f.0.0.0x7g", None, Some("http://0x7f.0.0.0x7g/")),
+        ("http://4294967296", Some("http://other.com/"), None),
+        ("http://0xffffffff1", Some("http://other.com/"), None),
+        ("https://0x100000000/test", None, None),
+        (
+            "http://999999999.",
+            Some("http://other.com/"),
+            Some("http://59.154.201.255/"),
+        ),
+        ("http://256.256.256.256", Some("http://other.com/"), None),
+    ];
+
+    /// `urltestdata.json` IPv6 hosts: bracket syntax, compression, embedded IPv4, port handling.
+    const IPV6_CASES: &[WptCase] = &[
+        (
+            "http://[2001::1]",
+            Some("http://example.org/foo/bar"),
+            Some("http://[2001::1]/"),
+        ),
+        (
+            "http://[::127.0.0.1]",
+            Some("http://example.org/foo/bar"),
+            Some("http://[::7f00:1]/"),
+        ),
+        (
+            "http://[0:0:0:0:0:0:13.1.68.3]",
+            Some("http://example.org/foo/bar"),
+            Some("http://[::d01:4403]/"),
+        ),
+        (
+            "http://[2001::1]:80",
+            Some("http://example.org/foo/bar"),
+            Some("http://[2001::1]/"),
+        ),
+        (
+            "http://[1::2]:3:4",
+            Some("http://example.org/foo/bar"),
+            None,
+        ),
+        (
+            "http://[1:0::]",
+            Some("http://example.net/"),
+            Some("http://[1::]/"),
+        ),
+        (
+            "http://[0:1:0:1:0:1:0:1]",
+            None,
+            Some("http://[0:1:0:1:0:1:0:1]/"),
+        ),
+        (
+            "http://[1:0:1:0:1:0:1:0]",
+            None,
+            Some("http://[1:0:1:0:1:0:1:0]/"),
+        ),
+        (
+            "non-special://[1:2:0:0:5:0:0:0]/",
+            None,
+            Some("non-special://[1:2:0:0:5::]/"),
+        ),
+        (
+            "non-special://[1:2:0:0:0:0:0:3]/",
+            None,
+            Some("non-special://[1:2::3]/"),
+        ),
+        (
+            "non-special://[1:2::3]:80/",
+            None,
+            Some("non-special://[1:2::3]:80/"),
+        ),
+        ("file://[1::8]/C:/", None, Some("file://[1::8]/C:/")),
+        ("http://[]", Some("http://other.com/"), None),
+        ("http://[:]", Some("http://other.com/"), None),
+        ("http://[www.google.com]/", None, None),
+        ("http://[google.com]", Some("http://other.com/"), None),
+        ("http://[::1.2.3.4x]", Some("http://other.com/"), None),
+        ("http://[::1.2.3.]", Some("http://other.com/"), None),
+        ("http://[::.1.2]", Some("http://other.com/"), None),
+        ("http://[::%31]", Some("http://other.com/"), None),
+        ("http://[2001::1", None, None),
+        ("http://[[::]]", None, None),
+        ("http://[61:27]:98", None, None),
+        ("http://a[b/", None, None),
+        ("https://[0:1:2:3:4:5:192.0.02.1]/", None, None),
+        ("https://[192.0.2.1::]/", None, None),
+        (
+            "http://[0:1:2:3:4:5:6:7:8]",
+            Some("http://example.net/"),
+            None,
+        ),
+        ("https://[0::0::0]", None, None),
+        ("https://[0:0:]", None, None),
+        ("http://[::127.0.0.0.1]", None, None),
+        ("https://[0:1.290.0.0.0]", None, None),
+    ];
+
+    /// `urltestdata.json` `file:` URLs: drive letters, empty/`localhost` hosts, UNC paths.
+    const FILE_URL_CASES: &[WptCase] = &[
+        (
+            "file://localhost",
+            Some("file:///tmp/mock/path"),
+            Some("file:///"),
+        ),
+        ("file://localhost//a//../..//", None, Some("file://///")),
+        ("file:////foo", None, Some("file:////foo")),
+        ("file://", Some("file://ape/"), Some("file:///")),
+        ("file:", None, Some("file:///")),
+        (
+            "file:?x",
+            Some("file:///test?test#test"),
+            Some("file:///test?x"),
+        ),
+        ("file:#frag", None, Some("file:///#frag")),
+        ("file:\\\\//", None, Some("file:////")),
+        ("file:\\\\\\\\?fox", None, Some("file:////?fox")),
+        ("file:C|/m/", None, Some("file:///C:/m/")),
+        ("file:///w|/m", None, Some("file:///w:/m")),
+        ("file:///C%3A/", None, Some("file:///C%3A/")),
+        ("file://%43%3A", None, None),
+        ("file://C%7C", None, None),
+        ("file://example:1/", None, None),
+        ("file://[example]/", None, None),
+        ("file://%C2%AD/p", None, None),
+        ("file://xn--/p", None, Some("file://xn--/p")),
+        (
+            "file://loC\u{1d400}\u{1d40b}\u{1d407}\u{1d428}\u{1d42c}\u{1d42d}/usr/bin",
+            None,
+            Some("file:///usr/bin"),
+        ),
+        (
+            "C|/foo/bar",
+            Some("file:///tmp/mock/path"),
+            Some("file:///C:/foo/bar"),
+        ),
+        ("C|", Some("file://host/dir/file"), Some("file://host/C:")),
+        (
+            "C|\n/",
+            Some("file://host/dir/file"),
+            Some("file://host/C:/"),
+        ),
+        (
+            "C|a",
+            Some("file://host/dir/file"),
+            Some("file://host/dir/C|a"),
+        ),
+        ("C", Some("file://host/dir/file"), Some("file://host/dir/C")),
+        ("//C:/", Some("file://host/"), Some("file:///C:/")),
+        ("file://C:/", Some("file://host/"), Some("file:///C:/")),
+        ("///C:/", Some("file://host/"), Some("file:///C:/")),
+        ("/C:/", Some("file://host/"), Some("file://host/C:/")),
+        ("//d:", Some("file:///C:/a/b"), Some("file:///d:")),
+        ("..", Some("file:///C:/"), Some("file:///C:/")),
+        ("..", Some("file:///ab:/"), Some("file:///")),
+        ("..", Some("file://x/C:/"), Some("file://x/C:/")),
+        ("..", Some("file:///"), Some("file:///")),
+        ("/", Some("file://h/C:/a/b"), Some("file://h/C:/")),
+        ("?x", Some("file:///test?test#test"), Some("file:///test?x")),
+        (
+            "file:..",
+            Some("http://www.example.com/test"),
+            Some("file:///"),
+        ),
+        (
+            "10.0.0.7:8080/foo.html",
+            Some("file:///some/dir/bar.html"),
+            Some("file:///some/dir/10.0.0.7:8080/foo.html"),
+        ),
+        ("/\\//\\/a/../", Some("file:///"), Some("file://////")),
+        (
+            "a!@$*=/foo.html",
+            Some("file:///some/dir/bar.html"),
+            Some("file:///some/dir/a!@$*=/foo.html"),
+        ),
+    ];
+
+    /// `urltestdata.json` percent-encoding edges: invalid escapes, double encoding, IDNA decode-once.
+    const PERCENT_ENCODING_CASES: &[WptCase] = &[
+        (
+            "http://example.com/foo/%2e",
+            None,
+            Some("http://example.com/foo/"),
+        ),
+        (
+            "http://example.com/foo/%2e%2",
+            None,
+            Some("http://example.com/foo/%2e%2"),
+        ),
+        (
+            "http://example.com/foo/%2e./%2e%2e/.%2e/%2e.bar",
+            None,
+            Some("http://example.com/%2e.bar"),
+        ),
+        (
+            "http://example.com/%20foo",
+            None,
+            Some("http://example.com/%20foo"),
+        ),
+        (
+            "http://example.com/foo%",
+            None,
+            Some("http://example.com/foo%"),
+        ),
+        (
+            "http://example.com/foo%2zbar",
+            None,
+            Some("http://example.com/foo%2zbar"),
+        ),
+        (
+            "http://example.com/foo%41%7a",
+            None,
+            Some("http://example.com/foo%41%7a"),
+        ),
+        (
+            "http://example.com/foo%00%51",
+            None,
+            Some("http://example.com/foo%00%51"),
+        ),
+        (
+            "http://example.com/(%28:%3A%29)",
+            None,
+            Some("http://example.com/(%28:%3A%29)"),
+        ),
+        (
+            "http://example.com/%3A%3a%3C%3c",
+            None,
+            Some("http://example.com/%3A%3a%3C%3c"),
+        ),
+        (
+            "http://example.com/@asdf%40",
+            None,
+            Some("http://example.com/@asdf%40"),
+        ),
+        ("http://www/foo/%2E/html", None, Some("http://www/foo/html")),
+        (
+            "http://%25DOMAIN:foobar@foodomain.com/",
+            None,
+            Some("http://%25DOMAIN:foobar@foodomain.com/"),
+        ),
+        (
+            "https://example.com/aaa/bbb/%2e%2e?query",
+            None,
+            Some("https://example.com/aaa/?query"),
+        ),
+        (
+            "http://example.org/test?%23%23",
+            None,
+            Some("http://example.org/test?%23%23"),
+        ),
+        (
+            "http://example.org/test?%GH",
+            None,
+            Some("http://example.org/test?%GH"),
+        ),
+        (
+            "http://example.org/test?a#%EF",
+            None,
+            Some("http://example.org/test?a#%EF"),
+        ),
+        (
+            "http://example.org/test?a#%GH",
+            None,
+            Some("http://example.org/test?a#%GH"),
+        ),
+        ("https://a%C2%ADb/", None, Some("https://ab/")),
+        ("https://%C2%AD/", None, None),
+        ("ftp://%e2%98%83", None, Some("ftp://xn--n3h/")),
+        ("file://a%C2%ADb/p", None, Some("file://ab/p")),
+        ("asdf://%43|/", None, None),
+        ("asdf://%43%7C/", None, Some("asdf://%43%7C/")),
+        (
+            "non-special://H%4fSt/path",
+            None,
+            Some("non-special://H%4fSt/path"),
+        ),
+        ("http://%25", Some("http://other.com/"), None),
+        ("http://hello%00", Some("http://other.com/"), None),
+        ("http://%zz%66%a.com", Some("http://other.com/"), None),
+        ("http://a%b/", None, None),
+        ("http://ho%00st/", None, None),
+        ("https://%EF%BF%BD", None, None),
+        ("http://Goo%20 goo%7C|.com", Some("http://other.com/"), None),
+    ];
+    /// Runs every row, asserting the exact `href` or the expected failure, and
+    /// then asserts the serializer/parser fixed point: re-parsing the serialized
+    /// URL must yield an equal [`Url`] (§4.4).
+    fn assert_wpt_cases(cases: &[WptCase]) -> Result<(), String> {
+        assert!(!cases.is_empty(), "a corpus table must not be empty");
+        for &(input, base, href) in cases {
+            let parsed = match base {
+                None => Url::parse(input),
+                Some(base) => {
+                    let base = Url::parse(base)
+                        .map_err(|err| format!("base {base:?} must parse: {err}"))?;
+                    Url::parse_with_base(input, Some(&base))
+                }
+            };
+            match (href, parsed) {
+                (None, Err(_)) => {}
+                (None, Ok(url)) => {
+                    return Err(format!(
+                        "{input:?} (base {base:?}) must fail, parsed as {:?}",
+                        url.href()
+                    ));
+                }
+                (Some(expected), Err(err)) => {
+                    return Err(format!(
+                        "{input:?} (base {base:?}) must parse as {expected:?}, got error {err}"
+                    ));
+                }
+                (Some(expected), Ok(url)) => {
+                    assert_eq!(url.href(), expected, "input {input:?}");
+                    let reparsed = Url::parse(expected)
+                        .map_err(|err| format!("{expected:?} must re-parse: {err}"))?;
+                    assert_eq!(reparsed, url, "{expected:?} must round-trip");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wpt_opaque_path_cases() -> Result<(), String> {
+        assert_wpt_cases(OPAQUE_PATH_CASES)
+    }
+
+    #[test]
+    fn wpt_ipv4_cases() -> Result<(), String> {
+        assert_wpt_cases(IPV4_CASES)
+    }
+
+    #[test]
+    fn wpt_ipv6_cases() -> Result<(), String> {
+        assert_wpt_cases(IPV6_CASES)
+    }
+
+    #[test]
+    fn wpt_file_url_cases() -> Result<(), String> {
+        assert_wpt_cases(FILE_URL_CASES)
+    }
+
+    #[test]
+    fn wpt_percent_encoding_cases() -> Result<(), String> {
+        assert_wpt_cases(PERCENT_ENCODING_CASES)
+    }
+
+    #[test]
+    fn opaque_paths_serialize_verbatim_and_cannot_be_a_base() -> Result<(), UrlError> {
+        // §4.1: an opaque path is a single string, so `/` and `:` inside it are
+        // data rather than structure, and there are no credentials, host, or port.
+        let data = Url::parse("data:text/plain,1 2?q=3#f 4")?;
+        assert!(data.has_opaque_path());
+        assert_eq!(data.pathname(), "text/plain,1 2");
+        assert_eq!(data.path_segments(), None);
+        assert_eq!(data.search(), "?q=3");
+        assert_eq!(data.hash(), "#f%204");
+        assert_eq!(data.href(), "data:text/plain,1 2?q=3#f%204");
+        assert_eq!(data.hostname(), "");
+        assert_eq!(data.host_parsed(), None);
+        assert!(data.cannot_have_username_password_port());
+        assert_eq!(data.port(), None);
+
+        // §4.3 no-scheme state: only a fragment-only reference resolves against a
+        // base whose path is opaque; the query is inherited.
+        assert_eq!(data.join("#next")?.href(), "data:text/plain,1 2?q=3#next");
+        assert_eq!(data.join("other"), Err(UrlError::CannotBeABase));
+        assert_eq!(data.join("?q=4"), Err(UrlError::CannotBeABase));
+
+        // §4.5: non-special schemes produce an opaque origin with no site key.
+        assert!(data.origin().is_opaque());
+        assert_eq!(data.origin().serialize(), "null");
+        assert_eq!(data.as_site_key(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_path_encoding_only_covers_c0_controls() -> Result<(), UrlError> {
+        // §4.3 opaque path state: the C0 control percent-encode set applies, so
+        // printable bytes (including spaces, `{`, `}`) stay literal while C0 and
+        // non-ASCII scalars are UTF-8 percent-encoded.
+        let u = Url::parse("wow:\u{ffff}")?;
+        assert_eq!(u.pathname(), "%EF%BF%BF");
+        let script = Url::parse("javascript:alert(\t 1 \n\r)")?;
+        assert_eq!(script.pathname(), "alert( 1 )");
+        let braces =
+            Url::parse("non-special:cannot-be-a-base-url-!\"$%&'()*+,-.;<=>@[\\]^_`{|}~@/")?;
+        assert_eq!(
+            braces.href(),
+            "non-special:cannot-be-a-base-url-!\"$%&'()*+,-.;<=>@[\\]^_`{|}~@/"
+        );
+        // Corpus row `non-special:opaque \t\t  \t#hi`: tabs are stripped before
+        // parsing, leaving two literal spaces plus one encoded space before `#`.
+        assert_eq!(
+            Url::parse("non-special:opaque \t\t  \t#hi")?.href(),
+            "non-special:opaque  %20#hi"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blob_origins_depend_on_the_inner_scheme() -> Result<(), UrlError> {
+        // §4.5: a `blob:` URL takes the origin of its inner URL only when that URL
+        // has a tuple origin of its own (`http`/`https`).
+        let https = Url::parse("blob:https://example.com:8443/550e8400")?;
+        assert_eq!(https.origin().serialize(), "https://example.com:8443");
+        assert_eq!(
+            https.as_site_key(),
+            SiteKey::new("https", "example.com").ok()
+        );
+        for opaque in [
+            "blob:ftp://host/path",
+            "blob:ws://example.org/",
+            "blob:about:blank",
+            "blob:d3958f5c-0777-0845-9dcf-2cb28783acaf",
+        ] {
+            let blob = Url::parse(opaque)?;
+            assert!(blob.origin().is_opaque(), "{opaque}");
+            assert_eq!(blob.origin().serialize(), "null", "{opaque}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_hosts_accept_radix_forms_and_reject_overflow() -> Result<(), UrlError> {
+        // §3.5 IPv4 parser: decimal, octal (`0` prefix), and hex (`0x` prefix)
+        // components, with the last component spanning the remaining bytes.
+        for (input, expected) in [
+            ("http://%30%78%63%30%2e%30%32%35%30.01", "192.168.0.1"),
+            (
+                "http://\u{ff10}\u{ff38}\u{ff43}\u{ff10}\u{ff0e}\u{ff10}\u{ff12}\u{ff15}\u{ff10}\u{ff0e}\u{ff10}\u{ff11}",
+                "192.168.0.1",
+            ),
+            ("http://192.0x00A80001", "192.168.0.1"),
+            ("https://0x.0x.0x.0x", "0.0.0.0"),
+            ("https://00.00.00.00", "0.0.0.0"),
+            ("http://192.168.257", "192.168.1.1"),
+            ("http://256", "0.0.1.0"),
+            ("http://999999999", "59.154.201.255"),
+            ("http://1.2.3.4.", "1.2.3.4"),
+        ] {
+            let url = Url::parse(input)?;
+            assert_eq!(url.hostname(), expected, "{input}");
+            assert!(
+                matches!(url.host_parsed(), Some(Host::Ipv4(_))),
+                "{input} must parse as an IPv4 host"
+            );
+        }
+
+        // §3.5: a host only routes through the IPv4 parser when it ends in a
+        // number, so a non-numeric label keeps the URL a domain.
+        let domain = Url::parse("http://0x7f.0.0.0x7g")?;
+        assert_eq!(
+            domain.host_parsed(),
+            Some(&Host::Domain("0x7f.0.0.0x7g".to_owned()))
+        );
+        assert_eq!(domain.origin().serialize(), "http://0x7f.0.0.0x7g");
+
+        // Out-of-range numbers fail rather than degrading to a domain lookup.
+        for input in [
+            "https://0x100000000/test",
+            "http://4294967296",
+            "http://0xffffffff1",
+            "http://256.256.256.256",
+        ] {
+            assert_eq!(
+                Url::parse(input),
+                Err(UrlError::InvalidIpv4Address),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_typed_host_and_origin() -> Result<(), UrlError> {
+        let url = Url::parse("http://2130706433:8080/path")?;
+        assert_eq!(
+            url.host_parsed().and_then(Host::as_ipv4),
+            Some(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(url.hostname(), "127.0.0.1");
+        assert_eq!(url.host(), "127.0.0.1:8080");
+        assert_eq!(url.origin().serialize(), "http://127.0.0.1:8080");
+        assert_eq!(parse_ipv4("0177.0.0.1"), Ok(0x7f00_0001));
+        assert_eq!(parse_ipv4("1.2.3.256"), Err(UrlError::InvalidIpv4Address));
+        assert_eq!(serialize_ipv4(0x7f00_0001), "127.0.0.1");
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_compression_and_embedded_ipv4_match_the_serializer_rules() -> Result<(), UrlError> {
+        // §3.6 IPv6 serializer: compress the leftmost longest run of two or more
+        // zero pieces; a run of one is never compressed.
+        for (input, expected) in [
+            ("http://[1:0:0:2:0:0:3:4]/", "[1::2:0:0:3:4]"),
+            ("http://[1:2:0:0:5:0:0:0]/", "[1:2:0:0:5::]"),
+            ("http://[0:1:0:1:0:1:0:1]/", "[0:1:0:1:0:1:0:1]"),
+            ("http://[1:0::]/", "[1::]"),
+            ("http://[::127.0.0.1]/", "[::7f00:1]"),
+            ("http://[0:0:0:0:0:0:13.1.68.3]/", "[::d01:4403]"),
+            ("http://[::ffff:192.0.2.128]/", "[::ffff:c000:280]"),
+        ] {
+            let url = Url::parse(input)?;
+            assert_eq!(url.hostname(), expected, "{input}");
+        }
+
+        // §3.5: brackets are mandatory, and only valid addresses may appear.
+        for input in [
+            "http://[]",
+            "http://[:]",
+            "http://[www.google.com]/",
+            "http://[::1.2.3.4x]",
+            "http://[2001::1",
+            "http://[[::]]",
+            "https://[0::0::0]",
+            "https://[0:0:]",
+            "http://[0:1:2:3:4:5:6:7:8]",
+            "http://[::127.0.0.0.1]",
+        ] {
+            assert_eq!(
+                Url::parse(input),
+                Err(UrlError::InvalidIpv6Address),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_host_ports_follow_special_default_ports() -> Result<(), UrlError> {
+        // §4.2: the default port is dropped from the serialization, and `ws`/`wss`
+        // share the HTTP port defaults.
+        assert_eq!(Url::parse("http://[::1]:80/")?.href(), "http://[::1]/");
+        assert_eq!(Url::parse("ws://[::1]:80/")?.href(), "ws://[::1]/");
+        assert_eq!(Url::parse("wss://[::1]:443/")?.href(), "wss://[::1]/");
+        // Non-special schemes keep an explicit port.
+        assert_eq!(
+            Url::parse("non-special://[1:2::3]:80/")?.href(),
+            "non-special://[1:2::3]:80/"
+        );
+
+        let url = Url::parse("http://[2001:db8::1]:8080/")?;
+        assert_eq!(
+            url.host_parsed().and_then(Host::as_ipv6),
+            Some(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(url.host(), "[2001:db8::1]:8080");
+        assert_eq!(url.origin().serialize(), "http://[2001:db8::1]:8080");
+        assert_eq!(parse_ipv6("::"), Ok([0u16; 8]));
+        assert_eq!(parse_ipv6(":::"), Err(UrlError::InvalidIpv6Address));
+        assert_eq!(
+            parse_ipv6("1:2:3:4:5:6:7:8:9"),
+            Err(UrlError::InvalidIpv6Address)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_urls_normalize_drives_and_have_opaque_origins() -> Result<(), UrlError> {
+        // §4.3 file state: a `|` drive letter is rewritten with `:`, but only when
+        // the segment really is a drive letter.
+        assert_eq!(
+            Url::parse("file:///C|/Windows/System32")?.href(),
+            "file:///C:/Windows/System32"
+        );
+        assert_eq!(Url::parse("file:///w|m")?.href(), "file:///w|m");
+        assert_eq!(Url::parse("file:///w|/m")?.href(), "file:///w:/m");
+
+        // §4.3 file host state: `localhost` becomes the empty host, which
+        // serializes as the triple slash.
+        let local = Url::parse("file://localhost/etc/hosts")?;
+        assert_eq!(local.href(), "file:///etc/hosts");
+        assert_eq!(local.hostname(), "");
+        assert_eq!(local.host_parsed(), Some(&Host::Domain(String::new())));
+        assert_eq!(local.host(), "");
+
+        // A non-empty file host is preserved (UNC-style path).
+        let unc = Url::parse("file://server/share/path")?;
+        assert_eq!(unc.hostname(), "server");
+        assert_eq!(unc.pathname(), "/share/path");
+
+        // §4.5: `file:` URLs always have an opaque origin.
+        assert!(local.origin().is_opaque());
+        assert_eq!(local.origin().serialize(), "null");
+        assert_eq!(local.as_site_key(), None);
+
+        // §4.1: `file:` URLs cannot have a username, password, or port.
+        let mut file = Url::parse("file:///C:/x")?;
+        file.set_username("user");
+        file.set_password("pass");
+        file.set_port("8080");
+        assert_eq!(file.href(), "file:///C:/x");
+
+        // §4.1 shorten a url's path: shortening stops at a normalized drive letter.
+        assert_eq!(file.join("..")?.href(), "file:///C:/");
+        assert_eq!(file.join("../../..")?.href(), "file:///C:/");
+        Ok(())
+    }
+
+    #[test]
+    fn file_url_hosts_and_drive_letters_reject_bad_forms() {
+        // §3.5: a `file:` host may not carry a port, a bracketed non-IPv6 host,
+        // credentials, or a percent-encoded drive letter.
+        for input in [
+            "file://example:1/",
+            "file://[example]/",
+            "file://%43%3A",
+            "file://C%7C",
+            "file://%C2%AD/p",
+        ] {
+            assert!(Url::parse(input).is_err(), "{input} must fail");
+        }
+        // §3.3: an ASCII invalid Punycode label that the reference oracle keeps is
+        // preserved instead of failing the parse.
+        assert_eq!(
+            Url::parse("file://xn--/p").map(|url| url.href()).as_deref(),
+            Ok("file://xn--/p")
+        );
+    }
+
+    #[test]
+    fn percent_encode_sets_match_the_whatwg_tables() {
+        // §1.3: each set is a superset of the previous one, and the exact byte
+        // membership is visible in this punctuation sweep (space + ASCII 0x21..0x7E).
+        const SWEEP: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~";
+        for (set, expected) in [
+            (PercentEncodeSet::C0Control, SWEEP),
+            (
+                PercentEncodeSet::Fragment,
+                "%20!%22#$%&'()*+,-./0123456789:;%3C=%3E?@AZ[\\]^_%60az{|}~",
+            ),
+            (
+                PercentEncodeSet::Query,
+                "%20!%22%23$%&'()*+,-./0123456789:;%3C=%3E?@AZ[\\]^_`az{|}~",
+            ),
+            (
+                PercentEncodeSet::SpecialQuery,
+                "%20!%22%23$%&%27()*+,-./0123456789:;%3C=%3E?@AZ[\\]^_`az{|}~",
+            ),
+            (
+                PercentEncodeSet::Path,
+                "%20!%22%23$%&'()*+,-./0123456789:;%3C=%3E%3F@AZ[\\]%5E_%60az%7B|%7D~",
+            ),
+            (
+                PercentEncodeSet::Userinfo,
+                "%20!%22%23$%&'()*+,-.%2F0123456789%3A%3B%3C%3D%3E%3F%40AZ%5B%5C%5D%5E_%60az%7B%7C%7D~",
+            ),
+            (
+                PercentEncodeSet::Component,
+                "%20!%22%23%24%25%26'()*%2B%2C-.%2F0123456789%3A%3B%3C%3D%3E%3F%40AZ%5B%5C%5D%5E_%60az%7B%7C%7D~",
+            ),
+            (
+                PercentEncodeSet::FormUrlencoded,
+                "%20%21%22%23%24%25%26%27%28%29*%2B%2C-.%2F0123456789%3A%3B%3C%3D%3E%3F%40AZ%5B%5C%5D%5E_%60az%7B%7C%7D%7E",
+            ),
+        ] {
+            assert_eq!(utf8_percent_encode(SWEEP, set), expected, "{set:?}");
+        }
+        // C0 controls and non-ASCII scalars are always encoded, in UTF-8 order.
+        assert_eq!(
+            utf8_percent_encode("\u{0}", PercentEncodeSet::C0Control),
+            "%00"
+        );
+        assert_eq!(
+            utf8_percent_encode("\u{7f}", PercentEncodeSet::C0Control),
+            "%7F"
+        );
+        assert_eq!(
+            utf8_percent_encode("\u{e9}", PercentEncodeSet::C0Control),
+            "%C3%A9"
+        );
+        // The form serializer maps space to `+` and keeps `*`, `-`, `.`, `_`.
+        assert_eq!(form_urlencoded_encode_bytes(b"a b+*-._~"), "a+b%2B*-._%7E");
+    }
+
+    #[test]
+    fn percent_decoding_copies_invalid_sequences_verbatim() {
+        // §1.3: only `%` followed by two ASCII hex digits is a byte; everything
+        // else is literal input.
+        assert_eq!(percent_decode_str("%zz"), "%zz");
+        assert_eq!(percent_decode_str("%2"), "%2");
+        assert_eq!(percent_decode_str("%"), "%");
+        assert_eq!(percent_decode_str("100%25"), "100%");
+        assert_eq!(percent_decode_str("%c3%a9"), "\u{e9}");
+        assert_eq!(percent_decode_str("%C3%A9"), "\u{e9}");
+        // Invalid UTF-8 decodes to U+FFFD (string percent-decode is lossy).
+        assert_eq!(percent_decode_str("%FF"), "\u{FFFD}");
+        assert_eq!(percent_decode_bytes(b"%00%41%2"), [0x00, b'A', b'%', b'2']);
+        assert!(percent::starts_with_two_ascii_hex(b"41"));
+        assert!(!percent::starts_with_two_ascii_hex(b"4"));
+    }
+
+    #[test]
+    fn percent_encoded_hosts_and_paths_decode_exactly_once() -> Result<(), UrlError> {
+        // §3.5: the host parser percent-decodes before IDNA/domain processing.
+        assert_eq!(Url::parse("http://%41%42.com/")?.hostname(), "ab.com");
+        assert_eq!(Url::parse("https://a%C2%ADb/")?.hostname(), "ab");
+        // §4.3 path state: existing `%XX` bytes are neither decoded nor re-encoded,
+        // so `%2F` never becomes a separator and `%2525` stays double-encoded.
+        let path = Url::parse("http://h/a%2Fb/%2525")?;
+        assert_eq!(path.pathname(), "/a%2Fb/%2525");
+        assert_eq!(
+            path.path_segments()
+                .map(|segments| segments.join("/"))
+                .as_deref(),
+            Some("a%2Fb/%2525")
+        );
+        // Dot segments are recognized through every percent-encoded spelling.
+        assert_eq!(Url::parse("http://h/a/%2e%2E/b")?.pathname(), "/b");
+        assert_eq!(Url::parse("http://h/a/%2E%2e")?.pathname(), "/");
+        // Query and fragment escapes survive untouched.
+        let query = Url::parse("http://example.org/test?%23%23#%EF")?;
+        assert_eq!(query.search(), "?%23%23");
+        assert_eq!(query.hash(), "#%EF");
+        Ok(())
+    }
+}

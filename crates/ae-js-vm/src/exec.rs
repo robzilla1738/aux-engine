@@ -1685,6 +1685,7 @@ mod dom_range;
 mod exec_eval;
 mod exec_run;
 mod promise;
+pub(crate) mod text_codec;
 mod tree_walker;
 mod web_storage;
 mod window_event;

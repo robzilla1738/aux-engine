@@ -328,3 +328,184 @@ mod idna_regression_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod idna_edge_tests {
+    //! IDNA edge coverage for [`domain_to_ascii`] driven by the vendored
+    //! `toascii.json` corpus: UTS #46 deviation characters, bidi rules, and
+    //! invalid label forms.
+    //!
+    //! Spec: WHATWG URL §3.3 (domain parser / domain parser `ToASCII`).
+    use super::{IdnaError, Url, domain_to_ascii};
+
+    #[test]
+    fn deviation_characters_keep_nontransitional_forms() {
+        // Transitional_Processing is false, so ß stays ß rather than mapping to
+        // "ss", and ẞ case-folds to ß before Punycode.
+        assert_eq!(
+            domain_to_ascii("faß.de", false).ok().as_deref(),
+            Some("xn--fa-hia.de")
+        );
+        assert_eq!(
+            domain_to_ascii("ẞ.com", false).ok().as_deref(),
+            Some("xn--zca.com")
+        );
+        assert_eq!(domain_to_ascii("ß", false).ok().as_deref(), Some("xn--zca"));
+        // Final sigma is a deviation character and is preserved as-is; uppercase
+        // sigma is an ordinary case mapping to σ.
+        assert_eq!(
+            domain_to_ascii("ς.gr", false).ok().as_deref(),
+            Some("xn--3xa.gr")
+        );
+        assert_eq!(
+            domain_to_ascii("Σ.gr", false).ok().as_deref(),
+            Some("xn--4xa.gr")
+        );
+    }
+
+    #[test]
+    fn zero_width_joiners_require_their_context() {
+        // ZWNJ is permitted inside a right-to-left joining sequence.
+        assert_eq!(
+            domain_to_ascii("نامه\u{200C}ای.com", false).ok().as_deref(),
+            Some("xn--mgba3gch31f060k.com")
+        );
+        // ZWNJ between Latin letters fails the contextual-joiner rule.
+        assert_eq!(
+            domain_to_ascii("word\u{200C}word.com", false),
+            Err(IdnaError::InvalidDomainLabel)
+        );
+        // A bare ZWJ label fails CheckJoiners.
+        assert_eq!(
+            domain_to_ascii("\u{200D}.example", false),
+            Err(IdnaError::InvalidDomainLabel)
+        );
+    }
+
+    #[test]
+    fn bidi_rules_reject_mixed_direction_labels() {
+        // CheckBidi is true: an Arabic letter followed by a Latin letter is not
+        // a valid right-to-left label.
+        for input in ["يa", "a\u{05D0}", "\u{05D0}a"] {
+            assert_eq!(
+                domain_to_ascii(input, false),
+                Err(IdnaError::InvalidDomainLabel),
+                "{input} must fail the bidi rule"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_labels_and_forbidden_code_points_fail() {
+        // U+FFFD, bidi controls, dot leaders, no-break space, and non-ASCII ACE
+        // labels are all rejected by UTS #46 processing.
+        for input in [
+            "\u{FFFD}.com",
+            "look\u{202E}out.net",
+            "www\u{2024}lookout.net",
+            "look\u{00A0}out.net",
+            "xn--tešla",
+            "\u{0301}.example",
+        ] {
+            assert_eq!(
+                domain_to_ascii(input, false),
+                Err(IdnaError::InvalidDomainLabel),
+                "{input} must be rejected"
+            );
+        }
+        // Mapping can produce an ASCII forbidden domain code point, which the
+        // post-UTS #46 check must still reject (§3.3 step 8).
+        for input in ["\u{FF05}.example", "\u{FF0F}.example"] {
+            assert_eq!(
+                domain_to_ascii(input, false),
+                Err(IdnaError::InvalidDomainLabel),
+                "{input} maps to a forbidden code point"
+            );
+        }
+        // The ASCII fast path lowercases but still applies the forbidden check.
+        for input in ["a b.com", "exa%mple.com", "a\u{7F}b.com"] {
+            assert_eq!(
+                domain_to_ascii(input, false),
+                Err(IdnaError::InvalidDomainLabel),
+                "{input} contains a forbidden domain code point"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_labels_pass_through_but_non_ascii_punycode_is_validated() {
+        // §3.3 step 5: an ASCII domain is returned lowercased regardless of
+        // Unicode ToASCII's outcome, for web compatibility.
+        assert_eq!(
+            domain_to_ascii("a.b.c.XN--pokxncvks", false)
+                .ok()
+                .as_deref(),
+            Some("a.b.c.xn--pokxncvks")
+        );
+        assert_eq!(
+            domain_to_ascii("xn--a", false).ok().as_deref(),
+            Some("xn--a")
+        );
+        assert_eq!(
+            domain_to_ascii("ExAmPle.COM", false).ok().as_deref(),
+            Some("example.com")
+        );
+        // A non-ASCII domain goes through ToASCII, so an invalid ACE label is a
+        // failure and a valid one round-trips to lowercase Punycode.
+        assert_eq!(
+            domain_to_ascii("xn--a.ß", false),
+            Err(IdnaError::InvalidDomainLabel)
+        );
+        assert_eq!(
+            domain_to_ascii("xn--zca.ß", false).ok().as_deref(),
+            Some("xn--zca.xn--zca")
+        );
+        // IDNA ignored code points are mapped away before Punycode.
+        assert_eq!(
+            domain_to_ascii("a\u{00AD}b", false).ok().as_deref(),
+            Some("ab")
+        );
+    }
+
+    #[test]
+    fn strict_mode_checks_hyphens_and_dns_length() {
+        // beStrict enables CheckHyphens, UseSTD3ASCIIRules, and VerifyDnsLength.
+        assert_eq!(
+            domain_to_ascii("xn--a", true),
+            Err(IdnaError::InvalidDomainLabel)
+        );
+        assert_eq!(
+            domain_to_ascii("xn--zca", true).ok().as_deref(),
+            Some("xn--zca")
+        );
+        assert_eq!(
+            domain_to_ascii("ExAmPle.COM", true).ok().as_deref(),
+            Some("example.com")
+        );
+        // Non-strict keeps empty labels; strict rejects them (VerifyDnsLength).
+        assert_eq!(
+            domain_to_ascii("x..ß", false).ok().as_deref(),
+            Some("x..xn--zca")
+        );
+        assert_eq!(
+            domain_to_ascii("x..ß", true),
+            Err(IdnaError::InvalidDomainLabel)
+        );
+        // A 64-byte label exceeds the DNS limit only when VerifyDnsLength runs.
+        let long = format!("{}.example", "a".repeat(64));
+        assert!(domain_to_ascii(&long, false).is_ok());
+        assert_eq!(
+            domain_to_ascii(&long, true),
+            Err(IdnaError::InvalidDomainLabel)
+        );
+    }
+
+    #[test]
+    fn host_parser_uses_the_same_idna_edges() -> Result<(), crate::UrlError> {
+        assert_eq!(Url::parse("https://faß.de/")?.hostname(), "xn--fa-hia.de");
+        assert_eq!(Url::parse("https://ς.gr/")?.hostname(), "xn--3xa.gr");
+        assert!(Url::parse("https://يa/").is_err());
+        assert!(Url::parse("https://\u{200D}.example/").is_err());
+        Ok(())
+    }
+}

@@ -405,7 +405,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium confidence (external red-team wait + tail perf tuning).
 
 ### N21 — M13 North-Star Graduation & 1.0 Daily-Driver Certification
-- **State**: `planned` (waits on `N20`)
+- **State**: `planned` (waits on `N20`; certification matrix as of 2026-12-09: Test262 Tier 0 **52,338/52,341 (99.994%)** with Stage 4 **23,832/23,832 (100%)** and Annex B **1,086/1,086 (100%)**; Wasm current-spec core **65,492/65,492 (100%)**; html5lib tokenizer **7,046/7,050** and official-WPT tree convention **3,898/3,904 (99.85%, six scripted-host cases)**; WHATWG URL/encoding/MIME corpora green; `cargo xtask verify` green. Not yet measurable here: WPT browser rows (no JS↔DOM web-API surface yet — a minimal `document`/element host bridge is in flight), Test262 Tiers 1–3 (JIT adapters absent; N13 has only the integer/f64 baseline core), Speedometer/JetStream/MotionMark against shipping engines (no pinned perf lab), Linux daily-driver certification, 72h Fuzzilli, and external red-team receipts.)
 - **Requirements covered**: §1 (Definition of Done — every single north-star row green simultaneously)
 - **Implementation prerequisites**: `N20`
 - **Scope**: Single immutable release candidate audited across one pinned WPT revision, Test262, html5lib/URL/Wasm suites, pinned perf lab, security audit receipts, and full `ae-shell` daily-driver certification on macOS and Linux.

@@ -384,6 +384,58 @@ pub(crate) const N_DOM_NEXT_SIBLING: u32 = 495;
 pub(crate) const N_DOM_DOCUMENT_ELEMENT: u32 = 496;
 /// `document.body` getter.
 pub(crate) const N_DOM_BODY: u32 = 497;
+/// `Document.createDocumentFragment`.
+pub(crate) const N_DOM_CREATE_FRAGMENT: u32 = 930;
+/// `Document.createComment`.
+pub(crate) const N_DOM_CREATE_COMMENT: u32 = 931;
+/// `Document.createDocumentType`.
+pub(crate) const N_DOM_CREATE_DOCUMENT_TYPE: u32 = 932;
+/// `Document.doctype`.
+pub(crate) const N_DOM_DOCTYPE: u32 = 933;
+/// `Node.insertBefore`.
+pub(crate) const N_DOM_INSERT_BEFORE: u32 = 934;
+/// `Node.replaceChild`.
+pub(crate) const N_DOM_REPLACE_CHILD: u32 = 935;
+/// `Node.cloneNode`.
+pub(crate) const N_DOM_CLONE_NODE: u32 = 936;
+/// `Node.contains`.
+pub(crate) const N_DOM_CONTAINS: u32 = 937;
+/// `Node.remove`.
+pub(crate) const N_DOM_REMOVE: u32 = 938;
+/// `Node.hasChildNodes`.
+pub(crate) const N_DOM_HAS_CHILD_NODES: u32 = 939;
+/// `Node.isConnected`.
+pub(crate) const N_DOM_IS_CONNECTED: u32 = 940;
+/// `Node.parentElement`.
+pub(crate) const N_DOM_PARENT_ELEMENT: u32 = 941;
+/// `Node.children`.
+pub(crate) const N_DOM_CHILDREN: u32 = 942;
+/// `Node.childElementCount`.
+pub(crate) const N_DOM_CHILD_ELEMENT_COUNT: u32 = 943;
+/// `Node.firstElementChild`.
+pub(crate) const N_DOM_FIRST_ELEMENT_CHILD: u32 = 944;
+/// `Node.lastElementChild`.
+pub(crate) const N_DOM_LAST_ELEMENT_CHILD: u32 = 945;
+/// `Node.nextElementSibling`.
+pub(crate) const N_DOM_NEXT_ELEMENT_SIBLING: u32 = 946;
+/// `Node.previousElementSibling`.
+pub(crate) const N_DOM_PREVIOUS_ELEMENT_SIBLING: u32 = 947;
+/// `Node.previousSibling`.
+pub(crate) const N_DOM_PREVIOUS_SIBLING: u32 = 948;
+/// `Node.lastChild`.
+pub(crate) const N_DOM_LAST_CHILD: u32 = 949;
+/// `ParentNode.append`.
+pub(crate) const N_DOM_APPEND: u32 = 950;
+/// `ParentNode.prepend`.
+pub(crate) const N_DOM_PREPEND: u32 = 951;
+/// `ParentNode.replaceChildren`.
+pub(crate) const N_DOM_REPLACE_CHILDREN: u32 = 952;
+/// `CharacterData.data` for `Text` and `Comment`.
+pub(crate) const N_DOM_DATA: u32 = 953;
+/// `DocumentType.publicId`.
+pub(crate) const N_DOM_DOCTYPE_PUBLIC_ID: u32 = 954;
+/// `DocumentType.systemId`.
+pub(crate) const N_DOM_DOCTYPE_SYSTEM_ID: u32 = 955;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -503,6 +555,14 @@ pub(crate) const DOM_NODE_PROTO_ROOT: &str = "web.dom.node.proto";
 pub(crate) const DOM_ELEMENT_PROTO_ROOT: &str = "web.dom.element.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
+/// Hidden root of `Document.prototype`-shaped wrappers.
+pub(crate) const DOM_DOCUMENT_PROTO_ROOT: &str = "web.dom.document.proto";
+/// Hidden root of `DocumentFragment.prototype`-shaped wrappers.
+pub(crate) const DOM_FRAGMENT_PROTO_ROOT: &str = "web.dom.fragment.proto";
+/// Hidden root of `Comment.prototype`-shaped wrappers.
+pub(crate) const DOM_COMMENT_PROTO_ROOT: &str = "web.dom.comment.proto";
+/// Hidden root of `DocumentType.prototype`-shaped wrappers.
+pub(crate) const DOM_DOCTYPE_PROTO_ROOT: &str = "web.dom.doctype.proto";
 /// Hidden root of the `Event.prototype` object.
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
@@ -4393,20 +4453,46 @@ pub(crate) fn call<'gc>(
         N_WINDOW_STORAGE => vm.storage_window_getter(callee),
         N_DOM_CREATE_ELEMENT => vm.dom_create_element(this, arg(0)),
         N_DOM_CREATE_TEXT => vm.dom_create_text(this, arg(0)),
+        N_DOM_CREATE_FRAGMENT => vm.dom_create_document_fragment(this),
+        N_DOM_CREATE_COMMENT => vm.dom_create_comment(this, arg(0)),
+        N_DOM_CREATE_DOCUMENT_TYPE => vm.dom_create_document_type(this, arg(0), arg(1), arg(2)),
+        N_DOM_DOCTYPE => vm.dom_doctype(this),
         N_DOM_GET_BY_ID => vm.dom_get_element_by_id(this, arg(0)),
         N_DOM_APPEND_CHILD => vm.dom_append_child(this, arg(0)),
+        N_DOM_INSERT_BEFORE => vm.dom_insert_before(this, arg(0), arg(1)),
+        N_DOM_REPLACE_CHILD => vm.dom_replace_child(this, arg(0), arg(1)),
         N_DOM_REMOVE_CHILD => vm.dom_remove_child(this, arg(0)),
+        N_DOM_CLONE_NODE => vm.dom_clone_node(this, arg(0)),
+        N_DOM_CONTAINS => vm.dom_contains(this, arg(0)),
+        N_DOM_REMOVE => vm.dom_remove(this),
+        N_DOM_HAS_CHILD_NODES => vm.dom_has_child_nodes(this),
+        N_DOM_APPEND => vm.dom_append(this, args),
+        N_DOM_PREPEND => vm.dom_prepend(this, args),
+        N_DOM_REPLACE_CHILDREN => vm.dom_replace_children(this, args),
         N_DOM_SET_ATTRIBUTE => vm.dom_set_attribute(this, arg(0), arg(1)),
         N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
         N_DOM_ID => vm.dom_id(this),
+        N_DOM_DATA => vm.dom_data(this),
         N_DOM_TEXT_CONTENT => vm.dom_text_content(this),
         N_DOM_TEXT_CONTENT_SET => vm.dom_set_text_content(this, arg(0)),
         N_DOM_NODE_TYPE => vm.dom_node_type(this),
         N_DOM_NODE_NAME => vm.dom_node_name(this),
         N_DOM_PARENT => vm.dom_parent(this),
+        N_DOM_PARENT_ELEMENT => vm.dom_parent_element(this),
         N_DOM_CHILD_NODES => vm.dom_child_nodes(this),
+        N_DOM_CHILDREN => vm.dom_children(this),
+        N_DOM_CHILD_ELEMENT_COUNT => vm.dom_child_element_count(this),
         N_DOM_FIRST_CHILD => vm.dom_first_child(this),
+        N_DOM_LAST_CHILD => vm.dom_last_child(this),
         N_DOM_NEXT_SIBLING => vm.dom_next_sibling(this),
+        N_DOM_PREVIOUS_SIBLING => vm.dom_previous_sibling(this),
+        N_DOM_FIRST_ELEMENT_CHILD => vm.dom_first_element_child(this),
+        N_DOM_LAST_ELEMENT_CHILD => vm.dom_last_element_child(this),
+        N_DOM_NEXT_ELEMENT_SIBLING => vm.dom_next_element_sibling(this),
+        N_DOM_PREVIOUS_ELEMENT_SIBLING => vm.dom_previous_element_sibling(this),
+        N_DOM_IS_CONNECTED => vm.dom_is_connected(this),
+        N_DOM_DOCTYPE_PUBLIC_ID => vm.dom_doctype_public_id(this),
+        N_DOM_DOCTYPE_SYSTEM_ID => vm.dom_doctype_system_id(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
         N_DOM_ADD_LISTENER => vm.dom_add_listener(this, arg(0), arg(1), arg(2), args.len()),
@@ -11184,6 +11270,10 @@ pub(crate) struct InstalledDom {
     pub node_proto: Root<JsCell>,
     pub element_proto: Root<JsCell>,
     pub text_proto: Root<JsCell>,
+    pub document_proto: Root<JsCell>,
+    pub fragment_proto: Root<JsCell>,
+    pub comment_proto: Root<JsCell>,
+    pub doctype_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
@@ -11231,6 +11321,51 @@ pub(crate) fn install_dom(
                 length: 1,
             },
             Method {
+                name: "insertBefore",
+                id: N_DOM_INSERT_BEFORE,
+                length: 2,
+            },
+            Method {
+                name: "replaceChild",
+                id: N_DOM_REPLACE_CHILD,
+                length: 2,
+            },
+            Method {
+                name: "cloneNode",
+                id: N_DOM_CLONE_NODE,
+                length: 0,
+            },
+            Method {
+                name: "contains",
+                id: N_DOM_CONTAINS,
+                length: 1,
+            },
+            Method {
+                name: "hasChildNodes",
+                id: N_DOM_HAS_CHILD_NODES,
+                length: 0,
+            },
+            Method {
+                name: "remove",
+                id: N_DOM_REMOVE,
+                length: 0,
+            },
+            Method {
+                name: "append",
+                id: N_DOM_APPEND,
+                length: 0,
+            },
+            Method {
+                name: "prepend",
+                id: N_DOM_PREPEND,
+                length: 0,
+            },
+            Method {
+                name: "replaceChildren",
+                id: N_DOM_REPLACE_CHILDREN,
+                length: 0,
+            },
+            Method {
                 name: "addEventListener",
                 id: N_DOM_ADD_LISTENER,
                 length: 2,
@@ -11251,9 +11386,19 @@ pub(crate) fn install_dom(
         ("nodeType", N_DOM_NODE_TYPE),
         ("nodeName", N_DOM_NODE_NAME),
         ("parentNode", N_DOM_PARENT),
+        ("parentElement", N_DOM_PARENT_ELEMENT),
         ("childNodes", N_DOM_CHILD_NODES),
+        ("children", N_DOM_CHILDREN),
+        ("childElementCount", N_DOM_CHILD_ELEMENT_COUNT),
         ("firstChild", N_DOM_FIRST_CHILD),
+        ("lastChild", N_DOM_LAST_CHILD),
         ("nextSibling", N_DOM_NEXT_SIBLING),
+        ("previousSibling", N_DOM_PREVIOUS_SIBLING),
+        ("firstElementChild", N_DOM_FIRST_ELEMENT_CHILD),
+        ("lastElementChild", N_DOM_LAST_ELEMENT_CHILD),
+        ("nextElementSibling", N_DOM_NEXT_ELEMENT_SIBLING),
+        ("previousElementSibling", N_DOM_PREVIOUS_ELEMENT_SIBLING),
+        ("isConnected", N_DOM_IS_CONNECTED),
     ] {
         def_accessor(scope, node_proto, key, id, function_proto)?;
     }
@@ -11304,8 +11449,81 @@ pub(crate) fn install_dom(
     )?;
     def_accessor(scope, element_proto, "id", N_DOM_ID, function_proto)?;
 
+    // `Document.prototype` (WHATWG DOM §4.5). The runtime document object is its
+    // only instance; `documentElement`/`body` stay own accessors because a host
+    // may not have them.
+    let document_proto = ordinary(scope)?;
+    set_proto(scope, document_proto, node_proto)?;
+    install(
+        scope,
+        document_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "createElement",
+                id: N_DOM_CREATE_ELEMENT,
+                length: 1,
+            },
+            Method {
+                name: "createTextNode",
+                id: N_DOM_CREATE_TEXT,
+                length: 1,
+            },
+            Method {
+                name: "createDocumentFragment",
+                id: N_DOM_CREATE_FRAGMENT,
+                length: 0,
+            },
+            Method {
+                name: "createComment",
+                id: N_DOM_CREATE_COMMENT,
+                length: 1,
+            },
+            Method {
+                name: "createDocumentType",
+                id: N_DOM_CREATE_DOCUMENT_TYPE,
+                length: 3,
+            },
+            Method {
+                name: "getElementById",
+                id: N_DOM_GET_BY_ID,
+                length: 1,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        document_proto,
+        "doctype",
+        N_DOM_DOCTYPE,
+        function_proto,
+    )?;
+
+    // `DocumentFragment` (WHATWG DOM §4.12): Node members only.
+    let fragment_proto = ordinary(scope)?;
+    set_proto(scope, fragment_proto, node_proto)?;
+
+    // `Comment` (WHATWG DOM §4.14) and `Text` (§4.10) share `CharacterData.data`.
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, node_proto)?;
+    def_accessor(scope, text_proto, "data", N_DOM_DATA, function_proto)?;
+    let comment_proto = ordinary(scope)?;
+    set_proto(scope, comment_proto, node_proto)?;
+    def_accessor(scope, comment_proto, "data", N_DOM_DATA, function_proto)?;
+
+    // `DocumentType` (WHATWG DOM §4.13). This tier does not implement
+    // `before`/`after`/`replaceWith`, and a doctype's only parent is a document.
+    let doctype_proto = ordinary(scope)?;
+    set_proto(scope, doctype_proto, node_proto)?;
+    for (key, id) in [
+        ("name", N_DOM_NODE_NAME),
+        ("publicId", N_DOM_DOCTYPE_PUBLIC_ID),
+        ("systemId", N_DOM_DOCTYPE_SYSTEM_ID),
+    ] {
+        def_accessor(scope, doctype_proto, key, id, function_proto)?;
+    }
 
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
@@ -11469,34 +11687,10 @@ pub(crate) fn install_dom(
 
     let document = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DOM_NODE);
-        cell.proto = token.field(node_proto);
+        cell.proto = token.field(document_proto);
         cell.text = document_handle.to_string();
         cell
     })?;
-    install(
-        scope,
-        document,
-        object_proto,
-        string_proto,
-        function_proto,
-        &[
-            Method {
-                name: "createElement",
-                id: N_DOM_CREATE_ELEMENT,
-                length: 1,
-            },
-            Method {
-                name: "createTextNode",
-                id: N_DOM_CREATE_TEXT,
-                length: 1,
-            },
-            Method {
-                name: "getElementById",
-                id: N_DOM_GET_BY_ID,
-                length: 1,
-            },
-        ],
-    )?;
     if document_element.is_some() {
         def_accessor(
             scope,
@@ -11527,6 +11721,10 @@ pub(crate) fn install_dom(
         node_proto: scope.root(node_proto)?,
         element_proto: scope.root(element_proto)?,
         text_proto: scope.root(text_proto)?,
+        document_proto: scope.root(document_proto)?,
+        fragment_proto: scope.root(fragment_proto)?,
+        comment_proto: scope.root(comment_proto)?,
+        doctype_proto: scope.root(doctype_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         listeners: scope.root(listeners)?,

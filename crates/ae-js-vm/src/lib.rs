@@ -184,6 +184,9 @@ pub enum DomHostError {
     /// A name failed the DOM character production
     /// (`InvalidCharacterError`, WHATWG DOM §4.6).
     InvalidCharacter(String),
+    /// The operation is not supported for this node
+    /// (`NotSupportedError`, WHATWG DOM §4.2.2 and §4.4).
+    NotSupported(String),
     /// Any other embedder failure (`UnknownError`).
     Host(String),
 }
@@ -195,6 +198,7 @@ impl std::fmt::Display for DomHostError {
             | Self::NotFound(message)
             | Self::HierarchyRequest(message)
             | Self::InvalidCharacter(message)
+            | Self::NotSupported(message)
             | Self::Host(message) => formatter.write_str(message),
         }
     }
@@ -220,8 +224,33 @@ pub trait DomHost {
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError>;
     /// `Document.createTextNode(data)`; returns the new text handle.
     fn create_text(&mut self, data: &str) -> Result<u64, DomHostError>;
+    /// `Document.createDocumentFragment()`, WHATWG DOM §4.12.
+    fn create_document_fragment(&mut self) -> Result<u64, DomHostError>;
+    /// `Document.createComment(data)`, WHATWG DOM §4.14.
+    fn create_comment(&mut self, data: &str) -> Result<u64, DomHostError>;
+    /// `Document.createDocumentType(name, publicId, systemId)`, WHATWG DOM §4.13.
+    fn create_document_type(
+        &mut self,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> Result<u64, DomHostError>;
     /// `Node.appendChild(child)`, WHATWG DOM §4.2.3 pre-insert.
     fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
+    /// `Node.insertBefore(node, child)`, WHATWG DOM §4.2.3 pre-insert with a
+    /// `null` reference meaning append. Returns the inserted node's handle.
+    fn insert_before(
+        &mut self,
+        parent: u64,
+        node: u64,
+        child: Option<u64>,
+    ) -> Result<u64, DomHostError>;
+    /// `Node.replaceChild(node, child)`, WHATWG DOM §4.2.3 replace. Returns the
+    /// removed child's handle.
+    fn replace_child(&mut self, parent: u64, node: u64, child: u64) -> Result<u64, DomHostError>;
+    /// `Node.cloneNode(deep)`, WHATWG DOM §4.2.2 and §4.4. The clone is
+    /// detached and has no parent, but lives in the same host.
+    fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError>;
     /// `Document.getElementById(id)`.
     fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError>;
     /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6.
@@ -270,6 +299,114 @@ pub trait DomHost {
     fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
     /// `Node.nextSibling`; `None` is the legitimately last child.
     fn next_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
+
+    /// `Document.doctype`, WHATWG DOM §4.5. A well-formed document has at most
+    /// one document-type child.
+    fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `Node.contains(other)`, WHATWG DOM §4.4: `other` is `ancestor`, or a
+    /// descendant in tree order.
+    fn contains(&mut self, ancestor: u64, node: u64) -> Result<bool, DomHostError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = Some(node);
+        while let Some(current) = cursor {
+            if current == ancestor {
+                return Ok(true);
+            }
+            if !seen.insert(current) {
+                return Ok(false);
+            }
+            cursor = self.parent(current)?;
+        }
+        Ok(false)
+    }
+
+    /// `DocumentType.publicId`, WHATWG DOM §4.13.
+    fn doctype_public_id(&mut self, _handle: u64) -> Result<String, DomHostError> {
+        Ok(String::new())
+    }
+
+    /// `DocumentType.systemId`, WHATWG DOM §4.13.
+    fn doctype_system_id(&mut self, _handle: u64) -> Result<String, DomHostError> {
+        Ok(String::new())
+    }
+
+    /// `Node.lastChild`, from the child list.
+    fn last_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(self.child_nodes(handle)?.pop())
+    }
+
+    /// `Node.previousSibling`, from the parent's child list.
+    fn previous_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let Some(parent) = self.parent(handle)? else {
+            return Ok(None);
+        };
+        let mut previous = None;
+        for sibling in self.child_nodes(parent)? {
+            if sibling == handle {
+                return Ok(previous);
+            }
+            previous = Some(sibling);
+        }
+        Ok(None)
+    }
+
+    /// Element children in tree order (`ParentNode.children`).
+    fn children(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError> {
+        let mut elements = Vec::new();
+        for child in self.child_nodes(handle)? {
+            if self.node_type(child)? == 1 {
+                elements.push(child);
+            }
+        }
+        Ok(elements)
+    }
+
+    /// `ParentNode.firstElementChild`.
+    fn first_element_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(self.children(handle)?.into_iter().next())
+    }
+
+    /// `ParentNode.lastElementChild`.
+    fn last_element_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(self.children(handle)?.pop())
+    }
+
+    /// `NonDocumentTypeChildNode.nextElementSibling`.
+    fn next_element_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let Some(parent) = self.parent(handle)? else {
+            return Ok(None);
+        };
+        let mut seen = false;
+        for sibling in self.child_nodes(parent)? {
+            if seen && self.node_type(sibling)? == 1 {
+                return Ok(Some(sibling));
+            }
+            if sibling == handle {
+                seen = true;
+            }
+        }
+        Ok(None)
+    }
+
+    /// `NonDocumentTypeChildNode.previousElementSibling`.
+    fn previous_element_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let Some(parent) = self.parent(handle)? else {
+            return Ok(None);
+        };
+        let mut previous = None;
+        for sibling in self.child_nodes(parent)? {
+            if sibling == handle {
+                return Ok(previous);
+            }
+            if self.node_type(sibling)? == 1 {
+                previous = Some(sibling);
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Small cage for tests. Two nursery chunks hold the expanded intrinsic surface;
@@ -5961,6 +6098,8 @@ mod dom_tests {
         kind: u16,
         name: String,
         text: String,
+        public_id: String,
+        system_id: String,
         attrs: Vec<(String, String)>,
         parent: Option<u64>,
         children: Vec<u64>,
@@ -5978,6 +6117,8 @@ mod dom_tests {
                     kind: 9,
                     name: "#document".to_owned(),
                     text: String::new(),
+                    public_id: String::new(),
+                    system_id: String::new(),
                     attrs: Vec::new(),
                     parent: None,
                     children: Vec::new(),
@@ -5997,10 +6138,53 @@ mod dom_tests {
                 kind: 1,
                 name,
                 text: String::new(),
+                public_id: String::new(),
+                system_id: String::new(),
                 attrs: Vec::new(),
                 parent: None,
                 children: Vec::new(),
             })
+        }
+
+        /// Detaches `node` from its parent, if any.
+        fn detach(&mut self, node: u64) {
+            if let Some(index) = self.node_index(node)
+                && let Some(parent) = self.nodes[index].parent
+                && let Some(parent_index) = self.node_index(parent)
+            {
+                self.nodes[parent_index]
+                    .children
+                    .retain(|child| *child != node);
+                self.nodes[index].parent = None;
+            }
+        }
+
+        fn clone_into(&mut self, node: u64, deep: bool) -> Result<u64, DomHostError> {
+            let index = self.any(node)?;
+            let source = &self.nodes[index];
+            if source.kind == 9 {
+                return Err(DomHostError::NotSupported(
+                    "a document cannot be cloned".to_owned(),
+                ));
+            }
+            let clone = self.allocate(TestNode {
+                kind: source.kind,
+                name: source.name.clone(),
+                text: source.text.clone(),
+                public_id: source.public_id.clone(),
+                system_id: source.system_id.clone(),
+                attrs: source.attrs.clone(),
+                parent: None,
+                children: Vec::new(),
+            });
+            if deep {
+                let children = self.nodes[index].children.clone();
+                for child in children {
+                    let child_clone = self.clone_into(child, true)?;
+                    self.link(clone, child_clone);
+                }
+            }
+            Ok(clone)
         }
 
         fn add_skeleton(&mut self) -> u64 {
@@ -6036,7 +6220,7 @@ mod dom_tests {
                 return String::new();
             };
             let node = &self.nodes[index];
-            if node.kind == 3 {
+            if node.kind == 3 || node.kind == 8 {
                 return node.text.clone();
             }
             let mut text = String::new();
@@ -6057,6 +6241,52 @@ mod dom_tests {
                 kind: 3,
                 name: "#text".to_owned(),
                 text: data.to_owned(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
+        fn create_document_fragment(&mut self) -> Result<u64, DomHostError> {
+            Ok(self.allocate(TestNode {
+                kind: 11,
+                name: "#document-fragment".to_owned(),
+                text: String::new(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
+        fn create_comment(&mut self, data: &str) -> Result<u64, DomHostError> {
+            Ok(self.allocate(TestNode {
+                kind: 8,
+                name: "#comment".to_owned(),
+                text: data.to_owned(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
+        fn create_document_type(
+            &mut self,
+            name: &str,
+            public_id: &str,
+            system_id: &str,
+        ) -> Result<u64, DomHostError> {
+            Ok(self.allocate(TestNode {
+                kind: 10,
+                name: name.to_owned(),
+                text: String::new(),
+                public_id: public_id.to_owned(),
+                system_id: system_id.to_owned(),
                 attrs: Vec::new(),
                 parent: None,
                 children: Vec::new(),
@@ -6064,30 +6294,135 @@ mod dom_tests {
         }
 
         fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+            self.insert_before(parent, child, None).map(|_| ())
+        }
+
+        fn insert_before(
+            &mut self,
+            parent: u64,
+            node: u64,
+            child: Option<u64>,
+        ) -> Result<u64, DomHostError> {
             let parent_index = self.any(parent)?;
-            let child_index = self.any(child)?;
-            if parent == child || self.nodes[child_index].kind == 9 {
-                return Err(DomHostError::HierarchyRequest("invalid child".to_owned()));
+            let node_index = self.any(node)?;
+            if !matches!(self.nodes[parent_index].kind, 1 | 9 | 11) {
+                return Err(DomHostError::HierarchyRequest(
+                    "parent cannot hold children".to_owned(),
+                ));
+            }
+            if let Some(reference) = child
+                && self.nodes[self.any(reference)?].parent != Some(parent)
+            {
+                return Err(DomHostError::NotFound(
+                    "child is not in the parent".to_owned(),
+                ));
             }
             let mut cursor = Some(parent);
-            while let Some(node) = cursor {
-                if node == child {
+            while let Some(current) = cursor {
+                if current == node {
                     return Err(DomHostError::HierarchyRequest(
-                        "child would contain its parent".to_owned(),
+                        "node would contain its parent".to_owned(),
                     ));
                 }
                 cursor = self
-                    .node_index(node)
+                    .node_index(current)
                     .and_then(|index| self.nodes[index].parent);
             }
-            if let Some(old_parent) = self.nodes[child_index].parent
-                && let Some(old_index) = self.node_index(old_parent)
-            {
-                self.nodes[old_index].children.retain(|node| *node != child);
+            let node_kind = self.nodes[node_index].kind;
+            let parent_kind = self.nodes[parent_index].kind;
+            if node_kind == 9 {
+                return Err(DomHostError::HierarchyRequest(
+                    "a document has no parent".to_owned(),
+                ));
             }
-            self.nodes[parent_index].children.push(child);
-            self.nodes[child_index].parent = Some(parent);
-            Ok(())
+            if node_kind == 10 && parent_kind != 9 {
+                return Err(DomHostError::HierarchyRequest(
+                    "a doctype's parent must be a document".to_owned(),
+                ));
+            }
+            if parent_kind == 9 {
+                if node_kind == 3 {
+                    return Err(DomHostError::HierarchyRequest(
+                        "text cannot be a document child".to_owned(),
+                    ));
+                }
+                if self.nodes[parent_index].children.iter().any(|existing| {
+                    *existing != node
+                        && self.nodes[*existing as usize].kind == node_kind
+                        && matches!(node_kind, 1 | 10)
+                }) {
+                    return Err(DomHostError::HierarchyRequest(
+                        "the document already has this node kind".to_owned(),
+                    ));
+                }
+            }
+            if child == Some(node) {
+                return Ok(node);
+            }
+            let moving = if node_kind == 11 {
+                std::mem::take(&mut self.nodes[node_index].children)
+            } else {
+                vec![node]
+            };
+            for item in &moving {
+                self.detach(*item);
+            }
+            let position = match child {
+                Some(reference) => self.nodes[parent_index]
+                    .children
+                    .iter()
+                    .position(|existing| *existing == reference)
+                    .unwrap_or(self.nodes[parent_index].children.len()),
+                None => self.nodes[parent_index].children.len(),
+            };
+            for (offset, item) in moving.iter().enumerate() {
+                self.nodes[parent_index]
+                    .children
+                    .insert(position + offset, *item);
+                self.nodes[*item as usize].parent = Some(parent);
+            }
+            Ok(node)
+        }
+
+        fn replace_child(
+            &mut self,
+            parent: u64,
+            node: u64,
+            child: u64,
+        ) -> Result<u64, DomHostError> {
+            let child_index = self.any(child)?;
+            if self.nodes[child_index].parent != Some(parent) {
+                return Err(DomHostError::NotFound(
+                    "child is not in the parent".to_owned(),
+                ));
+            }
+            if node == child {
+                return Ok(child);
+            }
+            let reference = self.next_sibling(child)?;
+            self.remove_child(parent, child)?;
+            self.insert_before(parent, node, reference)?;
+            Ok(child)
+        }
+
+        fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError> {
+            self.clone_into(handle, deep)
+        }
+
+        fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
+            Ok(self.nodes[0]
+                .children
+                .iter()
+                .copied()
+                .find(|child| self.nodes[*child as usize].kind == 10))
+        }
+
+        fn doctype_public_id(&mut self, handle: u64) -> Result<String, DomHostError> {
+            Ok(self.nodes[self.any(handle)?].public_id.clone())
+        }
+
+        fn doctype_system_id(&mut self, handle: u64) -> Result<String, DomHostError> {
+            Ok(self.nodes[self.any(handle)?].system_id.clone())
         }
 
         fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError> {
@@ -6151,8 +6486,8 @@ mod dom_tests {
         fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError> {
             let index = self.any(handle)?;
             match self.nodes[index].kind {
-                9 => Ok(()),
-                3 => {
+                9 | 10 => Ok(()),
+                3 | 8 => {
                     self.nodes[index].text = text.to_owned();
                     Ok(())
                 }
@@ -6206,10 +6541,13 @@ mod dom_tests {
         }
 
         fn document_element(&mut self) -> Result<Option<u64>, DomHostError> {
-            Ok(self
-                .nodes
-                .first()
-                .and_then(|node| node.children.first().copied()))
+            let Some(root) = self.nodes.first() else {
+                return Ok(None);
+            };
+            Ok(root.children.iter().copied().find(|child| {
+                self.node_index(*child)
+                    .is_some_and(|index| self.nodes[index].kind == 1)
+            }))
         }
 
         fn body(&mut self) -> Result<Option<u64>, DomHostError> {
@@ -6743,6 +7081,276 @@ mod dom_tests {
         )?;
         assert_eval(&mut realm, "calls", "2")?;
         assert_eval(&mut realm, "saved.detail", "kept")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_tree_mutations_fragments_and_error_shapes() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            var host = document.createElement('div');
+            document.body.appendChild(host);
+            var a = document.createElement('a');
+            var b = document.createElement('b');
+            var c = document.createElement('c');
+            host.appendChild(a);
+            host.insertBefore(b, a);
+            var insertedOrder = host.childNodes.length === 2
+              && host.firstChild === b && host.lastChild === a;
+            var replaced = host.replaceChild(c, a);
+            var replacedShape = replaced === a && a.parentNode === null
+              && host.childNodes.length === 2
+              && host.firstChild === b && host.lastChild === c;
+            host.insertBefore(c, null);
+            var nullReferenceAppends = host.lastChild === c;
+            var appendedAgain = host.appendChild(b);
+            var appendReturns = appendedAgain === b && host.firstChild === c;
+
+            c.appendChild(document.createComment('note'));
+            var deep = c.cloneNode(true);
+            var shallow = c.cloneNode(false);
+            var cloneShape = deep !== c && deep.firstChild !== null
+              && deep.firstChild !== c.firstChild
+              && deep.firstChild.nodeType === 8
+              && deep.firstChild.data === 'note'
+              && shallow.firstChild === null;
+            var cloneIdentity = deep === deep
+              && deep.firstChild === deep.firstChild
+              && deep.cloneNode(true).firstChild !== deep.firstChild;
+
+            var containsShape = c.contains(c)
+              && c.contains(c.firstChild)
+              && host.contains(c)
+              && !c.contains(a)
+              && !c.contains(null)
+              && !c.contains();
+
+            b.remove();
+            var removeShape = b.parentNode === null && host.childNodes.length === 1;
+            host.appendChild(b);
+            host.removeChild(b);
+            var removedAgain = b.parentNode === null;
+
+            var fragment = document.createDocumentFragment();
+            var first = document.createElement('i');
+            var second = document.createElement('u');
+            fragment.appendChild(first);
+            fragment.appendChild(second);
+            var fragmentBefore = fragment.childNodes.length;
+            host.insertBefore(fragment, c);
+            var fragmentShape = fragmentBefore === 2
+              && fragment.childNodes.length === 0
+              && host.children.length === 3
+              && host.children[0] === first
+              && host.children[1] === second
+              && host.children[2] === c
+              && first.parentNode === host;
+
+            var p = document.createElement('p');
+            document.body.appendChild(p);
+            p.append('x', document.createElement('em'), 'y');
+            var appendShape = p.childNodes.length === 3
+              && p.firstChild.nodeType === 3
+              && p.firstChild.textContent === 'x'
+              && p.lastChild.textContent === 'y'
+              && p.children.length === 1;
+            p.prepend('0');
+            var prependShape = p.firstChild.textContent === '0'
+              && p.childNodes.length === 4;
+            var anchor = p.firstChild;
+            p.prepend(anchor);
+            var prependSelfStable = p.firstChild === anchor
+              && p.childNodes.length === 4;
+            p.replaceChildren('only', document.createElement('b'));
+            var replaceChildrenShape = p.childNodes.length === 2
+              && p.firstChild.textContent === 'only'
+              && p.lastChild.nodeName === 'B'
+              && p.children.length === 1;
+            p.replaceChildren();
+            var replaceChildrenEmpty = p.childNodes.length === 0
+              && p.hasChildNodes() === false;
+
+            var wrongChild = throwsType(function () { host.insertBefore(a, 1); });
+            var wrongNode = throwsType(function () { host.insertBefore(1, c); });
+            var missingNode = throwsType(function () { host.insertBefore(); });
+            var missingReplaceChild = throwsType(function () { host.replaceChild(c); });
+            var wrongContains = throwsType(function () { c.contains(1); });
+            var wrongDocument = throwsType(function () { document.createDocumentFragment.call({}); });
+            var detachedInsert = errorName(function () {
+              host.insertBefore(document.createElement('q'), document.createElement('q'));
+            });
+            var cycle = errorName(function () { c.appendChild(host); });
+            ",
+        )?;
+
+        for source in [
+            "insertedOrder",
+            "replacedShape",
+            "nullReferenceAppends",
+            "appendReturns",
+            "cloneShape",
+            "cloneIdentity",
+            "containsShape",
+            "removeShape",
+            "removedAgain",
+            "fragmentShape",
+            "appendShape",
+            "prependShape",
+            "prependSelfStable",
+            "replaceChildrenShape",
+            "replaceChildrenEmpty",
+            "wrongChild",
+            "wrongNode",
+            "missingNode",
+            "missingReplaceChild",
+            "wrongContains",
+            "wrongDocument",
+            "detachedInsert === 'NotFoundError'",
+            "cycle === 'HierarchyRequestError'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_comment_doctype_and_node_accessors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            var shape = typeof document.createDocumentFragment === 'function'
+              && typeof document.createComment === 'function'
+              && typeof document.createDocumentType === 'function'
+              && typeof document.doctype === 'object'
+              && document.doctype === null
+              && typeof document.body.insertBefore === 'function'
+              && typeof document.body.replaceChild === 'function'
+              && typeof document.body.cloneNode === 'function'
+              && typeof document.body.contains === 'function'
+              && typeof document.body.remove === 'function'
+              && typeof document.body.hasChildNodes === 'function'
+              && typeof document.body.append === 'function'
+              && typeof document.body.prepend === 'function'
+              && typeof document.body.replaceChildren === 'function'
+              && typeof document.body.isConnected === 'boolean'
+              && typeof document.body.parentElement === 'object';
+
+            var doctype = document.createDocumentType(
+              'html',
+              '-//W3C//DTD HTML 4.01//EN',
+              'http://www.w3.org/TR/html4/strict.dtd'
+            );
+            document.insertBefore(doctype, document.documentElement);
+            var doctypeShape = document.doctype === doctype
+              && doctype.nodeType === 10
+              && doctype.nodeName === 'html'
+              && doctype.name === 'html'
+              && doctype.publicId === '-//W3C//DTD HTML 4.01//EN'
+              && doctype.systemId === 'http://www.w3.org/TR/html4/strict.dtd'
+              && doctype.textContent === null
+              && doctype.parentNode === document;
+            doctype.textContent = 'ignored';
+            var doctypeImmutable = doctype.textContent === null && doctype.name === 'html';
+            var defaults = document.createDocumentType('html');
+            var defaultIdentifiers = defaults.publicId === '' && defaults.systemId === '';
+            var duplicate = errorName(function () {
+              document.insertBefore(
+                document.createDocumentType('html'),
+                document.documentElement
+              );
+            });
+
+            var comment = document.createComment('note');
+            document.body.appendChild(comment);
+            var commentShape = comment.nodeType === 8
+              && comment.nodeName === '#comment'
+              && comment.data === 'note'
+              && comment.textContent === 'note'
+              && comment.parentNode === document.body;
+            comment.textContent = 'changed';
+            var commentChanged = comment.data === 'changed';
+            var shallowClone = comment.cloneNode();
+            var cloneShape = shallowClone !== comment
+              && shallowClone.nodeType === 8
+              && shallowClone.data === 'changed'
+              && shallowClone.parentNode === null;
+
+            var host = document.createElement('div');
+            document.body.appendChild(host);
+            var x = document.createElement('x');
+            var y = document.createElement('y');
+            host.appendChild(x);
+            host.appendChild(document.createComment('gap'));
+            host.appendChild(y);
+            var accessors = host.childElementCount === 2
+              && host.firstElementChild === x
+              && host.lastElementChild === y
+              && host.children.length === 2
+              && host.children[0] === x
+              && host.children[1] === y
+              && host.firstChild === x
+              && host.lastChild === y;
+            var siblings = x.nextElementSibling === y
+              && y.previousElementSibling === x
+              && y.previousSibling.nodeType === 8
+              && x.nextSibling.nodeType === 8;
+            var parents = y.parentElement === host
+              && document.body.parentElement === document.documentElement
+              && document.parentElement === null;
+            var connected = host.isConnected
+              && document.body.isConnected
+              && document.isConnected
+              && document.createElement('z').isConnected === false;
+            var childFlags = host.hasChildNodes()
+              && document.createElement('z').hasChildNodes() === false
+              && document.createElement('z').childElementCount === 0;
+            var wrongData = (function () {
+              try {
+                var getter = Object.getOwnPropertyDescriptor(
+                  Object.getPrototypeOf(comment), 'data'
+                ).get;
+                return getter.call({});
+              } catch (error) { return error instanceof TypeError; }
+            })();
+            ",
+        )?;
+
+        for source in [
+            "shape",
+            "doctypeShape",
+            "doctypeImmutable",
+            "defaultIdentifiers",
+            "duplicate === 'HierarchyRequestError'",
+            "commentShape",
+            "commentChanged",
+            "cloneShape",
+            "accessors",
+            "siblings",
+            "parents",
+            "connected",
+            "childFlags",
+            "wrongData",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
         Ok(())
     }
 }

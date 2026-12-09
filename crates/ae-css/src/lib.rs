@@ -4,6 +4,7 @@
 //! CSS Syntax Level 3 tokenization/parsing, CSS Values & Units Level 4,
 //! and CSS Color Level 4 & 5.
 
+pub mod anchor;
 pub mod color;
 pub mod conditional;
 pub mod media;
@@ -14,6 +15,15 @@ pub mod stylesheet;
 pub mod tokenizer;
 pub mod values;
 
+pub use anchor::{
+    AnchorFunction, AnchorName, AnchorNameValue, AnchorParseError, AnchorSide, AnchorSize,
+    AnchorSizeFunction, PositionAnchor, PositionArea, PositionAreaAxis, PositionAreaKeyword,
+    PositionTry, PositionTryFallback, PositionTryFallbacks, PositionTryOrder, PropertyValue,
+    TryTactic, accepts_anchor_function, accepts_anchor_size_function, parse_anchor_function,
+    parse_anchor_name_property, parse_anchor_property, parse_anchor_size_function,
+    parse_position_anchor, parse_position_area, parse_position_try, parse_position_try_fallbacks,
+    parse_position_try_order,
+};
 pub use color::{
     ColorParseError, CssColor, HueInterpolationMethod, InterpolationColorSpace, Oklab, Oklch,
     PredefinedColorSpace, Rgba, parse_color, parse_color_from_values,

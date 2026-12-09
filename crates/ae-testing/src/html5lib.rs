@@ -1181,6 +1181,22 @@ fn logical_tree_lines(source: &str) -> Result<Vec<String>, String> {
     let mut logical: Vec<String> = Vec::new();
     let mut multiline_node = 0u8;
     for raw_line in source.split('\n') {
+        // Text and comment bodies carry unescaped newlines, so every physical line after the
+        // opening record is a new content line: its line separator belongs to the node body.
+        // This includes empty lines, which represent consecutive newlines in the body.
+        if multiline_node != 0 {
+            let Some(last) = logical.last_mut() else {
+                return Err("text continuation without a text node".to_owned());
+            };
+            last.push('\n');
+            last.push_str(raw_line);
+            if (multiline_node == 1 && raw_line.ends_with('"'))
+                || (multiline_node == 2 && raw_line.ends_with("-->"))
+            {
+                multiline_node = 0;
+            }
+            continue;
+        }
         if raw_line.starts_with("| ") {
             multiline_node = if tree_line_opens_unclosed_text(raw_line) {
                 1
@@ -1191,24 +1207,7 @@ fn logical_tree_lines(source: &str) -> Result<Vec<String>, String> {
             };
             logical.push(raw_line.to_owned());
         } else if raw_line.is_empty() {
-            if multiline_node != 0
-                && let Some(last) = logical.last_mut()
-            {
-                last.push('\n');
-            }
-        } else if multiline_node != 0 {
-            let Some(last) = logical.last_mut() else {
-                return Err("text continuation without a text node".to_owned());
-            };
-            if !last.ends_with('\n') {
-                last.push('\n');
-            }
-            last.push_str(raw_line);
-            if (multiline_node == 1 && raw_line.ends_with('"'))
-                || (multiline_node == 2 && raw_line.ends_with("-->"))
-            {
-                multiline_node = 0;
-            }
+            // Blank separators outside a node body carry no tree content.
         } else {
             return Err(format!(
                 "document line does not start with '| ': {raw_line:?}"
@@ -1975,11 +1974,25 @@ fn serialize_node(
     let data = match &node.kind {
         ae_html::NodeKind::Document => Html5libNodeData::Document,
         ae_html::NodeKind::DocumentFragment => Html5libNodeData::DocumentFragment,
-        ae_html::NodeKind::Doctype(dt) => Html5libNodeData::Doctype {
-            name: dt.name.clone().unwrap_or_default(),
-            public_id: dt.public_id.clone().filter(|v| !v.is_empty()),
-            system_id: dt.system_id.clone().filter(|v| !v.is_empty()),
-        },
+        ae_html::NodeKind::Doctype(dt) => {
+            // The html5lib tree format prints both identifiers whenever either is non-empty and
+            // prints neither when both are, so an identifier that is missing next to a present
+            // one is represented by the empty string. Normalizing here keeps the structural
+            // comparison exact instead of relying on serialized text equality.
+            let public_id = dt.public_id.clone().filter(|value| !value.is_empty());
+            let system_id = dt.system_id.clone().filter(|value| !value.is_empty());
+            let (public_id, system_id) = match (public_id, system_id) {
+                (Some(public_id), Some(system_id)) => (Some(public_id), Some(system_id)),
+                (Some(public_id), None) => (Some(public_id), Some(String::new())),
+                (None, Some(system_id)) => (Some(String::new()), Some(system_id)),
+                (None, None) => (None, None),
+            };
+            Html5libNodeData::Doctype {
+                name: dt.name.clone().unwrap_or_default(),
+                public_id,
+                system_id,
+            }
+        }
         ae_html::NodeKind::Element(el) => {
             let name = doc.resolve_atom(el.tag)?.to_owned();
             let mut attributes: Vec<Html5libAttribute> = el
@@ -2300,6 +2313,67 @@ mod tests {
         assert!(decode_double_escaped_unicode(r"\uD800").is_err());
         assert_eq!(decode_html5lib_text(r"\uD800", true)?.units(), &[0xD800]);
         assert!(decode_double_escaped_unicode(r"\u12zz").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_multiline_text_and_comment_bodies_without_losing_newlines()
+    -> Result<(), Html5libError> {
+        // Empty physical lines inside a node body are consecutive newlines in the body; they must
+        // not be collapsed, because the expected tree then differs from a conforming parse.
+        let dat = "#data\nx\n#errors\n#document\n| <html>\n|   <head>\n|   <body>\n|     \"\n\n\"\n|     <!-- a\n\nb -->\n";
+        let cases = parse_tree_construction_dat(dat)?;
+        let Html5libNodeData::Document = cases[0].expected_document.data else {
+            return Err(Html5libError::TreeFormat {
+                line: 1,
+                message: "expected document root".to_owned(),
+            });
+        };
+        let body = &cases[0].expected_document.children[0].children[1];
+        assert_eq!(
+            body.data,
+            Html5libNodeData::Element {
+                namespace: Html5libNamespace::Html,
+                name: "body".to_owned(),
+                attributes: Vec::new(),
+            }
+        );
+        assert_eq!(
+            body.children[0].data,
+            Html5libNodeData::Text("\n\n".to_owned())
+        );
+        assert_eq!(
+            body.children[1].data,
+            Html5libNodeData::Comment("a\n\nb".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn serializes_doctype_identifiers_with_the_html5lib_placeholder_convention()
+    -> Result<(), Html5libExecutionError> {
+        let executor = AeHtmlTreeBuilderExecutor::new();
+        let output = executor.parse_tree(r#"<!DOCTYPE potato SYSTEM "taco">Hello"#, None, false)?;
+        let doctype = &output.document.children[0];
+        assert_eq!(
+            doctype.data,
+            Html5libNodeData::Doctype {
+                name: "potato".to_owned(),
+                public_id: Some(String::new()),
+                system_id: Some("taco".to_owned()),
+            }
+        );
+
+        // With no identifiers at all the node keeps both fields absent.
+        let output = executor.parse_tree("<!DOCTYPE html>Hello", None, false)?;
+        assert_eq!(
+            output.document.children[0].data,
+            Html5libNodeData::Doctype {
+                name: "html".to_owned(),
+                public_id: None,
+                system_id: None,
+            }
+        );
         Ok(())
     }
 

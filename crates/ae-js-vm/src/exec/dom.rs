@@ -52,9 +52,13 @@
 //! creates an instance. `DocumentFragment`, `Text`, and `Comment` have Web IDL
 //! constructors and create detached nodes in the realm document.
 //!
-//! `Document` itself is not constructible: `new Document()` needs an origin, a
-//! URL, and (for `createHTMLDocument`) a second document tree, none of which this
-//! single-document realm models, so it keeps throwing `Illegal constructor`.
+//! `Document` itself is not constructible: `new Document()` needs an origin and
+//! a URL that this realm does not model, so it keeps throwing `Illegal
+//! constructor`. Further documents come from `DOMParser.parseFromString` and
+//! `document.implementation.createHTMLDocument`
+//! ([`super::dom_parser`] and [`Interp::dom_implementation_create_html_document`]);
+//! their wrappers are the same `KIND_DOM_NODE` cells, and every creation or query
+//! member routes through the receiving document's handle.
 
 use ae_gc::Gc;
 
@@ -67,8 +71,8 @@ use crate::native::{
     DOM_CACHE_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT, DOM_DOCUMENT_PROTO_ROOT,
     DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT,
     DOM_HTML_DIV_PROTO_ROOT, DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
-    DOM_IMPLEMENTATION_ROOT, DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT,
-    DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_IMPLEMENTATION_PROTO_ROOT, DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT,
+    DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -212,18 +216,29 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Converts one `(Node or DOMString)` argument: a wrapper is its handle,
-    /// anything else is stringified into a new `Text` node.
+    /// anything else is stringified into a new `Text` node in `document`.
     ///
     /// Spec: WHATWG DOM §4.4, converting nodes into a node, and the
-    /// `ParentNode`/`ChildNode` union conversions in §4.2.3.
-    fn dom_node_or_text(&mut self, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    /// `ParentNode`/`ChildNode` union conversions in §4.2.3. The new `Text`
+    /// belongs to the receiver's document, which need not be the realm's primary
+    /// one once `DOMParser` hands script a second `Document`.
+    fn dom_node_or_text(&mut self, value: Val<'gc>, document: u64) -> Result<u64, Fail<'gc>> {
         if let Some(cell) = value.cell
             && self.kind(cell)? == KIND_DOM_NODE
         {
             return self.dom_cell_handle(cell);
         }
         let text = self.to_string(value)?;
-        self.dom_host_call(|host| host.create_text(&text))
+        self.dom_host_call(|host| host.create_text_in(document, &text))
+    }
+
+    /// The document that owns `handle` (WHATWG DOM §4.4, `Node.ownerDocument`).
+    ///
+    /// The VM uses it to create helper nodes — the temporary `DocumentFragment`
+    /// for the variadic insertion methods, or a new `Text` — in the same document
+    /// as the receiver instead of the realm's primary document.
+    fn dom_document_of(&mut self, handle: u64) -> Result<u64, Fail<'gc>> {
+        self.dom_host_call(|host| host.owner_document(handle))
     }
 
     /// Builds the throwaway `DocumentFragment` that `append`/`prepend`/
@@ -232,10 +247,10 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG DOM §4.4, converting nodes into a node. Moving the nodes
     /// into the fragment first also fixes the insertion point when one of the
     /// arguments is the current first child.
-    fn dom_build_fragment(&mut self, args: &[Val<'gc>]) -> Result<u64, Fail<'gc>> {
-        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+    fn dom_build_fragment(&mut self, args: &[Val<'gc>], document: u64) -> Result<u64, Fail<'gc>> {
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
-            let node = self.dom_node_or_text(*value)?;
+            let node = self.dom_node_or_text(*value, document)?;
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -277,9 +292,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let name = self.to_string(name)?;
-        let handle = self.dom_host_call(|host| host.create_element(&name))?;
+        let handle = self.dom_host_call(|host| host.create_element_in(document, &name))?;
         self.dom_wrap(handle)
     }
 
@@ -295,11 +310,12 @@ impl<'gc> Interp<'gc> {
         namespace: Val<'gc>,
         qualified_name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let namespace = self.dom_namespace_argument(namespace)?;
         let name = self.to_string(qualified_name)?;
-        let handle =
-            self.dom_host_call(|host| host.create_element_ns(namespace.as_deref(), &name))?;
+        let handle = self.dom_host_call(|host| {
+            host.create_element_ns_in(document, namespace.as_deref(), &name)
+        })?;
         self.dom_wrap(handle)
     }
 
@@ -308,9 +324,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         data: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let data = self.to_string(data)?;
-        let handle = self.dom_host_call(|host| host.create_text(&data))?;
+        let handle = self.dom_host_call(|host| host.create_text_in(document, &data))?;
         self.dom_wrap(handle)
     }
 
@@ -318,8 +334,8 @@ impl<'gc> Interp<'gc> {
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let handle = self.dom_host_call(|host| host.create_document_fragment())?;
+        let document = self.dom_document_handle(this)?;
+        let handle = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         self.dom_wrap(handle)
     }
 
@@ -328,9 +344,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         data: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let data = self.to_string(data)?;
-        let handle = self.dom_host_call(|host| host.create_comment(&data))?;
+        let handle = self.dom_host_call(|host| host.create_comment_in(document, &data))?;
         self.dom_wrap(handle)
     }
 
@@ -341,18 +357,19 @@ impl<'gc> Interp<'gc> {
         public_id: Val<'gc>,
         system_id: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let name = self.to_string(name)?;
         let public_id = self.dom_optional_string(public_id)?;
         let system_id = self.dom_optional_string(system_id)?;
-        let handle =
-            self.dom_host_call(|host| host.create_document_type(&name, &public_id, &system_id))?;
+        let handle = self.dom_host_call(|host| {
+            host.create_document_type_in(document, &name, &public_id, &system_id)
+        })?;
         self.dom_wrap(handle)
     }
 
     pub(crate) fn dom_doctype(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        match self.dom_host_call(|host| host.doctype())? {
+        let document = self.dom_document_handle(this)?;
+        match self.dom_host_call(|host| host.doctype_of(document))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
@@ -363,9 +380,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         id: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let id = self.to_string(id)?;
-        match self.dom_host_call(|host| host.get_element_by_id(&id))? {
+        match self.dom_host_call(|host| host.get_element_by_id_in(document, &id))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
@@ -739,7 +756,8 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
-        let fragment = self.dom_build_fragment(args)?;
+        let document = self.dom_document_of(parent)?;
+        let fragment = self.dom_build_fragment(args, document)?;
         self.dom_host_call(|host| host.append_child(parent, fragment))?;
         Ok(Val::undef())
     }
@@ -750,7 +768,8 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
-        let fragment = self.dom_build_fragment(args)?;
+        let document = self.dom_document_of(parent)?;
+        let fragment = self.dom_build_fragment(args, document)?;
         let first = self.dom_host_call(|host| host.first_child(parent))?;
         self.dom_host_call(|host| host.insert_before(parent, fragment, first))?;
         Ok(Val::undef())
@@ -762,7 +781,8 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
-        let fragment = self.dom_build_fragment(args)?;
+        let document = self.dom_document_of(parent)?;
+        let fragment = self.dom_build_fragment(args, document)?;
         for child in self.dom_host_call(|host| host.child_nodes(parent))? {
             self.dom_host_call(|host| host.remove_child(parent, child))?;
         }
@@ -1216,8 +1236,8 @@ impl<'gc> Interp<'gc> {
     /// the two differ only when a `title` inside `body` precedes the head's, and
     /// this implementation takes the tree-order answer.
     pub(crate) fn dom_title(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let Some(root) = self.dom_host_call(|host| host.document_element())? else {
+        let document = self.dom_document_handle(this)?;
+        let Some(root) = self.dom_host_call(|host| host.document_element_of(document))? else {
             return self.new_string("");
         };
         let namespace = self.dom_host_call(|host| host.namespace_uri(root))?;
@@ -1251,9 +1271,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let text = self.to_string(value)?;
-        let Some(root) = self.dom_host_call(|host| host.document_element())? else {
+        let Some(root) = self.dom_host_call(|host| host.document_element_of(document))? else {
             return Ok(Val::undef());
         };
         let namespace = self.dom_host_call(|host| host.namespace_uri(root))?;
@@ -1273,12 +1293,12 @@ impl<'gc> Interp<'gc> {
         let head = match self.dom_head_element(root)? {
             Some(head) => head,
             None => {
-                let head = self.dom_host_call(|host| host.create_element("head"))?;
+                let head = self.dom_host_call(|host| host.create_element_in(document, "head"))?;
                 self.dom_host_call(|host| host.append_child(root, head))?;
                 head
             }
         };
-        let title = self.dom_host_call(|host| host.create_element("title"))?;
+        let title = self.dom_host_call(|host| host.create_element_in(document, "title"))?;
         self.dom_host_call(|host| host.append_child(head, title))?;
         self.dom_host_call(|host| host.set_text_content(title, &text))?;
         Ok(Val::undef())
@@ -1375,7 +1395,7 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_is_connected(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        let document = self.dom_document_of(handle)?;
         let connected = self.dom_host_call(|host| host.contains(document, handle))?;
         Ok(Val::bool(connected))
     }
@@ -1469,16 +1489,16 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn dom_document_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        match self.dom_host_call(|host| host.document_element())? {
+        let document = self.dom_document_handle(this)?;
+        match self.dom_host_call(|host| host.document_element_of(document))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
     }
 
     pub(crate) fn dom_body(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        match self.dom_host_call(|host| host.body())? {
+        let document = self.dom_document_handle(this)?;
+        match self.dom_host_call(|host| host.body_of(document))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
@@ -1790,13 +1810,13 @@ impl<'gc> Interp<'gc> {
     /// `DocumentFragment`, which also moves any that are already in the tree so
     /// the insertion point is measured after the move. An empty fragment
     /// pre-inserts nothing, which is the zero-argument no-op.
-    fn dom_convert_nodes(&mut self, args: &[Val<'gc>]) -> Result<u64, Fail<'gc>> {
+    fn dom_convert_nodes(&mut self, args: &[Val<'gc>], document: u64) -> Result<u64, Fail<'gc>> {
         if let [single] = args {
-            return self.dom_node_or_text(*single);
+            return self.dom_node_or_text(*single, document);
         }
-        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
-            let node = self.dom_node_or_text(*value)?;
+            let node = self.dom_node_or_text(*value, document)?;
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -1846,7 +1866,8 @@ impl<'gc> Interp<'gc> {
         };
         let excluded = self.dom_argument_node_handles(args)?;
         let viable = self.dom_viable_previous_sibling(handle, &excluded)?;
-        let node = self.dom_convert_nodes(args)?;
+        let document = self.dom_document_of(parent)?;
+        let node = self.dom_convert_nodes(args, document)?;
         let reference = match viable {
             Some(sibling) => self.dom_host_call(|host| host.next_sibling(sibling))?,
             None => self.dom_host_call(|host| host.first_child(parent))?,
@@ -1867,7 +1888,8 @@ impl<'gc> Interp<'gc> {
         };
         let excluded = self.dom_argument_node_handles(args)?;
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
-        let node = self.dom_convert_nodes(args)?;
+        let document = self.dom_document_of(parent)?;
+        let node = self.dom_convert_nodes(args, document)?;
         self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
         Ok(Val::undef())
     }
@@ -1888,7 +1910,8 @@ impl<'gc> Interp<'gc> {
         };
         let excluded = self.dom_argument_node_handles(args)?;
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
-        let node = self.dom_convert_nodes(args)?;
+        let document = self.dom_document_of(parent)?;
+        let node = self.dom_convert_nodes(args, document)?;
         if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
             self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
         } else {
@@ -2237,24 +2260,52 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Document.implementation`, `[SameObject]` (WHATWG DOM §4.7).
+    ///
+    /// Every `Document` has its own implementation object; the realm document's
+    /// install-time instance is cached under the document handle, and a document
+    /// that `DOMParser`/`createHTMLDocument` adds gets one on first access. Its
+    /// cell carries the document handle so `createDocumentType` can create the
+    /// doctype in the same document.
     pub(crate) fn dom_implementation(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let cell = self
+        let document = self.dom_document_handle(this)?;
+        let cache_cell = self
             .scope
-            .handle_from_named_root::<JsCell>(DOM_IMPLEMENTATION_ROOT)
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
             .map_err(fail_gc)?;
-        Ok(Val::from_cell(cell))
+        let key = format!("i{document}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_IMPLEMENTATION_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut implementation = JsCell::blank(KIND_DOM_IMPLEMENTATION);
+            implementation.proto = token.field(proto);
+            implementation.text = document.to_string();
+            implementation
+        })?;
+        let value = Val::from_cell(cell);
+        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        Ok(value)
     }
 
-    /// The `DOMImplementation` brand check.
-    fn dom_implementation_cell(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+    /// The `DOMImplementation` brand check and its document handle.
+    ///
+    /// Spec: WHATWG DOM §4.7. The cell's text is the owning `Document`'s node
+    /// handle, so a doctype created through this interface lands in that document.
+    fn dom_implementation_cell(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_IMPLEMENTATION {
             return Err(self.type_error("Illegal invocation"));
         }
-        Ok(())
+        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        text.parse::<u64>()
+            .map_err(|_| host("DOMImplementation holds a corrupt document handle"))
     }
 
     /// `DOMImplementation.hasFeature(feature, version)`.
@@ -2275,25 +2326,26 @@ impl<'gc> Interp<'gc> {
         system_id: Val<'gc>,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_implementation_cell(this)?;
+        let document = self.dom_implementation_cell(this)?;
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
         let name = self.to_string(name)?;
         let public_id = self.dom_optional_string(public_id)?;
         let system_id = self.dom_optional_string(system_id)?;
-        let handle =
-            self.dom_host_call(|host| host.create_document_type(&name, &public_id, &system_id))?;
+        let handle = self.dom_host_call(|host| {
+            host.create_document_type_in(document, &name, &public_id, &system_id)
+        })?;
         self.dom_wrap(handle)
     }
 
-    /// `DOMImplementation.createDocument(...)` and `createHTMLDocument(...)`.
+    /// `DOMImplementation.createDocument(...)`.
     ///
-    /// Spec: WHATWG DOM §4.7. Both create a second `Document` with its own
-    /// browsing context, which this single-document realm cannot represent, so
-    /// they throw `NotSupportedError` instead of fabricating a document. Web IDL
-    /// still checks required arguments first, so `createDocument()` is a
-    /// `TypeError` and not a `NotSupportedError`.
+    /// Spec: WHATWG DOM §4.7. The created document would need a content type, an
+    /// XML parser context, and a doctype moved across documents; this tier parses
+    /// XML through `DOMParser` instead, so the member reports
+    /// `NotSupportedError`. Web IDL still checks required arguments first, so
+    /// `createDocument()` is a `TypeError` and not a `NotSupportedError`.
     pub(crate) fn dom_implementation_multi_document(
         &mut self,
         this: Val<'gc>,
@@ -2309,8 +2361,30 @@ impl<'gc> Interp<'gc> {
         }
         Err(self.dom_exception(
             "NotSupportedError",
-            &format!("{method} needs multi-document support, which this realm does not provide"),
+            &format!("{method} is not implemented in this realm; DOMParser parses XML documents"),
         ))
+    }
+
+    /// `DOMImplementation.createHTMLDocument(title)`.
+    ///
+    /// Spec: WHATWG DOM §4.7. Returns a new `text/html` document with an
+    /// `html`/`head`/`body` skeleton and, when `title` was given (even as the
+    /// empty string), a `title` child of `head` carrying it. An omitted or
+    /// explicitly `undefined` title adds no element.
+    pub(crate) fn dom_implementation_create_html_document(
+        &mut self,
+        this: Val<'gc>,
+        title: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_implementation_cell(this)?;
+        let title = if arg_count == 0 || self.is_undefined(title) {
+            None
+        } else {
+            Some(self.to_string(title)?)
+        };
+        let handle = self.dom_host_call(|host| host.create_html_document(title.as_deref()))?;
+        self.dom_wrap(handle)
     }
 
     /// `Element.hasAttributes()` (WHATWG DOM §4.6).
@@ -2388,7 +2462,8 @@ impl<'gc> Interp<'gc> {
         let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
             return Ok(Val::undef());
         };
-        let text = self.dom_host_call(|host| host.create_text(&data))?;
+        let document = self.dom_document_of(parent)?;
+        let text = self.dom_host_call(|host| host.create_text_in(document, &data))?;
         self.dom_host_call(|host| host.insert_before(parent, text, reference))?;
         Ok(Val::undef())
     }
@@ -2427,9 +2502,10 @@ impl<'gc> Interp<'gc> {
             parent
         };
         let context_name = self.dom_host_call(|host| host.local_name(context))?;
-        let scratch = self.dom_host_call(|host| host.create_element(&context_name))?;
+        let document = self.dom_document_of(context)?;
+        let scratch = self.dom_host_call(|host| host.create_element_in(document, &context_name))?;
         self.dom_host_call(|host| host.set_inner_html(scratch, &html))?;
-        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for child in self.dom_host_call(|host| host.child_nodes(scratch))? {
             self.dom_host_call(|host| host.append_child(fragment, child))?;
         }

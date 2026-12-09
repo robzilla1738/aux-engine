@@ -6,8 +6,9 @@
 <div id="log"></div>
 <script>
 test(function () {
-  new DOMParser();
-}, "the DOMParser interface is not exposed");
+  var parsed = new DOMParser().parseFromString('<p id=inside>hi</p>', 'text/html');
+  assert_equals(parsed.getElementById('inside').textContent, 'hi');
+}, "DOMParser builds a second document");
 
 test(function () {
   new MutationObserver(function () {});

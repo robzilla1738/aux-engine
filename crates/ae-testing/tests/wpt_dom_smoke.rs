@@ -74,15 +74,22 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
 
     // Unsupported rows name the globals the bridge does not expose.
     let unsupported = file(&report, "unsupported-globals.html")?;
-    assert_eq!(unsupported.count(SubtestStatus::Unsupported), 3);
+    // `DOMParser` is a real interface (it creates a second document), so only
+    // the still-absent surfaces report as unsupported.
+    assert_eq!(unsupported.count(SubtestStatus::Unsupported), 2);
+    assert_eq!(unsupported.count(SubtestStatus::Pass), 1);
     let names: Vec<&str> = report
         .missing_apis
         .iter()
         .map(|api| api.name.as_str())
         .collect();
-    for expected in ["DOMParser", "MutationObserver", "Range"] {
+    for expected in ["MutationObserver", "Range"] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
+    assert!(
+        !names.contains(&"DOMParser"),
+        "DOMParser is installed: {names:?}"
+    );
 
     // Single-test files and any.js files are executed, not skipped.
     assert_eq!(

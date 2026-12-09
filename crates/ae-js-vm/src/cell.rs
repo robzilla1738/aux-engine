@@ -161,9 +161,14 @@ pub(crate) const KIND_DOM_EVENT: u8 = 43;
 /// element's host handle as decimal; the token set itself is read back from the
 /// element's `class` attribute on every call, so the object stays live.
 pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
-/// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
-/// instance and it holds no state, so the cell carries only its prototype.
+/// Host-backed `DOMImplementation` (WHATWG DOM §4.7). Every `Document` has one
+/// `[SameObject]` instance; `text` stores that document's node handle as
+/// decimal so `createDocumentType` can create the doctype in the right document.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
+/// `DOMParser` (WHATWG DOM Parsing and Serialization §3). The interface has no
+/// internal state; the kind exists so `parseFromString` can brand its receiver
+/// like every other platform object.
+pub(crate) const KIND_DOM_PARSER: u8 = 47;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

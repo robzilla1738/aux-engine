@@ -21,7 +21,7 @@ use std::fmt;
 use ae_a11y::{AccessibleNode, Snapshot, SnapshotError, accessibility_tree};
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
 use ae_dom::{Document, DomError};
-use ae_js_vm::DomHostError;
+use ae_js_vm::{DomHost, DomHostError};
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 
 use json::Json;
@@ -90,11 +90,12 @@ impl Embed {
         let mut session = Session::new(snapshot.clone()).map_err(EmbedError::Session)?;
         let (host, document) = RuntimeDomHost::new().map_err(EmbedError::Document)?;
         session
-            .install_dom(Box::new(host))
+            .install_dom(Box::new(host.clone()))
             .map_err(EmbedError::Session)?;
         session.attach_document(Box::new(LiveDocument {
             root: node_handle(document.borrow().root()),
             document: document.clone(),
+            host,
         }));
         Ok(Self {
             snapshot,
@@ -164,6 +165,9 @@ struct LiveDocument {
     /// The document node's handle, captured once at installation.
     root: u64,
     document: DocumentRef,
+    /// A second handle to the same host the realm owns, so the bridge answers
+    /// queries and mutations through the identical tree.
+    host: RuntimeDomHost,
 }
 
 impl DocumentBridge for LiveDocument {
@@ -177,6 +181,30 @@ impl DocumentBridge for LiveDocument {
             .try_borrow()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         runtime_node(&document, handle)
+    }
+
+    fn query_selector(&mut self, scope: u64, selector: &str) -> Result<Option<u64>, DomHostError> {
+        self.host.query_selector(scope, selector)
+    }
+
+    fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError> {
+        self.host.query_selector_all(scope, selector)
+    }
+
+    fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.host.outer_html(handle)
+    }
+
+    fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
+        self.host.set_attribute(handle, name, value)
+    }
+
+    fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        self.host.parent(handle)
+    }
+
+    fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+        self.host.remove_child(parent, child)
     }
 }
 

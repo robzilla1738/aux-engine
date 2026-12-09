@@ -18,7 +18,10 @@ use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError};
 mod selectors;
 
 /// One runtime document shared between the realm host and the embedder.
-#[derive(Debug)]
+///
+/// Cloning shares the same document: an embedder can install one handle in a
+/// realm and keep another for devtools bridges.
+#[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
     document: Rc<RefCell<Document>>,
 }

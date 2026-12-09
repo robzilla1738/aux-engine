@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "tests": "tools/testing/fixtures/wpt-dom",
+  "filter": null,
+  "limit": null,
+  "files": [],
+  "missing_apis": [
+    {
+      "name": "document.createRange",
+      "occurrences": 2,
+      "files": [
+        "parent-node-append.any.js"
+      ]
+    }
+  ],
+  "totals": {
+    "files_selected": 3,
+    "files_executed": 3,
+    "files_with_subtests": 3,
+    "subtests": 10,
+    "pass": 7,
+    "fail": 2,
+    "error": 1,
+    "unsupported": 0,
+    "unresolved_unsupported": 0,
+    "skipped_by_extension": 0
+  }
+}

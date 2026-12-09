@@ -6,6 +6,6 @@
 <div id="log"></div>
 <script>
 test(function () {
-  assert_equals(window.__deepRuns, 1, "the META helper ran exactly once");
+  assert_equals(window.wptDeepRuns, 1, "the META helper ran exactly once");
 }, "an HTML META comment loads a helper before the test body");
 </script>

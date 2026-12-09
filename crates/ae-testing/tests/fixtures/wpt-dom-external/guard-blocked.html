@@ -8,7 +8,7 @@
 <div id="log"></div>
 <script>
 test(function () {
-  assert_equals(typeof window.__srcRuns, "undefined", "no refused include ran");
+  assert_equals(typeof window.wptSrcRuns, "undefined", "no refused include ran");
   assert_true(true, "the inline block still runs");
 }, "refused includes are recorded and never abort the file");
 </script>

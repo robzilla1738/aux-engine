@@ -41,6 +41,8 @@ export default defineConfig({
           "__oracleError",
           "__oracleOutcome",
           "__oracleErrorClass",
+          "__wpt",
+          "__wpt_status",
         ],
       },
     ],

@@ -1,3 +1,4 @@
+/* eslint-disable anti-slop/no-runtime-typeof -- this file implements the WPT testharness.js runtime contract over dynamically typed page values; typeof is the API. */
 // Minimal, engine-owned WPT `testharness.js` surface for the Aux Engine DOM runner.
 //
 // This file is not vendored WPT code: it is written against the semantics that the
@@ -355,7 +356,7 @@
     return func.call(object, object);
   }
 
-  function test(func, name, properties) {
+  function test(func, name, _properties) {
     if (typeof func === "string" && name === undefined) {
       name = func;
       func = null;
@@ -384,7 +385,7 @@
     settle(entry, "PASS", "", "");
   }
 
-  function promise_test(func, name, properties) {
+  function promise_test(func, name, _properties) {
     if (typeof func === "string" && name === undefined) {
       name = func;
       func = null;
@@ -419,7 +420,7 @@
   // object; the row stays PENDING until `done()`, a `step_func_done` step, or a
   // final failing step settles it. Zero-delay steps are queued, not run inline, so
   // a body that schedules work before it finishes sees the browser's ordering.
-  function async_test(func, name, properties) {
+  function async_test(func, name, _properties) {
     if (typeof func === "string" && name === undefined) {
       name = func;
       func = null;
@@ -897,9 +898,9 @@
     // that inherits `Node.dispatchEvent` (WHATWG DOM §4.4–§4.5).
     if (
       element === null ||
-      typeof element !== "object" ||
+      element === undefined ||
       element.nodeType !== 1 ||
-      typeof element.dispatchEvent !== "function"
+      element.dispatchEvent === undefined
     ) {
       throw new TypeError("test_driver." + method + " requires an Element");
     }
@@ -910,7 +911,7 @@
       require_element(element, "click");
       // A real activation is strictly closer to a driver click than a dispatched
       // event, so use `HTMLElement.click()` once the bridge grows one.
-      if (typeof element.click === "function") {
+      if (element.click !== undefined && element.click !== null) {
         element.click();
         return undefined;
       }

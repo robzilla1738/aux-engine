@@ -24,10 +24,14 @@
 //!    `placeholder` — then step 2.6/2.8 "Name From Content" and the step 2.9
 //!    tooltip where the host language places it.
 //!
-//! Loop protection: a node entered through a reference or host-element hop is
-//! never re-entered through another hop in the same computation (§4.3.2 step
-//! 2.6 note: "each node in the subtree is consulted only once"). Content
-//! descent alone cannot cycle because the snapshot is a tree.
+//! Loop protection: every node entered through a reference, host-element hop,
+//! or content descent is consulted only once per computation (§4.3.2 step
+//! 2.6 note: "each node in the subtree is consulted only once"). A node first
+//! reached as an `aria-labelledby` target is therefore skipped when content
+//! descent reaches it later in the same computation (WPT
+//! `comp_name_from_content` "two nested links referencing image using
+//! aria-labelledby"). Content descent alone cannot cycle because the snapshot
+//! is a tree.
 
 use crate::role::{Role, mapped_role, role_in_context};
 use crate::snapshot::{Forest, SnapshotNode, attribute, flat, is_hidden, is_text, local_eq};
@@ -68,6 +72,8 @@ enum Source {
 struct Walk {
     /// Nodes already entered through a reference or host-element hop.
     hop_visited: Vec<u32>,
+    /// Every node already consulted in this computation.
+    consulted: Vec<u32>,
     /// Inside an `aria-labelledby`/`aria-describedby` traversal.
     reference: bool,
     /// The directly-referenced node was hidden; include its whole subtree.
@@ -158,6 +164,7 @@ pub(crate) fn accessible_description(forest: &Forest<'_>, id: u32, title_consume
 fn run(forest: &Forest<'_>, id: u32, entry: Entry, reference: bool) -> Outcome {
     let mut walk = Walk {
         hop_visited: Vec::new(),
+        consulted: Vec::new(),
         reference,
         include_hidden: false,
         exclusion: None,
@@ -209,6 +216,20 @@ fn enter(
             finish(walk, frames, out, &frame, String::new());
             return;
         }
+    }
+    if !matches!(frame.entry, Entry::Root) {
+        // §4.3.2 step 2.6 note: "each node in the subtree is consulted only
+        // once". A node first reached through a reference is not consulted
+        // again when content descent reaches it later in the same
+        // computation (WPT `comp_name_from_content` "heading with two nested
+        // links referencing image using aria-labelledby"). The root is always
+        // consulted because self-references start from it (§4.3.2 step 2.2
+        // example 5).
+        if walk.consulted.contains(&frame.id) {
+            finish(walk, frames, out, &frame, String::new());
+            return;
+        }
+        walk.consulted.push(frame.id);
     }
     if is_text(node) {
         finish(walk, frames, out, &frame, node.text.clone());
@@ -385,7 +406,18 @@ fn collect(
         pipeline(forest, walk, frames, out, frame);
         return;
     }
-    if !flat(&text).is_empty() {
+    // A content result is a result even when it is only whitespace: the
+    // whitespace is a boundary between siblings' text alternatives and the
+    // flat normalization runs once at the end of the whole computation
+    // (§4.3.1; WPT `comp_text_node` "with deeply nested space"). Hops and
+    // references, in contrast, are empty when their flat result is empty
+    // (§4.3.2 step 2.2 fallthrough).
+    let collected = if matches!(frame.stage, Stage::Contents) && !frames.is_empty() {
+        !text.is_empty()
+    } else {
+        !flat(&text).is_empty()
+    };
+    if collected {
         finish(walk, frames, out, &frame, text);
         return;
     }

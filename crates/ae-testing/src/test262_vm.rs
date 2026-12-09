@@ -4,14 +4,17 @@
 //! engine honestly can: every non-raw test runs in a fresh realm after `assert.js`, `sta.js`,
 //! and the test's declared includes; strict variants use the exact `"use strict";\n` prefix
 //! required by Test262; and module, async, or missing-language capabilities are explicit
-//! harness errors rather than passes. Spec: Test262 INTERPRETING.md (Test Execution, Strict
-//! Mode, `includes`, and `flags`) and Aux Engine SPEC §24.
+//! harness errors rather than passes. Tier 1 additionally drives the real `ae-jit` baseline for
+//! every case and reports whether a leaf was emitted or the case deoptimized; a deopt stays
+//! unavailable and never counts as a pass. Spec: Test262 INTERPRETING.md (Test Execution, Strict
+//! Mode, `includes`, and `flags`) and Aux Engine SPEC §14/§24.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use ae_jit::{BaselineError as JitError, Outcome as JitOutcome};
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
     ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, UnaryOp, parse_script,
@@ -19,8 +22,8 @@ use ae_js_syntax::{
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 use crate::test262::{
-    JsCompletion, Test262Case, Test262ExecutionError, Test262Executor, Test262FrontMatter,
-    Test262Tier, completion_satisfies_metadata,
+    JsCompletion, Test262BaselineState, Test262Case, Test262ExecutionError, Test262Executor,
+    Test262FrontMatter, Test262Tier, Test262TierRun, completion_satisfies_metadata,
 };
 
 const DEFAULT_INCLUDES: [&str; 2] = ["assert.js", "sta.js"];
@@ -848,11 +851,15 @@ const AGENT_PRELUDE: &str = r#"(function() {
 })();
 "#;
 
-/// In-process Test262 executor backed by real Tier 0 `ae-js-vm` realms.
+/// In-process Test262 executor backed by real `ae-js-vm` Tier 0 realms and the
+/// real `ae-jit` Tier 1 baseline.
 ///
-/// A fresh realm is constructed for every required strictness variant. The executor does not
-/// substitute Tier 0 for absent JIT tiers: tiers 1–3 return visible harness errors until those
-/// execution engines exist and can be driven without changing script/harness state semantics.
+/// A fresh realm is constructed for every required strictness variant. Tier 0
+/// runs the interpreter; Tier 1 runs [`ae_jit::eval`] and reports whether a
+/// baseline leaf was emitted for the whole entry script. A deoptimized Tier 1
+/// case is an unavailable cell, never an interpreter pass, and tiers 2–3 remain
+/// visible harness errors until those execution engines exist and can be driven
+/// without changing script/harness state semantics.
 pub struct AeJsVmTest262Executor {
     harness_dir: PathBuf,
     harness_files: BTreeMap<String, String>,
@@ -931,6 +938,70 @@ impl AeJsVmTest262Executor {
             completions.push(self.execute_variant(case, strict)?);
         }
         aggregate_mode_completions(&case.metadata, completions)
+    }
+
+    /// Runs `case` through the real `ae-jit` Tier 1 baseline.
+    ///
+    /// The baseline only publishes a straight-line numeric leaf for the whole
+    /// entry script, so a case emits only when every top-level statement is
+    /// part of that leaf. Everything else is reported as a deopt or an
+    /// unattemptable case and stays unavailable: the Tier 0 interpreter's
+    /// completion is never substituted for a Tier 1 result. The Test262 harness
+    /// includes are deliberately not evaluated because they would force every
+    /// call site to deopt; an emitted leaf is self-contained by construction.
+    ///
+    /// The strictness variants are not re-run through the baseline. An emittable
+    /// leaf contains only numeric constants and arithmetic, where strict and
+    /// sloppy semantics coincide, while the `"use strict";` directive itself
+    /// contributes a directive-prologue completion that the current
+    /// straight-line leaf cannot model. Tier 0 still executes every required
+    /// variant, so strict-mode coverage is never lost from the matrix.
+    fn execute_tier1(case: &Test262Case) -> Test262TierRun {
+        if let Err(err) = validate_mode_flags(case) {
+            return Test262TierRun {
+                baseline: Test262BaselineState::Unreported,
+                outcome: Err(err),
+            };
+        }
+        if case.metadata.flags.contains("module") {
+            return tier1_unavailable(
+                "module tests need module evaluation, which the baseline leaf cannot run",
+            );
+        }
+        if case.metadata.flags.contains("async") {
+            return tier1_unavailable(
+                "async tests need the event loop, which the baseline leaf cannot run",
+            );
+        }
+        match ae_jit::eval(&case.source) {
+            Ok(JitOutcome::Emitted { .. }) => Test262TierRun {
+                baseline: Test262BaselineState::Emitted,
+                outcome: Ok(JsCompletion::Normal),
+            },
+            Ok(JitOutcome::Deoptimized { .. }) => tier1_deoptimized(format!(
+                "{} is outside the straight-line numeric baseline leaf",
+                case.test_id
+            )),
+            Err(JitError::Interpreter(err)) => tier1_deoptimized(format!(
+                "{} deoptimized and its interpreter completion was {err}",
+                case.test_id
+            )),
+            Err(JitError::Syntax(message)) => tier1_unavailable(format!(
+                "{} did not parse, so the baseline had no entry function: {message}",
+                case.test_id
+            )),
+            Err(JitError::Bytecode(message)) => tier1_unavailable(format!(
+                "{} has no bytecode entry for the baseline: {message}",
+                case.test_id
+            )),
+            Err(JitError::Codegen(err)) => Test262TierRun {
+                baseline: Test262BaselineState::Unreported,
+                outcome: Err(execution_error(format!(
+                    "tier1-baseline-jit codegen failure for {}: {err}",
+                    case.test_id
+                ))),
+            },
+        }
     }
 
     fn execute_module(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
@@ -1109,13 +1180,27 @@ impl Test262Executor for AeJsVmTest262Executor {
         tier: Test262Tier,
         case: &Test262Case,
     ) -> Result<JsCompletion, Test262ExecutionError> {
-        if tier != Test262Tier::Tier0Interpreter {
-            return Err(execution_error(format!(
-                "{} is unavailable: this adapter only executes the real ae-js-vm Tier 0 interpreter",
-                tier.report_label()
-            )));
+        self.execute_detailed(tier, case).outcome
+    }
+
+    fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+        match tier {
+            Test262Tier::Tier0Interpreter => Test262TierRun {
+                baseline: Test262BaselineState::Unreported,
+                outcome: self.execute_tier0(case),
+            },
+            Test262Tier::Tier1BaselineJit => Self::execute_tier1(case),
+            Test262Tier::Tier2FastOptimizingJit | Test262Tier::Tier3PeakOptimizingCompiler => {
+                Test262TierRun {
+                    baseline: Test262BaselineState::Unavailable,
+                    outcome: Err(execution_error(format!(
+                        "{} is unavailable: this adapter only executes the real ae-js-vm Tier 0 \
+                         interpreter and the ae-jit Tier 1 baseline",
+                        tier.report_label()
+                    ))),
+                }
+            }
         }
-        self.execute_tier0(case)
     }
 }
 
@@ -1180,6 +1265,28 @@ fn module_specifiers(script: &ae_js_syntax::Script) -> Vec<String> {
 fn execution_error(message: impl Into<String>) -> Test262ExecutionError {
     Test262ExecutionError {
         message: message.into(),
+    }
+}
+
+/// Reports a Tier 1 case the baseline declined to compile; the cell stays unavailable.
+fn tier1_deoptimized(message: impl Into<String>) -> Test262TierRun {
+    Test262TierRun {
+        baseline: Test262BaselineState::Deoptimized,
+        outcome: Err(execution_error(format!(
+            "tier1-baseline-jit deoptimized: {}",
+            message.into()
+        ))),
+    }
+}
+
+/// Reports a Tier 1 case the baseline could not attempt at all.
+fn tier1_unavailable(message: impl Into<String>) -> Test262TierRun {
+    Test262TierRun {
+        baseline: Test262BaselineState::Unavailable,
+        outcome: Err(execution_error(format!(
+            "tier1-baseline-jit unavailable: {}",
+            message.into()
+        ))),
     }
 }
 
@@ -1766,7 +1873,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::test262::{Test262Error, parse_test262_frontmatter};
+    use crate::test262::{
+        Test262Error, parse_test262_frontmatter, run_test262_parity_matrix,
+        test262_parity_matrix_json,
+    };
 
     static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1840,6 +1950,15 @@ mod tests {
         Ok(Test262Case {
             test_id: "synthetic/case.js".to_owned(),
             path: PathBuf::from("synthetic/case.js"),
+            source: source.to_owned(),
+            metadata: parse_test262_frontmatter(source)?,
+        })
+    }
+
+    fn case_with_id(test_id: &str, source: &str) -> Result<Test262Case, Test262Error> {
+        Ok(Test262Case {
+            test_id: test_id.to_owned(),
+            path: PathBuf::from(test_id),
             source: source.to_owned(),
             metadata: parse_test262_frontmatter(source)?,
         })
@@ -2091,17 +2210,140 @@ assert.sameValue(eval('1 + 2'), 3);
     }
 
     #[test]
-    fn unsupported_tiers_are_not_substituted_with_tier0() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn tier1_emits_a_real_baseline_leaf() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-emitted")?;
+        let executor = fixture.executor()?;
+        let test = case_with_id(
+            "language/tier1-emitted.js",
+            "/*---\ndescription: baseline leaf\n---*/\n1.5 + 1.25;\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
+        assert_eq!(run.baseline, Test262BaselineState::Emitted);
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        assert_eq!(
+            executor.execute(Test262Tier::Tier1BaselineJit, &test),
+            Ok(JsCompletion::Normal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_deopts_and_tiers_2_3_stay_unavailable() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new("tiers")?;
         let executor = fixture.executor()?;
-        let test = case("/*---\ndescription: tiers\n---*/\n1;\n")?;
+        let test = case("/*---\ndescription: tiers\n---*/\nassert.sameValue(1 + 2, 3);\n")?;
+        let deopt = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
+        assert_eq!(deopt.baseline, Test262BaselineState::Deoptimized);
+        assert!(matches!(
+            &deopt.outcome,
+            Err(error) if error.message.contains("tier1-baseline-jit deoptimized")
+        ));
+        assert!(
+            executor
+                .execute(Test262Tier::Tier1BaselineJit, &test)
+                .is_err()
+        );
         for tier in [
-            Test262Tier::Tier1BaselineJit,
             Test262Tier::Tier2FastOptimizingJit,
             Test262Tier::Tier3PeakOptimizingCompiler,
         ] {
+            let run = executor.execute_detailed(tier, &test);
+            assert_eq!(run.baseline, Test262BaselineState::Unavailable);
+            assert!(run.outcome.is_err());
             assert!(executor.execute(tier, &test).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_counts_only_emitted_cells_as_passes() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-counts")?;
+        let executor = fixture.executor()?;
+        let cases = vec![
+            case_with_id(
+                "language/emitted.js",
+                "/*---\ndescription: emitted\n---*/\n1.5 + 1.25;\n",
+            )?,
+            case_with_id(
+                "language/deopt.js",
+                "/*---\ndescription: deopt\n---*/\nassert.sameValue(1 + 2, 3);\n",
+            )?,
+        ];
+        let matrix = run_test262_parity_matrix(&cases, &executor);
+        let summary = matrix
+            .tier_summaries
+            .get(&Test262Tier::Tier1BaselineJit)
+            .ok_or("tier 1 summary is missing")?;
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.emitted, 1);
+        assert_eq!(summary.deoptimized, 1);
+        assert_eq!(summary.unavailable, 0);
+        assert_eq!(summary.passed, 1);
+        assert_eq!(summary.harness_errors, 1);
+
+        let deopt_row = matrix
+            .cases
+            .iter()
+            .find(|row| row.test_id == "language/deopt.js")
+            .ok_or("deopt row is missing")?;
+        let deopt_cell = deopt_row
+            .cells
+            .get(&Test262Tier::Tier1BaselineJit)
+            .ok_or("deopt tier 1 cell is missing")?;
+        assert!(!deopt_cell.expectation_passed);
+        assert_eq!(deopt_cell.baseline, Test262BaselineState::Deoptimized);
+
+        let json = test262_parity_matrix_json(&matrix);
+        assert!(json.contains("\"emitted\": 1"), "{json}");
+        assert!(json.contains("\"deoptimized\": 1"), "{json}");
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_does_not_pass_negative_metadata_when_a_leaf_emits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-negative")?;
+        let executor = fixture.executor()?;
+        let test = case_with_id(
+            "language/emitted-negative.js",
+            "/*---\ndescription: emitted but negative\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\n1.5 + 1.25;\n",
+        )?;
+        let matrix = run_test262_parity_matrix(std::slice::from_ref(&test), &executor);
+        let cell = matrix.cases[0]
+            .cells
+            .get(&Test262Tier::Tier1BaselineJit)
+            .ok_or("tier 1 cell is missing")?;
+        assert_eq!(cell.baseline, Test262BaselineState::Emitted);
+        assert_eq!(cell.outcome, Ok(JsCompletion::Normal));
+        assert!(!cell.expectation_passed);
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_reports_module_and_async_cases_as_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-unavailable")?;
+        let executor = fixture.executor()?;
+        for (name, source) in [
+            (
+                "module",
+                "/*---\ndescription: module\nflags: [module]\n---*/\nexport var x = 1;\n",
+            ),
+            (
+                "async",
+                "/*---\ndescription: async\nflags: [async]\n---*/\n$DONE();\n",
+            ),
+        ] {
+            let test = case_with_id(&format!("language/{name}.js"), source)?;
+            let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
+            assert_eq!(run.baseline, Test262BaselineState::Unavailable, "{name}");
+            assert!(
+                matches!(
+                    &run.outcome,
+                    Err(error) if error.message.contains("tier1-baseline-jit unavailable")
+                ),
+                "{name}"
+            );
         }
         Ok(())
     }

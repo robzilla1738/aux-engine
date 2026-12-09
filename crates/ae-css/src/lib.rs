@@ -5,6 +5,7 @@
 //! and CSS Color Level 4 & 5.
 
 pub mod color;
+pub mod color_mix;
 pub mod conditional;
 pub mod media;
 pub mod parser;
@@ -18,6 +19,10 @@ pub mod view_transition;
 pub use color::{
     ColorParseError, CssColor, HueInterpolationMethod, InterpolationColorSpace, Oklab, Oklch,
     PredefinedColorSpace, Rgba, parse_color, parse_color_from_values,
+};
+pub use color_mix::{
+    ColorMix, ColorMixError, MixPercentages, MixedColor, parse_color_mix, parse_color_mix_args,
+    parse_color_mix_from_values,
 };
 pub use selector::{
     AttributeCaseSensitivity, AttributeOperator, AttributeSelector, Combinator, ComplexSelector,

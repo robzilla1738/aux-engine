@@ -18,10 +18,9 @@
 //! `children`, `querySelectorAll`, `getElementsByTagName`, and
 //! `getElementsByClassName` return the matching static collection interface
 //! (`HTMLCollection` or `NodeList`) over the same kind of snapshot; live
-//! collections are a later lane. `attributes` is a snapshot of plain
-//! `{ name, value }` objects rather than a live `NamedNodeMap` of `Attr`
-//! wrappers (WHATWG DOM §4.9 is a later lane); `innerHTML`/`outerHTML` are host
-//! parse/serialize services. Selector queries
+//! collections are a later lane. `element.attributes` is the live
+//! `NamedNodeMap` of `Attr` wrappers from [`super::dom_attr`], and
+//! `innerHTML`/`outerHTML` are host parse/serialize services. Selector queries
 //! (`querySelector`, `querySelectorAll`, `getElementsBy*`, `matches`, `closest`) are host
 //! services: the VM checks the receiver and converts the selector, the host parses and
 //! matches. Event dispatch lives in [`super::dom_event`]; layout is
@@ -40,14 +39,15 @@
 //! `getAttributeNS`, `removeAttributeNS`, and `hasAttributeNS` carry arbitrary
 //! namespace URIs, and an element or attribute created from a qualified name
 //! reports its `prefix`, `localName`, and `namespaceURI`. `createAttribute` and
-//! `createAttributeNS` are deliberately not installed: an `Attr` is not a node
-//! in this host, so `ae_dom::Document::create_attribute_ns` validates and
-//! returns data to embedders instead of minting a wrapper.
+//! `createAttributeNS` mint `Attr` wrappers, and `Element.attributes` is the live
+//! `NamedNodeMap` of those wrappers; [`super::dom_attr`] owns both, including
+//! `getAttributeNode`/`setAttributeNode`/`removeAttributeNode`.
 //!
 //! Every wrapper prototype is also a Web IDL interface object's `prototype`
 //! (WHATWG Web IDL §3.7.1). `Node`, `Element`, `HTMLElement`, the element-specific
 //! HTML interfaces, `CharacterData`, `Document`, `DocumentType`, `DOMTokenList`,
-//! `DOMImplementation`, `NodeList`, and `HTMLCollection` are globals whose call
+//! `DOMImplementation`, `NodeList`, `HTMLCollection`, `Attr`, and `NamedNodeMap`
+//! are globals whose call
 //! and construct operations throw `TypeError: Illegal constructor`; only the host
 //! creates an instance. `DocumentFragment`, `Text`, and `Comment` have Web IDL
 //! constructors and create detached nodes in the realm document.
@@ -80,7 +80,7 @@ const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 const NODE_TYPE_FRAGMENT: u16 = 11;
 
 /// The HTML namespace, WHATWG Infra §6.
-const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+pub(crate) const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
 /// The SVG namespace, WHATWG Infra §6. `Document.title` has a special case for an
 /// SVG `svg` document element (WHATWG HTML, `Document.title`).
 const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
@@ -174,7 +174,7 @@ impl<'gc> Interp<'gc> {
         })
     }
 
-    fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
         let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
         text.parse::<u64>()
             .map_err(|_| host("DOM wrapper holds a corrupt handle"))
@@ -255,7 +255,10 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG Web IDL (nullable types): `null` and `undefined` convert to
     /// the null value. The empty string is a namespace whose URI is empty, which
     /// WHATWG DOM §1.4 treats as the null namespace.
-    fn dom_namespace_argument(&mut self, value: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+    pub(crate) fn dom_namespace_argument(
+        &mut self,
+        value: Val<'gc>,
+    ) -> Result<Option<String>, Fail<'gc>> {
         if self.is_null(value) || self.is_undefined(value) {
             return Ok(None);
         }
@@ -264,7 +267,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The receiver's handle, requiring the document node brand.
-    fn dom_document_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_document_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_DOCUMENT {
             return Err(self.type_error("Illegal invocation"));
@@ -372,7 +375,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The receiver's handle, requiring the element node brand.
-    fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
             return Err(self.type_error("Illegal invocation"));
@@ -868,9 +871,7 @@ impl<'gc> Interp<'gc> {
         let element = self.dom_element_handle(this)?;
         let namespace = self.dom_namespace_argument(namespace)?;
         let local_name = self.to_string(local_name)?;
-        self.dom_host_call(|host| {
-            host.remove_attribute_ns(element, namespace.as_deref(), &local_name)
-        })?;
+        self.dom_remove_attribute_ns_with_wrappers(element, namespace.as_deref(), &local_name)?;
         Ok(Val::undef())
     }
 
@@ -1045,49 +1046,15 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    /// `Element.attributes`, WHATWG DOM §4.6.
+    /// `Element.attributes`, WHATWG DOM §4.6 and §4.9.
     ///
-    /// This tier returns a fresh array snapshot of plain objects, not a live
-    /// `NamedNodeMap` of `Attr` nodes: `Attr` wrappers, `attributes.item(index)`,
-    /// and `setAttributeNode` are outside this lane. Each entry carries the
-    /// `name`, `value`, `localName`, `namespaceURI`, and `prefix` members of the
-    /// attribute it snapshots, so reflection tests can read the namespaced
-    /// identity. Every read reflects the tree at that moment, so `arr.length` and
-    /// the entries are a snapshot the way `childNodes` is (WHATWG DOM §4.4).
+    /// Returns the element's one `[SameObject]` `NamedNodeMap`. `length`, `item`,
+    /// and the named lookups read the host attribute list on every call, so the
+    /// map is live; the own numeric index properties are refreshed here so
+    /// `element.attributes[0]` observes the current list. The `Attr` objects in
+    /// it are the live wrappers from [`super::dom_attr`].
     pub(crate) fn dom_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
-        let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
-        let array = self.new_array()?;
-        for (index, attribute) in names.iter().enumerate() {
-            let value = self
-                .dom_host_call(|host| {
-                    host.get_attribute_ns(
-                        element,
-                        attribute.namespace.as_deref(),
-                        &attribute.local_name,
-                    )
-                })?
-                .unwrap_or_default();
-            let attr = self.new_object()?;
-            let name_value = self.new_string(&attribute.name)?;
-            let attr_value = self.new_string(&value)?;
-            let local_value = self.new_string(&attribute.local_name)?;
-            let namespace_value = match attribute.namespace.as_deref() {
-                Some(uri) => self.new_string(uri)?,
-                None => Val::null(),
-            };
-            let prefix_value = match attribute.prefix.as_deref() {
-                Some(prefix) => self.new_string(prefix)?,
-                None => Val::null(),
-            };
-            self.set_str(attr, "name", name_value, false)?;
-            self.set_str(attr, "value", attr_value, false)?;
-            self.set_str(attr, "localName", local_value, false)?;
-            self.set_str(attr, "namespaceURI", namespace_value, false)?;
-            self.set_str(attr, "prefix", prefix_value, false)?;
-            self.set_str(array, &index.to_string(), attr, false)?;
-        }
-        Ok(array)
+        self.dom_attributes_map(this)
     }
 
     /// `Element.hasAttribute(name)`, WHATWG DOM §4.6.
@@ -1104,7 +1071,9 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(present))
     }
 
-    /// `Element.removeAttribute(name)`, WHATWG DOM §4.6.
+    /// `Element.removeAttribute(name)`, WHATWG DOM §4.6. A missing attribute is
+    /// a no-op; an `Attr` wrapper that was handed out becomes detached at its
+    /// last value (§4.9).
     pub(crate) fn dom_remove_attribute(
         &mut self,
         this: Val<'gc>,
@@ -1112,7 +1081,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
         let name = self.to_string(name)?;
-        self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+        self.dom_remove_attribute_with_wrappers(element, &name)?;
         Ok(Val::undef())
     }
 
@@ -1161,12 +1130,12 @@ impl<'gc> Interp<'gc> {
                 true
             }
             Some(false) if present => {
-                self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+                self.dom_remove_attribute_with_wrappers(element, &name)?;
                 false
             }
             Some(false) => false,
             None if present => {
-                self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+                self.dom_remove_attribute_with_wrappers(element, &name)?;
                 false
             }
             None => {

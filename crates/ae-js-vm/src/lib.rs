@@ -218,8 +218,7 @@ impl std::error::Error for DomHostError {}
 ///
 /// Spec: WHATWG DOM §4.9 (`Attr.name`, `Attr.localName`, `Attr.prefix`,
 /// `Attr.namespaceURI`). [`DomHost::attribute_names_ns`] returns these so the VM
-/// can expose qualified names and `Attr`-shaped snapshots without an `Attr`
-/// wrapper.
+/// can expose qualified names and the `Attr` wrapper's identity parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributeName {
     /// Qualified name: `prefix:local` when the attribute has a prefix.
@@ -235,9 +234,9 @@ pub struct AttributeName {
 /// A validated namespaced attribute value that is not attached to an element.
 ///
 /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract. The
-/// VM does not install `createAttributeNS` (an `Attr` is not a node in this
-/// host), so [`DomHost::create_attribute_ns`] exposes the validated data to
-/// embedders instead.
+/// host has no attribute nodes, so [`DomHost::create_attribute_ns`] returns the
+/// validated name parts; the VM keeps them in a detached `Attr` wrapper until
+/// `setAttributeNode` attaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributeValue {
     /// Qualified name: `prefix:local` when the attribute has a prefix.
@@ -386,10 +385,10 @@ pub trait DomHost {
     ) -> Result<(), DomHostError>;
     /// Validates a namespaced attribute without attaching it.
     ///
-    /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract.
-    /// The VM does not install `createAttributeNS` because an `Attr` is not a
-    /// node in this host; this method gives embedders the same validation and
-    /// the reflected name parts.
+    /// Spec: WHATWG DOM §4.9 `createAttribute`/`createAttributeNS` and §1.4
+    /// validate and extract. The host has no attribute nodes, so the VM builds a
+    /// detached `Attr` wrapper from these validated name parts and only writes
+    /// the value when the wrapper is attached.
     fn create_attribute_ns(
         &mut self,
         namespace: Option<&str>,
@@ -7867,7 +7866,7 @@ mod dom_tests {
     }
 
     #[test]
-    fn dom_attributes_snapshot_and_attribute_methods() -> Result<(), VmError> {
+    fn dom_named_node_map_and_attribute_methods() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();
         dom.add_skeleton();
@@ -7879,26 +7878,36 @@ mod dom_tests {
              el.setAttribute('id', 'x');
              el.setAttribute('data-k', 'v');
              el.className = 'one two';
-             var snapshot = el.attributes;",
+             var attrs = el.attributes;",
         )?;
 
         for source in [
-            "Array.isArray(snapshot)",
-            "snapshot.length === 3",
-            "snapshot[0].name === 'id' && snapshot[0].value === 'x'",
-            "snapshot[1].name === 'data-k' && snapshot[1].value === 'v'",
-            "snapshot[2].name === 'class' && snapshot[2].value === 'one two'",
+            "attrs instanceof NamedNodeMap",
+            "el.attributes === attrs",
+            "attrs.length === 3",
+            "attrs[0] instanceof Attr",
+            "attrs[0].name === 'id' && attrs[0].value === 'x'",
+            "attrs[1].name === 'data-k' && attrs[1].value === 'v'",
+            "attrs[2].name === 'class' && attrs[2].value === 'one two'",
+            "attrs.item(0) === attrs[0]",
+            "attrs.getNamedItem('id') === attrs[0]",
+            // The qualified-name lookup follows the HTML lowercase rule.
+            "attrs.getNamedItem('ID') === attrs[0]",
+            "attrs.getNamedItem('missing') === null",
+            "Object.getPrototypeOf(attrs[0]) === Attr.prototype",
+            "'Attr' in window && 'NamedNodeMap' in window",
             "el.className === 'one two'",
             "el.getAttribute('class') === 'one two'",
             "document.createElement('p').className === ''",
             "el.hasAttribute('id') === true",
             "el.hasAttribute('nope') === false",
             "el.getAttributeNames().join(',') === 'id,data-k,class'",
-            // A snapshot is not live: later mutation does not appear in it.
-            "(el.setAttribute('extra', ''), snapshot.length === 3 && el.attributes.length === 4)",
+            // The map is live: a later setAttribute shows through the same object.
+            "(el.setAttribute('extra', ''), attrs.length === 4 && attrs[3].name === 'extra')",
             "el.removeAttribute('data-k') === undefined",
             "el.hasAttribute('data-k') === false",
             "el.getAttributeNames().join(',') === 'id,class,extra'",
+            "attrs.length === 3 && attrs[2].name === 'extra'",
             // Missing attributes are a no-op, not an error.
             "el.removeAttribute('missing') === undefined",
             // toggleAttribute (WHATWG DOM §4.6), absent force.
@@ -7923,6 +7932,219 @@ mod dom_tests {
             "(() => { try { el.toggleAttribute('bad name', false); return 'none'; } \
               catch (e) { return e.name; } })()",
             "InvalidCharacterError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_attr_nodes_are_live_and_detach_on_removal() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        // `createAttribute` lowercases, validates, and returns a detached Attr.
+        eval(
+            &mut realm,
+            "var el = document.createElement('p');
+             document.body.appendChild(el);
+             var made = document.createAttribute('DATA-X');
+             var madeAgain = document.createAttribute('DATA-X');",
+        )?;
+        for source in [
+            "made instanceof Attr",
+            "made.name === 'data-x'",
+            "made.localName === 'data-x'",
+            "made.prefix === null",
+            "made.namespaceURI === null",
+            "made.value === ''",
+            "made.ownerElement === null",
+            "made.specified === true",
+            // Every createAttribute call makes a distinct object.
+            "made !== madeAgain",
+            "(made.value = 'v', made.value === 'v')",
+            "made.ownerElement === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Attaching a detached attribute publishes it through the element.
+        eval(&mut realm, "var replaced = el.setAttributeNode(made);")?;
+        for source in [
+            "replaced === null",
+            "made.ownerElement === el",
+            "el.getAttribute('data-x') === 'v'",
+            "el.getAttributeNode('data-x') === made",
+            "el.attributes.getNamedItem('data-x') === made",
+            "el.attributes.item(0) === made",
+            // Writing through the wrapper writes through the element.
+            "(made.value = 'w', el.getAttribute('data-x') === 'w')",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // A replacement detaches the old Attr at its last value.
+        eval(
+            &mut realm,
+            "var replacement = document.createAttribute('data-x');
+             replacement.value = 'r';
+             var displaced = el.setAttributeNode(replacement);",
+        )?;
+        for source in [
+            "displaced === made",
+            "made.ownerElement === null",
+            "made.value === 'w'",
+            "made.name === 'data-x'",
+            "replacement.ownerElement === el",
+            "el.getAttribute('data-x') === 'r'",
+            "el.getAttributeNode('data-x') === replacement",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `removeAttributeNode` returns the node and detaches it.
+        eval(
+            &mut realm,
+            "var taken = el.removeAttributeNode(replacement);",
+        )?;
+        for source in [
+            "taken === replacement",
+            "replacement.ownerElement === null",
+            "replacement.value === 'r'",
+            "el.hasAttribute('data-x') === false",
+            "el.getAttributeNode('data-x') === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `removeAttribute` also detaches any wrapper that was handed out.
+        eval(
+            &mut realm,
+            "el.setAttribute('id', 'node');
+             var idAttr = el.getAttributeNode('id');
+             el.removeAttribute('id');",
+        )?;
+        for source in [
+            "idAttr.ownerElement === null",
+            "idAttr.value === 'node'",
+            "idAttr.name === 'id'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `NamedNodeMap.removeNamedItem` returns the node and detaches it.
+        eval(
+            &mut realm,
+            "el.setAttribute('data-k', 'v');
+             var mapRemoved = el.attributes.removeNamedItem('data-k');",
+        )?;
+        for source in [
+            "mapRemoved.name === 'data-k'",
+            "mapRemoved.value === 'v'",
+            "mapRemoved.ownerElement === null",
+            "el.hasAttribute('data-k') === false",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        assert_eval(
+            &mut realm,
+            "(() => { try { el.attributes.removeNamedItem('data-k'); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "NotFoundError",
+        )?;
+
+        // Namespaced attributes keep their identity parts and are live.
+        eval(
+            &mut realm,
+            "var nsAttr = document.createAttributeNS('urn:x', 'p:q');
+             var nsReplaced = el.setAttributeNodeNS(nsAttr);",
+        )?;
+        for source in [
+            "nsReplaced === null",
+            "nsAttr.name === 'p:q'",
+            "nsAttr.localName === 'q'",
+            "nsAttr.prefix === 'p'",
+            "nsAttr.namespaceURI === 'urn:x'",
+            "nsAttr.ownerElement === el",
+            "el.getAttributeNS('urn:x', 'q') === ''",
+            "el.attributes.getNamedItemNS('urn:x', 'q') === nsAttr",
+            "el.getAttributeNodeNS('urn:x', 'q') === nsAttr",
+            "(nsAttr.value = 'nv', el.getAttributeNS('urn:x', 'q') === 'nv')",
+            // A namespaced attribute is invisible to the unqualified lookup.
+            "el.attributes.getNamedItem('p:q') === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        eval(
+            &mut realm,
+            "var nsRemoved = el.attributes.removeNamedItemNS('urn:x', 'q');",
+        )?;
+        for source in [
+            "nsRemoved === nsAttr",
+            "nsAttr.ownerElement === null",
+            "nsAttr.value === 'nv'",
+            "el.hasAttributeNS('urn:x', 'q') === false",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // An attribute already owned by another element is InUseAttributeError.
+        eval(
+            &mut realm,
+            "el.setAttribute('id', 'shared');
+             var shared = el.getAttributeNode('id');
+             var other = document.createElement('div');",
+        )?;
+        for source in [
+            "shared.ownerElement === el",
+            "shared !== idAttr",
+            "shared.localName === 'id'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        assert_eval(
+            &mut realm,
+            "(() => { try { other.setAttributeNode(shared); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "InUseAttributeError",
+        )?;
+
+        // Outside the HTML namespace a qualified-name lookup is case-sensitive.
+        eval(
+            &mut realm,
+            "var xml = document.createElementNS(null, 'x');
+             xml.setAttributeNS(null, 'ID', '1');
+             var xmlAttr = xml.getAttributeNode('ID');",
+        )?;
+        for source in [
+            "xmlAttr !== null",
+            "xmlAttr.name === 'ID'",
+            "xmlAttr.value === '1'",
+            "xml.getAttributeNode('id') === null",
+            "xml.attributes.getNamedItem('id') === null",
+            "xml.attributes.getNamedItem('ID') === xmlAttr",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Wrong receivers and non-Attr arguments are TypeErrors.
+        assert_eval(
+            &mut realm,
+            "(() => { try { Element.prototype.setAttributeNode.call(document, shared); \
+              return 'none'; } catch (e) { return e.name; } })()",
+            "TypeError",
+        )?;
+        assert_eval(
+            &mut realm,
+            "(() => { try { el.setAttributeNode({}); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "TypeError",
+        )?;
+        assert_eval(
+            &mut realm,
+            "(() => { try { Attr.prototype.value.call(el); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "TypeError",
         )?;
         Ok(())
     }

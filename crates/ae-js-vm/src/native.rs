@@ -590,6 +590,52 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `Document.createAttribute(localName)`.
+pub(crate) const N_DOM_CREATE_ATTRIBUTE: u32 = 1033;
+/// `Document.createAttributeNS(namespace, qualifiedName)`.
+pub(crate) const N_DOM_CREATE_ATTRIBUTE_NS: u32 = 1034;
+/// `Element.getAttributeNode(qualifiedName)`.
+pub(crate) const N_DOM_GET_ATTRIBUTE_NODE: u32 = 1035;
+/// `Element.getAttributeNodeNS(namespace, localName)`.
+pub(crate) const N_DOM_GET_ATTRIBUTE_NODE_NS: u32 = 1036;
+/// `Element.setAttributeNode(attr)`.
+pub(crate) const N_DOM_SET_ATTRIBUTE_NODE: u32 = 1037;
+/// `Element.setAttributeNodeNS(attr)`.
+pub(crate) const N_DOM_SET_ATTRIBUTE_NODE_NS: u32 = 1038;
+/// `Element.removeAttributeNode(attr)`.
+pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NODE: u32 = 1039;
+/// `Attr.name`.
+pub(crate) const N_DOM_ATTR_NAME: u32 = 1040;
+/// `Attr.localName`.
+pub(crate) const N_DOM_ATTR_LOCAL_NAME: u32 = 1041;
+/// `Attr.prefix`.
+pub(crate) const N_DOM_ATTR_PREFIX: u32 = 1042;
+/// `Attr.namespaceURI`.
+pub(crate) const N_DOM_ATTR_NAMESPACE_URI: u32 = 1043;
+/// `Attr.value` getter.
+pub(crate) const N_DOM_ATTR_VALUE: u32 = 1044;
+/// `Attr.value` setter.
+pub(crate) const N_DOM_ATTR_VALUE_SET: u32 = 1045;
+/// `Attr.ownerElement`.
+pub(crate) const N_DOM_ATTR_OWNER_ELEMENT: u32 = 1046;
+/// `Attr.specified`.
+pub(crate) const N_DOM_ATTR_SPECIFIED: u32 = 1047;
+/// `NamedNodeMap.length`.
+pub(crate) const N_DOM_ATTR_MAP_LENGTH: u32 = 1048;
+/// `NamedNodeMap.item(index)`.
+pub(crate) const N_DOM_ATTR_MAP_ITEM: u32 = 1049;
+/// `NamedNodeMap.getNamedItem(qualifiedName)`.
+pub(crate) const N_DOM_ATTR_MAP_GET_NAMED_ITEM: u32 = 1050;
+/// `NamedNodeMap.getNamedItemNS(namespace, localName)`.
+pub(crate) const N_DOM_ATTR_MAP_GET_NAMED_ITEM_NS: u32 = 1051;
+/// `NamedNodeMap.setNamedItem(attr)`.
+pub(crate) const N_DOM_ATTR_MAP_SET_NAMED_ITEM: u32 = 1052;
+/// `NamedNodeMap.setNamedItemNS(attr)`.
+pub(crate) const N_DOM_ATTR_MAP_SET_NAMED_ITEM_NS: u32 = 1053;
+/// `NamedNodeMap.removeNamedItem(qualifiedName)`.
+pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM: u32 = 1054;
+/// `NamedNodeMap.removeNamedItemNS(namespace, localName)`.
+pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS: u32 = 1055;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -721,6 +767,10 @@ pub(crate) const DOM_CHARACTER_DATA_PROTO_ROOT: &str = "web.dom.characterData.pr
 pub(crate) const DOM_NODE_LIST_PROTO_ROOT: &str = "web.dom.nodeList.proto";
 /// Hidden root of `HTMLCollection.prototype` (WHATWG DOM §4.9).
 pub(crate) const DOM_HTML_COLLECTION_PROTO_ROOT: &str = "web.dom.htmlCollection.proto";
+/// Hidden root of `Attr.prototype` (WHATWG DOM §4.9).
+pub(crate) const DOM_ATTR_PROTO_ROOT: &str = "web.dom.attr.proto";
+/// Hidden root of `NamedNodeMap.prototype` (WHATWG DOM §4.9).
+pub(crate) const DOM_NAMED_NODE_MAP_PROTO_ROOT: &str = "web.dom.namedNodeMap.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 /// Hidden root of `Document.prototype`-shaped wrappers.
@@ -4658,6 +4708,33 @@ pub(crate) fn call<'gc>(
         N_DOM_GET_ATTRIBUTE_NS => vm.dom_get_attribute_ns(this, arg(0), arg(1)),
         N_DOM_REMOVE_ATTRIBUTE_NS => vm.dom_remove_attribute_ns(this, arg(0), arg(1)),
         N_DOM_HAS_ATTRIBUTE_NS => vm.dom_has_attribute_ns(this, arg(0), arg(1)),
+        N_DOM_CREATE_ATTRIBUTE => vm.dom_create_attribute(this, arg(0)),
+        N_DOM_CREATE_ATTRIBUTE_NS => vm.dom_create_attribute_ns(this, arg(0), arg(1)),
+        N_DOM_GET_ATTRIBUTE_NODE => vm.dom_get_attribute_node(this, arg(0)),
+        N_DOM_GET_ATTRIBUTE_NODE_NS => vm.dom_get_attribute_node_ns(this, arg(0), arg(1)),
+        N_DOM_SET_ATTRIBUTE_NODE => vm.dom_set_attribute_node(this, arg(0)),
+        N_DOM_SET_ATTRIBUTE_NODE_NS => vm.dom_set_attribute_node_ns(this, arg(0)),
+        N_DOM_REMOVE_ATTRIBUTE_NODE => vm.dom_remove_attribute_node(this, arg(0)),
+        N_DOM_ATTR_NAME => vm.dom_attr_name(this),
+        N_DOM_ATTR_LOCAL_NAME => vm.dom_attr_local_name(this),
+        N_DOM_ATTR_PREFIX => vm.dom_attr_prefix(this),
+        N_DOM_ATTR_NAMESPACE_URI => vm.dom_attr_namespace_uri(this),
+        N_DOM_ATTR_VALUE => vm.dom_attr_value(this),
+        N_DOM_ATTR_VALUE_SET => vm.dom_attr_set_value(this, arg(0)),
+        N_DOM_ATTR_OWNER_ELEMENT => vm.dom_attr_owner_element(this),
+        N_DOM_ATTR_SPECIFIED => vm.dom_attr_specified(this),
+        N_DOM_ATTR_MAP_LENGTH => vm.dom_attribute_map_length(this),
+        N_DOM_ATTR_MAP_ITEM => vm.dom_attribute_map_item(this, arg(0)),
+        N_DOM_ATTR_MAP_GET_NAMED_ITEM => vm.dom_attribute_map_get_named_item(this, arg(0)),
+        N_DOM_ATTR_MAP_GET_NAMED_ITEM_NS => {
+            vm.dom_attribute_map_get_named_item_ns(this, arg(0), arg(1))
+        }
+        N_DOM_ATTR_MAP_SET_NAMED_ITEM => vm.dom_attribute_map_set_named_item(this, arg(0)),
+        N_DOM_ATTR_MAP_SET_NAMED_ITEM_NS => vm.dom_attribute_map_set_named_item(this, arg(0)),
+        N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM => vm.dom_attribute_map_remove_named_item(this, arg(0)),
+        N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS => {
+            vm.dom_attribute_map_remove_named_item_ns(this, arg(0), arg(1))
+        }
         N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
         N_DOM_ID => vm.dom_id(this),
         N_DOM_ID_SET => vm.dom_set_id(this, arg(0)),
@@ -11562,6 +11639,8 @@ pub(crate) struct InstalledDom {
     pub implementation: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
+    pub attr_proto: Root<JsCell>,
+    pub named_node_map_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
@@ -11960,6 +12039,32 @@ pub(crate) fn install_dom(
                 id: N_DOM_TOGGLE_ATTRIBUTE,
                 length: 1,
             },
+            // WHATWG DOM §4.9 attribute nodes.
+            Method {
+                name: "getAttributeNode",
+                id: N_DOM_GET_ATTRIBUTE_NODE,
+                length: 1,
+            },
+            Method {
+                name: "getAttributeNodeNS",
+                id: N_DOM_GET_ATTRIBUTE_NODE_NS,
+                length: 2,
+            },
+            Method {
+                name: "setAttributeNode",
+                id: N_DOM_SET_ATTRIBUTE_NODE,
+                length: 1,
+            },
+            Method {
+                name: "setAttributeNodeNS",
+                id: N_DOM_SET_ATTRIBUTE_NODE_NS,
+                length: 1,
+            },
+            Method {
+                name: "removeAttributeNode",
+                id: N_DOM_REMOVE_ATTRIBUTE_NODE,
+                length: 1,
+            },
             // WHATWG DOM §4.6.
             Method {
                 name: "hasAttributes",
@@ -12101,6 +12206,17 @@ pub(crate) fn install_dom(
                 name: "createDocumentType",
                 id: N_DOM_CREATE_DOCUMENT_TYPE,
                 length: 3,
+            },
+            // WHATWG DOM §4.9 attribute nodes.
+            Method {
+                name: "createAttribute",
+                id: N_DOM_CREATE_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "createAttributeNS",
+                id: N_DOM_CREATE_ATTRIBUTE_NS,
+                length: 2,
             },
             Method {
                 name: "getElementById",
@@ -12616,6 +12732,112 @@ pub(crate) fn install_dom(
         None,
     )?;
 
+    // `Attr` (WHATWG DOM §4.9). The bridge has no attribute *nodes*, so the
+    // wrapper participates in `Attr.prototype` only: every §4.9 member is an
+    // accessor here rather than through `Node.prototype`, and only the host
+    // (through `createAttribute`/`getAttributeNode`) mints an instance.
+    let attr_proto = ordinary(scope)?;
+    set_proto(scope, attr_proto, object_proto)?;
+    let attr_value_get = make_fn(
+        scope,
+        "get value",
+        0,
+        N_DOM_ATTR_VALUE,
+        function_proto,
+        false,
+    )?;
+    let attr_value_set = make_fn(
+        scope,
+        "set value",
+        1,
+        N_DOM_ATTR_VALUE_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        attr_proto,
+        "value",
+        Some(attr_value_get),
+        Some(attr_value_set),
+    )?;
+    for (key, id) in [
+        ("name", N_DOM_ATTR_NAME),
+        ("localName", N_DOM_ATTR_LOCAL_NAME),
+        ("prefix", N_DOM_ATTR_PREFIX),
+        ("namespaceURI", N_DOM_ATTR_NAMESPACE_URI),
+        ("ownerElement", N_DOM_ATTR_OWNER_ELEMENT),
+        ("specified", N_DOM_ATTR_SPECIFIED),
+    ] {
+        def_accessor(scope, attr_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, attr_proto, string_proto, "Attr")?;
+    let attr_ctor = def_interface(scope, "Attr", attr_proto, function_proto, None)?;
+
+    // `NamedNodeMap` (WHATWG DOM §4.9). `length`, `item`, and the named getters
+    // read the host on every call; `setNamedItem`/`removeNamedItem` mutate it.
+    let named_node_map_proto = ordinary(scope)?;
+    set_proto(scope, named_node_map_proto, object_proto)?;
+    install(
+        scope,
+        named_node_map_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "item",
+                id: N_DOM_ATTR_MAP_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "getNamedItem",
+                id: N_DOM_ATTR_MAP_GET_NAMED_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "getNamedItemNS",
+                id: N_DOM_ATTR_MAP_GET_NAMED_ITEM_NS,
+                length: 2,
+            },
+            Method {
+                name: "setNamedItem",
+                id: N_DOM_ATTR_MAP_SET_NAMED_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "setNamedItemNS",
+                id: N_DOM_ATTR_MAP_SET_NAMED_ITEM_NS,
+                length: 1,
+            },
+            Method {
+                name: "removeNamedItem",
+                id: N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "removeNamedItemNS",
+                id: N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS,
+                length: 2,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        named_node_map_proto,
+        "length",
+        N_DOM_ATTR_MAP_LENGTH,
+        function_proto,
+    )?;
+    def_brand(scope, named_node_map_proto, string_proto, "NamedNodeMap")?;
+    let named_node_map_ctor = def_interface(
+        scope,
+        "NamedNodeMap",
+        named_node_map_proto,
+        function_proto,
+        None,
+    )?;
+
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
     let event_proto = ordinary(scope)?;
@@ -12834,6 +13056,8 @@ pub(crate) fn install_dom(
         ("DOMImplementation", implementation_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
+        ("Attr", attr_ctor),
+        ("NamedNodeMap", named_node_map_ctor),
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
@@ -12858,6 +13082,8 @@ pub(crate) fn install_dom(
         implementation: scope.root(implementation)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
+        attr_proto: scope.root(attr_proto)?,
+        named_node_map_proto: scope.root(named_node_map_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         listeners: scope.root(listeners)?,

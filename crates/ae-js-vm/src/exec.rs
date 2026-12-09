@@ -378,6 +378,15 @@ impl Realm {
             )
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(native::DOM_ATTR_PROTO_ROOT, &installed.attr_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_NAMED_NODE_MAP_PROTO_ROOT,
+                &installed.named_node_map_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)
             .map_err(host_gc)?;
         self.heap
@@ -1661,6 +1670,7 @@ pub(crate) struct Interp<'gc> {
 }
 
 mod dom;
+mod dom_attr;
 mod dom_event;
 mod exec_eval;
 mod exec_run;

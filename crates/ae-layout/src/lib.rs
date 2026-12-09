@@ -7,8 +7,10 @@
 //! §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7,
 //! §17.5.2, §17.6.1; CSS Display 3 §2.7; CSS Flexbox 1 §9; CSS Grid 1 §8–§9;
 //! CSS Multicol 1 §2–§4; CSS Containment 3 §2 and §4; CSS Text 3 §4–§5;
-//! CSS Text 4 `white-space` and `text-wrap`; `MathML` Core §2.2 and §3.
+//! CSS Text 4 `white-space` and `text-wrap`; `MathML` Core §2.2 and §3;
+//! CSS Anchor Positioning 1 §2.1–§2.4, §3.1, §3.2, and §5.1.
 
+mod anchor;
 mod block;
 mod constraint;
 mod error;
@@ -25,9 +27,14 @@ mod token;
 mod tree;
 mod used;
 
+pub use anchor::{
+    AnchorBox, AnchorInsets, AnchorSet, AnchorSide, AnchorSize, BoxSize, Directions, InsetProperty,
+    PhysicalAxis, PositionArea, anchor_inset, anchor_size, place_against_named_anchor,
+    place_in_position_area, place_with_insets,
+};
 pub use constraint::ConstraintSpace;
 pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
-pub use fragment::{Fragment, FragmentKind, FragmentTree, PositionedGlyph};
+pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
 pub use token::BreakToken;
 pub use tree::{ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break};

@@ -11486,3 +11486,432 @@ fn a_vertical_box_inside_a_horizontal_parent_sizes_from_its_content() -> Result<
     )?;
     Ok(())
 }
+/// Mono text style with an explicit size, for deterministic baselines.
+fn mono_text(size: &str) -> ComputedStyle {
+    styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", size),
+    ])
+}
+
+#[test]
+fn flex_align_items_baseline_aligns_first_baselines() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.3. Items on one line share a first-baseline
+    // group: the tallest ascent sets the baseline and each item is shifted so
+    // its own first baseline sits on it.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "baseline"),
+        ("width", "200px"),
+    ]);
+    let small = mono_text("10px");
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 20.0)?;
+    let small_box = &root_fragment.children[0];
+    let large_box = &root_fragment.children[1];
+    near("small y", small_box.rect.y, 8.0)?;
+    near("small height", small_box.rect.height, 10.0)?;
+    near("large y", large_box.rect.y, 0.0)?;
+    near("large height", large_box.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_baseline_item_without_a_line_synthesizes_from_its_border_edge() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.1. A flex item with no line box synthesizes
+    // its baseline from the line-under (bottom) border edge, so the group's
+    // extent reaches past the tallest item by the largest descent.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "baseline"),
+        ("width", "200px"),
+    ]);
+    let small = mono_text("10px");
+    let boxed = styles(&[
+        ("display", "block"),
+        ("flex-basis", "10px"),
+        ("height", "30px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&boxed, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    // 30px ascent from the box, plus the 2px descent of the text item.
+    near("root height", root_fragment.rect.height, 32.0)?;
+    near("box y", root_fragment.children[1].rect.y, 0.0)?;
+    near("text y", root_fragment.children[0].rect.y, 22.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_items_last_baseline_uses_the_last_line_box() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §4.2 and §9.3. `last baseline` aligns the last
+    // line box of each item and places the group at the cross-end edge.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "last baseline"),
+        ("width", "200px"),
+    ]);
+    let wrapped = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+        ("flex-basis", "20px"),
+        ("flex-shrink", "0"),
+    ]);
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&wrapped, vec![Node::Text("AA AA")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    // The wrapped item is 20px tall with last baseline 18; the large item has
+    // last baseline 16 and a 4px descent, so the group spans 22px.
+    near("root height", root_fragment.rect.height, 22.0)?;
+    near("wrapped y", root_fragment.children[0].rect.y, 0.0)?;
+    near("large y", root_fragment.children[1].rect.y, 2.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_self_baseline_overrides_align_items() -> Result<(), String> {
+    // Spec: CSS Flexbox 1 §8.3. `align-self: baseline` replaces the container's
+    // `align-items` for that item.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "center"),
+        ("width", "200px"),
+        ("height", "40px"),
+    ]);
+    let small = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+        ("align-self", "baseline"),
+    ]);
+    let large = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "20px"),
+        ("align-self", "baseline"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 40.0)?;
+    // Centering alone would put the small item at 15; baseline alignment puts
+    // its baseline on the large item's 16px baseline instead.
+    near("small y", root_fragment.children[0].rect.y, 8.0)?;
+    near("large y", root_fragment.children[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_baseline_in_a_column_container_falls_back_to_start() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.2. A column flex container aligns along the
+    // inline axis, where the engine has no shared baseline group, so baseline
+    // position falls back to start.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("align-items", "baseline"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let narrow = styles(&[("display", "block"), ("width", "10px"), ("height", "10px")]);
+    let wide = styles(&[("display", "block"), ("width", "30px"), ("height", "20px")]);
+    let laid = lay_elements(&root_style, &[&narrow, &wide])?;
+    near("narrow x", laid.fragment_tree.root.children[0].rect.x, 0.0)?;
+    near("wide x", laid.fragment_tree.root.children[1].rect.x, 0.0)?;
+    near("wide y", laid.fragment_tree.root.children[1].rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_baseline_offsets_include_cross_margins() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §3. The alignment subject is the margin box, so
+    // a cross-axis margin shifts the border box while the baseline stays shared.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "baseline"),
+        ("width", "200px"),
+    ]);
+    let small = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+        ("margin-top", "5px"),
+    ]);
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 20.0)?;
+    near("small y", root_fragment.children[0].rect.y, 8.0)?;
+    near("large y", root_fragment.children[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_align_items_baseline_aligns_row_baselines() -> Result<(), String> {
+    // Spec: CSS Grid 1 §10.4 and CSS Box Alignment 3 §9.2. Grid items in the
+    // same row share a first-baseline group along the block axis.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("align-items", "baseline"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+        ("grid-template-rows", "auto"),
+    ]);
+    let small = mono_text("10px");
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 20.0)?;
+    near("small y", root_fragment.children[0].rect.y, 8.0)?;
+    near("large y", root_fragment.children[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_baseline_offsets_grow_the_row() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.3 and CSS Grid 1 §11.5. The row grows by the
+    // baseline shim so every baseline-aligned item keeps its shared baseline.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("align-items", "baseline"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+        ("grid-template-rows", "auto"),
+    ]);
+    let padded = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+        ("padding-top", "30px"),
+    ]);
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&padded, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    // 38px ascent plus the large item's 4px descent.
+    near("root height", root_fragment.rect.height, 42.0)?;
+    near("padded y", root_fragment.children[0].rect.y, 0.0)?;
+    near("large y", root_fragment.children[1].rect.y, 22.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_align_items_last_baseline_uses_the_last_line_box() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.3. A last-baseline group sits at the row's
+    // block-end edge; the wrapped item's last line box sets the baseline.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("align-items", "last baseline"),
+        ("width", "200px"),
+        ("grid-template-columns", "20px 180px"),
+        ("grid-template-rows", "auto"),
+    ]);
+    let wrapped = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+    ]);
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&wrapped, vec![Node::Text("AA AA")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 22.0)?;
+    near("wrapped y", root_fragment.children[0].rect.y, 0.0)?;
+    near("large y", root_fragment.children[1].rect.y, 2.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_baseline_groups_are_per_row() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.2. The alignment context is the row, so
+    // baseline offsets in one row do not affect the next.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("align-items", "baseline"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+        ("grid-template-rows", "auto auto"),
+    ]);
+    let small = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+        ("margin-top", "4px"),
+    ]);
+    let medium = mono_text("20px");
+    let huge = mono_text("40px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&medium, vec![Node::Text("B")])),
+            Node::Element(element(&small, vec![Node::Text("C")])),
+            Node::Element(element(&huge, vec![Node::Text("D")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 60.0)?;
+    let kids = &root_fragment.children;
+    near("a y", kids[0].rect.y, 8.0)?;
+    near("b y", kids[1].rect.y, 0.0)?;
+    // The second row starts at 20px and its group baseline is 32px from the
+    // row's top, so the small item moves down 24px and the 40px item stays.
+    near("c y", kids[2].rect.y, 44.0)?;
+    near("d y", kids[3].rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_wrap_reverse_baseline_aligns_physical_baselines() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.3. A reversed cross axis only flips the
+    // group's fallback edge; the shared baseline itself stays a physical line.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap-reverse"),
+        ("align-items", "baseline"),
+        ("align-content", "flex-start"),
+        ("width", "100px"),
+    ]);
+    let small = mono_text("10px");
+    let large = mono_text("20px");
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 20.0)?;
+    near("small y", root_fragment.children[0].rect.y, 8.0)?;
+    near("large y", root_fragment.children[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_justify_items_baseline_is_unsupported() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.2. Inline-axis baseline groups are a
+    // separate algorithm; the block axis is the only one implemented here.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("grid-template-columns", "100px 100px"),
+        ("justify-items", "baseline"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
+    let built = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0));
+    expect_unsupported(built.map(|_| ()), "justify-items", "baseline")
+}
+
+#[test]
+fn flex_baseline_groups_are_per_line() -> Result<(), String> {
+    // Spec: CSS Box Alignment 3 §9.2. Each flex line is its own alignment
+    // context, so a short second line does not inherit the first line's
+    // baseline offset.
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap"),
+        ("align-items", "baseline"),
+        ("width", "100px"),
+    ]);
+    let small = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "10px"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+    ]);
+    let large = styles(&[
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "20px"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&small, vec![Node::Text("A")])),
+            Node::Element(element(&large, vec![Node::Text("B")])),
+            Node::Element(element(&small, vec![Node::Text("C")])),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &laid.fragment_tree.root;
+    near("root height", root_fragment.rect.height, 30.0)?;
+    let kids = &root_fragment.children;
+    near("a y", kids[0].rect.y, 8.0)?;
+    near("b y", kids[1].rect.y, 0.0)?;
+    near("c y", kids[2].rect.y, 20.0)?;
+    Ok(())
+}

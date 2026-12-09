@@ -4,8 +4,11 @@
 //! `order` sorts items before line packing, `flex-wrap: wrap-reverse` flips the
 //! cross-start edge, and `align-content` distributes free space across lines.
 //! The automatic minimum size is the content minimum and `flex-basis` accepts
-//! the intrinsic keywords. Items are monolithic.
+//! the intrinsic keywords. Items are monolithic. Cross-axis `align-self:
+//! baseline` (first or last) aligns text baselines within each line and grows
+//! the line for the baseline offsets (CSS Box Alignment 3 §9).
 
+use ae_css::{ComponentValue, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 use ae_text::{BaseDirection, FontSet};
 
@@ -37,7 +40,8 @@ pub(crate) fn layout(
         items: &items,
         lines: &lines,
         flexed: &flexed,
-        line_cross: &line_cross,
+        line_cross: &line_cross.sizes,
+        line_baselines: &line_cross.baselines,
     };
     let mut fragments = Vec::new();
     let mut containers = Vec::new();
@@ -50,7 +54,7 @@ pub(crate) fn layout(
             containers: &mut containers,
         },
     )?;
-    let block_size = block_size(&ctx, &items, &lines, &flexed, &line_cross);
+    let block_size = block_size(&ctx, &items, &lines, &flexed, &line_cross.sizes);
     state.children = fragments;
     state.containers = containers;
     state.cursor += block_size;
@@ -108,7 +112,7 @@ impl<'a> FlexCtx<'a> {
             inherited: env.ctx.inherited.child(style),
             direction,
             wrap,
-            align: item_align(element.style, "align-items")?,
+            align: item_align(element.style, "align-items")?.in_direction(direction.row),
             justify: justify_content(element.style)?,
             align_content: content_align(element.style)?,
             main_axis: Axis {
@@ -165,6 +169,27 @@ enum Align {
     End,
     Center,
     Stretch,
+    FirstBaseline,
+    LastBaseline,
+}
+
+impl Align {
+    /// Resolves a cross-axis keyword for a flex direction.
+    ///
+    /// Spec: CSS Box Alignment 3 §9.2. Baseline groups only exist along an
+    /// axis parallel to the inline axis. A column flex container's cross axis
+    /// is the inline axis, where the engine has no baseline sets to share, so
+    /// baseline alignment falls back to `start`.
+    fn in_direction(self, row: bool) -> Self {
+        match self {
+            Self::FirstBaseline | Self::LastBaseline if !row => Self::Start,
+            other => other,
+        }
+    }
+
+    fn is_baseline(self) -> bool {
+        matches!(self, Self::FirstBaseline | Self::LastBaseline)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,7 +332,44 @@ fn flex_wrap(style: &ComputedStyle) -> Result<WrapMode, LayoutError> {
 }
 
 fn item_align(style: &ComputedStyle, name: &str) -> Result<Align, LayoutError> {
-    align_keyword(name, &used::keyword_of(style, name, "normal")?)
+    let keyword = align_value(style, name)?;
+    align_keyword(name, &keyword)
+}
+
+/// Reads an alignment property, joining multi-keyword baseline values.
+///
+/// Spec: CSS Box Alignment 3 §4.2. `first baseline` and `last baseline` are
+/// `<baseline-position>` values made of two identifiers, so a computed style
+/// carries them as raw tokens rather than a single keyword.
+pub(crate) fn align_value(style: &ComputedStyle, name: &str) -> Result<String, LayoutError> {
+    match style.get(name) {
+        None => Ok("normal".to_owned()),
+        Some(PropertyValue::Keyword(keyword)) => Ok(keyword.clone()),
+        Some(PropertyValue::Tokens(tokens)) => {
+            let mut value = String::new();
+            for token in tokens {
+                match token {
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                        if !value.is_empty() {
+                            value.push(' ');
+                        }
+                        value.push_str(&ident.to_ascii_lowercase());
+                    }
+                    other => {
+                        return Err(LayoutError::unsupported(
+                            name,
+                            &ae_css::parser::serialize_component_values(std::slice::from_ref(
+                                other,
+                            )),
+                        ));
+                    }
+                }
+            }
+            Ok(value)
+        }
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
 }
 
 fn align_keyword(name: &str, keyword: &str) -> Result<Align, LayoutError> {
@@ -316,6 +378,9 @@ fn align_keyword(name: &str, keyword: &str) -> Result<Align, LayoutError> {
         "flex-start" | "start" | "self-start" => Align::Start,
         "flex-end" | "end" | "self-end" => Align::End,
         "center" => Align::Center,
+        // Spec: CSS Box Alignment 3 §4.2. `baseline` computes to `first baseline`.
+        "baseline" | "first baseline" => Align::FirstBaseline,
+        "last baseline" => Align::LastBaseline,
         other => return Err(LayoutError::unsupported(name, other)),
     })
 }
@@ -328,7 +393,7 @@ fn self_align(style: &ComputedStyle, container: Align) -> Result<Align, LayoutEr
     if style.get("align-self").is_none() {
         return Ok(container);
     }
-    let keyword = used::keyword_of(style, "align-self", "auto")?;
+    let keyword = align_value(style, "align-self")?;
     if keyword == "auto" {
         return Ok(container);
     }
@@ -450,7 +515,7 @@ fn flex_item<'a>(
         index,
         order: used::integer_of(element.style, "order", 0)?,
         element,
-        align: self_align(element.style, ctx.align)?,
+        align: self_align(element.style, ctx.align)?.in_direction(ctx.direction.row),
         grow: used::number_of(element.style, "flex-grow", 0.0)?,
         shrink: used::number_of(element.style, "flex-shrink", 1.0)?,
         base,
@@ -893,31 +958,104 @@ fn resolve_flexible(
     target
 }
 
+/// Cross-axis size of every flex line, with each line's baseline groups.
+struct LineCross {
+    sizes: Vec<f64>,
+    baselines: Vec<LineBaselines>,
+}
+
+/// Extents of one baseline-sharing group.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BaselineGroup {
+    /// Largest distance from an item's cross-start margin edge to its baseline.
+    pub(crate) start: f64,
+    /// Largest distance from the baseline to the item's cross-end margin edge.
+    pub(crate) end: f64,
+}
+
+impl BaselineGroup {
+    pub(crate) fn add(&mut self, start: f64, end: f64) {
+        self.start = self.start.max(start);
+        self.end = self.end.max(end);
+    }
+
+    /// Distance the group occupies along the cross axis.
+    pub(crate) fn span(self) -> f64 {
+        self.start + self.end
+    }
+}
+
+/// Baseline groups of one flex line, in line-local cross-axis coordinates.
+#[derive(Clone, Copy, Default)]
+struct LineBaselines {
+    /// The line's first-baseline group, when some item participates in one.
+    first: Option<BaselineGroup>,
+    /// The line's last-baseline group, when some item participates in one.
+    last: Option<BaselineGroup>,
+}
+
 /// Sizes each flex line's cross axis.
 ///
 /// Spec: CSS Flexbox Level 1 §9.4. A single-line container with a definite
 /// cross size gives its only line the container's inner cross size. A
 /// multi-line container sizes lines from their items, then `align-content:
-/// stretch` grows them to fill the container.
+/// stretch` grows them to fill the container. Baseline-aligned items
+/// contribute the extent of their baseline-sharing group instead of their own
+/// outer size (CSS Box Alignment 3 §9.3).
 fn line_cross_sizes(
     items: &[FlexItem<'_>],
     lines: &[Vec<usize>],
     flexed: &[Vec<f64>],
     ctx: &FlexCtx<'_>,
-) -> Result<Vec<f64>, LayoutError> {
-    if lines.len() == 1
-        && !ctx.wrap.wrap
-        && let Some(limit) = ctx.cross_limit
+) -> Result<LineCross, LayoutError> {
+    let single_definite = lines.len() == 1 && !ctx.wrap.wrap;
+    let limit = single_definite.then_some(ctx.cross_limit).flatten();
+    if let Some(limit) = limit
+        && !items.iter().any(|item| item.align.is_baseline())
     {
-        return Ok(vec![limit]);
+        return Ok(LineCross {
+            sizes: vec![limit],
+            baselines: vec![LineBaselines::default()],
+        });
     }
     let mut sizes = Vec::with_capacity(lines.len());
+    let mut baselines = Vec::with_capacity(lines.len());
     for (line, contents) in lines.iter().zip(flexed) {
         let mut cross = 0.0_f64;
+        let mut line_baselines = LineBaselines::default();
         for (offset, index) in line.iter().enumerate() {
-            cross = cross.max(item_outer_cross(&items[*index], contents[offset], ctx)?);
+            let item = &items[*index];
+            let outer = item_outer_cross(item, contents[offset], ctx)?;
+            cross = cross.max(outer);
+            if !item.align.is_baseline() {
+                continue;
+            }
+            let Some(span) = item_baseline_span(item, contents[offset], ctx)? else {
+                continue;
+            };
+            let group = if item.align == Align::LastBaseline {
+                line_baselines.last.get_or_insert(BaselineGroup::default())
+            } else {
+                line_baselines.first.get_or_insert(BaselineGroup::default())
+            };
+            let start = if item.align == Align::LastBaseline {
+                span.last
+            } else {
+                span.first
+            };
+            group.add(start, span.outer - start);
+        }
+        if let Some(group) = line_baselines.first {
+            cross = cross.max(group.span());
+        }
+        if let Some(group) = line_baselines.last {
+            cross = cross.max(group.span());
         }
         sizes.push(cross);
+        baselines.push(line_baselines);
+    }
+    if let Some(limit) = limit {
+        sizes[0] = limit;
     }
     if ctx.wrap.wrap
         && ctx.align_content == ContentAlign::Stretch
@@ -925,7 +1063,72 @@ fn line_cross_sizes(
     {
         stretch_lines(&mut sizes, limit, ctx.cross_gap);
     }
-    Ok(sizes)
+    Ok(LineCross { sizes, baselines })
+}
+
+/// One item's first and last baseline offsets plus outer cross size.
+struct BaselineSpan {
+    /// Distance from the item's cross-start margin edge to its first baseline.
+    first: f64,
+    /// Distance from the item's cross-start margin edge to its last baseline.
+    last: f64,
+    /// Margin-box cross size.
+    outer: f64,
+}
+
+/// Measures a flex item's baselines along the cross axis.
+///
+/// Spec: CSS Box Alignment 3 §9.1. The first/last baseline set of a block
+/// container is taken from its first/last line box; a flex item with no line
+/// box synthesizes its baseline from the line-under (block-end) border edge.
+fn item_baseline_span(
+    item: &FlexItem<'_>,
+    main_content: f64,
+    ctx: &FlexCtx<'_>,
+) -> Result<Option<BaselineSpan>, LayoutError> {
+    if !ctx.direction.row {
+        return Ok(None);
+    }
+    let laid = layout_item(item, ctx, Some(main_content), item.cross_content)?;
+    let border_cross = laid.fragment.rect.height;
+    let top = laid.fragment.rect.y;
+    let (first, last) = first_last_baseline(&laid.fragment)
+        .map_or((border_cross, border_cross), |(first, last)| {
+            (first - top, last - top)
+        });
+    let margin_start = item.margin_cross_start.fixed;
+    let outer = border_cross + margin_start + item.margin_cross_end.fixed;
+    let (first, last) = if ctx.cross_axis.positive {
+        (first, last)
+    } else {
+        (border_cross - first, border_cross - last)
+    };
+    Ok(Some(BaselineSpan {
+        first: margin_start + first,
+        last: margin_start + last,
+        outer,
+    }))
+}
+
+/// First and last alphabetic baselines of a laid-out fragment.
+///
+/// Spec: CSS Box Alignment 3 §9.1. The values are in the fragment's own
+/// coordinate space, so a gap to `fragment.rect.y` gives the distance from the
+/// border-box top. Shared by flex and grid baseline alignment.
+pub(crate) fn first_last_baseline(fragment: &Fragment) -> Option<(f64, f64)> {
+    fn walk(fragment: &Fragment, first: &mut Option<f64>, last: &mut Option<f64>) {
+        for glyph in &fragment.glyphs {
+            first.get_or_insert(glyph.y);
+            *last = Some(glyph.y);
+        }
+        for child in &fragment.children {
+            walk(child, first, last);
+        }
+    }
+    let mut first = None;
+    let mut last = None;
+    walk(fragment, &mut first, &mut last);
+    first.map(|first| (first, last.unwrap_or(first)))
 }
 
 fn item_outer_cross(
@@ -1014,6 +1217,7 @@ struct Packed<'a> {
     lines: &'a [Vec<usize>],
     flexed: &'a [Vec<f64>],
     line_cross: &'a [f64],
+    line_baselines: &'a [LineBaselines],
 }
 
 struct FlexOut<'a> {
@@ -1107,8 +1311,13 @@ fn place_line(
         let margin_main_end = item.margin_main_end.with_auto_share(auto_share);
         let border_main = content_main + item.border_padding_main;
         let outer = border_main + margin_main_start + margin_main_end;
-        let (logical_border_cross, border_cross) =
-            cross_geometry(item, content_main, line_cross, ctx)?;
+        let (logical_border_cross, border_cross) = cross_geometry(
+            item,
+            content_main,
+            line_cross,
+            ctx,
+            &packed.line_baselines[slot],
+        )?;
         let logical_border_main = main_cursor + margin_main_start;
         let main_at = ctx
             .main_axis
@@ -1151,6 +1360,7 @@ fn cross_geometry(
     main_content: f64,
     line_cross: f64,
     ctx: &FlexCtx<'_>,
+    baselines: &LineBaselines,
 ) -> Result<(f64, f64), LayoutError> {
     let margin_box = margin_box_cross(item, main_content, line_cross, ctx)?;
     let fixed_cross = item.margin_cross_start.fixed + item.margin_cross_end.fixed;
@@ -1166,8 +1376,43 @@ fn cross_geometry(
         Align::Start | Align::Stretch => 0.0,
         Align::End => cross_free,
         Align::Center => cross_free / 2.0,
+        Align::FirstBaseline | Align::LastBaseline => {
+            baseline_offset(item, main_content, line_cross, ctx, baselines)?
+        }
     };
     Ok((cross_offset + margin_cross_start, border_cross))
+}
+
+/// Places one item so its baseline matches its baseline-sharing group's.
+///
+/// Spec: CSS Box Alignment 3 §9.3. First-baseline groups sit at the line's
+/// cross-start edge; last-baseline groups sit at its cross-end edge. An
+/// overflowing group keeps that fallback alignment, so the shift may be
+/// negative at either edge.
+fn baseline_offset(
+    item: &FlexItem<'_>,
+    main_content: f64,
+    line_cross: f64,
+    ctx: &FlexCtx<'_>,
+    baselines: &LineBaselines,
+) -> Result<f64, LayoutError> {
+    let Some(span) = item_baseline_span(item, main_content, ctx)? else {
+        return Ok(0.0);
+    };
+    let last = item.align == Align::LastBaseline;
+    let group = if last {
+        baselines.last
+    } else {
+        baselines.first
+    };
+    let Some(group) = group else {
+        return Ok(0.0);
+    };
+    if last {
+        Ok((line_cross - group.end) - span.last)
+    } else {
+        Ok(group.start - span.first)
+    }
 }
 
 fn has_cross_auto(item: &FlexItem<'_>) -> bool {

@@ -11715,6 +11715,39 @@ pub(crate) fn install_dom(
     // `[SameObject] readonly attribute Document document` (WHATWG HTML §7.3):
     // a non-writable data property is this tier's readonly attribute.
     def_gc(scope, global, "document", document, false, false, true)?;
+    // A document environment makes the realm global the `Window` object; the
+    // conventional aliases point at it directly (WHATWG HTML §7.3).
+    def_gc(scope, global, "window", global, false, true, false)?;
+    def_gc(scope, global, "self", global, false, true, false)?;
+    // `Node` is the interface object for the wrapper prototype. It is not a
+    // constructor; every wrapper is host-created. The WebIDL constants live on
+    // both the interface object and its prototype (WHATWG DOM §4.4).
+    let node_ctor = make_fn(scope, "Node", 0, N_THROW_TYPE_ERROR, function_proto, false)?;
+    def_gc(
+        scope,
+        node_ctor,
+        "prototype",
+        node_proto,
+        false,
+        false,
+        false,
+    )?;
+    for (name, value) in [
+        ("ELEMENT_NODE", 1.0),
+        ("ATTRIBUTE_NODE", 2.0),
+        ("TEXT_NODE", 3.0),
+        ("CDATA_SECTION_NODE", 4.0),
+        ("PROCESSING_INSTRUCTION_NODE", 7.0),
+        ("COMMENT_NODE", 8.0),
+        ("DOCUMENT_NODE", 9.0),
+        ("DOCUMENT_TYPE_NODE", 10.0),
+        ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    ] {
+        let bits = value::float_bits(value);
+        def_num(scope, node_ctor, name, bits, false, false, false)?;
+        def_num(scope, node_proto, name, bits, false, false, false)?;
+    }
+    def_gc(scope, global, "Node", node_ctor, false, false, true)?;
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,

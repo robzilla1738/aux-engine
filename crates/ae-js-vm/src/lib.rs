@@ -6691,6 +6691,30 @@ mod dom_tests {
     }
 
     #[test]
+    fn dom_window_aliases_and_node_constants() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        for source in [
+            "window === globalThis",
+            "self === window",
+            "window.document === document",
+            "typeof Node === 'function'",
+            "Node.ELEMENT_NODE === 1 && Node.TEXT_NODE === 3 && Node.COMMENT_NODE === 8",
+            "Node.DOCUMENT_NODE === 9 && Node.DOCUMENT_TYPE_NODE === 10 \
+             && Node.DOCUMENT_FRAGMENT_NODE === 11",
+            "Node.prototype.isPrototypeOf(document)",
+            "document.ELEMENT_NODE === 1 && document.COMMENT_NODE === 8",
+            "(() => { try { Node(); return false; } catch (e) { return e instanceof TypeError; } })()",
+            "(() => { try { new Node(); return false; } catch (e) { return e instanceof TypeError; } })()",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dom_without_element_child_omits_document_element_and_body() -> Result<(), VmError> {
         let mut realm = realm()?;
         realm.install_dom(Box::new(TestDom::new()))?;

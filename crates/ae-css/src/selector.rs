@@ -420,6 +420,15 @@ impl CompoundSelector {
             .iter()
             .any(|simple| matches!(simple, SimpleSelector::PseudoElement(_)))
     }
+
+    /// Returns `true` if this compound (or any nested functional selector argument) contains
+    /// the `:scope` pseudo-class.
+    ///
+    /// Spec: W3C Selectors Level 4 §3.4 and §8.4.
+    #[must_use]
+    pub fn contains_scope_pseudo(&self) -> bool {
+        self.simples.iter().any(simple_contains_scope_pseudo)
+    }
 }
 
 /// A complex selector represented left-to-right. `combinators[i]` connects `compounds[i]`
@@ -485,6 +494,16 @@ impl ComplexSelector {
         self.compounds
             .iter()
             .any(CompoundSelector::contains_nesting_selector)
+    }
+
+    /// Returns `true` if any compound (or nested selector argument) contains `:scope`.
+    ///
+    /// Spec: W3C Selectors Level 4 §3.4 and §8.4.
+    #[must_use]
+    pub fn contains_scope_pseudo(&self) -> bool {
+        self.compounds
+            .iter()
+            .any(CompoundSelector::contains_scope_pseudo)
     }
 
     /// Extracts the strongest rightmost-compound key used for rule indexing.
@@ -553,6 +572,17 @@ impl SelectorList {
         self.selectors
             .iter()
             .any(ComplexSelector::contains_pseudo_element)
+    }
+
+    /// Returns `true` if any selector contains the `:scope` pseudo-class.
+    ///
+    /// Spec: W3C Selectors Level 4 §3.4 and §8.4. Used by `@scope` flattening to distinguish
+    /// selectors explicitly anchored at the scoping root from relative scoped selectors.
+    #[must_use]
+    pub fn contains_scope_pseudo(&self) -> bool {
+        self.selectors
+            .iter()
+            .any(ComplexSelector::contains_scope_pseudo)
     }
 }
 
@@ -1945,6 +1975,34 @@ fn simple_contains_nesting_selector(simple: &SimpleSelector) -> bool {
     }
 }
 
+/// Returns `true` when `simple` is `:scope` or contains `:scope` in a nested selector argument.
+///
+/// Spec: W3C Selectors Level 4 §3.4 and §8.4.
+fn simple_contains_scope_pseudo(simple: &SimpleSelector) -> bool {
+    match simple {
+        SimpleSelector::PseudoClass(PseudoClass::Scope) => true,
+        SimpleSelector::PseudoClass(pseudo) => match pseudo {
+            PseudoClass::Is(list)
+            | PseudoClass::Not(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::HostSelector(list)
+            | PseudoClass::HostContext(list) => list.contains_scope_pseudo(),
+            PseudoClass::Has(relatives) => relatives
+                .iter()
+                .any(|rel| rel.selector.contains_scope_pseudo()),
+            PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => nth
+                .of
+                .as_ref()
+                .is_some_and(SelectorList::contains_scope_pseudo),
+            _ => false,
+        },
+        SimpleSelector::PseudoElement(PseudoElement::Slotted(compound)) => {
+            compound.contains_scope_pseudo()
+        }
+        _ => false,
+    }
+}
+
 fn substitute_nesting_in_list(list: &SelectorList, parent: &SelectorList) -> SelectorList {
     SelectorList {
         selectors: list
@@ -2064,6 +2122,35 @@ pub fn nest_selector_implicitly(
     let mut combinators = Vec::with_capacity(nested.combinators.len() + 1);
     combinators.push(combinator);
     combinators.extend(nested.combinators.iter().copied());
+    ComplexSelector {
+        compounds,
+        combinators,
+    }
+}
+
+/// Prepends an explicit `:scope` compound and combinator to a scoped selector, absolutizing a
+/// relative selector against the scoping root.
+///
+/// `@scope` style rules are evaluated relative to the scoping root: `> .x` means
+/// `:scope > .x`, and a `<scope-end>` arm like `.limit` behaves like `:scope .limit`.
+/// Specificity of `:scope` is `(0,1,0)` per Selectors Level 4 §15, matching the explicit
+/// `:scope` form authors would have to write.
+///
+/// Spec: W3C CSS Cascade Level 6 §3.5.3 and §3.5.4; W3C Selectors Level 4 §3.4.
+#[must_use]
+pub fn absolutize_relative_selector(
+    selector: &ComplexSelector,
+    combinator: Combinator,
+) -> ComplexSelector {
+    let scope_compound = CompoundSelector {
+        simples: vec![SimpleSelector::PseudoClass(PseudoClass::Scope)],
+    };
+    let mut compounds = Vec::with_capacity(selector.compounds.len() + 1);
+    compounds.push(scope_compound);
+    compounds.extend(selector.compounds.iter().cloned());
+    let mut combinators = Vec::with_capacity(selector.combinators.len() + 1);
+    combinators.push(combinator);
+    combinators.extend(selector.combinators.iter().copied());
     ComplexSelector {
         compounds,
         combinators,
@@ -2226,6 +2313,42 @@ mod tests {
         let flattened = nest_selector_implicitly(&implicit, &parent, Combinator::Descendant);
         assert_eq!(flattened.combinators[0], Combinator::Descendant);
         assert_eq!(flattened.compounds.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn absolutize_relative_selector_prefixes_scope() -> Result<(), SelectorParseError> {
+        let selector = parse(".b > .c")?.selectors[0].clone();
+        let absolutized = absolutize_relative_selector(&selector, Combinator::Child);
+        assert_eq!(absolutized.compounds.len(), 3);
+        assert_eq!(
+            absolutized.combinators,
+            vec![Combinator::Child, Combinator::Child]
+        );
+        assert!(matches!(
+            absolutized.compounds[0].simples.as_slice(),
+            [SimpleSelector::PseudoClass(PseudoClass::Scope)]
+        ));
+        // `:scope` contributes class specificity, matching the explicit form authors write.
+        assert_eq!(
+            absolutized.specificity(),
+            selector.specificity() + Specificity::new(0, 1, 0)
+        );
+
+        let descendant = absolutize_relative_selector(&selector, Combinator::Descendant);
+        assert_eq!(descendant.combinators[0], Combinator::Descendant);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_scope_pseudo_in_nested_selector_arguments() -> Result<(), SelectorParseError> {
+        assert!(!parse(".a > .b")?.contains_scope_pseudo());
+        assert!(parse(":scope > .b")?.contains_scope_pseudo());
+        assert!(parse(":is(.a, :scope .b)")?.contains_scope_pseudo());
+        assert!(parse(":not(:has(:scope))")?.contains_scope_pseudo());
+        assert!(parse(":nth-child(1 of :scope .x)")?.contains_scope_pseudo());
+        assert!(!parse(":is(.a, .b)")?.contains_scope_pseudo());
+        assert!(!parse(":root .b")?.contains_scope_pseudo());
         Ok(())
     }
 

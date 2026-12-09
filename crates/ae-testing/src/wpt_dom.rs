@@ -3,7 +3,8 @@
 //! Spec: WHATWG DOM §4 (nodes, attributes, selectors) and WHATWG HTML §7.3
 //! (`Window.document`), exercised through [`ae_runtime::WindowProxy`]. Subtest
 //! reporting follows the `web-platform-tests` `testharness.js` contract for the
-//! synchronous surface plus `promise_test`.
+//! synchronous surface, `promise_test`, and `async_test` with a deterministic
+//! zero-delay step queue.
 //!
 //! A run is one realm per test file: install the bridge, load the file's own
 //! markup as the runtime document when it is an `.html` file, evaluate
@@ -23,18 +24,26 @@
 //!
 //! Status policy, applied uniformly to every file:
 //! * `PASS` — the prelude completed the subtest without an exception.
-//! * `FAIL` — an assertion failed, a `promise_test` rejected, or a test body
-//!   returned the wrong shape.
+//! * `FAIL` — an assertion failed, a `promise_test` rejected, an `async_test`
+//!   step threw, or a test body returned the wrong shape.
 //! * `ERROR` — the harness itself could not run the subtest: an exception escaped
-//!   a script block with no active test, the prelude could not be evaluated, or the
-//!   results were unreadable.
+//!   a script block with no active test, the prelude could not be evaluated, the
+//!   results were unreadable, or a queued step ran after its test settled.
 //! * `UNSUPPORTED` — the subtest could not execute because the bridge lacks an
-//!   API (`ReferenceError`/`TypeError` naming a missing global or callable), or
-//!   the test declared an optional feature unsupported.
+//!   API (`ReferenceError`/`TypeError` naming a missing global or callable), the
+//!   test declared an optional feature unsupported, or an `async_test` asked for a
+//!   real timer delay.
 //!
-//! `async_test` is reported `UNSUPPORTED` rather than faked, and a `promise_test`
-//! that never settles is `FAIL`. Nothing is skipped silently: a file with no
-//! inline script still gets a file row with `executed_scripts: 0` and a note.
+//! `async_test` runs on a deterministic step queue: zero-delay `step_timeout`
+//! steps are microtasks, drained by `__wpt.pump()` after every script block and
+//! before `finish()`, so ordering never depends on wall-clock time. Positive
+//! delays are reported `UNSUPPORTED` and never run, because running them early
+//! would silently change their meaning. An async test that is still pending when
+//! the queue drains is `FAIL`, never `PASS`; a queued step whose test already
+//! settled becomes a visible harness `ERROR` row rather than being dropped. A
+//! `promise_test` that never settles is `FAIL`. Nothing is skipped silently: a
+//! file with no inline script still gets a file row with `executed_scripts: 0`
+//! and a note.
 //!
 //! `missing_apis` is collected from `UNSUPPORTED` subtest rows only: those are the
 //! rows where a test could not run because the bridge lacks the surface. An
@@ -756,6 +765,7 @@ fn evaluate_blocks(
     for block in blocks {
         result.executed_scripts += 1;
         let Err(error) = window.eval(&block.source) else {
+            pump_async_steps(window, harness_rows);
             continue;
         };
         let (name, message) = vm_error_parts(&error);
@@ -767,6 +777,26 @@ fn evaluate_blocks(
                 format!("{name}: {message}"),
             ));
         }
+        // Steps queued by a block that then threw still belong to the file.
+        pump_async_steps(window, harness_rows);
+    }
+}
+
+/// Drains the prelude's zero-delay async step queue.
+///
+/// The prelude also schedules a microtask drain, so this is not the only path;
+/// calling it between script blocks is what makes the order deterministic and
+/// independent of the realm's promise-job checkpoint. The prelude bounds the
+/// queue itself, so a runaway `step_timeout` chain is one harness row, not a
+/// hang. A failure to run the fixed pump source is a host failure, reported
+/// rather than swallowed.
+fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+    if let Err(message) = evaluate(window, "__wpt.pump()") {
+        harness_rows.push(harness_row(
+            "<async queue>",
+            SubtestStatus::Error,
+            format!("the async step queue could not run: {message}"),
+        ));
     }
 }
 
@@ -784,6 +814,9 @@ fn finish_harness(
     result: &mut FileResult,
     harness_rows: &mut Vec<SubtestResult>,
 ) {
+    // `__wpt.finish()` pumps as well; pumping first keeps the ordering explicit
+    // for the file-level rows that follow.
+    pump_async_steps(window, harness_rows);
     if let Err(message) = evaluate(window, "__wpt.finish()") {
         harness_rows.push(harness_row(
             "<harness>",
@@ -1403,12 +1436,210 @@ test(function () { assert_true(true); }, "upper case tag");
         }
     }
 
+    /// Runs `source` through the same prelude, pump, and finish path as a real
+    /// test file, so async-harness behavior is testable without a fixture.
+    fn run_inline_harness(source: &str) -> Result<Vec<SubtestResult>, String> {
+        let mut window =
+            WindowProxy::with_config(GcConfig::default()).map_err(|error| error.to_string())?;
+        window.install_dom().map_err(|error| error.to_string())?;
+        evaluate(&mut window, HARNESS_PRELUDE)?;
+        evaluate(&mut window, "__wpt.file = \"inline\";")?;
+        evaluate(&mut window, source)?;
+        let mut harness_rows = Vec::new();
+        pump_async_steps(&mut window, &mut harness_rows);
+        evaluate(&mut window, "__wpt.finish()")?;
+        let json = evaluate(&mut window, "JSON.stringify(__wpt.results)")?;
+        let mut rows = parse_results(&json)?;
+        rows.extend(harness_rows);
+        Ok(rows)
+    }
+
+    #[test]
+    fn async_tests_run_zero_delay_steps_in_registration_order() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            var order = [];
+            async_test(function (t) {
+              t.step_timeout(function () {
+                order.push("one");
+              }, 0);
+              t.step_timeout(function () {
+                order.push("two");
+                assert_array_equals(order, ["one", "two"]);
+                t.done();
+              });
+            }, "async: zero delay steps");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "async: zero delay steps");
+        assert_eq!(rows[0].status, SubtestStatus::Pass);
+        assert_eq!(rows[0].message, "");
+        Ok(())
+    }
+
+    #[test]
+    fn async_tests_report_real_timer_delays_as_unsupported() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            async_test(function (t) {
+              t.step_timeout(function () {
+                assert_unreached("a real-delay step must not run");
+                t.done();
+              }, 10);
+            }, "async: real delay");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, SubtestStatus::Unsupported);
+        assert!(
+            rows[0].message.contains("step_timeout(10)"),
+            "message must name the delay: {}",
+            rows[0].message
+        );
+        assert!(
+            rows[0].message.contains("real timer"),
+            "message must name the missing timer: {}",
+            rows[0].message
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn async_tests_that_never_settle_fail() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"async_test(function (t) { assert_true(true); }, "async: pending");"#,
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, SubtestStatus::Fail);
+        assert!(
+            rows[0].message.contains("did not settle"),
+            "pending async row must say so: {}",
+            rows[0].message
+        );
+        assert_eq!(rows[0].error_name, "AssertionError");
+        Ok(())
+    }
+
+    #[test]
+    fn async_step_failures_and_step_func_done_settle_the_row() -> Result<(), String> {
+        let failing = run_inline_harness(
+            r#"
+            async_test(function (t) {
+              t.step_timeout(function () {
+                assert_equals(1, 2);
+                t.done();
+              }, 0);
+            }, "async: failing step");
+            "#,
+        )?;
+        assert_eq!(failing.len(), 1);
+        assert_eq!(failing[0].status, SubtestStatus::Fail);
+        assert!(
+            failing[0].message.contains("expected 2 but got 1"),
+            "unexpected message: {}",
+            failing[0].message
+        );
+
+        let passing = run_inline_harness(
+            r#"
+            async_test(function (t) {
+              t.step_timeout(t.step_func_done(function () {
+                assert_true(true);
+              }), 0);
+            }, "async: step_func_done");
+            "#,
+        )?;
+        assert_eq!(passing.len(), 1);
+        assert_eq!(passing[0].status, SubtestStatus::Pass);
+        Ok(())
+    }
+
+    #[test]
+    fn steps_queued_after_settlement_are_discarded_visibly() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            async_test(function (t) {
+              t.done();
+              t.step_timeout(function () {
+                assert_unreached("a late step must not run");
+              }, 0);
+            }, "async: late step");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, SubtestStatus::Pass);
+        assert_eq!(rows[1].status, SubtestStatus::Error);
+        assert_eq!(rows[1].name, "step_timeout(async: late step)");
+        assert!(
+            rows[1].message.contains("discarded"),
+            "unexpected message: {}",
+            rows[1].message
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn global_step_timeout_runs_steps_and_reports_its_failures() -> Result<(), String> {
+        let quiet = run_inline_harness(
+            r"
+            var ran = false;
+            step_timeout(function () { ran = true; }, 0);
+            assert_true(ran === false);
+            ",
+        )?;
+        assert!(quiet.is_empty(), "a clean global step adds no row");
+
+        let failing =
+            run_inline_harness(r#"step_timeout(function () { throw new Error("boom"); }, 0);"#)?;
+        assert_eq!(failing.len(), 1);
+        assert_eq!(failing[0].status, SubtestStatus::Fail);
+        assert_eq!(failing[0].name, "step_timeout()");
+        assert!(
+            failing[0].message.contains("boom"),
+            "unexpected message: {}",
+            failing[0].message
+        );
+
+        let delayed = run_inline_harness(r"step_timeout(function () {}, 5);")?;
+        assert_eq!(delayed.len(), 1);
+        assert_eq!(delayed[0].status, SubtestStatus::Unsupported);
+        assert!(delayed[0].message.contains("step_timeout(5)"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_runaway_step_chain_becomes_one_harness_error() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            __wpt.stepLimit = 5;
+            async_test(function (t) {
+              function again() { t.step_timeout(again, 0); }
+              again();
+            }, "async: runaway chain");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "async: runaway chain");
+        assert_eq!(rows[0].status, SubtestStatus::Fail);
+        assert_eq!(rows[1].name, "async step queue");
+        assert_eq!(rows[1].status, SubtestStatus::Error);
+        assert!(
+            rows[1].message.contains("exceeded 5 steps"),
+            "unexpected message: {}",
+            rows[1].message
+        );
+        Ok(())
+    }
+
     #[test]
     fn prelude_exposes_the_documented_surface() {
         for symbol in [
             "function test(",
             "function promise_test(",
             "function async_test(",
+            "function step_timeout(",
+            "step_timeout: function (func, timeout)",
             "function setup(",
             "function done(",
             "function assert_true(",
@@ -1430,6 +1661,9 @@ test(function () { assert_true(true); }, "upper case tag");
             "window.__wpt = state",
             "state.singleError",
             "state.finish",
+            "state.pump",
+            "state.stepLimit",
+            "window.step_timeout = step_timeout",
             "window.test = test",
             "window.assert_equals = assert_equals",
             "window.assert_throws_dom = assert_throws_dom",

@@ -2,8 +2,9 @@
 //
 // This file is not vendored WPT code: it is written against the semantics that the
 // DOM tests in `dom/nodes` rely on, and it only exposes the synchronous harness
-// surface plus promise tests. The runner evaluates this prelude once per test file
-// before the file's own scripts, then reads `JSON.stringify(__wpt.results)`.
+// surface, promise tests, and queued async tests. The runner evaluates this prelude
+// once per test file before the file's own scripts, then reads
+// `JSON.stringify(__wpt.results)`.
 //
 // The whole harness is one IIFE. Browser testharness.js installs its functions as
 // configurable properties of the global object, not as top-level declarations, so a
@@ -12,8 +13,14 @@
 // so the state lives in `__wpt` and the functions are assigned onto `window`.
 //
 // Deliberate limits, all reported honestly instead of faked:
-//   * `async_test` creates an UNSUPPORTED row. There is no test queue, no timers,
-//     and no `step_timeout`, so an asynchronous test cannot be driven to completion.
+//   * `async_test` runs on a deterministic step queue. A zero-delay
+//     `step_timeout(fn, 0)` is a microtask, so it runs before the file's scripts
+//     finish and the outcome is reproducible; a positive delay needs a real timer,
+//     which this harness does not have, so that row is UNSUPPORTED and the step
+//     never runs. An async test that has not settled when the queue is drained and
+//     the file finishes is FAIL ("did not settle"), never PASS.
+//   * A step that is still queued after its test settled is discarded with a
+//     visible harness ERROR row instead of running against a completed test.
 //   * A `promise_test` whose promise has not settled when the file's scripts finish
 //     is FAIL ("did not settle"), never PASS.
 //   * `setup({single_test: true})` files run their top-level assertions against one
@@ -26,12 +33,22 @@
 // as UNSUPPORTED, so there is one classification authority per concern.
 
 (function () {
+  // Upper bound on zero-delay steps drained for one file. A runaway
+  // `step_timeout` chain becomes one harness ERROR row instead of a hang or a
+  // fuel-exhaustion host error whose shape depends on the block being run.
+  var STEP_LIMIT = 10000;
+
   var state = {
     results: [],
     file: "",
     single: null,
     singleDone: false,
-    cleanups: []
+    cleanups: [],
+    // Deterministic test queue: `{ entry, object, func }` in registration order.
+    // `entry` is null for the global `step_timeout()`, which belongs to no test.
+    queue: [],
+    pumping: false,
+    stepLimit: STEP_LIMIT
   };
 
   function format_value(value, seen) {
@@ -176,6 +193,85 @@
     settle(entry, status_of_error(error), error_message(error), error_name(error));
   }
 
+  // A row that belongs to the harness rather than to a test the file declared.
+  function note(name, status, message, error) {
+    var row = begin(name, "harness");
+    settle(row, status, message, error || "");
+    return row;
+  }
+
+  function enqueue(entry, object, func) {
+    state.queue.push({ entry: entry, object: object, func: func });
+    schedule_pump();
+  }
+
+  // Zero-delay steps are microtasks: the realm checkpoints promise jobs after
+  // every script eval, so the queue also drains before the file's next script
+  // block and before `finish()`. The runner calls `__wpt.pump()` explicitly as
+  // well, and pumping is re-entrant-safe, so the observed order never depends on
+  // which mechanism reaches the queue first.
+  function schedule_pump() {
+    Promise.resolve().then(function () {
+      state.pump();
+    });
+  }
+
+  function step_delay(timeout) {
+    if (timeout === undefined || timeout === null) {
+      return 0;
+    }
+    return Number(timeout);
+  }
+
+  // Spec: `testharness.js` `Test.prototype.step_timeout`. A zero (or negative)
+  // delay is a microtask, which this harness can order deterministically. A
+  // positive or NaN delay needs a real timer, so the row is UNSUPPORTED and the
+  // step never runs; running it early would silently change its meaning.
+  function schedule_step(entry, object, func, timeout) {
+    var delay = step_delay(timeout);
+    if (!(delay <= 0)) {
+      settle(
+        entry,
+        "UNSUPPORTED",
+        "step_timeout(" + format_value(delay) + ") needs a real timer; " +
+          "this harness only runs zero-delay steps as microtasks",
+        ""
+      );
+      return 0;
+    }
+    enqueue(entry, object, func);
+    return 0;
+  }
+
+  function run_step(task) {
+    if (task.entry !== null && task.entry.status !== "PENDING") {
+      note(
+        "step_timeout(" + task.entry.name + ")",
+        "ERROR",
+        "a queued step ran after its test settled and was discarded",
+        ""
+      );
+      return;
+    }
+    if (typeof task.func !== "function") {
+      if (task.entry !== null) {
+        fail(task.entry, assertion("step_timeout() requires a function"));
+      } else {
+        note("step_timeout()", "ERROR", "step_timeout() requires a function", "TypeError");
+      }
+      return;
+    }
+    try {
+      task.func.call(task.object === null ? window : task.object);
+    } catch (error) {
+      if (task.entry !== null) {
+        fail(task.entry, error);
+      } else {
+        note("step_timeout()", status_of_error(error), error_message(error), error_name(error));
+      }
+    }
+  }
+
   function test_name(func, name) {
     if (typeof name === "string" && name !== "") {
       return name;
@@ -193,7 +289,7 @@
   }
 
   function make_test_object(entry) {
-    return {
+    var object = {
       name: entry.name,
       step: function (func) {
         if (typeof func !== "function") {
@@ -228,6 +324,9 @@
           settle(entry, "PASS", "", "");
         };
       },
+      step_timeout: function (func, timeout) {
+        return schedule_step(entry, object, func, timeout);
+      },
       unreached_func: function (message) {
         return function () {
           fail(entry, assertion("reached unreachable code: " + (message || "")));
@@ -245,6 +344,7 @@
         settle(entry, "FAIL", "force_timeout() was called", "TimeoutError");
       }
     };
+    return object;
   }
 
   function call(func, entry) {
@@ -312,19 +412,57 @@
     );
   }
 
+  // Spec: `testharness.js` `async_test`. The body runs immediately with the test
+  // object; the row stays PENDING until `done()`, a `step_func_done` step, or a
+  // final failing step settles it. Zero-delay steps are queued, not run inline, so
+  // a body that schedules work before it finishes sees the browser's ordering.
   function async_test(func, name, properties) {
     if (typeof func === "string" && name === undefined) {
       name = func;
       func = null;
     }
     var entry = begin(test_name(func, name), "async");
-    settle(
-      entry,
-      "UNSUPPORTED",
-      "async_test is not implemented by this harness: no test queue, timers, or step_timeout",
-      ""
-    );
-    return make_test_object(entry);
+    var object = make_test_object(entry);
+    if (typeof func !== "function") {
+      settle(entry, "ERROR", "async_test() requires a function", "TypeError");
+      return object;
+    }
+    var value;
+    try {
+      value = func.call(object, object);
+    } catch (error) {
+      fail(entry, error);
+      return object;
+    }
+    if (value !== undefined) {
+      settle(
+        entry,
+        "ERROR",
+        "async_test body returned a value; use promise_test for thenables",
+        "TypeError"
+      );
+    }
+    return object;
+  }
+
+  // Spec: `testharness.js` global `step_timeout`. It belongs to no test, so a step
+  // failure and a real-delay refusal are harness rows. A failure keeps its own
+  // status (FAIL, or UNSUPPORTED for a missing-surface/optional-feature error) so
+  // the runner's missing-global upgrade still applies to it.
+  function step_timeout(func, timeout) {
+    var delay = step_delay(timeout);
+    if (!(delay <= 0)) {
+      note(
+        "step_timeout(" + format_value(delay) + ")",
+        "UNSUPPORTED",
+        "step_timeout(" + format_value(delay) + ") needs a real timer; " +
+          "this harness only runs zero-delay steps as microtasks",
+        ""
+      );
+      return 0;
+    }
+    enqueue(null, null, func);
+    return 0;
   }
 
   function setup(func_or_properties, maybe_properties) {
@@ -721,13 +859,49 @@
     return true;
   };
 
+  state.pump = function () {
+    if (state.pumping) {
+      return 0;
+    }
+    state.pumping = true;
+    var executed = 0;
+    try {
+      while (state.queue.length > 0) {
+        if (executed >= state.stepLimit) {
+          state.queue = [];
+          note(
+            "async step queue",
+            "ERROR",
+            "the zero-delay step queue exceeded " +
+              state.stepLimit +
+              " steps and the remaining steps were dropped",
+            "TimeoutError"
+          );
+          break;
+        }
+        var task = state.queue.shift();
+        executed += 1;
+        run_step(task);
+      }
+    } finally {
+      state.pumping = false;
+    }
+    return executed;
+  };
+
   state.finish = function () {
+    // Drain what the file left behind before judging the rows: a zero-delay step
+    // queued by the last script block is still part of that file.
+    state.pump();
     var index = 0;
     while (index < state.results.length) {
       var entry = state.results[index];
       if (entry.status === "PENDING") {
         entry.status = "FAIL";
-        entry.message = "test did not settle before the runner finished";
+        entry.message =
+          entry.kind === "async"
+            ? "async test did not settle before the runner finished; a pending step needs a real timer or a host event"
+            : "test did not settle before the runner finished";
         entry.error_name = "AssertionError";
       }
       index += 1;
@@ -754,6 +928,7 @@
   window.promise_test = promise_test;
   window.setup = setup;
   window.done = done;
+  window.step_timeout = step_timeout;
   window.format_value = format_value;
   window.same_value = same_value;
   window.assert_true = assert_true;

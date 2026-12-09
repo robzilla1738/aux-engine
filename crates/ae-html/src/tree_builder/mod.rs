@@ -1612,9 +1612,18 @@ impl<'a> TreeBuilder<'a> {
     }
 
     pub(super) fn process_chars_in_table(&mut self, token: TreeToken) -> ProcessResult {
+        // §13.2.6.4.10 handles U+0000 NULL before collection; the tokenizer already reported
+        // `unexpected-null-character`, so ignore the token without a second diagnostic.
+        if matches!(token, TreeToken::NullCharacter) {
+            return ProcessResult::Done;
+        }
         let table_outer = self.current_node().is_some_and(|node| {
             self.element_name(node).is_some_and(|(ns, tag)| {
-                ns == Namespace::Html && matches!(tag, "table" | "tbody" | "tfoot" | "thead" | "tr")
+                ns == Namespace::Html
+                    && matches!(
+                        tag,
+                        "table" | "tbody" | "tfoot" | "thead" | "tr" | "template"
+                    )
             })
         });
         if table_outer {
@@ -2051,5 +2060,76 @@ impl<'a> TreeBuilder<'a> {
 
     pub(super) fn pending_table_text(&mut self) -> &mut Vec<(SplitStatus, String)> {
         &mut self.pending_table_text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        HtmlParserOptions, Namespace, parse_document_with_options, parse_fragment_with_options,
+        serialize_document,
+    };
+
+    #[test]
+    fn null_character_is_reported_once_by_the_tokenizer() -> Result<(), String> {
+        let result =
+            parse_document_with_options("<!doctype html><body>a\0b", HtmlParserOptions::default())
+                .map_err(|err| err.to_string())?;
+        // §13.2.6.4.7 ignores the token; the diagnostic belongs to §13.2.5.1.
+        assert!(
+            result.errors.is_empty(),
+            "tree diagnostics: {:?}",
+            result.errors
+        );
+        assert_eq!(
+            result
+                .tokenizer_errors
+                .iter()
+                .filter(|error| error.code == "unexpected-null-character")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn null_character_in_foreign_content_is_replaced_without_a_second_diagnostic()
+    -> Result<(), String> {
+        let result = parse_fragment_with_options(
+            Namespace::Svg,
+            "path",
+            "\0x",
+            HtmlParserOptions::default(),
+        )
+        .map_err(|err| err.to_string())?;
+        // §13.2.6.5 replaces the character for security; the tokenizer reported the error.
+        assert!(
+            result.errors.is_empty(),
+            "tree diagnostics: {:?}",
+            result.errors
+        );
+        assert_eq!(result.tokenizer_errors.len(), 1);
+        assert!(serialize_document(&result.document).contains('\u{fffd}'));
+        Ok(())
+    }
+
+    #[test]
+    fn template_is_a_table_character_outer_node() -> Result<(), String> {
+        // §13.2.6.4.9 includes `template` among the nodes that start character collection, so
+        // whitespace inside a template's table context is inserted, not foster-parented.
+        let result = parse_document_with_options(
+            "<!DOCTYPE HTML><template> <tr> <td>cell</td> </tr> </template>",
+            HtmlParserOptions::default(),
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(
+            !result
+                .errors
+                .iter()
+                .any(|error| error.code == "unexpected-characters-in-table"),
+            "unexpected diagnostics: {:?}",
+            result.errors
+        );
+        Ok(())
     }
 }

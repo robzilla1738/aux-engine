@@ -7488,3 +7488,478 @@ fn math_script_arity_is_explicit() -> Result<(), String> {
         "script-arity",
     )
 }
+
+#[test]
+fn flex_wrap_reverse_places_lines_from_the_cross_end() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap-reverse"),
+        ("align-items", "flex-start"),
+        ("align-content", "flex-start"),
+        ("width", "100px"),
+        ("height", "60px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    near("height", laid.fragment_tree.root.rect.height, 60.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a x", kids[0].rect.x, 0.0)?;
+    near("a y", kids[0].rect.y, 40.0)?;
+    near("b x", kids[1].rect.x, 40.0)?;
+    near("b y", kids[1].rect.y, 40.0)?;
+    near("c x", kids[2].rect.x, 0.0)?;
+    near("c y", kids[2].rect.y, 20.0)?;
+    near("a height", kids[0].rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_wrap_reverse_column_places_lines_from_the_right() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("flex-wrap", "wrap-reverse"),
+        ("align-items", "flex-start"),
+        ("align-content", "flex-start"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+        ("width", "30px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a x", kids[0].rect.x, 70.0)?;
+    near("a y", kids[0].rect.y, 0.0)?;
+    near("b x", kids[1].rect.x, 70.0)?;
+    near("b y", kids[1].rect.y, 40.0)?;
+    near("c x", kids[2].rect.x, 40.0)?;
+    near("c y", kids[2].rect.y, 0.0)?;
+    near("a width", kids[0].rect.width, 30.0)?;
+    Ok(())
+}
+
+fn wrapped_lines(align_content: &str) -> Result<ae_layout::LayoutResult, String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap"),
+        ("align-items", "flex-start"),
+        ("align-content", align_content),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0)).map_err(|err| err.to_string())
+}
+
+#[test]
+fn flex_align_content_center_centers_the_line_stack() -> Result<(), String> {
+    let laid = wrapped_lines("center")?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first line y", kids[0].rect.y, 30.0)?;
+    near("last line y", kids[2].rect.y, 50.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_content_end_offsets_the_line_stack() -> Result<(), String> {
+    let laid = wrapped_lines("flex-end")?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first line y", kids[0].rect.y, 60.0)?;
+    near("last line y", kids[2].rect.y, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_content_space_between_spreads_the_lines() -> Result<(), String> {
+    let laid = wrapped_lines("space-between")?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first line y", kids[0].rect.y, 0.0)?;
+    near("last line y", kids[2].rect.y, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_content_space_around_pads_both_edges() -> Result<(), String> {
+    let laid = wrapped_lines("space-around")?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first line y", kids[0].rect.y, 15.0)?;
+    near("last line y", kids[2].rect.y, 65.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_content_space_evenly_uses_equal_steps() -> Result<(), String> {
+    let laid = wrapped_lines("space-evenly")?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first line y", kids[0].rect.y, 20.0)?;
+    near("last line y", kids[2].rect.y, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_content_start_keeps_a_single_wrapped_line_at_its_content_size() -> Result<(), String>
+{
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap"),
+        ("align-content", "flex-start"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "50px"),
+        ("height", "20px"),
+    ]);
+    let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let kid = &laid.fragment_tree.root.children[0];
+    near("y", kid.rect.y, 0.0)?;
+    near("height", kid.rect.height, 20.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_align_content_stretch_grows_each_wrapped_line() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap"),
+        ("align-items", "flex-start"),
+        ("align-content", "stretch"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first line y", kids[0].rect.y, 0.0)?;
+    near("last line y", kids[2].rect.y, 50.0)?;
+    near("item height", kids[0].rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_order_reorders_items_and_keeps_dom_order_for_ties() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "300px"), ("height", "40px")]);
+    let a = styles(&[
+        ("display", "block"),
+        ("width", "30px"),
+        ("height", "20px"),
+        ("order", "2"),
+    ]);
+    let b = styles(&[
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("order", "-1"),
+    ]);
+    let c = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("order", "2"),
+    ]);
+    let laid = lay_elements(&root_style, &[&a, &b, &c])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("first width", kids[0].rect.width, 40.0)?;
+    near("second x", kids[1].rect.x, 40.0)?;
+    near("second width", kids[1].rect.width, 30.0)?;
+    near("third x", kids[2].rect.x, 70.0)?;
+    near("third width", kids[2].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_order_applies_before_wrapping() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-wrap", "wrap"),
+        ("align-items", "flex-start"),
+        ("align-content", "flex-start"),
+        ("width", "100px"),
+    ]);
+    let a = styles(&[
+        ("display", "block"),
+        ("flex-basis", "60px"),
+        ("flex-shrink", "0"),
+        ("height", "10px"),
+        ("order", "1"),
+    ]);
+    let b = styles(&[
+        ("display", "block"),
+        ("flex-basis", "60px"),
+        ("flex-shrink", "0"),
+        ("height", "20px"),
+        ("order", "0"),
+    ]);
+    let laid = lay_elements(&root_style, &[&a, &b])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("first height", kids[0].rect.height, 20.0)?;
+    near("second y", kids[1].rect.y, 20.0)?;
+    near("second height", kids[1].rect.height, 10.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_percentage_basis_resolves_against_the_container_width() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px")]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "25%"),
+        ("flex-shrink", "0"),
+        ("height", "10px"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item, &item, &item])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a width", kids[0].rect.width, 50.0)?;
+    near("b x", kids[1].rect.x, 50.0)?;
+    near("b width", kids[1].rect.width, 50.0)?;
+    near("c x", kids[2].rect.x, 100.0)?;
+    near("c width", kids[2].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_percentage_column_gap_uses_the_content_width() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("width", "200px"),
+        ("column-gap", "10%"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "40%"),
+        ("flex-shrink", "0"),
+        ("height", "10px"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item, &item])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a width", kids[0].rect.width, 80.0)?;
+    near("b x", kids[1].rect.x, 100.0)?;
+    near("b width", kids[1].rect.width, 80.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_percentage_row_gap_uses_the_container_height() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("width", "80px"),
+        ("height", "200px"),
+        ("row-gap", "10%"),
+    ]);
+    let item = styles(&[
+        ("display", "block"),
+        ("flex-basis", "40px"),
+        ("flex-shrink", "0"),
+        ("width", "10px"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item, &item])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a y", kids[0].rect.y, 0.0)?;
+    near("a height", kids[0].rect.height, 40.0)?;
+    near("b y", kids[1].rect.y, 60.0)?;
+    near("b height", kids[1].rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_basis_content_and_max_content_use_the_item_content() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px")]);
+    let first = styles(&[
+        ("display", "block"),
+        ("flex-basis", "content"),
+        ("flex-shrink", "0"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("flex-basis", "max-content"),
+        ("flex-shrink", "0"),
+    ]);
+    let wide = styles(&[("display", "block"), ("width", "60px"), ("height", "10px")]);
+    let narrow = styles(&[("display", "block"), ("width", "40px"), ("height", "10px")]);
+    let first_node = element(&first, vec![Node::Element(element(&wide, Vec::new()))]);
+    let second_node = element(&second, vec![Node::Element(element(&narrow, Vec::new()))]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(first_node), Node::Element(second_node)],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first width", kids[0].rect.width, 60.0)?;
+    near("second x", kids[1].rect.x, 60.0)?;
+    near("second width", kids[1].rect.width, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_basis_min_content_uses_the_longest_word() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px")]);
+    let item = |basis: &str| {
+        styles(&[
+            ("display", "block"),
+            ("font-size", "20px"),
+            ("font-family", "Aux Mono"),
+            ("flex-basis", basis),
+            ("flex-shrink", "0"),
+        ])
+    };
+    let narrow = item("min-content");
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&narrow, vec![Node::Text("AB CD")]))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "min content width",
+        laid.fragment_tree.root.children[0].rect.width,
+        40.0,
+    )?;
+
+    let wide = item("max-content");
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&wide, vec![Node::Text("AB CD")]))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "max content width",
+        laid.fragment_tree.root.children[0].rect.width,
+        100.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn flex_nested_flex_item_contributes_its_max_content_sum() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "flex-start"),
+        ("width", "300px"),
+        ("height", "40px"),
+    ]);
+    let nested = styles(&[("display", "flex"), ("flex-shrink", "0")]);
+    let child = styles(&[("display", "block"), ("width", "50px"), ("height", "10px")]);
+    let item = element(
+        &nested,
+        vec![
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&child, Vec::new())),
+        ],
+    );
+    let root = element(&root_style, vec![Node::Element(item)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("item width", item.rect.width, 100.0)?;
+    near("item height", item.rect.height, 10.0)?;
+    near("nested first x", item.children[0].rect.x, 0.0)?;
+    near("nested second x", item.children[1].rect.x, 50.0)?;
+    near("nested second width", item.children[1].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_nested_flex_item_minimum_sums_a_single_line_container() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "flex-start"),
+        ("width", "300px"),
+        ("height", "40px"),
+    ]);
+    let nested = styles(&[("display", "flex")]);
+    let child = styles(&[("display", "block"), ("width", "50px"), ("height", "10px")]);
+    let sibling = styles(&[
+        ("display", "block"),
+        ("flex-basis", "260px"),
+        ("flex-shrink", "0"),
+        ("height", "10px"),
+    ]);
+    let item = element(
+        &nested,
+        vec![
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&child, Vec::new())),
+        ],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(item),
+            Node::Element(element(&sibling, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("item width", kids[0].rect.width, 100.0)?;
+    near("nested first x", kids[0].children[0].rect.x, 0.0)?;
+    near("nested second x", kids[0].children[1].rect.x, 50.0)?;
+    near("sibling x", kids[1].rect.x, 100.0)?;
+    near("sibling width", kids[1].rect.width, 260.0)?;
+    Ok(())
+}

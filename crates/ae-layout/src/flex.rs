@@ -1,11 +1,13 @@
 //! Flex layout for `horizontal-tb`.
 //!
-//! Spec: CSS Flexbox Level 1 §4.2, §8.1, and §9. `align-content` other than
-//! stretch or start is rejected. The automatic minimum size is the content
-//! minimum. Items are monolithic.
+//! Spec: CSS Flexbox Level 1 §4.2, §7.2.3, §8.1, §8.4, §9, and §9.9.1.
+//! `order` sorts items before line packing, `flex-wrap: wrap-reverse` flips the
+//! cross-start edge, and `align-content` distributes free space across lines.
+//! The automatic minimum size is the content minimum and `flex-basis` accepts
+//! the intrinsic keywords. Items are monolithic.
 
-use ae_style::computed::ComputedStyle;
-use ae_text::BaseDirection;
+use ae_style::computed::{ComputedStyle, PropertyValue};
+use ae_text::{BaseDirection, FontSet};
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
@@ -176,6 +178,44 @@ enum Justify {
 enum ContentAlign {
     Stretch,
     Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+impl ContentAlign {
+    /// Logical cross-start offset and inter-line spacing for `free` space.
+    ///
+    /// Spec: CSS Box Alignment Level 3 §5.2. `stretch` never reaches this
+    /// point because [`stretch_lines`] resizes the lines first. Negative free
+    /// space uses the distribution fallbacks: `space-between` starts at the
+    /// cross-start edge and `space-around`/`space-evenly` center the lines.
+    fn distribute(self, free: f64, lines: usize) -> (f64, f64) {
+        let count = unit_px(lines);
+        if lines <= 1 || free <= EPS {
+            return match self {
+                Self::End => (free, 0.0),
+                Self::Center | Self::SpaceAround | Self::SpaceEvenly => (free / 2.0, 0.0),
+                Self::Stretch | Self::Start | Self::SpaceBetween => (0.0, 0.0),
+            };
+        }
+        match self {
+            Self::Stretch | Self::Start => (0.0, 0.0),
+            Self::End => (free, 0.0),
+            Self::Center => (free / 2.0, 0.0),
+            Self::SpaceBetween => (0.0, free / (count - 1.0)),
+            Self::SpaceAround => {
+                let share = free / count;
+                (share / 2.0, share)
+            }
+            Self::SpaceEvenly => {
+                let share = free / (count + 1.0);
+                (share, share)
+            }
+        }
+    }
 }
 
 /// Physical axis direction for a logical flex axis in `horizontal-tb`.
@@ -311,6 +351,11 @@ fn content_align(style: &ComputedStyle) -> Result<ContentAlign, LayoutError> {
         match used::keyword_of(style, "align-content", "normal")?.as_str() {
             "normal" | "stretch" => ContentAlign::Stretch,
             "flex-start" | "start" => ContentAlign::Start,
+            "flex-end" | "end" => ContentAlign::End,
+            "center" => ContentAlign::Center,
+            "space-between" => ContentAlign::SpaceBetween,
+            "space-around" => ContentAlign::SpaceAround,
+            "space-evenly" => ContentAlign::SpaceEvenly,
             other => return Err(LayoutError::unsupported("align-content", other)),
         },
     )
@@ -344,9 +389,10 @@ fn flex_item<'a>(
     ctx: &FlexCtx<'_>,
 ) -> Result<FlexItem<'a>, LayoutError> {
     let row = ctx.direction.row;
-    let basis = match element.style.get("flex-basis") {
-        None => Specified::Auto,
-        Some(value) => used::specified_from(value, false, "flex-basis")?,
+    let intrinsic = flex_basis_intrinsic(element.style);
+    let basis = match (intrinsic, element.style.get("flex-basis")) {
+        (None, Some(value)) => used::specified_from(value, false, "flex-basis")?,
+        _ => Specified::Auto,
     };
     let main_spec = if matches!(basis, Specified::Auto) {
         if row {
@@ -376,10 +422,13 @@ fn flex_item<'a>(
     let cross_extra = axis_padding_border(used, ctx, !row);
     let (margin_main_start, margin_main_end) = axis_margins(used, ctx, ctx.main_axis);
     let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, ctx.cross_axis);
-    let base = match definite_content(&main_spec, used, main_extra, main_basis) {
-        Some(value) => value,
-        None if row => block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?.1,
-        None => measure_block_main(element, used, ctx, cross_extra, &cross_spec)?,
+    let base = match intrinsic {
+        Some(kind) => intrinsic_main(element, used, kind, ctx, row, cross_extra, &cross_spec)?,
+        None => match definite_content(&main_spec, used, main_extra, main_basis) {
+            Some(value) => value,
+            None if row => content_inline_intrinsic(element, ctx)?.1,
+            None => measure_block_main(element, used, ctx, cross_extra, &cross_spec)?,
+        },
     };
     let minimum = if row {
         &used.min_width
@@ -393,6 +442,7 @@ fn flex_item<'a>(
     };
     let min = match definite_content(minimum, used, main_extra, main_basis) {
         Some(value) => value,
+        None if row => content_inline_intrinsic(element, ctx)?.0,
         None => block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?.0,
     };
     let max = definite_content(maximum, used, main_extra, main_basis);
@@ -515,6 +565,163 @@ fn clamp_size(value: f64, min: f64, max: Option<f64>) -> f64 {
         Some(max) => value.clamp(min, max.max(min)),
         None => value.max(min),
     }
+}
+
+/// Intrinsic keywords accepted by `flex-basis`.
+///
+/// Spec: CSS Flexbox Level 1 §7.2.3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intrinsic {
+    MinContent,
+    MaxContent,
+    FitContent,
+    Content,
+}
+
+fn flex_basis_intrinsic(style: &ComputedStyle) -> Option<Intrinsic> {
+    let PropertyValue::Keyword(keyword) = style.get("flex-basis")? else {
+        return None;
+    };
+    match keyword.as_str() {
+        "content" => Some(Intrinsic::Content),
+        "min-content" => Some(Intrinsic::MinContent),
+        "max-content" => Some(Intrinsic::MaxContent),
+        "fit-content" => Some(Intrinsic::FitContent),
+        _ => None,
+    }
+}
+
+/// Resolves an intrinsic `flex-basis` keyword to a content-box main size.
+///
+/// Spec: CSS Flexbox Level 1 §7.2.3 and §9.9.1. `content` sizes from the
+/// item's own content, `min-content` and `max-content` pick the matching
+/// inline-axis contribution, and `fit-content` uses the max-content size
+/// because the available space is not known while bases are resolved. In the
+/// block axis the item is measured with the same content pass used for an
+/// automatic basis: the engine does not track block-axis min/max-content sizes
+/// separately.
+fn intrinsic_main(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    kind: Intrinsic,
+    ctx: &FlexCtx<'_>,
+    row: bool,
+    cross_extra: f64,
+    cross_spec: &Specified,
+) -> Result<f64, LayoutError> {
+    if !row {
+        return measure_block_main(element, used, ctx, cross_extra, cross_spec);
+    }
+    let (min, max) = content_inline_intrinsic(element, ctx)?;
+    Ok(match kind {
+        Intrinsic::MinContent => min,
+        Intrinsic::MaxContent | Intrinsic::FitContent | Intrinsic::Content => max,
+    })
+}
+
+fn content_inline_intrinsic(
+    element: &ElementNode<'_>,
+    ctx: &FlexCtx<'_>,
+) -> Result<(f64, f64), LayoutError> {
+    inline_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)
+}
+
+/// Inline-axis min/max-content size of an element's content.
+///
+/// Spec: CSS Flexbox Level 1 §9.9.1. A nested flex container sums the items'
+/// contributions instead of collapsing to the largest sibling as the block
+/// formatting path does. Single-line row containers sum their min-content
+/// contributions because they cannot wrap; multi-line containers use the
+/// largest one.
+fn inline_intrinsic(
+    element: &ElementNode<'_>,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    let used = resolve(element.style, inherited)?;
+    if !matches!(used.display, Display::Flex | Display::InlineFlex) {
+        return block::content_intrinsic(element, fonts, inherited);
+    }
+    let next = inherited.child(&used);
+    let row = flex_direction(element.style)?.row;
+    let wrap = flex_wrap(element.style)?.wrap;
+    let gap = used::gap_px(
+        element.style,
+        if row { "column-gap" } else { "row-gap" },
+        used.font_size,
+        used.root_font_size,
+        None,
+    )?;
+    let mut largest_min = 0.0_f64;
+    let mut sum_min = 0.0_f64;
+    let mut total_max = 0.0_f64;
+    let mut count = 0usize;
+    for child in &element.children {
+        let Node::Element(child) = child else {
+            return Err(LayoutError::unsupported("display", "flex-text"));
+        };
+        let child_used = resolve(child.style, &next)?;
+        if child_used.display == Display::None || child_used.position.is_out_of_flow() {
+            continue;
+        }
+        if child_used.float_side.is_some() {
+            return Err(LayoutError::unsupported("float", "flex-item"));
+        }
+        let (min, max) = inline_contribution(child, &child_used, fonts, &next)?;
+        largest_min = largest_min.max(min);
+        sum_min += min;
+        total_max = if row {
+            total_max + max
+        } else {
+            total_max.max(max)
+        };
+        count += 1;
+    }
+    let gap_total = if count > 1 {
+        gap * unit_px(count - 1)
+    } else {
+        0.0
+    };
+    let min = if row && !wrap {
+        sum_min + gap_total
+    } else {
+        largest_min
+    };
+    let max = if row {
+        total_max + gap_total
+    } else {
+        total_max
+    };
+    Ok((min, max))
+}
+
+/// Margin-box inline min/max-content contribution of one flex item.
+///
+/// Spec: CSS Flexbox Level 1 §9.9.1. A definite `width` contributes as a fixed
+/// size; otherwise the contribution is the item's own intrinsic size.
+fn inline_contribution(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    let font = used.font_size;
+    let root = used.root_font_size;
+    let border_padding = used.border.horizontal()
+        + used::padding_px(&used.padding.left, font, root, 0.0)
+        + used::padding_px(&used.padding.right, font, root, 0.0);
+    let margins = used::margin_px(&used.margin.left, font, root, 0.0).unwrap_or(0.0)
+        + used::margin_px(&used.margin.right, font, root, 0.0).unwrap_or(0.0);
+    let outer = border_padding + margins;
+    if let SpecifiedPx::Px(width) = resolve_specified(&used.width, font, root, None) {
+        let content = match used.box_sizing {
+            BoxSizing::BorderBox => (width - border_padding).max(0.0),
+            BoxSizing::ContentBox => width.max(0.0),
+        };
+        return Ok((content + outer, content + outer));
+    }
+    let (min, max) = inline_intrinsic(element, fonts, inherited)?;
+    Ok((min + outer, max + outer))
 }
 
 fn outer_main(item: &FlexItem<'_>) -> f64 {
@@ -686,6 +893,12 @@ fn resolve_flexible(
     target
 }
 
+/// Sizes each flex line's cross axis.
+///
+/// Spec: CSS Flexbox Level 1 §9.4. A single-line container with a definite
+/// cross size gives its only line the container's inner cross size. A
+/// multi-line container sizes lines from their items, then `align-content:
+/// stretch` grows them to fill the container.
 fn line_cross_sizes(
     items: &[FlexItem<'_>],
     lines: &[Vec<usize>],
@@ -693,6 +906,7 @@ fn line_cross_sizes(
     ctx: &FlexCtx<'_>,
 ) -> Result<Vec<f64>, LayoutError> {
     if lines.len() == 1
+        && !ctx.wrap.wrap
         && let Some(limit) = ctx.cross_limit
     {
         return Ok(vec![limit]);
@@ -705,7 +919,7 @@ fn line_cross_sizes(
         }
         sizes.push(cross);
     }
-    if sizes.len() > 1
+    if ctx.wrap.wrap
         && ctx.align_content == ContentAlign::Stretch
         && let Some(limit) = ctx.cross_limit
     {
@@ -727,7 +941,7 @@ fn item_outer_cross(
         let laid = layout_item(item, ctx, Some(main_content), None)?;
         return Ok(laid.fragment.rect.height + margin);
     }
-    let (min, max) = block::content_intrinsic(item.element, ctx.env.ctx.fonts, &ctx.inherited)?;
+    let (min, max) = content_inline_intrinsic(item.element, ctx)?;
     // Spec: CSS Flexbox Level 1 §9.4. The hypothetical cross size is
     // fit-content for an automatic cross size in a column container.
     let content = match ctx.cross_limit {
@@ -815,15 +1029,17 @@ fn place_lines(
 ) -> Result<(), LayoutError> {
     let content_cross = cross_span(packed.line_cross, ctx.cross_gap);
     let cross_box = ctx.cross_limit.unwrap_or(content_cross);
+    let free = cross_box - content_cross;
+    let (offset, spacing) = ctx.align_content.distribute(free, packed.lines.len());
     let origin_x = ctx.env.style.border.left + ctx.env.metrics.padding.left;
-    let mut cursor = 0.0;
+    let mut cursor = offset;
     for slot in 0..packed.lines.len() {
         let line_cross = packed.line_cross[slot];
         let line_at = ctx.cross_axis.physical(cross_box, cursor, line_cross);
         place_line(ctx, packed, slot, origin_x, origin_y, line_at, out)?;
         cursor += line_cross;
         if slot + 1 != packed.lines.len() {
-            cursor += ctx.cross_gap;
+            cursor += ctx.cross_gap + spacing;
         }
     }
     Ok(())

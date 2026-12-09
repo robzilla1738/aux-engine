@@ -56,7 +56,8 @@ fn javascript_builds_a_real_dom_tree() -> TestResult {
     assert_eq!(
         window
             .eval(
-                "Object.getPrototypeOf(span) === Object.getPrototypeOf(document.createElement('b'))"
+                "Object.getPrototypeOf(span) === HTMLSpanElement.prototype \
+                 && Object.getPrototypeOf(document.createElement('b')) === HTMLElement.prototype"
             )?
             .value,
         "true"
@@ -909,5 +910,66 @@ fn node_value_ownership_and_document_title_reach_the_real_tree() -> TestResult {
         .ok_or_else(|| missing("head has no title"))?;
     assert_eq!(document.element_local_name(title)?, "title");
     assert_eq!(document.text_content(title)?, "Again");
+    Ok(())
+}
+
+/// Web IDL interface objects and the static collection shapes over the runtime
+/// `ae-dom` tree.
+///
+/// Spec: WHATWG Web IDL §3.7.1, WHATWG DOM §4.4/§4.6/§4.8/§4.9 and WHATWG
+/// HTML §4.4. Liveness is explicitly out of scope: each read is a snapshot.
+#[test]
+fn interface_objects_and_collections_are_visible_to_script() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var div = document.createElement('div');
+        div.className = 'probe';
+        document.body.appendChild(div);
+        var span = document.createElement('span');
+        div.appendChild(span);
+        var found = document.querySelectorAll('div');
+        var byClass = document.getElementsByClassName('probe');
+        var children = document.body.children;
+        var kids = div.childNodes;
+        ",
+    )?;
+
+    for source in [
+        "typeof NodeList === 'function'",
+        "typeof HTMLCollection === 'function'",
+        "typeof HTMLDivElement === 'function'",
+        "div instanceof HTMLDivElement",
+        "div instanceof HTMLElement",
+        "div instanceof Element",
+        "div instanceof Node",
+        "span instanceof HTMLSpanElement",
+        "document.body instanceof HTMLElement",
+        "document.documentElement instanceof HTMLElement",
+        "document instanceof Document",
+        "document.childNodes instanceof NodeList",
+        "found instanceof NodeList",
+        "Array.isArray(found) === false",
+        "found.length >= 1",
+        "found[0] === div",
+        "found.item(0) === div",
+        "found.item(99) === null",
+        "byClass instanceof HTMLCollection",
+        "byClass instanceof HTMLCollection && !(byClass instanceof NodeList)",
+        "byClass.item(0) === div",
+        "children instanceof HTMLCollection",
+        "children.item(0) === div",
+        "children[0] === div",
+        "kids instanceof NodeList",
+        "Array.isArray(kids) === false",
+        "kids.length === 1",
+        "kids[0] === span",
+        "kids.item(0) === span",
+        "kids.item(1) === null",
+        "div.querySelectorAll('span')[0] === span",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
     Ok(())
 }

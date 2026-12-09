@@ -144,6 +144,12 @@ pub(crate) const KIND_INTL: u8 = 40;
 /// the full `u64` is exact; `proto` selects `Node`, `Element`, or `Text`
 /// wrapper behavior. The host, not the VM, interprets the handle.
 pub(crate) const KIND_DOM_NODE: u8 = 42;
+/// Host-backed static DOM collection (`NodeList` or `HTMLCollection`).
+/// `target` holds the hidden array of wrapper values, `length` snapshots its
+/// size, and `primitive_id` selects `NodeList` (`0`) or `HTMLCollection` (`1`).
+/// The own indexed properties mirror `target` so ordinary indexed reads,
+/// `Object.keys`, and `hasOwnProperty` need no exotic internal methods.
+pub(crate) const KIND_DOM_COLLECTION: u8 = 44;
 /// Host-backed DOM event (`Event` or `CustomEvent`). `text` is the event type,
 /// `primitive_id` packs the boolean and phase slots, `number` is `timeStamp`,
 /// `keys` stores the target and current-target node handles as decimal, and

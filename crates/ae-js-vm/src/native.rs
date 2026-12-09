@@ -489,6 +489,23 @@ pub(crate) const N_DOM_NODE_VALUE_SET: u32 = 979;
 pub(crate) const N_DOM_TITLE: u32 = 980;
 /// `Document.title` setter.
 pub(crate) const N_DOM_TITLE_SET: u32 = 981;
+/// Web IDL interface object call/construct: always "Illegal constructor"
+/// (WHATWG Web IDL §3.7.1).
+pub(crate) const N_DOM_ILLEGAL_CTOR: u32 = 983;
+/// `NodeList.prototype.length` / `HTMLCollection.prototype.length` getter.
+pub(crate) const N_DOM_COLLECTION_LENGTH: u32 = 984;
+/// `NodeList.prototype.item` / `HTMLCollection.prototype.item`.
+pub(crate) const N_DOM_COLLECTION_ITEM: u32 = 985;
+/// `HTMLCollection.prototype.namedItem`.
+pub(crate) const N_DOM_COLLECTION_NAMED_ITEM: u32 = 986;
+/// `NodeList.prototype.forEach`.
+pub(crate) const N_DOM_NODE_LIST_FOR_EACH: u32 = 987;
+/// `NodeList.prototype.values` and `[Symbol.iterator]`.
+pub(crate) const N_DOM_NODE_LIST_VALUES: u32 = 988;
+/// `NodeList.prototype.keys`.
+pub(crate) const N_DOM_NODE_LIST_KEYS: u32 = 989;
+/// `NodeList.prototype.entries`.
+pub(crate) const N_DOM_NODE_LIST_ENTRIES: u32 = 990;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -606,6 +623,20 @@ pub(crate) const DOM_CACHE_ROOT: &str = "web.dom.cache";
 pub(crate) const DOM_NODE_PROTO_ROOT: &str = "web.dom.node.proto";
 /// Hidden root of `Element.prototype`-shaped wrappers.
 pub(crate) const DOM_ELEMENT_PROTO_ROOT: &str = "web.dom.element.proto";
+/// Hidden root of `HTMLElement.prototype`-shaped wrappers (WHATWG HTML §4.4).
+pub(crate) const DOM_HTML_ELEMENT_PROTO_ROOT: &str = "web.dom.htmlElement.proto";
+/// Hidden root of `HTMLDivElement.prototype`-shaped wrappers.
+pub(crate) const DOM_HTML_DIV_PROTO_ROOT: &str = "web.dom.htmlDivElement.proto";
+/// Hidden root of `HTMLSpanElement.prototype`-shaped wrappers.
+pub(crate) const DOM_HTML_SPAN_PROTO_ROOT: &str = "web.dom.htmlSpanElement.proto";
+/// Hidden root of `HTMLUnknownElement.prototype`-shaped wrappers.
+pub(crate) const DOM_HTML_UNKNOWN_PROTO_ROOT: &str = "web.dom.htmlUnknownElement.proto";
+/// Hidden root of `CharacterData.prototype`-shaped wrappers (WHATWG DOM §4.10).
+pub(crate) const DOM_CHARACTER_DATA_PROTO_ROOT: &str = "web.dom.characterData.proto";
+/// Hidden root of `NodeList.prototype` (WHATWG DOM §4.8).
+pub(crate) const DOM_NODE_LIST_PROTO_ROOT: &str = "web.dom.nodeList.proto";
+/// Hidden root of `HTMLCollection.prototype` (WHATWG DOM §4.9).
+pub(crate) const DOM_HTML_COLLECTION_PROTO_ROOT: &str = "web.dom.htmlCollection.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 /// Hidden root of `Document.prototype`-shaped wrappers.
@@ -4575,6 +4606,14 @@ pub(crate) fn call<'gc>(
         N_DOM_NODE_VALUE_SET => vm.dom_set_node_value(this, arg(0)),
         N_DOM_TITLE => vm.dom_title(this),
         N_DOM_TITLE_SET => vm.dom_set_title(this, arg(0)),
+        N_DOM_ILLEGAL_CTOR => Err(vm.type_error("Illegal constructor")),
+        N_DOM_COLLECTION_LENGTH => vm.dom_collection_length(this),
+        N_DOM_COLLECTION_ITEM => vm.dom_collection_item(this, arg(0)),
+        N_DOM_COLLECTION_NAMED_ITEM => vm.dom_collection_named_item(this, arg(0)),
+        N_DOM_NODE_LIST_FOR_EACH => vm.dom_node_list_for_each(this, arg(0), arg(1)),
+        N_DOM_NODE_LIST_VALUES => vm.dom_node_list_iterator(this, "values"),
+        N_DOM_NODE_LIST_KEYS => vm.dom_node_list_iterator(this, "keys"),
+        N_DOM_NODE_LIST_ENTRIES => vm.dom_node_list_iterator(this, "entries"),
         N_DOM_ADD_LISTENER => vm.dom_add_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_REMOVE_LISTENER => vm.dom_remove_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_DISPATCH_EVENT => vm.dom_dispatch_event(this, arg(0), args.len()),
@@ -11349,21 +11388,54 @@ pub(crate) struct InstalledDom {
     pub cache: Root<JsCell>,
     pub node_proto: Root<JsCell>,
     pub element_proto: Root<JsCell>,
+    pub html_element_proto: Root<JsCell>,
+    pub html_div_proto: Root<JsCell>,
+    pub html_span_proto: Root<JsCell>,
+    pub html_unknown_proto: Root<JsCell>,
+    pub character_data_proto: Root<JsCell>,
     pub text_proto: Root<JsCell>,
     pub document_proto: Root<JsCell>,
     pub fragment_proto: Root<JsCell>,
     pub comment_proto: Root<JsCell>,
     pub doctype_proto: Root<JsCell>,
+    pub node_list_proto: Root<JsCell>,
+    pub html_collection_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
     pub last_error: Root<JsCell>,
 }
 
-/// Installs the global `document`, the wrapper prototypes, and the handle cache.
+/// A Web IDL interface object (WHATWG Web IDL §3.7.1).
 ///
-/// Spec: WHATWG HTML §7.3 (`Window.document`) and WHATWG DOM §4.4–§4.6. The
-/// wrapper prototypes are hidden roots rather than global constructors, so a
+/// The function object always throws `TypeError: Illegal constructor` when
+/// called or constructed, because every platform object is created by the host.
+/// `prototype` is the existing wrapper prototype and has exactly the Web IDL
+/// attributes; `constructor` on the prototype points back at the interface
+/// object. A child interface inherits its parent interface object so static
+/// members resolve through the chain.
+fn def_interface<'gc>(
+    scope: &mut GcScope<'gc>,
+    name: &str,
+    proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    parent: Option<Gc<'gc, JsCell>>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = make_fn(scope, name, 0, N_DOM_ILLEGAL_CTOR, function_proto, true)?;
+    if let Some(parent) = parent {
+        set_proto(scope, ctor, parent)?;
+    }
+    def_gc(scope, ctor, "prototype", proto, false, false, false)?;
+    def_gc(scope, proto, "constructor", ctor, true, false, true)?;
+    Ok(ctor)
+}
+
+/// Installs the global `document`/interface objects, the wrapper prototypes, and
+/// the handle cache.
+///
+/// Spec: WHATWG HTML §7.3 (`Window.document`) and WHATWG DOM §4.4–§4.6, plus
+/// WHATWG Web IDL §3.7.1 for the interface objects. The wrapper prototypes are
+/// hidden roots as well as the `prototype` of a global interface object, so a
 /// script cannot construct a forged wrapper: only the host can supply a handle,
 /// and the receiver brand is the [`KIND_DOM_NODE`] cell kind.
 ///
@@ -11383,6 +11455,27 @@ pub(crate) fn install_dom(
 
     let node_proto = ordinary(scope)?;
     set_proto(scope, node_proto, object_proto)?;
+    // Web IDL §3.7.1: `Node` is an interface object. Its prototype is the
+    // existing wrapper prototype; only the host creates instances, so both
+    // `Node()` and `new Node()` throw "Illegal constructor".
+    let node_ctor = def_interface(scope, "Node", node_proto, function_proto, None)?;
+    // The WebIDL constants live on both the interface object and its prototype
+    // (WHATWG DOM §4.4).
+    for (name, value) in [
+        ("ELEMENT_NODE", 1.0),
+        ("ATTRIBUTE_NODE", 2.0),
+        ("TEXT_NODE", 3.0),
+        ("CDATA_SECTION_NODE", 4.0),
+        ("PROCESSING_INSTRUCTION_NODE", 7.0),
+        ("COMMENT_NODE", 8.0),
+        ("DOCUMENT_NODE", 9.0),
+        ("DOCUMENT_TYPE_NODE", 10.0),
+        ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    ] {
+        let bits = value::float_bits(value);
+        def_num(scope, node_ctor, name, bits, false, false, false)?;
+        def_num(scope, node_proto, name, bits, false, false, false)?;
+    }
     install(
         scope,
         node_proto,
@@ -11539,6 +11632,52 @@ pub(crate) fn install_dom(
 
     let element_proto = ordinary(scope)?;
     set_proto(scope, element_proto, node_proto)?;
+    let element_ctor = def_interface(
+        scope,
+        "Element",
+        element_proto,
+        function_proto,
+        Some(node_ctor),
+    )?;
+    // WHATWG HTML §4.4: `HTMLElement` and the element-specific interfaces chain
+    // through the generic DOM `Element.prototype`. Wrapper selection in
+    // `dom_wrap` picks the most specific installed prototype by tag name.
+    let html_element_proto = ordinary(scope)?;
+    set_proto(scope, html_element_proto, element_proto)?;
+    let html_element_ctor = def_interface(
+        scope,
+        "HTMLElement",
+        html_element_proto,
+        function_proto,
+        Some(element_ctor),
+    )?;
+    let html_div_proto = ordinary(scope)?;
+    set_proto(scope, html_div_proto, html_element_proto)?;
+    let html_div_ctor = def_interface(
+        scope,
+        "HTMLDivElement",
+        html_div_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    let html_span_proto = ordinary(scope)?;
+    set_proto(scope, html_span_proto, html_element_proto)?;
+    let html_span_ctor = def_interface(
+        scope,
+        "HTMLSpanElement",
+        html_span_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    let html_unknown_proto = ordinary(scope)?;
+    set_proto(scope, html_unknown_proto, html_element_proto)?;
+    let html_unknown_ctor = def_interface(
+        scope,
+        "HTMLUnknownElement",
+        html_unknown_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
     install(
         scope,
         element_proto,
@@ -11651,6 +11790,13 @@ pub(crate) fn install_dom(
     // may not have them.
     let document_proto = ordinary(scope)?;
     set_proto(scope, document_proto, node_proto)?;
+    let document_ctor = def_interface(
+        scope,
+        "Document",
+        document_proto,
+        function_proto,
+        Some(node_ctor),
+    )?;
     install(
         scope,
         document_proto,
@@ -11741,6 +11887,13 @@ pub(crate) fn install_dom(
     // `DocumentFragment` (WHATWG DOM §4.12): Node members plus the `ParentNode` queries.
     let fragment_proto = ordinary(scope)?;
     set_proto(scope, fragment_proto, node_proto)?;
+    let fragment_ctor = def_interface(
+        scope,
+        "DocumentFragment",
+        fragment_proto,
+        function_proto,
+        Some(node_ctor),
+    )?;
     install(
         scope,
         fragment_proto,
@@ -11761,18 +11914,54 @@ pub(crate) fn install_dom(
         ],
     )?;
 
-    // `Comment` (WHATWG DOM §4.14) and `Text` (§4.10) share `CharacterData.data`.
+    // `CharacterData` (WHATWG DOM §4.10) is abstract and owns `data`; `Text`
+    // (§4.10) and `Comment` (§4.14) are its concrete interfaces.
+    let character_data_proto = ordinary(scope)?;
+    set_proto(scope, character_data_proto, node_proto)?;
+    def_accessor(
+        scope,
+        character_data_proto,
+        "data",
+        N_DOM_DATA,
+        function_proto,
+    )?;
+    let character_data_ctor = def_interface(
+        scope,
+        "CharacterData",
+        character_data_proto,
+        function_proto,
+        Some(node_ctor),
+    )?;
     let text_proto = ordinary(scope)?;
-    set_proto(scope, text_proto, node_proto)?;
-    def_accessor(scope, text_proto, "data", N_DOM_DATA, function_proto)?;
+    set_proto(scope, text_proto, character_data_proto)?;
+    let text_ctor = def_interface(
+        scope,
+        "Text",
+        text_proto,
+        function_proto,
+        Some(character_data_ctor),
+    )?;
     let comment_proto = ordinary(scope)?;
-    set_proto(scope, comment_proto, node_proto)?;
-    def_accessor(scope, comment_proto, "data", N_DOM_DATA, function_proto)?;
+    set_proto(scope, comment_proto, character_data_proto)?;
+    let comment_ctor = def_interface(
+        scope,
+        "Comment",
+        comment_proto,
+        function_proto,
+        Some(character_data_ctor),
+    )?;
 
     // `DocumentType` (WHATWG DOM §4.13). This tier does not implement
     // `before`/`after`/`replaceWith`, and a doctype's only parent is a document.
     let doctype_proto = ordinary(scope)?;
     set_proto(scope, doctype_proto, node_proto)?;
+    let doctype_ctor = def_interface(
+        scope,
+        "DocumentType",
+        doctype_proto,
+        function_proto,
+        Some(node_ctor),
+    )?;
     for (key, id) in [
         ("name", N_DOM_NODE_NAME),
         ("publicId", N_DOM_DOCTYPE_PUBLIC_ID),
@@ -11780,6 +11969,122 @@ pub(crate) fn install_dom(
     ] {
         def_accessor(scope, doctype_proto, key, id, function_proto)?;
     }
+
+    // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) are static,
+    // host-snapshotted collections. The prototype carries `length` and `item`;
+    // indexed reads are own non-writable properties on each instance, which is
+    // also what `Object.keys` and `hasOwnProperty` observe.
+    let node_list_proto = ordinary(scope)?;
+    set_proto(scope, node_list_proto, object_proto)?;
+    install(
+        scope,
+        node_list_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "item",
+                id: N_DOM_COLLECTION_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "forEach",
+                id: N_DOM_NODE_LIST_FOR_EACH,
+                length: 1,
+            },
+            Method {
+                name: "keys",
+                id: N_DOM_NODE_LIST_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "entries",
+                id: N_DOM_NODE_LIST_ENTRIES,
+                length: 0,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        node_list_proto,
+        "length",
+        N_DOM_COLLECTION_LENGTH,
+        function_proto,
+    )?;
+    // Web IDL §3.7.5: an iterable's `@@iterator` is its `values` method, one
+    // function object under both keys.
+    let node_list_values = make_fn(
+        scope,
+        "values",
+        0,
+        N_DOM_NODE_LIST_VALUES,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        node_list_proto,
+        "values",
+        node_list_values,
+        true,
+        false,
+        true,
+    )?;
+    def_sym(scope, node_list_proto, SYM_ITERATOR, node_list_values)?;
+    let node_list_ctor = def_interface(scope, "NodeList", node_list_proto, function_proto, None)?;
+
+    let html_collection_proto = ordinary(scope)?;
+    set_proto(scope, html_collection_proto, object_proto)?;
+    install(
+        scope,
+        html_collection_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "item",
+                id: N_DOM_COLLECTION_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "namedItem",
+                id: N_DOM_COLLECTION_NAMED_ITEM,
+                length: 1,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        html_collection_proto,
+        "length",
+        N_DOM_COLLECTION_LENGTH,
+        function_proto,
+    )?;
+    // WHATWG DOM §4.9: `HTMLCollection` has `@@iterator` but no `values`,
+    // `entries`, or `forEach` members.
+    let html_collection_iter = make_fn(
+        scope,
+        "[Symbol.iterator]",
+        0,
+        N_DOM_NODE_LIST_VALUES,
+        function_proto,
+        false,
+    )?;
+    def_sym(
+        scope,
+        html_collection_proto,
+        SYM_ITERATOR,
+        html_collection_iter,
+    )?;
+    let html_collection_ctor = def_interface(
+        scope,
+        "HTMLCollection",
+        html_collection_proto,
+        function_proto,
+        None,
+    )?;
 
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
@@ -11975,45 +12280,46 @@ pub(crate) fn install_dom(
     // conventional aliases point at it directly (WHATWG HTML §7.3).
     def_gc(scope, global, "window", global, false, true, false)?;
     def_gc(scope, global, "self", global, false, true, false)?;
-    // `Node` is the interface object for the wrapper prototype. It is not a
-    // constructor; every wrapper is host-created. The WebIDL constants live on
-    // both the interface object and its prototype (WHATWG DOM §4.4).
-    let node_ctor = make_fn(scope, "Node", 0, N_THROW_TYPE_ERROR, function_proto, false)?;
-    def_gc(
-        scope,
-        node_ctor,
-        "prototype",
-        node_proto,
-        false,
-        false,
-        false,
-    )?;
-    for (name, value) in [
-        ("ELEMENT_NODE", 1.0),
-        ("ATTRIBUTE_NODE", 2.0),
-        ("TEXT_NODE", 3.0),
-        ("CDATA_SECTION_NODE", 4.0),
-        ("PROCESSING_INSTRUCTION_NODE", 7.0),
-        ("COMMENT_NODE", 8.0),
-        ("DOCUMENT_NODE", 9.0),
-        ("DOCUMENT_TYPE_NODE", 10.0),
-        ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    // Web IDL §3.7.1: each interface is a function object with a non-writable,
+    // non-enumerable, non-configurable `prototype`; calling or constructing it
+    // throws "Illegal constructor" because every instance is host-created.
+    // Interface objects inherit their parent interface object, so static
+    // members resolve through the chain exactly as in `Element` -> `Node`.
+    for (name, ctor) in [
+        ("Node", node_ctor),
+        ("Element", element_ctor),
+        ("HTMLElement", html_element_ctor),
+        ("HTMLDivElement", html_div_ctor),
+        ("HTMLSpanElement", html_span_ctor),
+        ("HTMLUnknownElement", html_unknown_ctor),
+        ("CharacterData", character_data_ctor),
+        ("Text", text_ctor),
+        ("Comment", comment_ctor),
+        ("Document", document_ctor),
+        ("DocumentFragment", fragment_ctor),
+        ("DocumentType", doctype_ctor),
+        ("NodeList", node_list_ctor),
+        ("HTMLCollection", html_collection_ctor),
     ] {
-        let bits = value::float_bits(value);
-        def_num(scope, node_ctor, name, bits, false, false, false)?;
-        def_num(scope, node_proto, name, bits, false, false, false)?;
+        def_gc(scope, global, name, ctor, true, false, true)?;
     }
-    def_gc(scope, global, "Node", node_ctor, false, false, true)?;
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,
         node_proto: scope.root(node_proto)?,
         element_proto: scope.root(element_proto)?,
+        html_element_proto: scope.root(html_element_proto)?,
+        html_div_proto: scope.root(html_div_proto)?,
+        html_span_proto: scope.root(html_span_proto)?,
+        html_unknown_proto: scope.root(html_unknown_proto)?,
+        character_data_proto: scope.root(character_data_proto)?,
         text_proto: scope.root(text_proto)?,
         document_proto: scope.root(document_proto)?,
         fragment_proto: scope.root(fragment_proto)?,
         comment_proto: scope.root(comment_proto)?,
         doctype_proto: scope.root(doctype_proto)?,
+        node_list_proto: scope.root(node_list_proto)?,
+        html_collection_proto: scope.root(html_collection_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         listeners: scope.root(listeners)?,

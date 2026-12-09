@@ -309,6 +309,30 @@ impl Realm {
             .register_named_root(native::DOM_ELEMENT_PROTO_ROOT, &installed.element_proto)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_HTML_ELEMENT_PROTO_ROOT,
+                &installed.html_element_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_HTML_DIV_PROTO_ROOT, &installed.html_div_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_HTML_SPAN_PROTO_ROOT, &installed.html_span_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_HTML_UNKNOWN_PROTO_ROOT,
+                &installed.html_unknown_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_CHARACTER_DATA_PROTO_ROOT,
+                &installed.character_data_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_TEXT_PROTO_ROOT, &installed.text_proto)
             .map_err(host_gc)?;
         self.heap
@@ -322,6 +346,15 @@ impl Realm {
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_DOCTYPE_PROTO_ROOT, &installed.doctype_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_NODE_LIST_PROTO_ROOT, &installed.node_list_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_HTML_COLLECTION_PROTO_ROOT,
+                &installed.html_collection_proto,
+            )
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)

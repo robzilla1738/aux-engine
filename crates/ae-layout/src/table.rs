@@ -1,13 +1,22 @@
 //! Fixed and auto table layout for a row and cell grid.
 //!
 //! Spec: CSS 2.2 §17.3 (columns), §17.4 (captions), §17.5.1 (spanned cells),
-//! §17.5.2.1 (fixed layout), §17.5.2.2 (automatic layout), and §17.6.1.
-//! Only `border-collapse: separate` is implemented. Each column box is one
-//! column. A definite column width sets that column in fixed layout and is a
-//! minimum in automatic layout. `visibility: collapse` removes a column or
-//! row after those widths are solved: the table shrinks by that track, and
-//! the other tracks keep their sizes. Captions are block boxes outside the
-//! table grid border. Cells are monolithic.
+//! §17.5.2.1 (fixed layout), §17.5.2.2 (automatic layout), §17.6.1 (separated
+//! borders), and §17.6.2 (collapsing borders).
+//!
+//! Both border models are implemented. In the separated model each cell keeps
+//! its own border and `border-spacing` separates the cells. In the collapsing
+//! model the borders are centered on the grid lines, so a cell's border box is
+//! the grid cell itself and the inner half of each collapsed border is inset
+//! into the cell (CSS 2.2 §17.6.2). The table has no padding in that model, its
+//! border box is the grid, and the collapsed border at every edge is chosen by
+//! the conflict-resolution rules of §17.6.2.1.
+//!
+//! Each column box is one column. A definite column width sets that column in
+//! fixed layout and is a minimum in automatic layout. `visibility: collapse`
+//! removes a column or row after those widths are solved: the table shrinks by
+//! that track, and the other tracks keep their sizes. Captions are block boxes
+//! outside the table grid border. Cells are monolithic.
 //!
 //! # Spanned cells
 //!
@@ -35,7 +44,7 @@ use ae_text::FontSet;
 use crate::block::{self, BlockContext, BoxEnv, BoxMetrics, FlowState, LaidBox};
 use crate::error::LayoutError;
 use crate::flow::{self, shift_fragment, unit_px};
-use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
+use crate::fragment::{Fragment, FragmentKind, PhysicalRect, SideEdges};
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
     self, Display, Inherited, Role, Specified, SpecifiedPx, UsedStyle, resolve, resolve_specified,
@@ -66,10 +75,24 @@ pub(crate) fn assign_auto_width(
     ctx: &BlockContext<'_>,
     metrics: &mut BoxMetrics,
 ) -> Result<(), LayoutError> {
-    require_separate(element.style)?;
-    if width_is_definite(style, ctx) {
-        return Ok(());
+    match border_mode(element.style)? {
+        BorderModel::Separate => {
+            if width_is_definite(style, ctx) {
+                return Ok(());
+            }
+            assign_separate_width(element, style, ctx, metrics)
+        }
+        BorderModel::Collapse => assign_collapse_width(element, style, ctx, metrics),
     }
+}
+
+/// Shrink-to-fit width for the separated border model.
+fn assign_separate_width(
+    element: &ElementNode<'_>,
+    style: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    metrics: &mut BoxMetrics,
+) -> Result<(), LayoutError> {
     let inherited = ctx.inherited.child(style);
     let rows = collect_rows(element, &inherited, &RowPlace::root(), false)?;
     let (gap_x, _) = spacing(element.style, style.font_size, style.root_font_size)?;
@@ -105,15 +128,72 @@ pub(crate) fn assign_auto_width(
     Ok(())
 }
 
+/// Shrink-to-fit width for the collapsing border model.
+///
+/// CSS 2.2 §17.6.2: the table has no padding and its border box is the grid,
+/// so the grid width is also the table's border-box width. The width property
+/// of a table is already a border-box width in this model; a definite value is
+/// used as-is instead of having the table's border and padding added.
+fn assign_collapse_width(
+    element: &ElementNode<'_>,
+    style: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    metrics: &mut BoxMetrics,
+) -> Result<(), LayoutError> {
+    let inherited = ctx.inherited.child(style);
+    let rows = collect_rows(element, &inherited, &RowPlace::root(), false)?;
+    let declared = collect_columns(element, &inherited, None)?;
+    let count = column_count(&rows).max(declared.boxes.len());
+    let borders = collapse_borders(&rows, &declared, borders_of(element.style, style)?, count);
+    let (cap_min, cap_max) = caption_limits(element, &inherited, ctx.fonts)?;
+    let content = if let Some(width) = definite_width(style, ctx) {
+        width
+    } else if count == 0 && cap_max <= flow::EPS {
+        0.0
+    } else {
+        let (mut min, mut max) = if count == 0 {
+            (0.0, 0.0)
+        } else {
+            let mut prefs = collapse_column_prefs(&rows, count, &borders, None, ctx.fonts)?;
+            apply_column_prefs(&mut prefs, &declared);
+            (
+                prefs.iter().map(|pref| pref.min).sum::<f64>(),
+                prefs.iter().map(|pref| pref.max).sum::<f64>(),
+            )
+        };
+        min = min.max(cap_min);
+        max = max.max(cap_max);
+        let available = (ctx.constraint.available_inline
+            - metrics.solved.margin_left
+            - metrics.solved.margin_right)
+            .max(0.0);
+        available.clamp(min, max.max(min))
+    };
+    metrics.solved.content = content;
+    metrics.solved.border_box = content;
+    // The grid is the border box, so the trailing table border and padding must
+    // not grow the fragment again. Remove them from the content height that
+    // `border_box_height` adds back.
+    let chrome = style.border.vertical() + metrics.padding.vertical();
+    if let Some(height) = metrics.content_height {
+        metrics.content_height = Some((height - chrome).max(0.0));
+    }
+    Ok(())
+}
+
 pub(crate) fn layout(
     element: &ElementNode<'_>,
     env: &BoxEnv<'_>,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
-    require_separate(element.style)?;
-    let font = env.style.font_size;
-    let root = env.style.root_font_size;
-    let (gap_x, gap_y) = spacing(element.style, font, root)?;
+    let model = border_mode(element.style)?;
+    let (gap_x, gap_y) = match model {
+        // CSS 2.2 §17.6.1: `border-spacing` applies to separated borders only.
+        BorderModel::Separate => {
+            spacing(element.style, env.style.font_size, env.style.root_font_size)?
+        }
+        BorderModel::Collapse => (0.0, 0.0),
+    };
     let inherited = env.ctx.inherited.child(env.style);
     let captions = collect_captions(element, &inherited)?;
     let rows = collect_rows(element, &inherited, &RowPlace::root(), false)?;
@@ -128,6 +208,7 @@ pub(crate) fn layout(
             removed: columns.removed,
             gap_x,
             gap_y,
+            collapse: columns.borders,
         },
         state,
     )
@@ -137,6 +218,9 @@ struct ColumnLayout {
     widths: Vec<f64>,
     collapsed: Vec<bool>,
     removed: f64,
+    /// Collapsed border halves when `border-collapse: collapse`; `None` for the
+    /// separated model.
+    borders: Option<CollapseBorders>,
 }
 
 struct TableGrid {
@@ -145,6 +229,7 @@ struct TableGrid {
     removed: f64,
     gap_x: f64,
     gap_y: f64,
+    collapse: Option<CollapseBorders>,
 }
 
 fn column_widths(
@@ -153,6 +238,7 @@ fn column_widths(
     rows: &[RowRef<'_>],
     gap_x: f64,
 ) -> Result<ColumnLayout, LayoutError> {
+    let model = border_mode(element.style)?;
     let content = env.metrics.solved.content;
     let basis = if width_is_definite(env.style, env.ctx) {
         Some(content)
@@ -170,20 +256,52 @@ fn column_widths(
             widths: Vec::new(),
             collapsed: Vec::new(),
             removed: 0.0,
+            borders: match model {
+                BorderModel::Separate => None,
+                BorderModel::Collapse => Some(collapse_borders(
+                    rows,
+                    &declared,
+                    borders_of(element.style, env.style)?,
+                    0,
+                )),
+            },
         });
     }
     let target = (content - gap_x * unit_px(count + 1)).max(0.0);
+    let borders = match model {
+        BorderModel::Separate => None,
+        BorderModel::Collapse => Some(collapse_borders(
+            rows,
+            &declared,
+            borders_of(element.style, env.style)?,
+            count,
+        )),
+    };
     let widths = if fixed {
-        fixed_columns(rows.first(), &declared, count, target, basis)?
+        fixed_columns(
+            rows.first(),
+            &declared,
+            count,
+            target,
+            basis,
+            borders.as_ref(),
+        )?
     } else {
-        let mut prefs = column_prefs(rows, count, basis, env.ctx.fonts)?;
+        let mut prefs = match &borders {
+            Some(borders) => collapse_column_prefs(rows, count, borders, basis, env.ctx.fonts)?,
+            None => column_prefs(rows, count, basis, env.ctx.fonts)?,
+        };
         apply_column_prefs(&mut prefs, &declared);
         distribute_auto(&prefs, target)
     };
-    Ok(collapse_columns(widths, &declared.boxes))
+    Ok(collapse_columns(widths, &declared.boxes, borders))
 }
 
-fn collapse_columns(mut widths: Vec<f64>, boxes: &[ColumnBox]) -> ColumnLayout {
+fn collapse_columns(
+    mut widths: Vec<f64>,
+    boxes: &[ColumnBox],
+    borders: Option<CollapseBorders>,
+) -> ColumnLayout {
     let mut removed = 0.0_f64;
     let mut collapsed = Vec::new();
     for (index, column) in boxes.iter().enumerate() {
@@ -197,6 +315,7 @@ fn collapse_columns(mut widths: Vec<f64>, boxes: &[ColumnBox]) -> ColumnLayout {
         widths,
         collapsed,
         removed,
+        borders,
     }
 }
 
@@ -214,8 +333,21 @@ fn place(
     grid: &TableGrid,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
-    let origin_x = env.style.border.left + env.metrics.padding.left;
-    let origin_y = state.cursor;
+    // CSS 2.2 §17.6.2: the table has no padding in the collapsing model, and its
+    // border box is the grid. The table's own border and padding therefore do
+    // not offset the cells; they only feed the collapsed border choices.
+    let (origin_x, origin_y, chrome_bottom) = match grid.collapse {
+        Some(_) => (
+            0.0,
+            0.0,
+            env.metrics.padding.bottom + env.style.border.bottom,
+        ),
+        None => (
+            env.style.border.left + env.metrics.padding.left,
+            state.cursor,
+            0.0,
+        ),
+    };
     let content = (env.metrics.solved.content - grid.removed).max(0.0);
     let (mut laid_rows, heights) = measure_rows(env, rows, grid)?;
     let gaps = if rows.is_empty() {
@@ -247,44 +379,22 @@ fn place(
     let (top_caps, bottom_caps) = lay_captions(env, captions, border_box)?;
     let top_h: f64 = top_caps.iter().map(|caption| caption.rect.height).sum();
     let bottom_h: f64 = bottom_caps.iter().map(|caption| caption.rect.height).sum();
-    let mut y = origin_y + top_h + if rows.is_empty() { 0.0 } else { grid.gap_y };
-    for (index, row) in rows.iter().enumerate() {
-        if row.collapsed {
-            y += grid.gap_y;
-            continue;
-        }
-        let height = final_heights[index];
-        let mut row_box = Fragment::new(
-            FragmentKind::TableRow,
-            PhysicalRect::new(origin_x, y, content, height),
-        );
-        pack_cells(
-            row,
-            &mut laid_rows[index],
-            &Pack {
-                columns: &grid.columns,
-                heights: &final_heights,
-                origin_x,
-                y,
-                gap_x: grid.gap_x,
-                gap_y: grid.gap_y,
-                share,
-                row: index,
-            },
-            &mut row_box,
-            &mut containers,
-        );
-        if !row.anonymous {
-            let mut path = Vec::new();
-            if let Some(group) = row.group {
-                path.push(group);
-            }
-            path.push(row.index);
-            state.record_row_bound(path, row_box.rect);
-        }
-        fragments.push(row_box);
-        y += height + grid.gap_y;
-    }
+    let start_y = origin_y + top_h + if rows.is_empty() { 0.0 } else { grid.gap_y };
+    let row_fragments = place_rows(
+        rows,
+        &mut laid_rows,
+        &final_heights,
+        &RowFlow {
+            grid,
+            origin_x,
+            content,
+            share,
+            start_y,
+        },
+        state,
+        &mut containers,
+    );
+    fragments.extend(row_fragments);
     let grid_height = if rows.is_empty() {
         env.metrics.content_height.unwrap_or(0.0)
     } else {
@@ -299,8 +409,14 @@ fn place(
         children.push(caption);
     }
     children.append(&mut fragments);
-    let mut y_bottom =
-        origin_y + top_h + grid_height + env.metrics.padding.bottom + env.style.border.bottom;
+    let mut y_bottom = origin_y
+        + top_h
+        + grid_height
+        + if grid.collapse.is_some() {
+            0.0
+        } else {
+            env.metrics.padding.bottom + env.style.border.bottom
+        };
     for caption in bottom_caps {
         let mut caption = caption;
         shift_fragment(&mut caption, 0.0, y_bottom);
@@ -309,11 +425,72 @@ fn place(
     }
     state.children = children;
     state.containers = containers;
-    state.cursor = origin_y + top_h + grid_height + bottom_h;
+    state.cursor = origin_y + top_h + grid_height + bottom_h - chrome_bottom;
     state.pending = flow::Collapse::zero();
     state.placed_in_flow = !rows.is_empty() || !captions.is_empty();
     state.collapsed_inline = grid.removed;
     Ok(())
+}
+
+struct RowFlow<'a> {
+    grid: &'a TableGrid,
+    origin_x: f64,
+    content: f64,
+    share: f64,
+    start_y: f64,
+}
+
+/// Lays out and packs every row into its fragment. Returns the row fragments.
+fn place_rows(
+    rows: &[RowRef<'_>],
+    laid_rows: &mut [Vec<PlacedCell>],
+    heights: &[f64],
+    flow: &RowFlow<'_>,
+    state: &mut FlowState,
+    containers: &mut Vec<LaidQueryContainer>,
+) -> Vec<Fragment> {
+    let grid = flow.grid;
+    let mut fragments = Vec::new();
+    let mut y = flow.start_y;
+    for (index, row) in rows.iter().enumerate() {
+        if row.collapsed {
+            y += grid.gap_y;
+            continue;
+        }
+        let height = heights[index];
+        let mut row_box = Fragment::new(
+            FragmentKind::TableRow,
+            PhysicalRect::new(flow.origin_x, y, flow.content, height),
+        );
+        pack_cells(
+            row,
+            &mut laid_rows[index],
+            &Pack {
+                columns: &grid.columns,
+                heights,
+                origin_x: flow.origin_x,
+                y,
+                gap_x: grid.gap_x,
+                gap_y: grid.gap_y,
+                share: flow.share,
+                row: index,
+                stretch: grid.collapse.is_some(),
+            },
+            &mut row_box,
+            containers,
+        );
+        if !row.anonymous {
+            let mut path = Vec::new();
+            if let Some(group) = row.group {
+                path.push(group);
+            }
+            path.push(row.index);
+            state.record_row_bound(path, row_box.rect);
+        }
+        fragments.push(row_box);
+        y += height + grid.gap_y;
+    }
+    fragments
 }
 
 fn measure_rows(
@@ -323,13 +500,21 @@ fn measure_rows(
 ) -> Result<(Vec<Vec<PlacedCell>>, Vec<f64>), LayoutError> {
     let mut laid_rows = Vec::new();
     let mut heights = Vec::new();
-    for row in rows {
+    for (index, row) in rows.iter().enumerate() {
         if row.collapsed {
             laid_rows.push(Vec::new());
             heights.push(0.0);
             continue;
         }
-        let (cells, height) = lay_row(env, row, &grid.columns, &grid.collapsed, grid.gap_x)?;
+        let (cells, height) = lay_row(
+            env,
+            row,
+            &grid.columns,
+            &grid.collapsed,
+            grid.gap_x,
+            grid.collapse.as_ref(),
+            index,
+        )?;
         laid_rows.push(cells);
         heights.push(height);
     }
@@ -399,6 +584,8 @@ fn lay_row(
     columns: &[f64],
     collapsed: &[bool],
     gap_x: f64,
+    borders: Option<&CollapseBorders>,
+    row_index: usize,
 ) -> Result<(Vec<PlacedCell>, f64), LayoutError> {
     let mut cells = Vec::new();
     let mut height = 0.0_f64;
@@ -415,8 +602,25 @@ fn lay_row(
         reject_cell(&used)?;
         let basis = env.metrics.solved.content;
         let width = span_width(columns, cell.column, cell.colspan, gap_x);
-        let content = (width - box_extra(&used, basis)).max(0.0);
-        let laid = block::layout_in_context(
+        let halves = borders.map(|borders| borders.cell_edges(row_index, cell));
+        let (content, margin_left, margin_top, margin_block) = match halves {
+            // CSS 2.2 §17.6.2: a cell's border box is the grid cell and the inner
+            // half of each collapsed border insets its padding box. Internal
+            // table boxes have no margins, so they are not added here.
+            Some(halves) => (
+                (width - padding_inline(&used, basis) - halves.horizontal()).max(0.0),
+                0.0,
+                0.0,
+                0.0,
+            ),
+            None => (
+                (width - box_extra(&used, basis)).max(0.0),
+                margin_one(&used, false, true, basis),
+                margin_one(&used, true, true, basis),
+                margin_sum(&used, true, basis),
+            ),
+        };
+        let mut laid = block::layout_in_context(
             cell.element,
             env,
             &row.inherited,
@@ -424,14 +628,15 @@ fn lay_row(
             Some(content),
             None,
         )?;
-        let margin_top = margin_one(&used, true, true, basis);
-        let margin_block = margin_sum(&used, true, basis);
+        if let Some(halves) = halves {
+            halve_cell_box(&mut laid, &used, halves, content, basis);
+        }
         if cell.rowspan == 1 {
             height = height.max(laid.fragment.rect.height + margin_block);
         }
         cells.push(PlacedCell {
             laid,
-            margin_left: margin_one(&used, false, true, basis),
+            margin_left,
             margin_top,
             margin_block,
             index: cell.index,
@@ -440,6 +645,40 @@ fn lay_row(
         });
     }
     Ok((cells, height))
+}
+
+/// Replaces a laid cell's full border with the inner halves chosen by border
+/// conflict resolution (CSS 2.2 §17.6.2).
+///
+/// `layout_in_context` sizes the cell box from its own border. In the collapsing
+/// model the border box is the grid cell, so the fragment is inset by half of
+/// each collapsed border and its children move with the padding box.
+fn halve_cell_box(
+    laid: &mut crate::block::LaidBox,
+    used: &UsedStyle,
+    halves: HalfEdges,
+    content: f64,
+    basis: f64,
+) {
+    let padding = padding_inline(used, basis);
+    let dx = halves.left - used.border.left;
+    let dy = halves.top - used.border.top;
+    shift_fragment(&mut laid.fragment, dx, dy);
+    let height = laid.fragment.rect.height
+        - (used.border.top - halves.top)
+        - (used.border.bottom - halves.bottom);
+    laid.fragment.rect = PhysicalRect::new(
+        0.0,
+        0.0,
+        content + padding + halves.left + halves.right,
+        height.max(0.0),
+    );
+    laid.fragment.border = SideEdges {
+        top: halves.top,
+        right: halves.right,
+        bottom: halves.bottom,
+        left: halves.left,
+    };
 }
 
 /// Width covered by `span` columns starting at `start`, including one
@@ -461,6 +700,9 @@ struct Pack<'a> {
     gap_y: f64,
     share: f64,
     row: usize,
+    /// Collapsing model: every cell stretches to the rows it covers so the
+    /// cells and their half borders tile the grid (CSS 2.2 §17.6.2).
+    stretch: bool,
 }
 
 fn pack_cells(
@@ -494,7 +736,7 @@ fn place_packed(
     row_box: &mut Fragment,
     containers: &mut Vec<LaidQueryContainer>,
 ) {
-    if cell.row_span > 1 {
+    if cell.row_span > 1 || pack.stretch {
         let end = (pack.row + cell.row_span).min(pack.heights.len());
         let span = end - pack.row;
         let covered =
@@ -529,6 +771,7 @@ fn prefix_cell(containers: &mut [LaidQueryContainer], row: &RowRef<'_>, cell: us
     }
 }
 
+#[derive(Clone, Copy)]
 struct Pref {
     min: f64,
     max: f64,
@@ -633,19 +876,92 @@ fn cell_pref(
     Ok((min + extra, max + extra))
 }
 
+/// Column min/max contributions in the collapsing model.
+///
+/// A cell contributes its content plus padding plus the inner half of each
+/// collapsed border; the rest of a shared border comes from the neighbor
+/// (CSS 2.2 §17.6.2). Internal table boxes have no margins.
+fn collapse_cell_pref(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    fonts: &FontSet,
+    basis: Option<f64>,
+    halves: HalfEdges,
+) -> Result<(f64, f64), LayoutError> {
+    let used = resolve(element.style, inherited)?;
+    reject_cell(&used)?;
+    let extra = padding_inline(&used, basis.unwrap_or(0.0)) + halves.horizontal();
+    if let Some(content) = block::definite_content_width(&used, basis) {
+        let outer = content + extra;
+        return Ok((outer, outer));
+    }
+    let (min, max) = block::content_intrinsic(element, fonts, inherited)?;
+    Ok((min + extra, max + extra))
+}
+
+/// Single-column min/max preferences for the collapsing model.
+fn collapse_column_prefs(
+    rows: &[RowRef<'_>],
+    count: usize,
+    borders: &CollapseBorders,
+    basis: Option<f64>,
+    fonts: &FontSet,
+) -> Result<Vec<Pref>, LayoutError> {
+    let mut prefs = vec![Pref { min: 0.0, max: 0.0 }; count];
+    for (row_index, row) in rows.iter().enumerate() {
+        for cell in row.cells.iter().filter(|cell| cell.colspan == 1) {
+            if cell.column >= count {
+                continue;
+            }
+            let halves = borders.cell_edges(row_index, cell);
+            let (min, max) =
+                collapse_cell_pref(cell.element, &row.inherited, fonts, basis, halves)?;
+            let pref = &mut prefs[cell.column];
+            pref.min = pref.min.max(min);
+            pref.max = pref.max.max(max);
+        }
+    }
+    let mut spanning: Vec<(usize, &CellRef<'_>, &Inherited)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(row_index, row)| {
+            row.cells
+                .iter()
+                .filter(|cell| cell.colspan > 1)
+                .map(move |cell| (row_index, cell, &row.inherited))
+        })
+        .collect();
+    spanning.sort_by_key(|(_, cell, _)| cell.colspan);
+    for (row_index, cell, inherited) in spanning {
+        let end = (cell.column + cell.colspan).min(count);
+        if cell.column >= end {
+            continue;
+        }
+        let halves = borders.cell_edges(row_index, cell);
+        let (min, max) = collapse_cell_pref(cell.element, inherited, fonts, basis, halves)?;
+        raise_span_min(&mut prefs, cell.column, end, min);
+        raise_span_max(&mut prefs, cell.column, end, max);
+        for pref in &mut prefs[cell.column..end] {
+            pref.max = pref.max.max(pref.min);
+        }
+    }
+    Ok(prefs)
+}
+
 fn fixed_columns(
     row: Option<&RowRef<'_>>,
     columns: &CollectedColumns,
     count: usize,
     target: f64,
     basis: Option<f64>,
+    borders: Option<&CollapseBorders>,
 ) -> Result<Vec<f64>, LayoutError> {
     let mut specified = vec![None; count];
     for (index, column) in columns.boxes.iter().enumerate().take(count) {
         specified[index] = column.width;
     }
     if let Some(row) = row {
-        fill_fixed_cells(row, basis, &mut specified)?;
+        fill_fixed_cells(row, basis, &mut specified, borders)?;
     }
     Ok(distribute_fixed(&specified, target))
 }
@@ -658,6 +974,7 @@ fn fill_fixed_cells(
     row: &RowRef<'_>,
     basis: Option<f64>,
     specified: &mut [Option<f64>],
+    borders: Option<&CollapseBorders>,
 ) -> Result<(), LayoutError> {
     for cell in &row.cells {
         if cell.column >= specified.len() {
@@ -668,7 +985,14 @@ fn fill_fixed_cells(
         let Some(content) = block::definite_content_width(&used, basis) else {
             continue;
         };
-        let outer = content + box_extra(&used, basis.unwrap_or(0.0));
+        let extra = match borders {
+            Some(borders) => {
+                let halves = borders.cell_edges(0, cell);
+                padding_inline(&used, basis.unwrap_or(0.0)) + halves.horizontal()
+            }
+            None => box_extra(&used, basis.unwrap_or(0.0)),
+        };
+        let outer = content + extra;
         let share = outer / unit_px(cell.colspan);
         let end = (cell.column + cell.colspan).min(specified.len());
         for slot in &mut specified[cell.column..end] {
@@ -867,6 +1191,8 @@ fn lay_captions(
 struct RowPlace {
     group: Option<usize>,
     collapse: bool,
+    /// Border sides declared on the row group being gathered.
+    group_borders: Option<BorderSides>,
 }
 
 impl RowPlace {
@@ -874,6 +1200,7 @@ impl RowPlace {
         Self {
             group: None,
             collapse: false,
+            group_borders: None,
         }
     }
 }
@@ -884,6 +1211,10 @@ struct RowRef<'a> {
     anonymous: bool,
     collapsed: bool,
     inherited: Inherited,
+    /// Border sides declared on the row element.
+    borders: BorderSides,
+    /// Border sides declared on the containing row group.
+    group_borders: Option<BorderSides>,
     cells: Vec<CellRef<'a>>,
 }
 
@@ -898,6 +1229,8 @@ struct CellRef<'a> {
     colspan: usize,
     /// Rows covered by the cell (`rowspan` with `0` expanded, at least 1).
     rowspan: usize,
+    /// Border sides declared on the cell.
+    borders: BorderSides,
 }
 
 fn row_extent(row: &RowRef<'_>) -> usize {
@@ -915,12 +1248,16 @@ fn column_count(rows: &[RowRef<'_>]) -> usize {
 struct ColumnBox {
     width: Option<f64>,
     collapsed: bool,
+    /// Border sides declared on the column element.
+    borders: BorderSides,
 }
 
 struct ColumnGroup {
     start: usize,
     end: usize,
     width: f64,
+    /// Border sides declared on the column group element.
+    borders: BorderSides,
 }
 
 struct CollectedColumns {
@@ -1005,6 +1342,7 @@ fn push_column_group(
 ) -> Result<(), LayoutError> {
     reject_column_box(used)?;
     let group_collapsed = visibility_collapsed(group.style)?;
+    let group_borders = borders_of(group.style, used)?;
     let start = collected.boxes.len();
     let nested = inherited.child(used);
     let mut found = false;
@@ -1028,15 +1366,13 @@ fn push_column_group(
         collected
             .boxes
             .push(column_box(group.style, used, basis, group_collapsed)?);
-        return Ok(());
     }
-    if let Some(width) = column_width(used, basis)? {
-        collected.groups.push(ColumnGroup {
-            start,
-            end: collected.boxes.len(),
-            width,
-        });
-    }
+    collected.groups.push(ColumnGroup {
+        start,
+        end: collected.boxes.len(),
+        width: column_width(used, basis)?.unwrap_or(0.0),
+        borders: group_borders,
+    });
     Ok(())
 }
 
@@ -1050,6 +1386,7 @@ fn column_box(
     Ok(ColumnBox {
         width: column_width(used, basis)?,
         collapsed: force_collapse || visibility_collapsed(style)?,
+        borders: borders_of(style, used)?,
     })
 }
 
@@ -1139,6 +1476,8 @@ fn take_child<'a>(
                 anonymous: false,
                 collapsed: place.collapse || visibility_collapsed(child.style)?,
                 inherited: next,
+                borders: borders_of(child.style, &used)?,
+                group_borders: place.group_borders,
                 cells: cells_of(child, &next)?,
             });
             Ok(())
@@ -1152,6 +1491,7 @@ fn take_child<'a>(
             let nested_place = RowPlace {
                 group: Some(index),
                 collapse,
+                group_borders: Some(borders_of(child.style, &used)?),
             };
             gather_rows(child, &inherited.child(&used), &nested_place, true, rows)?;
             Ok(())
@@ -1210,6 +1550,7 @@ fn cells_of<'a>(
                             column: 0,
                             colspan,
                             rowspan,
+                            borders: borders_of(child.style, &used)?,
                         });
                     }
                 }
@@ -1328,6 +1669,8 @@ fn push_anon<'a>(
                 column: 0,
                 colspan,
                 rowspan,
+                // Anonymous table boxes have no border of their own (§17.2.1).
+                borders: BorderSides::default(),
             }
         })
         .collect();
@@ -1337,6 +1680,8 @@ fn push_anon<'a>(
         anonymous: true,
         collapsed: place.collapse,
         inherited,
+        borders: BorderSides::default(),
+        group_borders: place.group_borders,
         cells,
     });
 }
@@ -1357,12 +1702,31 @@ fn width_is_definite(style: &UsedStyle, ctx: &BlockContext<'_>) -> bool {
     )
 }
 
-fn require_separate(style: &ComputedStyle) -> Result<(), LayoutError> {
+/// The table's definite border-box width, when `width` is a length.
+fn definite_width(style: &UsedStyle, ctx: &BlockContext<'_>) -> Option<f64> {
+    resolve_specified(
+        &style.width,
+        style.font_size,
+        style.root_font_size,
+        Some(ctx.constraint.percentage_inline_basis),
+    )
+    .px()
+    .map(|width| width.max(0.0))
+}
+
+/// The table's border model (CSS 2.2 §17.6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorderModel {
+    Separate,
+    Collapse,
+}
+
+fn border_mode(style: &ComputedStyle) -> Result<BorderModel, LayoutError> {
     let value = used::keyword_of(style, "border-collapse", "separate")?;
-    if value == "separate" {
-        Ok(())
-    } else {
-        Err(LayoutError::unsupported("border-collapse", &value))
+    match value.as_str() {
+        "separate" => Ok(BorderModel::Separate),
+        "collapse" => Ok(BorderModel::Collapse),
+        _ => Err(LayoutError::unsupported("border-collapse", &value)),
     }
 }
 
@@ -1453,6 +1817,20 @@ fn box_extra(used: &UsedStyle, basis: f64) -> f64 {
     margin_sum(used, false, basis) + edge_sum(used, basis)
 }
 
+fn padding_inline(used: &UsedStyle, basis: f64) -> f64 {
+    used::padding_px(
+        &used.padding.left,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    ) + used::padding_px(
+        &used.padding.right,
+        used.font_size,
+        used.root_font_size,
+        basis,
+    )
+}
+
 fn edge_sum(used: &UsedStyle, basis: f64) -> f64 {
     used.border.horizontal()
         + used::padding_px(
@@ -1483,9 +1861,467 @@ fn margin_one(used: &UsedStyle, vertical: bool, start: bool, basis: f64) -> f64 
     used::margin_px(spec, used.font_size, used.root_font_size, basis).unwrap_or(0.0)
 }
 
+// ---------------------------------------------------------------------------
+// Collapsing borders (CSS 2.2 §17.6.2 and §17.6.2.1)
+// ---------------------------------------------------------------------------
+
+/// One declared border side: its used width and style class.
+#[derive(Clone, Copy, Debug)]
+struct BorderValue {
+    width: f64,
+    class: StyleClass,
+}
+
+impl BorderValue {
+    fn none() -> Self {
+        Self {
+            width: 0.0,
+            class: StyleClass::None,
+        }
+    }
+}
+
+impl Default for BorderValue {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+/// Border style classes, ordered by the conflict-resolution preference of
+/// CSS 2.2 §17.6.2.1 (higher wins): double, solid, dashed, dotted, ridge,
+/// outset, groove, inset. `none` and `hidden` are handled separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StyleClass {
+    Inset,
+    Groove,
+    Outset,
+    Ridge,
+    Dotted,
+    Dashed,
+    Solid,
+    Double,
+    None,
+    Hidden,
+}
+
+/// The four declared border sides of one table element.
+#[derive(Clone, Copy, Debug, Default)]
+struct BorderSides {
+    top: BorderValue,
+    right: BorderValue,
+    bottom: BorderValue,
+    left: BorderValue,
+}
+
+/// Inner half of each collapsed border around one cell or box edge.
+#[derive(Clone, Copy, Debug, Default)]
+struct HalfEdges {
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+}
+
+impl HalfEdges {
+    fn horizontal(self) -> f64 {
+        self.left + self.right
+    }
+}
+
+/// Which element declared a border candidate. Higher wins after width and
+/// style (CSS 2.2 §17.6.2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    Table,
+    ColumnGroup,
+    Column,
+    RowGroup,
+    Row,
+    Cell,
+}
+
+struct Candidate {
+    value: BorderValue,
+    origin: Origin,
+    /// Tie-break: the leftmost column for a vertical border, or the topmost row
+    /// and then the leftmost column for a horizontal border.
+    position: usize,
+}
+
+/// Chooses the winning border at one grid edge (CSS 2.2 §17.6.2.1).
+///
+/// `hidden` suppresses every conflicting border. Otherwise the wider border
+/// wins, then the more preferred style, then the higher-precedence element,
+/// then the candidate furthest left or top.
+fn pick_border(candidates: &[Candidate]) -> BorderValue {
+    if candidates
+        .iter()
+        .any(|candidate| candidate.value.class == StyleClass::Hidden)
+    {
+        return BorderValue {
+            width: 0.0,
+            class: StyleClass::Hidden,
+        };
+    }
+    let mut best: Option<&Candidate> = None;
+    for candidate in candidates {
+        if candidate.value.class == StyleClass::None {
+            continue;
+        }
+        best = Some(match best {
+            Some(current) if !beats(candidate, current) => current,
+            _ => candidate,
+        });
+    }
+    best.map_or_else(BorderValue::none, |candidate| candidate.value)
+}
+
+fn beats(candidate: &Candidate, current: &Candidate) -> bool {
+    if candidate.value.width > current.value.width + flow::EPS {
+        return true;
+    }
+    if current.value.width > candidate.value.width + flow::EPS {
+        return false;
+    }
+    if candidate.value.class != current.value.class {
+        return candidate.value.class > current.value.class;
+    }
+    if candidate.origin != current.origin {
+        return candidate.origin > current.origin;
+    }
+    candidate.position < current.position
+}
+
+/// Reads the four declared border sides of an element.
+fn borders_of(style: &ComputedStyle, used: &UsedStyle) -> Result<BorderSides, LayoutError> {
+    Ok(BorderSides {
+        top: border_value(style, "top", used.border.top)?,
+        right: border_value(style, "right", used.border.right)?,
+        bottom: border_value(style, "bottom", used.border.bottom)?,
+        left: border_value(style, "left", used.border.left)?,
+    })
+}
+
+fn border_value(style: &ComputedStyle, side: &str, width: f64) -> Result<BorderValue, LayoutError> {
+    let property = format!("border-{side}-style");
+    let keyword = used::keyword_of(style, &property, "none")?;
+    let class = match keyword.as_str() {
+        "none" => StyleClass::None,
+        "hidden" => StyleClass::Hidden,
+        "dotted" => StyleClass::Dotted,
+        "dashed" => StyleClass::Dashed,
+        "solid" => StyleClass::Solid,
+        "double" => StyleClass::Double,
+        "groove" => StyleClass::Groove,
+        "ridge" => StyleClass::Ridge,
+        "inset" => StyleClass::Inset,
+        "outset" => StyleClass::Outset,
+        _ => return Err(LayoutError::unsupported(&property, &keyword)),
+    };
+    Ok(match class {
+        StyleClass::None | StyleClass::Hidden => BorderValue { width: 0.0, class },
+        _ => BorderValue { width, class },
+    })
+}
+
+/// Inner half widths of the collapsed borders at every grid edge.
+struct CollapseBorders {
+    /// `vertical[row][boundary]`, half the winning border width.
+    vertical: Vec<Vec<f64>>,
+    /// `horizontal[boundary][column]`, half the winning border width.
+    horizontal: Vec<Vec<f64>>,
+    columns: usize,
+    rows: usize,
+}
+
+impl CollapseBorders {
+    /// The inner half of each collapsed border around `cell`, which starts at
+    /// `row`. A spanning cell uses the widest half over the edges it covers.
+    fn cell_edges(&self, row: usize, cell: &CellRef<'_>) -> HalfEdges {
+        if self.rows == 0 || self.columns == 0 {
+            return HalfEdges::default();
+        }
+        let end_row = (row + cell.rowspan).clamp(row, self.rows);
+        let start_column = cell.column.min(self.columns);
+        let end_column = (cell.column + cell.colspan).min(self.columns);
+        let mut left = 0.0_f64;
+        let mut right = 0.0_f64;
+        for boundary in row..end_row.max(row + 1).min(self.rows) {
+            left = left.max(self.vertical[boundary][start_column]);
+            right = right.max(self.vertical[boundary][end_column]);
+        }
+        let mut top = 0.0_f64;
+        let mut bottom = 0.0_f64;
+        for column in start_column..end_column {
+            top = top.max(self.horizontal[row][column]);
+            bottom = bottom.max(self.horizontal[end_row][column]);
+        }
+        HalfEdges {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+}
+
+/// Resolves the collapsed border choices at every grid edge.
+fn collapse_borders(
+    rows: &[RowRef<'_>],
+    columns: &CollectedColumns,
+    table: BorderSides,
+    count: usize,
+) -> CollapseBorders {
+    let row_count = rows.len();
+    let mut vertical = vec![vec![0.0_f64; count + 1]; row_count];
+    for (row_index, row) in rows.iter().enumerate() {
+        for (boundary, slot) in vertical[row_index].iter_mut().enumerate() {
+            *slot = vertical_half(row, row_index, columns, table, boundary, count);
+        }
+    }
+    let groups = row_group_spans(rows);
+    let mut horizontal = vec![vec![0.0_f64; count]; row_count + 1];
+    for (boundary, slots) in horizontal.iter_mut().enumerate() {
+        for (column, slot) in slots.iter_mut().enumerate() {
+            *slot = horizontal_half(rows, columns, table, &groups, boundary, column, count);
+        }
+    }
+    CollapseBorders {
+        vertical,
+        horizontal,
+        columns: count,
+        rows: row_count,
+    }
+}
+
+/// Half of the winning border at one vertical grid line of one row.
+fn vertical_half(
+    row: &RowRef<'_>,
+    row_index: usize,
+    columns: &CollectedColumns,
+    table: BorderSides,
+    boundary: usize,
+    count: usize,
+) -> f64 {
+    let mut candidates = Vec::new();
+    if boundary == 0 {
+        push_candidate(&mut candidates, table.left, Origin::Table, 0);
+        push_candidate(&mut candidates, row.borders.left, Origin::Row, row_index);
+        if let Some(group) = row.group_borders {
+            push_candidate(&mut candidates, group.left, Origin::RowGroup, row_index);
+        }
+    }
+    if boundary == count {
+        push_candidate(&mut candidates, table.right, Origin::Table, count);
+        push_candidate(&mut candidates, row.borders.right, Origin::Row, row_index);
+        if let Some(group) = row.group_borders {
+            push_candidate(&mut candidates, group.right, Origin::RowGroup, row_index);
+        }
+    }
+    if boundary < columns.boxes.len() {
+        push_candidate(
+            &mut candidates,
+            columns.boxes[boundary].borders.left,
+            Origin::Column,
+            boundary,
+        );
+    }
+    if boundary > 0 && boundary - 1 < columns.boxes.len() {
+        push_candidate(
+            &mut candidates,
+            columns.boxes[boundary - 1].borders.right,
+            Origin::Column,
+            boundary - 1,
+        );
+    }
+    for group in &columns.groups {
+        if boundary == group.start {
+            push_candidate(
+                &mut candidates,
+                group.borders.left,
+                Origin::ColumnGroup,
+                group.start,
+            );
+        }
+        if boundary == group.end {
+            push_candidate(
+                &mut candidates,
+                group.borders.right,
+                Origin::ColumnGroup,
+                group.start,
+            );
+        }
+    }
+    for cell in &row.cells {
+        if cell.column == boundary {
+            push_candidate(
+                &mut candidates,
+                cell.borders.left,
+                Origin::Cell,
+                cell.column,
+            );
+        }
+        if cell.column + cell.colspan == boundary {
+            push_candidate(
+                &mut candidates,
+                cell.borders.right,
+                Origin::Cell,
+                cell.column,
+            );
+        }
+    }
+    pick_border(&candidates).width / 2.0
+}
+
+/// Half of the winning border at one horizontal grid line of one column.
+fn horizontal_half(
+    rows: &[RowRef<'_>],
+    columns: &CollectedColumns,
+    table: BorderSides,
+    groups: &[(usize, usize, BorderSides)],
+    boundary: usize,
+    column: usize,
+    count: usize,
+) -> f64 {
+    let row_count = rows.len();
+    let mut candidates = Vec::new();
+    if boundary == 0 {
+        push_candidate(&mut candidates, table.top, Origin::Table, 0);
+    }
+    if boundary == row_count {
+        push_candidate(&mut candidates, table.bottom, Origin::Table, row_count);
+    }
+    if column < columns.boxes.len() {
+        if boundary == 0 {
+            push_candidate(
+                &mut candidates,
+                columns.boxes[column].borders.top,
+                Origin::Column,
+                column,
+            );
+        }
+        if boundary == row_count {
+            push_candidate(
+                &mut candidates,
+                columns.boxes[column].borders.bottom,
+                Origin::Column,
+                column,
+            );
+        }
+    }
+    for group in &columns.groups {
+        if column >= group.start && column < group.end {
+            if boundary == 0 {
+                push_candidate(
+                    &mut candidates,
+                    group.borders.top,
+                    Origin::ColumnGroup,
+                    group.start,
+                );
+            }
+            if boundary == row_count {
+                push_candidate(
+                    &mut candidates,
+                    group.borders.bottom,
+                    Origin::ColumnGroup,
+                    group.start,
+                );
+            }
+        }
+    }
+    if boundary > 0 {
+        push_candidate(
+            &mut candidates,
+            rows[boundary - 1].borders.bottom,
+            Origin::Row,
+            boundary - 1,
+        );
+    }
+    if boundary < row_count {
+        push_candidate(
+            &mut candidates,
+            rows[boundary].borders.top,
+            Origin::Row,
+            boundary,
+        );
+    }
+    for (start, end, borders) in groups {
+        if boundary == *start {
+            push_candidate(&mut candidates, borders.top, Origin::RowGroup, *start);
+        }
+        if boundary == *end {
+            push_candidate(&mut candidates, borders.bottom, Origin::RowGroup, *start);
+        }
+    }
+    for (row_index, row) in rows.iter().enumerate() {
+        // Topmost cell wins a horizontal tie, then the leftmost
+        // (CSS 2.2 §17.6.2.1), so the row precedes the column in the key.
+        let position = row_index * (count + 1);
+        for cell in &row.cells {
+            if column < cell.column || column >= cell.column + cell.colspan {
+                continue;
+            }
+            let cell_position = position + cell.column;
+            if row_index == boundary {
+                push_candidate(
+                    &mut candidates,
+                    cell.borders.top,
+                    Origin::Cell,
+                    cell_position,
+                );
+            }
+            if (row_index + cell.rowspan).min(row_count) == boundary {
+                push_candidate(
+                    &mut candidates,
+                    cell.borders.bottom,
+                    Origin::Cell,
+                    cell_position,
+                );
+            }
+        }
+    }
+    pick_border(&candidates).width / 2.0
+}
+
+fn push_candidate(
+    candidates: &mut Vec<Candidate>,
+    value: BorderValue,
+    origin: Origin,
+    position: usize,
+) {
+    candidates.push(Candidate {
+        value,
+        origin,
+        position,
+    });
+}
+
+/// Contiguous row-group runs as `(start, end, borders)`.
+fn row_group_spans(rows: &[RowRef<'_>]) -> Vec<(usize, usize, BorderSides)> {
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < rows.len() {
+        let group = rows[index].group;
+        let borders = rows[index].group_borders;
+        let (Some(_), Some(borders)) = (group, borders) else {
+            index += 1;
+            continue;
+        };
+        let start = index;
+        while index < rows.len() && rows[index].group == group {
+            index += 1;
+        }
+        spans.push((start, index, borders));
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{COLSPAN_PROPERTY, ROWSPAN_PROPERTY, cell_span};
+    use super::{
+        BorderValue, COLSPAN_PROPERTY, Candidate, Origin, ROWSPAN_PROPERTY, StyleClass, beats,
+        cell_span, pick_border,
+    };
     use ae_css::parse_component_values_str;
     use ae_style::computed::ComputedStyle;
 
@@ -1495,6 +2331,14 @@ mod tests {
             .custom_properties
             .insert(property.to_owned(), parse_component_values_str(value));
         style
+    }
+
+    fn candidate(width: f64, class: StyleClass, origin: Origin, position: usize) -> Candidate {
+        Candidate {
+            value: BorderValue { width, class },
+            origin,
+            position,
+        }
     }
 
     #[test]
@@ -1532,5 +2376,68 @@ mod tests {
         assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "70000")).1, 65_534);
         assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "-1")).1, 1);
         assert_eq!(cell_span(&style(ROWSPAN_PROPERTY, "1.5")).1, 1);
+    }
+
+    #[test]
+    fn hidden_border_suppresses_every_conflict() {
+        let candidates = [
+            candidate(0.0, StyleClass::Hidden, Origin::Table, 0),
+            candidate(10.0, StyleClass::Solid, Origin::Cell, 0),
+        ];
+        let border = pick_border(&candidates);
+        assert_eq!(border.width, 0.0);
+        assert_eq!(border.class, StyleClass::Hidden);
+    }
+
+    #[test]
+    fn wider_border_wins_before_style() {
+        let candidates = [
+            candidate(2.0, StyleClass::Double, Origin::Cell, 0),
+            candidate(6.0, StyleClass::Inset, Origin::Table, 0),
+        ];
+        let border = pick_border(&candidates);
+        assert_eq!(border.width, 6.0);
+        assert_eq!(border.class, StyleClass::Inset);
+    }
+
+    #[test]
+    fn style_preference_breaks_equal_width_ties() {
+        let candidates = [
+            candidate(4.0, StyleClass::Solid, Origin::Cell, 0),
+            candidate(4.0, StyleClass::Double, Origin::Cell, 1),
+        ];
+        assert_eq!(pick_border(&candidates).class, StyleClass::Double);
+        let candidates = [
+            candidate(4.0, StyleClass::Dotted, Origin::Cell, 0),
+            candidate(4.0, StyleClass::Dashed, Origin::Cell, 1),
+        ];
+        assert_eq!(pick_border(&candidates).class, StyleClass::Dashed);
+    }
+
+    #[test]
+    fn element_precedence_breaks_equal_style_ties() {
+        for (winner, loser) in [
+            (Origin::Cell, Origin::Row),
+            (Origin::Row, Origin::RowGroup),
+            (Origin::RowGroup, Origin::Column),
+            (Origin::Column, Origin::ColumnGroup),
+            (Origin::ColumnGroup, Origin::Table),
+        ] {
+            let high = candidate(4.0, StyleClass::Solid, winner, 5);
+            let low = candidate(4.0, StyleClass::Solid, loser, 0);
+            assert!(beats(&high, &low));
+            assert!(!beats(&low, &high));
+        }
+    }
+
+    #[test]
+    fn leftmost_candidate_wins_the_final_tie() {
+        let left = candidate(4.0, StyleClass::Solid, Origin::Cell, 1);
+        let right = candidate(4.0, StyleClass::Solid, Origin::Cell, 3);
+        assert!(beats(&left, &right));
+        assert!(!beats(&right, &left));
+        // Width still outranks the position tie-break.
+        let wider = candidate(5.0, StyleClass::Solid, Origin::Cell, 3);
+        assert!(beats(&wider, &left));
     }
 }

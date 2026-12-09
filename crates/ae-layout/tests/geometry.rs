@@ -8237,7 +8237,6 @@ fn flex_nested_flex_item_minimum_sums_a_single_line_container() -> Result<(), St
     Ok(())
 }
 
-
 // --- Inline formatting edges ------------------------------------------------
 //
 // Spec: CSS 2.2 §9.10 (bidi reordering of a line), §10.8 (line height and
@@ -8856,7 +8855,6 @@ fn vertical_align_top_aligns_with_the_line_box_top() -> Result<(), String> {
     Ok(())
 }
 
-
 fn span_styles(
     pairs: &[(&str, &str)],
     colspan: Option<&str>,
@@ -9392,7 +9390,6 @@ fn colspan_and_rowspan_compose_in_one_grid() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn grid_auto_flow_dense_backfills_an_earlier_hole() -> Result<(), String> {
     // Spec: CSS Grid 1 §8.5 step 4. The default sparse packing keeps a
@@ -9805,7 +9802,6 @@ fn a_grid_without_a_template_has_one_implicit_column() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn math_limit_arity_is_explicit() -> Result<(), String> {
     let root_style = math_style("block math");
@@ -10178,7 +10174,6 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
     Ok(())
 }
-
 
 // Block margin collapsing edges.
 //
@@ -11250,5 +11245,360 @@ fn clear_without_a_matching_float_does_not_add_clearance() -> Result<(), String>
     // Spec: CSS 2.2 §10.6.7. The root is the BFC root, so its auto height also
     // contains the 30px float even though the flow ends at 25px.
     near("root height", root_fragment.rect.height, 30.0)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Collapsing table borders (CSS 2.2 §17.6.2 and §17.6.2.1)
+// ---------------------------------------------------------------------------
+
+fn collapsed_cell_style(border: &str, height: &str) -> ComputedStyle {
+    styles(&[
+        ("display", "table-cell"),
+        ("height", height),
+        ("border-top-style", "solid"),
+        ("border-top-width", border),
+        ("border-right-style", "solid"),
+        ("border-right-width", border),
+        ("border-bottom-style", "solid"),
+        ("border-bottom-width", border),
+        ("border-left-style", "solid"),
+        ("border-left-width", border),
+    ])
+}
+
+fn table_blocks(root: &Fragment) -> Vec<&Fragment> {
+    let mut all = Vec::new();
+    collect(root, &mut all);
+    all.into_iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Block))
+        .collect()
+}
+
+fn table_cells(root: &Fragment) -> Vec<&Fragment> {
+    let mut all = Vec::new();
+    collect(root, &mut all);
+    all.into_iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::TableCell))
+        .collect()
+}
+
+#[test]
+fn collapsed_borders_split_a_shared_edge_in_half() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-collapse", "collapse"),
+        ("border-spacing", "10px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = collapsed_cell_style("4px", "20px");
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(
+                    &cell,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+                Node::Element(element(
+                    &cell,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    // CSS 2.2 §17.6.2: the row is padding-and-content plus half of each
+    // collapsed border, and border-spacing does not apply.
+    near("table width", laid.fragment_tree.root.rect.width, 100.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 24.0)?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    near("first x", cells[0].rect.x, 0.0)?;
+    near("first width", cells[0].rect.width, 50.0)?;
+    near("second x", cells[1].rect.x, 50.0)?;
+    near("second width", cells[1].rect.width, 50.0)?;
+    near("cell height", cells[0].rect.height, 24.0)?;
+    let blocks = table_blocks(&laid.fragment_tree.root);
+    // Each inner block sits after the inner half of the cell border.
+    near("first content x", blocks[0].rect.x, 2.0)?;
+    near("first content y", blocks[0].rect.y, 2.0)?;
+    near("second content x", blocks[1].rect.x, 52.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_border_uses_the_wider_conflicting_border() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-collapse", "collapse"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let narrow = collapsed_cell_style("2px", "20px");
+    let wide = collapsed_cell_style("6px", "20px");
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(
+                    &narrow,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+                Node::Element(element(
+                    &wide,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("table height", laid.fragment_tree.root.rect.height, 26.0)?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    near("first width", cells[0].rect.width, 50.0)?;
+    near("second width", cells[1].rect.width, 50.0)?;
+    let blocks = table_blocks(&laid.fragment_tree.root);
+    // The shared border is 6px, so each cell insets by 3px on that side.
+    near("first content x", blocks[0].rect.x, 1.0)?;
+    near("first content y", blocks[0].rect.y, 1.0)?;
+    near("second content x", blocks[1].rect.x, 53.0)?;
+    near("second content y", blocks[1].rect.y, 3.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_hidden_column_border_suppresses_the_cell_edge() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-collapse", "collapse"),
+    ]);
+    let column = styles(&[
+        ("display", "table-column"),
+        ("border-right-style", "hidden"),
+        ("border-right-width", "4px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = collapsed_cell_style("4px", "20px");
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![
+            Node::Element(element(&column, Vec::new())),
+            Node::Element(element(
+                &row,
+                vec![
+                    Node::Element(element(
+                        &cell,
+                        vec![Node::Element(element(&inner, Vec::new()))],
+                    )),
+                    Node::Element(element(
+                        &cell,
+                        vec![Node::Element(element(&inner, Vec::new()))],
+                    )),
+                ],
+            )),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    let blocks = table_blocks(&laid.fragment_tree.root);
+    // Spec: §17.6.2.1. `hidden` suppresses every conflicting border, so the
+    // shared edge disappears even though both cells declare a 4px border.
+    near("first content x", blocks[0].rect.x, 2.0)?;
+    near("second content x", blocks[1].rect.x, 50.0)?;
+    near("first width", cells[0].rect.width, 50.0)?;
+    near("second width", cells[1].rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_row_borders_halve_into_the_row_height() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-collapse", "collapse"),
+    ]);
+    let row = styles(&[
+        ("display", "table-row"),
+        ("border-top-style", "solid"),
+        ("border-top-width", "6px"),
+        ("border-bottom-style", "solid"),
+        ("border-bottom-width", "2px"),
+    ]);
+    let cell = styles(&[("display", "table-cell"), ("height", "20px")]);
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![Node::Element(element(
+                &cell,
+                vec![Node::Element(element(&inner, Vec::new()))],
+            ))],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    // Half of the 6px top border and half of the 2px bottom border belong to
+    // the row's border box (CSS 2.2 §17.6.2).
+    near("table height", laid.fragment_tree.root.rect.height, 24.0)?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    near("cell height", cells[0].rect.height, 24.0)?;
+    let blocks = table_blocks(&laid.fragment_tree.root);
+    near("content x", blocks[0].rect.x, 0.0)?;
+    near("content y", blocks[0].rect.y, 3.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_auto_width_includes_half_of_the_outer_borders() -> Result<(), String> {
+    let table = styles(&[("display", "table"), ("border-collapse", "collapse")]);
+    let row = styles(&[("display", "table-row")]);
+    let bordered = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+        ("border-top-style", "solid"),
+        ("border-top-width", "4px"),
+        ("border-right-style", "solid"),
+        ("border-right-width", "4px"),
+        ("border-bottom-style", "solid"),
+        ("border-bottom-width", "4px"),
+        ("border-left-style", "solid"),
+        ("border-left-width", "4px"),
+    ]);
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(
+                    &bordered,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+                Node::Element(element(
+                    &bordered,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(300.0))
+        .map_err(|err| err.to_string())?;
+    // Each 40px cell contributes 2px of border on each side, so the two
+    // columns total 88px.
+    near("table width", laid.fragment_tree.root.rect.width, 88.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 24.0)?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    near("first width", cells[0].rect.width, 44.0)?;
+    near("second x", cells[1].rect.x, 44.0)?;
+    near("second width", cells[1].rect.width, 44.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_table_border_wins_at_the_outer_edges() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-collapse", "collapse"),
+        ("border-top-style", "solid"),
+        ("border-top-width", "10px"),
+        ("border-right-style", "solid"),
+        ("border-right-width", "10px"),
+        ("border-bottom-style", "solid"),
+        ("border-bottom-width", "10px"),
+        ("border-left-style", "solid"),
+        ("border-left-width", "10px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = collapsed_cell_style("4px", "20px");
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(
+                    &cell,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+                Node::Element(element(
+                    &cell,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    // The table's 10px border beats the cells' 4px border at the outer grid
+    // lines, and half of each outer border is inside the table's border box.
+    near("table width", laid.fragment_tree.root.rect.width, 100.0)?;
+    near("table height", laid.fragment_tree.root.rect.height, 30.0)?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    near("cell height", cells[0].rect.height, 30.0)?;
+    let blocks = table_blocks(&laid.fragment_tree.root);
+    near("first content x", blocks[0].rect.x, 5.0)?;
+    near("first content y", blocks[0].rect.y, 5.0)?;
+    near("second content x", blocks[1].rect.x, 52.0)?;
+    Ok(())
+}
+
+#[test]
+fn collapsed_spanning_cell_tiles_its_grid_columns() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "90px"),
+        ("border-collapse", "collapse"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let mut spanning = collapsed_cell_style("4px", "20px");
+    spanning.custom_properties.insert(
+        "--ae-table-colspan".to_owned(),
+        parse_component_values_str("2"),
+    );
+    let single = collapsed_cell_style("4px", "20px");
+    let inner = styles(&[("display", "block"), ("width", "10px"), ("height", "5px")]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(
+                    &spanning,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+                Node::Element(element(
+                    &single,
+                    vec![Node::Element(element(&inner, Vec::new()))],
+                )),
+            ],
+        ))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let cells = table_cells(&laid.fragment_tree.root);
+    near("spanning width", cells[0].rect.width, 60.0)?;
+    near("single x", cells[1].rect.x, 60.0)?;
+    near("single width", cells[1].rect.width, 30.0)?;
+    let blocks = table_blocks(&laid.fragment_tree.root);
+    near("spanning content x", blocks[0].rect.x, 2.0)?;
+    near("single content x", blocks[1].rect.x, 62.0)?;
     Ok(())
 }

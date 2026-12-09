@@ -26,6 +26,7 @@ mod editing;
 mod error;
 mod event;
 mod forms;
+mod html;
 mod html_steps;
 mod ime;
 mod name;

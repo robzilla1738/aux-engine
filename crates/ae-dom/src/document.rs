@@ -83,6 +83,8 @@ pub(crate) struct Columns {
     pub(crate) doctype: Vec<Option<DocumentTypeData>>,
     pub(crate) attr_start: Vec<u32>,
     pub(crate) attr_count: Vec<u32>,
+    /// Inert `DocumentFragment` holding an HTML `<template>` element's contents.
+    pub(crate) template: Vec<Option<NodeSlot>>,
     pub(crate) shadow: Vec<Option<ShadowData>>,
     pub(crate) host: Vec<Option<NodeSlot>>,
     pub(crate) ce_state: Vec<CustomElementState>,
@@ -106,6 +108,7 @@ impl Columns {
             doctype: Vec::new(),
             attr_start: Vec::new(),
             attr_count: Vec::new(),
+            template: Vec::new(),
             shadow: Vec::new(),
             host: Vec::new(),
             ce_state: Vec::new(),
@@ -136,6 +139,7 @@ impl Columns {
         self.doctype.extend(std::iter::repeat_n(None, extra));
         self.attr_start.extend(std::iter::repeat_n(0, extra));
         self.attr_count.extend(std::iter::repeat_n(0, extra));
+        self.template.extend(std::iter::repeat_n(None, extra));
         self.shadow.extend(std::iter::repeat_n(None, extra));
         self.host.extend(std::iter::repeat_n(None, extra));
         self.ce_state
@@ -293,6 +297,8 @@ impl Document {
     /// Creates an element in `namespace` without parsing a qualified name.
     ///
     /// HTML names are ASCII-lowercased. Other namespaces keep `name` as the local name.
+    /// An HTML `<template>` also receives an empty template contents fragment, read
+    /// through [`Self::template_contents`].
     ///
     /// # Errors
     /// Returns [`DomError::InvalidCharacter`] when the local name is invalid, or a table
@@ -321,7 +327,25 @@ impl Document {
                     .push_back(ReactionJob::Upgrade { element: slot });
             }
         }
+        if namespace == Namespace::Html && local == "template" {
+            let contents = self.create_document_fragment()?;
+            self.columns.template[index] = Some(contents);
+        }
         Ok(slot)
+    }
+
+    /// Inert `DocumentFragment` holding an HTML `<template>` element's contents.
+    ///
+    /// Spec: WHATWG HTML §4.12.3, the `template` element's template contents. A
+    /// parsed `<template>`'s children live in this fragment, not in its light-DOM
+    /// child list, so `innerHTML` reads and writes the fragment. Non-template
+    /// nodes report `None`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot.
+    pub fn template_contents(&self, node: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+        let index = self.must(node)?;
+        Ok(self.columns.template.get(index).copied().flatten())
     }
 
     /// Creates a text node.
@@ -564,8 +588,11 @@ impl Document {
             NodeKind::Document | NodeKind::DocumentType => Ok(String::new()),
             NodeKind::Text | NodeKind::Comment => Ok(self.character_data_at(index)?.to_owned()),
             NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
+                // Spec: WHATWG DOM §4.4, get text content. A template element
+                // contributes its template contents, not its light children.
+                let root = self.template_contents(node)?.unwrap_or(node);
                 let mut text = String::new();
-                let mut pending = self.children(node);
+                let mut pending = self.children(root);
                 pending.reverse();
                 while let Some(current) = pending.pop() {
                     let current_index = self.must(current)?;
@@ -611,12 +638,15 @@ impl Document {
                 self.replace_data(node, 0, length, text)
             }
             NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
-                while let Some(child) = self.first_child(node)? {
-                    self.remove_child(node, child)?;
+                // Spec: WHATWG DOM §4.4, string replace all. A template element's
+                // text lives in its template contents.
+                let target = self.template_contents(node)?.unwrap_or(node);
+                while let Some(child) = self.first_child(target)? {
+                    self.remove_child(target, child)?;
                 }
                 if !text.is_empty() {
                     let child = self.create_text(text)?;
-                    self.append_child(node, child)?;
+                    self.append_child(target, child)?;
                 }
                 Ok(())
             }
@@ -716,10 +746,14 @@ impl Document {
                 let clone = self.create_node(NodeKind::Element)?;
                 let clone_index = self.must(clone)?;
                 self.columns.namespace[clone_index] = Some(namespace);
-                self.columns.local_name[clone_index] = Some(name);
+                self.columns.local_name[clone_index] = Some(name.clone());
                 self.columns.ce_state[clone_index] = self.columns.ce_state[index];
                 self.columns.ce_definition[clone_index] = self.columns.ce_definition[index];
                 self.copy_attributes(index, clone_index)?;
+                if namespace == Namespace::Html && name == "template" {
+                    let contents = self.create_document_fragment()?;
+                    self.columns.template[clone_index] = Some(contents);
+                }
                 clone
             }
             NodeKind::DocumentFragment => self.create_document_fragment()?,
@@ -731,6 +765,17 @@ impl Document {
             for child in self.children(node) {
                 let child_clone = self.clone_node(child, true)?;
                 self.append_child(clone, child_clone)?;
+            }
+            // Template contents are a separate tree; clone them alongside the light
+            // children so a cloned template keeps its parsed content.
+            if let Some(source_contents) = self.template_contents(node)? {
+                let clone_contents = self
+                    .template_contents(clone)?
+                    .ok_or(DomError::InvalidNode)?;
+                for child in self.children(source_contents) {
+                    let child_clone = self.clone_node(child, true)?;
+                    self.append_child(clone_contents, child_clone)?;
+                }
             }
         }
         Ok(clone)
@@ -956,6 +1001,39 @@ impl Document {
         let index = self.require_element(element)?;
         let stored = self.attribute_name(index, name)?;
         Ok(self.attribute_at(index, &stored))
+    }
+
+    /// Ordered `(name, value)` pairs for an element, as stored.
+    ///
+    /// Parser-imported elements keep their qualified foreign attribute names
+    /// (`xlink:href`, `xml:lang`), so serialization can emit them unchanged.
+    pub(crate) fn attribute_pairs(
+        &self,
+        element: NodeSlot,
+    ) -> Result<Vec<(String, String)>, DomError> {
+        let index = self.require_element(element)?;
+        let (start, end) = self.attribute_span(index)?;
+        Ok(self
+            .attrs
+            .get(start..end)
+            .ok_or(DomError::InvalidNode)?
+            .iter()
+            .map(|attr| (attr.name.clone(), attr.value.clone()))
+            .collect())
+    }
+
+    /// Writes an already-qualified attribute name verbatim.
+    ///
+    /// Used by the HTML fragment importer, whose attribute names were validated by
+    /// the `ae-html` tokenizer and already carry the HTML lowercasing rule.
+    pub(crate) fn write_attribute_raw(
+        &mut self,
+        element: NodeSlot,
+        name: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let index = self.require_element(element)?;
+        self.write_attribute(index, name, value)
     }
 
     /// Attaches a shadow root and returns it. Closed roots are returned here and hidden

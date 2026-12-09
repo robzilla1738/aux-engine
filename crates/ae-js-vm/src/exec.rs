@@ -1714,6 +1714,7 @@ mod dom_range;
 mod exec_eval;
 mod exec_run;
 mod promise;
+mod structured_clone;
 pub(crate) mod text_codec;
 mod tree_walker;
 mod web_storage;

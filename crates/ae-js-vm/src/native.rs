@@ -769,6 +769,8 @@ pub(crate) const N_URL_PARAMS_VALUES: u32 = 2238;
 pub(crate) const N_URL_PARAMS_ENTRIES: u32 = 2239;
 /// `get URLSearchParams.prototype.size`.
 pub(crate) const N_URL_PARAMS_SIZE: u32 = 2240;
+/// `structuredClone(value[, options])`, WHATWG HTML §2.7.11.
+pub(crate) const N_STRUCTURED_CLONE: u32 = 2250;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -3746,6 +3748,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             id: N_EVAL,
             length: 1,
         },
+        Method {
+            name: "structuredClone",
+            id: N_STRUCTURED_CLONE,
+            length: 1,
+        },
     ] {
         let func = make_fn(
             scope,
@@ -4928,6 +4935,7 @@ pub(crate) fn call<'gc>(
         N_URL_PARAMS_ENTRIES => vm.params_iterator(this, 2),
         N_URL_PARAMS_SIZE => vm.params_size(this),
         N_STORAGE => vm.storage_constructor(),
+        N_STRUCTURED_CLONE => vm.structured_clone(arg(0), arg(1)),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
         N_STORAGE_GET => vm.storage_get_method(this, arg(0)),

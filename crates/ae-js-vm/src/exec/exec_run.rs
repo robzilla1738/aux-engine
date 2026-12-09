@@ -576,6 +576,7 @@ impl<'gc> Interp<'gc> {
             closed_iters: Vec::new(),
             debugger_hits: 0,
             microtasks: std::collections::VecDeque::new(),
+            performance: super::perf_api::PerformanceClock::process(),
             web_storage_host: None,
             dom_host: None,
             module_loader: None,

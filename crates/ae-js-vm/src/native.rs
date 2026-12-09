@@ -920,6 +920,11 @@ pub(crate) const URL_PROTO_ROOT: &str = "web.url.proto";
 pub(crate) const URL_SEARCH_PARAMS_PROTO_ROOT: &str = "web.url.searchParams.proto";
 /// Hidden root of the embedder base URL string; empty when the realm has none.
 pub(crate) const URL_BASE_ROOT: &str = "web.url.base";
+/// Hidden root of the realm's single `performance` object (WHATWG HTML §8.6).
+pub(crate) const PERF_OBJECT_ROOT: &str = "web.perf.object";
+/// Hidden root holding the most recent `queueMicrotask` callback exception,
+/// mirroring `web.dom.lastError` for listener exceptions.
+pub(crate) const PERF_LAST_ERROR_ROOT: &str = "web.perf.lastError";
 
 /// Hidden root of the realm's `document` wrapper.
 pub(crate) const DOM_DOCUMENT_ROOT: &str = "web.dom.document";
@@ -1369,6 +1374,10 @@ pub(crate) struct Boot {
     pub url_proto: Root<JsCell>,
     pub url_search_params_proto: Root<JsCell>,
     pub url_base: Root<JsCell>,
+    /// The realm's `performance` object (WHATWG HTML §8.6).
+    pub performance: Root<JsCell>,
+    /// One-element array retaining the most recent `queueMicrotask` exception.
+    pub performance_last_error: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -3807,6 +3816,18 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         date_proto,
     )?;
 
+    // Spec: WHATWG HTML §8.1.5.3 (`queueMicrotask`) and §8.6 (`Performance`).
+    // Both are part of the base Web IDL surface, so they exist in every realm
+    // rather than only when an embedder installs a platform host.
+    let performance = install_performance(
+        scope,
+        global,
+        object_proto,
+        string_proto,
+        function_proto,
+        array_proto,
+    )?;
+
     let lexical = blank(scope, KIND_ENV)?;
 
     // `URL` and `URLSearchParams` are installable-independent platform objects
@@ -3971,6 +3992,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         url_proto: installed_url.url_proto,
         url_search_params_proto: installed_url.search_params_proto,
         url_base: installed_url.base,
+        performance: performance.object,
+        performance_last_error: performance.last_error,
     };
     // A realm's canonical intrinsic table: `$262.createRealm` eval and every
     // realm-relative intrinsic lookup (GetFunctionRealm twins) read the same
@@ -4095,6 +4118,9 @@ pub(crate) fn call<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
+        id if crate::exec::perf_api::owns(id) => {
+            crate::exec::perf_api::call(vm, id, this, args, construct)
+        }
         id if crate::intl::owns(id) => crate::intl::call(
             vm,
             id,
@@ -12044,6 +12070,94 @@ pub(crate) fn install_web_url<'gc>(
         url_proto: scope.root(url_proto)?,
         search_params_proto: scope.root(search_params_proto)?,
         base: scope.root(base)?,
+    })
+}
+
+/// Installed `queueMicrotask`/`performance` roots.
+pub(crate) struct InstalledPerformance {
+    pub object: Root<JsCell>,
+    pub last_error: Root<JsCell>,
+}
+
+/// Installs `queueMicrotask`, the `Performance` interface, and the realm's one
+/// `performance` object.
+///
+/// Spec: WHATWG HTML §8.1.5.3 (`queueMicrotask`) and §8.6 (`Performance`).
+/// `Performance` exposes methods but no constructor, so the interface object
+/// only carries its prototype and the "Illegal constructor" native. The object
+/// is allocated once per realm and kept in a hidden root so `[SameObject]`
+/// identity survives every eval; the clock behind it is host state that lives
+/// outside the heap (see `exec::perf_api::PerformanceClock`). The one-element
+/// `last_error` array retains an exception thrown by a queued callback, the
+/// same way `web.dom.lastError` retains a listener exception.
+fn install_performance<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    array_proto: Gc<'gc, JsCell>,
+) -> Result<InstalledPerformance, GcError> {
+    use crate::exec::perf_api::{
+        N_PERF_CONSTRUCT, N_PERF_NOW, N_PERF_TIME_ORIGIN, N_QUEUE_MICROTASK,
+    };
+
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    let ctor = ctor(
+        scope,
+        "Performance",
+        0,
+        N_PERF_CONSTRUCT,
+        function_proto,
+        proto,
+    )?;
+    def_gc(scope, global, "Performance", ctor, true, false, true)?;
+    install(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "now",
+            id: N_PERF_NOW,
+            length: 0,
+        }],
+    )?;
+    def_accessor(
+        scope,
+        proto,
+        "timeOrigin",
+        N_PERF_TIME_ORIGIN,
+        function_proto,
+    )?;
+    def_brand(scope, proto, string_proto, "Performance")?;
+
+    let object = ordinary(scope)?;
+    set_proto(scope, object, proto)?;
+    // `[Replaceable] readonly attribute` on `Window`, which Web IDL installs as
+    // a writable, enumerable, configurable data property.
+    def_gc(scope, global, "performance", object, true, true, true)?;
+
+    let queue = make_fn(
+        scope,
+        "queueMicrotask",
+        1,
+        N_QUEUE_MICROTASK,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, global, "queueMicrotask", queue, true, true, true)?;
+
+    let last_error = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell
+    })?;
+    Ok(InstalledPerformance {
+        object: scope.root(object)?,
+        last_error: scope.root(last_error)?,
     })
 }
 

@@ -113,6 +113,10 @@ pub struct Realm {
     /// Path `import()` resolves against when the running code is a script.
     script_referrer: String,
     instruction_fuel: u64,
+    /// Host clock behind `performance.now()`/`performance.timeOrigin`
+    /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
+    /// timing state.
+    performance: perf_api::PerformanceClock,
 }
 
 impl fmt::Debug for Realm {
@@ -190,6 +194,7 @@ impl Realm {
             module_byte_loader: None,
             script_referrer: String::new(),
             instruction_fuel: u64::MAX,
+            performance: perf_api::PerformanceClock::process(),
         })
     }
 
@@ -237,6 +242,23 @@ impl Realm {
                 scope.mutate_cell(cell, |cell, _| href.clone_into(&mut cell.text))
             })
             .map_err(host_gc)
+    }
+
+    /// Replaces the clock behind `performance.now()` and
+    /// `performance.timeOrigin`.
+    ///
+    /// Spec: WHATWG HTML §8.6. `time_origin_ms` is the wall-clock Unix epoch
+    /// millisecond instant the browsing context started; `now_ms` must return
+    /// monotonic milliseconds elapsed since that instant. The default reads the
+    /// host process clock (see [`Realm::new`]); a conformance harness installs a
+    /// virtual source here so `DOMHighResTimeStamp` readings are reproducible.
+    pub fn set_performance_clock(
+        &mut self,
+        time_origin_ms: f64,
+        now_ms: impl Fn() -> f64 + Send + Sync + 'static,
+    ) {
+        self.performance =
+            perf_api::PerformanceClock::host(time_origin_ms, std::sync::Arc::new(now_ms));
     }
 
     /// Installs `localStorage`, `sessionStorage`, and `Storage` in this realm.
@@ -527,6 +549,7 @@ impl Realm {
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
+        let performance = self.performance.clone();
         let packed = self.heap.mutate(|scope| {
             let mut vm = Interp::boot(
                 scope,
@@ -545,6 +568,7 @@ impl Realm {
             vm.script_referrer = script_referrer;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
+            vm.performance = performance;
             vm.module_graph = prepared;
             vm.module_mains = mains;
             vm.module_eval_pcs = eval_pcs;
@@ -633,6 +657,7 @@ impl Realm {
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
+        let performance = self.performance.clone();
         let packed = self.heap.mutate(|scope| {
             let mut vm = match Interp::boot(
                 scope,
@@ -654,6 +679,7 @@ impl Realm {
             vm.script_referrer = script_referrer;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
+            vm.performance = performance;
             let result = vm.run(main);
             let program = std::mem::replace(
                 &mut vm.program,
@@ -1010,6 +1036,8 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
             &boot.url_search_params_proto,
         ),
         (native::URL_BASE_ROOT, &boot.url_base),
+        (native::PERF_OBJECT_ROOT, &boot.performance),
+        (native::PERF_LAST_ERROR_ROOT, &boot.performance_last_error),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1581,6 +1609,12 @@ pub(crate) enum Microtask<'gc> {
         /// Module type selected by the request's `type` attribute.
         kind: crate::module_rec::ModuleType,
     },
+    /// A `queueMicrotask` callback awaiting the next checkpoint (WHATWG HTML
+    /// §8.1.5.3). It joins the same FIFO as the ECMA-262 §27.2 promise jobs.
+    Callback {
+        /// The callback to invoke with no arguments.
+        callback: Val<'gc>,
+    },
 }
 
 /// Mutable interpreter state for one mutation epoch.
@@ -1665,6 +1699,9 @@ pub(crate) struct Interp<'gc> {
     closed_iters: Vec<u32>,
     debugger_hits: u32,
     microtasks: VecDeque<Microtask<'gc>>,
+    /// The realm's clock for `performance.now()`/`timeOrigin`. Rebuilt from
+    /// the owning [`Realm`] on every eval; the source is shared, not restarted.
+    pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
     /// The embedder document for `document` and DOM wrappers. `None` means the
     /// globals are not installed.
@@ -1713,6 +1750,7 @@ mod dom_event;
 mod dom_range;
 mod exec_eval;
 mod exec_run;
+pub(crate) mod perf_api;
 mod promise;
 mod structured_clone;
 pub(crate) mod text_codec;

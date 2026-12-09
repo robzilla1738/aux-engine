@@ -735,6 +735,21 @@ impl<'gc> Interp<'gc> {
                 phase,
                 kind,
             } => self.run_dynamic_import(promise, &referrer, &specifier, phase, kind),
+            Microtask::Callback { callback } => self.run_queued_callback(callback),
+        }
+    }
+
+    /// HTML §8.1.5.3 step 2: invoke the queued callback with no arguments.
+    ///
+    /// A thrown completion is reported, not propagated, so the remaining jobs
+    /// of the checkpoint still run. The realm has no global `error` event
+    /// handler in this tier, so the value is retained at `web.perf.lastError[0]`
+    /// — the same convention `dom_record_listener_error` uses for listeners.
+    fn run_queued_callback(&mut self, callback: Val<'gc>) -> Result<(), Fail<'gc>> {
+        match self.call_value(callback, Val::undef(), &[], CallMode::Call) {
+            Ok(_) => Ok(()),
+            Err(Fail::Throw(value)) => self.perf_record_microtask_error(value),
+            Err(fail) => Err(fail),
         }
     }
 

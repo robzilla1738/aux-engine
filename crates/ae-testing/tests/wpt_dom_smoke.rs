@@ -41,11 +41,11 @@ fn file<'a>(
 fn executes_the_curated_subset_deterministically() -> TestResult {
     let report = run_fixtures(None, None)?;
     let totals = &report.totals;
-    assert_eq!(totals.files_selected, 8, "fixture files");
-    assert_eq!(totals.files_executed, 8, "files with evaluated scripts");
+    assert_eq!(totals.files_selected, 9, "fixture files");
+    assert_eq!(totals.files_executed, 9, "files with evaluated scripts");
     assert_eq!(totals.skipped_by_extension, 0);
     assert!(totals.subtests > 0, "the run must execute subtests");
-    assert_eq!(totals.subtests, 17, "curated subtest rows");
+    assert_eq!(totals.subtests, 21, "curated subtest rows");
     assert!(totals.pass > 0, "the harness must be able to record passes");
     assert!(totals.fail > 0, "assertion failures must be recorded");
     assert!(
@@ -92,6 +92,21 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
     assert_eq!(
         file(&report, "parent-node-append.any.js")?.count(SubtestStatus::Pass),
         1
+    );
+
+    // An HTML file's own markup is the runtime document: id/class/data-*
+    // attributes, selectors, document.title, element attributes, and comments all
+    // come from the file rather than the empty skeleton.
+    let markup = file(&report, "document-markup.html")?;
+    assert_eq!(markup.count(SubtestStatus::Pass), 4);
+    assert_eq!(markup.count(SubtestStatus::Error), 0);
+    assert!(
+        !markup
+            .notes
+            .iter()
+            .any(|note| note == "document-load-error"),
+        "the fixture document must parse: {:?}",
+        markup.notes
     );
 
     // Two identical runs produce identical evidence.

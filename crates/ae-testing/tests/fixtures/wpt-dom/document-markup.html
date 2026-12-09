@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en" data-suite="wpt-dom">
+<head>
+<meta charset=utf-8>
+<title>Document markup is seeded</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+</head>
+<body class="page" data-mode="markup">
+<div id="log"></div>
+<div id="parentEl" class="container alpha" data-role="host" data-count="2">
+  <!-- fixture comment -->
+  <span id="childEl" class="item" data-kind="leaf">child</span>
+</div>
+<script>
+test(function () {
+  var parent = document.getElementById("parentEl");
+  assert_true(parent !== null, "getElementById finds the fixture element");
+  assert_equals(parent.getAttribute("id"), "parentEl");
+  assert_equals(parent.getAttribute("data-role"), "host");
+  assert_equals(parent.getAttribute("data-count"), "2");
+  assert_equals(parent.className, "container alpha");
+  assert_equals(parent.tagName, "DIV");
+  var child = document.getElementById("childEl");
+  assert_equals(child.getAttribute("data-kind"), "leaf");
+  assert_equals(child.parentNode, parent);
+}, "the runtime document contains the test file's markup");
+
+test(function () {
+  var parent = document.getElementById("parentEl");
+  assert_equals(document.querySelector("#parentEl"), parent);
+  assert_equals(document.querySelector("#parentEl > span.item"), document.getElementById("childEl"));
+  assert_equals(document.querySelectorAll(".alpha").length, 1);
+  assert_equals(document.getElementsByClassName("item").length, 1);
+  assert_true(document.getElementById("childEl").matches("span[data-kind=leaf]"));
+}, "selectors and class queries see the parsed attributes");
+
+test(function () {
+  var parent = document.getElementById("parentEl");
+  var comment = null;
+  var index = 0;
+  while (index < parent.childNodes.length) {
+    if (parent.childNodes[index].nodeType === Node.COMMENT_NODE) {
+      comment = parent.childNodes[index];
+    }
+    index += 1;
+  }
+  assert_true(comment !== null, "the markup comment is a real node");
+  assert_equals(comment.data, " fixture comment ");
+}, "comments in the markup survive the load");
+
+test(function () {
+  assert_equals(document.title, "Document markup is seeded");
+  assert_equals(document.body.getAttribute("class"), "page");
+  assert_equals(document.body.getAttribute("data-mode"), "markup");
+  assert_equals(document.documentElement.getAttribute("lang"), "en");
+  assert_equals(document.documentElement.getAttribute("data-suite"), "wpt-dom");
+  assert_true(document.doctype !== null, "the doctype is preserved");
+}, "document metadata comes from the file, not the skeleton");
+</script>

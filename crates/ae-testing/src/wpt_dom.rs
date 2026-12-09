@@ -5,11 +5,21 @@
 //! reporting follows the `web-platform-tests` `testharness.js` contract for the
 //! synchronous surface plus `promise_test`.
 //!
-//! A run is one realm per test file: install the bridge, evaluate
+//! A run is one realm per test file: install the bridge, load the file's own
+//! markup as the runtime document when it is an `.html` file, evaluate
 //! [`HARNESS_PRELUDE`] (engine code, not vendored WPT), then evaluate each inline
 //! script block in source order. The prelude records subtest rows in
 //! `__wpt.results`; the runner reads them back with `JSON.stringify` and parses
 //! them with `ae-specgen`, so a harness bug cannot silently become a pass.
+//!
+//! HTML files are parsed by `ae-html`'s document algorithm and imported into
+//! `ae-dom` before any script runs, so `document.getElementById("parentEl")` and
+//! friends see the markup the test was written against. The doctype, `<html>`,
+//! `<head>`, `<body>` attributes, `<title>`, text, and comments all survive; the
+//! script elements the harness owns are removed from the markup (inline classic
+//! scripts are evaluated from the extraction list instead, and external
+//! `<script src>` elements are never fetched). `.any.js` files keep the runtime's
+//! empty `<html><body>` skeleton because they carry no markup of their own.
 //!
 //! Status policy, applied uniformly to every file:
 //! * `PASS` — the prelude completed the subtest without an exception.
@@ -264,18 +274,61 @@ fn is_any_js(path: &Path) -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().ends_with(".any.js"))
 }
 
-/// Extracts inline classic `<script>` blocks from an HTML document.
-#[must_use]
-pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
+/// One `<script>` element located in an HTML test file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptElement {
+    /// Byte offset of the start tag's `<`.
+    start: usize,
+    /// Byte offset just past the end tag's `>`.
+    end: usize,
+    /// Byte offset of the first byte of element content.
+    content_start: usize,
+    /// Byte offset just past the last byte of element content.
+    content_end: usize,
+    /// Lowercased text between the tag name and the start tag's `>`.
+    attributes: String,
+}
+
+/// How a `<script>` element is treated by the harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind<'a> {
+    /// A `<script src>` element: never fetched by this harness.
+    External(&'a str),
+    /// `type="module"`: skipped, since this lane has no module loader.
+    Module,
+    /// A non-JavaScript `type`: inert data, never executed.
+    OtherType,
+    /// An inline classic script: the runnable blocks of the file.
+    Classic,
+}
+
+fn script_kind(attributes: &str) -> ScriptKind<'_> {
+    if let Some(src) = attribute_value(attributes, "src") {
+        return ScriptKind::External(src);
+    }
+    match attribute_value(attributes, "type") {
+        Some(kind) if is_module_type(kind) => ScriptKind::Module,
+        Some(kind) if !is_classic_script_type(kind) => ScriptKind::OtherType,
+        _ => ScriptKind::Classic,
+    }
+}
+
+/// Locates complete `<script>...</script>` elements in `source`.
+///
+/// The scan is deliberately text-level, matching [`extract_html_scripts`]: script
+/// content is raw text in HTML, so a `<script>` substring inside markup is only
+/// recognised by its start tag, and an unterminated element is left to the parser.
+fn script_elements(source: &str) -> Vec<ScriptElement> {
     let lower = source.to_ascii_lowercase();
-    let mut extracted = ExtractedScripts::default();
+    let mut found = Vec::new();
     let mut cursor = 0usize;
-    let mut ordinal = 0usize;
     while let Some(offset) = lower[cursor..].find("<script") {
-        let tag_start = cursor + offset;
-        let after_name = tag_start + "<script".len();
-        let boundary = lower[after_name..].chars().next();
-        let is_tag = boundary.is_some_and(|ch| ch.is_ascii_whitespace() || ch == '>' || ch == '/');
+        let start = cursor + offset;
+        let after_name = start + "<script".len();
+        let is_tag = lower[after_name..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '>' || ch == '/');
         if !is_tag {
             cursor = after_name;
             continue;
@@ -284,37 +337,79 @@ pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
             break;
         };
         let open_end = after_name + open_end_offset;
-        let attributes = &lower[after_name..open_end];
         let Some(close_offset) = lower[open_end..].find("</script") else {
             break;
         };
         let close_start = open_end + close_offset;
-        let content_start = open_end + 1;
-        let content = &source[content_start..close_start];
-        let content_line = 1 + source[..content_start]
+        let Some(close_end_offset) = lower[close_start..].find('>') else {
+            break;
+        };
+        let end = close_start + close_end_offset + 1;
+        found.push(ScriptElement {
+            start,
+            end,
+            content_start: open_end + 1,
+            content_end: close_start,
+            attributes: lower[after_name..open_end].to_owned(),
+        });
+        cursor = end;
+    }
+    found
+}
+
+/// Extracts inline classic `<script>` blocks from an HTML document.
+#[must_use]
+pub fn extract_html_scripts(source: &str) -> ExtractedScripts {
+    let mut extracted = ExtractedScripts::default();
+    for (index, element) in script_elements(source).into_iter().enumerate() {
+        let content = &source[element.content_start..element.content_end];
+        let content_line = 1 + source[..element.content_start]
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
-        ordinal += 1;
-
-        if let Some(src) = attribute_value(attributes, "src") {
-            extracted.skipped_external.push(src.to_owned());
-            cursor = close_start + "</script".len();
-            continue;
+        match script_kind(&element.attributes) {
+            ScriptKind::External(src) => extracted.skipped_external.push(src.to_owned()),
+            ScriptKind::Module => extracted.skipped_modules += 1,
+            ScriptKind::OtherType => extracted.skipped_types += 1,
+            ScriptKind::Classic if !content.trim().is_empty() => {
+                extracted.blocks.push(ScriptBlock {
+                    ordinal: index + 1,
+                    line: content_line,
+                    source: content.to_owned(),
+                });
+            }
+            ScriptKind::Classic => {}
         }
-        match attribute_value(attributes, "type") {
-            Some(kind) if is_module_type(kind) => extracted.skipped_modules += 1,
-            Some(kind) if !is_classic_script_type(kind) => extracted.skipped_types += 1,
-            _ if !content.trim().is_empty() => extracted.blocks.push(ScriptBlock {
-                ordinal,
-                line: content_line,
-                source: content.to_owned(),
-            }),
-            _ => {}
-        }
-        cursor = close_start + "</script".len();
     }
     extracted
+}
+
+/// Returns the test file's markup with every script element the harness owns
+/// removed, so the markup can be loaded as the runtime document.
+///
+/// Removed: inline classic scripts (they are evaluated afterwards from
+/// [`ExtractedScripts`], and their source must not survive as document text) and
+/// `<script src>` elements (this harness never fetches them, so an inert element
+/// would only add noise). Kept: module and non-JavaScript `type` scripts, which
+/// the harness never executes and which tests sometimes use as data, and every
+/// other node byte-for-byte, so the document parse sees the file's real
+/// attributes, comments, doctype, and text.
+#[must_use]
+pub fn document_markup(source: &str) -> String {
+    let mut markup = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for element in script_elements(source) {
+        if matches!(
+            script_kind(&element.attributes),
+            ScriptKind::Module | ScriptKind::OtherType
+        ) {
+            continue;
+        }
+        markup.push_str(&source[cursor..element.start]);
+        cursor = element.end;
+    }
+    markup.push_str(&source[cursor..]);
+    markup
 }
 
 fn is_module_type(kind: &str) -> bool {
@@ -531,6 +626,9 @@ fn run_file(path: &Path, label: &str) -> FileResult {
     let Some(mut window) = open_window(&mut result) else {
         return result;
     };
+    if !is_any_js(path) {
+        load_document(&mut window, &source, &mut result);
+    }
     if !install_harness(&mut window, &mut result, label) {
         return result;
     }
@@ -609,6 +707,23 @@ fn open_window(result: &mut FileResult) -> Option<WindowProxy> {
         return None;
     }
     Some(window)
+}
+
+/// Loads an HTML test file's own markup into the runtime document.
+///
+/// Scripts are stripped from the markup by [`document_markup`]; they are evaluated
+/// afterwards in source order. A parse failure is a harness error row, not a run
+/// abort, so the test's scripts still report their own outcome against the skeleton.
+fn load_document(window: &mut WindowProxy, source: &str, result: &mut FileResult) {
+    let markup = document_markup(source);
+    if let Err(error) = window.set_document_html(&markup) {
+        result.notes.push("document-load-error".to_owned());
+        result.subtests.push(harness_row(
+            "<document>",
+            SubtestStatus::Error,
+            format!("the test document could not be parsed: {error}"),
+        ));
+    }
 }
 
 fn install_harness(window: &mut WindowProxy, result: &mut FileResult, label: &str) -> bool {
@@ -1081,6 +1196,30 @@ test(function () { assert_true(true); }, "upper case tag");
         assert_eq!(any.skipped_external.len(), 0);
         let html = extract_test_source(Path::new("nodes/case.html"), PAGE);
         assert_eq!(html.blocks.len(), 2);
+    }
+
+    #[test]
+    fn document_markup_drops_harness_scripts_and_keeps_the_rest() {
+        let markup = document_markup(PAGE);
+        assert!(!markup.contains("testharness.js"));
+        assert!(!markup.contains("assert_true(true)"));
+        assert!(!markup.contains("<SCRIPT"));
+        assert!(!markup.contains("type=\"text/javascript\""));
+        assert!(markup.starts_with("<!doctype html>"));
+        assert!(markup.contains("<title>fixture</title>"));
+        assert!(markup.contains("<div id=\"log\"></div>"));
+        // Module and non-JavaScript scripts are inert data and survive.
+        assert!(markup.contains("type=\"module\""));
+        assert!(markup.contains("type=\"text/template\""));
+        assert!(markup.contains("<b>not javascript</b>"));
+    }
+
+    #[test]
+    fn document_markup_preserves_attributes_comments_and_text() {
+        let source = "<!DOCTYPE html><html lang=\"en\"><!-- before --><body class=\"main\">\
+                      <div id=\"parentEl\" data-role=\"host\">text</div></body></html>";
+        let markup = document_markup(source);
+        assert_eq!(markup, source);
     }
 
     #[test]

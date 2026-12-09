@@ -218,6 +218,28 @@ impl WindowProxy {
         Ok(())
     }
 
+    /// Replaces the installed document's children with a parse of `html`.
+    ///
+    /// Spec: WHATWG HTML §13.2.6 and §7.3. The input is a complete document, not a
+    /// fragment: its `<!DOCTYPE>`, `<html>`, `<head>`, `<body>`, `<title>`, comments,
+    /// and attributes become real nodes, and no script is executed during parsing.
+    /// Embedders drive script execution themselves after the document is loaded.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] with [`ae_dom::DomError::InvalidState`] when no
+    /// document is installed, or the parse/import failure for the markup.
+    pub fn set_document_html(&mut self, html: &str) -> Result<(), RuntimeError> {
+        let document = self
+            .dom
+            .as_ref()
+            .ok_or(RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+        document
+            .try_borrow_mut()
+            .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?
+            .set_document_html(html)?;
+        Ok(())
+    }
+
     /// The installed document, for embedder assertions.
     ///
     /// The borrow is held only while it is alive; JavaScript must not run

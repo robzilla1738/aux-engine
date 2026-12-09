@@ -1439,6 +1439,45 @@ fn set_inner_html_parses_elements_text_entities_and_comments() -> Result<(), Dom
 }
 
 #[test]
+fn set_document_html_replaces_children_with_a_real_document_parse() -> Result<(), DomError> {
+    let mut doc = document()?;
+    doc.set_document_html(
+        "<!DOCTYPE html><html lang=en><head><title>t</title><!--h--></head>\
+         <body class=page data-mode=x><div id=parentEl class=item>hi</div></body></html>",
+    )?;
+
+    let children = doc.children(doc.root());
+    assert_eq!(children.len(), 2, "doctype plus the html element");
+    assert_eq!(doc.node_type(children[0])?, 10);
+    assert_eq!(doc.doctype_name(children[0])?, "html");
+    let html = children[1];
+    assert_eq!(doc.node_name(html)?, "HTML");
+    assert_eq!(doc.attribute(html, "lang")?, Some("en"));
+
+    let body = must_node(
+        doc.children(html)
+            .into_iter()
+            .find(|node| doc.node_name(*node).is_ok_and(|name| name == "BODY")),
+    )?;
+    assert_eq!(doc.attribute(body, "class")?, Some("page"));
+    assert_eq!(doc.attribute(body, "data-mode")?, Some("x"));
+    let parent = must_node(doc.get_element_by_id("parentEl")?)?;
+    assert_eq!(doc.node_name(parent)?, "DIV");
+    Ok(())
+}
+
+#[test]
+fn set_document_html_replaces_the_previous_tree() -> Result<(), DomError> {
+    let mut doc = document()?;
+    doc.set_document_html("<p id=first>one</p>")?;
+    doc.set_document_html("<p id=second>two</p>")?;
+    assert!(doc.get_element_by_id("first")?.is_none());
+    let second = must_node(doc.get_element_by_id("second")?)?;
+    assert_eq!(doc.text_content(second)?, "two");
+    Ok(())
+}
+
+#[test]
 fn set_inner_html_table_context_foster_parents() -> Result<(), DomError> {
     let mut doc = document()?;
     let table = doc.create_element("table")?;

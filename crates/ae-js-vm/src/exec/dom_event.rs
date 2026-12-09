@@ -7,7 +7,9 @@
 //! heap so it survives the per-evaluation interpreter epoch.
 //!
 //! Listener storage is one hidden rooted array of record arrays
-//! `[handle, type, callback, flags]`. Records are strong references for the
+//! `[target, type, callback, flags]`, where `target` is a decimal host handle
+//! for a node or [`WINDOW_TARGET_KEY`](super::window_event::WINDOW_TARGET_KEY)
+//! for the realm global. Records are strong references for the
 //! life of the realm, as the document requires. A removal sets the record's
 //! `removed` bit instead of compacting the array, so a dispatch snapshot taken
 //! before the removal observes exactly the WHATWG rule that a removed listener
@@ -25,6 +27,7 @@
 use ae_gc::Gc;
 
 use super::exec_run::{fail_gc, write_slot};
+use super::window_event::WINDOW_TARGET_KEY;
 use super::{CallMode, Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT};
 use crate::native::{
@@ -137,33 +140,30 @@ impl<'gc> Interp<'gc> {
         self.dom_event_set_flags(cell, flags)
     }
 
-    /// `target` (slot 0) or `currentTarget` (slot 1) as a host handle.
-    fn dom_event_handle(
+    /// `target` (slot 0) or `currentTarget` (slot 1) as a dispatch key.
+    ///
+    /// A key is the empty string while the slot is unset, a decimal host handle
+    /// for a node, or [`WINDOW_TARGET_KEY`] for the realm global.
+    fn dom_event_target_key(
         &mut self,
         cell: Gc<'gc, JsCell>,
         slot: usize,
-    ) -> Result<Option<u64>, Fail<'gc>> {
-        let stored = self
+    ) -> Result<String, Fail<'gc>> {
+        Ok(self
             .scope
             .get(cell)
             .map_err(fail_gc)?
             .keys
             .get(slot)
-            .cloned();
-        match stored {
-            Some(text) if !text.is_empty() => text
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| host("DOM event holds a corrupt handle")),
-            _ => Ok(None),
-        }
+            .cloned()
+            .unwrap_or_default())
     }
 
-    fn dom_event_set_handle(
+    fn dom_event_set_target_key(
         &mut self,
         cell: Gc<'gc, JsCell>,
         slot: usize,
-        handle: Option<u64>,
+        key: Option<&str>,
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {
@@ -172,12 +172,26 @@ impl<'gc> Interp<'gc> {
                 }
                 if let Some(text) = object.keys.get_mut(slot) {
                     text.clear();
-                    if let Some(handle) = handle {
-                        handle.to_string().clone_into(text);
+                    if let Some(key) = key {
+                        text.push_str(key);
                     }
                 }
             })
             .map_err(fail_gc)
+    }
+
+    /// Resolves a stored dispatch key to the object it denotes.
+    fn dom_event_target_value(&mut self, key: &str) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
+        if key == WINDOW_TARGET_KEY {
+            return self.window_object().map(Some);
+        }
+        let handle = key
+            .parse::<u64>()
+            .map_err(|_| host("DOM event holds a corrupt handle"))?;
+        self.dom_wrap(handle).map(Some)
     }
 
     /// `CustomEvent.detail`; `undefined` for a plain `Event`.
@@ -335,7 +349,9 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Event.composedPath()`. This tier has no shadow trees, so the path is
-    /// the plain ancestor chain from the target through the document.
+    /// the plain ancestor chain from the target through the document. A
+    /// `Window` target has no host handle and no ancestors, so its path is the
+    /// window itself.
     pub(crate) fn dom_event_composed_path(
         &mut self,
         this: Val<'gc>,
@@ -345,9 +361,18 @@ impl<'gc> Interp<'gc> {
         if self.dom_event_flag(cell, FLAG_DISPATCHED)? {
             return Ok(array);
         }
-        let Some(target) = self.dom_event_handle(cell, 0)? else {
+        let key = self.dom_event_target_key(cell, 0)?;
+        if key.is_empty() {
             return Ok(array);
-        };
+        }
+        if key == WINDOW_TARGET_KEY {
+            let window = self.window_object()?;
+            self.set_str(array, "0", window, true)?;
+            return Ok(array);
+        }
+        let target = key
+            .parse::<u64>()
+            .map_err(|_| host("DOM event holds a corrupt handle"))?;
         let path = self.dom_ancestor_path(target)?;
         for (index, handle) in path.iter().enumerate() {
             let wrapper = self.dom_wrap(*handle)?;
@@ -368,8 +393,9 @@ impl<'gc> Interp<'gc> {
         current: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
-        match self.dom_event_handle(cell, usize::from(current))? {
-            Some(handle) => self.dom_wrap(handle),
+        let key = self.dom_event_target_key(cell, usize::from(current))?;
+        match self.dom_event_target_value(&key)? {
+            Some(value) => Ok(value),
             None => Ok(Val::null()),
         }
     }
@@ -477,7 +503,22 @@ impl<'gc> Interp<'gc> {
                 "2 arguments required, but only {arg_count} present"
             )));
         }
-        let handle = self.dom_handle(this)?;
+        let key = self.dom_handle(this)?.to_string();
+        self.dom_add_listener_for(&key, type_arg, callback, options)
+    }
+
+    /// `addEventListener` for one listener-registry key.
+    ///
+    /// Spec: WHATWG DOM §2.7. A node registers under its decimal host handle
+    /// and the `Window` target (`exec/window_event.rs`) under
+    /// [`WINDOW_TARGET_KEY`], so both share the duplicate and `once` rules.
+    pub(crate) fn dom_add_listener_for(
+        &mut self,
+        key: &str,
+        type_arg: Val<'gc>,
+        callback: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let type_name = self.to_string(type_arg)?;
         let Some(callback) = self.dom_listener_callback(callback)? else {
             return Ok(Val::undef());
@@ -503,7 +544,7 @@ impl<'gc> Interp<'gc> {
             let record_handle = self.dom_record_string(record, 0)?;
             let record_type = self.dom_record_string(record, 1)?;
             let record_flags = self.dom_record_flags(record)?;
-            if record_handle != handle.to_string()
+            if record_handle != key
                 || record_type != type_name
                 || u32::from(record_flags & LISTENER_CAPTURE != 0) != u32::from(capture)
                 || record_flags & LISTENER_REMOVED != 0
@@ -516,7 +557,7 @@ impl<'gc> Interp<'gc> {
             }
         }
         let record = self.new_array()?;
-        let handle_text = self.new_string(&handle.to_string())?;
+        let handle_text = self.new_string(key)?;
         let type_value = self.new_string(&type_name)?;
         self.set_str(record, "0", handle_text, true)?;
         self.set_str(record, "1", type_value, true)?;
@@ -544,7 +585,21 @@ impl<'gc> Interp<'gc> {
                 "2 arguments required, but only {arg_count} present"
             )));
         }
-        let handle = self.dom_handle(this)?;
+        let key = self.dom_handle(this)?.to_string();
+        self.dom_remove_listener_for(&key, type_arg, callback, options)
+    }
+
+    /// `removeEventListener` for one listener-registry key.
+    ///
+    /// Spec: WHATWG DOM §2.7, remove an event listener. Only `capture` is
+    /// compared; the first matching record loses its `removed` flag.
+    pub(crate) fn dom_remove_listener_for(
+        &mut self,
+        key: &str,
+        type_arg: Val<'gc>,
+        callback: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let type_name = self.to_string(type_arg)?;
         let Some(callback) = self.dom_listener_callback(callback)? else {
             return Ok(Val::undef());
@@ -561,7 +616,7 @@ impl<'gc> Interp<'gc> {
             let record_handle = self.dom_record_string(record, 0)?;
             let record_type = self.dom_record_string(record, 1)?;
             let record_flags = self.dom_record_flags(record)?;
-            if record_handle != handle.to_string()
+            if record_handle != key
                 || record_type != type_name
                 || u32::from(record_flags & LISTENER_CAPTURE != 0) != capture
             {
@@ -595,6 +650,25 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
         let target = self.dom_handle(this)?;
+        let path: Vec<String> = self
+            .dom_ancestor_path(target)?
+            .into_iter()
+            .map(|handle| handle.to_string())
+            .collect();
+        self.dom_dispatch_path(event, &path)
+    }
+
+    /// The WHATWG DOM §2.9 dispatch algorithm over `path`, target first.
+    ///
+    /// A path entry is a listener-registry key: a decimal host handle for a
+    /// node, or [`WINDOW_TARGET_KEY`] for the realm global. A node dispatch
+    /// builds the ancestor chain; the `Window` target passes a single entry,
+    /// so its capture and bubble listeners both run `AT_TARGET`.
+    pub(crate) fn dom_dispatch_path(
+        &mut self,
+        event: Val<'gc>,
+        path: &[String],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let event_cell = self.dom_event_argument(event)?;
         if self.dom_event_flag(event_cell, FLAG_DISPATCHING)? {
             return Err(
@@ -610,47 +684,48 @@ impl<'gc> Interp<'gc> {
             & !(PHASE_MASK | FLAG_STOP | FLAG_STOP_IMMEDIATE))
             | FLAG_DISPATCHING;
         self.dom_event_set_flags(event_cell, flags)?;
-        self.dom_event_set_handle(event_cell, 0, Some(target))?;
-        self.dom_event_set_handle(event_cell, 1, None)?;
+        self.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
+        self.dom_event_set_target_key(event_cell, 1, None)?;
 
-        let path = self.dom_ancestor_path(target)?;
         // Capture phase: root -> target's parent. `invoke` checks the stop
         // flag on entry, so stopPropagation during capture also skips the
         // target passes, exactly as the spec's inner invoke does.
-        for index in (1..path.len()).rev() {
+        for key in path.iter().skip(1).rev() {
             self.dom_invoke_path_item(
                 event_cell,
                 event,
-                path[index],
+                key,
                 ListenerPhase::Capturing,
                 1,
                 &type_name,
             )?;
         }
         // Target: capture listeners, then bubble listeners, both AT_TARGET.
-        self.dom_invoke_path_item(
-            event_cell,
-            event,
-            path[0],
-            ListenerPhase::Capturing,
-            PHASE_AT_TARGET,
-            &type_name,
-        )?;
-        self.dom_invoke_path_item(
-            event_cell,
-            event,
-            path[0],
-            ListenerPhase::Bubbling,
-            PHASE_AT_TARGET,
-            &type_name,
-        )?;
+        if let Some(key) = path.first() {
+            self.dom_invoke_path_item(
+                event_cell,
+                event,
+                key,
+                ListenerPhase::Capturing,
+                PHASE_AT_TARGET,
+                &type_name,
+            )?;
+            self.dom_invoke_path_item(
+                event_cell,
+                event,
+                key,
+                ListenerPhase::Bubbling,
+                PHASE_AT_TARGET,
+                &type_name,
+            )?;
+        }
         // Bubble phase only when the event bubbles; the target already ran.
         if self.dom_event_flag(event_cell, FLAG_BUBBLES)? {
-            for &handle in path.iter().skip(1) {
+            for key in path.iter().skip(1) {
                 self.dom_invoke_path_item(
                     event_cell,
                     event,
-                    handle,
+                    key,
                     ListenerPhase::Bubbling,
                     3,
                     &type_name,
@@ -665,7 +740,7 @@ impl<'gc> Interp<'gc> {
         final_flags &= !FLAG_STOP;
         final_flags |= FLAG_DISPATCHED;
         self.dom_event_set_flags(event_cell, final_flags)?;
-        self.dom_event_set_handle(event_cell, 1, None)?;
+        self.dom_event_set_target_key(event_cell, 1, None)?;
         Ok(Val::bool(
             !self.dom_event_flag(event_cell, FLAG_DEFAULT_PREVENTED)?,
         ))
@@ -676,7 +751,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         event_cell: Gc<'gc, JsCell>,
         event: Val<'gc>,
-        handle: u64,
+        key: &str,
         mode: ListenerPhase,
         phase: u32,
         type_name: &str,
@@ -685,10 +760,12 @@ impl<'gc> Interp<'gc> {
         if self.dom_event_flag(event_cell, FLAG_STOP)? {
             return Ok(());
         }
-        let current = self.dom_wrap(handle)?;
-        self.dom_event_set_handle(event_cell, 1, Some(handle))?;
+        let current = self
+            .dom_event_target_value(key)?
+            .ok_or_else(|| host("DOM event path holds an empty key"))?;
+        self.dom_event_set_target_key(event_cell, 1, Some(key))?;
         self.dom_event_set_phase(event_cell, phase)?;
-        let records = self.dom_listener_snapshot(handle, type_name)?;
+        let records = self.dom_listener_snapshot(key, type_name)?;
         for record in records {
             // `stopPropagation` does not stop the remaining listeners on the
             // same node; only `stopImmediatePropagation` does.
@@ -733,7 +810,7 @@ impl<'gc> Interp<'gc> {
                 Err(fail) => return Err(fail),
             }
         }
-        self.dom_event_set_handle(event_cell, 1, None)?;
+        self.dom_event_set_target_key(event_cell, 1, None)?;
         Ok(())
     }
 
@@ -765,22 +842,21 @@ impl<'gc> Interp<'gc> {
         Ok(usize::try_from(value::to_uint32(length)).unwrap_or(0))
     }
 
-    /// `[handle, type, callback, flags]` records for one node and type.
+    /// `[key, type, callback, flags]` records for one target key and type.
     fn dom_listener_snapshot(
         &mut self,
-        handle: u64,
+        key: &str,
         type_name: &str,
     ) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
         let registry = self.dom_listener_registry()?;
         let length = self.dom_listener_count(registry)?;
-        let wanted_handle = handle.to_string();
         let mut records = Vec::new();
         for index in 0..length {
             let record = self.get_str(registry, &index.to_string())?;
             if record.cell.is_none() {
                 continue;
             }
-            if self.dom_record_string(record, 0)? != wanted_handle
+            if self.dom_record_string(record, 0)? != key
                 || self.dom_record_string(record, 1)? != type_name
             {
                 continue;

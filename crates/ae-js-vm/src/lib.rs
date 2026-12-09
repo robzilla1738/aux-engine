@@ -9530,6 +9530,155 @@ mod dom_tests {
     }
 
     #[test]
+    fn window_is_an_event_target() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var identity = window === globalThis && window === self
+              && typeof window.addEventListener === 'function'
+              && typeof window.removeEventListener === 'function'
+              && typeof window.dispatchEvent === 'function';
+            var log = [];
+            function captureHandler(event) {
+              log.push('c:' + event.eventPhase + ':' + (event.target === window)
+                + ':' + (event.currentTarget === window)
+                + ':' + (event.composedPath()[0] === window));
+            }
+            window.addEventListener('ping', captureHandler, true);
+            window.addEventListener('ping', function (event) {
+              log.push('b:' + event.eventPhase + ':' + (event.target === window)
+                + ':' + (event.currentTarget === window));
+            });
+            var event = new Event('ping', { bubbles: true });
+            var dispatched = window.dispatchEvent(event);
+            var order = log.join(',');
+            var after = event.eventPhase + ':' + (event.target === window)
+              + ':' + (event.currentTarget === null)
+              + ':' + event.composedPath().length;
+            ",
+        )?;
+        assert_eval(&mut realm, "identity", "true")?;
+        assert_eval(&mut realm, "dispatched", "true")?;
+        assert_eval(&mut realm, "order", "c:2:true:true:true,b:2:true:true")?;
+        assert_eval(&mut realm, "after", "0:true:true:0")?;
+        Ok(())
+    }
+
+    #[test]
+    fn window_listener_registration_follows_event_target_rules() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            var calls = 0;
+            function handler() { calls++; }
+            window.addEventListener('dup', handler);
+            window.addEventListener('dup', handler);
+            window.dispatchEvent(new Event('dup'));
+            var duplicates = calls;
+
+            window.removeEventListener('dup', handler);
+            window.dispatchEvent(new Event('dup'));
+            var afterRemoval = calls;
+
+            var onceCount = 0;
+            window.addEventListener('once', function () { onceCount++; }, { once: true });
+            window.dispatchEvent(new Event('once'));
+            window.dispatchEvent(new Event('once'));
+            var once = onceCount;
+
+            var captureCalls = 0;
+            function captureOnly() { captureCalls++; }
+            window.addEventListener('capture', captureOnly, true);
+            window.removeEventListener('capture', captureOnly);
+            window.dispatchEvent(new Event('capture'));
+            var captureStillRegistered = captureCalls;
+            window.removeEventListener('capture', captureOnly, true);
+            window.dispatchEvent(new Event('capture'));
+            var captureRemoved = captureCalls;
+
+            var objectCalls = 0;
+            var listenerObject = { handleEvent: function (event) {
+              objectCalls += event.target === window ? 1 : 0;
+            } };
+            window.addEventListener('object', listenerObject);
+            window.dispatchEvent(new Event('object'));
+            var objectHandled = objectCalls;
+
+            var stopped = [];
+            window.addEventListener('stop', function (event) {
+              stopped.push('first');
+              event.stopImmediatePropagation();
+            });
+            window.addEventListener('stop', function () { stopped.push('second'); });
+            window.addEventListener('stop', function () { stopped.push('third'); }, true);
+            window.dispatchEvent(new Event('stop'));
+            var stopOrder = stopped.join(',');
+
+            var cancelable = new Event('cancel', { cancelable: true });
+            window.addEventListener('cancel', function (event) { event.preventDefault(); });
+            var canceled = window.dispatchEvent(cancelable);
+            var cancelState = cancelable.defaultPrevented;
+
+            var add = window.addEventListener;
+            var badReceiver = (function () {
+              try { add.call(document.body, 'x', handler); return false; }
+              catch (error) { return error instanceof TypeError; }
+            })();
+            var argumentErrors = [
+              throwsType(function () { window.addEventListener('x'); }),
+              throwsType(function () { window.removeEventListener('x'); }),
+              throwsType(function () { window.dispatchEvent(); }),
+              throwsType(function () { add.call({}, 'x', handler); })
+            ].join(',');
+            ",
+        )?;
+        for source in [
+            "duplicates === 1",
+            "afterRemoval === 1",
+            "once === 1",
+            "captureStillRegistered === 1",
+            "captureRemoved === 1",
+            "objectHandled === 1",
+            "stopOrder === 'third,first'",
+            "canceled === false",
+            "cancelState === true",
+            "badReceiver",
+            "argumentErrors === 'true,true,true,true'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn window_event_listeners_survive_major_collection() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var windowCalls = 0;
+             window.addEventListener('gcwin', function () { windowCalls++; });",
+        )?;
+        realm.collect_major()?;
+        eval(&mut realm, "window.dispatchEvent(new Event('gcwin'));")?;
+        assert_eval(&mut realm, "windowCalls", "1")?;
+        Ok(())
+    }
+
+    #[test]
     fn dom_tree_mutations_fragments_and_error_shapes() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();

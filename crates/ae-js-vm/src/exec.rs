@@ -1679,6 +1679,7 @@ mod exec_eval;
 mod exec_run;
 mod promise;
 mod web_storage;
+mod window_event;
 
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;

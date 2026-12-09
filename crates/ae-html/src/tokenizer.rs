@@ -7,8 +7,25 @@ mod states;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::fmt;
 
 use crate::entities::{decode_numeric_codepoint, match_named_entity};
+
+/// Stand-in for an unpaired surrogate in the UTF-8 view of a units input.
+///
+/// Spec: WHATWG HTML §13.2.3 defines the input stream as a sequence of code
+/// points, and html5lib-tests models it as UTF-16, so an unpaired surrogate is
+/// a code point that a Rust `String` cannot hold. [`Tokenizer::with_state_units`]
+/// therefore stores each unpaired surrogate as this noncharacter followed by a
+/// private-use scalar naming the unit, and doubles a literal occurrence of this
+/// noncharacter so the encoding stays reversible.
+const SURROGATE_ESCAPE: char = '\u{FDD1}';
+
+/// First private-use scalar that names one surrogate code unit.
+///
+/// `SURROGATE_DATA_BASE + (unit - 0xD800)` covers U+E000..U+E7FF, the 2048
+/// private-use scalars that name the 2048 surrogate code units.
+const SURROGATE_DATA_BASE: u32 = 0xE000;
 
 /// Token emitted by the HTML5 tokenizer.
 ///
@@ -70,17 +87,120 @@ pub struct TagToken {
     pub attrs: Vec<RawAttribute>,
 }
 
+/// Token character data as exact UTF-16 code units.
+///
+/// Spec: WHATWG HTML §13.2.3 (the input stream is a sequence of code points);
+/// html5lib-tests models the stream as UTF-16, so token data can hold an
+/// unpaired surrogate. [`UnitsText`] keeps the exact units instead of replacing
+/// them with U+FFFD, which a Rust `String` would force.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnitsText(Vec<u16>);
+
+impl UnitsText {
+    /// The exact code units of this character data.
+    #[must_use]
+    pub fn units(&self) -> &[u16] {
+        &self.0
+    }
+
+    /// Whether every unit belongs to a well-formed UTF-16 sequence, so
+    /// [`Self::to_str_lossy`] is lossless.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        String::from_utf16(&self.0).is_ok()
+    }
+
+    /// The character data as a Rust string, with each unpaired surrogate
+    /// replaced by U+FFFD.
+    #[must_use]
+    pub fn to_str_lossy(&self) -> String {
+        String::from_utf16_lossy(&self.0)
+    }
+}
+
+impl fmt::Display for UnitsText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&String::from_utf16_lossy(&self.0))
+    }
+}
+
+/// One raw attribute whose name and value are exact UTF-16 code units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitAttribute {
+    /// ASCII-lowercased attribute name.
+    pub name: UnitsText,
+    /// Decoded attribute value.
+    pub value: UnitsText,
+}
+
+/// Start or end tag token whose text is exact UTF-16 code units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitTagToken {
+    /// `true` for end tags (`</tag>`), `false` for start tags (`<tag>`).
+    pub is_end_tag: bool,
+    /// ASCII-lowercased tag name.
+    pub name: UnitsText,
+    /// `true` if terminated with `/>`.
+    pub self_closing: bool,
+    /// Deduplicated attributes in source order (first wins).
+    pub attrs: Vec<UnitAttribute>,
+}
+
+/// DOCTYPE token whose identifiers are exact UTF-16 code units.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnitDoctypeToken {
+    /// Lowercased DOCTYPE name, if present.
+    pub name: Option<UnitsText>,
+    /// Public identifier, if present.
+    pub public_id: Option<UnitsText>,
+    /// System identifier, if present.
+    pub system_id: Option<UnitsText>,
+    /// Force-quirks flag.
+    pub force_quirks: bool,
+}
+
+/// Token whose character data preserves exact UTF-16 code units.
+///
+/// Mirrors [`Token`]; produced by [`Tokenizer::next_token_units`] and
+/// [`Tokenizer::tokenize_all_units`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitToken {
+    /// `<!DOCTYPE ...>` token.
+    Doctype(UnitDoctypeToken),
+    /// Start or end tag token.
+    Tag(UnitTagToken),
+    /// Comment token (`<!-- ... -->` or bogus comment).
+    Comment(UnitsText),
+    /// Processing instruction token (`<?target data>`).
+    ProcessingInstruction {
+        /// Instruction target.
+        target: UnitsText,
+        /// Instruction data.
+        data: UnitsText,
+    },
+    /// Contiguous run of non-NUL character data.
+    Characters(UnitsText),
+    /// Explicit `U+0000` NUL character token emitted in Data or CDATA states.
+    NullChar,
+    /// End-of-file token.
+    Eof,
+}
+
 /// One tokenizer parse error: a WHATWG error code and the byte position in the
 /// newline-preprocessed input at which the error was detected.
 ///
 /// Spec: WHATWG HTML §13.2.5 error conditions; positions interpret
 /// §13.2.3.5 preprocessed input so downstream consumers can derive exact
-/// one-based line/column coordinates.
+/// one-based line/column coordinates. A units input (§13.2.3) is viewed through
+/// the reversible UTF-8 escape encoding of [`Tokenizer::with_state_units`], and
+/// `pos` is a byte position in that view; [`Tokenizer::line_col`] reports the
+/// exact unit-based column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenizeError {
     /// WHATWG parse-error code (e.g. `unexpected-null-character`).
     pub code: &'static str,
-    /// Byte position in the normalized input where the error was detected.
+    /// Byte position in the tokenizer's normalized UTF-8 view where the error
+    /// was detected.
     pub pos: usize,
 }
 
@@ -282,6 +402,8 @@ pub struct Tokenizer<'a> {
     parse_error_count: usize,
     errors: Vec<TokenizeError>,
     input_stream_errors: Vec<TokenizeError>,
+    /// Whether `input` is the escaped UTF-8 view of a UTF-16 units stream.
+    unit_escapes: bool,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -296,8 +418,37 @@ impl<'a> Tokenizer<'a> {
     pub fn with_state(input: &'a str, initial_state: TokenizerState) -> Self {
         let normalized = normalize_newlines(input);
         let stream_errors = scan_input_stream_errors(&normalized);
+        Self::assemble(normalized, initial_state, stream_errors, false)
+    }
+
+    /// Creates a tokenizer over exact UTF-16 code units.
+    ///
+    /// Spec: WHATWG HTML §13.2.3. html5lib-tests models the input stream as
+    /// UTF-16, so an unpaired surrogate is a code point the stream may contain.
+    /// Feed the units directly so [`Self::next_token_units`] reports the exact
+    /// token units and [`Self::merged_errors`] reports
+    /// `surrogate-in-input-stream`.
+    #[must_use]
+    pub fn from_units(units: &[u16]) -> Self {
+        Self::with_state_units(units, TokenizerState::Data)
+    }
+
+    /// Creates a units tokenizer starting in a specific [`TokenizerState`].
+    #[must_use]
+    pub fn with_state_units(units: &[u16], initial_state: TokenizerState) -> Self {
+        let normalized = normalize_newline_units(units);
+        let (input, stream_errors) = encode_units(&normalized);
+        Self::assemble(Cow::Owned(input), initial_state, stream_errors, true)
+    }
+
+    fn assemble(
+        input: Cow<'a, str>,
+        initial_state: TokenizerState,
+        input_stream_errors: Vec<TokenizeError>,
+        unit_escapes: bool,
+    ) -> Self {
         Self {
-            input: normalized,
+            input,
             pos: 0,
             state: initial_state,
             return_state: TokenizerState::Data,
@@ -322,7 +473,8 @@ impl<'a> Tokenizer<'a> {
             cur_markup_start: None,
             parse_error_count: 0,
             errors: Vec::new(),
-            input_stream_errors: stream_errors,
+            input_stream_errors,
+            unit_escapes,
         }
     }
 
@@ -366,6 +518,73 @@ impl<'a> Tokenizer<'a> {
             }
         }
         tokens
+    }
+
+    /// Collects all tokens until [`UnitToken::Eof`] (inclusive), keeping
+    /// character data as exact UTF-16 code units.
+    #[must_use]
+    pub fn tokenize_all_units(mut self) -> Vec<UnitToken> {
+        let mut tokens = Vec::new();
+        loop {
+            let tok = self.next_token_units();
+            let is_eof = matches!(tok, UnitToken::Eof);
+            tokens.push(tok);
+            if is_eof {
+                break;
+            }
+        }
+        tokens
+    }
+
+    /// Advances the state machine and returns the next token with character data
+    /// as exact UTF-16 code units.
+    ///
+    /// Spec: WHATWG HTML §13.2.3. Works for any input; a units input keeps its
+    /// unpaired surrogates while a UTF-8 input becomes its UTF-16 encoding.
+    #[must_use]
+    pub fn next_token_units(&mut self) -> UnitToken {
+        let token = self.next_token();
+        self.to_unit_token(token)
+    }
+
+    fn to_unit_token(&self, token: Token) -> UnitToken {
+        match token {
+            Token::Doctype(doctype) => UnitToken::Doctype(UnitDoctypeToken {
+                name: doctype.name.map(|text| self.unit_text(&text)),
+                public_id: doctype.public_id.map(|text| self.unit_text(&text)),
+                system_id: doctype.system_id.map(|text| self.unit_text(&text)),
+                force_quirks: doctype.force_quirks,
+            }),
+            Token::Tag(tag) => UnitToken::Tag(UnitTagToken {
+                is_end_tag: tag.is_end_tag,
+                name: self.unit_text(&tag.name),
+                self_closing: tag.self_closing,
+                attrs: tag
+                    .attrs
+                    .into_iter()
+                    .map(|attr| UnitAttribute {
+                        name: self.unit_text(&attr.name),
+                        value: self.unit_text(&attr.value),
+                    })
+                    .collect(),
+            }),
+            Token::Comment(data) => UnitToken::Comment(self.unit_text(&data)),
+            Token::ProcessingInstruction { target, data } => UnitToken::ProcessingInstruction {
+                target: self.unit_text(&target),
+                data: self.unit_text(&data),
+            },
+            Token::Characters(data) => UnitToken::Characters(self.unit_text(&data)),
+            Token::NullChar => UnitToken::NullChar,
+            Token::Eof => UnitToken::Eof,
+        }
+    }
+
+    /// Converts internal token text to exact code units.
+    fn unit_text(&self, text: &str) -> UnitsText {
+        if !self.unit_escapes || !text.contains(SURROGATE_ESCAPE) {
+            return UnitsText(text.encode_utf16().collect());
+        }
+        UnitsText(decode_units(text))
     }
 
     /// Advances the state machine and returns the next [`Token`].
@@ -465,10 +684,13 @@ impl<'a> Tokenizer<'a> {
     /// (line, column) coordinates per html5lib-tests conventions. Columns
     /// count UTF-16 code units, not scalar values: html5lib-tests models the
     /// input stream as UTF-16, so astral-plane characters occupy two columns.
+    /// On a units input an unpaired surrogate occupies one column even though
+    /// its escaped UTF-8 view holds two scalars.
     #[must_use]
     pub fn line_col(&self, pos: usize) -> (u64, u64) {
         let mut line = 1u64;
         let mut col = 1u64;
+        let mut escape_pending = false;
         for (byte, ch) in self.input.char_indices() {
             if byte >= pos {
                 break;
@@ -476,9 +698,19 @@ impl<'a> Tokenizer<'a> {
             if ch == '\n' {
                 line += 1;
                 col = 1;
-            } else {
-                col += ch.len_utf16() as u64;
+                escape_pending = false;
+                continue;
             }
+            if self.unit_escapes && escape_pending {
+                // Second scalar of a surrogate or literal-escape sequence: it
+                // names part of the single unit already counted.
+                escape_pending = false;
+                continue;
+            }
+            if self.unit_escapes && ch == SURROGATE_ESCAPE {
+                escape_pending = true;
+            }
+            col += ch.len_utf16() as u64;
         }
         (line, col)
     }
@@ -831,15 +1063,17 @@ impl<'a> Tokenizer<'a> {
 /// the data-state machinery reports it as `unexpected-null-character`; line
 /// feed, tab, and form feed are ASCII whitespace, and carriage returns never
 /// survive preprocessing.
+///
+/// A UTF-16 units input additionally reports `surrogate-in-input-stream` for
+/// every unpaired surrogate; it is handled by [`encode_units`], which knows the
+/// exact byte offset of each unit in the escaped UTF-8 view.
 fn scan_input_stream_errors(input: &str) -> Vec<TokenizeError> {
     let mut errors = Vec::new();
     for (byte, ch) in input.char_indices() {
         let code = ch as u32;
         // Spec: WHATWG HTML §13.2.3.1 — controls are C0 controls other than ASCII
         // whitespace, plus U+007F DELETE through U+009F inclusive (C1 controls).
-        let is_control = (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0C | 0x00))
-            || (0x7F..=0x9F).contains(&code);
-        if is_control {
+        if is_control_in_input_stream(code) {
             errors.push(TokenizeError {
                 code: "control-character-in-input-stream",
                 pos: byte,
@@ -852,6 +1086,138 @@ fn scan_input_stream_errors(input: &str) -> Vec<TokenizeError> {
         }
     }
     errors
+}
+
+/// Whether `code` is an input-stream control per WHATWG HTML §13.2.3.1: a C0
+/// control other than ASCII whitespace (and NUL, which the tokenizer states
+/// report), plus U+007F DELETE through U+009F inclusive.
+const fn is_control_in_input_stream(code: u32) -> bool {
+    (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0C | 0x00)) || (code >= 0x7F && code <= 0x9F)
+}
+
+/// Escapes an exact UTF-16 unit stream into a Rust `String` and records its
+/// input-stream parse errors per WHATWG HTML §13.2.3.1, positioned in the
+/// escaped view.
+///
+/// Well-formed surrogate pairs become one astral scalar; an unpaired surrogate
+/// becomes [`SURROGATE_ESCAPE`] plus a private-use scalar naming the unit, and a
+/// literal [`SURROGATE_ESCAPE`] doubles so [`decode_units`] is its inverse.
+fn encode_units(units: &[u16]) -> (String, Vec<TokenizeError>) {
+    let mut out = String::with_capacity(units.len());
+    let mut errors = Vec::new();
+    let mut index = 0usize;
+    while let Some(&unit) = units.get(index) {
+        let start = out.len();
+        if let Some(low) = units.get(index + 1).copied()
+            && let Some(ch) = scalar_from_surrogate_pair(unit, low)
+        {
+            out.push(ch);
+            index += 2;
+            continue;
+        }
+        let code = u32::from(unit);
+        if (0xD800..=0xDFFF).contains(&unit) {
+            errors.push(TokenizeError {
+                code: "surrogate-in-input-stream",
+                pos: start,
+            });
+            out.push(SURROGATE_ESCAPE);
+            let data = SURROGATE_DATA_BASE + (code - u32::from(0xD800_u16));
+            if let Some(ch) = char::from_u32(data) {
+                out.push(ch);
+            }
+        } else if let Some(ch) = char::from_u32(code) {
+            if is_control_in_input_stream(code) {
+                errors.push(TokenizeError {
+                    code: "control-character-in-input-stream",
+                    pos: start,
+                });
+            } else if is_html_noncharacter(code) {
+                errors.push(TokenizeError {
+                    code: "noncharacter-in-input-stream",
+                    pos: start,
+                });
+            }
+            if ch == SURROGATE_ESCAPE {
+                out.push(SURROGATE_ESCAPE);
+            }
+            out.push(ch);
+        }
+        index += 1;
+    }
+    (out, errors)
+}
+
+/// The astral scalar for a well-formed surrogate pair, or `None` when `high` and
+/// `low` are not a high/low pair.
+fn scalar_from_surrogate_pair(high: u16, low: u16) -> Option<char> {
+    if !(0xD800..=0xDBFF).contains(&high) || !(0xDC00..=0xDFFF).contains(&low) {
+        return None;
+    }
+    let high = u32::from(high) - u32::from(0xD800_u16);
+    let low = u32::from(low) - u32::from(0xDC00_u16);
+    char::from_u32(0x1_0000 + (high << 10) + low)
+}
+
+/// Inverse of the escape encoding in [`encode_units`]: decodes token text back
+/// to exact UTF-16 code units, restoring unpaired surrogates.
+fn decode_units(text: &str) -> Vec<u16> {
+    let mut units = Vec::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != SURROGATE_ESCAPE {
+            push_scalar_units(&mut units, ch);
+            continue;
+        }
+        match chars.next() {
+            Some(next) if next == SURROGATE_ESCAPE => units.push(0xFDD1),
+            Some(next) => {
+                let data = u32::from(next);
+                match data.checked_sub(SURROGATE_DATA_BASE) {
+                    Some(offset) if offset < 0x800 => {
+                        units.push(u16::try_from(offset).map_or(0xD800, |offset| 0xD800 + offset));
+                    }
+                    _ => {
+                        // Not produced by the encoder; keep the introducer.
+                        units.push(0xFDD1);
+                        push_scalar_units(&mut units, next);
+                    }
+                }
+            }
+            None => units.push(0xFDD1),
+        }
+    }
+    units
+}
+
+/// Appends the UTF-16 units of `ch`.
+fn push_scalar_units(units: &mut Vec<u16>, ch: char) {
+    let mut buf = [0u16; 2];
+    units.extend_from_slice(ch.encode_utf16(&mut buf));
+}
+
+/// Normalizes `\r\n` and lone `\r` to `\n` in UTF-16 code units per WHATWG HTML
+/// §13.2.3.5. Zero-copy when the stream contains no carriage return.
+fn normalize_newline_units(units: &[u16]) -> Cow<'_, [u16]> {
+    if !units.contains(&0x0D) {
+        return Cow::Borrowed(units);
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let mut index = 0usize;
+    while let Some(&unit) = units.get(index) {
+        if unit == 0x0D {
+            out.push(0x0A);
+            index += if units.get(index + 1) == Some(&0x0A) {
+                2
+            } else {
+                1
+            };
+        } else {
+            out.push(unit);
+            index += 1;
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Whether `code` is a Unicode noncharacter per WHATWG HTML section 13.2.5.80:
@@ -902,4 +1268,163 @@ fn hex_digit_value(b: u8) -> Option<u32> {
 
 pub(super) const fn is_html_space(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | 0x0C | b' ')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Errors = Vec<(&'static str, (u64, u64))>;
+
+    fn run(mut tokenizer: Tokenizer<'_>) -> (Vec<UnitToken>, Errors) {
+        let mut tokens = Vec::new();
+        loop {
+            let token = tokenizer.next_token_units();
+            let is_eof = matches!(token, UnitToken::Eof);
+            tokens.push(token);
+            if is_eof {
+                break;
+            }
+        }
+        let errors = tokenizer
+            .merged_errors()
+            .iter()
+            .map(|error| (error.code, tokenizer.line_col(error.pos)))
+            .collect();
+        (tokens, errors)
+    }
+
+    fn units_of(text: &str) -> UnitsText {
+        UnitsText(text.encode_utf16().collect())
+    }
+
+    #[test]
+    fn units_path_keeps_unpaired_surrogates_exactly() {
+        let (tokens, errors) = run(Tokenizer::from_units(&[0xDFFF]));
+        assert_eq!(
+            tokens,
+            vec![
+                UnitToken::Characters(UnitsText(vec![0xDFFF])),
+                UnitToken::Eof,
+            ]
+        );
+        assert_eq!(errors, vec![("surrogate-in-input-stream", (1, 1))]);
+    }
+
+    #[test]
+    fn units_path_positions_surrogates_in_utf16_columns() {
+        let (tokens, errors) = run(Tokenizer::from_units(&[u16::from(b'a'), 0xDFFF]));
+        assert_eq!(
+            tokens.first(),
+            Some(&UnitToken::Characters(UnitsText(vec![
+                u16::from(b'a'),
+                0xDFFF
+            ])))
+        );
+        assert_eq!(errors, vec![("surrogate-in-input-stream", (1, 2))]);
+
+        let (tokens, errors) = run(Tokenizer::from_units(&[0xD800, u16::from(b'a')]));
+        assert_eq!(
+            tokens.first(),
+            Some(&UnitToken::Characters(UnitsText(vec![
+                0xD800,
+                u16::from(b'a')
+            ])))
+        );
+        assert_eq!(errors, vec![("surrogate-in-input-stream", (1, 1))]);
+    }
+
+    #[test]
+    fn units_path_forms_astral_scalars_from_well_formed_pairs() {
+        let (tokens, errors) = run(Tokenizer::from_units(&[0xD83F, 0xDFFF]));
+        assert_eq!(
+            tokens,
+            vec![
+                UnitToken::Characters(UnitsText(vec![0xD83F, 0xDFFF])),
+                UnitToken::Eof,
+            ]
+        );
+        assert_eq!(errors.len(), 0);
+        let text = UnitsText(vec![0xD83F, 0xDFFF]);
+        assert!(text.is_well_formed());
+        assert_eq!(text.to_str_lossy(), "\u{1FFFF}");
+        assert!(!UnitsText(vec![0xDFFF]).is_well_formed());
+        assert_eq!(UnitsText(vec![0xDFFF]).to_str_lossy(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn units_path_escapes_a_literal_escape_scalar_and_keeps_columns() {
+        let (tokens, errors) = run(Tokenizer::from_units(&[0xFDD1, 0x0B, u16::from(b'a')]));
+        assert_eq!(
+            tokens.first(),
+            Some(&UnitToken::Characters(UnitsText(vec![
+                0xFDD1,
+                0x0B,
+                u16::from(b'a')
+            ])))
+        );
+        assert_eq!(
+            errors,
+            vec![
+                ("noncharacter-in-input-stream", (1, 1)),
+                ("control-character-in-input-stream", (1, 2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn units_path_normalizes_newlines_before_scanning() {
+        let (tokens, errors) = run(Tokenizer::from_units(&[0x0D, 0x0A, 0x00]));
+        assert_eq!(
+            tokens,
+            vec![
+                UnitToken::Characters(UnitsText(vec![0x0A])),
+                UnitToken::NullChar,
+                UnitToken::Eof,
+            ]
+        );
+        assert_eq!(errors, vec![("unexpected-null-character", (2, 1))]);
+    }
+
+    #[test]
+    fn units_path_keeps_surrogates_in_tag_and_comment_text() {
+        let mut units: Vec<u16> = "<a ".encode_utf16().collect();
+        units.push(0xDFFF);
+        units.extend("=\"".encode_utf16());
+        units.push(0xD800);
+        units.extend("\">".encode_utf16());
+        let (tokens, errors) = run(Tokenizer::from_units(&units));
+        assert_eq!(
+            tokens,
+            vec![
+                UnitToken::Tag(UnitTagToken {
+                    is_end_tag: false,
+                    name: units_of("a"),
+                    self_closing: false,
+                    attrs: vec![UnitAttribute {
+                        name: UnitsText(vec![0xDFFF]),
+                        value: UnitsText(vec![0xD800]),
+                    }],
+                }),
+                UnitToken::Eof,
+            ]
+        );
+        assert_eq!(
+            errors,
+            vec![
+                ("surrogate-in-input-stream", (1, 4)),
+                ("surrogate-in-input-stream", (1, 7)),
+            ]
+        );
+
+        let mut comment: Vec<u16> = "<!--".encode_utf16().collect();
+        comment.push(0xDFFF);
+        comment.extend("-->".encode_utf16());
+        let (tokens, errors) = run(Tokenizer::from_units(&comment));
+        assert_eq!(
+            tokens,
+            vec![UnitToken::Comment(UnitsText(vec![0xDFFF])), UnitToken::Eof,]
+        );
+        assert_eq!(errors, vec![("surrogate-in-input-stream", (1, 5))]);
+    }
 }

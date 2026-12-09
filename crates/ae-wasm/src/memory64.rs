@@ -206,7 +206,7 @@ pub(crate) const fn offset_fits(memory64: bool, offset: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{MAX_MEMORY64_PAGES, Memory64, effective_address, offset_fits, range_fits};
-    use crate::{Error, Instance, MemType, Module, Trap, ValType, Value};
+    use crate::{Error, ImportValue, Instance, MemType, Module, Store, Trap, ValType, Value};
 
     /// Unsigned LEB128, the encoding of every length, count, and index here.
     fn leb(mut value: u64) -> Vec<u8> {
@@ -267,7 +267,28 @@ mod tests {
 
     fn i64_const(value: u64) -> Vec<u8> {
         let mut out = vec![0x42];
-        out.extend(leb(value));
+        out.extend(signed_leb(value.cast_signed()));
+        out
+    }
+
+    /// Signed LEB128, the encoding of `i32.const` and `i64.const` payloads.
+    fn signed_leb(mut value: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = u8::try_from(value & 0x7F).unwrap_or(0);
+            value >>= 7;
+            let sign_set = byte & 0x40 != 0;
+            if (value == 0 && !sign_set) || (value == -1 && sign_set) {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn i32_const(value: u32) -> Vec<u8> {
+        let mut out = vec![0x41];
+        out.extend(signed_leb(i64::from(value)));
         out
     }
 
@@ -293,6 +314,54 @@ mod tests {
         section(0x0B, &payload)
     }
 
+    /// One active data segment on `memory` at an `i32` offset, for a 32-bit
+    /// memory next to a 64-bit one.
+    fn active_data32(memory: u64, bytes: &[u8], offset: u32) -> Vec<u8> {
+        let mut payload = vec![0x01, 0x02];
+        payload.extend(leb(memory));
+        payload.extend(i32_const(offset));
+        payload.push(0x0B);
+        payload.extend(leb(u64::try_from(bytes.len()).unwrap_or(0)));
+        payload.extend_from_slice(bytes);
+        section(0x0B, &payload)
+    }
+
+    /// One passive data segment, the source of `memory.init`.
+    fn passive_data(bytes: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0x01, 0x01];
+        payload.extend(leb(u64::try_from(bytes.len()).unwrap_or(0)));
+        payload.extend_from_slice(bytes);
+        section(0x0B, &payload)
+    }
+
+    /// A memory section with explicit limits flags per memory.
+    fn memories_section(memories: &[(u8, u64, Option<u64>)]) -> Vec<u8> {
+        let mut payload = vec![u8::try_from(memories.len()).unwrap_or(0)];
+        for &(flags, minimum, maximum) in memories {
+            payload.push(flags);
+            payload.extend(leb(minimum));
+            if let Some(maximum) = maximum {
+                payload.extend(leb(maximum));
+            }
+        }
+        section(0x05, &payload)
+    }
+
+    /// One memory import `env.mem` with explicit limits flags.
+    fn imported_memory_section(flags: u8, minimum: u64, maximum: Option<u64>) -> Vec<u8> {
+        let mut payload = vec![0x01, 0x03];
+        payload.extend_from_slice(b"env");
+        payload.push(0x03);
+        payload.extend_from_slice(b"mem");
+        payload.push(0x02);
+        payload.push(flags);
+        payload.extend(leb(minimum));
+        if let Some(maximum) = maximum {
+            payload.extend(leb(maximum));
+        }
+        section(0x02, &payload)
+    }
+
     fn run_i64(memory: Vec<u8>, body: &[u8], data: Option<Vec<u8>>) -> Result<Vec<Value>, Error> {
         let mut parts = vec![
             section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7E]),
@@ -304,6 +373,23 @@ mod tests {
         if let Some(data) = data {
             parts.push(data);
         }
+        let module = Module::parse(&wasm(&parts))?;
+        Instance::instantiate(&module, Vec::new())?.invoke("run", &[])
+    }
+
+    /// Like [`run_i64`], but declares a data-count section and one passive
+    /// data segment. `memory.init` requires the data count, and the section
+    /// precedes the code section in binary order.
+    fn run_i64_counted(memory: Vec<u8>, body: &[u8], data: Vec<u8>) -> Result<Vec<Value>, Error> {
+        let parts = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7E]),
+            section(0x03, &[0x01, 0x00]),
+            memory,
+            export_run(),
+            section(0x0C, &leb(1)),
+            code_one(body),
+            data,
+        ];
         let module = Module::parse(&wasm(&parts))?;
         Instance::instantiate(&module, Vec::new())?.invoke("run", &[])
     }
@@ -567,6 +653,266 @@ mod tests {
             Err(Error::Invalid {
                 detail: "offset out of range"
             })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn memory64_bulk_fill_copy_and_init_use_64_bit_addresses() -> Result<(), Error> {
+        // `memory.fill`: destination and length are `i64`/`i64`, value `i32`.
+        let fill = [
+            i64_const(4),
+            i32_const(0xAB),
+            i64_const(3),
+            vec![0xFC, 0x0B, 0x00],
+            i64_const(4),
+            load_i64(0),
+        ]
+        .concat();
+        let values = run_i64(memory_section(0x04, 1, None), &fill, None)?;
+        assert_eq!(only_i64(values)?, 0x00AB_ABAB);
+
+        // `memory.copy` inside one 64-bit memory: dest, source, and length
+        // are all `i64`.
+        let copy = [
+            i64_const(8),
+            i64_const(0),
+            i64_const(8),
+            vec![0xFC, 0x0A, 0x00, 0x00],
+            i64_const(8),
+            load_i64(0),
+        ]
+        .concat();
+        let values = run_i64(
+            memory_section(0x04, 1, None),
+            &copy,
+            Some(active_data(&[1, 2, 3, 4, 5, 6, 7, 8], 0)),
+        )?;
+        assert_eq!(only_i64(values)?, 0x0807_0605_0403_0201);
+
+        // `memory.init`: destination is `i64`; the segment offset and length
+        // stay `i32` because data segments are 32-bit.
+        let init = [
+            i64_const(16),
+            i32_const(0),
+            i32_const(8),
+            vec![0xFC, 0x08, 0x00, 0x00],
+            i64_const(16),
+            load_i64(0),
+        ]
+        .concat();
+        let values = run_i64_counted(
+            memory_section(0x04, 1, None),
+            &init,
+            passive_data(&[1, 2, 3, 4, 5, 6, 7, 8]),
+        )?;
+        assert_eq!(only_i64(values)?, 0x0807_0605_0403_0201);
+        Ok(())
+    }
+
+    #[test]
+    fn memory64_bulk_operations_check_the_whole_64_bit_range() -> Result<(), Error> {
+        // A zero-length fill at `u64::MAX` is past a one-page memory and
+        // traps: the address is not narrowed to 32 bits first.
+        let fill = [
+            i64_const(u64::MAX),
+            i32_const(0),
+            i64_const(0),
+            vec![0xFC, 0x0B, 0x00],
+            i64_const(0),
+            load_i64(0),
+        ]
+        .concat();
+        match run_i64(memory_section(0x04, 1, None), &fill, None) {
+            Err(Error::Trap(Trap::OutOfBoundsMemory)) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(Error::invalid("expected trap")),
+        }
+
+        // `memory.init` after `data.drop` sees an empty segment, so a
+        // one-byte initialisation traps while a zero-length one succeeds.
+        let init = [
+            vec![0xFC, 0x09, 0x00],
+            i64_const(0),
+            i32_const(0),
+            i32_const(1),
+            vec![0xFC, 0x08, 0x00, 0x00],
+            i64_const(0),
+            load_i64(0),
+        ]
+        .concat();
+        match run_i64_counted(memory_section(0x04, 1, None), &init, passive_data(&[1])) {
+            Err(Error::Trap(Trap::OutOfBoundsMemory)) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(Error::invalid("expected trap")),
+        }
+
+        let empty = [
+            vec![0xFC, 0x09, 0x00],
+            i64_const(0),
+            i32_const(0),
+            i32_const(0),
+            vec![0xFC, 0x08, 0x00, 0x00],
+            i64_const(7),
+        ]
+        .concat();
+        let values = run_i64_counted(memory_section(0x04, 1, None), &empty, passive_data(&[1]))?;
+        assert_eq!(only_i64(values)?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn memory64_copy_between_mixed_width_memories_uses_the_narrow_length() -> Result<(), Error> {
+        // Memory 0 is 64-bit, memory 1 is 32-bit. The length operand is the
+        // narrower `i32`, while each address keeps its memory's index type.
+        let body = [
+            i64_const(8),
+            i32_const(0),
+            i32_const(8),
+            vec![0xFC, 0x0A, 0x00, 0x01],
+            i64_const(8),
+            load_i64(0),
+        ]
+        .concat();
+        let parts = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7E]),
+            section(0x03, &[0x01, 0x00]),
+            memories_section(&[(0x04, 1, None), (0x00, 1, None)]),
+            export_run(),
+            code_one(&body),
+            active_data32(1, &[1, 2, 3, 4, 5, 6, 7, 8], 0),
+        ];
+        let module = Module::parse(&wasm(&parts))?;
+        let values = Instance::instantiate(&module, Vec::new())?.invoke("run", &[])?;
+        assert_eq!(only_i64(values)?, 0x0807_0605_0403_0201);
+        Ok(())
+    }
+
+    #[test]
+    fn memory64_grow_failure_returns_the_64_bit_sentinel() -> Result<(), Error> {
+        // `memory.grow` fails when it would pass the declared maximum, and
+        // the failure value is `-1 : i64`, not a truncated `i32`.
+        let body = [i64_const(1), vec![0x40, 0x00]].concat();
+        let values = run_i64(memory_section(0x05, 1, Some(1)), &body, None)?;
+        assert_eq!(only_i64(values)?, u64::MAX);
+
+        // A delta above the 32-bit page space is representable and fails only
+        // against the limits, rather than being narrowed.
+        let body = [i64_const(1 << 32), vec![0x40, 0x00]].concat();
+        let values = run_i64(memory_section(0x05, 1, Some(4)), &body, None)?;
+        assert_eq!(only_i64(values)?, u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn memory64_imports_keep_the_64_bit_index_space() -> Result<(), Error> {
+        let body = [i64_const(0), load_i64(0)].concat();
+        let parts = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7E]),
+            imported_memory_section(0x05, 1, Some(4)),
+            section(0x03, &[0x01, 0x00]),
+            export_run(),
+            code_one(&body),
+        ];
+        let module = Module::parse(&wasm(&parts))?;
+
+        let mut image = vec![0u8; 2 * 65_536];
+        image
+            .get_mut(..8)
+            .ok_or(Error::invalid("image"))?
+            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut instance = Instance::instantiate(
+            &module,
+            vec![ImportValue::Memory {
+                bytes: image.clone(),
+                maximum: Some(4),
+            }],
+        )?;
+        assert_eq!(
+            only_i64(instance.invoke("run", &[])?)?,
+            0x0807_0605_0403_0201
+        );
+
+        // The host maximum and image are checked against the memory64 limits.
+        let over_maximum = Instance::instantiate(
+            &module,
+            vec![ImportValue::Memory {
+                bytes: image.clone(),
+                maximum: Some(5),
+            }],
+        );
+        assert!(matches!(over_maximum, Err(Error::Link { .. })));
+        let short_image = Instance::instantiate(
+            &module,
+            vec![ImportValue::Memory {
+                bytes: vec![0; 100],
+                maximum: None,
+            }],
+        );
+        assert!(matches!(short_image, Err(Error::Link { .. })));
+        let below_minimum = Instance::instantiate(
+            &module,
+            vec![ImportValue::Memory {
+                bytes: vec![0; 0],
+                maximum: None,
+            }],
+        );
+        assert!(matches!(below_minimum, Err(Error::Link { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn store_memory64_links_into_an_importing_instance() -> Result<(), Error> {
+        let body = [i64_const(16), load_i64(0)].concat();
+        let parts = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7E]),
+            imported_memory_section(0x05, 1, Some(2)),
+            section(0x03, &[0x01, 0x00]),
+            export_run(),
+            code_one(&body),
+        ];
+        let module = Module::parse(&wasm(&parts))?;
+
+        let store = Store::new();
+        let mut image = vec![0u8; 65_536];
+        image
+            .get_mut(16..24)
+            .ok_or(Error::invalid("image"))?
+            .copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+        let memory = store.new_memory64(image, Some(2))?;
+        let mut instance = Instance::instantiate_in_store(
+            &module,
+            vec![ImportValue::SharedMemory(memory.clone())],
+            &store,
+        )?;
+        assert_eq!(
+            only_i64(instance.invoke("run", &[])?)?,
+            0x100F_0E0D_0C0B_0A09
+        );
+
+        // A 32-bit declaration does not match a 64-bit shared memory.
+        let parts32 = vec![
+            section(0x01, &[0x01, 0x60, 0x00, 0x01, 0x7F]),
+            imported_memory_section(0x01, 1, Some(2)),
+            section(0x03, &[0x01, 0x00]),
+            export_run(),
+            code_one(&[i32_const(0), load_i32(0)].concat()),
+        ];
+        let module32 = Module::parse(&wasm(&parts32))?;
+        let mismatch = Instance::instantiate_in_store(
+            &module32,
+            vec![ImportValue::SharedMemory(memory)],
+            &store,
+        );
+        assert!(matches!(mismatch, Err(Error::Link { .. })));
+
+        assert!(matches!(
+            store.new_memory64(vec![0; 100], None),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            store.new_memory64(vec![0; 65_536], Some(MAX_MEMORY64_PAGES + 1)),
+            Err(Error::Invalid { .. })
         ));
         Ok(())
     }

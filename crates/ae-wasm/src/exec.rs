@@ -249,11 +249,15 @@ pub enum ImportValue {
     /// Function instance exported by another instance in the same store.
     SharedFunc(u32),
     /// Page-aligned memory image and optional maximum, in pages.
+    ///
+    /// The declared memory type selects the index width: a memory64 import
+    /// keeps 64-bit page counts and limits. `maximum` uses the same page unit
+    /// and may therefore exceed the 32-bit page bound.
     Memory {
-        /// Initial bytes. The length must be a multiple of 64 KiB.
+        /// Initial bytes. The length must be a whole number of pages.
         bytes: Vec<u8>,
         /// Maximum size in pages.
-        maximum: Option<u32>,
+        maximum: Option<u64>,
     },
     /// Shared linear memory exported by another instance.
     SharedMemory(SharedMemory),
@@ -872,6 +876,40 @@ impl Store {
             false,
             false,
             65_536,
+        )))
+    }
+
+    /// Create host-owned 64-bit linear memory in this store.
+    ///
+    /// The memory uses the memory64 index type: 64-bit addresses and page
+    /// counts. `bytes.len()` must be a whole number of 64 KiB pages and
+    /// `maximum` is a page count in the 64-bit page space.
+    ///
+    /// # Errors
+    /// The image is not page-aligned or the page count or maximum exceeds
+    /// the memory64 page bound.
+    pub fn new_memory64(
+        &self,
+        bytes: Vec<u8>,
+        maximum: Option<u64>,
+    ) -> Result<SharedMemory, Error> {
+        let pagesize = usize::try_from(crate::memory64::MEMORY64_PAGE_SIZE)
+            .map_err(|_| Error::invalid("memory maximum"))?;
+        if !bytes.len().is_multiple_of(pagesize) {
+            return Err(Error::invalid("memory maximum"));
+        }
+        let pages = u64::try_from(bytes.len() / pagesize).map_err(|_| Error::resource("memory"))?;
+        let bound = crate::types::max_pages(true, crate::memory64::MEMORY64_PAGE_SIZE);
+        if pages > bound || maximum.is_some_and(|max| pages > max || max > bound) {
+            return Err(Error::invalid("memory maximum"));
+        }
+        Ok(SharedMemory::new(LinearMemory::new(
+            bytes,
+            pages,
+            maximum,
+            true,
+            false,
+            crate::memory64::MEMORY64_PAGE_SIZE,
         )))
     }
 
@@ -7064,27 +7102,34 @@ fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), E
     Ok(())
 }
 
+/// Validate a host-provided memory image against a declared import.
+///
+/// Spec: WebAssembly 3.0 §4.7.2 (Instantiation) and §3.3 (limits matching).
+/// The image length must be a whole number of declared pages, and the page
+/// count and host maximum must stay inside the declared memory's index
+/// space: the 32-bit page bound or the memory64 page bound. A memory64
+/// declaration therefore accepts limits and images above the 32-bit bound,
+/// which the address arithmetic in [`crate::memory64`] already checks.
 fn import_memory(
     declared: MemType,
     bytes: Vec<u8>,
-    maximum: Option<u32>,
+    maximum: Option<u64>,
 ) -> Result<LinearMemory, Error> {
-    if !bytes.len().is_multiple_of(65_536) {
+    let pagesize = usize::try_from(declared.pagesize).map_err(|_| Error::link("memory import"))?;
+    if pagesize == 0 || !bytes.len().is_multiple_of(pagesize) {
         return Err(Error::link("memory import"));
     }
-    if declared.memory64 {
-        return Err(Error::link("memory import"));
-    }
-    let pages = u64::try_from(bytes.len() / 65_536).map_err(|_| Error::link("memory import"))?;
-    if maximum.is_some_and(|max| pages > u64::from(max) || u64::from(max) > MAX_I32_PAGES) {
+    let pages = u64::try_from(bytes.len() / pagesize).map_err(|_| Error::link("memory import"))?;
+    let bound = crate::types::max_pages(declared.memory64, declared.pagesize);
+    if pages > bound || maximum.is_some_and(|max| pages > max || max > bound) {
         return Err(Error::link("memory import"));
     }
     let actual = MemType {
         minimum: pages,
-        maximum: maximum.map(u64::from),
-        memory64: false,
+        maximum,
+        memory64: declared.memory64,
         shared: false,
-        pagesize: 65_536,
+        pagesize: declared.pagesize,
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -7092,10 +7137,10 @@ fn import_memory(
     Ok(LinearMemory::new(
         bytes,
         pages,
-        maximum.map(u64::from),
-        false,
+        maximum,
+        declared.memory64,
         declared.shared,
-        65_536,
+        declared.pagesize,
     ))
 }
 
@@ -7412,11 +7457,12 @@ fn pop_args(stack: &mut Vec<Value>, count: usize) -> Result<Vec<Value>, Error> {
     Ok(stack.split_off(stack.len() - count))
 }
 
-/// Compute a 33-bit effective address for an i32 memory.
+/// Compute the effective address of one memory access.
 ///
-/// Spec: WebAssembly 3.0 §2.4.5 (Memory Instructions) and §4.6.5. The dynamic
-/// address and static offset are added without wrapping; any byte outside the
-/// current memory traps.
+/// Spec: WebAssembly 3.0 §2.4.5 (Memory Instructions), §4.6.5, and the
+/// memory64 proposal. The dynamic address (zero-extended from `i32` or full
+/// width `i64`), the static offset, and the access size are added without
+/// wrapping; any byte outside the current memory traps.
 fn address(addr: u64, offset: u64, size: usize, len: usize) -> Result<usize, Trap> {
     let start = addr.checked_add(offset).ok_or(Trap::OutOfBoundsMemory)?;
     let size = u64::try_from(size).map_err(|_| Trap::OutOfBoundsMemory)?;

@@ -180,6 +180,26 @@ pub(crate) fn slice_units(units: &[u16], start: usize, end: usize) -> String {
     }
 }
 
+/// `AdvanceStringIndex` (ECMA-262 §22.2.7.3): the index after `index`.
+///
+/// With `unicode` set a surrogate pair advances as one code point, so the
+/// empty-match loops in `@@match`, `@@replace`, `@@matchAll`, and `@@split`
+/// never restart inside an astral character.
+pub(crate) fn advance_string_index(units: &[u16], index: usize, unicode: bool) -> usize {
+    let next = index.saturating_add(1);
+    if !unicode {
+        return next;
+    }
+    match (units.get(index), units.get(next)) {
+        (Some(&high), Some(&low))
+            if (0xD800..=0xDBFF).contains(&high) && (0xDC00..=0xDFFF).contains(&low) =>
+        {
+            next + 1
+        }
+        _ => next,
+    }
+}
+
 /// `CanonicalNumericIndexString` (ECMA-262 §7.1.23), using this VM's number spelling.
 /// `"-0"` is the one string whose display is `"0"`.
 pub(crate) fn canonical_numeric_index(text: &str) -> Option<f64> {

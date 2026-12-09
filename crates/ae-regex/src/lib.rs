@@ -742,6 +742,54 @@ mod tests {
     }
 
     #[test]
+    fn empty_class_and_unicode_restricted_syntax() -> Result<(), RegexError> {
+        // ECMA-262 §22.2.1.1: `ClassRanges` may be empty, so `[]` matches
+        // nothing and `[^]` matches any code unit; a `]` cannot be a class atom.
+        let empty = RegExp::compile("[]", "")?;
+        assert_eq!(empty.exec("", 0)?, None);
+        assert_eq!(empty.exec("a", 0)?, None);
+        let any = RegExp::compile("[^]", "")?;
+        let found = any.exec("a", 0)?.ok_or_else(|| RegexError {
+            message: "negated empty class must match".to_owned(),
+            offset: None,
+        })?;
+        assert_eq!((found.start, found.end), (0, 1));
+        assert_eq!(RegExp::compile("[]]", "")?.exec("]", 0)?, None);
+        // Annex B's `\c` digit extension is not part of the Unicode grammar,
+        // and a standalone `}` is a `SyntaxCharacter` there.
+        error_from(RegExp::compile(r"[\c0]", "u"), r"[\c0]")?;
+        error_from(RegExp::compile("}", "u"), "}")?;
+        // Both remain available outside Unicode mode.
+        assert_eq!(matched(r"[\c0]", "", "\u{10}")?.as_deref(), Some("\u{10}"));
+        assert_eq!(matched("}", "", "}")?.as_deref(), Some("}"));
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_scan_never_starts_inside_a_surrogate_pair() -> Result<(), RegexError> {
+        // `\udf06` is a distinct code point from U+1D306, and Unicode-mode
+        // scanning may not split the astral character to reach its trailing
+        // surrogate (ECMA-262 §22.2.7.3 `AdvanceStringIndex`).
+        let units = [0xD834u16, 0xDF06];
+        let unicode_re = RegExp::compile(r"\udf06", "u")?;
+        assert_eq!(unicode_re.exec_units(&units, 0, false)?, None);
+        // The same rule applies when a sticky search begins before the pair.
+        let sticky = RegExp::compile(r"\udf06", "yu")?;
+        assert_eq!(sticky.exec_units(&units, 0, false)?, None);
+        // Without `u` the pattern is a lone code unit and does match at 1, so
+        // the change is confined to Unicode mode.
+        let bmp = RegExp::compile(r"\udf06", "")?;
+        let found = bmp
+            .exec_units(&units, 0, false)?
+            .ok_or_else(|| RegexError {
+                message: "non-unicode lone surrogate must match one code unit".to_owned(),
+                offset: None,
+            })?;
+        assert_eq!((found.start, found.end), (1, 2));
+        Ok(())
+    }
+
+    #[test]
     fn catastrophic_nested_quantifier_is_linear() -> Result<(), RegexError> {
         let re = RegExp::compile(r"^(?:a+)+$", "")?;
         assert_eq!(re.engine_kind(), EngineKind::Linear);

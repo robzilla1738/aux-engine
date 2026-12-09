@@ -45,8 +45,8 @@ fn private_keyed(key: &PKey) -> bool {
 }
 
 use super::super::exec_run::{
-    ChainSeen, binding_edge, element_edge, fail_gc, json_escape, json_escape_units, parse_key,
-    prop_matches, slice_units, stored_key, utf16_units, write_slot,
+    ChainSeen, advance_string_index, binding_edge, element_edge, fail_gc, json_escape,
+    json_escape_units, parse_key, prop_matches, slice_units, stored_key, utf16_units, write_slot,
 };
 use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
@@ -1443,12 +1443,20 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_REGEXP {
             if is_named(key, "lastIndex") {
-                let object = self.scope.get(cell).map_err(fail_gc)?;
+                let (imm, raw, writable) = {
+                    let object = self.scope.get(cell).map_err(fail_gc)?;
+                    (
+                        object.regexp_last.imm,
+                        object.regexp_last.edge.raw().raw(),
+                        object.regexp_li_writable,
+                    )
+                };
+                let value = self.read_edge(cell, imm, raw, |object| &object.regexp_last.edge)?;
                 return Ok(Some(OwnProperty {
-                    value: Val::number(object.number),
+                    value,
                     getter: None,
                     setter: None,
-                    writable: object.regexp_li_writable,
+                    writable,
                     enumerable: false,
                     configurable: false,
                     accessor: false,
@@ -2048,15 +2056,15 @@ impl<'gc> Interp<'gc> {
             }
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") && !accessor {
-            let number = self.to_number(value)?;
             // Attribute mutations ride along: freeze and defineProperty can
             // strip writability — validation upstream has already merged the
             // descriptor against the current attributes, so the bit arriving
-            // here is the correct end state.
+            // here is the correct end state. The value is stored uncoerced;
+            // `ToLength` happens where a matcher reads it.
             self.scope
-                .mutate_cell_payload(cell, |object| {
+                .mutate_cell(cell, |object, token| {
                     object.regexp_li_writable = writable;
-                    object.number = number;
+                    write_slot(token, &mut object.regexp_last, value);
                 })
                 .map_err(fail_gc)?;
             return Ok(());
@@ -5531,47 +5539,79 @@ impl<'gc> Interp<'gc> {
         self.new_string_units(&normalized)
     }
 
+    /// `RegExp.escape` (`EncodeForRegExpEscape`, proposal-regexp-escaping).
+    /// The receiver must be a string; a code point is emitted literally unless
+    /// it is a syntax character, a punctuator, whitespace, a line terminator,
+    /// or an unpaired surrogate — those become a `\xNN`/`\uNNNN` escape so the
+    /// result is a valid pattern under every flag combination.
     pub(crate) fn regexp_escape(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(text) = self.primitive_string(input)? else {
+        if self.primitive_string(input)?.is_none() {
             return Err(self.type_error("RegExp.escape requires a string"));
-        };
+        }
+        let units = self.string_units(input)?;
         use std::fmt::Write as _;
         let mut out = String::new();
-        for (position, ch) in text.chars().enumerate() {
-            let code = ch as u32;
+        let mut index = 0usize;
+        let mut position = 0usize;
+        while let Some(&unit) = units.get(index) {
+            // A well-formed pair is one code point; an unpaired surrogate stays
+            // a single code unit, which no `String` can hold and which every
+            // Unicode-mode pattern needs escaped.
+            let low = units
+                .get(index + 1)
+                .copied()
+                .filter(|low| (0xD800..=0xDBFF).contains(&unit) && (0xDC00..=0xDFFF).contains(low));
+            let (code, width) = match low {
+                Some(low) => (
+                    0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00),
+                    2,
+                ),
+                None => (u32::from(unit), 1),
+            };
+            if width == 1 && (0xD800..=0xDFFF).contains(&unit) {
+                // An unpaired surrogate has no `char` and cannot appear
+                // literally in a pattern, so it always takes the escape form.
+                let _ = write!(out, "\\u{code:04x}");
+                index += 1;
+                position += 1;
+                continue;
+            }
+            // `code` is a Unicode scalar value here: pairs were combined and
+            // unpaired surrogates were handled above.
+            let Some(ch) = char::from_u32(code) else {
+                index += width;
+                position += 1;
+                continue;
+            };
             if "^$.*+?()[]{}|/\\".contains(ch) {
                 out.push('\\');
                 out.push(ch);
-                continue;
-            }
-            let shorthand = match ch {
-                '\u{9}' => Some("\\t"),
-                '\u{a}' => Some("\\n"),
+            } else if let Some(short) = match ch {
+                '\t' => Some("\\t"),
+                '\n' => Some("\\n"),
                 '\u{b}' => Some("\\v"),
                 '\u{c}' => Some("\\f"),
-                '\u{d}' => Some("\\r"),
+                '\r' => Some("\\r"),
                 _ => None,
-            };
-            if let Some(short) = shorthand {
+            } {
                 out.push_str(short);
-                continue;
-            }
-            let ascii_alnum = ch.is_ascii_alphanumeric() || ch == '_';
-            let leading = position == 0 && (ch.is_ascii_digit() || ch.is_ascii_alphabetic());
-            if code < 0x80 && (!ascii_alnum || leading) {
+            } else if is_ecma_whitespace(code) {
+                if code <= 0xFF {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            } else if (code < 0x80 && !(ch.is_ascii_alphanumeric() || ch == '_'))
+                || (position == 0 && ch.is_ascii_alphanumeric())
+            {
+                // Punctuators and an initial ASCII letter or digit are the two
+                // remaining cases that must not appear literally.
                 let _ = write!(out, "\\x{code:02x}");
-                continue;
+            } else {
+                out.push(ch);
             }
-            if code == 0x2028 || code == 0x2029 {
-                let _ = write!(out, "\\u{code:04x}");
-                continue;
-            }
-            if position == 0 && ch.is_ascii_digit() {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\x{code:02x}");
-                continue;
-            }
-            out.push(ch);
+            index += width;
+            position += 1;
         }
         self.new_string(&out)
     }
@@ -8558,35 +8598,55 @@ impl<'gc> Interp<'gc> {
         Ok(this)
     }
 
+    /// `RegExpBuiltinExec` (ECMA-262 §22.2.7.2), the builtin matcher behind
+    /// `exec`, `test`, and `RegExpExec`.
+    ///
+    /// `lastIndex` is observable here: step 4 reads it through `Get` +
+    /// `ToLength` even for a regexp that is neither global nor sticky, and
+    /// every write is a strict `Set`, so a frozen `lastIndex` aborts the
+    /// operation with a `TypeError` instead of being silently ignored.
     pub(crate) fn regexp_test(
         &mut self,
         re: Val<'gc>,
         text: &str,
     ) -> Result<Option<ReMatch>, Fail<'gc>> {
-        let (compiled, last) = self.compiled_regexp(re)?;
+        let compiled = self.compiled_regexp(re)?;
         let flag = compiled.flags();
         let units = utf16_units(text);
-        let from = if flag.global || flag.sticky {
-            cursor_from(last, units.len())
-        } else {
-            0
-        };
+        let length = units.len();
+        let last_index_val = self.get_str(re, "lastIndex")?;
+        let mut last_index = self.to_length(last_index_val)?;
+        let advancing = flag.global || flag.sticky;
+        if !advancing {
+            last_index = 0.0;
+        }
+        // Step 12.a: a cursor beyond the input fails without attempting a match.
+        if last_index > length as f64 {
+            if advancing {
+                self.set_str(re, "lastIndex", Val::number(0.0), true)?;
+            }
+            return Ok(None);
+        }
+        let from = last_index as usize;
         match compiled
             .exec_units(&units, from, false)
             .map_err(|err| host(err.to_string()))?
         {
             Some(item) => {
                 let matched = to_rematch(&item, &compiled);
-                if flag.global || flag.sticky {
+                if advancing {
                     let end = u32::try_from(item.end).unwrap_or(u32::MAX);
-                    self.set_last_index(re, f64::from(end))?;
+                    self.set_str(re, "lastIndex", Val::number(f64::from(end)), true)?;
                 }
                 self.note_match(&matched.groups, text, item.start, item.end)?;
                 Ok(Some(matched))
             }
             None => {
-                if flag.global || flag.sticky {
-                    self.set_last_index(re, 0.0)?;
+                // Step 12.a.i resets the cursor once the scan runs past the end;
+                // a sticky failure (step 12.c.i) resets it immediately. Both
+                // end at zero, and a non-advancing regexp is never written.
+                if advancing {
+                    self.set_str(re, "lastIndex", Val::number(0.0), true)?;
                 }
                 Ok(None)
             }
@@ -8600,39 +8660,35 @@ impl<'gc> Interp<'gc> {
         from: usize,
         _force_sticky: bool,
     ) -> Result<Option<ReMatch>, Fail<'gc>> {
-        let (compiled, _) = self.compiled_regexp(re)?;
+        let compiled = self.compiled_regexp(re)?;
         let found = compiled
             .exec_units(units, from, false)
             .map_err(|err| host(err.to_string()))?;
         Ok(found.as_ref().map(|item| to_rematch(item, &compiled)))
     }
 
-    /// The compiled program for a RegExp receiver, plus its `lastIndex`.
+    /// The compiled program for a RegExp receiver.
     ///
     /// `[[OriginalSource]]` and `[[OriginalFlags]]` only change through
     /// construction and `RegExp.prototype.compile`, which both compile
     /// eagerly; execution therefore reuses the cached automaton for the
     /// receiver's current text instead of rebuilding it per call.
-    fn compiled_regexp(&mut self, re: Val<'gc>) -> Result<(std::rc::Rc<RegExp>, f64), Fail<'gc>> {
+    fn compiled_regexp(&mut self, re: Val<'gc>) -> Result<std::rc::Rc<RegExp>, Fail<'gc>> {
         if !self.is_regexp(re)? {
             return Err(self.type_error("Not a RegExp"));
         }
         let Some(cell) = re.cell else {
             return Err(host("regexp missing"));
         };
-        let (lookup, last) = {
+        let lookup = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (
-                self.regex_cache.get(&object.text, &object.flags),
-                object.number,
-            )
+            self.regex_cache.get(&object.text, &object.flags)
         };
-        let compiled = lookup.map_err(|err| self.syntax_error(&err.to_string()))?;
-        Ok((compiled, last))
+        lookup.map_err(|err| self.syntax_error(&err.to_string()))
     }
 
     pub(crate) fn regexp_source(&mut self, re: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
-        let (source, flags, _) = self.regexp_parts(re)?;
+        let (source, flags) = self.regexp_parts(re)?;
         Ok((source, flags))
     }
 
@@ -8786,7 +8842,9 @@ impl<'gc> Interp<'gc> {
         if self.is_callable(exec)? {
             let text_val = self.new_string(text)?;
             let result = self.call_value(exec, rx, &[text_val], CallMode::Call)?;
-            if result.cell.is_none() && !self.is_null(result) {
+            // Step 5.c: anything but an Object or Null is a TypeError. A
+            // primitive string is a cell but still not an Object.
+            if !self.is_object(result)? && !self.is_null(result) {
                 return Err(self.type_error("RegExp exec must return an object or null"));
             }
             return Ok(result);
@@ -8807,6 +8865,10 @@ impl<'gc> Interp<'gc> {
     /// `RegExp.prototype [Symbol.match]` (ECMA-262 §22.2.6.8): non-global
     /// regexps answer a single exec result; global regexps iterate lastIndex,
     /// advancing past empty matches, and collect the matched substrings.
+    ///
+    /// The empty-match step advances through `AdvanceStringIndex` with
+    /// `fullUnicode`, so a `u` (or `v`) pattern never restarts inside a
+    /// surrogate pair.
     pub(crate) fn regexp_sym_match(
         &mut self,
         this: Val<'gc>,
@@ -8821,10 +8883,15 @@ impl<'gc> Interp<'gc> {
         if !flags.contains('g') {
             return self.regexp_exec_abstract(this, &text);
         }
+        let units = utf16_units(&text);
+        // `v` implies the same code-point stepping as `u` even though the
+        // `unicode` accessor reports false for it (§22.2.7.3 AdvanceStringIndex
+        // is called with HasEitherUnicodeFlag).
+        let unicode_val = self.get_str(this, "unicode")?;
+        let unicode = self.to_boolean(unicode_val)? || flags.contains('v');
         let zero = Val::number(0.0);
-        self.set_str(this, "lastIndex", zero, false)?;
+        self.set_str(this, "lastIndex", zero, true)?;
         let result_array = self.new_array()?;
-        let units_len = utf16_units(&text).len();
         let mut count = 0u32;
         let mut iterations = 0u64;
         loop {
@@ -8845,16 +8912,9 @@ impl<'gc> Interp<'gc> {
             let matched_text = self.to_string(matched)?;
             if matched_text.is_empty() {
                 let last = self.get_str(this, "lastIndex")?;
-                let last_num = self.to_number(last)?;
-                let next = (last_num + 1.0).min(f64::from(u32::MAX));
-                self.set_str(this, "lastIndex", Val::number(next), false)?;
-                if next as usize > units_len + 1 {
-                    return if count == 0 {
-                        Ok(Val::null())
-                    } else {
-                        Ok(result_array)
-                    };
-                }
+                let this_index = self.to_length(last)? as usize;
+                let next = advance_string_index(&units, this_index, unicode);
+                self.set_str(this, "lastIndex", Val::number(next as f64), true)?;
             }
             count += 1;
         }
@@ -8993,8 +9053,10 @@ impl<'gc> Interp<'gc> {
         let flags_val = self.get_str(this, "flags")?;
         let flags = self.to_string(flags_val)?;
         let global = flags.contains('g');
+        let unicode_val = self.get_str(this, "unicode")?;
+        let unicode = global && (self.to_boolean(unicode_val)? || flags.contains('v'));
         if global {
-            self.set_str(this, "lastIndex", Val::number(0.0), false)?;
+            self.set_str(this, "lastIndex", Val::number(0.0), true)?;
         }
         let mut results = Vec::new();
         let mut iterations = 0u64;
@@ -9014,11 +9076,9 @@ impl<'gc> Interp<'gc> {
             let matched = self.get_str(item, "0")?;
             if self.to_string(matched)?.is_empty() {
                 let last = self.get_str(this, "lastIndex")?;
-                let last_num = self.to_number(last)?;
-                self.set_str(this, "lastIndex", Val::number(last_num + 1.0), false)?;
-                if last_num as usize > length_s {
-                    break;
-                }
+                let this_index = self.to_length(last)? as usize;
+                let next = advance_string_index(&units, this_index, unicode);
+                self.set_str(this, "lastIndex", Val::number(next as f64), true)?;
             }
         }
         let mut accumulated = String::new();
@@ -9061,13 +9121,21 @@ impl<'gc> Interp<'gc> {
                 let called = self.call_value(replace, Val::undef(), &args, CallMode::Call)?;
                 self.to_string(called)?
             } else {
+                // Step 14.l.i: a substitution string coerces the named captures
+                // through `ToObject` before any `$<name>` expansion, so a
+                // `groups` value that cannot be boxed throws here.
+                let named = if has_named {
+                    Some(self.to_object(named_val)?)
+                } else {
+                    None
+                };
                 self.get_substitution(
                     &matched,
                     &text,
                     position,
                     &capture_texts,
                     &replace_string,
-                    if has_named { Some(named_val) } else { None },
+                    named,
                 )?
             };
             if position >= next_position {
@@ -9142,6 +9210,9 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(out);
         }
+        // Step 9: `u` (or the equivalent `v`) makes the scan advance by code
+        // point, exactly as the empty-match loops do elsewhere.
+        let unicode_matching = flags.contains('u') || flags.contains('v');
         let mut p = 0usize;
         let mut q = 0usize;
         let mut iterations = 0u64;
@@ -9150,16 +9221,16 @@ impl<'gc> Interp<'gc> {
             if iterations > 4_000_000 {
                 return Err(self.type_error("split iteration limit"));
             }
-            self.set_str(splitter, "lastIndex", Val::number(q as f64), false)?;
+            self.set_str(splitter, "lastIndex", Val::number(q as f64), true)?;
             let z = self.regexp_exec_abstract(splitter, &text)?;
             if z.cell.is_none() {
-                q += 1;
+                q = advance_string_index(&units, q, unicode_matching);
                 continue;
             }
             let last = self.get_str(splitter, "lastIndex")?;
-            let end = self.to_number(last)?.min(size as f64) as usize;
+            let end = self.to_length(last)?.min(size as f64) as usize;
             if end == p {
-                q += 1;
+                q = advance_string_index(&units, q, unicode_matching);
                 continue;
             }
             let segment = slice_units(&units, u32::try_from(p).unwrap_or(0) as usize, q);
@@ -9219,10 +9290,14 @@ impl<'gc> Interp<'gc> {
         let flags = self.to_string(flags_val)?;
         let flags_arg = self.new_string(&flags)?;
         let matcher = self.construct(species, vec![this, flags_arg])?;
+        // Steps 4-5: the caller's cursor is copied through `ToLength`, and the
+        // write to the clone is a strict set.
         let last = self.get_str(this, "lastIndex")?;
-        let last_num = self.to_number(last)?;
-        self.set_str(matcher, "lastIndex", Val::number(last_num.max(0.0)), false)?;
+        let last_num = self.to_length(last)?;
+        self.set_str(matcher, "lastIndex", Val::number(last_num), true)?;
         let global = flags.contains('g');
+        let unicode_val = self.get_str(this, "unicode")?;
+        let full_unicode = self.to_boolean(unicode_val)? || flags.contains('v');
         let proto = self
             .kinded_iter_proto(
                 "\u{200c}regexp-string-iterator-proto",
@@ -9239,6 +9314,9 @@ impl<'gc> Interp<'gc> {
             cell.target = token.field(clone_cell);
             cell.primitive_id = ITER_RE_MATCHALL;
             cell.number = if global { 1.0 } else { 0.0 };
+            // The cursor lives in the clone's `lastIndex`; `iter_index` carries
+            // the `fullUnicode` flag the matched-empty step advances by.
+            cell.iter_index = u32::from(full_unicode);
             cell.text.clone_from(&text);
             cell
         })?;
@@ -9253,9 +9331,13 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (text, global) = {
+        let (text, global, unicode) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.text.clone(), object.number == 1.0)
+            (
+                object.text.clone(),
+                object.number == 1.0,
+                object.iter_index != 0,
+            )
         };
         let target = self
             .scope
@@ -9277,15 +9359,19 @@ impl<'gc> Interp<'gc> {
         }
         let matched = self.get_str(result, "0")?;
         if self.to_string(matched)?.is_empty() {
+            let units = utf16_units(&text);
             let last = self.get_str(rx, "lastIndex")?;
-            let last_num = self.to_number(last)?;
-            self.set_str(rx, "lastIndex", Val::number(last_num + 1.0), false)?;
+            let this_index = self.to_length(last)? as usize;
+            let next = advance_string_index(&units, this_index, unicode);
+            self.set_str(rx, "lastIndex", Val::number(next as f64), true)?;
         }
         self.iter_result(result, false)
     }
 
     /// `RegExp.prototype [Symbol.search]` (ECMA-262 §22.2.6.9): runs one exec
-    /// from the start while preserving the caller-visible lastIndex exactly.
+    /// from the start while restoring the caller-visible lastIndex. The
+    /// property is read before and after exec, and only a value that actually
+    /// changed is written back.
     pub(crate) fn regexp_sym_search(
         &mut self,
         this: Val<'gc>,
@@ -9297,12 +9383,14 @@ impl<'gc> Interp<'gc> {
         let text = self.to_string(string)?;
         let previous = self.get_str(this, "lastIndex")?;
         let zero = Val::number(0.0);
-        let same_zero = self.same_value(previous, zero)?;
-        if !same_zero {
-            self.set_str(this, "lastIndex", zero, false)?;
+        if !self.same_value(previous, zero)? {
+            self.set_str(this, "lastIndex", zero, true)?;
         }
         let result = self.regexp_exec_abstract(this, &text)?;
-        self.set_str(this, "lastIndex", previous, false)?;
+        let current = self.get_str(this, "lastIndex")?;
+        if !self.same_value(current, previous)? {
+            self.set_str(this, "lastIndex", previous, true)?;
+        }
         if result.cell.is_none() {
             return Ok(Val::number(-1.0));
         }
@@ -9466,7 +9554,7 @@ impl<'gc> Interp<'gc> {
         let shown = if text.is_empty() {
             "(?:)".to_owned()
         } else {
-            text
+            escape_regexp_pattern(&text)
         };
         self.new_string(&shown)
     }
@@ -10110,9 +10198,12 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_REGEXP {
             if is_named(key, "lastIndex") {
-                return Ok(Some(Val::number(
-                    self.scope.get(cell).map_err(fail_gc)?.number,
-                )));
+                let (imm, raw) = {
+                    let object = self.scope.get(cell).map_err(fail_gc)?;
+                    (object.regexp_last.imm, object.regexp_last.edge.raw().raw())
+                };
+                let value = self.read_edge(cell, imm, raw, |object| &object.regexp_last.edge)?;
+                return Ok(Some(value));
             }
         }
         if kind == KIND_STRING {
@@ -12815,7 +12906,7 @@ impl<'gc> Interp<'gc> {
         self.finish_iter(cell)
     }
 
-    fn regexp_parts(&mut self, re: Val<'gc>) -> Result<(String, String, f64), Fail<'gc>> {
+    fn regexp_parts(&mut self, re: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
         if !self.is_regexp(re)? {
             return Err(self.type_error("Not a RegExp"));
         }
@@ -12823,17 +12914,7 @@ impl<'gc> Interp<'gc> {
             return Err(host("regexp missing"));
         };
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok((object.text.clone(), object.flags.clone(), object.number))
-    }
-
-    fn set_last_index(&mut self, re: Val<'gc>, number: f64) -> Result<(), Fail<'gc>> {
-        let Some(cell) = re.cell else {
-            return Err(host("regexp missing"));
-        };
-        self.scope
-            .mutate_cell_payload(cell, |object| object.number = number)
-            .map_err(fail_gc)?;
-        Ok(())
+        Ok((object.text.clone(), object.flags.clone()))
     }
 
     /// `regexp_statics` slots 0-8 are the `$1`-`$9` capture texts; slots
@@ -13326,11 +13407,46 @@ fn copied<'gc>(args: &[Val<'gc>]) -> Vec<Val<'gc>> {
     out
 }
 
-fn cursor_from(last: f64, len: usize) -> usize {
-    if !last.is_finite() || last <= 0.0 {
-        return 0;
+/// `EscapeRegExpPattern` (ECMA-262 §22.2.6.13.1): the pattern text rendered so
+/// that `"/" + source + "/" + flags` parses back to an equivalent literal.
+/// Only `/` and the line terminators need escaping, and a `/` that the pattern
+/// already escaped keeps its single backslash.
+fn escape_regexp_pattern(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut escaped = false;
+    for ch in source.chars() {
+        match ch {
+            '/' if !escaped => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+        escaped = ch == '\\' && !escaped;
     }
-    value::u32_as_usize(value::to_uint32(last)).min(len.saturating_add(1))
+    out
+}
+
+/// ECMA-262 §12.2 `WhiteSpace` plus `LineTerminator`: the code points
+/// `EncodeForRegExpEscape` must render as an escape rather than literally.
+fn is_ecma_whitespace(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x09 | 0x0A
+            | 0x0B
+            | 0x0C
+            | 0x0D
+            | 0x20
+            | 0xA0
+            | 0x1680
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+            | 0xFEFF
+    ) || (0x2000..=0x200A).contains(&cp)
 }
 
 fn to_rematch(item: &ae_regex::Match, compiled: &RegExp) -> ReMatch {

@@ -361,10 +361,10 @@ pub(crate) struct JsCell {
     pub length: f64,
     /// Writable attribute of an array length property. Other kinds keep the default.
     pub length_writable: bool,
-    /// RegExp `lastIndex` writability — the property is virtualized in
-    /// `number`, so its attribute mutations need a dedicated bit.
+    /// RegExp `lastIndex` writability — the value lives in `regexp_last`, so
+    /// its attribute mutations need a dedicated bit.
     pub regexp_li_writable: bool,
-    /// Boxed number, or `RegExp` `lastIndex`.
+    /// Boxed number.
     pub number: f64,
     /// Function name, error name, or binding name cache.
     pub name: String,
@@ -406,6 +406,10 @@ pub(crate) struct JsCell {
     pub captured_ctor: GcField<JsCell>,
     /// `[[MapData]]` in insertion order. Empty on every other kind.
     pub entries: Vec<MapEntry>,
+    /// RegExp `lastIndex`. A data property holds whatever value was assigned
+    /// — coercion to a length happens only when a matcher reads it — so the
+    /// slot keeps the raw value (ECMA-262 §22.2.7.2 step 4).
+    pub regexp_last: Slot,
     /// Promise `[[PromiseResult]]` (ECMA-262 §27.2).
     pub promise_result: Slot,
     /// Promise `[[PromiseFulfillReactions]]`, in FIFO order.
@@ -475,6 +479,7 @@ impl JsCell {
             captured_target: GcField::null(),
             captured_ctor: GcField::null(),
             entries: Vec::new(),
+            regexp_last: Slot::imm(value::float_bits(0.0)),
             promise_result: Slot::undef(),
             promise_fulfill_reactions: Vec::new(),
             promise_reject_reactions: Vec::new(),
@@ -497,8 +502,8 @@ fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
 // SAFETY: every GcField in JsCell is visited here and in update_pointers:
 // proto, each property value/getter/setter, each element slot, env, home, parent,
 // target, captured this, captured new.target, each binding slot, each map entry
-// key and value, the promise result, both promise reaction handler/capability
-// lists, and both promise capability function slots.
+// key and value, the RegExp `lastIndex` slot, the promise result, both promise
+// reaction handler/capability lists, and both promise capability function slots.
 // String, Vec, and BTreeMap payloads own their bytes; they are not compressed pointers.
 #[allow(unsafe_code)]
 unsafe impl Trace for JsCell {
@@ -528,6 +533,7 @@ unsafe impl Trace for JsCell {
             mark_slot(&entry.key, tracer);
             mark_slot(&entry.value, tracer);
         }
+        mark_slot(&self.regexp_last, tracer);
         mark_slot(&self.promise_result, tracer);
         for reaction in &self.promise_fulfill_reactions {
             mark_slot(&reaction.handler, tracer);
@@ -567,6 +573,7 @@ unsafe impl Trace for JsCell {
             update_slot(&mut entry.key, updater);
             update_slot(&mut entry.value, updater);
         }
+        update_slot(&mut self.regexp_last, updater);
         update_slot(&mut self.promise_result, updater);
         for reaction in &mut self.promise_fulfill_reactions {
             update_slot(&mut reaction.handler, updater);
@@ -688,6 +695,9 @@ impl SnapshotCodec for JsCell {
             }
             None => out.push(0),
         }
+        // RegExp `lastIndex` keeps its raw value, so it needs a slot of its
+        // own. Images written before it end after the Temporal tag.
+        encode_slot(&mut out, &self.regexp_last);
         Ok(out)
     }
 
@@ -866,6 +876,11 @@ impl SnapshotCodec for JsCell {
                     .ok_or_else(|| SnapshotError::CodecError("bad Temporal slot".to_owned()))?;
                 cell.temporal = Some(Box::new(slot));
             }
+        }
+        // RegExp `lastIndex`. A pre-RegExp-slot image ends before it, and its
+        // zero-filled default is already the correct initial value.
+        if cur.i < cur.bytes.len() {
+            cell.regexp_last = decode_slot(&mut cur, edges)?;
         }
         if cur.i != cur.bytes.len() {
             return Err(truncated());

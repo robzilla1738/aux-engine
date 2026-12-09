@@ -142,6 +142,28 @@ pub(crate) fn read_atom(input: &[u16], ip: usize, unicode: bool) -> Option<(u32,
     Some((unit, 1))
 }
 
+/// `AdvanceStringIndex` (ECMA-262 §22.2.7.3): the next index a search attempt
+/// may start from after the attempt at `index` failed.
+///
+/// In Unicode mode an index that opens a surrogate pair moves past the whole
+/// code point, so a pattern can never match half of an astral character — the
+/// spec's `matcher` sees a `List` of code points there. Every other index moves
+/// exactly one code unit.
+pub(crate) fn advance_index(input: &[u16], index: usize, unicode: bool) -> usize {
+    let next = index.saturating_add(1);
+    if !unicode {
+        return next;
+    }
+    match (input.get(index), input.get(next)) {
+        (Some(&high), Some(&low))
+            if (0xD800..=0xDBFF).contains(&high) && (0xDC00..=0xDFFF).contains(&low) =>
+        {
+            next + 1
+        }
+        _ => next,
+    }
+}
+
 pub(crate) fn eat_dot(input: &[u16], ip: usize, flags: Flags) -> Option<usize> {
     let (cp, n) = read_atom(input, ip, flags.unicode_mode())?;
     if !flags.dot_all && is_line_terminator(cp) {

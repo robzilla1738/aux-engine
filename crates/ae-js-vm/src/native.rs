@@ -10,7 +10,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
     KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
-    KIND_ORDINARY, KIND_REGEXP, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
+    KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
 use crate::exec::{CallMode, CombinatorKind, Fail, Hint, Interp, PKey, Val, host};
@@ -797,7 +797,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let uri_error_proto = blank(scope, KIND_ERROR)?;
     let aggregate_error_proto = blank(scope, KIND_ERROR)?;
     let suppressed_error_proto = blank(scope, KIND_ERROR)?;
-    let regexp_proto = blank(scope, KIND_REGEXP)?;
+    // `%RegExp.prototype%` is an ordinary object: it carries none of the
+    // RegExp internal slots, so `exec` on it is a brand failure and its
+    // `Object.prototype.toString` tag is "Object" (ECMA-262 §22.2.6).
+    let regexp_proto = ordinary(scope)?;
     let iter_proto = ordinary(scope)?;
 
     set_proto(scope, function_proto, object_proto)?;
@@ -1095,14 +1098,14 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     ] {
         def_accessor(scope, regexp_proto, key, id, function_proto)?;
     }
-    for (sym, name, id) in [
-        (SYM_MATCH, "[Symbol.match]", N_RE_SYM_MATCH),
-        (SYM_SEARCH, "[Symbol.search]", N_RE_SYM_SEARCH),
-        (SYM_REPLACE, "[Symbol.replace]", N_RE_SYM_REPLACE),
-        (SYM_SPLIT, "[Symbol.split]", N_RE_SYM_SPLIT),
-        (SYM_MATCH_ALL, "[Symbol.matchAll]", N_RE_SYM_MATCHALL),
+    for (sym, name, id, length) in [
+        (SYM_MATCH, "[Symbol.match]", N_RE_SYM_MATCH, 1),
+        (SYM_SEARCH, "[Symbol.search]", N_RE_SYM_SEARCH, 1),
+        (SYM_REPLACE, "[Symbol.replace]", N_RE_SYM_REPLACE, 2),
+        (SYM_SPLIT, "[Symbol.split]", N_RE_SYM_SPLIT, 2),
+        (SYM_MATCH_ALL, "[Symbol.matchAll]", N_RE_SYM_MATCHALL, 1),
     ] {
-        let f = make_fn(scope, name, 1, id, function_proto, false)?;
+        let f = make_fn(scope, name, length, id, function_proto, false)?;
         def_sym(scope, regexp_proto, sym, f)?;
     }
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
@@ -3560,7 +3563,7 @@ pub(crate) fn call<'gc>(
             arg(1),
             new_target,
         ),
-        N_REGEXP => regexp_ctor(vm, arg(0), arg(1), new_target),
+        N_REGEXP => regexp_ctor(vm, callee, arg(0), arg(1), new_target, construct),
         N_RE_G_FLAGS => vm.regexp_flags_getter(this),
         N_RE_G_SOURCE => vm.regexp_source_getter(this),
         N_RE_G_GLOBAL => vm.regexp_flag_getter(this, 'g'),
@@ -4453,20 +4456,35 @@ fn error_ctor<'gc>(
 
 fn regexp_ctor<'gc>(
     vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
     pattern: Val<'gc>,
     flags: Val<'gc>,
     new_target: Val<'gc>,
+    construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    // ECMA-262 §22.2.4.1: a regexp pattern donates its source in every case;
-    // the flags come from the argument when given, else from the pattern.
-    let made = if vm.is_regexp_spec(pattern)? {
-        let (source, pattern_flags) = vm.regexp_source(pattern)?;
+    // ECMA-262 §22.2.4.1: `IsRegExp` decides the whole shape of the
+    // conversion, and for a RegExp-like object the source (plus flags, when
+    // the second argument is absent) arrives through ordinary property reads
+    // so user getters run in spec order.
+    let pattern_is_regexp = vm.is_regexp_spec(pattern)?;
+    // Step 2.b: a call with no `new.target` whose pattern names this very
+    // constructor answers the argument itself, so `RegExp(re) === re`.
+    if !construct && pattern_is_regexp && vm.is_undefined(flags) {
+        let pattern_ctor = vm.get_str(pattern, "constructor")?;
+        if vm.same_value(pattern_ctor, callee)? {
+            return Ok(pattern);
+        }
+    }
+    let (source, flag) = if pattern_is_regexp {
+        let source_val = vm.get_str(pattern, "source")?;
+        let source = vm.to_string(source_val)?;
         let flag = if vm.is_undefined(flags) {
-            pattern_flags
+            let flags_val = vm.get_str(pattern, "flags")?;
+            vm.to_string(flags_val)?
         } else {
             vm.to_string(flags)?
         };
-        vm.new_regexp(&source, &flag)?
+        (source, flag)
     } else {
         let source = if vm.is_undefined(pattern) {
             String::new()
@@ -4478,11 +4496,12 @@ fn regexp_ctor<'gc>(
         } else {
             vm.to_string(flags)?
         };
-        vm.new_regexp(&source, &flag)?
+        (source, flag)
     };
+    let made = vm.new_regexp(&source, &flag)?;
     // ECMA-262 §B.2.5.1: `compile` rejects subclass instances. A divergent
     // `new.target` is the subclass (or a `Reflect.construct` target).
-    if vm.is_object(new_target)? && new_target.cell() != vm.native_callees.last().copied() {
+    if vm.is_object(new_target)? && new_target.cell() != callee.cell() {
         vm.mark_regexp_subclass(made)?;
     }
     // OrdinaryCreateFromConstructor: subclassed construction receives its
@@ -8857,13 +8876,16 @@ fn str_edge<'gc>(
     Ok(Val::bool(ok))
 }
 
+/// `RegExp.prototype.test` (ECMA-262 §22.2.6.14): the match itself goes through
+/// the overridable `RegExpExec`, so an own `exec` decides the answer.
 fn regexp_test<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
     text: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let text = vm.to_string(text)?;
-    Ok(Val::bool(vm.regexp_test(this, &text)?.is_some()))
+    let found = vm.regexp_exec_abstract(this, &text)?;
+    Ok(Val::bool(!vm.is_null(found)))
 }
 
 fn regexp_exec_builtin<'gc>(

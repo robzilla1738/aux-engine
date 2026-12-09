@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use ae_testing::html5lib::{
     AeHtmlTokenizerExecutor, AeHtmlTreeBuilderExecutor, TokenizerCaseStatus, TreeCaseStatus,
-    load_tokenizer_test, load_tree_construction_dat, run_tokenizer_cases,
-    run_tree_construction_cases,
+    TreeRunOptions, load_tokenizer_test, load_tree_construction_dat, run_tokenizer_cases,
+    run_tree_construction_cases_with_options,
 };
 
 fn main() {
@@ -31,6 +31,7 @@ struct RunnerArgs {
     limit: Option<usize>,
     filter: Option<String>,
     tree_mode: bool,
+    tree_only: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
@@ -39,6 +40,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut limit = None;
     let mut filter = None;
     let mut tree_mode = false;
+    let mut tree_only = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -68,6 +70,9 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
             "--tree" => {
                 tree_mode = true;
             }
+            "--tree-only" => {
+                tree_only = true;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
@@ -78,6 +83,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         limit,
         filter,
         tree_mode,
+        tree_only,
     })
 }
 
@@ -98,7 +104,7 @@ fn run() -> Result<(), String> {
     }
 
     if tree_mode {
-        return run_tree_mode(&files, limit, &out);
+        return run_tree_mode(&files, limit, parsed.tree_only, &out);
     }
 
     let executor = AeHtmlTokenizerExecutor::new();
@@ -151,11 +157,14 @@ fn run() -> Result<(), String> {
     }
 
     let report = render_json_report(
-        total_runs,
-        matched,
-        token_mismatches,
-        error_mismatches,
-        harness_errors,
+        ReportCounts {
+            total_runs,
+            matched,
+            token_mismatches,
+            error_mismatches,
+            harness_errors,
+            diagnostics_ignored: 0,
+        },
         &per_file,
         &first_failures,
     );
@@ -171,14 +180,23 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn run_tree_mode(files: &[PathBuf], limit: Option<usize>, out: &Path) -> Result<(), String> {
+fn run_tree_mode(
+    files: &[PathBuf],
+    limit: Option<usize>,
+    tree_only: bool,
+    out: &Path,
+) -> Result<(), String> {
     let executor = AeHtmlTreeBuilderExecutor::new();
+    let options = TreeRunOptions {
+        compare_parse_errors: !tree_only,
+    };
     let mut total = 0usize;
     let mut matched = 0usize;
     let mut tree_mismatches = 0usize;
     let mut error_mismatches = 0usize;
     let mut count_mismatches = 0usize;
     let mut harness_errors = 0usize;
+    let mut diagnostics_ignored = 0usize;
     let mut first_failures: Vec<String> = Vec::new();
     let mut cases_seen = 0usize;
     let mut per_file = Vec::new();
@@ -189,9 +207,10 @@ fn run_tree_mode(files: &[PathBuf], limit: Option<usize>, out: &Path) -> Result<
         }
         let cases = load_tree_construction_dat(file)
             .map_err(|err| format!("load {}: {err}", file.display()))?;
-        let report = run_tree_construction_cases(&cases, &executor);
+        let report = run_tree_construction_cases_with_options(&cases, &executor, options);
         total += report.total_runs;
         matched += report.matched;
+        diagnostics_ignored += report.diagnostics_mismatched;
         cases_seen += cases.len();
         for failure in &report.failures {
             match &failure.status {
@@ -223,11 +242,14 @@ fn run_tree_mode(files: &[PathBuf], limit: Option<usize>, out: &Path) -> Result<
     }
 
     let report = render_json_report(
-        total,
-        matched,
-        tree_mismatches,
-        error_mismatches + count_mismatches,
-        harness_errors,
+        ReportCounts {
+            total_runs: total,
+            matched,
+            token_mismatches: tree_mismatches,
+            error_mismatches: error_mismatches + count_mismatches,
+            harness_errors,
+            diagnostics_ignored,
+        },
         &per_file,
         &first_failures,
     );
@@ -237,25 +259,39 @@ fn run_tree_mode(files: &[PathBuf], limit: Option<usize>, out: &Path) -> Result<
     fs::write(out, &report).map_err(|err| format!("write {}: {err}", out.display()))?;
     let _ = writeln!(
         std::io::stdout().lock(),
-        "html5lib tree: {matched}/{total} matched ({tree_mismatches} tree, {error_mismatches} error, {count_mismatches} count, {harness_errors} harness)"
+        "html5lib tree: {matched}/{total} matched ({tree_mismatches} tree, {error_mismatches} error, {count_mismatches} count, {harness_errors} harness, {diagnostics_ignored} diagnostics ignored)"
     );
     Ok(())
 }
 
-fn render_json_report(
+#[derive(Clone, Copy)]
+struct ReportCounts {
     total_runs: usize,
     matched: usize,
     token_mismatches: usize,
     error_mismatches: usize,
     harness_errors: usize,
+    diagnostics_ignored: usize,
+}
+
+fn render_json_report(
+    counts: ReportCounts,
     per_file: &[String],
     first_failures: &[String],
 ) -> String {
     use std::fmt::Write as _;
+    let ReportCounts {
+        total_runs,
+        matched,
+        token_mismatches,
+        error_mismatches,
+        harness_errors,
+        diagnostics_ignored,
+    } = counts;
     let mut report = String::from("{\n");
     let _ = write!(
         report,
-        "  \"totalRuns\": {total_runs},\n  \"matched\": {matched},\n  \"tokenMismatches\": {token_mismatches},\n  \"errorMismatches\": {error_mismatches},\n  \"harnessErrors\": {harness_errors},\n  \"files\": [\n"
+        "  \"totalRuns\": {total_runs},\n  \"matched\": {matched},\n  \"tokenMismatches\": {token_mismatches},\n  \"errorMismatches\": {error_mismatches},\n  \"harnessErrors\": {harness_errors},\n  \"diagnosticsIgnored\": {diagnostics_ignored},\n  \"files\": [\n"
     );
     for (index, line) in per_file.iter().enumerate() {
         let _ = writeln!(

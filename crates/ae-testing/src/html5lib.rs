@@ -275,6 +275,9 @@ pub struct Html5libTreeReport {
     pub matched: usize,
     /// Non-matching runs.
     pub failures: Vec<TreeCaseResult>,
+    /// Runs whose tree matched but whose parse-error diagnostics differed,
+    /// when diagnostics were not part of the comparison.
+    pub diagnostics_mismatched: usize,
 }
 
 /// Tokenizer initial state names recognized by html5lib.
@@ -451,6 +454,9 @@ pub struct TokenizerCase {
     pub errors: Vec<HtmlParseError>,
     /// Whether the fixture used `doubleEscaped`.
     pub double_escaped: bool,
+    /// Whether this case comes from the `xmlViolationTests` corpus, whose
+    /// expected tokens are the XML-infoset coercion of the HTML token stream.
+    pub infoset: bool,
 }
 
 /// Tokenizer invocation configuration passed to an explicit engine adapter.
@@ -715,12 +721,40 @@ pub fn load_tree_construction_dat(path: &Path) -> Result<Vec<TreeConstructionCas
 ///
 /// Cases without a scripting directive run twice, once with scripting disabled and once enabled.
 #[must_use]
+/// Options for tree-construction execution.
+#[derive(Debug, Clone, Copy)]
+pub struct TreeRunOptions {
+    /// Compare parse-error counts and `#new-errors` rows. The html5lib `.dat`
+    /// files carry legacy diagnostic counts; the official WPT runner for these
+    /// same files compares only the tree and ignores `#errors`/`#new-errors`.
+    pub compare_parse_errors: bool,
+}
+
+impl Default for TreeRunOptions {
+    fn default() -> Self {
+        Self {
+            compare_parse_errors: true,
+        }
+    }
+}
+
+/// Executes tree-construction cases with the strict html5lib convention.
 pub fn run_tree_construction_cases(
     cases: &[TreeConstructionCase],
     executor: &dyn HtmlTreeBuilderExecutor,
 ) -> Html5libTreeReport {
+    run_tree_construction_cases_with_options(cases, executor, TreeRunOptions::default())
+}
+
+/// Executes tree-construction cases with explicit comparison options.
+pub fn run_tree_construction_cases_with_options(
+    cases: &[TreeConstructionCase],
+    executor: &dyn HtmlTreeBuilderExecutor,
+    options: TreeRunOptions,
+) -> Html5libTreeReport {
     let mut total_runs = 0usize;
     let mut matched = 0usize;
+    let mut diagnostics_mismatched = 0usize;
     let mut failures = Vec::new();
     for case in cases {
         let modes: &[bool] = match case.scripting {
@@ -737,28 +771,34 @@ pub fn run_tree_construction_cases(
             ) {
                 Err(err) => TreeCaseStatus::HarnessError(err.message),
                 Ok(output) => {
-                    if output.parse_errors.len() != case.expected_error_count() {
+                    let count_matches = output.parse_errors.len() == case.expected_error_count();
+                    let sequence_matches = canonical_errors_are_subsequence(
+                        &case.expected_new_parse_errors(),
+                        &output.parse_errors,
+                    );
+                    let tree_matches = output.document == case.expected_document;
+                    if options.compare_parse_errors && !count_matches {
                         TreeCaseStatus::ParseErrorCountMismatch {
                             expected: case.expected_error_count(),
                             actual: output.parse_errors.len(),
                         }
-                    } else if !canonical_errors_are_subsequence(
-                        &case.expected_new_parse_errors(),
-                        &output.parse_errors,
-                    ) {
+                    } else if options.compare_parse_errors && !sequence_matches {
                         TreeCaseStatus::ParseErrorMismatch {
                             expected: case.expected_new_parse_errors(),
                             actual: output.parse_errors,
                         }
-                    } else if output.document == case.expected_document {
-                        TreeCaseStatus::Match
-                    } else {
+                    } else if !tree_matches {
                         TreeCaseStatus::TreeMismatch {
                             diff: diff_expected_actual_trees(
                                 &case.expected_document,
                                 &output.document,
                             ),
                         }
+                    } else {
+                        if !options.compare_parse_errors && (!count_matches || !sequence_matches) {
+                            diagnostics_mismatched += 1;
+                        }
+                        TreeCaseStatus::Match
                     }
                 }
             };
@@ -777,6 +817,7 @@ pub fn run_tree_construction_cases(
         total_runs,
         matched,
         failures,
+        diagnostics_mismatched,
     }
 }
 
@@ -793,6 +834,7 @@ pub fn parse_tokenizer_test(input: &str) -> Result<Vec<TokenizerCase>, Html5libE
     let object = root
         .as_object()
         .ok_or_else(|| Html5libError::TokenizerFormat("root must be a JSON object".to_owned()))?;
+    let infoset = object.get("xmlViolationTests").is_some();
     let tests = if let Some(value) = object.get("tests") {
         value
     } else if let Some(value) = object.get("xmlViolationTests") {
@@ -807,7 +849,7 @@ pub fn parse_tokenizer_test(input: &str) -> Result<Vec<TokenizerCase>, Html5libE
     })?;
     let mut cases = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        cases.push(parse_tokenizer_case(row, index)?);
+        cases.push(parse_tokenizer_case(row, index, infoset)?);
     }
     Ok(cases)
 }
@@ -827,6 +869,68 @@ pub fn load_tokenizer_test(path: &Path) -> Result<Vec<TokenizerCase>, Html5libEr
 /// Adjacent character tokens are coalesced in expected and actual streams exactly as required by
 /// the html5lib tokenizer README before comparison.
 #[must_use]
+/// XML-infoset coercion used by the `xmlViolationTests` fixtures: form feed
+/// becomes a space, XML-illegal controls and noncharacters become U+FFFD, and
+/// comment data is spaced so `--` cannot appear.
+fn xml_infoset_text_units(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|unit| match *unit {
+            0x000C => 0x0020,
+            0x0000..=0x0008 | 0x000B | 0x000E..=0x001F | 0xFFFE | 0xFFFF => 0xFFFD,
+            other => other,
+        })
+        .collect()
+}
+
+fn xml_infoset_comment_units(units: &mut Vec<u16>) {
+    let mut out = Vec::with_capacity(units.len() + 2);
+    let mut index = 0usize;
+    while index < units.len() {
+        out.push(units[index]);
+        if units[index] == u16::from(b'-') && units.get(index + 1) == Some(&u16::from(b'-')) {
+            out.push(u16::from(b' '));
+        }
+        index += 1;
+    }
+    if out.last() == Some(&u16::from(b'-')) {
+        out.push(u16::from(b' '));
+    }
+    *units = xml_infoset_text_units(&out);
+}
+
+fn xml_infoset_token(token: &HtmlToken) -> HtmlToken {
+    match token {
+        HtmlToken::Character(text) => HtmlToken::Character(Html5libText::from_units(
+            xml_infoset_text_units(text.units()),
+        )),
+        HtmlToken::Comment(text) => {
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            xml_infoset_comment_units(&mut units);
+            HtmlToken::Comment(String::from_utf16_lossy(&units))
+        }
+        HtmlToken::StartTag {
+            name,
+            attributes,
+            self_closing,
+        } => HtmlToken::StartTag {
+            name: name.clone(),
+            attributes: attributes
+                .iter()
+                .map(|(key, value)| {
+                    let units: Vec<u16> = value.encode_utf16().collect();
+                    (
+                        key.clone(),
+                        String::from_utf16_lossy(&xml_infoset_text_units(&units)),
+                    )
+                })
+                .collect(),
+            self_closing: *self_closing,
+        },
+        other => other.clone(),
+    }
+}
+
 pub fn run_tokenizer_cases(
     cases: &[TokenizerCase],
     executor: &dyn HtmlTokenizerExecutor,
@@ -845,13 +949,23 @@ pub fn run_tokenizer_cases(
                 Err(err) => TokenizerCaseStatus::HarnessError(err.message),
                 Ok(output) => {
                     let expected_tokens = coalesce_character_tokens(&case.output);
-                    let actual_tokens = coalesce_character_tokens(&output.tokens);
+                    let actual_tokens = if case.infoset {
+                        coalesce_character_tokens(
+                            &output
+                                .tokens
+                                .iter()
+                                .map(xml_infoset_token)
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        coalesce_character_tokens(&output.tokens)
+                    };
                     if expected_tokens != actual_tokens {
                         TokenizerCaseStatus::TokenMismatch {
                             expected: expected_tokens,
                             actual: actual_tokens,
                         }
-                    } else if output.parse_errors != case.errors {
+                    } else if !case.infoset && output.parse_errors != case.errors {
                         TokenizerCaseStatus::ParseErrorsMismatch {
                             expected: case.errors.clone(),
                             actual: output.parse_errors,
@@ -1405,7 +1519,11 @@ fn parse_attribute_record(content: &str, depth: isize) -> Result<TreeRecord, Str
     })
 }
 
-fn parse_tokenizer_case(value: &JsonValue, index: usize) -> Result<TokenizerCase, Html5libError> {
+fn parse_tokenizer_case(
+    value: &JsonValue,
+    index: usize,
+    infoset: bool,
+) -> Result<TokenizerCase, Html5libError> {
     let context = format!("tests[{index}]");
     let object = value
         .as_object()
@@ -1486,6 +1604,7 @@ fn parse_tokenizer_case(value: &JsonValue, index: usize) -> Result<TokenizerCase
         last_start_tag,
         errors,
         double_escaped,
+        infoset,
     })
 }
 

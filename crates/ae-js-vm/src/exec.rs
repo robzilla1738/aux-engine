@@ -390,6 +390,12 @@ impl Realm {
             )
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_TREE_WALKER_PROTO_ROOT,
+                &installed.tree_walker_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)
             .map_err(host_gc)?;
         self.heap
@@ -1678,6 +1684,7 @@ mod dom_range;
 mod exec_eval;
 mod exec_run;
 mod promise;
+mod tree_walker;
 mod web_storage;
 mod window_event;
 

@@ -174,6 +174,12 @@ pub(crate) const KIND_DOM_RANGE: u8 = 47;
 /// `startOffset`, `endContainer`, `endOffset`. A `StaticRange` never joins the
 /// live-range registry, so tree mutation does not move its stored points.
 pub(crate) const KIND_DOM_STATIC_RANGE: u8 = 48;
+/// Host-backed `TreeWalker` (WHATWG DOM §6.2). `text` stores the root handle as
+/// decimal and `target` is the wrapper of the walker's current node, both for
+/// the whole `u64` range. `length` is `whatToShow`, `promise_result` holds the
+/// filter callback (a `null` slot when the filter is null), and `iter_done` is
+/// the spec's `is active` guard against a reentrant filter call.
+pub(crate) const KIND_DOM_TREE_WALKER: u8 = 60;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

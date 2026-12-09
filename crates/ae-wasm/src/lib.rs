@@ -157,6 +157,7 @@ mod exec;
 mod gc;
 mod module;
 mod op;
+pub mod simd;
 mod types;
 mod validate;
 

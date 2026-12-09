@@ -191,6 +191,7 @@ fn attribute_records_keep_old_values_and_honor_filters() -> Result<(), DomError>
     assert_eq!(records[2].old_value.as_deref(), Some("b"));
     assert_eq!(doc.attribute(element, "id")?, None);
     assert_eq!(doc.attribute(element, "class")?, Some("hidden"));
+    assert_eq!(doc.attribute_names(element)?, ["class"]);
     Ok(())
 }
 

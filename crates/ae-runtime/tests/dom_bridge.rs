@@ -687,3 +687,225 @@ fn selectors_read_the_same_nodes_through_the_runtime_document() -> TestResult {
     assert_eq!(document.attribute(outside, "class")?, Some("item"));
     Ok(())
 }
+
+/// `innerHTML`/`outerHTML` and the element reflection properties over the real
+/// `ae-dom` parser and serializer.
+///
+/// Spec: WHATWG DOM §4.4 and §4.6 (`Element.innerHTML`, `outerHTML`, `tagName`,
+/// `localName`, `namespaceURI`, attributes, `className`), §4.9 (`Attr`,
+/// approximated here by plain objects), and WHATWG HTML §13.3 (fragment
+/// serialization).
+#[test]
+fn inner_html_and_element_reflection_reach_the_real_tree() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r#"
+        var host = document.createElement('div');
+        host.setAttribute('id', 'host');
+        host.className = 'alpha beta';
+        document.body.appendChild(host);
+        host.innerHTML = '<p data-k="v">one <em>two</em></p><svg><rect x="1"/></svg>';
+        var p = host.children[0];
+        var svg = host.children[1];
+        var rect = svg.firstChild;
+
+        var innerOk = host.innerHTML
+          === '<p data-k="v">one <em>two</em></p><svg><rect x="1"></rect></svg>';
+        var outerOk = p.outerHTML === '<p data-k="v">one <em>two</em></p>';
+        var htmlNameOk = p.tagName === 'P' && p.localName === 'p'
+          && p.namespaceURI === 'http://www.w3.org/1999/xhtml'
+          && p.prefix === null;
+        var svgNameOk = svg.tagName === 'svg' && svg.localName === 'svg'
+          && svg.namespaceURI === 'http://www.w3.org/2000/svg'
+          && rect.localName === 'rect'
+          && rect.namespaceURI === 'http://www.w3.org/2000/svg';
+        var attributesOk = host.className === 'alpha beta'
+          && host.getAttribute('class') === 'alpha beta'
+          && host.attributes.length === 2
+          && host.getAttributeNames().join(',') === 'id,class'
+          && p.attributes.length === 1
+          && p.attributes[0].name === 'data-k'
+          && p.attributes[0].value === 'v'
+          && Array.isArray(p.attributes);
+        var attributeMethodsOk = p.hasAttribute('data-k') === true
+          && p.hasAttribute('missing') === false
+          && p.getAttributeNames().length === 1;
+        p.toggleAttribute('data-k');
+        var toggledOff = p.hasAttribute('data-k') === false;
+        p.toggleAttribute('data-k', true);
+        p.setAttribute('data-k', 'v');
+        var toggledOn = p.hasAttribute('data-k') === true
+          && p.toggleAttribute('data-k', true) === true
+          && p.toggleAttribute('data-k', false) === false
+          && p.hasAttribute('data-k') === false;
+        p.setAttribute('data-k', 'v');
+        "#,
+    )?;
+
+    for source in [
+        "innerOk",
+        "outerOk",
+        "htmlNameOk",
+        "svgNameOk",
+        "attributesOk",
+        "attributeMethodsOk",
+        "toggledOff",
+        "toggledOn",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    assert_inner_html_tree(&document)?;
+    Ok(())
+}
+
+/// Embedder-side view of the tree `inner_html_and_element_reflection_reach_the_real_tree`
+/// builds: the same facts must hold in `ae-dom`, not only through script.
+///
+/// Spec: WHATWG DOM §4.6 and WHATWG HTML §13.3.
+fn assert_inner_html_tree(document: &ae_dom::Document) -> TestResult {
+    let html = document
+        .first_child(document.root())?
+        .ok_or_else(|| missing("no document element"))?;
+    let body = document
+        .first_child(html)?
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("no host"))?;
+    assert_eq!(document.node_name(host)?, "DIV");
+    assert_eq!(document.attribute(host, "class")?, Some("alpha beta"));
+    assert_eq!(document.attribute_names(host)?, ["id", "class"]);
+    assert_eq!(
+        document.inner_html(host)?,
+        "<p data-k=\"v\">one <em>two</em></p><svg><rect x=\"1\"></rect></svg>"
+    );
+
+    let p = document
+        .first_child(host)?
+        .ok_or_else(|| missing("host has no p"))?;
+    assert_eq!(document.element_local_name(p)?, "p");
+    assert_eq!(
+        document.element_namespace(p)?.as_uri(),
+        "http://www.w3.org/1999/xhtml"
+    );
+    assert_eq!(
+        document.outer_html(p)?,
+        "<p data-k=\"v\">one <em>two</em></p>"
+    );
+
+    let svg = document
+        .next_sibling(p)?
+        .ok_or_else(|| missing("p has no svg sibling"))?;
+    assert_eq!(document.element_local_name(svg)?, "svg");
+    assert_eq!(
+        document.element_namespace(svg)?.as_uri(),
+        "http://www.w3.org/2000/svg"
+    );
+    let rect = document
+        .first_child(svg)?
+        .ok_or_else(|| missing("svg has no rect"))?;
+    assert_eq!(document.element_local_name(rect)?, "rect");
+    assert_eq!(
+        document.element_namespace(rect)?.as_uri(),
+        "http://www.w3.org/2000/svg"
+    );
+    assert_eq!(document.text_content(host)?, "one two");
+    Ok(())
+}
+
+/// `Node.nodeValue`, `Node.ownerDocument`, and `Document.title` over the real tree.
+///
+/// Spec: WHATWG DOM §4.4 (`nodeValue`, `ownerDocument`) and WHATWG HTML
+/// (`Document.title`).
+#[test]
+fn node_value_ownership_and_document_title_reach_the_real_tree() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        document.body.appendChild(host);
+        host.innerHTML = '<p>one <em>two</em></p>';
+        var p = host.firstChild;
+        var em = p.lastChild;
+        var emText = em.firstChild;
+
+        var ownershipOk = host.ownerDocument === document
+          && p.ownerDocument === document
+          && em.ownerDocument === document
+          && document.ownerDocument === null
+          && host.ownerDocument === p.ownerDocument;
+        var nodeValueOk = emText.nodeValue === 'two'
+          && p.firstChild.nodeValue === 'one '
+          && em.nodeValue === null
+          && p.nodeValue === null
+          && document.nodeValue === null;
+        var comment = document.createComment('gap');
+        var commentOk = comment.nodeValue === 'gap';
+        comment.nodeValue = 'next';
+        var commentSet = comment.nodeValue === 'next' && comment.data === 'next';
+        emText.nodeValue = 'changed';
+        var textSet = emText.nodeValue === 'changed' && emText.data === 'changed';
+        p.nodeValue = 'ignored';
+        var elementNoOp = p.nodeValue === null && p.textContent === 'one changed';
+        var noDocumentInnerHtml = ('innerHTML' in document) === false;
+        ",
+    )?;
+    for source in [
+        "ownershipOk",
+        "nodeValueOk",
+        "commentOk",
+        "commentSet",
+        "textSet",
+        "elementNoOp",
+        "noDocumentInnerHtml",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    // `Document.title` reads through the document element and writes a head/title
+    // on first assignment (WHATWG HTML, `Document.title`).
+    assert_eq!(window.eval("document.title")?.value, "");
+    window.eval("document.title = 'A & B'")?;
+    for source in [
+        "document.title === 'A & B'",
+        "document.documentElement.querySelector('title') !== null",
+        "document.documentElement.querySelector('title').outerHTML === '<title>A &amp; B</title>'",
+        "(document.title = 'Again', document.querySelectorAll('title').length === 1)",
+        "document.title === 'Again'",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let html = document
+        .first_child(document.root())?
+        .ok_or_else(|| missing("no document element"))?;
+    let body = document
+        .first_child(html)?
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("body has no host"))?;
+    assert_eq!(document.text_content(host)?, "one changed");
+
+    // The first `document.title` write appended a `head` after the existing
+    // body, and that head holds the single title element.
+    let head = document
+        .next_sibling(body)?
+        .ok_or_else(|| missing("document.title created no head"))?;
+    assert_eq!(document.element_local_name(head)?, "head");
+    let title = document
+        .first_child(head)?
+        .ok_or_else(|| missing("head has no title"))?;
+    assert_eq!(document.element_local_name(title)?, "title");
+    assert_eq!(document.text_content(title)?, "Again");
+    Ok(())
+}

@@ -15,10 +15,13 @@
 //! strong reference, so a wrapper outlives its node after removal.
 //!
 //! `childNodes` returns a fresh array snapshot on every read. It is not live.
-//! `children` is the same kind of snapshot, filtered to elements. Selector queries
+//! `children` is the same kind of snapshot, filtered to elements. `attributes` is a
+//! snapshot of plain `{ name, value }` objects rather than a live `NamedNodeMap` of
+//! `Attr` wrappers (WHATWG DOM §4.9 is a later lane); `innerHTML`/`outerHTML` are host
+//! parse/serialize services. Selector queries
 //! (`querySelector`, `querySelectorAll`, `getElementsBy*`, `matches`, `closest`) are host
 //! services: the VM checks the receiver and converts the selector, the host parses and
-//! matches. Event dispatch lives in [`super::dom_event`]; `innerHTML` and layout are
+//! matches. Event dispatch lives in [`super::dom_event`]; layout is
 //! outside this lane. `DocumentType` is reachable only from `Document.doctype`; its
 //! `before`/`after`/`replaceWith` ChildNode members are not installed, and
 //! `remove` comes from [`Node.prototype`] like every other wrapper.
@@ -40,6 +43,12 @@ const NODE_TYPE_COMMENT: u16 = 8;
 const NODE_TYPE_DOCUMENT: u16 = 9;
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 const NODE_TYPE_FRAGMENT: u16 = 11;
+
+/// The HTML namespace, WHATWG Infra §6.
+const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+/// The SVG namespace, WHATWG Infra §6. `Document.title` has a special case for an
+/// SVG `svg` document element (WHATWG HTML, `Document.title`).
+const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
 
 impl<'gc> Interp<'gc> {
     /// Wraps `handle`, returning the cached wrapper when one already exists.
@@ -563,6 +572,378 @@ impl<'gc> Interp<'gc> {
         let handle = self.dom_handle(this)?;
         let node_type = self.dom_host_call(|host| host.node_type(handle))?;
         Ok(Val::number(f64::from(node_type)))
+    }
+
+    /// `Element.innerHTML` getter.
+    ///
+    /// Spec: WHATWG DOM §4.6, `Element.innerHTML`; WHATWG HTML §13.3
+    /// (serializing HTML fragments). The host parses and serializes; the VM
+    /// enforces the element brand.
+    pub(crate) fn dom_inner_html(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let html = self.dom_host_call(|host| host.inner_html(element))?;
+        self.new_string(&html)
+    }
+
+    /// `Element.innerHTML` setter.
+    ///
+    /// Spec: WHATWG DOM §4.6, `Element.innerHTML` setter. Reflection-only markup
+    /// is not executable here: no handler attributes are compiled, so the setter
+    /// only mutates the tree.
+    pub(crate) fn dom_set_inner_html(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let html = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_inner_html(element, &html))?;
+        Ok(Val::undef())
+    }
+
+    /// `Element.outerHTML` getter.
+    ///
+    /// Spec: WHATWG DOM §4.6; WHATWG HTML §13.3. The setter is not installed:
+    /// WHATWG DOM §4.6's setter requires replacing the receiver with a parsed
+    /// sibling list in the parent's context, which needs a parse-into-parent host
+    /// service this lane does not have. The property is therefore read-only, and
+    /// an assignment is a silent no-op in sloppy mode like any accessor without a
+    /// setter.
+    pub(crate) fn dom_outer_html(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let html = self.dom_host_call(|host| host.outer_html(element))?;
+        self.new_string(&html)
+    }
+
+    /// `Element.tagName`.
+    ///
+    /// Spec: WHATWG DOM §4.6: the qualified name, ASCII-uppercased for HTML.
+    pub(crate) fn dom_tag_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let name = self.dom_host_call(|host| host.tag_name(element))?;
+        self.new_string(&name)
+    }
+
+    /// `Node.localName`, WHATWG DOM §4.4: the local name for an element and
+    /// `null` for every other node kind.
+    pub(crate) fn dom_local_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Ok(Val::null());
+        }
+        let name = self.dom_host_call(|host| host.local_name(handle))?;
+        self.new_string(&name)
+    }
+
+    /// `Node.namespaceURI`, WHATWG DOM §4.4; `null` for a non-element (and for
+    /// an element in the null namespace).
+    pub(crate) fn dom_namespace_uri(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
+            return Ok(Val::null());
+        }
+        match self.dom_host_call(|host| host.namespace_uri(handle))? {
+            Some(uri) => self.new_string(&uri),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `Node.prefix`, WHATWG DOM §4.4: `null` unless the node was created with a
+    /// namespace prefix, which this tree never stores.
+    pub(crate) fn dom_prefix(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        match self.dom_host_call(|host| host.prefix(handle))? {
+            Some(prefix) => self.new_string(&prefix),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `Node.ownerDocument`, WHATWG DOM §4.4. A document reports `null`; every
+    /// other node reports its document, and the wrapper cache keeps identity.
+    pub(crate) fn dom_owner_document(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        if self.dom_host_call(|host| host.node_type(handle))? == NODE_TYPE_DOCUMENT {
+            return Ok(Val::null());
+        }
+        let document = self.dom_host_call(|host| host.owner_document(handle))?;
+        self.dom_wrap(document)
+    }
+
+    /// `Element.className` getter, WHATWG DOM §4.6: reflects the `class`
+    /// attribute, absent meaning the empty string.
+    pub(crate) fn dom_class_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let name = self.dom_host_call(|host| host.class_name(element))?;
+        self.new_string(&name)
+    }
+
+    /// `Element.className` setter, WHATWG DOM §4.6.
+    pub(crate) fn dom_set_class_name(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let name = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_class_name(element, &name))?;
+        Ok(Val::undef())
+    }
+
+    /// `Element.attributes`, WHATWG DOM §4.6.
+    ///
+    /// This tier returns a fresh array snapshot of plain `{ name, value }`
+    /// objects (with the array's own `length`), not a live `NamedNodeMap` of
+    /// `Attr` nodes: `Attr` wrappers, `attributes.item(index)`, and
+    /// `setAttributeNode` are outside this lane. Each read reflects the tree at
+    /// that moment, so `arr.length` and the entries are a snapshot the way
+    /// `childNodes` is (WHATWG DOM §4.4).
+    pub(crate) fn dom_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let names = self.dom_host_call(|host| host.attribute_names(element))?;
+        let array = self.new_array()?;
+        for (index, name) in names.iter().enumerate() {
+            let value = self
+                .dom_host_call(|host| host.get_attribute(element, name))?
+                .unwrap_or_default();
+            let attr = self.new_object()?;
+            let name_value = self.new_string(name)?;
+            let attr_value = self.new_string(&value)?;
+            self.set_str(attr, "name", name_value, false)?;
+            self.set_str(attr, "value", attr_value, false)?;
+            self.set_str(array, &index.to_string(), attr, false)?;
+        }
+        Ok(array)
+    }
+
+    /// `Element.hasAttribute(name)`, WHATWG DOM §4.6.
+    pub(crate) fn dom_has_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let name = self.to_string(name)?;
+        let present = self
+            .dom_host_call(|host| host.get_attribute(element, &name))?
+            .is_some();
+        Ok(Val::bool(present))
+    }
+
+    /// `Element.removeAttribute(name)`, WHATWG DOM §4.6.
+    pub(crate) fn dom_remove_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let name = self.to_string(name)?;
+        self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+        Ok(Val::undef())
+    }
+
+    /// `Element.getAttributeNames()`, WHATWG DOM §4.6: insertion order.
+    pub(crate) fn dom_get_attribute_names(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let names = self.dom_host_call(|host| host.attribute_names(element))?;
+        let array = self.new_array()?;
+        for (index, name) in names.iter().enumerate() {
+            let value = self.new_string(name)?;
+            self.set_str(array, &index.to_string(), value, false)?;
+        }
+        Ok(array)
+    }
+
+    /// `Element.toggleAttribute(name, force)`, WHATWG DOM §4.6.
+    ///
+    /// `force` absent is the three-state `boolean?`: `undefined`/missing toggles,
+    /// an explicit boolean forces add (`true`) or remove (`false`). Presence is
+    /// read before any mutation, and the name is converted and validated through
+    /// the host before the result is computed, so an invalid name throws even
+    /// when nothing would change.
+    pub(crate) fn dom_toggle_attribute(
+        &mut self,
+        this: Val<'gc>,
+        name: Val<'gc>,
+        force: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let name = self.to_string(name)?;
+        let force = if self.is_undefined(force) {
+            None
+        } else {
+            Some(self.to_boolean(force)?)
+        };
+        let present = self
+            .dom_host_call(|host| host.get_attribute(element, &name))?
+            .is_some();
+        let result = match force {
+            Some(true) if present => true,
+            Some(true) => {
+                self.dom_host_call(|host| host.set_attribute(element, &name, ""))?;
+                true
+            }
+            Some(false) if present => {
+                self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+                false
+            }
+            Some(false) => false,
+            None if present => {
+                self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+                false
+            }
+            None => {
+                self.dom_host_call(|host| host.set_attribute(element, &name, ""))?;
+                true
+            }
+        };
+        Ok(Val::bool(result))
+    }
+
+    /// `Node.nodeValue` getter, WHATWG DOM §4.4: character data, or `null`.
+    pub(crate) fn dom_node_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        match self.dom_host_call(|host| host.node_value(handle))? {
+            Some(data) => self.new_string(&data),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `Node.nodeValue` setter, WHATWG DOM §4.4.
+    ///
+    /// Spec: "On setting, if the given value is null, act as if it was the empty
+    /// string instead." A `Text` or `Comment` receiver replaces its data;
+    /// element, document, fragment, and doctype receivers ignore the assignment.
+    pub(crate) fn dom_set_node_value(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let text = if self.is_null(value) {
+            String::new()
+        } else {
+            self.to_string(value)?
+        };
+        self.dom_host_call(|host| host.set_node_value(handle, &text))?;
+        Ok(Val::undef())
+    }
+
+    /// `Document.title` getter, WHATWG HTML (`Document.title`).
+    ///
+    /// Spec: an SVG `svg` document element reports its descendant text; a
+    /// non-HTML document element reports the empty string; otherwise the child
+    /// text content of the first `title` element in the document element's
+    /// subtree in tree order, or the empty string when there is none. The spec
+    /// prefers a title that is a child of `head` and falls back to tree order;
+    /// the two differ only when a `title` inside `body` precedes the head's, and
+    /// this implementation takes the tree-order answer.
+    pub(crate) fn dom_title(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let Some(root) = self.dom_host_call(|host| host.document_element())? else {
+            return self.new_string("");
+        };
+        let namespace = self.dom_host_call(|host| host.namespace_uri(root))?;
+        if namespace.as_deref() == Some(SVG_NAMESPACE_URI)
+            && self.dom_host_call(|host| host.local_name(root))? == "svg"
+        {
+            let text = self.dom_host_call(|host| host.text_content(root))?;
+            return self.new_string(&text);
+        }
+        if namespace.as_deref() != Some(HTML_NAMESPACE_URI) {
+            return self.new_string("");
+        }
+        match self.dom_title_element(root)? {
+            Some(title) => {
+                let text = self.dom_host_call(|host| host.text_content(title))?;
+                self.new_string(&text)
+            }
+            None => self.new_string(""),
+        }
+    }
+
+    /// `Document.title` setter, WHATWG HTML (`Document.title`).
+    ///
+    /// Spec: an SVG `svg` document element has its children replaced by one text
+    /// node carrying the value; a `null` or non-HTML document element makes the
+    /// assignment a no-op; otherwise the first `title` element in tree order is
+    /// replaced, and when none exists a `head` (created only if absent) receives
+    /// a new `title`.
+    pub(crate) fn dom_set_title(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let text = self.to_string(value)?;
+        let Some(root) = self.dom_host_call(|host| host.document_element())? else {
+            return Ok(Val::undef());
+        };
+        let namespace = self.dom_host_call(|host| host.namespace_uri(root))?;
+        if namespace.as_deref() == Some(SVG_NAMESPACE_URI)
+            && self.dom_host_call(|host| host.local_name(root))? == "svg"
+        {
+            self.dom_host_call(|host| host.set_text_content(root, &text))?;
+            return Ok(Val::undef());
+        }
+        if namespace.as_deref() != Some(HTML_NAMESPACE_URI) {
+            return Ok(Val::undef());
+        }
+        if let Some(title) = self.dom_title_element(root)? {
+            self.dom_host_call(|host| host.set_text_content(title, &text))?;
+            return Ok(Val::undef());
+        }
+        let head = match self.dom_head_element(root)? {
+            Some(head) => head,
+            None => {
+                let head = self.dom_host_call(|host| host.create_element("head"))?;
+                self.dom_host_call(|host| host.append_child(root, head))?;
+                head
+            }
+        };
+        let title = self.dom_host_call(|host| host.create_element("title"))?;
+        self.dom_host_call(|host| host.append_child(head, title))?;
+        self.dom_host_call(|host| host.set_text_content(title, &text))?;
+        Ok(Val::undef())
+    }
+
+    /// The first HTML `title` element in `root`'s subtree, in tree order.
+    ///
+    /// Spec: WHATWG HTML (`Document.title`). The host performs the tag search;
+    /// the namespace and local-name filters keep an SVG `title` out, which is a
+    /// different element with a different namespace.
+    fn dom_title_element(&mut self, root: u64) -> Result<Option<u64>, Fail<'gc>> {
+        for candidate in self.dom_host_call(|host| host.get_elements_by_tag_name(root, "title"))? {
+            if self
+                .dom_host_call(|host| host.namespace_uri(candidate))?
+                .as_deref()
+                == Some(HTML_NAMESPACE_URI)
+                && self.dom_host_call(|host| host.local_name(candidate))? == "title"
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The HTML `head` child of `root`, if any.
+    ///
+    /// Spec: WHATWG HTML (`Document.title` setter) only needs a head *child* of
+    /// the document element; a nested `head` is not a title container.
+    fn dom_head_element(&mut self, root: u64) -> Result<Option<u64>, Fail<'gc>> {
+        for child in self.dom_host_call(|host| host.children(root))? {
+            if self
+                .dom_host_call(|host| host.namespace_uri(child))?
+                .as_deref()
+                == Some(HTML_NAMESPACE_URI)
+                && self.dom_host_call(|host| host.local_name(child))? == "head"
+            {
+                return Ok(Some(child));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn dom_node_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

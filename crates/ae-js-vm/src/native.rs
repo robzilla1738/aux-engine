@@ -450,6 +450,44 @@ pub(crate) const N_DOM_GET_BY_TAG_NAME: u32 = 960;
 pub(crate) const N_DOM_GET_BY_CLASS_NAME: u32 = 961;
 /// `getElementById` scoped to an element's descendants.
 pub(crate) const N_DOM_GET_BY_ID_IN: u32 = 962;
+/// `Element.innerHTML` getter.
+pub(crate) const N_DOM_INNER_HTML: u32 = 963;
+/// `Element.innerHTML` setter.
+pub(crate) const N_DOM_INNER_HTML_SET: u32 = 964;
+/// `Element.outerHTML` getter.
+pub(crate) const N_DOM_OUTER_HTML: u32 = 965;
+/// `Element.tagName`.
+pub(crate) const N_DOM_TAG_NAME: u32 = 966;
+/// `Element.localName`.
+pub(crate) const N_DOM_LOCAL_NAME: u32 = 967;
+/// `Element.namespaceURI`.
+pub(crate) const N_DOM_NAMESPACE_URI: u32 = 968;
+/// `Element.prefix` / `Node.prefix`.
+pub(crate) const N_DOM_PREFIX: u32 = 969;
+/// `Node.ownerDocument`.
+pub(crate) const N_DOM_OWNER_DOCUMENT: u32 = 970;
+/// `Element.className` getter.
+pub(crate) const N_DOM_CLASS_NAME: u32 = 971;
+/// `Element.className` setter.
+pub(crate) const N_DOM_CLASS_NAME_SET: u32 = 972;
+/// `Element.attributes`.
+pub(crate) const N_DOM_ATTRIBUTES: u32 = 973;
+/// `Element.hasAttribute`.
+pub(crate) const N_DOM_HAS_ATTRIBUTE: u32 = 974;
+/// `Element.removeAttribute`.
+pub(crate) const N_DOM_REMOVE_ATTRIBUTE: u32 = 975;
+/// `Element.getAttributeNames`.
+pub(crate) const N_DOM_GET_ATTRIBUTE_NAMES: u32 = 976;
+/// `Element.toggleAttribute`.
+pub(crate) const N_DOM_TOGGLE_ATTRIBUTE: u32 = 977;
+/// `Node.nodeValue` getter.
+pub(crate) const N_DOM_NODE_VALUE: u32 = 978;
+/// `Node.nodeValue` setter.
+pub(crate) const N_DOM_NODE_VALUE_SET: u32 = 979;
+/// `Document.title` getter.
+pub(crate) const N_DOM_TITLE: u32 = 980;
+/// `Document.title` setter.
+pub(crate) const N_DOM_TITLE_SET: u32 = 981;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -4516,6 +4554,25 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCTYPE_SYSTEM_ID => vm.dom_doctype_system_id(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
+        N_DOM_INNER_HTML => vm.dom_inner_html(this),
+        N_DOM_INNER_HTML_SET => vm.dom_set_inner_html(this, arg(0)),
+        N_DOM_OUTER_HTML => vm.dom_outer_html(this),
+        N_DOM_TAG_NAME => vm.dom_tag_name(this),
+        N_DOM_LOCAL_NAME => vm.dom_local_name(this),
+        N_DOM_NAMESPACE_URI => vm.dom_namespace_uri(this),
+        N_DOM_PREFIX => vm.dom_prefix(this),
+        N_DOM_OWNER_DOCUMENT => vm.dom_owner_document(this),
+        N_DOM_CLASS_NAME => vm.dom_class_name(this),
+        N_DOM_CLASS_NAME_SET => vm.dom_set_class_name(this, arg(0)),
+        N_DOM_ATTRIBUTES => vm.dom_attributes(this),
+        N_DOM_HAS_ATTRIBUTE => vm.dom_has_attribute(this, arg(0)),
+        N_DOM_REMOVE_ATTRIBUTE => vm.dom_remove_attribute(this, arg(0)),
+        N_DOM_GET_ATTRIBUTE_NAMES => vm.dom_get_attribute_names(this),
+        N_DOM_TOGGLE_ATTRIBUTE => vm.dom_toggle_attribute(this, arg(0), arg(1)),
+        N_DOM_NODE_VALUE => vm.dom_node_value(this),
+        N_DOM_NODE_VALUE_SET => vm.dom_set_node_value(this, arg(0)),
+        N_DOM_TITLE => vm.dom_title(this),
+        N_DOM_TITLE_SET => vm.dom_set_title(this, arg(0)),
         N_DOM_ADD_LISTENER => vm.dom_add_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_REMOVE_LISTENER => vm.dom_remove_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_DISPATCH_EVENT => vm.dom_dispatch_event(this, arg(0), args.len()),
@@ -11420,9 +11477,40 @@ pub(crate) fn install_dom(
         ("nextElementSibling", N_DOM_NEXT_ELEMENT_SIBLING),
         ("previousElementSibling", N_DOM_PREVIOUS_ELEMENT_SIBLING),
         ("isConnected", N_DOM_IS_CONNECTED),
+        // WHATWG DOM §4.4: `prefix`, `namespaceURI`, `localName`, and
+        // `ownerDocument` are `Node` members, so a text, comment, or document
+        // wrapper finds them too; `localName`/`namespaceURI` answer `null` when
+        // the node is not an element.
+        ("prefix", N_DOM_PREFIX),
+        ("namespaceURI", N_DOM_NAMESPACE_URI),
+        ("localName", N_DOM_LOCAL_NAME),
+        ("ownerDocument", N_DOM_OWNER_DOCUMENT),
     ] {
         def_accessor(scope, node_proto, key, id, function_proto)?;
     }
+    let node_value_get = make_fn(
+        scope,
+        "get nodeValue",
+        0,
+        N_DOM_NODE_VALUE,
+        function_proto,
+        false,
+    )?;
+    let node_value_set = make_fn(
+        scope,
+        "set nodeValue",
+        1,
+        N_DOM_NODE_VALUE_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        node_proto,
+        "nodeValue",
+        Some(node_value_get),
+        Some(node_value_set),
+    )?;
     let text_get = make_fn(
         scope,
         "get textContent",
@@ -11505,9 +11593,54 @@ pub(crate) fn install_dom(
                 id: N_DOM_GET_BY_ID_IN,
                 length: 1,
             },
+            // WHATWG DOM §4.6 attributes.
+            Method {
+                name: "hasAttribute",
+                id: N_DOM_HAS_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "removeAttribute",
+                id: N_DOM_REMOVE_ATTRIBUTE,
+                length: 1,
+            },
+            Method {
+                name: "getAttributeNames",
+                id: N_DOM_GET_ATTRIBUTE_NAMES,
+                length: 0,
+            },
+            Method {
+                name: "toggleAttribute",
+                id: N_DOM_TOGGLE_ATTRIBUTE,
+                length: 1,
+            },
         ],
     )?;
     def_accessor(scope, element_proto, "id", N_DOM_ID, function_proto)?;
+    // WHATWG DOM §4.6 element reflection. `outerHTML` is getter-only here: the
+    // setter needs a parse-into-parent host service this lane does not have.
+    for (key, id) in [
+        ("tagName", N_DOM_TAG_NAME),
+        ("outerHTML", N_DOM_OUTER_HTML),
+        ("attributes", N_DOM_ATTRIBUTES),
+    ] {
+        def_accessor(scope, element_proto, key, id, function_proto)?;
+    }
+    for (key, id, setter_id) in [
+        ("innerHTML", N_DOM_INNER_HTML, N_DOM_INNER_HTML_SET),
+        ("className", N_DOM_CLASS_NAME, N_DOM_CLASS_NAME_SET),
+    ] {
+        let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
+        let setter = make_fn(
+            scope,
+            &format!("set {key}"),
+            1,
+            setter_id,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair(scope, element_proto, key, Some(getter), Some(setter))?;
+    }
 
     // `Document.prototype` (WHATWG DOM §4.5). The runtime document object is its
     // only instance; `documentElement`/`body` stay own accessors because a host
@@ -11580,6 +11713,25 @@ pub(crate) fn install_dom(
         "doctype",
         N_DOM_DOCTYPE,
         function_proto,
+    )?;
+    // WHATWG HTML, `Document.title`. It reads and writes through the document
+    // element (and a `head`/`title` created on demand), so the setter is a real
+    // host mutation rather than an own value on the document.
+    let title_get = make_fn(scope, "get title", 0, N_DOM_TITLE, function_proto, false)?;
+    let title_set = make_fn(
+        scope,
+        "set title",
+        1,
+        N_DOM_TITLE_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        document_proto,
+        "title",
+        Some(title_get),
+        Some(title_set),
     )?;
 
     // `DocumentFragment` (WHATWG DOM §4.12): Node members plus the `ParentNode` queries.

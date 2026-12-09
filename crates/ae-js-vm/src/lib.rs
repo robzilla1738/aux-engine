@@ -219,10 +219,11 @@ impl std::error::Error for DomHostError {}
 /// interpret. A handle the VM did not receive from this host is rejected by
 /// the host, never dereferenced by the VM.
 ///
-/// This lane deliberately excludes `innerHTML` and layout. Selector queries
-/// (`querySelector`, `querySelectorAll`, `getElementsBy*`, `matches`, `closest`) are
-/// host services: the VM owns receiver checks, argument conversion, and error names,
-/// and the host owns parsing and matching. The VM
+/// Fragment parsing and serialization (`innerHTML`/`outerHTML`) are host services
+/// like the selector queries (`querySelector`, `querySelectorAll`,
+/// `getElementsBy*`, `matches`, `closest`): the VM owns receiver checks, argument
+/// conversion, and error names, and the host owns parsing, matching, and
+/// serialization. Layout stays outside this lane. The VM
 /// owns `Event`/`CustomEvent`, the listener registry, and dispatch; the host
 /// reports tree facts only, and `parent` is the single method dispatch needs
 /// beyond the node accessors. The boundary is the method list below.
@@ -315,6 +316,97 @@ pub trait DomHost {
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError>;
     /// `Element.getAttribute(name)`; `None` means no such attribute.
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError>;
+
+    /// `Element.removeAttribute(name)`, WHATWG DOM §4.6. A missing attribute is
+    /// a successful no-op, but an invalid name is still
+    /// [`DomHostError::InvalidCharacter`].
+    fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError>;
+
+    /// `Element.getAttributeNames()`: the element's qualified attribute names
+    /// in insertion order, WHATWG DOM §4.6. A foreign attribute keeps its prefix
+    /// (`xlink:href`), because that is also what `getAttribute` accepts.
+    fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError>;
+
+    /// `Element.className` getter, WHATWG DOM §4.6: the `class` attribute, or the
+    /// empty string when it is absent.
+    fn class_name(&mut self, handle: u64) -> Result<String, DomHostError> {
+        Ok(self.get_attribute(handle, "class")?.unwrap_or_default())
+    }
+
+    /// `Element.className` setter, WHATWG DOM §4.6: sets the `class` attribute.
+    fn set_class_name(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
+        self.set_attribute(handle, "class", value)
+    }
+
+    /// `Element.tagName`, WHATWG DOM §4.6: the qualified name, ASCII-uppercased
+    /// for HTML elements. Identical to [`DomHost::node_name`] for an element.
+    fn tag_name(&mut self, handle: u64) -> Result<String, DomHostError> {
+        if self.node_type(handle)? != 1 {
+            return Err(DomHostError::TypeMismatch(
+                "node is not an element".to_owned(),
+            ));
+        }
+        self.node_name(handle)
+    }
+
+    /// `Element.localName`, WHATWG DOM §4.6: the name as stored, which is
+    /// ASCII-lowercase for HTML elements and verbatim otherwise. The VM answers
+    /// `null` for a non-element receiver (DOM §4.4, `Node.localName`).
+    fn local_name(&mut self, handle: u64) -> Result<String, DomHostError>;
+
+    /// `Element.namespaceURI`, WHATWG DOM §4.6: `None` means the null namespace.
+    ///
+    /// Elements parsed by this engine's HTML tree builder always have a
+    /// namespace; the nullable shape is the interface's, not an expectation. The
+    /// VM answers `null` for a non-element receiver.
+    fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError>;
+
+    /// `Element.prefix` / `Node.prefix`, WHATWG DOM §4.4 and §4.6. Every node in
+    /// this tree is created without a prefix, so the default answers `None`.
+    fn prefix(&mut self, _handle: u64) -> Result<Option<String>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `Node.ownerDocument`, WHATWG DOM §4.4: the node's document. Every node
+    /// this host creates belongs to its single document, so the default is that
+    /// handle. The VM answers `null` for a document receiver before calling.
+    fn owner_document(&mut self, _handle: u64) -> Result<u64, DomHostError> {
+        Ok(self.handle_of_document())
+    }
+
+    /// `Element.innerHTML` getter, WHATWG DOM §4.6, as serialized by WHATWG HTML
+    /// §13.3. A `<template>` receiver serializes its template contents.
+    fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError>;
+
+    /// `Element.innerHTML` setter, WHATWG DOM §4.6: parse `html` in the
+    /// element's context and replace all its children.
+    fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError>;
+
+    /// `Element.outerHTML` getter, WHATWG DOM §4.6 and WHATWG HTML §13.3.
+    fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError>;
+
+    /// `Node.nodeValue` getter, WHATWG DOM §4.4: character data for `Text` and
+    /// `Comment`, `None` (`null` in JavaScript) for every other node kind.
+    ///
+    /// `Text` and `Comment` data is exactly [`DomHost::text_content`] for those
+    /// nodes, so the default is the whole getter.
+    fn node_value(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
+        match self.node_type(handle)? {
+            3 | 8 => Ok(Some(self.text_content(handle)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// `Node.nodeValue` setter, WHATWG DOM §4.4. A `Text` or `Comment` node
+    /// replaces its data; every other receiver is a no-op (the VM substitutes
+    /// the empty string for a `null` value before this method runs).
+    fn set_node_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
+        if matches!(self.node_type(handle)?, 3 | 8) {
+            self.set_text_content(handle, value)?;
+        }
+        Ok(())
+    }
+
     /// `Node.textContent` getter, WHATWG DOM §4.4.
     ///
     /// The host returns the element's descendant text, a text node's data, or
@@ -6287,6 +6379,143 @@ mod dom_tests {
             }
             text
         }
+
+        /// The HTML namespace URI, which is the only namespace this test host
+        /// models. Real SVG/MathML trees live in `ae-dom`.
+        const TEST_HTML_NAMESPACE: &'static str = "http://www.w3.org/1999/xhtml";
+
+        fn require_element(&self, handle: u64) -> Result<usize, DomHostError> {
+            let index = self.any(handle)?;
+            if self.nodes[index].kind != 1 {
+                return Err(DomHostError::TypeMismatch(
+                    "node is not an element".to_owned(),
+                ));
+            }
+            Ok(index)
+        }
+
+        /// The DOM "valid attribute local name" test, approximated: no empty
+        /// name, no ASCII whitespace, and none of `"'><=/`.
+        fn check_attribute_name(name: &str) -> Result<(), DomHostError> {
+            let invalid = name.is_empty()
+                || name.chars().any(|ch| {
+                    ch.is_ascii_whitespace() || ch.is_control() || "\"'><=/".contains(ch)
+                });
+            if invalid {
+                return Err(DomHostError::InvalidCharacter(
+                    "the name is not a valid attribute name".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        /// Serializes nodes as HTML. Test-only: it is not a conforming
+        /// serializer, just enough for the VM boundary tests. `ae-dom` owns the
+        /// real `WHATWG HTML §13.3` implementation.
+        fn serialize_nodes(&self, nodes: &[u64], out: &mut String) {
+            for node in nodes {
+                let Some(index) = self.node_index(*node) else {
+                    continue;
+                };
+                let entry = &self.nodes[index];
+                match entry.kind {
+                    1 => {
+                        out.push('<');
+                        out.push_str(&entry.name);
+                        for (name, value) in &entry.attrs {
+                            out.push(' ');
+                            out.push_str(name);
+                            out.push_str("=\"");
+                            Self::escape_into(value, '"', out);
+                            out.push('"');
+                        }
+                        out.push('>');
+                        self.serialize_nodes(&entry.children, out);
+                        out.push_str("</");
+                        out.push_str(&entry.name);
+                        out.push('>');
+                    }
+                    3 => Self::escape_into(&entry.text, '\0', out),
+                    8 => {
+                        out.push_str("<!--");
+                        out.push_str(&entry.text);
+                        out.push_str("-->");
+                    }
+                    _ => self.serialize_nodes(&entry.children, out),
+                }
+            }
+        }
+
+        fn escape_into(text: &str, quote: char, out: &mut String) {
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' if quote == '"' => out.push_str("&quot;"),
+                    '\'' if quote == '\'' => out.push_str("&#39;"),
+                    _ => out.push(ch),
+                }
+            }
+        }
+
+        /// Parses `<tag attr="value">`, `</tag>`, and text. Test-only fragment
+        /// parsing: not conforming, not tolerant, no foreign content.
+        fn parse_fragment(&mut self, html: &str) -> Result<Vec<u64>, DomHostError> {
+            let mut roots = Vec::new();
+            let mut stack: Vec<u64> = Vec::new();
+            let mut rest = html;
+            while let Some(open) = rest.find('<') {
+                if open > 0 {
+                    let node = self.create_text(&rest[..open])?;
+                    self.attach(&mut roots, &stack, node);
+                }
+                rest = &rest[open..];
+                let Some(close) = rest.find('>') else {
+                    break;
+                };
+                let token = rest[1..close].to_owned();
+                rest = &rest[close + 1..];
+                if let Some(name) = token.strip_prefix('/') {
+                    let name = name.trim();
+                    if let Some(position) = stack
+                        .iter()
+                        .rposition(|node| self.nodes[*node as usize].name == name)
+                    {
+                        stack.truncate(position);
+                    }
+                } else {
+                    let mut parts = token.split_whitespace();
+                    let Some(name) = parts.next() else {
+                        continue;
+                    };
+                    let element = self.element(name);
+                    let entry = self.require_element(element)?;
+                    for attribute in parts {
+                        if let Some((key, value)) = attribute.split_once('=') {
+                            let value = value.trim_matches('"').trim_matches('\'');
+                            self.nodes[entry]
+                                .attrs
+                                .push((key.to_owned(), value.to_owned()));
+                        }
+                    }
+                    self.attach(&mut roots, &stack, element);
+                    stack.push(element);
+                }
+            }
+            if !rest.is_empty() {
+                let node = self.create_text(rest)?;
+                self.attach(&mut roots, &stack, node);
+            }
+            Ok(roots)
+        }
+
+        fn attach(&mut self, roots: &mut Vec<u64>, stack: &[u64], node: u64) {
+            match stack.last() {
+                Some(parent) => self.link(*parent, node),
+                None => roots.push(node),
+            }
+        }
     }
 
     /// One compound of the test-only selector subset: tag, `.class`, `#id`,
@@ -6767,6 +6996,7 @@ mod dom_tests {
                     "node is not an element".to_owned(),
                 ));
             }
+            Self::check_attribute_name(name)?;
             let attrs = &mut self.nodes[index].attrs;
             if let Some(attr) = attrs.iter_mut().find(|attr| attr.0 == name) {
                 attr.1 = value.to_owned();
@@ -6787,6 +7017,7 @@ mod dom_tests {
                     "node is not an element".to_owned(),
                 ));
             }
+            Self::check_attribute_name(name)?;
             Ok(self.nodes[index]
                 .attrs
                 .iter()
@@ -6968,6 +7199,62 @@ mod dom_tests {
             let position = siblings.iter().position(|node| *node == handle);
             Ok(position.and_then(|position| siblings.get(position + 1).copied()))
         }
+
+        fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
+            let index = self.require_element(handle)?;
+            Self::check_attribute_name(name)?;
+            self.nodes[index].attrs.retain(|(attr, _)| attr != name);
+            Ok(())
+        }
+
+        fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError> {
+            let index = self.require_element(handle)?;
+            Ok(self.nodes[index]
+                .attrs
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect())
+        }
+
+        fn local_name(&mut self, handle: u64) -> Result<String, DomHostError> {
+            let index = self.require_element(handle)?;
+            Ok(self.nodes[index].name.clone())
+        }
+
+        fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
+            self.require_element(handle)?;
+            Ok(Some(Self::TEST_HTML_NAMESPACE.to_owned()))
+        }
+
+        fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError> {
+            let index = self.require_element(handle)?;
+            let children = self.nodes[index].children.clone();
+            let mut out = String::new();
+            self.serialize_nodes(&children, &mut out);
+            Ok(out)
+        }
+
+        fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
+            let index = self.require_element(handle)?;
+            let parsed = self.parse_fragment(html)?;
+            let old = std::mem::take(&mut self.nodes[index].children);
+            for child in &old {
+                if let Some(child_index) = self.node_index(*child) {
+                    self.nodes[child_index].parent = None;
+                }
+            }
+            for node in parsed {
+                self.link(handle, node);
+            }
+            Ok(())
+        }
+
+        fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
+            self.require_element(handle)?;
+            let mut out = String::new();
+            self.serialize_nodes(&[handle], &mut out);
+            Ok(out)
+        }
     }
 
     fn assert_eval(realm: &mut Realm, source: &str, expected: &str) -> Result<(), VmError> {
@@ -7075,6 +7362,234 @@ mod dom_tests {
             "document.createElement('p') !== document.createElement('p')",
             "true",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_element_reflection_property_shape() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var elementProto = Object.getPrototypeOf(document.createElement('div'));
+             var nodeProto = Object.getPrototypeOf(elementProto);
+             var text = document.createTextNode('x');
+             var innerHtml = Object.getOwnPropertyDescriptor(elementProto, 'innerHTML');
+             var outerHtml = Object.getOwnPropertyDescriptor(elementProto, 'outerHTML');
+             var attributes = Object.getOwnPropertyDescriptor(elementProto, 'attributes');
+             function throwsType(fn) {
+               try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+             }",
+        )?;
+
+        for source in [
+            // WHATWG DOM §4.6: `innerHTML` is a get/set accessor, non-enumerable
+            // and configurable on the prototype like every other Web IDL member.
+            "typeof innerHtml.get === 'function'",
+            "typeof innerHtml.set === 'function'",
+            "innerHtml.enumerable === false",
+            "innerHtml.configurable === true",
+            "innerHtml.get.length === 0",
+            "innerHtml.set.length === 1",
+            // The setter is not installed in this lane; a readonly attribute.
+            "typeof outerHtml.get === 'function'",
+            "outerHtml.set === undefined",
+            // WHATWG DOM §4.4: `nodeValue` is a Node member with both halves.
+            "typeof Object.getOwnPropertyDescriptor(nodeProto, 'nodeValue').get === 'function'",
+            "typeof Object.getOwnPropertyDescriptor(nodeProto, 'nodeValue').set === 'function'",
+            // WHATWG DOM §4.4: localName/namespaceURI/prefix/ownerDocument are
+            // Node members, so an element inherits them from Node.prototype.
+            "elementProto.hasOwnProperty('localName') === false",
+            "nodeProto.hasOwnProperty('localName') === true",
+            "nodeProto.hasOwnProperty('namespaceURI') === true",
+            "nodeProto.hasOwnProperty('prefix') === true",
+            "nodeProto.hasOwnProperty('ownerDocument') === true",
+            // Element-only members brand-check the receiver.
+            "throwsType(function () { innerHtml.get.call(text); })",
+            "throwsType(function () { innerHtml.set.call(text, '<i>'); })",
+            "throwsType(function () { innerHtml.get.call(document); })",
+            "throwsType(function () { innerHtml.set.call({}, '<i>'); })",
+            "throwsType(function () { attributes.get.call(text); })",
+            "throwsType(function () { attributes.get.call(7); })",
+            // A document has no innerHTML at all: not on its chain, so undefined.
+            "'innerHTML' in document === false",
+            "document.innerHTML === undefined",
+            "'outerHTML' in document === false",
+            // Non-element nodes answer null rather than throwing (§4.4).
+            "text.localName === null",
+            "text.namespaceURI === null",
+            "text.prefix === null",
+            "text.ownerDocument === document",
+            "document.ownerDocument === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_inner_html_round_trip_and_node_identity() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var div = document.createElement('div');
+             document.body.appendChild(div);
+             div.innerHTML = '<b class=\"hot\">hi</b>';
+             var bold = div.firstChild;",
+        )?;
+
+        for source in [
+            "div.innerHTML === '<b class=\"hot\">hi</b>'",
+            "div.childNodes.length === 1",
+            "bold.parentNode === div",
+            "bold.tagName === 'B'",
+            "bold.nodeName === 'B'",
+            "bold.localName === 'b'",
+            "bold.namespaceURI === 'http://www.w3.org/1999/xhtml'",
+            "bold.prefix === null",
+            "bold.outerHTML === '<b class=\"hot\">hi</b>'",
+            "bold.ownerDocument === document",
+            "bold.ownerDocument === bold.ownerDocument",
+            "div.ownerDocument === document.documentElement.ownerDocument",
+            "typeof div.outerHTML === 'string'",
+            "'tagName' in div",
+            // The setter parses into the receiver's current context: replacing
+            // children leaves the receiver itself untouched.
+            "(div.innerHTML = 'plain', div.innerHTML === 'plain' && div.childNodes.length === 1)",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `document.title` reflects a title element and creates head/title on
+        // first write (WHATWG HTML, `Document.title`).
+        assert_eval(&mut realm, "document.title === ''", "true")?;
+        eval(&mut realm, "document.title = 'Reflected'")?;
+        for source in [
+            "document.title === 'Reflected'",
+            "document.documentElement.querySelector('title') !== null",
+            "document.documentElement.querySelector('title').textContent === 'Reflected'",
+            "document.documentElement.lastElementChild.localName === 'head'",
+            // A second write updates the same title instead of adding another.
+            "(document.title = 'Again', \
+              document.documentElement.querySelectorAll('title').length === 1)",
+            "document.title === 'Again'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_attributes_snapshot_and_attribute_methods() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var el = document.createElement('p');
+             el.setAttribute('id', 'x');
+             el.setAttribute('data-k', 'v');
+             el.className = 'one two';
+             var snapshot = el.attributes;",
+        )?;
+
+        for source in [
+            "Array.isArray(snapshot)",
+            "snapshot.length === 3",
+            "snapshot[0].name === 'id' && snapshot[0].value === 'x'",
+            "snapshot[1].name === 'data-k' && snapshot[1].value === 'v'",
+            "snapshot[2].name === 'class' && snapshot[2].value === 'one two'",
+            "el.className === 'one two'",
+            "el.getAttribute('class') === 'one two'",
+            "document.createElement('p').className === ''",
+            "el.hasAttribute('id') === true",
+            "el.hasAttribute('nope') === false",
+            "el.getAttributeNames().join(',') === 'id,data-k,class'",
+            // A snapshot is not live: later mutation does not appear in it.
+            "(el.setAttribute('extra', ''), snapshot.length === 3 && el.attributes.length === 4)",
+            "el.removeAttribute('data-k') === undefined",
+            "el.hasAttribute('data-k') === false",
+            "el.getAttributeNames().join(',') === 'id,class,extra'",
+            // Missing attributes are a no-op, not an error.
+            "el.removeAttribute('missing') === undefined",
+            // toggleAttribute (WHATWG DOM §4.6), absent force.
+            "el.toggleAttribute('hidden') === true",
+            "el.getAttribute('hidden') === ''",
+            "el.toggleAttribute('hidden') === false",
+            "el.hasAttribute('hidden') === false",
+            // Explicit force is idempotent and returns the current presence.
+            "el.toggleAttribute('hidden', true) === true",
+            "el.toggleAttribute('hidden', true) === true",
+            "el.toggleAttribute('hidden', false) === false",
+            "el.hasAttribute('hidden') === false",
+            "el.toggleAttribute('hidden', false) === false",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // An invalid attribute name is the DOM's InvalidCharacterError even when
+        // toggleAttribute would not have changed anything.
+        assert_eval(
+            &mut realm,
+            "(() => { try { el.toggleAttribute('bad name', false); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "InvalidCharacterError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_node_value_rules_match_the_interface() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        eval(
+            &mut realm,
+            "var text = document.createTextNode('data');
+             var comment = document.createComment('note');
+             var element = document.createElement('div');
+             var fragment = document.createDocumentFragment();
+             var doctype = document.createDocumentType('html', '', '');
+             var div = document.createElement('div');
+             div.textContent = 'kept';
+             document.body.appendChild(div);",
+        )?;
+
+        for source in [
+            "text.nodeValue === 'data'",
+            "comment.nodeValue === 'note'",
+            "element.nodeValue === null",
+            "document.nodeValue === null",
+            "fragment.nodeValue === null",
+            "doctype.nodeValue === null",
+            // Setter: character data is replaced through the host.
+            "(text.nodeValue = 'next', text.nodeValue === 'next' && text.data === 'next')",
+            "(comment.nodeValue = 'other', comment.nodeValue === 'other')",
+            // A null value acts as the empty string, not the text 'null'.
+            "(text.nodeValue = null, text.nodeValue === '')",
+            "(text.nodeValue = 42, text.nodeValue === '42')",
+            // Setting on an element, document, fragment, or doctype is a no-op.
+            "(element.nodeValue = 'ignored', element.nodeValue === null)",
+            "(document.nodeValue = 'ignored', document.nodeValue === null)",
+            "(fragment.nodeValue = 'ignored', fragment.nodeValue === null)",
+            "(doctype.nodeValue = 'ignored', doctype.nodeValue === null)",
+            // The element's own children and text are untouched.
+            "div.nodeValue === null && div.textContent === 'kept'",
+            "(div.nodeValue = 'dropped', div.textContent === 'kept')",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
         Ok(())
     }
 

@@ -266,7 +266,18 @@ impl<'gc> Interp<'gc> {
         {
             return self.function_caller_get(obj);
         }
-        self.walk_get(Some(cell), &key, receiver)
+        let resolved = self.walk_get(Some(cell), &key, receiver)?;
+        // WHATWG HTML §4.10.4: `HTMLFormElement`'s named getter is
+        // `[LegacyOverrideBuiltIns]`. A name that no property (own or
+        // inherited) defines falls through to the form's controls.
+        if self.kind(cell)? == crate::cell::KIND_DOM_NODE
+            && let PKey::Str(name) = &key
+            && self.is_undefined(resolved)
+            && let Some(value) = self.form_named_get(cell, name)?
+        {
+            return Ok(value);
+        }
+        Ok(resolved)
     }
 
     pub(crate) fn get_str(&mut self, obj: Val<'gc>, name: &str) -> Result<Val<'gc>, Fail<'gc>> {

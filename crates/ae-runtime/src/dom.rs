@@ -138,6 +138,44 @@ fn dom_host_error(error: DomError) -> DomHostError {
     }
 }
 
+/// The HTML namespace, WHATWG Infra §6.
+const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+
+/// HTML's listed form-associated element local names, WHATWG HTML §4.10.18.1.
+const LISTED_FORM_ASSOCIATED: [&str; 7] = [
+    "input", "textarea", "button", "select", "fieldset", "object", "output",
+];
+
+/// Collects `root`'s descendants in tree order, excluding `root` itself.
+fn collect_preorder(
+    document: &Document,
+    root: NodeSlot,
+    found: &mut Vec<NodeSlot>,
+) -> Result<(), DomError> {
+    let mut child = document.first_child(root)?;
+    while let Some(node) = child {
+        found.push(node);
+        collect_preorder(document, node, found)?;
+        child = document.next_sibling(node)?;
+    }
+    Ok(())
+}
+
+/// Whether `node` is an HTML element named `name`, WHATWG HTML §4.4.
+fn is_html_element(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomError> {
+    Ok(document.node_type(node)? == 1
+        && document.element_local_name(node)? == name
+        && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE_URI))
+}
+
+/// Whether `node` is a listed form-associated element (HTML §4.10.18.1).
+fn is_listed_form_associated(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
+    if document.node_type(node)? != 1 {
+        return Ok(false);
+    }
+    Ok(LISTED_FORM_ASSOCIATED.contains(&document.element_local_name(node)?))
+}
+
 /// First element child of `parent`, skipping doctypes and comments.
 fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
     let mut child = document.first_child(parent)?;
@@ -508,6 +546,137 @@ impl DomHost for RuntimeDomHost {
         })
     }
 
+    fn forms(&mut self) -> Result<Vec<u64>, DomHostError> {
+        self.read(|document| {
+            let mut nodes = Vec::new();
+            collect_preorder(document, document.root(), &mut nodes)?;
+            let mut forms = Vec::new();
+            for node in nodes {
+                if is_html_element(document, node, "form")? {
+                    forms.push(node);
+                }
+            }
+            Ok(forms)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
+    }
+
+    fn form_controls(&mut self, form: u64) -> Result<Vec<u64>, DomHostError> {
+        self.with(|document| {
+            let form = unpack(form);
+            // A detached form still owns its descendants, so scan the tree root
+            // that contains the form rather than the document.
+            let mut root = form;
+            while let Some(parent) = document.parent(root)? {
+                root = parent;
+            }
+            let mut nodes = Vec::new();
+            collect_preorder(document, root, &mut nodes)?;
+            let mut controls = Vec::new();
+            for node in nodes {
+                if !is_listed_form_associated(document, node)? {
+                    continue;
+                }
+                if document.form_owner(node)? == Some(form) {
+                    controls.push(node);
+                }
+            }
+            Ok(controls)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
+    }
+
+    fn form_owner(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        self.with(|document| document.form_owner(unpack(handle)))
+            .map(|found| found.map(pack))
+    }
+
+    fn control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.with(|document| document.control_value(unpack(handle)))
+    }
+
+    fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
+        self.with(|document| document.set_control_value(unpack(handle), value))
+    }
+
+    fn control_checked(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        // `checked` exists only on checkable inputs; a text input reports false
+        // rather than a host type error (WHATWG HTML §4.10.5.1.1).
+        self.with(|document| match document.is_checked(unpack(handle)) {
+            Ok(checked) => Ok(checked),
+            Err(DomError::TypeMismatch) => Ok(false),
+            Err(error) => Err(error),
+        })
+    }
+
+    fn set_control_checked(&mut self, handle: u64, checked: bool) -> Result<(), DomHostError> {
+        self.with(
+            |document| match document.set_checked(unpack(handle), checked) {
+                Ok(()) | Err(DomError::TypeMismatch) => Ok(()),
+                Err(error) => Err(error),
+            },
+        )
+    }
+
+    fn control_disabled(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        self.read(|document| {
+            document
+                .attribute(unpack(handle), "disabled")
+                .map(|v| v.is_some())
+        })
+    }
+
+    fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
+        self.with(|document| {
+            let node = unpack(handle);
+            if disabled {
+                document.set_attribute(node, "disabled", "")?;
+            } else {
+                document.remove_attribute(node, "disabled")?;
+            }
+            // Keep the host's stored disabled flag in step with the attribute
+            // so the entry list and reset behavior see the same state.
+            let local_name = document.element_local_name(node)?.to_owned();
+            if matches!(
+                local_name.as_str(),
+                "input" | "textarea" | "button" | "select"
+            ) {
+                document.set_disabled(node, disabled)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn submit_form(
+        &mut self,
+        form: u64,
+        submitter: Option<u64>,
+    ) -> Result<Vec<(String, String)>, DomHostError> {
+        self.with(|document| document.submit_form(unpack(form), submitter.map(unpack)))
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.value))
+                    .collect()
+            })
+    }
+
+    fn reset_form(&mut self, form: u64) -> Result<(), DomHostError> {
+        self.with(|document| document.reset_form(unpack(form)))
+    }
+
+    fn check_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
+        self.with(|document| document.check_validity(unpack(node)))
+    }
+
+    fn report_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
+        self.with(|document| {
+            document
+                .report_validity(unpack(node))
+                .map(|report| report.valid)
+        })
+    }
+
     fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
         self.read(|document| document.first_child(unpack(handle)))
             .map(|found| found.map(pack))
@@ -525,4 +694,477 @@ impl DomHost for RuntimeDomHost {
 /// borrow.
 pub(crate) fn borrow(document: &DocumentRef) -> Ref<'_, Document> {
     document.borrow()
+}
+
+#[cfg(test)]
+mod forms_tests {
+    use crate::WindowProxy;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn window() -> TestResult<WindowProxy> {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        Ok(window)
+    }
+
+    fn check(window: &mut WindowProxy, source: &str) -> TestResult<String> {
+        let outcome = window.eval(source)?;
+        Ok(outcome.value)
+    }
+
+    #[test]
+    fn html_form_interfaces_are_installed() -> TestResult {
+        let mut window = window()?;
+        for (tag, interface) in [
+            ("form", "HTMLFormElement"),
+            ("input", "HTMLInputElement"),
+            ("textarea", "HTMLTextAreaElement"),
+            ("select", "HTMLSelectElement"),
+            ("option", "HTMLOptionElement"),
+            ("button", "HTMLButtonElement"),
+            ("fieldset", "HTMLFieldSetElement"),
+        ] {
+            let source = format!(
+                "Object.getPrototypeOf(document.createElement('{tag}')) === {interface}.prototype"
+            );
+            assert_eq!(check(&mut window, &source)?, "true", "{tag}");
+            let ctor = format!(
+                "Object.getPrototypeOf(document.createElement('{tag}')).constructor === {interface}"
+            );
+            assert_eq!(check(&mut window, &ctor)?, "true", "{tag}");
+        }
+        assert_eq!(
+            check(
+                &mut window,
+                "Object.getPrototypeOf(HTMLFormElement.prototype) === HTMLElement.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            check(
+                &mut window,
+                "Object.getPrototypeOf(HTMLFormControlsCollection.prototype) === \
+                 HTMLCollection.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(check(&mut window, "typeof FormData")?, "function");
+        assert_eq!(
+            check(&mut window, "document.forms instanceof HTMLCollection")?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn document_forms_and_named_control_access() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             form.id = 'f';
+             var user = document.createElement('input');
+             user.name = 'user';
+             var pick = document.createElement('select');
+             pick.name = 'pick';
+             form.appendChild(user);
+             form.appendChild(pick);
+             document.body.appendChild(form);
+             var beforeRead = form.user;",
+        )?;
+        // The named getter is live: the control was appended after the form
+        // wrapper was created.
+        assert_eq!(
+            check(&mut window, "beforeRead === user")?,
+            "true",
+            "form named getter reads the current control set"
+        );
+        for source in [
+            "document.forms.length === 1",
+            "document.forms.item(0) === form",
+            "document.forms[0] === form",
+            "form.elements.length === 2",
+            "form.elements[0] === user",
+            "form.elements[1] === pick",
+            "form[elementsKey = 'pick'] === pick",
+            "form.elements['user'] === user",
+            "form.elements.namedItem('pick') === pick",
+            "form.length === 2",
+            "user.form === form",
+            "pick.form === form",
+        ] {
+            assert_eq!(
+                check(&mut window, source).unwrap_or_default(),
+                "true",
+                "{source}"
+            );
+        }
+        check(&mut window, "user.id = 'u2';")?;
+        assert_eq!(
+            check(&mut window, "form.elements.namedItem('u2') === user")?,
+            "true"
+        );
+        assert_eq!(
+            check(
+                &mut window,
+                "var other = document.createElement('form');
+                 other.id = 'other';
+                 var extra = document.createElement('input');
+                 extra.name = 'extra';
+                 other.appendChild(extra);
+                 form.elements.namedItem('extra') === null"
+            )?,
+            "true",
+            "an input owned by another form is not in this form's elements"
+        );
+        // `elements` is a fresh snapshot per read, and `document.forms` reads
+        // the live tree, so both observe a later insertion and removal.
+        check(
+            &mut window,
+            "var later = document.createElement('input');
+             later.name = 'later';
+             form.appendChild(later);",
+        )?;
+        for source in [
+            "form.elements.length === 3",
+            "form.elements.namedItem('later') === later",
+            "form.later === later",
+            "document.forms.length === 1",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(&mut window, "form.remove();")?;
+        for source in ["document.forms.length === 0", "form.elements.length === 3"] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_state_is_live_and_distinct_from_attributes() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'q';
+             input.setAttribute('value', 'default');
+             var box = document.createElement('input');
+             box.type = 'checkbox';
+             box.name = 'agree';
+             box.setAttribute('checked', '');
+             var notes = document.createElement('textarea');
+             notes.name = 'notes';
+             notes.textContent = 'hello';
+             var select = document.createElement('select');
+             select.name = 'size';
+             var small = document.createElement('option');
+             small.value = 's';
+             small.textContent = 'Small';
+             var large = document.createElement('option');
+             large.value = 'l';
+             large.textContent = 'Large';
+             select.appendChild(small);
+             select.appendChild(large);
+             form.appendChild(input);
+             form.appendChild(box);
+             form.appendChild(notes);
+             form.appendChild(select);
+             document.body.appendChild(form);",
+        )?;
+        for source in [
+            "input.value === 'default'",
+            "box.checked === true",
+            "box.type === 'checkbox'",
+            "notes.value === 'hello'",
+            "notes.type === 'textarea'",
+            "select.type === 'select-one'",
+            "select.options.length === 2",
+            "select.length === 2",
+            "small.index === 0 && large.index === 1",
+            "small.value === 's' && small.text === 'Small'",
+            "small.selected === true && large.selected === false",
+            "select.selectedIndex === 0",
+            "select.value === 's'",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(
+            &mut window,
+            "input.value = 'typed';
+             box.checked = false;
+             select.selectedIndex = 1;",
+        )?;
+        for source in [
+            "input.value === 'typed'",
+            "input.getAttribute('value') === 'default'",
+            "box.checked === false",
+            "box.getAttribute('checked') !== null",
+            "select.selectedIndex === 1",
+            "select.value === 'l'",
+            "large.selected === true",
+            "small.selected === false",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(
+            &mut window,
+            "small.selected = true;
+             select.selectedIndex = -1;",
+        )?;
+        for source in [
+            "select.selectedIndex === -1",
+            "select.value === ''",
+            "small.selected === false && large.selected === false",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn form_data_reflects_the_entry_list() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             function control(tag, name, value) {
+               var control = document.createElement(tag);
+               if (name !== null) { control.name = name; }
+               if (value !== null) { control.setAttribute('value', value); }
+               form.appendChild(control);
+               return control;
+             }
+             control('input', 'a', '1');
+             control('input', 'b', null).setAttribute('type', 'checkbox');
+             var agree = control('input', 'b2', null);
+             agree.setAttribute('type', 'checkbox');
+             agree.setAttribute('checked', '');
+             control('input', 'c', null).setAttribute('type', 'checkbox');
+             control('input', 'd', 'off').setAttribute('disabled', '');
+             var select = control('select', 'e', null);
+             var first = document.createElement('option');
+             first.value = 'x';
+             var second = document.createElement('option');
+             second.value = 'y';
+             select.appendChild(first);
+             select.appendChild(second);
+             select.selectedIndex = 1;
+             var notes = control('textarea', 't', null);
+             notes.textContent = 'hello';
+             control('button', 'btn', 'go');
+             document.body.appendChild(form);
+             var data = new FormData(form);",
+        )?;
+        for source in [
+            "data.get('a') === '1'",
+            "data.get('b2') === 'on'",
+            "data.has('c') === false",
+            "data.has('d') === false",
+            "data.get('e') === 'y'",
+            "data.get('t') === 'hello'",
+            "data.has('btn') === false",
+            "JSON.stringify([...data.keys()]) === JSON.stringify(['a', 'b2', 'e', 't'])",
+            "JSON.stringify([...data.values()]) === JSON.stringify(['1', 'on', 'y', 'hello'])",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        assert!(check(&mut window, "new FormData(document.createElement('div'))").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn form_data_methods_follow_from_the_entry_state() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var data = new FormData();
+             data.append('k', '1');
+             data.append('k', '2');
+             data.append('other', 'x');
+             var seen = [];
+             data.forEach(function (value, name) { seen.push(name + '=' + value); });",
+        )?;
+        for source in [
+            "data.getAll('k').join(',') === '1,2'",
+            "data.get('missing') === null",
+            "data.has('other') === true",
+            "seen.join('|') === 'k=1|k=2|other=x'",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(&mut window, "data.set('k', '3');")?;
+        assert_eq!(
+            check(
+                &mut window,
+                "JSON.stringify([...data.entries()]) === JSON.stringify([['k', '3'], ['other', 'x']])"
+            )?,
+            "true"
+        );
+        check(&mut window, "data.delete('k');")?;
+        assert_eq!(
+            check(
+                &mut window,
+                "data.has('k') === false && data.get('other') === 'x'"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            check(
+                &mut window,
+                "typeof data[Symbol.iterator] === 'function' && \
+                 [...new FormData()].length === 0"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_can_be_canceled() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'q';
+             input.setAttribute('value', 'default');
+             var box = document.createElement('input');
+             box.type = 'checkbox';
+             box.setAttribute('checked', '');
+             var select = document.createElement('select');
+             var first = document.createElement('option');
+             first.value = 'a';
+             var second = document.createElement('option');
+             second.value = 'b';
+             select.appendChild(first);
+             select.appendChild(second);
+             form.appendChild(input);
+             form.appendChild(box);
+             form.appendChild(select);
+             document.body.appendChild(form);
+             input.value = 'changed';
+             box.checked = false;
+             select.selectedIndex = 1;
+             var resets = 0;
+             form.addEventListener('reset', function () { resets += 1; });
+             form.reset();",
+        )?;
+        for source in [
+            "resets === 1",
+            "input.value === 'default'",
+            "box.checked === true",
+            "select.selectedIndex === 0",
+            "select.value === 'a'",
+            "form.getAttribute('novalidate') === null",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(
+            &mut window,
+            "input.value = 'kept';
+             form.addEventListener('reset', function (event) { event.preventDefault(); });
+             form.reset();",
+        )?;
+        for source in ["resets === 2", "input.value === 'kept'"] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_validation_is_reported_for_the_form() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'required-field';
+             input.setAttribute('required', '');
+             form.appendChild(input);
+             document.body.appendChild(form);
+             var emptyValid = form.checkValidity();
+             var emptyReported = form.reportValidity();
+             input.value = 'filled';
+             var filledValid = form.checkValidity();",
+        )?;
+        for source in [
+            "emptyValid === false",
+            "emptyReported === false",
+            "filledValid === true",
+            "form.reportValidity() === true",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn form_data_includes_every_selected_multiple_option() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var select = document.createElement('select');
+             select.name = 'tags';
+             select.setAttribute('multiple', '');
+             ['a', 'b', 'c'].forEach(function (value, index) {
+               var option = document.createElement('option');
+               option.value = value;
+               if (index !== 1) { option.setAttribute('selected', ''); }
+               select.appendChild(option);
+             });
+             form.appendChild(select);
+             document.body.appendChild(form);
+             var data = new FormData(form);",
+        )?;
+        for source in [
+            "select.type === 'select-multiple'",
+            "data.getAll('tags').join(',') === 'a,c'",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn request_submit_dispatches_a_cancelable_submit_event() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'a';
+             input.value = '1';
+             form.appendChild(input);
+             document.body.appendChild(form);
+             var fired = 0;
+             var wasCancelable = false;
+             var prevented = false;
+             form.addEventListener('submit', function (event) {
+               fired += 1;
+               wasCancelable = event.cancelable;
+               event.preventDefault();
+               prevented = event.defaultPrevented;
+             });
+             form.requestSubmit();
+             var afterRequest = fired;
+             form.submit();
+             var afterSubmit = fired;
+             var badSubmitter = false;
+             try { form.requestSubmit(document.createElement('div')); }
+             catch (error) { badSubmitter = error instanceof TypeError; }",
+        )?;
+        for source in [
+            "afterRequest === 1",
+            "fired === afterRequest",
+            "wasCancelable === true",
+            "prevented === true",
+            "badSubmitter === true",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
 }

@@ -377,6 +377,42 @@ impl Realm {
                 &installed.html_collection_proto,
             )
             .map_err(host_gc)?;
+        for (root, proto) in [
+            (native::DOM_HTML_FORM_PROTO_ROOT, &installed.html_form_proto),
+            (
+                native::DOM_HTML_FORM_CONTROLS_PROTO_ROOT,
+                &installed.html_form_controls_proto,
+            ),
+            (
+                native::DOM_HTML_INPUT_PROTO_ROOT,
+                &installed.html_input_proto,
+            ),
+            (
+                native::DOM_HTML_TEXTAREA_PROTO_ROOT,
+                &installed.html_textarea_proto,
+            ),
+            (
+                native::DOM_HTML_SELECT_PROTO_ROOT,
+                &installed.html_select_proto,
+            ),
+            (
+                native::DOM_HTML_OPTION_PROTO_ROOT,
+                &installed.html_option_proto,
+            ),
+            (
+                native::DOM_HTML_BUTTON_PROTO_ROOT,
+                &installed.html_button_proto,
+            ),
+            (
+                native::DOM_HTML_FIELDSET_PROTO_ROOT,
+                &installed.html_fieldset_proto,
+            ),
+            (native::DOM_FORM_DATA_PROTO_ROOT, &installed.form_data_proto),
+        ] {
+            self.heap
+                .register_named_root(root, proto)
+                .map_err(host_gc)?;
+        }
         self.heap
             .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)
             .map_err(host_gc)?;
@@ -1664,6 +1700,7 @@ mod dom;
 mod dom_event;
 mod exec_eval;
 mod exec_run;
+mod forms_api;
 mod promise;
 mod web_storage;
 

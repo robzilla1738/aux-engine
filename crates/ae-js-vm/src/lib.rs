@@ -487,6 +487,105 @@ pub trait DomHost {
         Ok(self.handle_of_document())
     }
 
+    /// `Document.forms`, WHATWG HTML §4.10.4: every `form` element in tree order.
+    ///
+    /// The default answers no forms, which is right for a host without an HTML
+    /// form model.
+    fn forms(&mut self) -> Result<Vec<u64>, DomHostError> {
+        Ok(Vec::new())
+    }
+
+    /// The listed elements whose form owner is `form`, in tree order.
+    ///
+    /// Spec: WHATWG HTML §4.10.18.3 (`form.elements` and form ownership). The
+    /// default answers none.
+    fn form_controls(&mut self, _form: u64) -> Result<Vec<u64>, DomHostError> {
+        Ok(Vec::new())
+    }
+
+    /// The element's form owner, WHATWG HTML §4.10.18.3; `None` is no owner.
+    fn form_owner(&mut self, _handle: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// A form control's IDL `value`, WHATWG HTML §4.10.18.5.
+    ///
+    /// The default reflects the `value` content attribute, which is the state a
+    /// host without a form model can represent.
+    fn control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        Ok(self.get_attribute(handle, "value")?.unwrap_or_default())
+    }
+
+    /// Sets a form control's IDL `value`. See [`DomHost::control_value`].
+    fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
+        self.set_attribute(handle, "value", value)
+    }
+
+    /// A checkbox or radio's checkedness, WHATWG HTML §4.10.18.5.
+    fn control_checked(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        Ok(self.get_attribute(handle, "checked")?.is_some())
+    }
+
+    /// Sets checkedness without touching the `checked` content attribute.
+    /// See [`DomHost::control_checked`].
+    fn set_control_checked(&mut self, handle: u64, checked: bool) -> Result<(), DomHostError> {
+        if checked {
+            self.set_attribute(handle, "checked", "")
+        } else {
+            self.remove_attribute(handle, "checked")
+        }
+    }
+
+    /// Whether a form control's own `disabled` attribute is set, WHATWG HTML
+    /// §4.10.18.5. Fieldset inheritance stays with the host entry list.
+    fn control_disabled(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        Ok(self.get_attribute(handle, "disabled")?.is_some())
+    }
+
+    /// Sets a control's own disabled state. The default reflects the attribute.
+    fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
+        if disabled {
+            self.set_attribute(handle, "disabled", "")
+        } else {
+            self.remove_attribute(handle, "disabled")
+        }
+    }
+
+    /// Builds a form's entry list for submission or `FormData`.
+    ///
+    /// Spec: WHATWG HTML §4.10.22, "constructing the entry list"; `submitter` is
+    /// the button whose name/value pair is added, or `None`.
+    fn submit_form(
+        &mut self,
+        _form: u64,
+        _submitter: Option<u64>,
+    ) -> Result<Vec<(String, String)>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no form submission model".to_owned(),
+        ))
+    }
+
+    /// Runs HTML's reset algorithm on `form`, WHATWG HTML §4.10.23.
+    fn reset_form(&mut self, _form: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no form reset model".to_owned(),
+        ))
+    }
+
+    /// `form.checkValidity()` / `control.checkValidity()`, WHATWG HTML §4.10.21.3.
+    fn check_validity(&mut self, _node: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no constraint validation".to_owned(),
+        ))
+    }
+
+    /// `form.reportValidity()` / `control.reportValidity()`, WHATWG HTML §4.10.21.3.
+    fn report_validity(&mut self, _node: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no constraint validation".to_owned(),
+        ))
+    }
+
     /// `Element.innerHTML` getter, WHATWG DOM §4.6, as serialized by WHATWG HTML
     /// §13.3. A `<template>` receiver serializes its template contents.
     fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError>;

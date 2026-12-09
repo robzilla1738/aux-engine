@@ -6986,26 +6986,6 @@ fn multicol_splits_a_nested_block() -> Result<(), String> {
 }
 
 #[test]
-fn multicol_span_all_is_unsupported() -> Result<(), String> {
-    let root_style = styles(&[
-        ("display", "block"),
-        ("width", "200px"),
-        ("column-count", "2"),
-        ("column-span", "all"),
-    ]);
-    let child = column_child("10px");
-    expect_unsupported(
-        layout(
-            &element(&root_style, repeated(&child, 1)),
-            &fonts()?,
-            &ConstraintSpace::horizontal(200.0),
-        ),
-        "column-span",
-        "all",
-    )
-}
-
-#[test]
 fn multicol_width_percentage_is_unsupported() -> Result<(), String> {
     let root_style = styles(&[
         ("display", "block"),
@@ -7022,6 +7002,290 @@ fn multicol_width_percentage_is_unsupported() -> Result<(), String> {
         "column-width",
         "50%",
     )
+}
+
+#[test]
+fn multicol_balances_five_blocks_across_three_columns() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "300px"),
+        ("column-count", "3"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 5));
+    let laid = lay_columns(&root, 300.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 80.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 5 {
+        return Err(format!("{} children", kids.len()));
+    }
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("second y", kids[1].rect.y, 40.0)?;
+    near("third x", kids[2].rect.x, 100.0)?;
+    near("third y", kids[2].rect.y, 0.0)?;
+    near("fourth x", kids[3].rect.x, 100.0)?;
+    near("fourth y", kids[3].rect.y, 40.0)?;
+    near("fifth x", kids[4].rect.x, 200.0)?;
+    near("fifth y", kids[4].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_span_all_breaks_the_column_row() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let spanner = styles(&[
+        ("display", "block"),
+        ("height", "30px"),
+        ("column-span", "all"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&spanner, Vec::new())),
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&child, Vec::new())),
+        ],
+    );
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 110.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 5 {
+        return Err(format!("{} children", kids.len()));
+    }
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("first width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 100.0)?;
+    near("second y", kids[1].rect.y, 0.0)?;
+    near("span x", kids[2].rect.x, 0.0)?;
+    near("span y", kids[2].rect.y, 40.0)?;
+    near("span width", kids[2].rect.width, 200.0)?;
+    near("span height", kids[2].rect.height, 30.0)?;
+    near("third x", kids[3].rect.x, 0.0)?;
+    near("third y", kids[3].rect.y, 70.0)?;
+    near("fourth x", kids[4].rect.x, 100.0)?;
+    near("fourth y", kids[4].rect.y, 70.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_span_all_fills_the_content_box() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-left", "10px"),
+        ("padding-right", "10px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let spanner = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("column-span", "all"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&spanner, Vec::new()))],
+    );
+    let laid = lay_columns(&root, 220.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 20.0)?;
+    near("width", laid.fragment_tree.root.rect.width, 220.0)?;
+    let span = &laid.fragment_tree.root.children[0];
+    near("span x", span.rect.x, 10.0)?;
+    near("span width", span.rect.width, 200.0)?;
+    near("span height", span.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_span_outside_multicol_is_a_normal_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("width", "200px")]);
+    let child = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("column-span", "all"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child, Vec::new()))],
+    );
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 20.0)?;
+    let block = &laid.fragment_tree.root.children[0];
+    near("x", block.rect.x, 0.0)?;
+    near("width", block.rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_fragmentainer_resumes_the_columns() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 6));
+    let mut constraint = ConstraintSpace::horizontal(200.0);
+    constraint.fragmentainer_block_size = Some(80.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 80.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 4,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let first_kids = &first.fragment_tree.root.children;
+    if first_kids.len() != 4 {
+        return Err(format!("{} first-fragment children", first_kids.len()));
+    }
+    near("first y", first_kids[0].rect.y, 0.0)?;
+    near("second y", first_kids[1].rect.y, 40.0)?;
+    near("third x", first_kids[2].rect.x, 100.0)?;
+    near("third y", first_kids[2].rect.y, 0.0)?;
+    near("fourth x", first_kids[3].rect.x, 100.0)?;
+    near("fourth y", first_kids[3].rect.y, 40.0)?;
+
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if second.break_token.is_some() {
+        return Err(format!("resume token {:?}", second.break_token));
+    }
+    near("second height", second.fragment_tree.root.rect.height, 40.0)?;
+    let second_kids = &second.fragment_tree.root.children;
+    if second_kids.len() != 2 {
+        return Err(format!("{} second-fragment children", second_kids.len()));
+    }
+    near("fifth x", second_kids[0].rect.x, 0.0)?;
+    near("fifth y", second_kids[0].rect.y, 0.0)?;
+    near("sixth x", second_kids[1].rect.x, 100.0)?;
+    near("sixth y", second_kids[1].rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_span_starts_the_next_fragmentainer() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "0px"),
+    ]);
+    let child = column_child("40px");
+    let spanner = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("column-span", "all"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&spanner, Vec::new())),
+        ],
+    );
+    let mut constraint = ConstraintSpace::horizontal(200.0);
+    constraint.fragmentainer_block_size = Some(40.0);
+    let fonts = fonts()?;
+    let first =
+        layout_with_break(&root, &fonts, &constraint, None).map_err(|err| err.to_string())?;
+    near("first height", first.fragment_tree.root.rect.height, 40.0)?;
+    match first.break_token {
+        Some(BreakToken::Block {
+            child_index: 1,
+            inner: None,
+        }) => {}
+        other => return Err(format!("token {other:?}")),
+    }
+    let first_kids = &first.fragment_tree.root.children;
+    if first_kids.len() != 1 {
+        return Err(format!("{} first-fragment children", first_kids.len()));
+    }
+    near("column x", first_kids[0].rect.x, 0.0)?;
+    near("column width", first_kids[0].rect.width, 100.0)?;
+    near("column height", first_kids[0].rect.height, 40.0)?;
+
+    let second = layout_with_break(&root, &fonts, &constraint, first.break_token.as_ref())
+        .map_err(|err| err.to_string())?;
+    if second.break_token.is_some() {
+        return Err(format!("resume token {:?}", second.break_token));
+    }
+    near("second height", second.fragment_tree.root.rect.height, 20.0)?;
+    let span = &second.fragment_tree.root.children[0];
+    near("span x", span.rect.x, 0.0)?;
+    near("span width", span.rect.width, 200.0)?;
+    near("span height", span.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_percentage_gap_uses_the_content_width() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("column-count", "2"),
+        ("column-gap", "10%"),
+    ]);
+    let child = column_child("40px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 200.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first width", kids[0].rect.width, 90.0)?;
+    near("second x", kids[1].rect.x, 110.0)?;
+    near("second width", kids[1].rect.width, 90.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_em_gap_scales_with_the_font_size() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "10px"),
+        ("width", "220px"),
+        ("column-count", "2"),
+        ("column-gap", "2em"),
+    ]);
+    let child = column_child("20px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 220.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 20.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first width", kids[0].rect.width, 100.0)?;
+    near("second x", kids[1].rect.x, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn multicol_gap_wider_than_the_container_clamps_the_width() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("column-count", "2"),
+        ("column-gap", "150px"),
+    ]);
+    let child = column_child("20px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 100.0)?;
+    near("height", laid.fragment_tree.root.rect.height, 20.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first width", kids[0].rect.width, 0.0)?;
+    near("second x", kids[1].rect.x, 150.0)?;
+    near("second width", kids[1].rect.width, 0.0)?;
+    Ok(())
 }
 
 #[test]

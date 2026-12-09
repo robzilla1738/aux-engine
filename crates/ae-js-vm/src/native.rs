@@ -590,6 +590,10 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `Window.requestAnimationFrame(callback)`.
+pub(crate) const N_RAF_REQUEST: u32 = 1033;
+/// `Window.cancelAnimationFrame(handle)`.
+pub(crate) const N_RAF_CANCEL: u32 = 1034;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -747,6 +751,11 @@ pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto"
 pub(crate) const DOM_LISTENERS_ROOT: &str = "web.dom.listeners";
 /// Hidden root holding the most recent listener exception as one-element array.
 pub(crate) const DOM_LAST_ERROR_ROOT: &str = "web.dom.lastError";
+/// Hidden root of the `Window` animation-frame callback registry.
+///
+/// Spec: WHATWG HTML, "Animation frames". The registry belongs to the realm
+/// global, not to the document, so it exists before `install_dom`.
+pub(crate) const ANIMATION_FRAME_ROOT: &str = "web.animation.frames";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     id == N_AB_TRANSFER_IMMUTABLE
@@ -1117,6 +1126,8 @@ pub(crate) struct Boot {
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 12],
     pub symbol_keys: Root<JsCell>,
+    /// The `Window`'s animation-frame callback registry.
+    pub animation_frames: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -3490,6 +3501,18 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             id: N_EVAL,
             length: 1,
         },
+        // Spec: WHATWG HTML, "Animation frames" — `Window` members, so they are
+        // global properties of this realm's window.
+        Method {
+            name: "requestAnimationFrame",
+            id: N_RAF_REQUEST,
+            length: 1,
+        },
+        Method {
+            name: "cancelAnimationFrame",
+            id: N_RAF_CANCEL,
+            length: 1,
+        },
     ] {
         let func = make_fn(
             scope,
@@ -3506,6 +3529,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             def_gc(scope, number_ctor, method.name, func, true, false, true)?;
         }
     }
+    // Spec: WHATWG HTML, "Animation frames": the callback list is `Window`
+    // state, so it is created with the realm global and is available before a
+    // document exists. The root keeps it alive across evaluation epochs.
+    let animation_frames = crate::exec::install_animation_frames(scope, array_proto)?;
     def_gc(scope, global, "globalThis", global, true, false, true)?;
     def_num(
         scope,
@@ -3701,6 +3728,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
+        animation_frames: scope.root(animation_frames)?,
     };
     // A realm's canonical intrinsic table: `$262.createRealm` eval and every
     // realm-relative intrinsic lookup (GetFunctionRealm twins) read the same
@@ -3979,6 +4007,8 @@ pub(crate) fn call<'gc>(
         N_PARSE_FLOAT | N_NUM_PARSE_FLOAT => {
             Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?)))
         }
+        N_RAF_REQUEST => vm.animation_frame_request(arg(0), args.len()),
+        N_RAF_CANCEL => vm.animation_frame_cancel(arg(0), args.len()),
         N_IS_NAN => Ok(Val::bool(vm.to_number(arg(0))?.is_nan())),
         N_NUM_IS_FINITE => Ok(Val::bool(
             vm.as_number(arg(0))
@@ -14871,7 +14901,7 @@ fn def_sym<'gc>(
     def_gc_key(scope, obj, Key::Sym(symbol), value, true, false, true)
 }
 
-fn def_num<'gc>(
+pub(crate) fn def_num<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,

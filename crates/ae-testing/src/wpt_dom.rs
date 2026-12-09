@@ -71,6 +71,12 @@
 //! file with no inline script still gets a file row with `executed_scripts: 0`
 //! and a note.
 //!
+//! `requestAnimationFrame` runs on the runtime's virtual clock: after every
+//! script block, and again around the async step queue, the harness pumps one
+//! rendering opportunity so callbacks get a deterministic `DOMHighResTimeStamp`
+//! and a test awaiting a frame settles. Frames run before the async step queue,
+//! matching update the rendering's place ahead of timer tasks.
+//!
 //! `test_driver` (WPT `resources/testdriver.js`) is installed as a thin delegate
 //! to `window.test_driver_internal`, the same contract a WPT vendor build uses.
 //! The prelude installs only the hooks the DOM bridge can perform: `click` is an
@@ -1308,7 +1314,11 @@ fn evaluate_steps(
                 )
             }
         };
-        let Err(error) = window.eval(source) else {
+        let evaluated = window.eval(source);
+        // Update the rendering precedes the task queues, so a frame requested by
+        // the block that just ran is delivered before any queued step.
+        pump_animation_frames(window, harness_rows);
+        let Err(error) = evaluated else {
             continue;
         };
         let (name, message) = vm_error_parts(&error);
@@ -1325,7 +1335,7 @@ fn evaluate_steps(
     }
 }
 
-/// Drains the prelude's zero-delay async step queue.
+/// Drains the prelude's zero-delay async step queue around the frame pump.
 ///
 /// The prelude also schedules a microtask drain, so this is not the only path;
 /// calling it between script blocks is what makes the order deterministic and
@@ -1333,12 +1343,32 @@ fn evaluate_steps(
 /// queue itself, so a runaway `step_timeout` chain is one harness row, not a
 /// hang. A failure to run the fixed pump source is a host failure, reported
 /// rather than swallowed.
+///
+/// Spec: WHATWG HTML, "update the rendering" step 1 runs before the event loop
+/// dequeues a task, so the animation-frame pump runs before the step queue and
+/// again after it: a step that requests a frame (a `promise_test` awaiting
+/// `requestAnimationFrame`, for example) settles inside the same pump.
 fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+    pump_animation_frames(window, harness_rows);
     if let Err(message) = evaluate(window, "__wpt.pump()") {
         harness_rows.push(harness_row(
             "<async queue>",
             SubtestStatus::Error,
             format!("the async step queue could not run: {message}"),
+        ));
+    }
+    pump_animation_frames(window, harness_rows);
+}
+
+/// Runs one update-the-rendering animation-frame step on the host's virtual clock.
+///
+/// A host failure is one harness row, never a silent frame drop.
+fn pump_animation_frames(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+    if let Err(error) = window.pump_animation_frames() {
+        harness_rows.push(harness_row(
+            "<animation frames>",
+            SubtestStatus::Error,
+            format!("the animation frame callbacks could not run: {error}"),
         ));
     }
 }
@@ -2656,6 +2686,42 @@ test(function () { assert_true(true); }, "upper case tag");
         assert_eq!(rows[0].name, "async: zero delay steps");
         assert_eq!(rows[0].status, SubtestStatus::Pass);
         assert_eq!(rows[0].message, "");
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "update the rendering" step 1. The harness pumps a
+    /// frame after the file's scripts and before the async step queue, so a
+    /// callback that schedules a zero-delay step is observed first and a
+    /// `promise_test` that awaits a frame settles.
+    #[test]
+    fn animation_frames_pump_before_the_async_step_queue() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            var order = [];
+            async_test(function (t) {
+              requestAnimationFrame(function (now) {
+                order.push("frame:" + (now > 0));
+                t.step_timeout(function () {
+                  order.push("step");
+                  assert_array_equals(order, ["frame:true", "step"]);
+                  t.done();
+                }, 0);
+              });
+            }, "frame callback runs before the queued step");
+            promise_test(function () {
+              return new Promise(function (resolve) {
+                requestAnimationFrame(function (now) { resolve(now); });
+              }).then(function (now) {
+                assert_true(now > 0, "the frame timestamp comes from the virtual clock");
+              });
+            }, "promise_test can await a frame");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "frame callback runs before the queued step");
+        assert_eq!(rows[0].status, SubtestStatus::Pass, "{}", rows[0].message);
+        assert_eq!(rows[1].name, "promise_test can await a frame");
+        assert_eq!(rows[1].status, SubtestStatus::Pass, "{}", rows[1].message);
         Ok(())
     }
 

@@ -963,6 +963,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
+        (native::ANIMATION_FRAME_ROOT, &boot.animation_frames),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1660,6 +1661,7 @@ pub(crate) struct Interp<'gc> {
     pub(crate) fuel: u64,
 }
 
+mod animation_frame;
 mod dom;
 mod dom_event;
 mod exec_eval;
@@ -1667,6 +1669,7 @@ mod exec_run;
 mod promise;
 mod web_storage;
 
+pub(crate) use animation_frame::install as install_animation_frames;
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;
 pub(crate) use promise::CombinatorKind;

@@ -25,8 +25,11 @@
 //! queue. Jobs enqueued during the checkpoint run in that same checkpoint.
 //!
 //! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no HTML parser,
-//! and no "update the rendering" step. Rejected-promise notification and
-//! mutation-observer delivery are empty because no environment is registered.
+//! and update the rendering runs only its animation-frame step:
+//! [`WindowProxy::pump_animation_frames`] advances a virtual clock and invokes
+//! the `requestAnimationFrame` callbacks that step 1 of the rendering update
+//! would take. Rejected-promise notification and mutation-observer delivery are
+//! empty because no environment is registered.
 //! DOM `EventTarget` dispatch is real for script-dispatched events, but storage
 //! events are still delivered as standards-shaped records: the task source has
 //! no `StorageEvent` constructor or event target hook yet.
@@ -73,7 +76,20 @@ pub struct WindowProxy {
     /// The document shared with the realm's DOM host. `None` until
     /// [`WindowProxy::install_dom`] runs, and no `document` global exists then.
     dom: Option<dom::DocumentRef>,
+    /// The virtual rendering clock in milliseconds since the time origin.
+    ///
+    /// Spec: WHATWG HTML, "Animation frames". The host owns the clock, so a
+    /// frame pump is deterministic: no wall-clock reading, no sleep, and the
+    /// same pump sequence produces the same timestamps.
+    animation_clock_ms: f64,
 }
+
+/// Nominal interval between two rendering opportunities at 60 Hz.
+///
+/// Spec: WHATWG HTML, "update the rendering". The specification leaves the
+/// frame rate to the user agent; this host advances the virtual clock by one
+/// 60 Hz interval per [`WindowProxy::pump_animation_frames`] call.
+pub const ANIMATION_FRAME_INTERVAL_MS: f64 = 1000.0 / 60.0;
 
 /// Task source used to pick a queue.
 ///
@@ -166,7 +182,38 @@ impl WindowProxy {
         Ok(Self {
             realm: Realm::with_config(config).map_err(RuntimeError::Realm)?,
             dom: None,
+            animation_clock_ms: 0.0,
         })
+    }
+
+    /// The virtual animation-frame clock, in milliseconds since the time origin.
+    ///
+    /// Spec: WHATWG HTML, "Animation frames". This is the value the next
+    /// frame pump passes to every callback as its `DOMHighResTimeStamp`.
+    #[must_use]
+    pub fn animation_frame_time(&self) -> f64 {
+        self.animation_clock_ms
+    }
+
+    /// Advances the virtual clock by one frame and runs the queued
+    /// `requestAnimationFrame` callbacks.
+    ///
+    /// Spec: WHATWG HTML, "update the rendering", step 1, "run the animation
+    /// frame callbacks". The clock advances whether or not a callback is
+    /// queued, so a timestamp measures rendering opportunities rather than
+    /// wall time; every callback of one pump receives the same timestamp and
+    /// its `this` value is `undefined`. Update the rendering precedes timer
+    /// tasks, so an embedder that also runs timers pumps frames first.
+    ///
+    /// Returns the number of callbacks invoked.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when the interpreter cannot run.
+    pub fn pump_animation_frames(&mut self) -> Result<usize, RuntimeError> {
+        self.animation_clock_ms += ANIMATION_FRAME_INTERVAL_MS;
+        self.realm
+            .run_animation_frames(self.animation_clock_ms)
+            .map_err(RuntimeError::Realm)
     }
 
     /// Evaluates `source` in this realm.
@@ -407,6 +454,21 @@ impl EventLoop {
         self.last_exception.as_deref()
     }
 
+    /// Runs the update-the-rendering animation-frame step for this loop's window.
+    ///
+    /// Spec: WHATWG HTML, "update the rendering" step 1, "run the animation
+    /// frame callbacks". The rendering update precedes the dequeue of a timer
+    /// task, so a caller that owns both pumps frames before it calls
+    /// [`EventLoop::run_one`]; this loop does not interleave the two itself.
+    ///
+    /// Returns the number of callbacks invoked.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when the interpreter cannot run.
+    pub fn pump_animation_frames(&mut self) -> Result<usize, RuntimeError> {
+        self.window.pump_animation_frames()
+    }
+
     /// Runs one task, or only the checkpoint when every queue is empty.
     ///
     /// Spec: WHATWG HTML, event loop processing model, steps that dequeue a task and
@@ -505,7 +567,8 @@ mod tests {
     use ae_storage::{StorageError, WebStorageKind, WebStorageSet};
 
     use super::{
-        EventLoop, RuntimeError, Task, TaskSource, Turn, WebStorageError, WebStorageRuntime,
+        ANIMATION_FRAME_INTERVAL_MS, EventLoop, RuntimeError, Task, TaskSource, Turn,
+        WebStorageError, WebStorageRuntime, WindowProxy,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -939,6 +1002,88 @@ mod tests {
             result,
             Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "SecurityError"
         ));
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "Animation frames". `requestAnimationFrame` is a
+    /// `Window` member, so it exists before any document is installed, and the
+    /// timestamp is the host's virtual clock rather than wall time.
+    #[test]
+    fn animation_frames_run_on_the_host_virtual_clock() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        assert_eq!(
+            window.eval("typeof requestAnimationFrame")?.value,
+            "function"
+        );
+        assert_eq!(
+            window.eval("typeof cancelAnimationFrame")?.value,
+            "function"
+        );
+        window.eval(
+            "var stamp = -1;
+             requestAnimationFrame(function (now) { stamp = now; });",
+        )?;
+        assert_eq!(window.animation_frame_time(), 0.0);
+        assert_eq!(window.pump_animation_frames()?, 1);
+        assert_eq!(window.animation_frame_time(), ANIMATION_FRAME_INTERVAL_MS);
+        assert_eq!(
+            window.eval("stamp")?.value,
+            ANIMATION_FRAME_INTERVAL_MS.to_string()
+        );
+        // The queue drained; the clock still advances by exactly one frame.
+        assert_eq!(window.pump_animation_frames()?, 0);
+        assert_eq!(
+            window.animation_frame_time(),
+            2.0 * ANIMATION_FRAME_INTERVAL_MS
+        );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "Animation frames". `cancelAnimationFrame` marks the
+    /// queued callback, so it never runs, and a later frame is unaffected.
+    #[test]
+    fn cancelled_animation_frames_never_run() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.eval(
+            "var ran = 0;
+             var first = requestAnimationFrame(function () { ran += 1; });
+             cancelAnimationFrame(first);
+             requestAnimationFrame(function () { ran += 10; });",
+        )?;
+        assert_eq!(window.pump_animation_frames()?, 1);
+        assert_eq!(window.eval("ran")?.value, "10");
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "update the rendering" step 1. Update the rendering
+    /// precedes the dequeue of a timer task, so the frame pump is what makes a
+    /// callback visible to the next timer task.
+    #[test]
+    fn animation_frames_pump_before_the_next_timer_task() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        event_loop.queue_task(
+            TaskSource::Timer,
+            Task {
+                script: "var order = [];
+                         requestAnimationFrame(function () { order.push('frame'); });"
+                    .to_owned(),
+                microtasks: Vec::new(),
+            },
+        );
+        assert!(matches!(event_loop.run_one(), Turn::Completed(_)));
+        event_loop.queue_task(
+            TaskSource::Timer,
+            Task {
+                script: "order.push('timer'); order.join(',')".to_owned(),
+                microtasks: Vec::new(),
+            },
+        );
+        assert_eq!(event_loop.pump_animation_frames()?, 1);
+        let turn = event_loop.run_one();
+        assert!(
+            matches!(turn, Turn::Completed(ref outcome) if outcome.value == "frame,timer"),
+            "timer task must observe the frame callback first: {turn:?}"
+        );
         Ok(())
     }
 }

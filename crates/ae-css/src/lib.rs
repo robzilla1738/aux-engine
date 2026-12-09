@@ -11,6 +11,7 @@ pub mod parser;
 pub mod selector;
 mod sha256;
 pub mod stylesheet;
+pub mod timeline;
 pub mod tokenizer;
 pub mod values;
 
@@ -49,6 +50,20 @@ pub use stylesheet::{
     LayerOrderEntry, LayerPath, LayerSegment, NamespaceRule, PropertyRule, RuleCondition,
     ScopeSpec, StyleRule, StyleRuleContent, Stylesheet, StylesheetCache, StylesheetDiagnostic,
     StylesheetHash, UnknownAtRule,
+};
+
+pub use timeline::{
+    AnimationRangePair, AnimationRangeValue, AnimationTimeline, DashedIdent, ScrollAxis,
+    ScrollFunction, ScrollTimelineItem, Scroller, TimelineName, TimelineParseError,
+    TimelineRangeName, TimelineScope, ViewFunction, ViewTimelineInset, ViewTimelineInsetValue,
+    ViewTimelineItem, parse_animation_range, parse_animation_range_end,
+    parse_animation_range_end_str, parse_animation_range_start, parse_animation_range_start_str,
+    parse_animation_range_str, parse_animation_timeline, parse_animation_timeline_str,
+    parse_scroll_timeline, parse_scroll_timeline_axis, parse_scroll_timeline_axis_str,
+    parse_scroll_timeline_name, parse_scroll_timeline_name_str, parse_scroll_timeline_str,
+    parse_timeline_scope, parse_timeline_scope_str, parse_view_timeline, parse_view_timeline_axis,
+    parse_view_timeline_axis_str, parse_view_timeline_inset, parse_view_timeline_inset_str,
+    parse_view_timeline_name, parse_view_timeline_name_str, parse_view_timeline_str,
 };
 
 pub use tokenizer::{SpannedToken, Token, Tokenizer, preprocess_input, tokenize, tokenize_spanned};

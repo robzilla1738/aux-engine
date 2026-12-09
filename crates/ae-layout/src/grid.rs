@@ -1,16 +1,22 @@
 //! Grid layout for explicit tracks in `horizontal-tb`.
 //!
-//! Spec: CSS Grid 1 §6.2, §6.4, §7.2, §8–§9, §10.2, and §11.4–§11.8. A column
-//! span that passes the explicit grid adds implicit columns from
-//! `grid-auto-columns` (the initial value is `auto`). A fixed `repeat()` count,
-//! a definite `minmax()`, `repeat(auto-fill)` / `repeat(auto-fit)`, named
-//! lines, and content-sized `auto`, `min-content`, `max-content`, `minmax()`,
-//! and `fit-content()` arguments are implemented. A grid item with `subgrid`
+//! Spec: CSS Grid 1 §6.2, §6.4, §7.1–§7.3, §7.6–§7.7, §8.3–§8.5, §9, §10.2,
+//! and §11.4–§11.8. A column span that passes the explicit grid adds implicit
+//! columns from `grid-auto-columns` (the initial value is `auto`). A fixed
+//! `repeat()` count, a definite `minmax()`, `repeat(auto-fill)` /
+//! `repeat(auto-fit)`, named lines, and content-sized `auto`, `min-content`,
+//! `max-content`, `minmax()`, and `fit-content()` arguments are implemented;
+//! a flexible maximum keeps an intrinsic minimum for `minmax(auto, 1fr)`.
+//! `grid-template-areas` contributes explicit tracks, named rectangles, and
+//! implicit `-start`/`-end` line names, which `grid-area` and the placement
+//! shorthands resolve before explicit line names. A grid item with `subgrid`
 //! adopts the parent tracks it spans and passes its items into that sizing.
 //! A `subgrid` line list adds local names on those lines; parent names remain.
 //! `subgrid` on a box that is not a grid item computes to `none`. Items are
-//! monolithic. Sparse auto-placement skips occupied cells;
-//! explicit areas may overlap.
+//! monolithic. `grid-auto-flow` packs sparsely by default and `dense` backfills
+//! holes; `column` flow adds implicit columns instead of rows. Implicit tracks
+//! cycle the `grid-auto-rows`/`grid-auto-columns` list. Explicit areas may
+//! overlap.
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
@@ -37,8 +43,8 @@ pub(crate) fn layout(
     let mut columns = column_sizes(&ctx, column_count, &placed)?;
     let col_collapsed = fit_mask(ctx.column_fit.clone(), columns.len(), &placed, true);
     zero_collapsed(&mut columns, &col_collapsed);
-    let measured = measure(&placed, &ctx, &columns, &col_collapsed, row_count)?;
-    let mut rows = row_sizes(&ctx, row_count, &measured);
+    let measured = measure(&placed, &ctx, &columns, &col_collapsed)?;
+    let mut rows = row_sizes(&ctx, row_count, &measured)?;
     let row_collapsed = fit_mask(ctx.row_fit.clone(), rows.len(), &placed, false);
     zero_collapsed(&mut rows, &row_collapsed);
     let mut fragments = Vec::new();
@@ -73,6 +79,7 @@ struct GridCtx<'a> {
     columns: Vec<Track>,
     auto_columns: Vec<Track>,
     rows: Vec<Track>,
+    auto_rows: Vec<Track>,
     /// Columns created by `repeat(auto-fit)` that collapse when empty.
     column_fit: Option<std::ops::Range<usize>>,
     /// Rows created by `repeat(auto-fit)` that collapse when empty.
@@ -85,6 +92,7 @@ struct GridCtx<'a> {
     row_gap: f64,
     items: ItemAxes,
     tracks: StretchAxes,
+    flow: AutoFlow,
     /// Set when this axis is a subgrid adopted from the parent.
     column_sub: SubgridFrame,
     row_sub: SubgridFrame,
@@ -142,51 +150,64 @@ impl<'a> GridCtx<'a> {
             root,
             content_height,
         )?);
-        let columns = if establishes_subgrid(element.style, "grid-template-columns") {
-            let chunks = subgrid_chunks(element.style, "grid-template-columns")?;
-            adopted_tracks(adopted.and_then(|grid| grid.columns.as_ref()), &chunks)?
+        let mut columns = template_tracks(
+            element,
+            adopted,
+            "grid-template-columns",
+            Some(content_width),
+            col_gap,
+            font,
+            root,
+        )?;
+        let mut rows = template_tracks(
+            element,
+            adopted,
+            "grid-template-rows",
+            content_height,
+            row_gap,
+            font,
+            root,
+        )?;
+        let auto_columns = if column_sub.frame.lock {
+            Vec::new()
         } else {
-            parse_tracks(&TrackParse {
-                style: element.style,
-                name: "grid-template-columns",
-                basis: Some(content_width),
+            auto_tracks(
+                element.style,
+                "grid-auto-columns",
+                Some(content_width),
                 font,
                 root,
-                allow_repeat: true,
-                gap: col_gap,
-                limit: Some(content_width),
-            })?
+            )?
         };
-        let rows = if establishes_subgrid(element.style, "grid-template-rows") {
-            let chunks = subgrid_chunks(element.style, "grid-template-rows")?;
-            adopted_tracks(adopted.and_then(|grid| grid.rows.as_ref()), &chunks)?
+        let auto_rows = if row_sub.frame.lock {
+            Vec::new()
         } else {
-            parse_tracks(&TrackParse {
-                style: element.style,
-                name: "grid-template-rows",
-                basis: content_height,
-                font,
-                root,
-                allow_repeat: true,
-                gap: row_gap,
-                limit: content_height,
-            })?
+            auto_tracks(element.style, "grid-auto-rows", content_height, font, root)?
         };
+        // Spec: CSS Grid 1 §7.1 and §7.3.2. `grid-template-areas` contributes
+        // explicit tracks and implicitly-assigned line names.
+        let areas = named_areas(element.style)?;
+        if !column_sub.frame.lock {
+            grow_explicit(&mut columns, &auto_columns, area_extent(&areas, false));
+            area_line_names(&areas, &mut columns.lines, false);
+        }
+        if !row_sub.frame.lock {
+            grow_explicit(&mut rows, &auto_rows, area_extent(&areas, true));
+            area_line_names(&areas, &mut rows.lines, true);
+        }
         Ok(Self {
             inherited: env.ctx.inherited.child(style),
             columns: columns.tracks,
-            auto_columns: if column_sub.frame.lock {
-                Vec::new()
-            } else {
-                auto_column_tracks(element.style, Some(content_width), font, root)?
-            },
+            auto_columns,
             rows: rows.tracks,
+            auto_rows,
             column_fit: columns.fit,
             row_fit: rows.fit,
             column_lines: columns.lines,
             row_lines: rows.lines,
             col_gap,
             row_gap,
+            flow: auto_flow(element.style)?,
             column_sub: column_sub.frame,
             row_sub: row_sub.frame,
             items: ItemAxes {
@@ -207,6 +228,39 @@ impl<'a> GridCtx<'a> {
 struct SubgridBuilt {
     gap: Option<f64>,
     frame: SubgridFrame,
+}
+
+/// Parses one explicit track list, adopting parent tracks for a subgrid axis.
+///
+/// Spec: CSS Grid 1 §7.2 and CSS Grid 2 §7.2.
+fn template_tracks(
+    element: &ElementNode<'_>,
+    adopted: Option<&block::AdoptedGrid>,
+    axis: &str,
+    basis: Option<f64>,
+    gap: f64,
+    font: f64,
+    root: f64,
+) -> Result<ParsedTracks, LayoutError> {
+    if establishes_subgrid(element.style, axis) {
+        let chunks = subgrid_chunks(element.style, axis)?;
+        let parent = if axis == "grid-template-rows" {
+            adopted.and_then(|grid| grid.rows.as_ref())
+        } else {
+            adopted.and_then(|grid| grid.columns.as_ref())
+        };
+        return adopted_tracks(parent, &chunks);
+    }
+    parse_tracks(&TrackParse {
+        style: element.style,
+        name: axis,
+        basis,
+        font,
+        root,
+        allow_repeat: true,
+        gap,
+        limit: basis,
+    })
 }
 
 fn is_grid_box(style: &ComputedStyle) -> bool {
@@ -587,9 +641,10 @@ enum TrackSizing {
 #[derive(Clone, Copy)]
 enum Track {
     Px(f64),
-    /// A flexible track. `min` is the definite minimum, or zero for a bare `fr`.
+    /// A flexible track. `min` is the minimum track sizing function, `auto` for
+    /// a bare `fr` and possibly content-sized in `minmax()`.
     Fr {
-        min: f64,
+        min: TrackSizing,
         share: f64,
     },
     /// A definite `minmax()`. `max` is at least `min`.
@@ -606,7 +661,13 @@ enum Track {
 
 impl Track {
     fn is_content(self) -> bool {
-        matches!(self, Track::Content { .. })
+        match self {
+            Track::Content { .. } => true,
+            // Spec: CSS Grid 1 §7.2.4 and §11.4. A flexible track with an
+            // intrinsic minimum takes its base size from item contributions.
+            Track::Fr { min, .. } => fixed_sizing(min).is_none(),
+            Track::Px(_) | Track::Fit { .. } => false,
+        }
     }
 }
 
@@ -645,7 +706,7 @@ fn column_sizes(
         sizes.resize(count, 0.0);
         return Ok(sizes);
     }
-    let tracks = tracks_with_implicit(&ctx.columns, &ctx.auto_columns, count)?;
+    let tracks = tracks_with_implicit(&ctx.columns, &ctx.auto_columns, count, "grid-auto-columns")?;
     let budget = AxisBudget {
         limit: Some(ctx.content_width),
         gap: ctx.col_gap,
@@ -660,17 +721,21 @@ fn column_sizes(
     Ok(sizes)
 }
 
+/// Appends `grid-auto-*` tracks until the implicit grid holds `count` tracks.
+///
+/// Spec: CSS Grid 1 §7.6. The auto track list repeats across implicit tracks.
 fn tracks_with_implicit(
     explicit: &[Track],
     pattern: &[Track],
     count: usize,
+    name: &str,
 ) -> Result<Vec<Track>, LayoutError> {
     let mut tracks = explicit.to_vec();
     if tracks.len() >= count {
         return Ok(tracks);
     }
     if pattern.is_empty() {
-        return Err(LayoutError::unsupported("grid-auto-columns", "auto"));
+        return Err(LayoutError::unsupported(name, "auto"));
     }
     let explicit_len = tracks.len();
     while tracks.len() < count {
@@ -680,21 +745,25 @@ fn tracks_with_implicit(
     Ok(tracks)
 }
 
-fn auto_column_tracks(
+/// Parses a `grid-auto-rows` or `grid-auto-columns` track list.
+///
+/// Spec: CSS Grid 1 §7.6. The initial value is `auto`, and the list cycles
+/// across implicit tracks.
+fn auto_tracks(
     style: &ComputedStyle,
+    name: &str,
     basis: Option<f64>,
     font: f64,
     root: f64,
 ) -> Result<Vec<Track>, LayoutError> {
-    // Spec: CSS Grid 1 §7.7. The initial value is `auto`.
-    match style.get("grid-auto-columns") {
+    match style.get(name) {
         None => Ok(vec![content_track(TrackSizing::Auto)]),
         Some(PropertyValue::Keyword(keyword)) if keyword == "auto" => {
             Ok(vec![content_track(TrackSizing::Auto)])
         }
         _ => Ok(parse_tracks(&TrackParse {
             style,
-            name: "grid-auto-columns",
+            name,
             basis,
             font,
             root,
@@ -703,6 +772,164 @@ fn auto_column_tracks(
             limit: basis,
         })?
         .tracks),
+    }
+}
+
+/// A named grid area from `grid-template-areas`.
+struct NamedArea {
+    name: String,
+    row: usize,
+    row_end: usize,
+    col: usize,
+    col_end: usize,
+}
+
+/// Parses `grid-template-areas` into named rectangles.
+///
+/// Spec: CSS Grid 1 §7.3. Every string is one row of cell tokens; all rows have
+/// the same cell count, and a name's cells must form a filled rectangle.
+fn named_areas(style: &ComputedStyle) -> Result<Vec<NamedArea>, LayoutError> {
+    const NAME: &str = "grid-template-areas";
+    match style.get(NAME) {
+        None => Ok(Vec::new()),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(Vec::new()),
+        Some(PropertyValue::Tokens(tokens)) => parse_area_templates(tokens),
+        Some(other) => Err(LayoutError::unsupported(NAME, &other.serialize())),
+    }
+}
+
+fn parse_area_templates(tokens: &[ComponentValue]) -> Result<Vec<NamedArea>, LayoutError> {
+    const NAME: &str = "grid-template-areas";
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::String(text)) => {
+                if rows.len() >= 10_000 {
+                    return Err(LayoutError::unsupported(NAME, "rows"));
+                }
+                rows.push(area_cells(text)?);
+            }
+            other => return Err(bad(NAME, std::slice::from_ref(other))),
+        }
+    }
+    if rows.is_empty() {
+        return Err(LayoutError::unsupported(NAME, "cell-count"));
+    }
+    let width = rows[0].len();
+    if rows.iter().any(|row| row.len() != width) {
+        return Err(LayoutError::unsupported(NAME, "cell-count"));
+    }
+    let mut areas: Vec<NamedArea> = Vec::new();
+    let mut grid: Vec<Vec<Option<usize>>> = vec![vec![None; width]; rows.len()];
+    for (row, cells) in rows.iter().enumerate() {
+        for (col, cell) in cells.iter().enumerate() {
+            let Some(name) = cell else {
+                continue;
+            };
+            let index = if let Some(index) = areas.iter().position(|area| &area.name == name) {
+                index
+            } else {
+                areas.push(NamedArea {
+                    name: name.clone(),
+                    row,
+                    row_end: row + 1,
+                    col,
+                    col_end: col + 1,
+                });
+                areas.len() - 1
+            };
+            let area = &mut areas[index];
+            area.row = area.row.min(row);
+            area.row_end = area.row_end.max(row + 1);
+            area.col = area.col.min(col);
+            area.col_end = area.col_end.max(col + 1);
+            grid[row][col] = Some(index);
+        }
+    }
+    for (index, area) in areas.iter().enumerate() {
+        for cells in &grid[area.row..area.row_end] {
+            if cells[area.col..area.col_end]
+                .iter()
+                .any(|cell| *cell != Some(index))
+            {
+                return Err(LayoutError::unsupported(NAME, "area-shape"));
+            }
+        }
+    }
+    Ok(areas)
+}
+
+fn area_cells(text: &str) -> Result<Vec<Option<String>>, LayoutError> {
+    const NAME: &str = "grid-template-areas";
+    let mut cells = Vec::new();
+    for token in text.split_whitespace() {
+        if token.chars().all(|character| character == '.') {
+            cells.push(None);
+        } else if token.chars().all(is_ident_code_point) {
+            cells.push(Some(token.to_ascii_lowercase()));
+        } else {
+            return Err(LayoutError::unsupported(NAME, "trash"));
+        }
+    }
+    if cells.is_empty() {
+        return Err(LayoutError::unsupported(NAME, "cell-count"));
+    }
+    Ok(cells)
+}
+
+fn is_ident_code_point(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || character == '-'
+        || character == '_'
+        || (!character.is_ascii() && !character.is_control())
+}
+
+/// Largest line index reached by the named areas on one axis.
+fn area_extent(areas: &[NamedArea], vertical: bool) -> usize {
+    areas
+        .iter()
+        .map(|area| if vertical { area.row_end } else { area.col_end })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Extends the explicit grid with `grid-auto-*` tracks for area-only rows/columns.
+///
+/// Spec: CSS Grid 1 §7.1. Rows and columns defined by `grid-template-areas` but
+/// not sized by the template take their size from `grid-auto-rows`/`-columns`.
+fn grow_explicit(parsed: &mut ParsedTracks, pattern: &[Track], count: usize) {
+    if pattern.is_empty() || parsed.tracks.len() >= count {
+        return;
+    }
+    let mut index = 0;
+    while parsed.tracks.len() < count {
+        parsed.tracks.push(pattern[index % pattern.len()]);
+        parsed.lines.push(Vec::new());
+        index += 1;
+    }
+}
+
+/// Adds the implicitly-assigned `<area>-start`/`<area>-end` line names.
+///
+/// Spec: CSS Grid 1 §7.3.2.
+fn area_line_names(areas: &[NamedArea], lines: &mut [Vec<String>], vertical: bool) {
+    for area in areas {
+        let (start, end) = if vertical {
+            (area.row, area.row_end)
+        } else {
+            (area.col, area.col_end)
+        };
+        push_unique(lines, start, format!("{}-start", area.name));
+        push_unique(lines, end, format!("{}-end", area.name));
+    }
+}
+
+fn push_unique(lines: &mut [Vec<String>], index: usize, name: String) {
+    if let Some(line) = lines.get_mut(index)
+        && !line.contains(&name)
+    {
+        line.push(name);
     }
 }
 
@@ -723,46 +950,33 @@ fn fixed_track_sizes(tracks: &[Track]) -> Vec<f64> {
         .iter()
         .map(|track| match *track {
             Track::Px(px) => px.max(0.0),
-            Track::Fit { min, .. } | Track::Fr { min, .. } => min.max(0.0),
-            Track::Content { min, .. } => fixed_sizing(min).unwrap_or(0.0),
+            Track::Fit { min, .. } => min.max(0.0),
+            Track::Fr { min, .. } | Track::Content { min, .. } => fixed_sizing(min).unwrap_or(0.0),
         })
         .collect()
 }
 
-fn row_sizes(ctx: &GridCtx<'_>, count: usize, measured: &Measured) -> Vec<f64> {
+fn row_sizes(
+    ctx: &GridCtx<'_>,
+    count: usize,
+    measured: &Measured,
+) -> Result<Vec<f64>, LayoutError> {
     if ctx.row_sub.lock {
         let mut sizes = fixed_track_sizes(&ctx.rows);
         sizes.resize(count, 0.0);
-        return sizes;
+        return Ok(sizes);
     }
-    if ctx.rows.iter().any(|track| track.is_content()) {
-        return row_sizes_content(ctx, count, measured);
+    // Spec: CSS Grid 1 §7.6. Implicit rows cycle the `grid-auto-rows` list.
+    let tracks = tracks_with_implicit(&ctx.rows, &ctx.auto_rows, count, "grid-auto-rows")?;
+    if tracks.iter().any(|track| track.is_content()) {
+        return Ok(row_sizes_content(ctx, &tracks, measured));
     }
-    let bases = &measured.bases;
     let gaps = ctx.row_gap * unit_px(count.saturating_sub(1));
-    let implicit: f64 = bases.iter().skip(ctx.rows.len()).copied().sum();
-    let budget = ctx
-        .content_height
-        .map(|height| (height - gaps - implicit).max(0.0));
-    let mut sizes = resolve_tracks(&ctx.rows, budget, 0.0);
-    sizes.extend(bases.iter().skip(ctx.rows.len()).copied());
-    sizes.resize(count, 0.0);
-    if ctx.tracks.block && ctx.rows.len() < sizes.len() {
-        grow_implicit(&mut sizes, ctx.rows.len(), ctx.content_height, ctx.row_gap);
-    } else {
-        grow_tracks(
-            &mut sizes,
-            ctx.content_height,
-            ctx.row_gap,
-            ctx.tracks.block,
-        );
-    }
-    sizes
+    let budget = ctx.content_height.map(|height| (height - gaps).max(0.0));
+    Ok(resolve_tracks(&tracks, budget, 0.0))
 }
 
-fn row_sizes_content(ctx: &GridCtx<'_>, count: usize, measured: &Measured) -> Vec<f64> {
-    let mut tracks = ctx.rows.clone();
-    tracks.resize(count, content_track(TrackSizing::Auto));
+fn row_sizes_content(ctx: &GridCtx<'_>, tracks: &[Track], measured: &Measured) -> Vec<f64> {
     let spans = measured
         .blocks
         .iter()
@@ -774,7 +988,7 @@ fn row_sizes_content(ctx: &GridCtx<'_>, count: usize, measured: &Measured) -> Ve
         })
         .collect::<Vec<_>>();
     size_content_tracks(
-        &tracks,
+        tracks,
         &AxisBudget {
             limit: ctx.content_height,
             gap: ctx.row_gap,
@@ -782,21 +996,6 @@ fn row_sizes_content(ctx: &GridCtx<'_>, count: usize, measured: &Measured) -> Ve
         },
         &spans,
     )
-}
-
-fn grow_implicit(sizes: &mut [f64], explicit: usize, limit: Option<f64>, gap: f64) {
-    let Some(limit) = limit else {
-        return;
-    };
-    let extra = limit - sizes.iter().sum::<f64>() - gap * unit_px(sizes.len().saturating_sub(1));
-    let auto = sizes.len().saturating_sub(explicit);
-    if extra <= flow::EPS || auto == 0 {
-        return;
-    }
-    let share = extra / unit_px(auto);
-    for size in sizes.iter_mut().skip(explicit) {
-        *size += share;
-    }
 }
 
 fn resolve_tracks(tracks: &[Track], limit: Option<f64>, gap: f64) -> Vec<f64> {
@@ -807,7 +1006,7 @@ fn resolve_tracks(tracks: &[Track], limit: Option<f64>, gap: f64) -> Vec<f64> {
         match *track {
             Track::Px(px) => sizes.push(px.max(0.0)),
             Track::Fr { min, share } => {
-                sizes.push(min.max(0.0));
+                sizes.push(fixed_sizing(min).unwrap_or(0.0));
                 fr += share.max(0.0);
             }
             Track::Fit { min, .. } => sizes.push(min.max(0.0)),
@@ -822,7 +1021,7 @@ fn resolve_tracks(tracks: &[Track], limit: Option<f64>, gap: f64) -> Vec<f64> {
         let each = free / fr;
         for (size, track) in sizes.iter_mut().zip(tracks) {
             if let Track::Fr { min, share } = *track {
-                *size = min.max(0.0) + each * share.max(0.0);
+                *size = fixed_sizing(min).unwrap_or(0.0) + each * share.max(0.0);
             }
         }
         return sizes;
@@ -934,9 +1133,11 @@ fn track_limit(track: Track) -> TrackLimit {
         Track::Px(px) => fixed_limit(px, px),
         Track::Fit { min, max } => fixed_limit(min, max.max(min)),
         Track::Fr { min, share } => TrackLimit {
-            base: min.max(0.0),
+            base: fixed_sizing(min).unwrap_or(0.0),
+            // Spec: CSS Grid 1 §11.4. The minimum of a flexible track can be
+            // intrinsic, so content contributes to its base size.
             growth: None,
-            min: TrackSizing::Auto,
+            min,
             max: TrackSizing::Fixed(0.0),
             share: share.max(0.0),
         },
@@ -1454,27 +1655,44 @@ fn place_specs<'a>(
     if columns == 0 {
         return Err(LayoutError::unsupported("grid-template-columns", "missing"));
     }
-    let mut occupied = Vec::new();
+    let mut occupied = vec![vec![false; columns]];
     let mut placed = Vec::new();
     let mut autos = Vec::new();
     for spec in specs {
-        let (col, row) = (spec.col, spec.row);
-        match (col, row) {
-            (AxisPos::Fixed(start, end), AxisPos::Fixed(row, row_end)) => {
-                mark(&mut occupied, start, end, row, row_end, columns);
-                placed.push(spec.placed(start, end, row, row_end));
+        match spec.col {
+            AxisPos::Fixed(start, end) => {
+                mark(&mut occupied, start, end, 0, 1, columns);
+                placed.push(spec.placed(start, end, 0, 1));
             }
-            _ => autos.push(spec),
+            AxisPos::Auto(_) => autos.push(spec),
         }
     }
     autos.sort_by_key(|spec| (spec.order, spec.index));
     for spec in autos {
-        let (col, col_end, row, row_end) = find_slot(&spec, &occupied, columns)?;
-        mark(&mut occupied, col, col_end, row, row_end, columns);
-        *row_count = (*row_count).max(row_end);
-        placed.push(spec.placed(col, col_end, row, row_end));
+        // Spec: CSS Grid 1 §8.5. A subgrid child occupies one row of the
+        // subgrid, so an automatic column takes the first free span.
+        let (span, _) = axis_query(&spec.col);
+        let col = first_col(&occupied, 0, 1, span, columns)?;
+        mark(&mut occupied, col, col + span, 0, 1, columns);
+        *row_count = (*row_count).max(1);
+        placed.push(spec.placed(col, col + span, 0, 1));
     }
     Ok(placed)
+}
+
+fn first_col(
+    occupied: &[Vec<bool>],
+    row: usize,
+    row_span: usize,
+    col_span: usize,
+    columns: usize,
+) -> Result<usize, LayoutError> {
+    for col in 0..=columns.saturating_sub(col_span) {
+        if fits(occupied, col, col + col_span, row, row + row_span) {
+            return Ok(col);
+        }
+    }
+    Err(LayoutError::unsupported("grid-column", "occupied"))
 }
 
 fn slice_lines(lines: &[Vec<String>], start: usize, end: usize) -> Vec<Vec<String>> {
@@ -1739,6 +1957,76 @@ fn outer_inline(used: &UsedStyle, min: f64, max: f64) -> (f64, f64) {
     ((min + frame).max(0.0), (max + frame).max(0.0))
 }
 
+/// `grid-auto-flow` keywords.
+///
+/// Spec: CSS Grid 1 §7.7. `row` and `column` are mutually exclusive; `dense`
+/// may appear before or after the axis keyword. The initial value is `row`.
+#[derive(Clone, Copy)]
+struct AutoFlow {
+    column: bool,
+    dense: bool,
+}
+
+fn auto_flow(style: &ComputedStyle) -> Result<AutoFlow, LayoutError> {
+    const NAME: &str = "grid-auto-flow";
+    let mut flow = AutoFlow {
+        column: false,
+        dense: false,
+    };
+    let mut seen_axis = false;
+    let mut seen_dense = false;
+    match style.get(NAME) {
+        None => {}
+        Some(PropertyValue::Keyword(keyword)) => {
+            flow_keyword(&mut flow, &mut seen_axis, &mut seen_dense, keyword)?;
+        }
+        Some(PropertyValue::Tokens(tokens)) => {
+            for token in tokens {
+                match token {
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                        flow_keyword(&mut flow, &mut seen_axis, &mut seen_dense, ident)?;
+                    }
+                    other => return Err(bad(NAME, std::slice::from_ref(other))),
+                }
+            }
+        }
+        Some(other) => return Err(LayoutError::unsupported(NAME, &other.serialize())),
+    }
+    Ok(flow)
+}
+
+fn flow_keyword(
+    flow: &mut AutoFlow,
+    seen_axis: &mut bool,
+    seen_dense: &mut bool,
+    keyword: &str,
+) -> Result<(), LayoutError> {
+    const NAME: &str = "grid-auto-flow";
+    match keyword {
+        "row" if !*seen_axis => {
+            *seen_axis = true;
+            flow.column = false;
+        }
+        "column" if !*seen_axis => {
+            *seen_axis = true;
+            flow.column = true;
+        }
+        "dense" if !*seen_dense => {
+            *seen_dense = true;
+            flow.dense = true;
+        }
+        other => return Err(LayoutError::unsupported(NAME, other)),
+    }
+    Ok(())
+}
+
+/// Places items using `grid-auto-flow`.
+///
+/// Spec: CSS Grid 1 §8.5. Definite positions are honored first; the remaining
+/// items are auto-placed in order-modified document order. `dense` restarts the
+/// placement cursor for every item, while the default sparse packing keeps a
+/// forward-only cursor.
 fn place_items<'a>(
     element: &'a ElementNode<'a>,
     ctx: &GridCtx<'_>,
@@ -1749,10 +2037,7 @@ fn place_items<'a>(
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    if columns == 0 {
-        return Err(LayoutError::unsupported("grid-template-columns", "missing"));
-    }
-    let columns = if needed > columns {
+    let columns = if !ctx.flow.column && needed > columns {
         if ctx.column_sub.lock {
             columns
         } else if ctx.auto_columns.is_empty() {
@@ -1763,28 +2048,80 @@ fn place_items<'a>(
     } else {
         columns
     };
-    let mut occupied = Vec::new();
+    // Spec: CSS Grid 1 §7.7. In `column` flow the two axes trade roles: items
+    // fill each column and implicit columns are added to the end.
+    let flows_down = !ctx.flow.column;
+    let mut slots = SlotGrid::new(columns);
     let mut placed = Vec::new();
     let mut autos = Vec::new();
     for spec in specs {
-        let col = spec.col;
-        let row = spec.row;
-        match (col, row) {
-            (AxisPos::Fixed(start, end), AxisPos::Fixed(row, row_end)) => {
-                mark(&mut occupied, start, end, row, row_end, columns);
-                placed.push(spec.placed(start, end, row, row_end));
+        let (major, minor) = flow_axes(&spec, flows_down);
+        match (major, minor) {
+            (AxisPos::Fixed(major, major_end), AxisPos::Fixed(minor, minor_end)) => {
+                let (major, major_end, minor, minor_end) = (*major, *major_end, *minor, *minor_end);
+                slots.mark(major, major_end - major, minor, minor_end - minor);
+                placed.push(spec.placed_at(flows_down, major, major_end, minor, minor_end));
             }
             _ => autos.push(spec),
         }
     }
     autos.sort_by_key(|spec| (spec.order, spec.index));
+    let minor_count = if flows_down {
+        columns
+    } else {
+        (*row_count).max(1)
+    };
+    let mut cursor = Cursor { major: 0, minor: 0 };
     for spec in autos {
-        let (col, col_end, row, row_end) = find_slot(&spec, &occupied, columns)?;
-        mark(&mut occupied, col, col_end, row, row_end, columns);
-        *row_count = (*row_count).max(row_end);
-        placed.push(spec.placed(col, col_end, row, row_end));
+        let (major_pos, minor_pos) = flow_axes(&spec, flows_down);
+        let (major_span, major_fixed) = axis_query(major_pos);
+        let (minor_span, minor_fixed) = axis_query(minor_pos);
+        if major_span == 0 || minor_span == 0 {
+            return Err(LayoutError::unsupported("grid-line", "span"));
+        }
+        let (major, minor) = if ctx.flow.dense {
+            let mut origin = Cursor { major: 0, minor: 0 };
+            slots.next(
+                &mut origin,
+                major_span,
+                major_fixed,
+                minor_span,
+                minor_fixed,
+                minor_count,
+            )
+        } else {
+            slots.next(
+                &mut cursor,
+                major_span,
+                major_fixed,
+                minor_span,
+                minor_fixed,
+                minor_count,
+            )
+        };
+        slots.mark(major, major_span, minor, minor_span);
+        if flows_down {
+            *row_count = (*row_count).max(major + major_span);
+        } else {
+            *row_count = (*row_count).max(minor_count).max(minor + minor_span);
+        }
+        placed.push(spec.placed_at(
+            flows_down,
+            major,
+            major + major_span,
+            minor,
+            minor + minor_span,
+        ));
     }
     Ok(placed)
+}
+
+fn flow_axes<'s>(spec: &'s Spec<'_>, flows_down: bool) -> (&'s AxisPos, &'s AxisPos) {
+    if flows_down {
+        (&spec.row, &spec.col)
+    } else {
+        (&spec.col, &spec.row)
+    }
 }
 
 struct Spec<'a> {
@@ -1804,6 +2141,134 @@ impl<'a> Spec<'a> {
             row,
             col_end,
             row_end,
+        }
+    }
+
+    /// Converts flow-axis coordinates back to grid coordinates.
+    fn placed_at(
+        self,
+        flows_down: bool,
+        major: usize,
+        major_end: usize,
+        minor: usize,
+        minor_end: usize,
+    ) -> Placed<'a> {
+        if flows_down {
+            self.placed(minor, minor_end, major, major_end)
+        } else {
+            self.placed(major, major_end, minor, minor_end)
+        }
+    }
+}
+
+/// Auto-placement cursor on the flow axis (`major`) and the other axis.
+struct Cursor {
+    major: usize,
+    minor: usize,
+}
+
+/// Occupied cells in flow-axis coordinates.
+struct SlotGrid {
+    rows: Vec<Vec<bool>>,
+    width: usize,
+}
+
+impl SlotGrid {
+    fn new(width: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            width,
+        }
+    }
+
+    fn fits(&self, major: usize, major_span: usize, minor: usize, minor_span: usize) -> bool {
+        !self
+            .rows
+            .iter()
+            .skip(major)
+            .take(major_span)
+            .any(|cells| cells.iter().skip(minor).take(minor_span).any(|cell| *cell))
+    }
+
+    fn mark(&mut self, major: usize, major_span: usize, minor: usize, minor_span: usize) {
+        let end = minor.saturating_add(minor_span);
+        if end > self.width {
+            self.width = end;
+            for cells in &mut self.rows {
+                cells.resize(end, false);
+            }
+        }
+        while self.rows.len() < major.saturating_add(major_span) {
+            self.rows.push(vec![false; self.width]);
+        }
+        for cells in self.rows.iter_mut().skip(major).take(major_span) {
+            if minor < cells.len() {
+                let stop = end.min(cells.len());
+                cells[minor..stop].fill(true);
+            }
+        }
+    }
+
+    /// Places one item at the earliest slot at or after the cursor.
+    ///
+    /// Spec: CSS Grid 1 §8.5 step 4. A definite major position sets the cursor's
+    /// major coordinate; a definite minor position sets its minor coordinate and
+    /// only moves the major coordinate forward when the minor coordinate moves
+    /// backwards.
+    fn next(
+        &self,
+        cursor: &mut Cursor,
+        major_span: usize,
+        major_fixed: Option<usize>,
+        minor_span: usize,
+        minor_fixed: Option<usize>,
+        minor_count: usize,
+    ) -> (usize, usize) {
+        match (major_fixed, minor_fixed) {
+            (Some(major), None) => {
+                if major < cursor.major {
+                    cursor.minor += 1;
+                }
+                cursor.major = major;
+                let mut minor = cursor.minor;
+                while !self.fits(major, major_span, minor, minor_span) {
+                    minor += 1;
+                }
+                cursor.minor = minor;
+                (major, minor)
+            }
+            (None, Some(minor)) => {
+                if minor < cursor.minor {
+                    cursor.major += 1;
+                }
+                cursor.minor = minor;
+                let mut major = cursor.major;
+                while !self.fits(major, major_span, minor, minor_span) {
+                    major += 1;
+                }
+                cursor.major = major;
+                (major, minor)
+            }
+            (None, None) => {
+                let limit = minor_count.max(minor_span);
+                let mut major = cursor.major;
+                let mut minor = cursor.minor;
+                loop {
+                    if minor + minor_span > limit {
+                        major += 1;
+                        minor = 0;
+                        continue;
+                    }
+                    if self.fits(major, major_span, minor, minor_span) {
+                        break;
+                    }
+                    minor += 1;
+                }
+                cursor.major = major;
+                cursor.minor = minor;
+                (major, minor)
+            }
+            (Some(major), Some(minor)) => (major, minor),
         }
     }
 }
@@ -1873,72 +2338,11 @@ fn collect<'a>(
     Ok((specs, needed))
 }
 
-fn find_slot(
-    spec: &Spec<'_>,
-    occupied: &[Vec<bool>],
-    columns: usize,
-) -> Result<(usize, usize, usize, usize), LayoutError> {
-    let (col_span, col_fixed) = axis_query(&spec.col);
-    let (row_span, row_fixed) = axis_query(&spec.row);
-    if col_span == 0 {
-        return Err(LayoutError::unsupported("grid-column", "span"));
-    }
-    let (col, row) = match (col_fixed, row_fixed) {
-        (Some(col), Some(row)) => (col, row),
-        (Some(col), None) => (col, first_row(occupied, col, col_span, row_span)),
-        (None, Some(row)) => (first_col(occupied, row, row_span, col_span, columns)?, row),
-        (None, None) => first_cell(occupied, col_span, row_span, columns),
-    };
-    Ok((col, col + col_span, row, row + row_span))
-}
-
 fn axis_query(pos: &AxisPos) -> (usize, Option<usize>) {
     match pos {
         AxisPos::Auto(span) => (*span, None),
         AxisPos::Fixed(start, end) => (end.saturating_sub(*start), Some(*start)),
     }
-}
-
-fn first_row(occupied: &[Vec<bool>], col: usize, col_span: usize, row_span: usize) -> usize {
-    let last = occupied.len();
-    for row in 0..=last {
-        if fits(occupied, col, col + col_span, row, row + row_span) {
-            return row;
-        }
-    }
-    last
-}
-
-fn first_col(
-    occupied: &[Vec<bool>],
-    row: usize,
-    row_span: usize,
-    col_span: usize,
-    columns: usize,
-) -> Result<usize, LayoutError> {
-    for col in 0..=columns.saturating_sub(col_span) {
-        if fits(occupied, col, col + col_span, row, row + row_span) {
-            return Ok(col);
-        }
-    }
-    Err(LayoutError::unsupported("grid-column", "occupied"))
-}
-
-fn first_cell(
-    occupied: &[Vec<bool>],
-    col_span: usize,
-    row_span: usize,
-    columns: usize,
-) -> (usize, usize) {
-    let last = occupied.len();
-    for row in 0..=last {
-        for col in 0..=columns.saturating_sub(col_span) {
-            if fits(occupied, col, col + col_span, row, row + row_span) {
-                return (col, row);
-            }
-        }
-    }
-    (0, last)
 }
 
 fn fits(occupied: &[Vec<bool>], col: usize, col_end: usize, row: usize, row_end: usize) -> bool {
@@ -1978,7 +2382,6 @@ fn mark(
 }
 
 struct Measured {
-    bases: Vec<f64>,
     blocks: Vec<BlockSpan>,
 }
 
@@ -1993,9 +2396,7 @@ fn measure(
     ctx: &GridCtx<'_>,
     columns: &[f64],
     col_collapsed: &[bool],
-    row_count: usize,
 ) -> Result<Measured, LayoutError> {
-    let mut bases = vec![0.0; row_count];
     let mut blocks = Vec::with_capacity(items.len());
     for item in items {
         if establishes_subgrid(item.element.style, "grid-template-rows") {
@@ -2012,27 +2413,13 @@ fn measure(
         // Spec: CSS Grid 1 §10.2. Auto margins are zero while track sizes
         // are calculated; definite margins still contribute.
         let outer = laid.fragment.rect.height + margins.top.fixed + margins.bottom.fixed;
-        add_content(&mut bases, ctx.rows.len(), item.row, item.row_end, outer);
         blocks.push(BlockSpan {
             start: item.row,
             end: item.row_end,
             outer,
         });
     }
-    Ok(Measured { bases, blocks })
-}
-
-fn add_content(bases: &mut [f64], explicit: usize, start: usize, end: usize, outer: f64) {
-    let rows: Vec<usize> = (start..end)
-        .filter(|row| *row >= explicit && *row < bases.len())
-        .collect();
-    if rows.is_empty() {
-        return;
-    }
-    let share = outer / unit_px(rows.len());
-    for row in rows {
-        bases[row] = bases[row].max(share);
-    }
+    Ok(Measured { blocks })
 }
 
 fn put_items(
@@ -2380,8 +2767,16 @@ enum RawLine {
     Auto,
     Index(i32),
     Span(usize),
-    Name { nth: i32, name: String },
-    SpanName { nth: i32, name: String },
+    /// A `<custom-ident>` line reference. `nth` is `None` for the bare form,
+    /// which may match a named grid area before a line.
+    Name {
+        nth: Option<i32>,
+        name: String,
+    },
+    SpanName {
+        nth: i32,
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -2403,6 +2798,22 @@ fn axis_lines(
     start: &str,
     end: &str,
 ) -> Result<(RawLine, RawLine), LayoutError> {
+    // Spec: CSS Grid 1 §8.4. The `grid-area` shorthand sets row-start,
+    // column-start, row-end, and column-end in that order.
+    if let Some(value) = style.get("grid-area") {
+        let parts = area_parts(value)?;
+        let first = parts.first().cloned().unwrap_or(RawLine::Auto);
+        let column_start = parts.get(1).cloned().unwrap_or_else(|| first.clone());
+        let (from, to) = if shorthand == "grid-column" {
+            (
+                column_start.clone(),
+                parts.get(3).cloned().unwrap_or(column_start),
+            )
+        } else {
+            (first.clone(), parts.get(2).cloned().unwrap_or(first))
+        };
+        return Ok((from, to));
+    }
     if let Some(value) = style.get(shorthand) {
         return parse_axis_value(value, shorthand);
     }
@@ -2412,6 +2823,41 @@ fn axis_lines(
     ))
 }
 
+/// Splits a `grid-area` value into one to four line contributions.
+fn area_parts(value: &PropertyValue) -> Result<Vec<RawLine>, LayoutError> {
+    const NAME: &str = "grid-area";
+    match value {
+        PropertyValue::Keyword(keyword) if keyword == "auto" => Ok(vec![RawLine::Auto]),
+        PropertyValue::Keyword(keyword) => Ok(vec![RawLine::Name {
+            nth: None,
+            name: keyword.clone(),
+        }]),
+        PropertyValue::Number(number) => Ok(vec![RawLine::Index(finite_i32(*number, NAME)?)]),
+        PropertyValue::Tokens(tokens) => {
+            let mut parts = Vec::new();
+            let mut index = 0;
+            loop {
+                let (line, next) = read_line(tokens, index, NAME)?;
+                parts.push(line);
+                index = skip_ws(tokens, next);
+                if index == tokens.len() {
+                    break;
+                }
+                if !matches!(
+                    tokens.get(index),
+                    Some(ComponentValue::PreservedToken(Token::Delim('/')))
+                ) || parts.len() == 4
+                {
+                    return Err(bad(NAME, tokens));
+                }
+                index += 1;
+            }
+            Ok(parts)
+        }
+        other => Err(LayoutError::unsupported(NAME, &other.serialize())),
+    }
+}
+
 fn parse_single(value: Option<&PropertyValue>, name: &str) -> Result<RawLine, LayoutError> {
     let Some(value) = value else {
         return Ok(RawLine::Auto);
@@ -2419,7 +2865,7 @@ fn parse_single(value: Option<&PropertyValue>, name: &str) -> Result<RawLine, La
     match value {
         PropertyValue::Keyword(keyword) if keyword == "auto" => Ok(RawLine::Auto),
         PropertyValue::Keyword(keyword) => Ok(RawLine::Name {
-            nth: 1,
+            nth: None,
             name: keyword.clone(),
         }),
         PropertyValue::Number(number) => Ok(RawLine::Index(finite_i32(*number, name)?)),
@@ -2439,7 +2885,7 @@ fn parse_axis_value(value: &PropertyValue, name: &str) -> Result<(RawLine, RawLi
         PropertyValue::Keyword(keyword) if keyword == "auto" => Ok((RawLine::Auto, RawLine::Auto)),
         PropertyValue::Keyword(keyword) => Ok((
             RawLine::Name {
-                nth: 1,
+                nth: None,
                 name: keyword.clone(),
             },
             RawLine::Auto,
@@ -2512,7 +2958,7 @@ fn read_line(
             {
                 return Ok((
                     RawLine::Name {
-                        nth: line,
+                        nth: Some(line),
                         name: ident.to_ascii_lowercase(),
                     },
                     next + 1,
@@ -2550,7 +2996,7 @@ fn read_span(
             let (nth, next) = trailing_nth(tokens, index + 1, name)?;
             Ok((
                 RawLine::SpanName {
-                    nth,
+                    nth: nth.unwrap_or(1),
                     name: ident.to_ascii_lowercase(),
                 },
                 next,
@@ -2580,44 +3026,55 @@ fn read_span(
     }
 }
 
+/// Reads an optional trailing `<integer>` after a line name.
+///
+/// The integer is `None` when absent, which distinguishes the bare
+/// `<custom-ident>` form that may name a grid area.
 fn trailing_nth(
     tokens: &[ComponentValue],
     index: usize,
     name: &str,
-) -> Result<(i32, usize), LayoutError> {
+) -> Result<(Option<i32>, usize), LayoutError> {
     let index = skip_ws(tokens, index);
     let Some(ComponentValue::PreservedToken(token)) = tokens.get(index) else {
-        return Ok((1, index));
+        return Ok((None, index));
     };
     let Some(value) = number_token(token) else {
-        return Ok((1, index));
+        return Ok((None, index));
     };
-    Ok((finite_i32(value, name)?, index + 1))
+    Ok((Some(finite_i32(value, name)?), index + 1))
 }
 
 fn bind_lines(
     lines: (RawLine, RawLine),
     names: &[Vec<String>],
 ) -> Result<(GridLine, GridLine), LayoutError> {
-    let start = bind_line(lines.0, names, None)?;
+    let start = bind_line(lines.0, names, None, LineSide::Start)?;
     let origin = match start {
         GridLine::Index(index) if index > 0 => Some(usize_from_i32(index - 1)?),
         _ => None,
     };
-    let end = bind_line(lines.1, names, origin)?;
+    let end = bind_line(lines.1, names, origin, LineSide::End)?;
     Ok((start, end))
+}
+
+#[derive(Clone, Copy)]
+enum LineSide {
+    Start,
+    End,
 }
 
 fn bind_line(
     line: RawLine,
     names: &[Vec<String>],
     after: Option<usize>,
+    side: LineSide,
 ) -> Result<GridLine, LayoutError> {
     match line {
         RawLine::Auto => Ok(GridLine::Auto),
         RawLine::Index(index) => Ok(GridLine::Index(index)),
         RawLine::Span(span) => Ok(GridLine::Span(span)),
-        RawLine::Name { nth, name } => css_line(named_line(names, &name, nth, None)?),
+        RawLine::Name { nth, name } => css_line(area_or_named_line(names, &name, nth, side)?),
         RawLine::SpanName { nth, name } => {
             let Some(after) = after else {
                 return Err(LayoutError::unsupported("grid-line", "name"));
@@ -2625,6 +3082,34 @@ fn bind_line(
             css_line(named_line(names, &name, nth, Some(after))?)
         }
     }
+}
+
+/// Resolves a `<custom-ident>` placement against a named grid area first.
+///
+/// Spec: CSS Grid 1 §8.3. A bare `grid-row-start: foo` prefers the first line
+/// named `foo-start` (`foo-end` for an end property), which named grid areas
+/// generate implicitly. The numbered form and the fallback count lines named
+/// `foo`.
+fn area_or_named_line(
+    names: &[Vec<String>],
+    name: &str,
+    nth: Option<i32>,
+    side: LineSide,
+) -> Result<usize, LayoutError> {
+    if nth.is_none() {
+        let suffix = match side {
+            LineSide::Start => "-start",
+            LineSide::End => "-end",
+        };
+        let prefixed = format!("{name}{suffix}");
+        if names
+            .iter()
+            .any(|line| line.iter().any(|item| item == &prefixed))
+        {
+            return named_line(names, &prefixed, 1, None);
+        }
+    }
+    named_line(names, name, nth.unwrap_or(1), None)
 }
 
 fn css_line(index: usize) -> Result<GridLine, LayoutError> {
@@ -2936,8 +3421,9 @@ fn push_track(
         ComponentValue::PreservedToken(Token::Dimension { value, unit, .. })
             if unit.eq_ignore_ascii_case("fr") =>
         {
+            // Spec: CSS Grid 1 §7.2.4. A bare `<flex>` implies `minmax(auto, <flex>)`.
             tracks.push(Track::Fr {
-                min: 0.0,
+                min: TrackSizing::Auto,
                 share: value.max(0.0),
             });
             Ok(())
@@ -3228,7 +3714,7 @@ fn repeat_size(track: Track) -> Option<f64> {
     match track {
         Track::Px(px) => Some(px.max(0.0)),
         Track::Fit { max, .. } => Some(max.max(0.0)),
-        Track::Fr { min, .. } => Some(min.max(0.0)),
+        Track::Fr { min, .. } => fixed_sizing(min),
         Track::Content { min, max } => repeat_bound(max).or_else(|| repeat_bound(min)),
     }
 }
@@ -3242,21 +3728,24 @@ fn parse_minmax(args: &[ComponentValue], parse: &TrackParse<'_>) -> Result<Track
         args.get(index)
         && unit.eq_ignore_ascii_case("fr")
     {
-        let TrackSizing::Fixed(min) = min else {
-            return Err(LayoutError::unsupported(parse.name, "auto"));
-        };
+        // Spec: CSS Grid 1 §7.2.4. A `<flex>` maximum keeps the track's minimum
+        // track sizing function, which may be intrinsic (`minmax(auto, 1fr)`).
         return Ok(Track::Fr {
             min,
             share: value.max(0.0),
         });
     }
     let max = track_sizing(args, &mut index, parse)?;
+    Ok(content_or_fit(min, max))
+}
+
+fn content_or_fit(min: TrackSizing, max: TrackSizing) -> Track {
     match (min, max) {
-        (TrackSizing::Fixed(min), TrackSizing::Fixed(max)) => Ok(Track::Fit {
+        (TrackSizing::Fixed(min), TrackSizing::Fixed(max)) => Track::Fit {
             min,
             max: max.max(min),
-        }),
-        _ => Ok(Track::Content { min, max }),
+        },
+        _ => Track::Content { min, max },
     }
 }
 

@@ -6424,21 +6424,33 @@ fn subgrid_clamps_a_line_past_its_explicit_grid() -> Result<(), String> {
 
 #[test]
 fn subgrid_on_the_root_computes_to_none() -> Result<(), String> {
+    // Spec: CSS Grid 2 §7.2. `subgrid` on a box that is not a grid item computes
+    // to `none`, so the container keeps one implicit auto-sized column.
     let root_style = styles(&[
         ("display", "grid"),
         ("width", "100px"),
         ("grid-template-columns", "subgrid"),
     ]);
     let item = styles(&[("display", "block"), ("height", "10px")]);
-    expect_unsupported(
-        layout(
-            &element(&root_style, vec![grid_child(&item)]),
-            &fonts()?,
-            &ConstraintSpace::horizontal(100.0),
-        ),
-        "grid-template-columns",
-        "missing",
+    let laid = layout(
+        &element(&root_style, vec![grid_child(&item)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(100.0),
     )
+    .map_err(|err| err.to_string())?;
+    near("item x", laid.fragment_tree.root.children[0].rect.x, 0.0)?;
+    near(
+        "item width",
+        laid.fragment_tree.root.children[0].rect.width,
+        100.0,
+    )?;
+    near(
+        "item height",
+        laid.fragment_tree.root.children[0].rect.height,
+        10.0,
+    )?;
+    near("grid height", laid.fragment_tree.root.rect.height, 10.0)?;
+    Ok(())
 }
 
 #[test]
@@ -7487,4 +7499,416 @@ fn math_script_arity_is_explicit() -> Result<(), String> {
         "math",
         "script-arity",
     )
+}
+
+#[test]
+fn grid_auto_flow_dense_backfills_an_earlier_hole() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.5 step 4. The default sparse packing keeps a
+    // forward-only cursor; `dense` restarts it so the earlier hole is filled.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "100px"),
+        ("grid-template-columns", "50px 50px"),
+    ]);
+    let dense_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "100px"),
+        ("grid-template-columns", "50px 50px"),
+        ("grid-auto-flow", "dense"),
+    ]);
+    let fixed = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("height", "10px"),
+    ]);
+    let spanned = styles(&[
+        ("display", "block"),
+        ("grid-column", "span 2"),
+        ("height", "10px"),
+    ]);
+    let free = styles(&[("display", "block"), ("height", "10px")]);
+    let row_dense_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "100px"),
+        ("grid-template-columns", "50px 50px"),
+        ("grid-auto-flow", "row dense"),
+    ]);
+    for (label, style, last_y, height) in [
+        ("sparse", &root_style, 20.0, 30.0),
+        ("dense", &dense_style, 0.0, 20.0),
+        ("row dense", &row_dense_style, 0.0, 20.0),
+    ] {
+        let root = element(
+            style,
+            vec![grid_child(&fixed), grid_child(&spanned), grid_child(&free)],
+        );
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+            .map_err(|err| format!("{label}: {err}"))?;
+        let kids = &laid.fragment_tree.root.children;
+        near(&format!("{label} fixed x"), kids[0].rect.x, 50.0)?;
+        near(&format!("{label} spanned y"), kids[1].rect.y, 10.0)?;
+        near(&format!("{label} spanned width"), kids[1].rect.width, 100.0)?;
+        near(&format!("{label} free x"), kids[2].rect.x, 0.0)?;
+        near(&format!("{label} free y"), kids[2].rect.y, last_y)?;
+        near(
+            &format!("{label} height"),
+            laid.fragment_tree.root.rect.height,
+            height,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn grid_auto_flow_column_fills_each_column_then_wraps() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.7 and §8.5. In `column` flow items fill down a column
+    // and implicit columns are added to the end.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "200px"),
+        ("grid-template-rows", "30px 30px"),
+        ("grid-auto-columns", "40px"),
+        ("grid-auto-flow", "column"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![grid_child(&item), grid_child(&item), grid_child(&item)],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("first width", kids[0].rect.width, 40.0)?;
+    near("second x", kids[1].rect.x, 0.0)?;
+    near("second y", kids[1].rect.y, 30.0)?;
+    near("third x", kids[2].rect.x, 40.0)?;
+    near("third y", kids[2].rect.y, 0.0)?;
+    near("grid height", laid.fragment_tree.root.rect.height, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn named_areas_place_items_from_the_template() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.3 and §8.4. `grid-area` names the area's edges.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "100px"),
+        ("grid-template-areas", "\"a a\" \"b c\""),
+        ("grid-template-columns", "50px 50px"),
+        ("grid-template-rows", "20px 20px"),
+    ]);
+    let a = styles(&[("display", "block"), ("grid-area", "a")]);
+    let b = styles(&[("display", "block"), ("grid-area", "b")]);
+    let c = styles(&[("display", "block"), ("grid-area", "c")]);
+    let root = element(
+        &root_style,
+        vec![grid_child(&a), grid_child(&b), grid_child(&c)],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a x", kids[0].rect.x, 0.0)?;
+    near("a y", kids[0].rect.y, 0.0)?;
+    near("a width", kids[0].rect.width, 100.0)?;
+    near("a height", kids[0].rect.height, 20.0)?;
+    near("b x", kids[1].rect.x, 0.0)?;
+    near("b y", kids[1].rect.y, 20.0)?;
+    near("b width", kids[1].rect.width, 50.0)?;
+    near("c x", kids[2].rect.x, 50.0)?;
+    near("c y", kids[2].rect.y, 20.0)?;
+    near("grid height", laid.fragment_tree.root.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn explicit_line_wins_over_a_named_area_edge() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.3. A bare `<custom-ident>` prefers the area's
+    // `<ident>-start`/`<ident>-end` line unless one was declared earlier.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "80px"),
+        ("grid-template-areas", "\". a\" \"b a\""),
+        ("grid-template-columns", "[a-start] 40px 40px"),
+        ("grid-template-rows", "20px 20px"),
+    ]);
+    let whole = styles(&[
+        ("display", "block"),
+        ("grid-column", "a / a"),
+        ("height", "10px"),
+    ]);
+    let b = styles(&[
+        ("display", "block"),
+        ("grid-column", "b / b"),
+        ("height", "10px"),
+    ]);
+    let root = element(&root_style, vec![grid_child(&whole), grid_child(&b)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("whole x", kids[0].rect.x, 0.0)?;
+    near("whole width", kids[0].rect.width, 80.0)?;
+    near("b x", kids[1].rect.x, 0.0)?;
+    near("b width", kids[1].rect.width, 40.0)?;
+    near("b y", kids[1].rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_area_four_values_place_all_four_edges() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.4. `grid-area: row-start / col-start / row-end /
+    // col-end` sets the four longhands in order.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "60px"),
+        ("grid-template-columns", "10px 20px 30px"),
+        ("grid-template-rows", "10px 20px"),
+    ]);
+    let item = styles(&[("display", "block"), ("grid-area", "2 / 2 / 3 / 4")]);
+    let laid = layout(
+        &element(&root_style, vec![grid_child(&item)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(60.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kid = &laid.fragment_tree.root.children[0];
+    near("x", kid.rect.x, 10.0)?;
+    near("y", kid.rect.y, 10.0)?;
+    near("width", kid.rect.width, 50.0)?;
+    near("height", kid.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_auto_rows_cycles_definite_implicit_tracks() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.6. Implicit rows repeat the `grid-auto-rows` list.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "40px"),
+        ("grid-template-columns", "40px"),
+        ("grid-template-rows", "20px"),
+        ("grid-auto-rows", "30px 50px"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![grid_child(&item), grid_child(&item), grid_child(&item)],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(40.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("second y", kids[1].rect.y, 20.0)?;
+    near("third y", kids[2].rect.y, 50.0)?;
+    near("grid height", laid.fragment_tree.root.rect.height, 100.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_auto_areas_size_area_only_tracks() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.1. Rows and columns defined only by
+    // `grid-template-areas` take their size from `grid-auto-*`.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "120px"),
+        ("grid-template-areas", "\"a b\""),
+        ("grid-auto-columns", "60px"),
+        ("grid-auto-rows", "25px"),
+    ]);
+    let a = styles(&[("display", "block"), ("grid-area", "a")]);
+    let b = styles(&[("display", "block"), ("grid-area", "b")]);
+    let laid = layout(
+        &element(&root_style, vec![grid_child(&a), grid_child(&b)]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(120.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("a x", kids[0].rect.x, 0.0)?;
+    near("a width", kids[0].rect.width, 60.0)?;
+    near("a height", kids[0].rect.height, 25.0)?;
+    near("b x", kids[1].rect.x, 60.0)?;
+    near("b width", kids[1].rect.width, 60.0)?;
+    Ok(())
+}
+
+#[test]
+fn minmax_accepts_an_intrinsic_minimum_before_fr() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.2.4. `minmax(auto, 1fr)` and
+    // `minmax(min-content, 1fr)` are valid: the minimum stays intrinsic while
+    // the maximum is flexible.
+    let item_style = styles(&[("display", "block"), ("grid-row", "1"), ("height", "10px")]);
+    let wide = styles(&[
+        ("display", "block"),
+        ("width", "60px"),
+        ("grid-row", "1"),
+        ("height", "10px"),
+    ]);
+    let second = styles(&[
+        ("display", "block"),
+        ("grid-column", "2"),
+        ("grid-row", "1"),
+        ("height", "10px"),
+    ]);
+    for columns in ["minmax(auto, 1fr) 100px", "minmax(min-content, 1fr) 100px"] {
+        let root_style = styles(&[
+            ("display", "grid"),
+            ("justify-content", "start"),
+            ("width", "200px"),
+            ("grid-template-columns", columns),
+        ]);
+        let first = styles(&[
+            ("display", "block"),
+            ("grid-column", "1"),
+            ("grid-row", "1"),
+            ("width", "60px"),
+            ("height", "10px"),
+        ]);
+        let root = element(&root_style, vec![grid_child(&first), grid_child(&second)]);
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| format!("{columns}: {err}"))?;
+        let kids = &laid.fragment_tree.root.children;
+        near(&format!("{columns} first"), kids[0].rect.width, 60.0)?;
+        near(&format!("{columns} second x"), kids[1].rect.x, 100.0)?;
+        near(
+            &format!("{columns} second width"),
+            kids[1].rect.width,
+            100.0,
+        )?;
+    }
+    // The bare `fr` minimum is `auto`, so it never shrinks under the item.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "50px"),
+        ("grid-template-columns", "1fr"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![grid_child(&wide), grid_child(&item_style)],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(50.0))
+        .map_err(|err| err.to_string())?;
+    near(
+        "fr minimum",
+        laid.fragment_tree.root.children[0].rect.width,
+        60.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn invalid_track_functions_are_unsupported() -> Result<(), String> {
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    for (columns, property, value) in [
+        ("minmax(1fr, 100px)", "grid-template-columns", "fr"),
+        ("fit-content(auto)", "grid-template-columns", "fit-content"),
+        ("fit-content(1fr)", "grid-template-columns", "fr"),
+        ("minmax(10px)", "grid-template-columns", "minmax"),
+    ] {
+        let root_style = styles(&[
+            ("display", "grid"),
+            ("width", "100px"),
+            ("grid-template-columns", columns),
+        ]);
+        expect_unsupported(
+            layout(
+                &element(&root_style, vec![grid_child(&item)]),
+                &fonts()?,
+                &ConstraintSpace::horizontal(100.0),
+            ),
+            property,
+            value,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_named_area_templates_are_unsupported() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.3. Rows must have equal cell counts and each name
+    // must fill a rectangle.
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    for (areas, value) in [
+        ("\"a b\" \"a\"", "cell-count"),
+        ("\"a b\" \"a a\"", "area-shape"),
+        ("\"a #\"", "trash"),
+    ] {
+        let root_style = styles(&[
+            ("display", "grid"),
+            ("width", "100px"),
+            ("grid-template-areas", areas),
+        ]);
+        expect_unsupported(
+            layout(
+                &element(&root_style, vec![grid_child(&item)]),
+                &fonts()?,
+                &ConstraintSpace::horizontal(100.0),
+            ),
+            "grid-template-areas",
+            value,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_auto_flow_keywords_are_unsupported() -> Result<(), String> {
+    // Spec: CSS Grid 1 §7.7. `row` and `column` are mutually exclusive and
+    // `dense` may appear once.
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    for (flow, value) in [
+        ("row column", "column"),
+        ("dense dense", "dense"),
+        ("sideways", "sideways"),
+    ] {
+        let root_style = styles(&[
+            ("display", "grid"),
+            ("width", "100px"),
+            ("grid-auto-flow", flow),
+        ]);
+        expect_unsupported(
+            layout(
+                &element(&root_style, vec![grid_child(&item)]),
+                &fonts()?,
+                &ConstraintSpace::horizontal(100.0),
+            ),
+            "grid-auto-flow",
+            value,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_grid_without_a_template_has_one_implicit_column() -> Result<(), String> {
+    // Spec: CSS Grid 1 §8.5 step 3. With no explicit columns the implicit grid
+    // is as wide as the largest automatic column span.
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("justify-content", "start"),
+        ("width", "120px"),
+        ("grid-auto-columns", "40px"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "10px")]);
+    let root = element(&root_style, vec![grid_child(&item), grid_child(&item)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(120.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first y", kids[0].rect.y, 0.0)?;
+    near("first width", kids[0].rect.width, 40.0)?;
+    near("second x", kids[1].rect.x, 0.0)?;
+    near("second y", kids[1].rect.y, 10.0)?;
+    near("grid height", laid.fragment_tree.root.rect.height, 20.0)?;
+    Ok(())
 }

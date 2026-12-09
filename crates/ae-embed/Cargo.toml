@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 ae-a11y = { workspace = true }
 ae-devtools = { workspace = true }
+ae-dom = { workspace = true }
+ae-js-vm = { workspace = true }
+ae-runtime = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,31 +1,42 @@
 #![forbid(unsafe_code)]
 
-//! Embedding surface over an accessibility snapshot and a devtools session.
+//! Embedding surface over a live runtime document, an accessibility snapshot,
+//! and a devtools session.
 //!
 //! Spec: Aux Engine SPEC §21. [`Embed::eval_js`] sends CDP `Runtime.evaluate`
 //! through [`ae_devtools::Session`]. Names come from
-//! [`ae_a11y::accessibility_tree`] on the same snapshot.
+//! [`ae_a11y::accessibility_tree`] on the same snapshot. Every session installs
+//! the runtime DOM host from [`ae_runtime`], and
+//! [`ae_devtools::DocumentBridge`] is attached to it, so CDP `DOM.getDocument`
+//! reports the live tree that scripts mutate rather than the accessibility
+//! projection.
 //!
 //! Absent: a headed window, Swift bindings, and Kotlin bindings.
 
 mod json;
 
+use std::cell::Ref;
 use std::fmt;
 
 use ae_a11y::{AccessibleNode, Snapshot, SnapshotError, accessibility_tree};
-use ae_devtools::{Session, SessionError};
+use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
+use ae_dom::{Document, DomError};
+use ae_js_vm::DomHostError;
+use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
 
 use json::Json;
 
 /// C ABI version implemented by this crate and `libaux_engine`.
 pub const ABI_VERSION: u32 = 1;
 
-/// One embedder session. JavaScript state survives across [`Embed::eval_js`].
+/// One embedder session. JavaScript state and the document survive across
+/// [`Embed::eval_js`].
 #[derive(Debug)]
 #[must_use]
 pub struct Embed {
     snapshot: Snapshot,
     session: Session,
+    document: Option<DocumentRef>,
 }
 
 /// A snapshot, session, protocol, or evaluation failure.
@@ -35,6 +46,8 @@ pub enum EmbedError {
     Session(SessionError),
     /// The snapshot was not a valid accessibility tree input.
     Snapshot(SnapshotError),
+    /// The runtime document could not be created.
+    Document(DomError),
     /// CDP returned a protocol error. The value is the error message.
     Protocol(String),
     /// The expression threw or was rejected by the virtual machine.
@@ -48,6 +61,7 @@ impl fmt::Display for EmbedError {
         match self {
             Self::Session(error) => write!(formatter, "embed session: {error}"),
             Self::Snapshot(error) => write!(formatter, "embed snapshot: {error}"),
+            Self::Document(error) => write!(formatter, "embed document: {error}"),
             Self::Protocol(message) => write!(formatter, "embed protocol error: {message}"),
             Self::Exception(message) => write!(formatter, "embed exception: {message}"),
             Self::Response(message) => write!(formatter, "embed response: {message}"),
@@ -60,22 +74,37 @@ impl std::error::Error for EmbedError {
         match self {
             Self::Session(error) => Some(error),
             Self::Snapshot(error) => Some(error),
+            Self::Document(error) => Some(error),
             Self::Protocol(_) | Self::Exception(_) | Self::Response(_) => None,
         }
     }
 }
 
 impl Embed {
-    /// Open a devtools session on `snapshot`.
+    /// Open a devtools session over `snapshot` and install a live runtime
+    /// document in its realm.
     ///
     /// # Errors
-    /// The JavaScript realm could not be constructed.
+    /// The JavaScript realm or the runtime document could not be constructed.
     pub fn new(snapshot: Snapshot) -> Result<Self, EmbedError> {
-        let session = Session::new(snapshot.clone()).map_err(EmbedError::Session)?;
-        Ok(Self { snapshot, session })
+        let mut session = Session::new(snapshot.clone()).map_err(EmbedError::Session)?;
+        let (host, document) = RuntimeDomHost::new().map_err(EmbedError::Document)?;
+        session
+            .install_dom(Box::new(host))
+            .map_err(EmbedError::Session)?;
+        session.attach_document(Box::new(LiveDocument {
+            root: node_handle(document.borrow().root()),
+            document: document.clone(),
+        }));
+        Ok(Self {
+            snapshot,
+            session,
+            document: Some(document),
+        })
     }
 
-    /// Session over an empty snapshot. Useful for expression evaluation.
+    /// Session over an empty snapshot and a fresh document. Useful for
+    /// expression evaluation and DOM inspection.
     ///
     /// # Errors
     /// The empty snapshot or the JavaScript realm was rejected.
@@ -98,6 +127,20 @@ impl Embed {
         evaluated_value(&response)
     }
 
+    /// Answer one CDP JSON-RPC message from this session, including
+    /// `DOM.getDocument` over the live runtime tree.
+    #[must_use]
+    pub fn cdp(&mut self, message: &str) -> String {
+        self.session.cdp(message)
+    }
+
+    /// The live document installed in the session realm, for embedder
+    /// assertions. No script runs while the borrow is held.
+    #[must_use]
+    pub fn document(&self) -> Option<Ref<'_, Document>> {
+        self.document.as_ref().map(|document| document.borrow())
+    }
+
     /// Accessible names from [`accessibility_tree`], in tree order.
     #[must_use]
     pub fn accessible_names(&self) -> Vec<String> {
@@ -113,6 +156,80 @@ impl Embed {
         }
         names
     }
+}
+
+/// The runtime document shared with the realm's DOM host.
+#[derive(Debug)]
+struct LiveDocument {
+    /// The document node's handle, captured once at installation.
+    root: u64,
+    document: DocumentRef,
+}
+
+impl DocumentBridge for LiveDocument {
+    fn document(&mut self) -> u64 {
+        self.root
+    }
+
+    fn node(&mut self, handle: u64) -> Result<RuntimeNode, DomHostError> {
+        let document = self
+            .document
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        runtime_node(&document, handle)
+    }
+}
+
+/// Reads one runtime node through the WHATWG accessors the devtools mapping
+/// needs. Spec: WHATWG DOM §4.4 (`nodeType`, `nodeName`, `nodeValue`,
+/// `childNodes`) and §4.6 (`localName`, attributes).
+fn runtime_node(document: &Document, handle: u64) -> Result<RuntimeNode, DomHostError> {
+    let slot = node_slot(handle);
+    let node_type = document.node_type(slot).map_err(dom_host_error)?;
+    let node_name = document.node_name(slot).map_err(dom_host_error)?;
+    let local_name = if node_type == 1 {
+        Some(
+            document
+                .element_local_name(slot)
+                .map_err(dom_host_error)?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let node_value = match node_type {
+        3 | 8 => Some(
+            document
+                .character_data(slot)
+                .map_err(dom_host_error)?
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    let attributes = if node_type == 1 {
+        document
+            .attribute_pairs_ns(slot)
+            .map_err(dom_host_error)?
+            .into_iter()
+            .map(|attribute| (attribute.name, attribute.value))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut children = Vec::new();
+    let mut child = document.first_child(slot).map_err(dom_host_error)?;
+    while let Some(node) = child {
+        children.push(node_handle(node));
+        child = document.next_sibling(node).map_err(dom_host_error)?;
+    }
+    Ok(RuntimeNode {
+        node_type,
+        node_name,
+        local_name,
+        node_value,
+        attributes,
+        children,
+    })
 }
 
 fn runtime_evaluate_request(expression: &str) -> String {
@@ -187,6 +304,7 @@ fn description_text(remote: &Json) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::json::Json;
     use super::{ABI_VERSION, Embed, EmbedError, evaluated_value};
     use ae_a11y::{Attribute, Snapshot, SnapshotNode};
 
@@ -214,9 +332,130 @@ mod tests {
         Embed::new(snapshot)
     }
 
+    fn parsed(message: &str) -> Result<Json, String> {
+        super::json::parse(message).map_err(|error| error.to_string())
+    }
+
+    fn field<'value>(value: &'value Json, name: &str) -> Result<&'value Json, String> {
+        value
+            .field(name)
+            .ok_or_else(|| format!("missing {name} in {value:?}"))
+    }
+
+    fn child(value: &Json, index: usize) -> Result<&Json, String> {
+        match field(value, "children")? {
+            Json::Array(children) => children
+                .get(index)
+                .ok_or_else(|| format!("missing child {index} in {value:?}")),
+            other => Err(format!("children is not an array: {other:?}")),
+        }
+    }
+
+    fn text_field(value: &Json, name: &str) -> Result<String, String> {
+        match field(value, name)? {
+            Json::String(text) | Json::Number(text) => Ok(text.clone()),
+            other => Err(format!("{name} is not text in {value:?} ({other:?})")),
+        }
+    }
+
+    fn document_root(message: &str) -> Result<Json, String> {
+        let response = parsed(message)?;
+        let result = field(&response, "result")?;
+        field(result, "root").cloned()
+    }
+
     #[test]
     fn abi_version_is_one() {
         assert_eq!(ABI_VERSION, 1);
+    }
+
+    #[test]
+    fn document_is_a_live_global_in_the_session_realm() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+        let tag = embed
+            .eval_js("document.documentElement.tagName")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(tag, "HTML");
+        let created = embed
+            .eval_js("document.body.appendChild(document.createElement('p')).tagName")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(created, "P");
+        let document = embed.document().ok_or("no live document")?;
+        let body = document
+            .first_child(document.root())
+            .map_err(|error| error.to_string())?
+            .and_then(|html| document.first_child(html).ok().flatten())
+            .ok_or("missing body")?;
+        let first = document
+            .first_child(body)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            first.is_some(),
+            "script mutation reached the shared document"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dom_get_document_reports_the_live_runtime_tree() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+        embed
+            .eval_js(
+                "const paragraph = document.createElement('p'); \
+                 paragraph.setAttribute('id', 'go'); \
+                 paragraph.textContent = 'Click'; \
+                 document.body.appendChild(paragraph); \
+                 'ok'",
+            )
+            .map_err(|error| error.to_string())?;
+        let root = document_root(&embed.cdp(r#"{"id":1,"method":"DOM.getDocument"}"#))?;
+        assert_eq!(text_field(&root, "nodeName")?, "#document");
+        assert_eq!(text_field(&root, "nodeType")?, "9");
+
+        let html = child(&root, 0)?;
+        assert_eq!(text_field(html, "nodeName")?, "HTML");
+        assert_eq!(text_field(html, "localName")?, "html");
+
+        let body = child(html, 0)?;
+        assert_eq!(text_field(body, "nodeName")?, "BODY");
+
+        let paragraph = child(body, 0)?;
+        assert_eq!(text_field(paragraph, "nodeName")?, "P");
+        assert_eq!(text_field(paragraph, "localName")?, "p");
+        assert_eq!(
+            field(paragraph, "attributes")?,
+            &Json::Array(vec![
+                Json::String("id".to_owned()),
+                Json::String("go".to_owned()),
+            ])
+        );
+
+        let text = child(paragraph, 0)?;
+        assert_eq!(text_field(text, "nodeName")?, "#text");
+        assert_eq!(text_field(text, "nodeType")?, "3");
+        assert_eq!(text_field(text, "nodeValue")?, "Click");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_get_document_reflects_later_mutations() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+        embed
+            .eval_js("document.body.appendChild(document.createElement('p')); 'ok'")
+            .map_err(|error| error.to_string())?;
+        let first = document_root(&embed.cdp(r#"{"id":2,"method":"DOM.getDocument"}"#))?;
+        let body = child(child(&first, 0)?, 0)?;
+        assert_eq!(text_field(body, "childNodeCount")?, "1");
+
+        embed
+            .eval_js("document.body.appendChild(document.createElement('section')); 'ok'")
+            .map_err(|error| error.to_string())?;
+        let second = document_root(&embed.cdp(r#"{"id":3,"method":"DOM.getDocument"}"#))?;
+        let body = child(child(&second, 0)?, 0)?;
+        assert_eq!(text_field(body, "childNodeCount")?, "2");
+        assert_eq!(text_field(child(body, 0)?, "nodeName")?, "P");
+        assert_eq!(text_field(child(body, 1)?, "nodeName")?, "SECTION");
+        Ok(())
     }
 
     #[test]

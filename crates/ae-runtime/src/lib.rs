@@ -39,7 +39,11 @@ use ae_gc::GcConfig;
 use ae_js_vm::{EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError, WebStorageType};
 use ae_storage::StorageError;
 
-mod dom;
+/// Embedder DOM host over one [`ae_dom::Document`].
+///
+/// Public so a host that installs the realm's `document` can keep the shared
+/// [`dom::DocumentRef`] for devtools and embedder inspection.
+pub mod dom;
 mod storage;
 
 pub use storage::{

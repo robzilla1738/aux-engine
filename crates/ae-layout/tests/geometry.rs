@@ -8237,7 +8237,6 @@ fn flex_nested_flex_item_minimum_sums_a_single_line_container() -> Result<(), St
     Ok(())
 }
 
-
 // --- Inline formatting edges ------------------------------------------------
 //
 // Spec: CSS 2.2 §9.10 (bidi reordering of a line), §10.8 (line height and
@@ -8856,7 +8855,6 @@ fn vertical_align_top_aligns_with_the_line_box_top() -> Result<(), String> {
     Ok(())
 }
 
-
 fn span_styles(
     pairs: &[(&str, &str)],
     colspan: Option<&str>,
@@ -9392,7 +9390,6 @@ fn colspan_and_rowspan_compose_in_one_grid() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn grid_auto_flow_dense_backfills_an_earlier_hole() -> Result<(), String> {
     // Spec: CSS Grid 1 §8.5 step 4. The default sparse packing keeps a
@@ -9805,7 +9802,6 @@ fn a_grid_without_a_template_has_one_implicit_column() -> Result<(), String> {
     Ok(())
 }
 
-
 #[test]
 fn math_limit_arity_is_explicit() -> Result<(), String> {
     let root_style = math_style("block math");
@@ -10178,7 +10174,6 @@ fn math_inline_fraction_scales_its_operands() -> Result<(), String> {
     near("denominator baseline", texts[1].glyphs[0].y, 31.2)?;
     Ok(())
 }
-
 
 // Block margin collapsing edges.
 //
@@ -11250,5 +11245,244 @@ fn clear_without_a_matching_float_does_not_add_clearance() -> Result<(), String>
     // Spec: CSS 2.2 §10.6.7. The root is the BFC root, so its auto height also
     // contains the 30px float even though the flow ends at 25px.
     near("root height", root_fragment.rect.height, 30.0)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Vertical writing modes (CSS Writing Modes 4 §3.1, §5, and §6.1).
+// ---------------------------------------------------------------------------
+
+fn vertical_text_style(mode: &str, extra: &[(&str, &str)]) -> ComputedStyle {
+    let mut pairs = vec![
+        ("display", "block"),
+        ("writing-mode", mode),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ];
+    pairs.extend_from_slice(extra);
+    styles(&pairs)
+}
+
+/// Logical (cluster, x, y) glyph origins. Clusters order the glyphs by source.
+fn glyph_origins(fragment: &Fragment) -> Vec<(u32, f64, f64)> {
+    let mut all = Vec::new();
+    collect(fragment, &mut all);
+    let mut glyphs: Vec<(u32, f64, f64)> = all
+        .iter()
+        .flat_map(|node| node.glyphs.iter())
+        .map(|glyph| (glyph.cluster, glyph.x, glyph.y))
+        .collect();
+    glyphs.sort_by_key(|(cluster, _, _)| *cluster);
+    glyphs
+}
+
+fn lines(root: &Fragment) -> Vec<&Fragment> {
+    root.children
+        .iter()
+        .filter(|child| matches!(child.kind, FragmentKind::Line))
+        .collect()
+}
+
+#[test]
+fn vertical_rl_text_runs_down_and_lines_stack_right_to_left() -> Result<(), String> {
+    let root_style = vertical_text_style("vertical-rl", &[]);
+    let root = element(&root_style, vec![Node::Text("ab cd")]);
+    // The viewport is 200px wide and 50px tall: in a vertical writing mode the
+    // 50px height is the inline size, so each line holds two 20px characters.
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 50.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("root width", root_fragment.rect.width, 40.0)?;
+    near("root height", root_fragment.rect.height, 50.0)?;
+    let glyphs = glyph_origins(root_fragment);
+    if glyphs.len() != 4 {
+        return Err(format!("{} glyphs", glyphs.len()));
+    }
+    expect_numbers(
+        "glyph x",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[24.0, 24.0, 4.0, 4.0],
+    )?;
+    expect_numbers(
+        "glyph y",
+        &glyphs.iter().map(|glyph| glyph.2).collect::<Vec<_>>(),
+        &[0.0, 20.0, 0.0, 20.0],
+    )?;
+    let lines = lines(root_fragment);
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    // Line boxes advance right to left, each 20px (the logical line height) wide.
+    near("first line x", lines[0].rect.x, 20.0)?;
+    near("first line y", lines[0].rect.y, 0.0)?;
+    near("first line width", lines[0].rect.width, 20.0)?;
+    near("first line height", lines[0].rect.height, 50.0)?;
+    near("second line x", lines[1].rect.x, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_lr_text_runs_down_and_lines_stack_left_to_right() -> Result<(), String> {
+    let root_style = vertical_text_style("vertical-lr", &[]);
+    let root = element(&root_style, vec![Node::Text("ab cd")]);
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 50.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("root width", root_fragment.rect.width, 40.0)?;
+    let glyphs = glyph_origins(root_fragment);
+    expect_numbers(
+        "glyph x",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[16.0, 16.0, 36.0, 36.0],
+    )?;
+    expect_numbers(
+        "glyph y",
+        &glyphs.iter().map(|glyph| glyph.2).collect::<Vec<_>>(),
+        &[0.0, 20.0, 0.0, 20.0],
+    )?;
+    let lines = lines(root_fragment);
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    near("first line x", lines[0].rect.x, 0.0)?;
+    near("second line x", lines[1].rect.x, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_rl_blocks_flow_right_to_left_and_keep_their_physical_edges() -> Result<(), String> {
+    let root_style = vertical_text_style("vertical-rl", &[]);
+    let box_style = styles(&[("display", "block"), ("width", "30px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&box_style, Vec::new())),
+            Node::Element(element(&box_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 100.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    // Auto inline size stretches to the 100px viewport height; the block size
+    // is content-based: two 30px-wide children.
+    near("root width", root_fragment.rect.width, 60.0)?;
+    near("root height", root_fragment.rect.height, 100.0)?;
+    let first = block_at(root_fragment, 0)?;
+    near("first x", first.rect.x, 30.0)?;
+    near("first y", first.rect.y, 0.0)?;
+    near("first width", first.rect.width, 30.0)?;
+    near("first height", first.rect.height, 20.0)?;
+    let second = block_at(root_fragment, 1)?;
+    near("second x", second.rect.x, 0.0)?;
+    near("second width", second.rect.width, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_rl_rtl_text_starts_at_the_bottom_edge() -> Result<(), String> {
+    let root_style = vertical_text_style("vertical-rl", &[("direction", "rtl")]);
+    let root = element(&root_style, vec![Node::Text("ab")]);
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 60.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("root width", root_fragment.rect.width, 20.0)?;
+    near("root height", root_fragment.rect.height, 60.0)?;
+    let glyphs = glyph_origins(root_fragment);
+    if glyphs.len() != 2 {
+        return Err(format!("{} glyphs", glyphs.len()));
+    }
+    // An RTL inline base direction runs from the physical bottom upward.
+    near("first glyph x", glyphs[0].1, 4.0)?;
+    near("first glyph y", glyphs[0].2, 40.0)?;
+    near("second glyph y", glyphs[1].2, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn vertical_rl_maps_physical_padding_to_the_inline_and_block_edges() -> Result<(), String> {
+    let root_style = vertical_text_style(
+        "vertical-rl",
+        &[("padding-top", "5px"), ("padding-right", "7px")],
+    );
+    let box_style = styles(&[("display", "block"), ("width", "30px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&box_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &scrolled(200.0, 60.0, 0.0, 0.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    // `padding-top` is the inline-start padding and `padding-right` the
+    // block-start padding for vertical-rl.
+    near("root width", root_fragment.rect.width, 37.0)?;
+    near("root height", root_fragment.rect.height, 60.0)?;
+    let child = block_at(root_fragment, 0)?;
+    near("child x", child.rect.x, 0.0)?;
+    near("child y", child.rect.y, 5.0)?;
+    near("child width", child.rect.width, 30.0)?;
+    near("child height", child.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn a_horizontal_box_inside_a_vertical_context_is_unsupported() -> Result<(), String> {
+    let root_style = vertical_text_style("vertical-rl", &[]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("writing-mode", "horizontal-tb"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &scrolled(200.0, 100.0, 0.0, 0.0)),
+        "writing-mode",
+        "horizontal-tb inside vertical-rl",
+    )
+}
+
+#[test]
+fn vertical_fragmentation_stays_unsupported() -> Result<(), String> {
+    let root_style = vertical_text_style("vertical-rl", &[]);
+    let root = element(&root_style, vec![Node::Text("abcd")]);
+    let mut constraint = scrolled(200.0, 50.0, 0.0, 0.0);
+    constraint.fragmentainer_block_size = Some(24.0);
+    expect_unsupported(
+        layout(&root, &fonts()?, &constraint),
+        "writing-mode",
+        "vertical-rl with fragmentation",
+    )
+}
+
+#[test]
+fn a_vertical_box_inside_a_horizontal_parent_sizes_from_its_content() -> Result<(), String> {
+    // The horizontal parent has an indefinite height, so the vertical child's
+    // inline size is content-based: one unbroken 80px line, 20px block wide.
+    let parent_style = styles(&[("display", "block"), ("font-size", "20px")]);
+    let child_style = vertical_text_style("vertical-rl", &[]);
+    let child = element(&child_style, vec![Node::Text("abcd")]);
+    let root = element(&parent_style, vec![Node::Element(child)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let root_fragment = &tree.fragment_tree.root;
+    near("parent height", root_fragment.rect.height, 80.0)?;
+    let child = block_at(root_fragment, 0)?;
+    near("child x", child.rect.x, 0.0)?;
+    near("child y", child.rect.y, 0.0)?;
+    near("child width", child.rect.width, 20.0)?;
+    near("child height", child.rect.height, 80.0)?;
+    let glyphs = glyph_origins(child);
+    expect_numbers(
+        "glyph x",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[4.0, 4.0, 4.0, 4.0],
+    )?;
+    expect_numbers(
+        "glyph y",
+        &glyphs.iter().map(|glyph| glyph.2).collect::<Vec<_>>(),
+        &[0.0, 20.0, 40.0, 60.0],
+    )?;
     Ok(())
 }

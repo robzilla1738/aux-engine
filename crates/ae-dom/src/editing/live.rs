@@ -20,6 +20,29 @@ pub struct LiveRangeId {
     generation: u32,
 }
 
+impl LiveRangeId {
+    /// Packs this handle into one `u64` as `(generation << 32) | index`.
+    ///
+    /// Embedders that cross a data-only boundary (the JavaScript DOM bridge)
+    /// carry the handle as a single integer. A packed value is opaque: only
+    /// [`LiveRangeId::unpacked`] may interpret it, and the registry still
+    /// generation-checks it, so a forged or stale integer cannot name a live
+    /// range. Generations start at 1, so a packed handle is never zero.
+    #[must_use]
+    pub fn packed(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+
+    /// Reverse of [`LiveRangeId::packed`].
+    #[must_use]
+    pub fn unpacked(raw: u64) -> Self {
+        Self {
+            index: u32::try_from(raw & u64::from(u32::MAX)).unwrap_or_default(),
+            generation: u32::try_from(raw >> 32).unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LiveRangeEntry {
     generation: u32,
@@ -46,7 +69,7 @@ pub(crate) enum RangeTarget {
 }
 
 impl LiveRangeRegistry {
-    fn insert(&mut self, range: Range) -> Result<LiveRangeId, DomError> {
+    pub(crate) fn insert(&mut self, range: Range) -> Result<LiveRangeId, DomError> {
         if let Some(index) = self.free.pop() {
             let entry_index = usize::try_from(index).map_err(|_| DomError::Capacity)?;
             let entry = self

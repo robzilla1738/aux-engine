@@ -164,6 +164,16 @@ pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
 /// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
 /// instance and it holds no state, so the cell carries only its prototype.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
+/// Host-backed `Range` (WHATWG DOM §5.6). `text` stores the packed live-range
+/// handle as decimal; the host owns the live-range registry and the boundary
+/// points. The wrapper is cached by handle, so one live range keeps one
+/// JavaScript identity.
+pub(crate) const KIND_DOM_RANGE: u8 = 47;
+/// Host-backed `StaticRange` (WHATWG DOM §5.7). `keys` holds the four
+/// constructor values as decimal strings, in the order `startContainer`,
+/// `startOffset`, `endContainer`, `endOffset`. A `StaticRange` never joins the
+/// live-range registry, so tree mutation does not move its stored points.
+pub(crate) const KIND_DOM_STATIC_RANGE: u8 = 48;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

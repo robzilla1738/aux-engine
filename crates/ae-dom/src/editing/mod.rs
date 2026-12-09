@@ -294,7 +294,7 @@ fn validate_point(
     // Spec: WHATWG DOM §5.6, set the start/set the end: a doctype is not a valid
     // boundary node. The host binding reports the spec's `InvalidNodeTypeError`.
     if document.columns.kind[index] == NodeKind::DocumentType {
-        return Err(DomError::InvalidNode);
+        return Err(DomError::InvalidNodeType);
     }
     let length = node_length(document, node)?;
     if offset > length {

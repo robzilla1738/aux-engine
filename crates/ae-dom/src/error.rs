@@ -13,6 +13,10 @@ use ae_gc::GcError;
 pub enum DomError {
     /// The [`ae_base::NodeSlot`] is stale or does not name a live node.
     InvalidNode,
+    /// A boundary-point container is a node kind the operation forbids, or the
+    /// node has no parent where one is required (`InvalidNodeTypeError`,
+    /// WHATWG DOM §5.6).
+    InvalidNodeType,
     /// The node does not implement the operation.
     TypeMismatch,
     /// A name failed the DOM character check.
@@ -51,6 +55,9 @@ impl fmt::Display for DomError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidNode => formatter.write_str("stale or unknown DOM node"),
+            Self::InvalidNodeType => {
+                formatter.write_str("node kind is not allowed as a boundary container")
+            }
             Self::TypeMismatch => formatter.write_str("node has the wrong DOM type"),
             Self::InvalidCharacter => formatter.write_str("invalid DOM name"),
             Self::Namespace => formatter.write_str("DOM namespace constraint violated"),

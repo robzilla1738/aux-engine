@@ -1849,6 +1849,11 @@ fn read_instruction_head(input: &str, start: usize) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Annotation ids use the same character set as bare identifiers.
+fn is_annotation_id_char(byte: u8) -> bool {
+    is_id_char(byte)
+}
+
 /// Identifier characters after the `$` sigil. Shared by bare identifiers and
 /// annotation ids.
 /// Spec: WebAssembly 3.0 §6.1.1 (Text Format — Names).

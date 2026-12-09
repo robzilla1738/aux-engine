@@ -5499,7 +5499,8 @@ mod tests {
 
     fn compile(source: &str) -> Result<Vec<u8>, WatError> {
         let tokens = lex_wast(source).map_err(|err| WatError::malformed(err.message))?;
-        let sexps = parse_sexpressions(&tokens).map_err(|err| WatError::malformed(err.message))?;
+        let sexps =
+            parse_sexpressions(&tokens.tokens).map_err(|err| WatError::malformed(err.message))?;
         let Some(module) = sexps.first() else {
             return Err(WatError::malformed("unexpected token"));
         };

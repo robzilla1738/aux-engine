@@ -1,0 +1,227 @@
+//! Embedder DOM host backed by one [`ae_dom::Document`].
+//!
+//! Spec: WHATWG DOM §4 and WHATWG HTML §7.3. The runtime owns the document and
+//! its HTML skeleton (`html`/`body`); the JavaScript realm receives only opaque
+//! `u64` handles. Handles pack a node's index and generation, so a stale slot
+//! is rejected by `ae-dom` instead of aliasing a reused row.
+
+use std::cell::{Ref, RefCell};
+use std::rc::Rc;
+
+use ae_base::NodeSlot;
+use ae_dom::{Document, DomError};
+use ae_js_vm::{DomHost, DomHostError};
+
+/// One runtime document shared between the realm host and the embedder.
+#[derive(Debug)]
+pub(crate) struct RuntimeDomHost {
+    document: Rc<RefCell<Document>>,
+}
+
+/// The embedder-visible half of an installed document.
+pub(crate) type DocumentRef = Rc<RefCell<Document>>;
+
+impl RuntimeDomHost {
+    /// Creates a document with an `<html><body>` skeleton and its realm host.
+    ///
+    /// A fresh document has only a document node. The runtime supplies the
+    /// element child and body that `document.documentElement` and
+    /// `document.body` require (WHATWG HTML §7.3), which no parser in this
+    /// tier would otherwise create.
+    ///
+    /// # Errors
+    /// Returns [`DomError`] when the heap, a node, or a tree operation fails.
+    pub(crate) fn new() -> Result<(Self, DocumentRef), DomError> {
+        let mut document = Document::new()?;
+        let root = document.root();
+        let html = document.create_element("html")?;
+        document.append_child(root, html)?;
+        let body = document.create_element("body")?;
+        document.append_child(html, body)?;
+        let document = Rc::new(RefCell::new(document));
+        Ok((
+            Self {
+                document: Rc::clone(&document),
+            },
+            document,
+        ))
+    }
+
+    fn with<T>(
+        &self,
+        call: impl FnOnce(&mut Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        // Reentrancy is an embedder bug, not a script error: report it instead
+        // of panicking the way `borrow_mut` would.
+        let mut document = self
+            .document
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        call(&mut document).map_err(dom_host_error)
+    }
+
+    fn read<T>(
+        &self,
+        call: impl FnOnce(&Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        let document = self
+            .document
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
+        call(&document).map_err(dom_host_error)
+    }
+}
+
+/// Packs a node slot into the opaque handle the realm stores.
+fn pack(slot: NodeSlot) -> u64 {
+    (u64::from(slot.generation()) << 32) | u64::from(slot.raw_index())
+}
+
+/// Unpacks a handle. A forged handle cannot name another live node because
+/// `ae-dom` compares both index and generation.
+fn unpack(handle: u64) -> NodeSlot {
+    NodeSlot::new(
+        u32::try_from(handle & u64::from(u32::MAX)).unwrap_or_default(),
+        u32::try_from(handle >> 32).unwrap_or_default(),
+    )
+}
+
+fn dom_host_error(error: DomError) -> DomHostError {
+    match error {
+        DomError::TypeMismatch => {
+            DomHostError::TypeMismatch("node has the wrong DOM type for this operation".to_owned())
+        }
+        DomError::NotFound | DomError::InvalidNode => {
+            DomHostError::NotFound("node is not in the expected parent".to_owned())
+        }
+        DomError::HierarchyRequest => {
+            DomHostError::HierarchyRequest("the tree would violate a DOM constraint".to_owned())
+        }
+        DomError::InvalidCharacter => {
+            DomHostError::InvalidCharacter("the name is not a valid DOM name".to_owned())
+        }
+        other => DomHostError::Host(other.to_string()),
+    }
+}
+
+impl DomHost for RuntimeDomHost {
+    fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
+        self.with(|document| document.create_element(name))
+            .map(pack)
+    }
+
+    fn create_text(&mut self, data: &str) -> Result<u64, DomHostError> {
+        self.with(|document| document.create_text(data)).map(pack)
+    }
+
+    fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+        self.with(|document| {
+            document
+                .append_child(unpack(parent), unpack(child))
+                .map(|_| ())
+        })
+    }
+
+    fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError> {
+        self.with(|document| document.get_element_by_id(id))
+            .map(|found| found.map(pack))
+    }
+
+    fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
+        self.with(|document| document.set_attribute(unpack(handle), name, value))
+    }
+
+    fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
+        self.with(|document| {
+            document
+                .attribute(unpack(handle), name)
+                .map(|value| value.map(str::to_owned))
+        })
+    }
+
+    fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| document.text_content(unpack(handle)))
+    }
+
+    fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError> {
+        self.with(|document| document.set_text_content(unpack(handle), text))
+    }
+
+    fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+        self.with(|document| {
+            document
+                .remove_child(unpack(parent), unpack(child))
+                .map(|_| ())
+        })
+    }
+
+    fn node_type(&mut self, handle: u64) -> Result<u16, DomHostError> {
+        self.read(|document| document.node_type(unpack(handle)))
+    }
+
+    fn node_name(&mut self, handle: u64) -> Result<String, DomHostError> {
+        self.read(|document| document.node_name(unpack(handle)))
+    }
+
+    fn handle_of_document(&mut self) -> u64 {
+        pack(self.document.borrow().root())
+    }
+
+    fn document_element(&mut self) -> Result<Option<u64>, DomHostError> {
+        self.read(|document| document.first_child(document.root()))
+            .map(|found| found.map(pack))
+    }
+
+    fn body(&mut self) -> Result<Option<u64>, DomHostError> {
+        self.read(|document| {
+            let Some(html) = document.first_child(document.root())? else {
+                return Ok(None);
+            };
+            let mut child = document.first_child(html)?;
+            while let Some(node) = child {
+                if document.node_type(node)? == 1 && document.node_name(node)? == "BODY" {
+                    return Ok(Some(node));
+                }
+                child = document.next_sibling(node)?;
+            }
+            Ok(None)
+        })
+        .map(|found| found.map(pack))
+    }
+
+    fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        self.read(|document| document.parent(unpack(handle)))
+            .map(|found| found.map(pack))
+    }
+
+    fn child_nodes(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError> {
+        self.read(|document| {
+            let parent = unpack(handle);
+            let mut children = Vec::new();
+            let mut child = document.first_child(parent)?;
+            while let Some(node) = child {
+                children.push(pack(node));
+                child = document.next_sibling(node)?;
+            }
+            Ok(children)
+        })
+    }
+
+    fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        self.read(|document| document.first_child(unpack(handle)))
+            .map(|found| found.map(pack))
+    }
+
+    fn next_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        self.read(|document| document.next_sibling(unpack(handle)))
+            .map(|found| found.map(pack))
+    }
+}
+
+/// A borrowed runtime document for embedder assertions.
+///
+/// Held only while the borrower reads the tree; no script runs during that
+/// borrow.
+pub(crate) fn borrow(document: &DocumentRef) -> Ref<'_, Document> {
+    document.borrow()
+}

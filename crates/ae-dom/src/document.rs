@@ -338,6 +338,145 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
+    /// `Node.nodeType`, WHATWG DOM §4.4.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale or vacant slot.
+    pub fn node_type(&self, node: NodeSlot) -> Result<u16, DomError> {
+        let index = self.must(node)?;
+        match self.columns.kind[index] {
+            NodeKind::Element => Ok(1),
+            NodeKind::Text => Ok(3),
+            NodeKind::Document => Ok(9),
+            NodeKind::DocumentFragment | NodeKind::ShadowRoot => Ok(11),
+            NodeKind::Vacant => Err(DomError::InvalidNode),
+        }
+    }
+
+    /// `Node.nodeName`, WHATWG DOM §4.4. HTML element names are ASCII-uppercase.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot or a missing name.
+    pub fn node_name(&self, node: NodeSlot) -> Result<String, DomError> {
+        let index = self.must(node)?;
+        match self.columns.kind[index] {
+            NodeKind::Document => Ok("#document".to_owned()),
+            NodeKind::Text => Ok("#text".to_owned()),
+            NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
+                Ok("#document-fragment".to_owned())
+            }
+            NodeKind::Element => {
+                let name = self.columns.local_name[index]
+                    .as_deref()
+                    .ok_or(DomError::InvalidNode)?;
+                if self.columns.namespace[index] == Some(Namespace::Html) {
+                    Ok(name.to_ascii_uppercase())
+                } else {
+                    Ok(name.to_owned())
+                }
+            }
+            NodeKind::Vacant => Err(DomError::InvalidNode),
+        }
+    }
+
+    /// `Node.textContent` getter for a document, element, fragment, or text node.
+    ///
+    /// Spec: WHATWG DOM §4.4. Element and fragment results concatenate light
+    /// descendant text nodes in tree order. A document returns the empty string
+    /// here; the JavaScript binding substitutes `null`, as the interface
+    /// requires, without making this data API nullable.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot or missing text row.
+    pub fn text_content(&self, node: NodeSlot) -> Result<String, DomError> {
+        let index = self.must(node)?;
+        match self.columns.kind[index] {
+            NodeKind::Document => Ok(String::new()),
+            NodeKind::Text => Ok(self.columns.text[index]
+                .clone()
+                .ok_or(DomError::InvalidNode)?),
+            NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
+                let mut text = String::new();
+                let mut pending = self.children(node);
+                pending.reverse();
+                while let Some(current) = pending.pop() {
+                    let current_index = self.must(current)?;
+                    match self.columns.kind[current_index] {
+                        NodeKind::Text => text.push_str(
+                            self.columns.text[current_index]
+                                .as_deref()
+                                .ok_or(DomError::InvalidNode)?,
+                        ),
+                        NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
+                            let mut children = self.children(current);
+                            children.reverse();
+                            pending.extend(children);
+                        }
+                        NodeKind::Document | NodeKind::Vacant => {}
+                    }
+                }
+                Ok(text)
+            }
+            NodeKind::Vacant => Err(DomError::InvalidNode),
+        }
+    }
+
+    /// `Node.textContent` setter.
+    ///
+    /// Spec: WHATWG DOM §4.4. A document is a no-op. A text node is wholly
+    /// replaced through [`Document::replace_data`], so character-data mutation
+    /// records and live range boundaries stay consistent. An element or
+    /// fragment replaces its children with one text node, or none when `text`
+    /// is empty.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale slot, or a tree mutation error.
+    pub fn set_text_content(&mut self, node: NodeSlot, text: &str) -> Result<(), DomError> {
+        let index = self.must(node)?;
+        match self.columns.kind[index] {
+            NodeKind::Document => Ok(()),
+            NodeKind::Text => {
+                let length = self.node_length(node)?;
+                self.replace_data(node, 0, length, text)
+            }
+            NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
+                while let Some(child) = self.first_child(node)? {
+                    self.remove_child(node, child)?;
+                }
+                if !text.is_empty() {
+                    let child = self.create_text(text)?;
+                    self.append_child(node, child)?;
+                }
+                Ok(())
+            }
+            NodeKind::Vacant => Err(DomError::InvalidNode),
+        }
+    }
+
+    /// First element in tree order whose `id` attribute equals `id`.
+    ///
+    /// Spec: WHATWG DOM §4.5 `getElementById`. Only the document's light
+    /// descendants are searched; shadow trees are separate trees and are not
+    /// entered.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] when a traversed slot is stale.
+    pub fn get_element_by_id(&self, id: &str) -> Result<Option<NodeSlot>, DomError> {
+        let mut pending = vec![self.root_node];
+        while let Some(node) = pending.pop() {
+            let index = self.must(node)?;
+            if self.columns.kind[index] == NodeKind::Element
+                && self.attribute_at(index, "id") == Some(id)
+            {
+                return Ok(Some(node));
+            }
+            let mut children = self.children(node);
+            children.reverse();
+            pending.extend(children);
+        }
+        Ok(None)
+    }
+
     /// A node's length: UTF-16 code units in character data, or the child count.
     ///
     /// Spec: WHATWG DOM §4.2, node length. This is the upper bound for a boundary

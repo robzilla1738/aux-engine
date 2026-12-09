@@ -19,11 +19,11 @@ use ae_jit_masm::thread_dispatch;
 use ae_js_bytecode::{Program, compile_module, compile_script, rebase};
 use ae_js_syntax::{parse_module, parse_script};
 
-use crate::WebStorageHost;
 use crate::bigint::BigInt;
 use crate::cell::{JsCell, KIND_ARRAY_BUFFER};
 use crate::native;
 use crate::value;
+use crate::{DomHost, WebStorageHost};
 
 pub(crate) const NO_DST: u32 = u32::MAX;
 const ABSENT: u32 = u32::MAX;
@@ -102,6 +102,9 @@ pub struct Realm {
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
     web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder document behind the `document` platform object. `None`
+    /// means no DOM globals are exposed in this realm.
+    dom_host: Option<Box<dyn DomHost>>,
     /// Reads a resolved module id when `import()` asks for a module that is
     /// not already in the active graph.
     module_loader: Option<ModuleSourceLoader>,
@@ -182,6 +185,7 @@ impl Realm {
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
             web_storage_host: None,
+            dom_host: None,
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),
@@ -243,6 +247,68 @@ impl Realm {
                 .map_err(host_gc)?;
         }
         self.web_storage_host = Some(host);
+        Ok(())
+    }
+
+    /// Installs a global `document` and the DOM wrapper prototypes for `host`.
+    ///
+    /// Spec: WHATWG HTML §7.3 (`Window.document`) and WHATWG DOM §4. The realm
+    /// owns capability objects, receiver checks, wrapper identity, and error
+    /// translation; `host` owns the tree and interprets every handle. When no
+    /// host is installed the global does not exist.
+    ///
+    /// `documentElement` and `body` are defined only when the host reports
+    /// them, so a host without an element child exposes neither rather than a
+    /// stub. The wrapper cache is rooted on the heap, so a handle keeps the
+    /// same JavaScript object for the life of the realm.
+    ///
+    /// This lane has no `innerHTML`, events, selectors, or layout.
+    ///
+    /// # Errors
+    /// Returns [`VmError::Host`] when the DOM is already installed, or when
+    /// platform object installation fails.
+    pub fn install_dom(&mut self, host: Box<dyn DomHost>) -> Result<(), VmError> {
+        let already_installed = self
+            .heap
+            .mutate(|scope| {
+                Ok(scope
+                    .handle_from_named_root::<JsCell>(native::DOM_DOCUMENT_ROOT)
+                    .is_ok())
+            })
+            .map_err(host_gc)?;
+        if already_installed {
+            return Err(VmError::Host(
+                "DOM is already installed in this realm".to_owned(),
+            ));
+        }
+        let mut host = host;
+        let document_handle = host.handle_of_document();
+        let document_element = host
+            .document_element()
+            .map_err(|error| VmError::Host(format!("DOM host: {error}")))?;
+        let body = host
+            .body()
+            .map_err(|error| VmError::Host(format!("DOM host: {error}")))?;
+        let installed = self.heap.mutate(|mut scope| {
+            native::install_dom(&mut scope, document_handle, document_element, body)
+                .map_err(host_gc)
+        })?;
+        self.heap
+            .register_named_root(native::DOM_DOCUMENT_ROOT, &installed.document)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_CACHE_ROOT, &installed.cache)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_NODE_PROTO_ROOT, &installed.node_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_ELEMENT_PROTO_ROOT, &installed.element_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_TEXT_PROTO_ROOT, &installed.text_proto)
+            .map_err(host_gc)?;
+        self.dom_host = Some(host);
         Ok(())
     }
 
@@ -331,6 +397,7 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
@@ -347,6 +414,7 @@ impl Realm {
                 buffer_registry,
             )?;
             vm.web_storage_host = web_storage_host.take();
+            vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
             vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
@@ -383,6 +451,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
             ))
@@ -397,6 +466,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                dom,
                 loader,
                 byte_loader,
             )) => {
@@ -407,12 +477,14 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
                 result
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
+                self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
                 Err(error)
@@ -431,6 +503,7 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
@@ -450,6 +523,7 @@ impl Realm {
                 Err(err) => return Err(err),
             };
             vm.web_storage_host = web_storage_host.take();
+            vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
             vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
@@ -473,6 +547,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
             ))
@@ -487,6 +562,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                dom,
                 loader,
                 byte_loader,
             )) => {
@@ -497,12 +573,14 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
                 result
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
+                self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
                 Err(error)
@@ -1457,6 +1535,9 @@ pub(crate) struct Interp<'gc> {
     debugger_hits: u32,
     microtasks: VecDeque<Microtask<'gc>>,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder document for `document` and DOM wrappers. `None` means the
+    /// globals are not installed.
+    pub(crate) dom_host: Option<Box<dyn DomHost>>,
     pub(crate) module_loader: Option<ModuleSourceLoader>,
     pub(crate) module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     pub(crate) script_referrer: String,
@@ -1495,6 +1576,7 @@ pub(crate) struct Interp<'gc> {
     pub(crate) fuel: u64,
 }
 
+mod dom;
 mod exec_eval;
 mod exec_run;
 mod promise;

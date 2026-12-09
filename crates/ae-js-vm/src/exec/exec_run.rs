@@ -577,6 +577,7 @@ impl<'gc> Interp<'gc> {
             debugger_hits: 0,
             microtasks: std::collections::VecDeque::new(),
             web_storage_host: None,
+            dom_host: None,
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),

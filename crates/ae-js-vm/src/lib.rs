@@ -165,6 +165,111 @@ pub trait WebStorageHost {
     fn clear(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError>;
 }
 
+/// Failure reported by the embedder's DOM implementation.
+///
+/// Spec: WHATWG DOM §2.9 (`DOMException` names). [`DomHostError::TypeMismatch`]
+/// becomes a JavaScript `TypeError`; every other variant becomes a
+/// `DOMException` carrying the cited `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomHostError {
+    /// The receiver or argument has the wrong node or value type. DOM
+    /// interfaces raise `TypeError` for these (Web IDL §3.7.1).
+    TypeMismatch(String),
+    /// The handle is stale, or the child is not in the parent
+    /// (`NotFoundError`, WHATWG DOM §4.2.3).
+    NotFound(String),
+    /// The operation would violate a tree constraint
+    /// (`HierarchyRequestError`, WHATWG DOM §4.2.3).
+    HierarchyRequest(String),
+    /// A name failed the DOM character production
+    /// (`InvalidCharacterError`, WHATWG DOM §4.6).
+    InvalidCharacter(String),
+    /// Any other embedder failure (`UnknownError`).
+    Host(String),
+}
+
+impl std::fmt::Display for DomHostError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TypeMismatch(message)
+            | Self::NotFound(message)
+            | Self::HierarchyRequest(message)
+            | Self::InvalidCharacter(message)
+            | Self::Host(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DomHostError {}
+
+/// Host owning the document behind the JavaScript `document` platform object.
+///
+/// Spec: WHATWG DOM §4 (nodes), §4.4 (`Node`), §4.5 (`Document`), §4.6
+/// (`Element`) and WHATWG HTML §7.3 (`Window.document`). The VM owns object
+/// capability, receiver checks, prototypes, and error translation; the host
+/// owns the tree. Handles are opaque `u64` values that only the host may
+/// interpret. A handle the VM did not receive from this host is rejected by
+/// the host, never dereferenced by the VM.
+///
+/// This lane deliberately excludes `innerHTML`, events, selectors, and layout.
+/// Hosts report tree facts only; the boundary is the method list below.
+pub trait DomHost {
+    /// `Document.createElement(name)`; returns the new element handle.
+    fn create_element(&mut self, name: &str) -> Result<u64, DomHostError>;
+    /// `Document.createTextNode(data)`; returns the new text handle.
+    fn create_text(&mut self, data: &str) -> Result<u64, DomHostError>;
+    /// `Node.appendChild(child)`, WHATWG DOM §4.2.3 pre-insert.
+    fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
+    /// `Document.getElementById(id)`.
+    fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError>;
+    /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6.
+    fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError>;
+    /// `Element.getAttribute(name)`; `None` means no such attribute.
+    fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError>;
+    /// `Node.textContent` getter, WHATWG DOM §4.4.
+    ///
+    /// The host returns the element's descendant text, a text node's data, or
+    /// the empty string for a document. The VM substitutes `null` for a
+    /// document because the interface getter requires it.
+    fn text_content(&mut self, handle: u64) -> Result<String, DomHostError>;
+    /// `Node.textContent` setter, WHATWG DOM §4.4. A document is a no-op and
+    /// is handled by the VM before this method runs.
+    fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError>;
+    /// `Node.removeChild(child)`, WHATWG DOM §4.2.3 pre-remove.
+    fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
+    /// `Node.nodeType`, WHATWG DOM §4.4.
+    fn node_type(&mut self, handle: u64) -> Result<u16, DomHostError>;
+    /// `Node.nodeName`, WHATWG DOM §4.4.
+    fn node_name(&mut self, handle: u64) -> Result<String, DomHostError>;
+    /// The document node's handle. `Document` is always `[SameObject]`.
+    fn handle_of_document(&mut self) -> u64;
+
+    /// `Document.documentElement`, or `None` when this host has no element child.
+    ///
+    /// The VM omits the property when this returns `None` instead of exposing
+    /// a stub. The default implements that omission.
+    fn document_element(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `Document.body`, or `None` when this host has no body element.
+    ///
+    /// Omitted like [`DomHost::document_element`].
+    fn body(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `Node.parentNode`; `None` is the legitimately disconnected root.
+    fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
+    /// `Node.childNodes` in tree order. The VM snapshots this per access; the
+    /// returned `NodeList` is not live.
+    fn child_nodes(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError>;
+    /// `Node.firstChild`; `None` is the legitimately childless node.
+    fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
+    /// `Node.nextSibling`; `None` is the legitimately last child.
+    fn next_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
+}
+
 /// Small cage for tests. Two nursery chunks hold the expanded intrinsic surface;
 /// the reservation still clears the guard page.
 #[cfg(test)]
@@ -5832,6 +5937,487 @@ mod regexp_duplicate_named_group_tests {
                 .value,
             "[a][a][]b|[b][][b]a|[a][b]x[a][b]"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dom_tests {
+    use super::{DomHost, DomHostError, Realm, VmError, test_config};
+
+    fn realm() -> Result<Realm, VmError> {
+        Realm::with_config(test_config())
+    }
+
+    fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
+        Ok(realm.eval(source)?.value)
+    }
+
+    /// Minimal host used to test the VM's DOM boundary without `ae-dom`.
+    #[derive(Debug)]
+    struct TestNode {
+        kind: u16,
+        name: String,
+        text: String,
+        attrs: Vec<(String, String)>,
+        parent: Option<u64>,
+        children: Vec<u64>,
+    }
+
+    #[derive(Debug)]
+    struct TestDom {
+        nodes: Vec<TestNode>,
+    }
+
+    impl TestDom {
+        fn new() -> Self {
+            Self {
+                nodes: vec![TestNode {
+                    kind: 9,
+                    name: "#document".to_owned(),
+                    text: String::new(),
+                    attrs: Vec::new(),
+                    parent: None,
+                    children: Vec::new(),
+                }],
+            }
+        }
+
+        fn allocate(&mut self, node: TestNode) -> u64 {
+            let handle = u64::try_from(self.nodes.len()).unwrap_or(u64::MAX);
+            self.nodes.push(node);
+            handle
+        }
+
+        fn element(&mut self, name: &str) -> u64 {
+            let name = name.to_ascii_lowercase();
+            self.allocate(TestNode {
+                kind: 1,
+                name,
+                text: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            })
+        }
+
+        fn add_skeleton(&mut self) -> u64 {
+            let html = self.element("html");
+            let body = self.element("body");
+            self.link(0, html);
+            self.link(html, body);
+            body
+        }
+
+        fn link(&mut self, parent: u64, child: u64) {
+            if let (Some(parent_index), Some(child_index)) =
+                (self.node_index(parent), self.node_index(child))
+            {
+                self.nodes[parent_index].children.push(child);
+                self.nodes[child_index].parent = Some(parent);
+            }
+        }
+
+        fn node_index(&self, handle: u64) -> Option<usize> {
+            usize::try_from(handle)
+                .ok()
+                .filter(|index| *index < self.nodes.len())
+        }
+
+        fn any(&self, handle: u64) -> Result<usize, DomHostError> {
+            self.node_index(handle)
+                .ok_or_else(|| DomHostError::NotFound("stale handle".to_owned()))
+        }
+
+        fn text_of(&self, handle: u64) -> String {
+            let Some(index) = self.node_index(handle) else {
+                return String::new();
+            };
+            let node = &self.nodes[index];
+            if node.kind == 3 {
+                return node.text.clone();
+            }
+            let mut text = String::new();
+            for child in &node.children {
+                text.push_str(&self.text_of(*child));
+            }
+            text
+        }
+    }
+
+    impl DomHost for TestDom {
+        fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
+            Ok(self.element(name))
+        }
+
+        fn create_text(&mut self, data: &str) -> Result<u64, DomHostError> {
+            Ok(self.allocate(TestNode {
+                kind: 3,
+                name: "#text".to_owned(),
+                text: data.to_owned(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
+        fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+            let parent_index = self.any(parent)?;
+            let child_index = self.any(child)?;
+            if parent == child || self.nodes[child_index].kind == 9 {
+                return Err(DomHostError::HierarchyRequest("invalid child".to_owned()));
+            }
+            let mut cursor = Some(parent);
+            while let Some(node) = cursor {
+                if node == child {
+                    return Err(DomHostError::HierarchyRequest(
+                        "child would contain its parent".to_owned(),
+                    ));
+                }
+                cursor = self
+                    .node_index(node)
+                    .and_then(|index| self.nodes[index].parent);
+            }
+            if let Some(old_parent) = self.nodes[child_index].parent
+                && let Some(old_index) = self.node_index(old_parent)
+            {
+                self.nodes[old_index].children.retain(|node| *node != child);
+            }
+            self.nodes[parent_index].children.push(child);
+            self.nodes[child_index].parent = Some(parent);
+            Ok(())
+        }
+
+        fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError> {
+            for (index, node) in self.nodes.iter().enumerate() {
+                if node.kind == 1
+                    && node
+                        .attrs
+                        .iter()
+                        .any(|(name, value)| name == "id" && value == id)
+                {
+                    return Ok(Some(u64::try_from(index).unwrap_or(u64::MAX)));
+                }
+            }
+            Ok(None)
+        }
+
+        fn set_attribute(
+            &mut self,
+            handle: u64,
+            name: &str,
+            value: &str,
+        ) -> Result<(), DomHostError> {
+            let index = self.any(handle)?;
+            if self.nodes[index].kind != 1 {
+                return Err(DomHostError::TypeMismatch(
+                    "node is not an element".to_owned(),
+                ));
+            }
+            let attrs = &mut self.nodes[index].attrs;
+            if let Some(attr) = attrs.iter_mut().find(|attr| attr.0 == name) {
+                attr.1 = value.to_owned();
+            } else {
+                attrs.push((name.to_owned(), value.to_owned()));
+            }
+            Ok(())
+        }
+
+        fn get_attribute(
+            &mut self,
+            handle: u64,
+            name: &str,
+        ) -> Result<Option<String>, DomHostError> {
+            let index = self.any(handle)?;
+            if self.nodes[index].kind != 1 {
+                return Err(DomHostError::TypeMismatch(
+                    "node is not an element".to_owned(),
+                ));
+            }
+            Ok(self.nodes[index]
+                .attrs
+                .iter()
+                .find(|attr| attr.0 == name)
+                .map(|attr| attr.1.clone()))
+        }
+
+        fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {
+            self.any(handle)?;
+            Ok(self.text_of(handle))
+        }
+
+        fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError> {
+            let index = self.any(handle)?;
+            match self.nodes[index].kind {
+                9 => Ok(()),
+                3 => {
+                    self.nodes[index].text = text.to_owned();
+                    Ok(())
+                }
+                _ => {
+                    let old = std::mem::take(&mut self.nodes[index].children);
+                    for child in &old {
+                        if let Some(child_index) = self.node_index(*child) {
+                            self.nodes[child_index].parent = None;
+                        }
+                    }
+                    if !text.is_empty() {
+                        let child = self.create_text(text)?;
+                        self.link(handle, child);
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+            let parent_index = self.any(parent)?;
+            let child_index = self.any(child)?;
+            if self.nodes[child_index].parent != Some(parent) {
+                return Err(DomHostError::NotFound(
+                    "child is not in the parent".to_owned(),
+                ));
+            }
+            self.nodes[parent_index]
+                .children
+                .retain(|node| *node != child);
+            self.nodes[child_index].parent = None;
+            Ok(())
+        }
+
+        fn node_type(&mut self, handle: u64) -> Result<u16, DomHostError> {
+            Ok(self.nodes[self.any(handle)?].kind)
+        }
+
+        fn node_name(&mut self, handle: u64) -> Result<String, DomHostError> {
+            let index = self.any(handle)?;
+            let node = &self.nodes[index];
+            if node.kind == 1 {
+                Ok(node.name.to_ascii_uppercase())
+            } else {
+                Ok(node.name.clone())
+            }
+        }
+
+        fn handle_of_document(&mut self) -> u64 {
+            0
+        }
+
+        fn document_element(&mut self) -> Result<Option<u64>, DomHostError> {
+            Ok(self
+                .nodes
+                .first()
+                .and_then(|node| node.children.first().copied()))
+        }
+
+        fn body(&mut self) -> Result<Option<u64>, DomHostError> {
+            let Some(html) = self.document_element()? else {
+                return Ok(None);
+            };
+            let index = self.any(html)?;
+            Ok(self.nodes[index].children.first().copied())
+        }
+
+        fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+            Ok(self.nodes[self.any(handle)?].parent)
+        }
+
+        fn child_nodes(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError> {
+            Ok(self.nodes[self.any(handle)?].children.clone())
+        }
+
+        fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+            Ok(self.nodes[self.any(handle)?].children.first().copied())
+        }
+
+        fn next_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+            let index = self.any(handle)?;
+            let Some(parent) = self.nodes[index].parent else {
+                return Ok(None);
+            };
+            let parent_index = self.any(parent)?;
+            let siblings = &self.nodes[parent_index].children;
+            let position = siblings.iter().position(|node| *node == handle);
+            Ok(position.and_then(|position| siblings.get(position + 1).copied()))
+        }
+    }
+
+    fn assert_eval(realm: &mut Realm, source: &str, expected: &str) -> Result<(), VmError> {
+        assert_eq!(eval(realm, source)?, expected, "{source}");
+        Ok(())
+    }
+
+    #[test]
+    fn dom_globals_are_absent_without_a_host() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        assert_eval(&mut realm, "typeof document", "undefined")?;
+        assert_eval(&mut realm, "typeof Node", "undefined")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_document_and_wrappers_expose_real_tree_behavior() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        for source in [
+            "typeof document === 'object'",
+            "document.nodeType === 9",
+            "document.nodeName === '#document'",
+            "typeof document.createElement === 'function'",
+            "typeof document.createTextNode === 'function'",
+            "typeof document.getElementById === 'function'",
+            "document.documentElement.nodeName === 'HTML'",
+            "document.body.nodeName === 'BODY'",
+            "document.documentElement.firstChild === document.body",
+            "document.body.parentNode === document.documentElement",
+            "typeof Object.getPrototypeOf(document.createElement('div')).setAttribute === 'function'",
+            "Object.getPrototypeOf(document.createElement('div')) !==
+             Object.getPrototypeOf(document.createTextNode('x'))",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        eval(
+            &mut realm,
+            "var app = document.createElement('div');
+             app.setAttribute('id', 'app');
+             var span = document.createElement('span');
+             span.textContent = 'hi';
+             app.appendChild(span);
+             document.body.appendChild(app);
+             var text = span.firstChild;",
+        )?;
+
+        for source in [
+            "app.nodeType === 1",
+            "app.nodeName === 'DIV'",
+            "app.id === 'app'",
+            "app.getAttribute('id') === 'app'",
+            "app.getAttribute('missing') === null",
+            "app.textContent === 'hi'",
+            "span.parentNode === app",
+            "app.firstChild === span",
+            "app.nextSibling === null",
+            "app.childNodes.length === 1",
+            "app.childNodes[0] === span",
+            "app.firstChild === app.firstChild",
+            "document.getElementById('app') === app",
+            "document.getElementById('missing') === null",
+            "text.nodeType === 3",
+            "text.nodeName === '#text'",
+            "text.textContent === 'hi'",
+            "document.textContent === null",
+            "document.childNodes.length === 1",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        eval(&mut realm, "span.textContent = 'bye'")?;
+        assert_eval(&mut realm, "app.textContent", "bye")?;
+        assert_eval(&mut realm, "span.childNodes.length === 1", "true")?;
+
+        eval(&mut realm, "var removed = app.removeChild(span)")?;
+        for source in [
+            "removed === span",
+            "span.parentNode === null",
+            "app.childNodes.length === 0",
+            "app.textContent === ''",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        eval(
+            &mut realm,
+            "app.appendChild(document.createTextNode('x'));
+             app.textContent = 'a';
+             var replaced = app.childNodes.length === 1 &&
+                            app.firstChild.nodeType === 3 && app.textContent === 'a';
+             app.textContent = '';",
+        )?;
+        assert_eval(
+            &mut realm,
+            "replaced && app.childNodes.length === 0",
+            "true",
+        )?;
+        assert_eval(
+            &mut realm,
+            "document.createElement('p') !== document.createElement('p')",
+            "true",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_without_element_child_omits_document_element_and_body() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.install_dom(Box::new(TestDom::new()))?;
+        assert_eval(&mut realm, "typeof document", "object")?;
+        assert_eval(&mut realm, "typeof document.documentElement", "undefined")?;
+        assert_eval(&mut realm, "typeof document.body", "undefined")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_rejects_invalid_receivers_and_forged_handles() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var elementProto = Object.getPrototypeOf(document.createElement('div'));
+             var setAttribute = elementProto.setAttribute;
+             var appendChild = Object.getPrototypeOf(document.createElement('div')).appendChild;
+             var text = document.createTextNode('x');
+             function throwsType(fn) {
+               try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+             }
+             function errorName(fn) {
+               try { fn(); return 'none'; } catch (e) { return e.name; }
+             }",
+        )?;
+
+        for source in [
+            // A text wrapper reaches this method only through Element.prototype;
+            // the host rejects the element brand with a TypeError.
+            "throwsType(function () { setAttribute.call(text, 'id', 'y'); })",
+            "throwsType(function () { setAttribute.call(7, 'id', 'y'); })",
+            "throwsType(function () { setAttribute.call({}, 'id', 'y'); })",
+            "throwsType(function () { appendChild.call(1, text); })",
+            "throwsType(function () { appendChild.call(text, 1); })",
+            "throwsType(function () { appendChild.call({}, text); })",
+            // Handles are not numbers: a forged primitive names no wrapper.
+            "throwsType(function () {
+               var getter = Object.getOwnPropertyDescriptor(elementProto, 'nodeType').get;
+               return getter.call(1);
+             })",
+            // A forged wrapper is an ordinary object, not the DOM brand.
+            "throwsType(function () {
+               var fake = Object.create(elementProto);
+               return fake.nodeType;
+             })",
+            "document.body.appendChild(document.createTextNode('y')); 'none'",
+        ] {
+            if source.ends_with("'none'") {
+                assert_eval(&mut realm, source, "none")?;
+            } else {
+                assert_eval(&mut realm, source, "true")?;
+            }
+        }
+
+        assert_eval(
+            &mut realm,
+            "errorName(function () { document.body.appendChild(document); })",
+            "HierarchyRequestError",
+        )?;
+        assert_eval(
+            &mut realm,
+            "errorName(function () { document.body.removeChild(document.createElement('p')); })",
+            "NotFoundError",
+        )?;
         Ok(())
     }
 }

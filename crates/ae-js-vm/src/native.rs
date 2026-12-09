@@ -87,12 +87,12 @@ pub(crate) const N_262_REALM_EVAL: u32 = 521;
 pub(crate) const N_262_EVAL_SCRIPT: u32 = 545;
 // ShadowRealm (test262 proposal): the constructor, its two prototype methods,
 // and the wrapper/boundary helpers all run as natives.
-pub(crate) const N_SHADOW_REALM: u32 = 869;
-pub(crate) const N_SHADOW_REALM_EVALUATE: u32 = 870;
-pub(crate) const N_SHADOW_REALM_IMPORT_VALUE: u32 = 871;
-pub(crate) const N_WRAPPED_FUNCTION: u32 = 872;
-pub(crate) const N_SHADOW_EXPORT_GETTER: u32 = 873;
-pub(crate) const N_SHADOW_IMPORT_ERROR: u32 = 874;
+pub(crate) const N_SHADOW_REALM: u32 = 875;
+pub(crate) const N_SHADOW_REALM_EVALUATE: u32 = 876;
+pub(crate) const N_SHADOW_REALM_IMPORT_VALUE: u32 = 877;
+pub(crate) const N_WRAPPED_FUNCTION: u32 = 878;
+pub(crate) const N_SHADOW_EXPORT_GETTER: u32 = 879;
+pub(crate) const N_SHADOW_IMPORT_ERROR: u32 = 880;
 pub(crate) const N_THROW_TYPE_ERROR: u32 = 525;
 pub(crate) const N_ERR_STACK_GET: u32 = 522;
 pub(crate) const N_ERR_STACK_SET: u32 = 523;

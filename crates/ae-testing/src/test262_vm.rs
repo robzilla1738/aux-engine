@@ -1000,12 +1000,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
     script.body.iter().find_map(unsupported_in_stmt)
 }
 
-fn unsupported_global(name: &str) -> Option<&'static str> {
-    match name {
-        _ => None,
-    }
-}
-
 fn first_capability(
     candidates: impl IntoIterator<Item = Option<&'static str>>,
 ) -> Option<&'static str> {
@@ -1224,8 +1218,8 @@ fn unsupported_in_arg(argument: &Arg) -> Option<&'static str> {
 
 fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
     match expression {
-        Expr::Ident(name) => unsupported_global(name),
-        Expr::This
+        Expr::Ident(_)
+        | Expr::This
         | Expr::Super
         | Expr::NewTarget
         | Expr::ImportMeta

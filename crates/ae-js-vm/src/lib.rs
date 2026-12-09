@@ -184,6 +184,16 @@ mod tests {
         Realm::with_config(test_config())
     }
 
+    /// ShadowRealm bootstraps a full second intrinsic set inside the heap, so
+    /// its tests need more than the small shared test cage.
+    fn shadow_realm_realm() -> Result<Realm, VmError> {
+        Realm::with_config(ae_gc::GcConfig {
+            reserved_bytes: 256 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            nursery_semi_space_bytes: 4 * ae_gc::cage::CAGE_CHUNK_SIZE,
+            tenure_age: 2,
+        })
+    }
+
     fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
         Ok(realm.eval(source)?.value)
     }
@@ -4762,6 +4772,205 @@ probe(function() {
             seen.join(',') + '|' + log.join(',') + '|' + closed[0]() + closed[1]() + closed[2]()",
         )?;
         assert_eq!(result.value, ":b1,d1:b2,d1-d2:b3|d1,d2,d3|123");
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_realm_has_spec_shape_and_validates_its_receiver() -> Result<(), VmError> {
+        let mut realm = shadow_realm_realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var descriptor = Object.getOwnPropertyDescriptor(globalThis, 'ShadowRealm');
+                 [descriptor.enumerable, descriptor.writable, descriptor.configurable,
+                  ShadowRealm.length, ShadowRealm.name].join(',')"
+            )?,
+            "false,true,true,0,ShadowRealm"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var evaluateDescriptor = Object.getOwnPropertyDescriptor(ShadowRealm.prototype, 'evaluate');
+                 [evaluateDescriptor.enumerable, evaluateDescriptor.writable,
+                  ShadowRealm.prototype.evaluate.length, ShadowRealm.prototype.evaluate.name].join(',')"
+            )?,
+            "false,true,1,evaluate"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.getPrototypeOf(new ShadowRealm()) === ShadowRealm.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { ShadowRealm(); 'called' } catch (e) { e instanceof TypeError }"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { new ShadowRealm.prototype.evaluate(''); 'constructed' }
+                 catch (e) { e instanceof TypeError }"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { ShadowRealm.prototype.evaluate.call({}, '1'); 'ran' }
+                 catch (e) { e instanceof TypeError }"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_realm_evaluate_crosses_primitives_and_wraps_errors() -> Result<(), VmError> {
+        let mut realm = shadow_realm_realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var sr = new ShadowRealm(); sr.evaluate('1 + 1')"
+            )?,
+            "2"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var inner = new ShadowRealm(); inner.evaluate('var probe = 5; typeof probe')"
+            )?,
+            "number"
+        );
+        // The script's `var` binding lives in the ShadowRealm's own global.
+        assert_eq!(eval(&mut realm, "typeof probe")?, "undefined");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var objects = new ShadowRealm();
+                 try { objects.evaluate('globalThis'); 'returned' }
+                 catch (e) { e.name + ':' + (e instanceof TypeError) }"
+            )?,
+            "TypeError:true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var badSyntax = new ShadowRealm();
+                 try { badSyntax.evaluate('...'); 'parsed' } catch (e) { e.name }"
+            )?,
+            "SyntaxError"
+        );
+        // A throw from inside the realm becomes a caller-realm TypeError.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var throwing = new ShadowRealm();
+                 try { throwing.evaluate('throw new RangeError(\"boom\")'); 'normal' }
+                 catch (e) { e.name + ':' + (e instanceof TypeError) }"
+            )?,
+            "TypeError:true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_realm_wrapped_functions_round_trip_and_stay_opaque() -> Result<(), VmError> {
+        let mut realm = shadow_realm_realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var sr = new ShadowRealm();
+                 var double = sr.evaluate('(x) => x * 2');
+                 typeof double + ':' + double(21)"
+            )?,
+            "function:42"
+        );
+        // WrappedFunctionCreate derives the wrapper from the caller realm.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.getPrototypeOf(double) === Function.prototype"
+            )?,
+            "true"
+        );
+        // The target's own properties never cross the boundary, but the
+        // function still observes them in its own realm.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var secret = sr.evaluate('function inner() { return inner.hidden; } inner.hidden = 9; inner');
+                 secret.hidden === undefined && secret()"
+            )?,
+            "9"
+        );
+        // Every crossing creates a new wrapper, even for the same target.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "sr.evaluate('function same() {}') !== sr.evaluate('same')"
+            )?,
+            "true"
+        );
+        // Callable arguments are wrapped into the target realm; primitives
+        // cross unchanged and callable results are wrapped back.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var apply = sr.evaluate('(f, x) => f(x) + 1');
+                 apply((n) => n * 3, 4)"
+            )?,
+            "13"
+        );
+        // Non-callable objects are rejected in both directions.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { double({}) } catch (e) { e instanceof TypeError }"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var leaky = sr.evaluate('() => globalThis');
+                 try { leaky() } catch (e) { e instanceof TypeError }"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_realm_import_value_uses_the_module_loader() -> Result<(), VmError> {
+        let mut realm = shadow_realm_realm()?;
+        realm.set_script_referrer("/entry.js");
+        realm.set_module_loader(|id| match id {
+            "/value.js" => Ok("export var x = 1;".to_owned()),
+            "/missing.js" => Ok("export var y = 2;".to_owned()),
+            other => Err(format!("missing module {other}")),
+        });
+        let value = realm.eval_modules(
+            &[(
+                "/entry.js".to_owned(),
+                "const r = new ShadowRealm();
+                 const pending = r.importValue('./value.js', 'x');
+                 const sync = typeof r;
+                 const x = await pending;
+                 const after = typeof r;
+                 let rejected = false;
+                 try { await r.importValue('./missing.js', 'x'); }
+                 catch (e) { rejected = e instanceof TypeError; }
+                 x + ':' + sync + ':' + after + ':' + rejected"
+                    .to_owned(),
+            )],
+            "/entry.js",
+        )?;
+        assert_eq!(value.value, "1:object:object:true");
         Ok(())
     }
 }

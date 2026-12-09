@@ -404,9 +404,14 @@ impl<'gc> Interp<'gc> {
         let referrer = self.import_referrer()?;
         let saved = self.install_realm_slots(slots)?;
         let inner = self.new_async_promise()?;
-        // Module code is evaluated as the eval realm's code: functions it
-        // creates must belong to that realm, not the caller's builtin.
+        // Module evaluation runs nested inside this native call. It rewrites
+        // the interpreter's environment stack as it links and evaluates the
+        // imported module, so the caller's stack has to be reinstated exactly
+        // — an `await` in the calling module captures it.
         let saved_callees = std::mem::take(&mut self.native_callees);
+        let saved_envs = self.envs.clone();
+        let saved_lexical = self.lexical;
+        let saved_module_this = self.module_this;
         let loaded = self.run_dynamic_import(
             inner,
             &referrer,
@@ -414,9 +419,15 @@ impl<'gc> Interp<'gc> {
             0,
             crate::module_rec::ModuleType::Source,
         );
+        self.envs = saved_envs;
+        self.lexical = saved_lexical;
+        self.module_this = saved_module_this;
         self.native_callees = saved_callees;
         self.restore_realm_intrinsics(saved);
         loaded?;
+        // `restore_realm_intrinsics` already reinstated the caller's lexical
+        // root; the explicit assignment above keeps the environment stack and
+        // lexical root consistent even if the import path changed them.
         let function_proto = self.realm_function_proto(caller_global)?;
         let on_fulfilled = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);

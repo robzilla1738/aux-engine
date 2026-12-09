@@ -164,6 +164,11 @@ pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
 /// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
 /// instance and it holds no state, so the cell carries only its prototype.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
+/// Host-backed document `Selection` (Selection API §Selection interface) or its
+/// `Range` handle (WHATWG DOM §5.6). `primitive_id` is 0 for the `Selection`
+/// singleton and 1 for the cached `Range`; a `Range` stores its four boundary
+/// fields in `keys` as decimal node handle, start offset, node handle, end offset.
+pub(crate) const KIND_DOM_SELECTION: u8 = 47;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

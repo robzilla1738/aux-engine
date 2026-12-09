@@ -2458,6 +2458,7 @@ impl<'gc> Interp<'gc> {
             DomHostError::InvalidCharacter(message) => ("InvalidCharacterError", message),
             DomHostError::Namespace(message) => ("NamespaceError", message),
             DomHostError::NotSupported(message) => ("NotSupportedError", message),
+            DomHostError::IndexSize(message) => ("IndexSizeError", message),
             DomHostError::Syntax(message) => ("SyntaxError", message),
             DomHostError::Host(message) => ("UnknownError", message),
         };

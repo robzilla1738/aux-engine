@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Failures are reported, not hidden</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+promise_test(function () {
+  return Promise.reject(new Error("expected rejection"));
+}, "a rejected promise_test fails");
+
+test(function () {
+  assert_equals(1, 2, "deliberate failure");
+}, "a failing assertion fails");
+
+test(function () {
+  assert_unreached("deliberate unreachable");
+}, "assert_unreached fails");
+
+async_test(function () {
+  assert_true(false, "this body must not run");
+}, "async_test is reported unsupported");
+</script>

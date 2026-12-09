@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Events</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+promise_test(function () {
+  return new Promise(function (resolve) {
+    var host = document.createElement("div");
+    document.body.appendChild(host);
+    var log = [];
+    host.addEventListener("ping", function (event) {
+      log.push("host:" + event.type);
+      assert_equals(event.isTrusted, false);
+      resolve();
+    });
+    host.dispatchEvent(new Event("ping"));
+    assert_array_equals(log, ["host:ping"]);
+  });
+}, "a dispatched event runs its listener before the promise settles");
+
+test(function () {
+  var host = document.createElement("div");
+  document.body.appendChild(host);
+  var seen = [];
+  document.addEventListener("bubble", function (event) {
+    seen.push("document");
+    assert_equals(event.target, host);
+  });
+  host.addEventListener("bubble", function (event) {
+    seen.push("host");
+    assert_equals(event.currentTarget, host);
+  });
+  var notCancelled = host.dispatchEvent(new Event("bubble", { bubbles: true }));
+  assert_true(notCancelled);
+  assert_array_equals(seen, ["host", "document"]);
+}, "bubbling reaches document with target and currentTarget");
+</script>

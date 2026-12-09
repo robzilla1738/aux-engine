@@ -20,6 +20,9 @@
 //     row. An exception that escapes that script marks the row FAIL; later
 //     assertions in the same block do not run because the engine cannot resume a
 //     script after an uncaught exception.
+//   * The `test_driver` shim installs only the hooks the DOM bridge can perform
+//     (`click`); `get_computed_label`, `get_computed_role`, and `send_keys` stay
+//     absent and report UNSUPPORTED. See the `test_driver` section below.
 //
 // Status vocabulary: PENDING, PASS, FAIL, ERROR, UNSUPPORTED. The Rust side
 // re-classifies FAIL rows whose `error_name`/message name a missing bridge global
@@ -712,6 +715,95 @@
     throw error;
   }
 
+  // --- test_driver -----------------------------------------------------------
+  //
+  // WPT's `resources/testdriver.js` is a thin delegate: each method forwards to
+  // the browser-owned `window.test_driver_internal` hook and returns its result.
+  // This section reproduces that contract so a test written against `test_driver`
+  // runs unmodified, and installs only the hooks the DOM bridge can actually
+  // perform. A hook that is not installed stays absent, so calling it reports
+  // UNSUPPORTED naming `test_driver_internal.<method>` instead of pretending the
+  // action happened.
+  //
+  // Installed hook:
+  //   * `click(element)` — one `click` event dispatched at the element (UI Events
+  //     `click`; WHATWG DOM §2.9 dispatch). The bridge has no pointer input, no
+  //     hit testing, and no activation behavior, so this is an element-targeted
+  //     event, not a user click: listeners, bubbling, and `preventDefault()` are
+  //     real, `isTrusted` is false, and no default action runs.
+  //
+  // Absent hooks, each because the bridge has no such surface:
+  //   * `get_computed_label`/`get_computed_role` — accessibility tree (AccName
+  //     1.2, HTML-AAM); the bridge exposes no accessibility projection.
+  //   * `send_keys` — focused key input: `KeyboardEvent`, focus, caret, and
+  //     selection editing.
+  //
+  // The delegate resolves the hook on every call, so an embedder (or a binding
+  // that grows a real driver bridge) can install or replace
+  // `window.test_driver_internal` and the shim picks it up without a second copy
+  // of the surface.
+
+  function unsupported_hook(method) {
+    var error = new TypeError("test_driver_internal." + method + " is not a function");
+    error.__wpt_status = "UNSUPPORTED";
+    return error;
+  }
+
+  function require_element(element, method) {
+    // Duck-typed brand check: an element wrapper is an object with nodeType 1
+    // that inherits `Node.dispatchEvent` (WHATWG DOM §4.4–§4.5).
+    if (
+      element === null ||
+      typeof element !== "object" ||
+      element.nodeType !== 1 ||
+      typeof element.dispatchEvent !== "function"
+    ) {
+      throw new TypeError("test_driver." + method + " requires an Element");
+    }
+  }
+
+  var test_driver_internal = {
+    click: function (element) {
+      require_element(element, "click");
+      // A real activation is strictly closer to a driver click than a dispatched
+      // event, so use `HTMLElement.click()` once the bridge grows one.
+      if (typeof element.click === "function") {
+        element.click();
+        return undefined;
+      }
+      // Defaults from UI Events: `click` bubbles and is cancelable, and it is
+      // composed so it would cross a shadow boundary if this tier had one.
+      element.dispatchEvent(new Event("click", { bubbles: true, cancelable: true, composed: true }));
+      return undefined;
+    }
+  };
+
+  function test_driver_call(method, args) {
+    var internal = window.test_driver_internal;
+    var hook = internal === undefined || internal === null ? undefined : internal[method];
+    if (typeof hook !== "function") {
+      throw unsupported_hook(method);
+    }
+    // The driver contract is asynchronous, so a synchronous hook is wrapped and
+    // both `await test_driver.click(el)` and `return test_driver.click(el)` work.
+    return Promise.resolve(hook.apply(internal, args));
+  }
+
+  var test_driver = {
+    click: function (element) {
+      return test_driver_call("click", [element]);
+    },
+    send_keys: function (element, keys) {
+      return test_driver_call("send_keys", [element, keys]);
+    },
+    get_computed_label: function (element) {
+      return test_driver_call("get_computed_label", [element]);
+    },
+    get_computed_role: function (element) {
+      return test_driver_call("get_computed_role", [element]);
+    }
+  };
+
   state.singleError = function (name, message) {
     if (state.single === null) {
       return false;
@@ -772,4 +864,6 @@
   window.assert_unreached = assert_unreached;
   window.assert_implements = assert_implements;
   window.assert_implements_optional = assert_implements_optional;
+  window.test_driver_internal = test_driver_internal;
+  window.test_driver = test_driver;
 })();

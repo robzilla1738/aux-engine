@@ -36,6 +36,16 @@
 //! that never settles is `FAIL`. Nothing is skipped silently: a file with no
 //! inline script still gets a file row with `executed_scripts: 0` and a note.
 //!
+//! `test_driver` (WPT `resources/testdriver.js`) is installed as a thin delegate
+//! to `window.test_driver_internal`, the same contract a WPT vendor build uses.
+//! The prelude installs only the hooks the DOM bridge can perform: `click` is an
+//! element-targeted `click` event dispatch (no pointer input, hit testing, or
+//! activation). `get_computed_label`, `get_computed_role`, and `send_keys` stay
+//! absent because the bridge exposes no accessibility tree and no focused key
+//! input; a call is `UNSUPPORTED` and names `test_driver_internal.<method>` in
+//! `missing_apis`. The delegate resolves the hook on every call, so a test or an
+//! embedder that installs `window.test_driver_internal` is honored.
+//!
 //! `missing_apis` is collected from `UNSUPPORTED` subtest rows only: those are the
 //! rows where a test could not run because the bridge lacks the surface. An
 //! `ERROR` row's full message is retained in the file row, so an uncaught
@@ -1433,11 +1443,189 @@ test(function () { assert_true(true); }, "upper case tag");
             "window.test = test",
             "window.assert_equals = assert_equals",
             "window.assert_throws_dom = assert_throws_dom",
+            "window.test_driver = test_driver",
+            "window.test_driver_internal = test_driver_internal",
+            "function unsupported_hook(",
+            "function test_driver_call(",
+            "click: function (element)",
+            "send_keys: function (element, keys)",
+            "get_computed_label: function (element)",
+            "get_computed_role: function (element)",
         ] {
             assert!(
                 HARNESS_PRELUDE.contains(symbol),
                 "prelude is missing {symbol}"
             );
         }
+    }
+
+    /// Runs `source` as one test file's scripts through the real bridge and the
+    /// committed prelude, returning the parsed subtest rows.
+    ///
+    /// Mirrors [`run_file`] without a document file: empty skeleton, prelude,
+    /// scripts, finish, results. A script that escapes with an uncaught exception
+    /// is reported the way [`evaluate_blocks`] reports it, so a test body cannot
+    /// fail silently.
+    fn run_scripts(source: &str) -> Result<Vec<SubtestResult>, String> {
+        let mut window = WindowProxy::with_config(GcConfig::default())
+            .map_err(|error| format!("realm could not be created: {error}"))?;
+        window.set_instruction_fuel(INSTRUCTION_FUEL);
+        window
+            .install_dom()
+            .map_err(|error| format!("DOM bridge could not be installed: {error}"))?;
+        evaluate(&mut window, HARNESS_PRELUDE)?;
+        evaluate(&mut window, "__wpt.file = \"harness-test\";")?;
+        if let Err(error) = window.eval(source) {
+            let (name, message) = vm_error_parts(&error);
+            return Err(format!("script threw: {name}: {message}"));
+        }
+        evaluate(&mut window, "__wpt.finish()")?;
+        parse_results(&evaluate(&mut window, "JSON.stringify(__wpt.results)")?)
+    }
+
+    fn single_row(rows: &[SubtestResult]) -> &SubtestResult {
+        assert_eq!(rows.len(), 1, "expected one subtest row: {rows:?}");
+        &rows[0]
+    }
+
+    #[test]
+    fn test_driver_click_dispatches_one_bubbling_click_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = run_scripts(
+            r#"
+test(function () {
+  var host = document.createElement("div");
+  document.body.appendChild(host);
+  var seen = [];
+  var record = null;
+  document.addEventListener("click", function (event) {
+    seen.push("document");
+    record = event;
+  });
+  host.addEventListener("click", function (event) {
+    seen.push("host");
+    event.preventDefault();
+  });
+  var result = test_driver.click(host);
+  assert_array_equals(seen, ["host", "document"], "capture order is target then root");
+  assert_true(record !== null, "the click reached the document listener");
+  assert_equals(record.type, "click");
+  assert_equals(record.target, host);
+  assert_true(record.bubbles, "click bubbles");
+  assert_true(record.cancelable, "click is cancelable");
+  assert_true(record.defaultPrevented, "preventDefault is honored");
+  assert_false(record.isTrusted, "the bridge dispatches, it does not inject input");
+  assert_true(result !== undefined && typeof result.then === "function", "the driver contract is asynchronous");
+}, "test_driver.click dispatches one bubbled click at the element");
+"#,
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        assert_eq!(row.message, "");
+        Ok(())
+    }
+
+    #[test]
+    fn test_driver_click_requires_an_element() -> Result<(), Box<dyn std::error::Error>> {
+        let rows = run_scripts(
+            r#"
+test(function () {
+  test_driver.click(null);
+}, "a null target is a programming error, not an absent capability");
+test(function () {
+  test_driver.click({ nodeType: 1 });
+}, "an object that only looks like a node is rejected");
+"#,
+        )?;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in &rows {
+            assert_eq!(row.status, SubtestStatus::Fail, "{row:?}");
+            assert_eq!(row.error_name, "TypeError");
+            assert!(
+                row.message
+                    .contains("test_driver.click requires an Element"),
+                "{row:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_test_driver_hooks_are_unsupported_and_named() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rows = run_scripts(
+            r#"
+test(function () {
+  test_driver.get_computed_label(document.createElement("div"));
+}, "get_computed_label needs the accessibility tree");
+test(function () {
+  test_driver.get_computed_role(document.createElement("div"));
+}, "get_computed_role needs the accessibility tree");
+test(function () {
+  test_driver.send_keys(document.createElement("input"), "abc");
+}, "send_keys needs focused key input");
+"#,
+        )?;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let expected = [
+            "test_driver_internal.get_computed_label",
+            "test_driver_internal.get_computed_role",
+            "test_driver_internal.send_keys",
+        ];
+        for (row, name) in rows.iter().zip(expected) {
+            assert_eq!(row.status, SubtestStatus::Unsupported, "{row:?}");
+            assert_eq!(row.error_name, "TypeError");
+            assert_eq!(
+                missing_api_name(&row.message),
+                Some(name.to_owned()),
+                "{row:?}"
+            );
+        }
+        let file = FileResult {
+            path: "fixture.html".to_owned(),
+            executed_scripts: 1,
+            skipped_external: Vec::new(),
+            notes: Vec::new(),
+            subtests: rows.clone(),
+        };
+        let apis = collect_missing_apis(&[file]);
+        let names: Vec<&str> = apis.iter().map(|api| api.name.as_str()).collect();
+        assert_eq!(names, expected.to_vec(), "every absent hook is reported");
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_installed_test_driver_internal_is_honored() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rows = run_scripts(
+            r#"
+test_driver_internal.get_computed_label = function (element) {
+  return element.textContent;
+};
+test_driver_internal.get_computed_role = function (element) {
+  return element.getAttribute("role");
+};
+test_driver_internal.send_keys = function (element, keys) {
+  element.setAttribute("data-keys", keys);
+};
+promise_test(function () {
+  var button = document.createElement("button");
+  button.setAttribute("role", "button");
+  button.appendChild(document.createTextNode("Save"));
+  return test_driver.get_computed_label(button).then(function (label) {
+    assert_equals(label, "Save");
+    return test_driver.get_computed_role(button);
+  }).then(function (role) {
+    assert_equals(role, "button");
+    return test_driver.send_keys(button, "abc");
+  }).then(function () {
+    assert_equals(button.getAttribute("data-keys"), "abc");
+  });
+}, "the delegate resolves the installed hook at call time");
+"#,
+        )?;
+        let row = single_row(&rows);
+        assert_eq!(row.status, SubtestStatus::Pass, "{row:?}");
+        Ok(())
     }
 }

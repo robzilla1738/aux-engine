@@ -1,13 +1,15 @@
 //! Boundary-point ranges and one document selection.
 //!
-//! Spec: WHATWG DOM §5.2 (boundary points), §5.6 (live ranges and range
-//! stringification), and §4.2.3 (tree mutation). Registered ranges are live and
-//! document-owned. The existing [`Range`] value remains a snapshot type, while
-//! the document selection's stored points track insertion and removal.
+//! Spec: WHATWG DOM §5.2 (boundary points), §5.6 (live ranges, the `Range`
+//! mutation surface, and range stringification), §5.5 (`StaticRange`), and
+//! §4.2.3 (tree mutation). Registered ranges are live and document-owned. The
+//! [`Range`] value is a snapshot type; the spec method surface is exposed on
+//! [`Document`] keyed by [`LiveRangeId`] in [`range`], while the document
+//! selection's stored points track insertion and removal.
 //! Offsets are UTF-16 code units. An offset that would split a supplementary
-//! scalar is [`crate::DomError::IndexSize`]. Character data replacement and
-//! `deleteContents` update live ranges. `normalize()`, `split()`, `moveBefore()`,
-//! `execCommand`, `designMode`, and `EditContext` are absent.
+//! scalar is [`crate::DomError::IndexSize`]. Character data replacement, text
+//! splitting, and `deleteContents` update live ranges. `normalize()`,
+//! `moveBefore()`, `execCommand`, `designMode`, and `EditContext` are absent.
 
 mod clipboard;
 mod data;
@@ -15,6 +17,8 @@ mod drag;
 mod find;
 mod host;
 mod live;
+mod range;
+mod static_range;
 mod utf16;
 
 pub(crate) use drag::DragState;
@@ -22,6 +26,8 @@ pub use drag::{DragOperation, EffectAllowed};
 pub use host::ContentEditableState;
 pub use live::LiveRangeId;
 pub(crate) use live::LiveRangeRegistry;
+pub use range::CompareHow;
+pub use static_range::StaticRange;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -135,6 +141,10 @@ impl Range {
             CollapseTo::Start => self.end = self.start,
             CollapseTo::End => self.start = self.end,
         }
+    }
+
+    pub(crate) const fn from_points(start: BoundaryPoint, end: BoundaryPoint) -> Self {
+        Self { start, end }
     }
 
     /// Selected string, using the WHATWG range stringifier.
@@ -291,10 +301,7 @@ fn validate_point(
 }
 
 fn node_length(document: &Document, node: NodeSlot) -> Result<u32, DomError> {
-    if is_text(document, node)? {
-        return unit_len(document.text(node)?);
-    }
-    u32::try_from(document.children(node).len()).map_err(|_| DomError::Capacity)
+    document.node_length(node)
 }
 
 fn is_text(document: &Document, node: NodeSlot) -> Result<bool, DomError> {

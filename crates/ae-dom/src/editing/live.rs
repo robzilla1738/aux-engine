@@ -33,6 +33,18 @@ pub(crate) struct LiveRangeRegistry {
     free: Vec<u32>,
 }
 
+/// Which document-owned boundary pair a mutating range method writes.
+///
+/// Spec: WHATWG DOM §5.6. Both a registered live range and the document selection
+/// hold boundary points that the tree-mutation steps maintain in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeTarget {
+    /// One registered live range.
+    Live(LiveRangeId),
+    /// The document's single selection.
+    Selection,
+}
+
 impl LiveRangeRegistry {
     fn insert(&mut self, range: Range) -> Result<LiveRangeId, DomError> {
         if let Some(index) = self.free.pop() {
@@ -67,6 +79,21 @@ impl LiveRangeRegistry {
             return None;
         }
         entry.range
+    }
+
+    /// Replaces the boundaries stored for a live range.
+    ///
+    /// Spec: WHATWG DOM §5.6 (the `Range` methods write their own start and end).
+    /// A stale or released handle is [`DomError::NotFound`], so a method can never
+    /// revive a retired slot.
+    fn set(&mut self, id: LiveRangeId, range: Range) -> Result<(), DomError> {
+        let index = usize::try_from(id.index).map_err(|_| DomError::Capacity)?;
+        let entry = self.entries.get_mut(index).ok_or(DomError::NotFound)?;
+        if entry.generation != id.generation || entry.range.is_none() {
+            return Err(DomError::NotFound);
+        }
+        entry.range = Some(range);
+        Ok(())
     }
 
     fn remove(&mut self, id: LiveRangeId) -> bool {
@@ -143,6 +170,46 @@ impl Document {
             return Ok(());
         }
         Err(DomError::NotFound)
+    }
+
+    /// Writes boundary points to a registered range or to the selection.
+    ///
+    /// Spec: WHATWG DOM §5.6. Mutating `Range` methods write their own start and
+    /// end; a stale handle is [`DomError::NotFound`].
+    pub(crate) fn set_range_target(
+        &mut self,
+        target: RangeTarget,
+        range: Range,
+    ) -> Result<(), DomError> {
+        match target {
+            RangeTarget::Live(id) => self.live_ranges.set(id, range),
+            RangeTarget::Selection => {
+                self.selection.range = Some(range);
+                Ok(())
+            }
+        }
+    }
+
+    /// Applies the split-a-`Text`-node live range steps to every registered range
+    /// and the document selection.
+    ///
+    /// Spec: WHATWG DOM §4.2.3, split a `Text` node, range adjustment. Points in
+    /// the original node past the split offset move to the new node.
+    pub(crate) fn live_range_split_text(
+        &mut self,
+        node: NodeSlot,
+        new_node: NodeSlot,
+        offset: u32,
+    ) -> Result<(), DomError> {
+        for entry in &mut self.live_ranges.entries {
+            if let Some(range) = &mut entry.range {
+                split_range(range, node, new_node, offset)?;
+            }
+        }
+        if let Some(range) = &mut self.selection.range {
+            split_range(range, node, new_node, offset)?;
+        }
+        Ok(())
     }
 
     /// Applies WHATWG insertion maintenance to every registered range and the
@@ -227,6 +294,24 @@ impl Document {
         }
         Ok(())
     }
+}
+
+fn split_range(
+    range: &mut Range,
+    node: NodeSlot,
+    new_node: NodeSlot,
+    offset: u32,
+) -> Result<(), DomError> {
+    for point in [&mut range.start, &mut range.end] {
+        if point.node == node && point.offset > offset {
+            point.node = new_node;
+            point.offset = point
+                .offset
+                .checked_sub(offset)
+                .ok_or(DomError::IndexSize)?;
+        }
+    }
+    Ok(())
 }
 
 fn note_parent_offset(range: &Range, parent: NodeSlot, largest: &mut u32) {

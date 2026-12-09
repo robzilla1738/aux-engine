@@ -590,6 +590,14 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `HTMLElement.click`, WHATWG HTML §6.5.
+pub(crate) const N_DOM_CLICK: u32 = 1033;
+/// `HTMLElement.focus`, WHATWG HTML §6.6.6.
+pub(crate) const N_DOM_FOCUS: u32 = 1034;
+/// `HTMLElement.blur`, WHATWG HTML §6.6.6.
+pub(crate) const N_DOM_BLUR: u32 = 1035;
+/// `Document.activeElement` getter, WHATWG HTML §6.6.6.
+pub(crate) const N_DOM_ACTIVE_ELEMENT: u32 = 1036;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -747,6 +755,8 @@ pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto"
 pub(crate) const DOM_LISTENERS_ROOT: &str = "web.dom.listeners";
 /// Hidden root holding the most recent listener exception as one-element array.
 pub(crate) const DOM_LAST_ERROR_ROOT: &str = "web.dom.lastError";
+/// Hidden root of the click-in-progress flags, keyed by element handle.
+pub(crate) const DOM_CLICK_IN_PROGRESS_ROOT: &str = "web.dom.clickInProgress";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     id == N_AB_TRANSFER_IMMUTABLE
@@ -4775,6 +4785,10 @@ pub(crate) fn call<'gc>(
         N_DOM_ADD_LISTENER => vm.dom_add_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_REMOVE_LISTENER => vm.dom_remove_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_DISPATCH_EVENT => vm.dom_dispatch_event(this, arg(0), args.len()),
+        N_DOM_CLICK => vm.dom_click(this),
+        N_DOM_FOCUS => vm.dom_focus(this),
+        N_DOM_BLUR => vm.dom_blur(this),
+        N_DOM_ACTIVE_ELEMENT => vm.dom_active_element(this),
         N_DOM_EVENT => {
             vm.dom_event_constructor(arg(0), arg(1), new_target, construct, false, args.len())
         }
@@ -11566,6 +11580,7 @@ pub(crate) struct InstalledDom {
     pub custom_event_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
     pub last_error: Root<JsCell>,
+    pub click_in_progress: Root<JsCell>,
 }
 
 /// A Web IDL interface object (WHATWG Web IDL §3.7.1).
@@ -11835,6 +11850,33 @@ pub(crate) fn install_dom(
         html_element_proto,
         function_proto,
         Some(element_ctor),
+    )?;
+    // WHATWG HTML §6.5 (`click`) and §6.6.6 (`focus`, `blur`). These three are
+    // the first `HTMLElement.prototype` members in this tier; every element
+    // interface chains through them.
+    install(
+        scope,
+        html_element_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "click",
+                id: N_DOM_CLICK,
+                length: 0,
+            },
+            Method {
+                name: "focus",
+                id: N_DOM_FOCUS,
+                length: 0,
+            },
+            Method {
+                name: "blur",
+                id: N_DOM_BLUR,
+                length: 0,
+            },
+        ],
     )?;
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
@@ -12162,6 +12204,15 @@ pub(crate) fn install_dom(
         document_proto,
         "implementation",
         N_DOM_IMPLEMENTATION,
+        function_proto,
+    )?;
+    // WHATWG HTML §6.6.6: `DocumentOrShadowRoot.activeElement`. A document with
+    // no focused element answers its body, then its document element.
+    def_accessor(
+        scope,
+        document_proto,
+        "activeElement",
+        N_DOM_ACTIVE_ELEMENT,
         function_proto,
     )?;
 
@@ -12762,6 +12813,9 @@ pub(crate) fn install_dom(
         cell.proto = token.field(array_proto);
         cell
     })?;
+    // WHATWG HTML §6.5: one click-in-progress flag per element, keyed by handle.
+    let click_in_progress = ordinary(scope)?;
+    set_proto(scope, click_in_progress, object_proto)?;
     def_gc(scope, global, "Event", event_ctor, true, false, true)?;
     def_gc(
         scope,
@@ -12862,6 +12916,7 @@ pub(crate) fn install_dom(
         custom_event_proto: scope.root(custom_event_proto)?,
         listeners: scope.root(listeners)?,
         last_error: scope.root(last_error)?,
+        click_in_progress: scope.root(click_in_progress)?,
     })
 }
 

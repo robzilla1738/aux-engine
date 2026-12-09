@@ -36,6 +36,13 @@
 //! that reads the `class` attribute on every call, and `document.implementation`
 //! is one `DOMImplementation` per document.
 //!
+//! `HTMLElement.prototype` carries the three interaction entry points
+//! `click()`, `focus()`, and `blur()` (WHATWG HTML §6.5 and §6.6.6), and
+//! `Document.activeElement` reads the host's focused element. The events they
+//! fire are plain `Event` instances — this tier has no `FocusEvent`, so
+//! `relatedTarget` is not modelled — with `composed` always set and `bubbles`
+//! set for `focusin`/`focusout` and the synthetic `click`.
+//!
 //! Namespaces are first-class: `createElementNS`, `setAttributeNS`,
 //! `getAttributeNS`, `removeAttributeNS`, and `hasAttributeNS` carry arbitrary
 //! namespace URIs, and an element or attribute created from a qualified name
@@ -64,11 +71,11 @@ use crate::cell::{
     JsCell, KIND_DOM_COLLECTION, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_DOM_TOKEN_LIST,
 };
 use crate::native::{
-    DOM_CACHE_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT, DOM_DOCUMENT_PROTO_ROOT,
-    DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT,
-    DOM_HTML_DIV_PROTO_ROOT, DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
-    DOM_IMPLEMENTATION_ROOT, DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT,
-    DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_CACHE_ROOT, DOM_CLICK_IN_PROGRESS_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT,
+    DOM_DOCUMENT_PROTO_ROOT, DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT,
+    DOM_HTML_COLLECTION_PROTO_ROOT, DOM_HTML_DIV_PROTO_ROOT, DOM_HTML_ELEMENT_PROTO_ROOT,
+    DOM_HTML_SPAN_PROTO_ROOT, DOM_IMPLEMENTATION_ROOT, DOM_NODE_LIST_PROTO_ROOT,
+    DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -1482,6 +1489,147 @@ impl<'gc> Interp<'gc> {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
+    }
+
+    /// `HTMLElement.click()`.
+    ///
+    /// Spec: WHATWG HTML §6.5 ("the `click()` method"). An element carrying a
+    /// `disabled` attribute — this tier's reading of a disabled form control —
+    /// returns without firing, and a click listener that calls `click()` on the
+    /// same element does not re-enter: each element has a click-in-progress flag,
+    /// held here in a hidden handle-keyed object. The fired event is an untrusted
+    /// `Event("click")` with `bubbles`, `cancelable`, and `composed` set — the
+    /// closest shape this tier's event model has to the synthetic pointer event
+    /// the spec fires. `click()` does not focus the element: focusing is not part
+    /// of its activation behavior.
+    pub(crate) fn dom_click(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let disabled = self
+            .dom_host_call(|host| host.get_attribute(handle, "disabled"))?
+            .is_some();
+        if disabled || self.dom_click_in_progress(handle)? {
+            return Ok(Val::undef());
+        }
+        self.dom_set_click_in_progress(handle, true)?;
+        let fired = self.dom_fire_synthetic(handle, "click", true, true);
+        self.dom_set_click_in_progress(handle, false)?;
+        fired?;
+        Ok(Val::undef())
+    }
+
+    /// `HTMLElement.focus()`.
+    ///
+    /// Spec: WHATWG HTML §6.6.4 (focusing steps) and §6.6.6. A non-focusable
+    /// element, or the element that already holds focus, is a no-op. Otherwise
+    /// the element that loses focus runs first — `blur` (no bubble) then
+    /// `focusout` (bubbles) — and the winning element runs `focus` then `focusin`
+    /// after the host designates it, which is the focus update steps' order: a
+    /// `focus` handler on the new element sees itself as
+    /// `document.activeElement`, while a `blur` handler still sees the element
+    /// that is losing focus.
+    pub(crate) fn dom_focus(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        if !self.dom_host_call(|host| host.is_focusable(handle))? {
+            return Ok(Val::undef());
+        }
+        let previous = self.dom_host_call(|host| host.focused_element())?;
+        if previous == Some(handle) {
+            return Ok(Val::undef());
+        }
+        if let Some(previous) = previous {
+            self.dom_fire_synthetic(previous, "blur", false, false)?;
+            self.dom_fire_synthetic(previous, "focusout", true, false)?;
+        }
+        self.dom_host_call(|host| host.set_focused_element(Some(handle)))?;
+        self.dom_fire_synthetic(handle, "focus", false, false)?;
+        self.dom_fire_synthetic(handle, "focusin", true, false)?;
+        Ok(Val::undef())
+    }
+
+    /// `HTMLElement.blur()`.
+    ///
+    /// Spec: WHATWG HTML §6.6.4 (unfocusing steps) and §6.6.6. An element that
+    /// does not hold focus is a no-op; otherwise it loses focus (`blur`, then
+    /// `focusout`) and the document's focused element returns to the viewport.
+    /// No `focus`/`focusin` pair fires because there is no new focus target.
+    pub(crate) fn dom_blur(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        if self.dom_host_call(|host| host.focused_element())? != Some(handle) {
+            return Ok(Val::undef());
+        }
+        self.dom_fire_synthetic(handle, "blur", false, false)?;
+        self.dom_fire_synthetic(handle, "focusout", true, false)?;
+        self.dom_host_call(|host| host.set_focused_element(None))?;
+        Ok(Val::undef())
+    }
+
+    /// `Document.activeElement`.
+    ///
+    /// Spec: WHATWG HTML §6.6.6. With no focused element the getter falls back
+    /// to the body element and then the document element; a document with
+    /// neither is `null`.
+    pub(crate) fn dom_active_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let focused = self.dom_host_call(|host| host.focused_element())?;
+        let handle = match focused {
+            Some(handle) => Some(handle),
+            None => match self.dom_host_call(|host| host.body())? {
+                Some(body) => Some(body),
+                None => self.dom_host_call(|host| host.document_element())?,
+            },
+        };
+        match handle {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// Fires one synthetic, untrusted, composed event at `handle`.
+    ///
+    /// The event is built through the same `Event` constructor path as
+    /// `new Event(type, init)`, so it carries the realm's `Event.prototype` and
+    /// the regular `target`/`currentTarget`/`eventPhase` bookkeeping of
+    /// [`Interp::dom_dispatch_event`]. The dispatch return value is discarded:
+    /// `click()`/`focus()`/`blur()` are `undefined`.
+    fn dom_fire_synthetic(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let target = self.dom_wrap(handle)?;
+        let name = self.new_string(type_name)?;
+        let init = self.new_object()?;
+        self.set_str(init, "bubbles", Val::bool(bubbles), true)?;
+        self.set_str(init, "cancelable", Val::bool(cancelable), true)?;
+        self.set_str(init, "composed", Val::bool(true), true)?;
+        let event = self.dom_event_constructor(name, init, Val::undef(), true, false, 1)?;
+        self.dom_dispatch_event(target, event, 1)?;
+        Ok(())
+    }
+
+    /// One element's click-in-progress flag, WHATWG HTML §6.5.
+    fn dom_click_in_progress(&mut self, handle: u64) -> Result<bool, Fail<'gc>> {
+        let guard = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CLICK_IN_PROGRESS_ROOT)
+            .map_err(fail_gc)?;
+        let value = self.get_str(Val::from_cell(guard), &format!("c{handle}"))?;
+        self.to_boolean(value)
+    }
+
+    fn dom_set_click_in_progress(&mut self, handle: u64, on: bool) -> Result<(), Fail<'gc>> {
+        let guard = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CLICK_IN_PROGRESS_ROOT)
+            .map_err(fail_gc)?;
+        self.set_str(
+            Val::from_cell(guard),
+            &format!("c{handle}"),
+            Val::bool(on),
+            true,
+        )
     }
 
     /// `new DocumentFragment()`, `new Text(data = "")`, `new Comment(data = "")`.

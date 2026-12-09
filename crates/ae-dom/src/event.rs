@@ -233,9 +233,12 @@ impl Document {
                     Ok(Some(self.columns.host[index].ok_or(DomError::InvalidNode)?))
                 }
             }
-            NodeKind::Element | NodeKind::Text | NodeKind::DocumentFragment | NodeKind::Vacant => {
-                Ok(self.columns.parent[index])
-            }
+            NodeKind::Element
+            | NodeKind::Text
+            | NodeKind::Comment
+            | NodeKind::DocumentType
+            | NodeKind::DocumentFragment
+            | NodeKind::Vacant => Ok(self.columns.parent[index]),
         }
     }
 

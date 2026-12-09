@@ -193,23 +193,38 @@ impl Document {
     /// Applies the split-a-`Text`-node live range steps to every registered range
     /// and the document selection.
     ///
-    /// Spec: WHATWG DOM §4.2.3, split a `Text` node, range adjustment. Points in
-    /// the original node past the split offset move to the new node.
+    /// Spec: WHATWG DOM §4.11, split a `Text` node. Points in the original node past
+    /// the split offset move to the new node. A boundary on the parent at the index
+    /// just after the split node also advances, because the new node was inserted
+    /// there. `node` is a `Text` or `Comment` node; both are `CharacterData` (§4.10).
     pub(crate) fn live_range_split_text(
         &mut self,
         node: NodeSlot,
         new_node: NodeSlot,
         offset: u32,
     ) -> Result<(), DomError> {
+        let parent_offset = self.split_parent_offset(node)?;
         for entry in &mut self.live_ranges.entries {
             if let Some(range) = &mut entry.range {
-                split_range(range, node, new_node, offset)?;
+                split_range(range, node, new_node, offset, parent_offset)?;
             }
         }
         if let Some(range) = &mut self.selection.range {
-            split_range(range, node, new_node, offset)?;
+            split_range(range, node, new_node, offset, parent_offset)?;
         }
         Ok(())
+    }
+
+    /// The parent and child index of a split node, or `None` when it is detached.
+    ///
+    /// The index is read after the new node was linked, and insertion after `node`
+    /// does not move `node`, so this is still the spec's "index of node".
+    fn split_parent_offset(&self, node: NodeSlot) -> Result<Option<(NodeSlot, u32)>, DomError> {
+        let index = self.must(node)?;
+        let Some(parent) = self.columns.parent[index] else {
+            return Ok(None);
+        };
+        Ok(Some((parent, index_of_child(self, parent, node)?)))
     }
 
     /// Applies WHATWG insertion maintenance to every registered range and the
@@ -301,6 +316,7 @@ fn split_range(
     node: NodeSlot,
     new_node: NodeSlot,
     offset: u32,
+    parent_offset: Option<(NodeSlot, u32)>,
 ) -> Result<(), DomError> {
     for point in [&mut range.start, &mut range.end] {
         if point.node == node && point.offset > offset {
@@ -309,6 +325,12 @@ fn split_range(
                 .offset
                 .checked_sub(offset)
                 .ok_or(DomError::IndexSize)?;
+        }
+        if let Some((parent, index)) = parent_offset
+            && point.node == parent
+            && point.offset == index.checked_add(1).ok_or(DomError::Capacity)?
+        {
+            point.offset = point.offset.checked_add(1).ok_or(DomError::Capacity)?;
         }
     }
     Ok(())

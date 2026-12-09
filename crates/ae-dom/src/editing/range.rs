@@ -18,8 +18,8 @@ use crate::document::{Document, NodeKind};
 
 use super::live::{LiveRangeId, RangeTarget};
 use super::{
-    BoundaryPoint, CollapseTo, PointOrder, Range, child_under, contained, index_of_child, is_text,
-    point_order, slice, validate_point,
+    BoundaryPoint, CollapseTo, PointOrder, Range, child_under, contained, index_of_child,
+    is_character_data, is_text, point_order, slice, validate_point,
 };
 
 /// The `how` argument of [`Document::range_compare_boundary_points`].
@@ -280,13 +280,14 @@ impl Document {
     /// Clones the selected content into a new document fragment.
     ///
     /// Spec: WHATWG DOM §5.6, clone the contents of a range. Partially
-    /// contained text is cloned from the boundary offsets, and partially
-    /// contained elements are cloned shallowly around a cloned subfragment. The
-    /// tree is not modified.
+    /// contained character data is cloned from the boundary offsets, and partially
+    /// contained elements are cloned shallowly around a cloned subfragment. A
+    /// contained doctype is a hierarchy failure, as §5.6 requires. The tree is not
+    /// modified.
     ///
     /// # Errors
-    /// Returns a boundary error when the stored points no longer fit the tree,
-    /// or a table allocation error.
+    /// Returns a boundary error when the stored points no longer fit the tree, or a
+    /// table allocation error.
     pub fn range_clone_contents(&mut self, id: LiveRangeId) -> Result<NodeSlot, DomError> {
         let range = self.range(id)?;
         self.extract_range(range, true, None)
@@ -317,10 +318,12 @@ impl Document {
         self.extract_range(range, false, Some(RangeTarget::Live(id)))
     }
 
-    /// Inserts `node` at the range's start, splitting a start text node first.
+    /// Inserts `node` at the range's start, splitting a start character-data node
+    /// first.
     ///
-    /// Spec: WHATWG DOM §5.6, insert node. A document fragment contributes its
-    /// children, and a collapsed range grows its end over the inserted content.
+    /// Spec: WHATWG DOM §5.6, insert node. A comment start container is rejected
+    /// before any mutation, a document fragment contributes its children, and a
+    /// collapsed range grows its end over the inserted content.
     ///
     /// # Errors
     /// Returns [`DomError::HierarchyRequest`] when the start node cannot accept
@@ -330,7 +333,8 @@ impl Document {
         let range = self.range(id)?;
         let start = validate_point(self, range.start().node, range.start().offset)?;
         self.must(node)?;
-        if start.node == node {
+        let start_index = self.must(start.node)?;
+        if start.node == node || self.columns.kind[start_index] == NodeKind::Comment {
             return Err(DomError::HierarchyRequest);
         }
         let start_is_text = is_text(self, start.node)?;
@@ -391,10 +395,11 @@ impl Document {
 
     /// Wraps the range content in `new_parent`.
     ///
-    /// Spec: WHATWG DOM §5.6, `surroundContents`. A partially contained
-    /// non-text node is [`DomError::InvalidState`]; `new_parent` must not be a
-    /// document or a document fragment, which is [`DomError::InvalidNode`]. A
-    /// character-data `new_parent` reaches the spec's later hierarchy failure.
+    /// Spec: WHATWG DOM §5.6, `surroundContents`. A partially contained non-`Text`
+    /// node is [`DomError::InvalidState`]; `new_parent` must not be a document,
+    /// document type, or document fragment, which is [`DomError::InvalidNode`]. The
+    /// spec deliberately leaves `CharacterData` unchecked here, so it reaches the
+    /// later hierarchy failure.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidState`], [`DomError::InvalidNode`],
@@ -413,7 +418,7 @@ impl Document {
         }
         if matches!(
             self.kind(new_parent)?,
-            NodeKind::Document | NodeKind::DocumentFragment
+            NodeKind::Document | NodeKind::DocumentType | NodeKind::DocumentFragment
         ) {
             return Err(DomError::InvalidNode);
         }
@@ -439,7 +444,7 @@ impl Document {
 
     /// Extracts or clones the range content per the §5.6 extract and clone steps.
     ///
-    /// `target` receives the collapsing point before the partial text is
+    /// `target` receives the collapsing point before the partial data is
     /// trimmed; recursion on a temporary subrange passes `None`.
     fn extract_range(
         &mut self,
@@ -459,9 +464,10 @@ impl Document {
         if start == end {
             return Ok(fragment);
         }
-        if start.node == end.node && is_text(self, start.node)? {
-            let data = slice(self.text(start.node)?, start.offset, end.offset)?.to_owned();
-            let cloned = self.create_text(&data)?;
+        if start.node == end.node && is_character_data(self, start.node)? {
+            let data =
+                slice(self.character_data(start.node)?, start.offset, end.offset)?.to_owned();
+            let cloned = self.clone_character_data(start.node, &data)?;
             self.append_child(fragment, cloned)?;
             if !clone {
                 let count = end
@@ -477,6 +483,11 @@ impl Document {
         let first_partial = self.partial_child(common, start.node, end.node)?;
         let last_partial = self.partial_child(common, end.node, start.node)?;
         let contained_children = self.contained_children(common, start, end)?;
+        for child in &contained_children {
+            if self.kind(*child)? == NodeKind::DocumentType {
+                return Err(DomError::HierarchyRequest);
+            }
+        }
         let (new_node, new_offset) = self.deletion_caret(start.node, start.offset, end.node)?;
         if !clone && let Some(target) = target {
             let point = BoundaryPoint {
@@ -487,10 +498,10 @@ impl Document {
         }
 
         if let Some(node) = first_partial {
-            if is_text(self, node)? {
+            if is_character_data(self, node)? {
                 let length = self.node_length(node)?;
-                let data = slice(self.text(node)?, start.offset, length)?.to_owned();
-                let cloned = self.create_text(&data)?;
+                let data = slice(self.character_data(node)?, start.offset, length)?.to_owned();
+                let cloned = self.clone_character_data(node, &data)?;
                 self.append_child(fragment, cloned)?;
                 if !clone {
                     let count = length
@@ -523,9 +534,9 @@ impl Document {
         }
 
         if let Some(node) = last_partial {
-            if is_text(self, node)? {
-                let data = slice(self.text(node)?, 0, end.offset)?.to_owned();
-                let cloned = self.create_text(&data)?;
+            if is_character_data(self, node)? {
+                let data = slice(self.character_data(node)?, 0, end.offset)?.to_owned();
+                let cloned = self.clone_character_data(node, &data)?;
                 self.append_child(fragment, cloned)?;
                 if !clone {
                     self.delete_data(node, 0, end.offset)?;
@@ -539,6 +550,18 @@ impl Document {
             }
         }
         Ok(fragment)
+    }
+
+    /// A detached clone of the same character-data kind carrying `data`.
+    ///
+    /// Spec: WHATWG DOM §5.6, cloning part of a `CharacterData` node: clone the
+    /// node, then set the clone's data to the substring.
+    fn clone_character_data(&mut self, node: NodeSlot, data: &str) -> Result<NodeSlot, DomError> {
+        if self.kind(node)? == NodeKind::Comment {
+            self.create_comment(data)
+        } else {
+            self.create_text(data)
+        }
     }
 
     /// The node kind of `node`, or [`DomError::InvalidNode`] for a stale slot.
@@ -1050,6 +1073,106 @@ mod tests {
         assert_eq!(document.text(text)?, "aef");
         expect_range(&document, id, (text, 1), (text, 1))?;
         assert_eq!(document.range_to_string(id)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn clone_and_extract_inside_one_comment_node() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let div = document.create_element("div")?;
+        let comment = document.create_comment("abcdef")?;
+        document.append_child(div, comment)?;
+        document.append_child(document.root(), div)?;
+        let id = document.create_range(comment, 1, comment, 4)?;
+
+        assert_eq!(document.range_to_string(id)?, "");
+        let cloned = document.range_clone_contents(id)?;
+        let picked = document.children(cloned);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(document.node_type(picked[0])?, 8);
+        assert_eq!(document.character_data(picked[0])?, "bcd");
+        assert_eq!(document.character_data(comment)?, "abcdef");
+        expect_range(&document, id, (comment, 1), (comment, 4))?;
+
+        let extracted = document.range_extract_contents(id)?;
+        let picked = document.children(extracted);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(document.node_type(picked[0])?, 8);
+        assert_eq!(document.character_data(picked[0])?, "bcd");
+        assert_eq!(document.character_data(comment)?, "aef");
+        expect_range(&document, id, (comment, 1), (comment, 1))?;
+        Ok(())
+    }
+
+    #[test]
+    fn comment_nodes_move_as_whole_contained_children() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let div = document.create_element("div")?;
+        let first = document.create_text("ab")?;
+        let comment = document.create_comment("note")?;
+        let last = document.create_text("cd")?;
+        document.append_child(div, first)?;
+        document.append_child(div, comment)?;
+        document.append_child(div, last)?;
+        document.append_child(document.root(), div)?;
+        let id = document.create_range(first, 1, last, 1)?;
+
+        let extracted = document.range_extract_contents(id)?;
+        assert_eq!(document.character_data(comment)?, "note");
+        assert_eq!(document.parent(comment)?, Some(extracted));
+        assert_eq!(document.children(div), vec![first, last]);
+        assert_eq!(document.text(first)?, "a");
+        assert_eq!(document.text(last)?, "d");
+        expect_range(&document, id, (div, 1), (div, 1))?;
+        Ok(())
+    }
+
+    #[test]
+    fn range_methods_reject_comment_and_doctype_containers() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let doctype = document.create_document_type("html", "", "")?;
+        let html = document.create_element("html")?;
+        document.append_child(document.root(), doctype)?;
+        document.append_child(document.root(), html)?;
+        let paragraph = document.create_element("p")?;
+        let text = document.create_text("abc")?;
+        document.append_child(paragraph, text)?;
+        document.append_child(html, paragraph)?;
+
+        assert_eq!(
+            document.create_range(doctype, 0, doctype, 0),
+            Err(DomError::InvalidNode)
+        );
+        let document_range = document.create_range(document.root(), 0, document.root(), 2)?;
+        assert_eq!(
+            document.range_clone_contents(document_range),
+            Err(DomError::HierarchyRequest)
+        );
+
+        let comment = document.create_comment("note")?;
+        document.append_child(paragraph, comment)?;
+        let comment_id = document.create_range(comment, 1, comment, 1)?;
+        let span = document.create_element("span")?;
+        assert_eq!(
+            document.range_insert_node(comment_id, span),
+            Err(DomError::HierarchyRequest)
+        );
+        assert_eq!(document.parent(span)?, None);
+
+        let text_id = document.create_range(text, 0, text, 1)?;
+        assert_eq!(
+            document.range_surround_contents(text_id, doctype),
+            Err(DomError::InvalidNode)
+        );
+
+        // `deleteContents` has no doctype exception; it removes a contained doctype.
+        document.range_delete_contents(document_range)?;
+        assert_eq!(document.doctype()?, None);
+        assert_eq!(document.parent(html)?, None);
+        assert_eq!(
+            document.range(document_range)?.start(),
+            point(document.root(), 0)
+        );
         Ok(())
     }
 

@@ -28,10 +28,27 @@ pub(crate) enum NodeKind {
     Element,
     /// A text node.
     Text,
+    /// A comment. Character data stored in [`Columns::comment`].
+    Comment,
+    /// A document type. Name, public ID, and system ID stored in [`Columns::doctype`].
+    DocumentType,
     /// A document fragment.
     DocumentFragment,
     /// A shadow root. Its parent link stays null; [`Columns::host`] points at the host.
     ShadowRoot,
+}
+
+/// Immutable [`NodeKind::DocumentType`] payload.
+///
+/// Spec: WHATWG DOM §4.6. `name`, `public_id`, and `system_id` keep the ae-html
+/// `DoctypeData` field names. The DOM model has no absent values here: a doctype
+/// created without a public or system identifier reports the empty string, which
+/// is also what HTML serialization reads as "no identifier".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocumentTypeData {
+    pub(crate) name: String,
+    pub(crate) public_id: String,
+    pub(crate) system_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +79,8 @@ pub(crate) struct Columns {
     pub(crate) namespace: Vec<Option<Namespace>>,
     pub(crate) local_name: Vec<Option<String>>,
     pub(crate) text: Vec<Option<String>>,
+    pub(crate) comment: Vec<Option<String>>,
+    pub(crate) doctype: Vec<Option<DocumentTypeData>>,
     pub(crate) attr_start: Vec<u32>,
     pub(crate) attr_count: Vec<u32>,
     pub(crate) shadow: Vec<Option<ShadowData>>,
@@ -83,6 +102,8 @@ impl Columns {
             namespace: Vec::new(),
             local_name: Vec::new(),
             text: Vec::new(),
+            comment: Vec::new(),
+            doctype: Vec::new(),
             attr_start: Vec::new(),
             attr_count: Vec::new(),
             shadow: Vec::new(),
@@ -111,6 +132,8 @@ impl Columns {
         self.namespace.extend(std::iter::repeat_n(None, extra));
         self.local_name.extend(std::iter::repeat_n(None, extra));
         self.text.extend(std::iter::repeat_n(None, extra));
+        self.comment.extend(std::iter::repeat_n(None, extra));
+        self.doctype.extend(std::iter::repeat_n(None, extra));
         self.attr_start.extend(std::iter::repeat_n(0, extra));
         self.attr_count.extend(std::iter::repeat_n(0, extra));
         self.shadow.extend(std::iter::repeat_n(None, extra));
@@ -324,6 +347,64 @@ impl Document {
         self.create_node(NodeKind::DocumentFragment)
     }
 
+    /// Creates a comment. `data` is stored verbatim; comments do not validate it.
+    ///
+    /// Spec: WHATWG DOM §4.14, create a comment node. The new node is detached and
+    /// may be inserted anywhere text is allowed, including at document level.
+    ///
+    /// # Errors
+    /// Returns a table allocation error.
+    pub fn create_comment(&mut self, data: &str) -> Result<NodeSlot, DomError> {
+        let slot = self.create_node(NodeKind::Comment)?;
+        let index = self.must(slot)?;
+        self.columns.comment[index] = Some(data.to_owned());
+        Ok(slot)
+    }
+
+    /// Creates an immutable document type with `name`, `public_id`, and `system_id`.
+    ///
+    /// Spec: WHATWG DOM §4.6, create a `DocumentType` node. The identifiers are stored
+    /// as given; an absent identifier is the empty string, which is what
+    /// `DocumentType.publicId` and `DocumentType.systemId` report. A doctype can only
+    /// be inserted into a document, at most once, and before the root element
+    /// (§4.2.3); §4.6 gives it no mutators, so the payload never changes after this
+    /// call.
+    ///
+    /// # Errors
+    /// Returns a table allocation error.
+    pub fn create_document_type(
+        &mut self,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> Result<NodeSlot, DomError> {
+        let slot = self.create_node(NodeKind::DocumentType)?;
+        let index = self.must(slot)?;
+        self.columns.doctype[index] = Some(DocumentTypeData {
+            name: name.to_owned(),
+            public_id: public_id.to_owned(),
+            system_id: system_id.to_owned(),
+        });
+        Ok(slot)
+    }
+
+    /// First document type child of the document, in tree order.
+    ///
+    /// Spec: WHATWG DOM §4.5, `doctype` getter. The document may hold at most one
+    /// doctype child, so this is also the only one.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] when a traversed slot is stale.
+    pub fn doctype(&self) -> Result<Option<NodeSlot>, DomError> {
+        for child in self.children(self.root_node) {
+            let index = self.must(child)?;
+            if self.columns.kind[index] == NodeKind::DocumentType {
+                return Ok(Some(child));
+            }
+        }
+        Ok(None)
+    }
+
     /// Data of a text node.
     ///
     /// # Errors
@@ -338,6 +419,83 @@ impl Document {
             .ok_or(DomError::InvalidNode)
     }
 
+    /// Character data of a `Text` or `Comment` node.
+    ///
+    /// Spec: WHATWG DOM §4.10, `CharacterData.data`. Both kinds share the data,
+    /// length, and replace-data steps, so ranges and mutation records treat them
+    /// alike.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] for any other node kind, or
+    /// [`DomError::InvalidNode`] for a stale slot or missing data row.
+    pub fn character_data(&self, node: NodeSlot) -> Result<&str, DomError> {
+        let index = self.must(node)?;
+        self.character_data_at(index)
+    }
+
+    /// Document type name.
+    ///
+    /// Spec: WHATWG DOM §4.6, `DocumentType.name`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a document type.
+    pub fn doctype_name(&self, node: NodeSlot) -> Result<&str, DomError> {
+        Ok(self.document_type_data(node)?.name.as_str())
+    }
+
+    /// Document type public identifier, or the empty string when it has none.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a document type.
+    pub fn doctype_public_id(&self, node: NodeSlot) -> Result<&str, DomError> {
+        Ok(self.document_type_data(node)?.public_id.as_str())
+    }
+
+    /// Document type system identifier, or the empty string when it has none.
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] when `node` is not a document type.
+    pub fn doctype_system_id(&self, node: NodeSlot) -> Result<&str, DomError> {
+        Ok(self.document_type_data(node)?.system_id.as_str())
+    }
+
+    fn document_type_data(&self, node: NodeSlot) -> Result<&DocumentTypeData, DomError> {
+        let index = self.must(node)?;
+        if self.columns.kind[index] != NodeKind::DocumentType {
+            return Err(DomError::TypeMismatch);
+        }
+        self.columns.doctype[index]
+            .as_ref()
+            .ok_or(DomError::InvalidNode)
+    }
+
+    /// Character data at a row, for `Text` and `Comment` rows only.
+    pub(crate) fn character_data_at(&self, index: usize) -> Result<&str, DomError> {
+        match self.columns.kind[index] {
+            NodeKind::Text => self.columns.text[index]
+                .as_deref()
+                .ok_or(DomError::InvalidNode),
+            NodeKind::Comment => self.columns.comment[index]
+                .as_deref()
+                .ok_or(DomError::InvalidNode),
+            _ => Err(DomError::TypeMismatch),
+        }
+    }
+
+    /// Writes character data at a row, for `Text` and `Comment` rows only.
+    pub(crate) fn set_character_data_at(
+        &mut self,
+        index: usize,
+        data: String,
+    ) -> Result<(), DomError> {
+        match self.columns.kind[index] {
+            NodeKind::Text => self.columns.text[index] = Some(data),
+            NodeKind::Comment => self.columns.comment[index] = Some(data),
+            _ => return Err(DomError::TypeMismatch),
+        }
+        Ok(())
+    }
+
     /// `Node.nodeType`, WHATWG DOM §4.4.
     ///
     /// # Errors
@@ -347,13 +505,16 @@ impl Document {
         match self.columns.kind[index] {
             NodeKind::Element => Ok(1),
             NodeKind::Text => Ok(3),
+            NodeKind::Comment => Ok(8),
             NodeKind::Document => Ok(9),
+            NodeKind::DocumentType => Ok(10),
             NodeKind::DocumentFragment | NodeKind::ShadowRoot => Ok(11),
             NodeKind::Vacant => Err(DomError::InvalidNode),
         }
     }
 
-    /// `Node.nodeName`, WHATWG DOM §4.4. HTML element names are ASCII-uppercase.
+    /// `Node.nodeName`, WHATWG DOM §4.4. HTML element names are ASCII-uppercase;
+    /// a document type reports its name as stored.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidNode`] for a stale slot or a missing name.
@@ -362,6 +523,12 @@ impl Document {
         match self.columns.kind[index] {
             NodeKind::Document => Ok("#document".to_owned()),
             NodeKind::Text => Ok("#text".to_owned()),
+            NodeKind::Comment => Ok("#comment".to_owned()),
+            NodeKind::DocumentType => Ok(self.columns.doctype[index]
+                .as_ref()
+                .ok_or(DomError::InvalidNode)?
+                .name
+                .clone()),
             NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
                 Ok("#document-fragment".to_owned())
             }
@@ -379,22 +546,23 @@ impl Document {
         }
     }
 
-    /// `Node.textContent` getter for a document, element, fragment, or text node.
+    /// `Node.textContent` getter for a document, element, fragment, character data,
+    /// or document type.
     ///
-    /// Spec: WHATWG DOM §4.4. Element and fragment results concatenate light
-    /// descendant text nodes in tree order. A document returns the empty string
-    /// here; the JavaScript binding substitutes `null`, as the interface
-    /// requires, without making this data API nullable.
+    /// Spec: WHATWG DOM §4.4, get text content. Element and fragment results
+    /// concatenate light descendant `Text` data in tree order, so comments and
+    /// doctypes contribute nothing. A document returns the empty string here; the
+    /// JavaScript binding substitutes `null`, as the interface requires, without
+    /// making this data API nullable. A document type follows the same convention:
+    /// the interface reports `null` and this data layer returns the empty string.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidNode`] for a stale slot or missing text row.
     pub fn text_content(&self, node: NodeSlot) -> Result<String, DomError> {
         let index = self.must(node)?;
         match self.columns.kind[index] {
-            NodeKind::Document => Ok(String::new()),
-            NodeKind::Text => Ok(self.columns.text[index]
-                .clone()
-                .ok_or(DomError::InvalidNode)?),
+            NodeKind::Document | NodeKind::DocumentType => Ok(String::new()),
+            NodeKind::Text | NodeKind::Comment => Ok(self.character_data_at(index)?.to_owned()),
             NodeKind::Element | NodeKind::DocumentFragment | NodeKind::ShadowRoot => {
                 let mut text = String::new();
                 let mut pending = self.children(node);
@@ -412,7 +580,10 @@ impl Document {
                             children.reverse();
                             pending.extend(children);
                         }
-                        NodeKind::Document | NodeKind::Vacant => {}
+                        NodeKind::Comment
+                        | NodeKind::DocumentType
+                        | NodeKind::Document
+                        | NodeKind::Vacant => {}
                     }
                 }
                 Ok(text)
@@ -423,19 +594,19 @@ impl Document {
 
     /// `Node.textContent` setter.
     ///
-    /// Spec: WHATWG DOM §4.4. A document is a no-op. A text node is wholly
-    /// replaced through [`Document::replace_data`], so character-data mutation
-    /// records and live range boundaries stay consistent. An element or
-    /// fragment replaces its children with one text node, or none when `text`
-    /// is empty.
+    /// Spec: WHATWG DOM §4.4, set text content. A document or document type is a
+    /// no-op. A text or comment node is wholly replaced through
+    /// [`Document::replace_data`], so character-data mutation records and live range
+    /// boundaries stay consistent. An element or fragment replaces its children with
+    /// one text node, or none when `text` is empty.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidNode`] for a stale slot, or a tree mutation error.
     pub fn set_text_content(&mut self, node: NodeSlot, text: &str) -> Result<(), DomError> {
         let index = self.must(node)?;
         match self.columns.kind[index] {
-            NodeKind::Document => Ok(()),
-            NodeKind::Text => {
+            NodeKind::Document | NodeKind::DocumentType => Ok(()),
+            NodeKind::Text | NodeKind::Comment => {
                 let length = self.node_length(node)?;
                 self.replace_data(node, 0, length, text)
             }
@@ -479,8 +650,10 @@ impl Document {
 
     /// A node's length: UTF-16 code units in character data, or the child count.
     ///
-    /// Spec: WHATWG DOM §4.2, node length. This is the upper bound for a boundary
-    /// point anchored on `node`.
+    /// Spec: WHATWG DOM §4.2, node length. Text and comment rows report their data
+    /// length; a document type has no children, so it reports zero and cannot anchor
+    /// an internal boundary point (§5.6 rejects doctype boundary nodes). The result is
+    /// the upper bound for a boundary point anchored on `node`.
     ///
     /// # Errors
     /// Returns [`DomError::InvalidNode`] for a stale slot, [`DomError::Capacity`]
@@ -488,19 +661,26 @@ impl Document {
     /// stored text is not valid UTF-8.
     pub fn node_length(&self, node: NodeSlot) -> Result<u32, DomError> {
         let index = self.must(node)?;
-        if self.columns.kind[index] == NodeKind::Text {
-            let data = self.columns.text[index]
-                .as_deref()
-                .ok_or(DomError::InvalidNode)?;
-            return crate::editing::unit_len(data);
+        match self.columns.kind[index] {
+            NodeKind::Text | NodeKind::Comment => {
+                crate::editing::unit_len(self.character_data_at(index)?)
+            }
+            NodeKind::DocumentType => Ok(0),
+            NodeKind::Document
+            | NodeKind::Element
+            | NodeKind::DocumentFragment
+            | NodeKind::ShadowRoot
+            | NodeKind::Vacant => {
+                u32::try_from(self.children(node).len()).map_err(|_| DomError::Capacity)
+            }
         }
-        u32::try_from(self.children(node).len()).map_err(|_| DomError::Capacity)
     }
 
     /// Clones `node`, optionally including its subtree.
     ///
-    /// Spec: WHATWG DOM §4.2.2, clone a node. Element attributes, namespace,
-    /// local name, text data, and custom element state and definition are copied.
+    /// Spec: WHATWG DOM §4.2.2, clone a node, and §4.4, cloning a single node.
+    /// Element attributes, namespace, local name, text and comment data, document
+    /// type name and identifiers, and custom element state and definition are copied.
     /// Shadow roots are not cloned (spec throws `NotSupportedError`), and a
     /// document is not clonable while this value owns one `GC` heap per document.
     ///
@@ -515,6 +695,18 @@ impl Document {
                     .clone()
                     .ok_or(DomError::InvalidNode)?;
                 self.create_text(&data)?
+            }
+            NodeKind::Comment => {
+                let data = self.columns.comment[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                self.create_comment(&data)?
+            }
+            NodeKind::DocumentType => {
+                let data = self.columns.doctype[index]
+                    .clone()
+                    .ok_or(DomError::InvalidNode)?;
+                self.create_document_type(&data.name, &data.public_id, &data.system_id)?
             }
             NodeKind::Element => {
                 let namespace = self.columns.namespace[index].ok_or(DomError::InvalidNode)?;
@@ -999,6 +1191,8 @@ impl Document {
         Ok(node)
     }
 
+    /// Spec: WHATWG DOM §4.2.3, ensure pre-insert validity, with an empty
+    /// `childrenToExclude` list because pre-insert passes « ».
     pub(crate) fn ensure_pre_insert(
         &self,
         parent: NodeSlot,
@@ -1023,46 +1217,117 @@ impl Document {
         let node_kind = self.columns.kind[node_index];
         if !matches!(
             node_kind,
-            NodeKind::DocumentFragment | NodeKind::Element | NodeKind::Text
+            NodeKind::DocumentFragment
+                | NodeKind::DocumentType
+                | NodeKind::Element
+                | NodeKind::Text
+                | NodeKind::Comment
         ) {
             return Err(DomError::HierarchyRequest);
         }
         if parent_kind != NodeKind::Document {
+            if node_kind == NodeKind::DocumentType {
+                return Err(DomError::HierarchyRequest);
+            }
             return Ok(());
         }
         match node_kind {
             NodeKind::Text => Err(DomError::HierarchyRequest),
-            NodeKind::DocumentFragment => self.ensure_fragment_document(parent, node),
-            NodeKind::Element if self.has_element_child(parent) => Err(DomError::HierarchyRequest),
-            NodeKind::Element => Ok(()),
+            // "If node is a CharacterData node, then return." A comment is allowed
+            // anywhere under the document, including before the doctype, between the
+            // doctype and the root, and after the root.
+            NodeKind::Comment => Ok(()),
+            NodeKind::DocumentType => self.ensure_doctype_document(parent, child),
+            NodeKind::DocumentFragment => self.ensure_fragment_document(parent, node, child),
+            NodeKind::Element => {
+                if self.has_element_child(parent) {
+                    return Err(DomError::HierarchyRequest);
+                }
+                self.reference_precedes_doctype(child)
+            }
             NodeKind::Document | NodeKind::ShadowRoot | NodeKind::Vacant => {
                 Err(DomError::HierarchyRequest)
             }
         }
     }
 
+    /// The doctype branch of ensure pre-insert validity: one doctype, before the root.
+    ///
+    /// Spec: WHATWG DOM §4.2.3. A second doctype child, an insertion point after the
+    /// root element, or an append when a root element exists is a hierarchy failure.
+    fn ensure_doctype_document(
+        &self,
+        parent: NodeSlot,
+        child: Option<NodeSlot>,
+    ) -> Result<(), DomError> {
+        if self.has_doctype_child(parent) {
+            return Err(DomError::HierarchyRequest);
+        }
+        match child {
+            Some(child) => {
+                if self.has_preceding_element(child)? {
+                    return Err(DomError::HierarchyRequest);
+                }
+            }
+            None => {
+                if self.has_element_child(parent) {
+                    return Err(DomError::HierarchyRequest);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The document-fragment branch of ensure pre-insert validity.
+    ///
+    /// Spec: WHATWG DOM §4.2.3. A fragment may acquire a doctype child only through
+    /// this API, and this branch rejects that, so the fragment child counts here are
+    /// elements and text.
     fn ensure_fragment_document(
         &self,
         parent: NodeSlot,
         fragment: NodeSlot,
+        child: Option<NodeSlot>,
     ) -> Result<(), DomError> {
         let children = self.children(fragment);
         let mut elements = 0;
-        let mut texts = 0;
-        for child in &children {
-            match self.columns.kind[child.index()] {
+        for child_node in &children {
+            match self.columns.kind[child_node.index()] {
                 NodeKind::Element => elements += 1,
-                NodeKind::Text => texts += 1,
-                NodeKind::Document
+                NodeKind::Text => return Err(DomError::HierarchyRequest),
+                NodeKind::Comment
+                | NodeKind::Document
+                | NodeKind::DocumentType
                 | NodeKind::DocumentFragment
                 | NodeKind::ShadowRoot
                 | NodeKind::Vacant => {}
             }
         }
-        if elements > 1 || texts > 0 {
+        if elements > 1 {
             return Err(DomError::HierarchyRequest);
         }
-        if elements == 1 && self.has_element_child(parent) {
+        if elements == 0 {
+            return Ok(());
+        }
+        if self.has_element_child(parent) {
+            return Err(DomError::HierarchyRequest);
+        }
+        self.reference_precedes_doctype(child)
+    }
+
+    /// Whether inserting before `child` would place an element before a doctype.
+    ///
+    /// Spec: WHATWG DOM §4.2.3: "child is non-null and a doctype is following child"
+    /// or "child is a doctype".
+    fn reference_precedes_doctype(&self, child: Option<NodeSlot>) -> Result<(), DomError> {
+        let Some(child) = child else {
+            return Ok(());
+        };
+        let child_index = self.must(child)?;
+        if self.columns.kind[child_index] == NodeKind::DocumentType {
+            return Err(DomError::HierarchyRequest);
+        }
+        if self.has_following_doctype(child)? {
             return Err(DomError::HierarchyRequest);
         }
         Ok(())
@@ -1075,7 +1340,40 @@ impl Document {
         })
     }
 
-    /// Spec: WHATWG DOM §4.2.3, insert. Doctypes and slot assignment are absent.
+    fn has_doctype_child(&self, parent: NodeSlot) -> bool {
+        self.children(parent).into_iter().any(|child| {
+            self.must(child)
+                .is_ok_and(|index| self.columns.kind[index] == NodeKind::DocumentType)
+        })
+    }
+
+    /// Whether any element sibling precedes `child`.
+    fn has_preceding_element(&self, child: NodeSlot) -> Result<bool, DomError> {
+        let mut cursor = self.previous_sibling(child)?;
+        while let Some(node) = cursor {
+            let index = self.must(node)?;
+            if self.columns.kind[index] == NodeKind::Element {
+                return Ok(true);
+            }
+            cursor = self.columns.previous[index];
+        }
+        Ok(false)
+    }
+
+    /// Whether any doctype sibling follows `child`.
+    fn has_following_doctype(&self, child: NodeSlot) -> Result<bool, DomError> {
+        let mut cursor = self.next_sibling(child)?;
+        while let Some(node) = cursor {
+            let index = self.must(node)?;
+            if self.columns.kind[index] == NodeKind::DocumentType {
+                return Ok(true);
+            }
+            cursor = self.columns.next[index];
+        }
+        Ok(false)
+    }
+
+    /// Spec: WHATWG DOM §4.2.3, insert. Slot assignment is absent.
     fn insert_node(
         &mut self,
         node: NodeSlot,

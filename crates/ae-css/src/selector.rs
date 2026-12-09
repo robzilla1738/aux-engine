@@ -11,7 +11,8 @@
 //! `:where()`).
 //!
 //! Spec: W3C Selectors Level 4 §3 (Selector Syntax and Structure), §4 (Logical Combinations),
-//! §5–§13 (selector forms), §14 (Combinators), §15 (Specificity), and §16 (Grammar).
+//! §5–§13 (selector forms), §14 (Combinators), §15 (Specificity), and §16 (Grammar); W3C CSS
+//! Nesting Module Level 1 §3.1, §4, and §5.
 
 use std::fmt;
 
@@ -584,6 +585,16 @@ impl SelectorList {
             .iter()
             .any(ComplexSelector::contains_scope_pseudo)
     }
+
+    /// Returns `true` if any selector contains the CSS Nesting selector `&`.
+    ///
+    /// Spec: W3C CSS Nesting Module Level 1 §3.1 and §4.
+    #[must_use]
+    pub fn contains_nesting_selector(&self) -> bool {
+        self.selectors
+            .iter()
+            .any(ComplexSelector::contains_nesting_selector)
+    }
 }
 
 /// Ordered selector specificity `(a,b,c)`.
@@ -1007,8 +1018,20 @@ impl ComplexParser<'_> {
         if let Some(type_selector) = self.parse_type_selector()? {
             simples.push(type_selector);
         }
+        // Selectors Level 4 §16 `<compound-selector>`: a pseudo-element must be the last simple
+        // selector, optionally followed by pseudo-classes only. This also makes `::before&` (and
+        // `::before.bar`) invalid, so a nesting selector can never follow a pseudo-element.
+        let mut pseudo_element_seen = false;
 
         loop {
+            if pseudo_element_seen
+                && !matches!(
+                    self.cursor.peek(),
+                    Some(ComponentValue::PreservedToken(Token::Colon))
+                )
+            {
+                break;
+            }
             match self.cursor.peek() {
                 Some(ComponentValue::PreservedToken(Token::Hash { value, is_id })) if *is_id => {
                     simples.push(SimpleSelector::Id(value.clone()));
@@ -1042,7 +1065,9 @@ impl ComplexParser<'_> {
                     self.cursor.consume();
                 }
                 Some(ComponentValue::PreservedToken(Token::Colon)) => {
-                    simples.push(self.parse_pseudo()?);
+                    let simple = self.parse_pseudo()?;
+                    pseudo_element_seen |= matches!(simple, SimpleSelector::PseudoElement(_));
+                    simples.push(simple);
                 }
                 Some(ComponentValue::PreservedToken(Token::Delim('&'))) => {
                     if !self.options.allow_nesting_selector {
@@ -2008,7 +2033,7 @@ fn substitute_nesting_in_list(list: &SelectorList, parent: &SelectorList) -> Sel
         selectors: list
             .selectors
             .iter()
-            .map(|sel| substitute_nesting_selector(sel, parent))
+            .map(|sel| substitute_nesting_selector_with_parent(sel, parent))
             .collect(),
     }
 }
@@ -2039,7 +2064,10 @@ fn substitute_nesting_in_compound(
                             .iter()
                             .map(|rel| RelativeSelector {
                                 combinator: rel.combinator,
-                                selector: substitute_nesting_selector(&rel.selector, parent),
+                                selector: substitute_nesting_selector_with_parent(
+                                    &rel.selector,
+                                    parent,
+                                ),
                             })
                             .collect(),
                     ),
@@ -2085,11 +2113,22 @@ fn substitute_nesting_in_compound(
 /// `:nth-child(... of &)`) with `:is(parent)`.
 ///
 /// This is the syntactic core of CSS Nesting desugaring. It deliberately uses `:is()` so that a
-/// multi-compound parent selector remains one logical compound at the nesting position.
+/// multi-compound parent selector remains one logical compound at the nesting position. Parent
+/// arms whose subject compound carries a pseudo-element are excluded, because the nesting
+/// selector cannot represent pseudo-elements (identical to `:is()`).
 ///
-/// Spec: W3C CSS Nesting Module Level 1 §3.3.
+/// Spec: W3C CSS Nesting Module Level 1 §4.
 #[must_use]
 pub fn substitute_nesting_selector(
+    nested: &ComplexSelector,
+    parent: &SelectorList,
+) -> ComplexSelector {
+    let parent = representable_nesting_parent(parent);
+    substitute_nesting_selector_with_parent(nested, &parent)
+}
+
+/// Substitutes `&` against an already-filtered parent selector list.
+fn substitute_nesting_selector_with_parent(
     nested: &ComplexSelector,
     parent: &SelectorList,
 ) -> ComplexSelector {
@@ -2104,9 +2143,53 @@ pub fn substitute_nesting_selector(
     }
 }
 
+/// Returns the parent selector list reduced to the complex selectors that the nesting selector
+/// can represent for matching and specificity.
+///
+/// Spec: W3C CSS Nesting Module Level 1 §4 — `&` cannot represent pseudo-elements, exactly like
+/// the `:is()` pseudo-class it desugars to (Selectors Level 4 §4.2 excludes pseudo-elements from
+/// `:is()` arguments). Excluding pseudo-element arms from the substituted `:is()` keeps matching
+/// correct: `&` must not match `.foo::before` when the parent rule is `.foo, .foo::before`.
+/// Specificity follows the same desugaring, so an excluded arm contributes nothing, mirroring the
+/// `:is()` equivalence the specification defines.
+#[must_use]
+pub fn representable_nesting_parent(parent: &SelectorList) -> SelectorList {
+    SelectorList {
+        selectors: parent
+            .selectors
+            .iter()
+            .filter(|selector| !selector.contains_pseudo_element())
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Returns `true` if the raw component values contain an `&` delimiter at any depth, including
+/// inside simple blocks and function arguments that failed to parse as selectors.
+///
+/// Spec: W3C CSS Nesting Module Level 1 §3.1 — "A selector is said to contain the nesting
+/// selector if, when it was parsed as any type of selector, a `<delim-token>` with the value `&`
+/// was encountered." The definition deliberately ignores whether the construct containing the `&`
+/// is otherwise valid, so a nested selector like `:is(.ok, & .invalid .)` is still interpreted as
+/// non-relative rather than implicitly nested.
+#[must_use]
+pub fn component_values_contain_nesting_selector(values: &[ComponentValue]) -> bool {
+    values.iter().any(|value| match value {
+        ComponentValue::PreservedToken(Token::Delim('&')) => true,
+        ComponentValue::SimpleBlock { value, .. } | ComponentValue::Function { value, .. } => {
+            component_values_contain_nesting_selector(value)
+        }
+        ComponentValue::PreservedToken(_) => false,
+    })
+}
+
 /// Prepends an implicit parent compound and combinator to a nested selector without an explicit `&`.
 ///
-/// Spec: W3C CSS Nesting Module Level 1 §3.3.
+/// The implied nesting selector carries the same specificity as an explicit `&`: the largest
+/// specificity among the representable parent arms. Parent arms containing pseudo-elements are
+/// excluded, because the nesting selector cannot represent them.
+///
+/// Spec: W3C CSS Nesting Module Level 1 §3.1 and §4.
 #[must_use]
 pub fn nest_selector_implicitly(
     nested: &ComplexSelector,
@@ -2114,7 +2197,9 @@ pub fn nest_selector_implicitly(
     combinator: Combinator,
 ) -> ComplexSelector {
     let nesting_compound = CompoundSelector {
-        simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(parent.clone()))],
+        simples: vec![SimpleSelector::PseudoClass(PseudoClass::Is(
+            representable_nesting_parent(parent),
+        ))],
     };
     let mut compounds = Vec::with_capacity(nested.compounds.len() + 1);
     compounds.push(nesting_compound);
@@ -2382,6 +2467,136 @@ mod tests {
         assert!(parse("div >").is_err());
         assert!(parse("[attr=value q]").is_err());
         assert!(parse("#").is_err());
+    }
+
+    #[test]
+    fn nesting_selector_parses_in_compound_and_suffix_positions() -> Result<(), SelectorParseError>
+    {
+        // CSS Nesting 1 §4: `&` is a simple selector; its position inside a compound selector does
+        // not change behavior (`&.foo` and `.foo&` match the same elements), and it may repeat.
+        for input in [
+            "&", "&.bar", ".bar&", "div&", "*&", ":hover&", "&&", ".x &", "& .x &",
+        ] {
+            let list = parse(input)?;
+            assert!(
+                list.contains_nesting_selector(),
+                "{input} must report the nesting selector"
+            );
+        }
+        // A type selector must come first in a compound selector, so `&div` is illegal while
+        // `div&` is the valid spelling.
+        assert!(parse("&div").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nesting_selector_cannot_follow_a_pseudo_element() {
+        // Selectors Level 4 §16: only pseudo-classes may follow a pseudo-element in a compound.
+        assert!(parse("div::before&").is_err());
+        assert!(parse("div::before.x").is_err());
+        assert!(parse("div::before:hover&").is_err());
+        assert!(parse("div::before:hover").is_ok());
+        assert!(parse("::part(icon):hover").is_ok());
+    }
+
+    #[test]
+    fn substitution_follows_the_spec_specificity_examples() -> Result<(), SelectorParseError> {
+        // CSS Nesting 1 §4: the nesting selector's specificity is the largest specificity among
+        // the complex selectors in the parent's selector list, identical to `:is()`.
+        let parent = parse("#a, b")?;
+        let nested = parse("& c")?;
+        let flattened = substitute_nesting_selector(&nested.selectors[0], &parent);
+        assert_eq!(flattened.specificity(), Specificity::new(1, 0, 1));
+
+        // `&&` doubles the parent contribution.
+        let parent = parse(".a")?;
+        let nested = parse("&&")?;
+        let flattened = substitute_nesting_selector(&nested.selectors[0], &parent);
+        assert_eq!(flattened.specificity(), Specificity::new(0, 2, 0));
+
+        // `:where()` wraps the nesting selector with zero specificity.
+        let parent = parse("#a, b")?;
+        let nested = parse(":where(&)")?;
+        let flattened = substitute_nesting_selector(&nested.selectors[0], &parent);
+        assert_eq!(flattened.specificity(), Specificity::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn substitution_never_represents_pseudo_element_parent_arms() -> Result<(), SelectorParseError>
+    {
+        // CSS Nesting 1 §4: the nesting selector cannot represent pseudo-elements, exactly like
+        // the `:is()` it desugars to, so `.foo::before` is not part of `&`'s `:is()`.
+        let parent = parse(".foo, .foo::before")?;
+        let nested = parse("&:hover")?;
+        let flattened = substitute_nesting_selector(&nested.selectors[0], &parent);
+        let SimpleSelector::PseudoClass(PseudoClass::Is(list)) = &flattened.compounds[0].simples[0]
+        else {
+            return Err(SelectorParseError::new(
+                SelectorParseErrorKind::InvalidSelectorList,
+                0,
+            ));
+        };
+        assert_eq!(list.selectors.len(), 1);
+        assert!(
+            !list
+                .selectors
+                .iter()
+                .any(ComplexSelector::contains_pseudo_element)
+        );
+        assert_eq!(flattened.specificity(), Specificity::new(0, 2, 0));
+
+        // When every parent arm carries a pseudo-element, `&` represents nothing.
+        let only_pseudo = parse(".foo::before")?;
+        let flattened = substitute_nesting_selector(&nested.selectors[0], &only_pseudo);
+        let SimpleSelector::PseudoClass(PseudoClass::Is(list)) = &flattened.compounds[0].simples[0]
+        else {
+            return Err(SelectorParseError::new(
+                SelectorParseErrorKind::InvalidSelectorList,
+                0,
+            ));
+        };
+        assert_eq!(list.selectors.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_nesting_uses_the_representable_parent_specificity() -> Result<(), SelectorParseError>
+    {
+        let parent = parse(".foo, #bar::before")?;
+        let nested = parse(".baz")?;
+        let flattened = nest_selector_implicitly(&nested.selectors[0], &parent, Combinator::Child);
+        assert_eq!(flattened.combinators[0], Combinator::Child);
+        assert_eq!(flattened.specificity(), Specificity::new(0, 2, 0));
+
+        // The filtered parent list is what the implied `:is()` contains.
+        let SimpleSelector::PseudoClass(PseudoClass::Is(list)) = &flattened.compounds[0].simples[0]
+        else {
+            return Err(SelectorParseError::new(
+                SelectorParseErrorKind::InvalidSelectorList,
+                0,
+            ));
+        };
+        assert_eq!(list.selectors.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_component_values_report_nesting_selector_anywhere() {
+        // CSS Nesting 1 §3.1: "contain the nesting selector" is a property of the encountered `&`
+        // delimiter, so it survives invalid or unknown constructs that never parse as selectors.
+        let values = parse_component_values_str(":is(.ok, & .invalid .)");
+        assert!(component_values_contain_nesting_selector(&values));
+        let values = parse_component_values_str(":unknown(&)");
+        assert!(component_values_contain_nesting_selector(&values));
+        let values = parse_component_values_str("a[data-x] > .b");
+        assert!(!component_values_contain_nesting_selector(&values));
+        // An ampersand inside a string is not a delim token, while a bare `&` is.
+        let values = parse_component_values_str("[data-x='&']");
+        assert!(!component_values_contain_nesting_selector(&values));
+        assert!(component_values_contain_nesting_selector(
+            &parse_component_values_str("&")
+        ));
     }
 }
 

@@ -25,8 +25,9 @@ use crate::parser::{
 };
 use crate::selector::{
     Combinator, ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorParseOptions,
-    SimpleSelector, absolutize_relative_selector, nest_selector_implicitly, parse_complex_selector,
-    parse_selector_list, substitute_nesting_selector,
+    SimpleSelector, absolutize_relative_selector, component_values_contain_nesting_selector,
+    nest_selector_implicitly, parse_complex_selector, parse_selector_list,
+    substitute_nesting_selector,
 };
 use crate::starting_style::{StartingStyleContext, StartingStyleRule, validate_starting_style};
 use crate::tokenizer::Token;
@@ -479,26 +480,55 @@ impl StylesheetBuilder {
             return self.build_rule_list(&raw, None, context);
         }
         let mut out = Vec::new();
+        // CSS Nesting 1 §3.3 and §5: runs of consecutive directly-nested properties are
+        // automatically wrapped in a nested declarations rule, observable in the CSSOM.
+        let mut declaration_run: Vec<RawDeclaration> = Vec::new();
         for item in parse_style_block_contents(values) {
             match item {
-                StyleBlockItem::Declaration(decl) => {
-                    let target = declaration_target(parent, context);
-                    self.emit_declarations(
-                        target.as_ref(),
-                        std::slice::from_ref(&decl),
-                        context,
-                        "",
-                    );
-                    out.push(CssRule::NestedDeclarations(vec![decl]));
-                }
+                StyleBlockItem::Declaration(decl) => declaration_run.push(decl),
                 StyleBlockItem::Rule(raw) => {
+                    self.flush_nested_declaration_run(
+                        &mut declaration_run,
+                        parent,
+                        context,
+                        &mut out,
+                    );
                     if let Some(rule) = self.build_rule(&raw, parent, context) {
                         out.push(rule);
                     }
                 }
             }
         }
+        self.flush_nested_declaration_run(&mut declaration_run, parent, context, &mut out);
         out
+    }
+
+    /// Wraps one run of consecutive directly-nested declarations in a nested declarations rule and
+    /// emits its declarations into the flattened cascade.
+    ///
+    /// Spec: CSS Nesting Level 1 §3.3 and §5 — a nested declarations rule matches exactly the same
+    /// elements and pseudo-elements as its parent style rule, so the run reuses the parent
+    /// selector list (or the implicit `:where(:scope)` target directly inside `@scope`).
+    fn flush_nested_declaration_run(
+        &mut self,
+        run: &mut Vec<RawDeclaration>,
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+        out: &mut Vec<CssRule>,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        let target = declaration_target(parent, context);
+        for declaration in &*run {
+            self.emit_declarations(
+                target.as_ref(),
+                std::slice::from_ref(declaration),
+                context,
+                "",
+            );
+        }
+        out.push(CssRule::NestedDeclarations(std::mem::take(run)));
     }
 
     /// Builds an `@starting-style` rule in either of its two content models.
@@ -649,12 +679,18 @@ impl StylesheetBuilder {
 
         let items = parse_style_block_contents(&raw.block);
         let mut contents = Vec::new();
+        // CSS Nesting 1 §3.4 and §5: declarations before any nested rule stay in the style
+        // rule's own declaration block (the CSSOM `style` attribute); declarations after or
+        // between nested rules are wrapped in nested declarations rules in source order.
+        let mut leading_declarations = true;
         let mut declaration_run: Vec<RawDeclaration> = Vec::new();
         for item in items {
             match item {
                 StyleBlockItem::Declaration(decl) => {
-                    declaration_run.push(decl.clone());
-                    contents.push(StyleRuleContent::Declaration(decl));
+                    if leading_declarations {
+                        contents.push(StyleRuleContent::Declaration(decl.clone()));
+                    }
+                    declaration_run.push(decl);
                 }
                 StyleBlockItem::Rule(raw_rule) => {
                     if !declaration_run.is_empty() {
@@ -664,8 +700,15 @@ impl StylesheetBuilder {
                             context,
                             &selector_text,
                         );
-                        declaration_run.clear();
+                        if leading_declarations {
+                            declaration_run.clear();
+                        } else {
+                            contents.push(StyleRuleContent::Rule(CssRule::NestedDeclarations(
+                                std::mem::take(&mut declaration_run),
+                            )));
+                        }
                     }
+                    leading_declarations = false;
                     if let Some(rule) = self.build_rule(&raw_rule, Some(&selectors), context) {
                         contents.push(StyleRuleContent::Rule(rule));
                     }
@@ -674,6 +717,11 @@ impl StylesheetBuilder {
         }
         if !declaration_run.is_empty() {
             self.emit_declarations(Some(&selectors), &declaration_run, context, &selector_text);
+            if !leading_declarations {
+                contents.push(StyleRuleContent::Rule(CssRule::NestedDeclarations(
+                    declaration_run,
+                )));
+            }
         }
         Some(StyleRule {
             selectors,
@@ -1106,6 +1154,11 @@ fn parse_rule_selector_list(
             return Err(());
         }
         let (leading, start) = leading_combinator(trimmed);
+        // CSS Nesting 1 §3.1: the "contains the nesting selector" test is defined over the raw
+        // component values, so an `&` inside an invalid forgiving-list argument still makes the
+        // nested selector non-relative instead of implicitly nested.
+        let contains_nesting_selector =
+            component_values_contain_nesting_selector(&trimmed[start..]);
         let complex = parse_complex_selector(&trimmed[start..], SelectorParseOptions::default())
             .map_err(|_| ())?;
         let flattened = if let Some(combinator) = leading {
@@ -1121,14 +1174,13 @@ fn parse_rule_selector_list(
                     combinator,
                 )
             }
-        } else if scoped && (complex.contains_nesting_selector() || complex.contains_scope_pseudo())
-        {
+        } else if scoped && (contains_nesting_selector || complex.contains_scope_pseudo()) {
             // Non-relative scoped selector: `&` and `:scope` denote the scoping root, so the
             // selector must not be nested against an enclosing style rule.
             complex
         } else if let Some(parent) = parent {
             let substituted = substitute_nesting_selector(&complex, parent);
-            if complex.contains_nesting_selector() {
+            if contains_nesting_selector {
                 substituted
             } else {
                 nest_selector_implicitly(&substituted, parent, Combinator::Descendant)
@@ -1841,6 +1893,7 @@ mod tests {
                 format!(":where({})", describe(list).join(", "))
             }
             SimpleSelector::PseudoClass(PseudoClass::Root) => ":root".to_owned(),
+            SimpleSelector::PseudoClass(PseudoClass::Hover) => ":hover".to_owned(),
             SimpleSelector::PseudoClass(other) => format!("{other:?}"),
             SimpleSelector::PseudoElement(element) => format!("{element:?}"),
             SimpleSelector::Nesting => "&".to_owned(),
@@ -2115,6 +2168,363 @@ mod tests {
             vec![":where(:scope)".to_owned()]
         );
         assert_eq!(sheet.style_rules[0].conditions.len(), 1);
+    }
+
+    /// Returns the `contents` of the first style rule in the stylesheet.
+    fn first_style_contents(sheet: &Stylesheet) -> &[StyleRuleContent] {
+        sheet
+            .rules
+            .iter()
+            .find_map(|rule| match rule {
+                CssRule::Style(style) => Some(style.contents.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the child rules of the first nested group rule with the given kind name.
+    fn nested_group_rules(contents: &[StyleRuleContent], want: &str) -> Vec<CssRule> {
+        contents
+            .iter()
+            .find_map(|content| match content {
+                StyleRuleContent::Rule(rule) if rule_kind_matches(rule, want) => {
+                    Some(child_rules(rule))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn rule_kind_matches(rule: &CssRule, want: &str) -> bool {
+        matches!(
+            (rule, want),
+            (CssRule::Media { .. }, "media")
+                | (CssRule::Supports { .. }, "supports")
+                | (CssRule::Container { .. }, "container")
+                | (CssRule::Scope { .. }, "scope")
+                | (CssRule::LayerBlock { .. }, "layer")
+        )
+    }
+
+    fn child_rules(rule: &CssRule) -> Vec<CssRule> {
+        match rule {
+            CssRule::Media { rules, .. }
+            | CssRule::Supports { rules, .. }
+            | CssRule::Container { rules, .. }
+            | CssRule::Scope { rules, .. }
+            | CssRule::LayerBlock { rules, .. } => rules.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nesting_selector_flattens_in_compound_and_suffix_positions() {
+        // CSS Nesting 1 §4: the position of `&` inside a compound does not change behavior; it may
+        // appear before or after class/id/attribute/pseudo-class simples, and it may repeat.
+        let sheet = Stylesheet::parse(
+            ".foo { &.bar { color: red; } .baz& { color: green; } div& { color: blue; } \
+             .parent & { color: teal; } && { color: black; } [data-x]& { color: gray; } }",
+        );
+        assert_eq!(sheet.diagnostics, Vec::new());
+        assert_eq!(
+            sheet
+                .style_rules
+                .iter()
+                .map(|rule| describe(&rule.selectors))
+                .collect::<Vec<_>>(),
+            vec![
+                vec![":is(.foo).bar".to_owned()],
+                vec![".baz:is(.foo)".to_owned()],
+                vec!["div:is(.foo)".to_owned()],
+                vec![".parent :is(.foo)".to_owned()],
+                vec![":is(.foo):is(.foo)".to_owned()],
+                vec!["[attribute]:is(.foo)".to_owned()],
+            ]
+        );
+    }
+
+    #[test]
+    fn type_selector_must_precede_the_nesting_selector() {
+        // CSS Nesting 1 §3.1 and §4: `&div` is illegal because a type selector must come first in
+        // a compound selector; `div&` is the valid spelling.
+        let sheet = Stylesheet::parse(".foo { &div { color: red; } div& { color: blue; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec!["div:is(.foo)".to_owned()]
+        );
+        assert!(
+            sheet
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.context.contains("&div")),
+            "the dropped rule must be reported: {:?}",
+            sheet.diagnostics
+        );
+
+        // Top-level `&div` is equally invalid.
+        let sheet = Stylesheet::parse("&div { color: red; }");
+        assert_eq!(sheet.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+    }
+
+    #[test]
+    fn invalid_nested_style_rule_is_ignored_without_invalidating_the_parent() {
+        // CSS Nesting 1 §3.1: an invalid nested style rule is ignored along with its contents, but
+        // the parent rule and its other declarations survive.
+        let sheet =
+            Stylesheet::parse(".a { color: green; .b, :unknown { color: red; } color: blue; }");
+        assert_eq!(sheet.style_rules.len(), 2);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![".a".to_owned()]
+        );
+        assert_eq!(sheet.style_rules[0].declarations[0].name, "color");
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[1].selectors),
+            vec![".a".to_owned()]
+        );
+        // The trailing declaration run is a nested declarations rule, not part of `style`.
+        let contents = first_style_contents(&sheet);
+        assert_eq!(contents.len(), 2);
+        assert!(matches!(
+            &contents[0],
+            StyleRuleContent::Declaration(declaration) if declaration.name == "color"
+        ));
+        assert!(matches!(
+            &contents[1],
+            StyleRuleContent::Rule(CssRule::NestedDeclarations(run)) if run.len() == 1
+        ));
+    }
+
+    #[test]
+    fn nesting_selector_in_invalid_forgiving_argument_stays_non_relative() {
+        // CSS Nesting 1 §3.1: "contains the nesting selector" is defined over the encountered `&`
+        // delimiter even when the construct holding it fails to parse, so this nested selector is
+        // non-relative rather than implicitly nested under `.a`.
+        let sheet = Stylesheet::parse(".a { :is(.b, & .c .) { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        let selector = &sheet.style_rules[0].selectors.selectors[0];
+        assert_eq!(
+            selector.compounds.len(),
+            1,
+            "must not gain an implicit ancestor"
+        );
+        assert!(!selector.contains_nesting_selector());
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":is(.b)".to_owned()]
+        );
+    }
+
+    #[test]
+    fn declarations_after_nested_rules_become_nested_declarations_rules() {
+        // CSS Nesting 1 §3.4 and §5: declarations after or between nested rules are implicitly
+        // wrapped in a nested declarations rule that preserves source order.
+        let sheet = Stylesheet::parse(
+            ".foo { color: black; @media (width > 1px) { color: white; } background: silver; \
+             border: 0; }",
+        );
+        let contents = first_style_contents(&sheet);
+        assert_eq!(contents.len(), 3);
+        assert!(matches!(
+            &contents[0],
+            StyleRuleContent::Declaration(declaration) if declaration.name == "color"
+        ));
+        assert!(matches!(
+            &contents[1],
+            StyleRuleContent::Rule(CssRule::Media { .. })
+        ));
+        let nested_run = contents.get(2).and_then(|content| match content {
+            StyleRuleContent::Rule(CssRule::NestedDeclarations(run)) => Some(run),
+            _ => None,
+        });
+        assert_eq!(
+            nested_run.map(|run| run
+                .iter()
+                .map(|decl| decl.name.as_str())
+                .collect::<Vec<_>>()),
+            Some(vec!["background", "border"])
+        );
+        // The flattened cascade keeps all three declaration runs in source order.
+        assert_eq!(sheet.style_rules.len(), 3);
+        assert_eq!(sheet.style_rules[0].conditions, Vec::<RuleCondition>::new());
+        assert_eq!(sheet.style_rules[1].conditions.len(), 1);
+        assert_eq!(sheet.style_rules[2].declarations.len(), 2);
+    }
+
+    #[test]
+    fn consecutive_nested_group_rule_declarations_share_one_nested_declarations_rule() {
+        // CSS Nesting 1 §3.3: properties directly inside a nested group rule act as if nested in a
+        // nested declarations rule; a run of consecutive properties forms a single rule.
+        let sheet = Stylesheet::parse(
+            ".foo { @media (width > 1px) { color: red; color: blue; .bar { color: green; } } }",
+        );
+        let media_rules = nested_group_rules(first_style_contents(&sheet), "media");
+        assert_eq!(media_rules.len(), 2);
+        assert!(matches!(
+            &media_rules[0],
+            CssRule::NestedDeclarations(run) if run.len() == 2
+        ));
+        assert!(matches!(&media_rules[1], CssRule::Style(_)));
+        // Directly nested properties still cascade onto the parent rule's elements.
+        assert_eq!(sheet.style_rules.len(), 3);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![".foo".to_owned()]
+        );
+        assert_eq!(sheet.style_rules[0].conditions.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[2].selectors),
+            vec![":is(.foo) .bar".to_owned()]
+        );
+        assert_eq!(sheet.style_rules[2].conditions.len(), 1);
+    }
+
+    #[test]
+    fn nested_conditional_group_rules_stack_conditions_and_nesting_context() {
+        // CSS Nesting 1 §3.3: conditional group rules can be further nested; conditions stack and
+        // nested style rules keep their nearest ancestor style rule as `&`.
+        let sheet = Stylesheet::parse(
+            ".foo { @media (width > 1px) { .bar { @supports (display: grid) { color: red; } } } }",
+        );
+        assert_eq!(sheet.style_rules.len(), 1);
+        let rule = &sheet.style_rules[0];
+        assert_eq!(
+            selector_list_text(&rule.selectors),
+            vec![":is(.foo) .bar".to_owned()]
+        );
+        assert_eq!(rule.conditions.len(), 2);
+        assert!(matches!(&rule.conditions[0], RuleCondition::Media(_)));
+        assert!(matches!(&rule.conditions[1], RuleCondition::Supports(_)));
+    }
+
+    #[test]
+    fn nested_layer_block_qualifies_the_layer_path_of_the_parent_rule() {
+        // CSS Nesting 1 §3.3: `@layer` is a nestable group rule; a nested layer extends the
+        // enclosing cascade layer path and keeps the parent style rule as `&`.
+        let sheet = Stylesheet::parse("@layer outer { .a { @layer inner { color: red; } } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        let rule = &sheet.style_rules[0];
+        assert_eq!(
+            rule.layer_path,
+            vec![
+                LayerSegment::Named("outer".to_owned()),
+                LayerSegment::Named("inner".to_owned())
+            ]
+        );
+        assert_eq!(selector_list_text(&rule.selectors), vec![".a".to_owned()]);
+    }
+
+    #[test]
+    fn implicit_nesting_specificity_matches_explicit_nesting_selector() {
+        // CSS Nesting 1 §3.1: nested rules with relative selectors include the specificity of the
+        // implied nesting selector, so `> .bar` and `& > .bar` are equivalent.
+        let implicit = Stylesheet::parse(".foo { > .bar { color: red; } }");
+        let explicit = Stylesheet::parse(".foo { & > .bar { color: red; } }");
+        let implicit_specificity = implicit.style_rules[0].selectors.selectors[0].specificity();
+        let explicit_specificity = explicit.style_rules[0].selectors.selectors[0].specificity();
+        assert_eq!(implicit_specificity, explicit_specificity);
+        assert_eq!(
+            explicit_specificity,
+            crate::selector::Specificity::new(0, 2, 0)
+        );
+
+        // CSS Nesting 1 §4 spec example: `#a, b { & c }` has specificity [1,0,1].
+        let sheet = Stylesheet::parse("#a, b { & c { color: blue; } }");
+        assert_eq!(
+            sheet.style_rules[0].selectors.selectors[0].specificity(),
+            crate::selector::Specificity::new(1, 0, 1)
+        );
+
+        // `:where(&)` zeroes the nesting selector's contribution (CSS Nesting 1 §3.4).
+        let sheet = Stylesheet::parse("#a, b { :where(&) { color: blue; } }");
+        assert_eq!(
+            sheet.style_rules[0].selectors.selectors[0].specificity(),
+            crate::selector::Specificity::ZERO
+        );
+    }
+
+    #[test]
+    fn nested_selector_list_mixes_relative_and_non_relative_arms() {
+        // CSS Nesting 1 §3.1: each arm of a `<relative-selector-list>` is interpreted
+        // independently; an arm without a leading combinator is nested implicitly unless it
+        // contains `&`, and a relative arm with `&` still gets the implied leading nesting
+        // selector.
+        let sheet = Stylesheet::parse(".foo { > .a, & .b, .c, + .bar + & { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![
+                ":is(.foo) > .a".to_owned(),
+                ":is(.foo) .b".to_owned(),
+                ":is(.foo) .c".to_owned(),
+                ":is(.foo) + .bar + :is(.foo)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_nesting_selector_represents_scope() {
+        // CSS Nesting 1 §4: outside a nested style rule `&` represents the same elements as
+        // `:scope` in that context and contributes zero specificity (there is no parent selector
+        // list). The matcher resolves the remaining `Nesting` simple against the scoping element
+        // or the document root.
+        let sheet = Stylesheet::parse("&.foo { color: red; }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        let selector = &sheet.style_rules[0].selectors.selectors[0];
+        assert!(matches!(
+            selector.compounds[0].simples.as_slice(),
+            [SimpleSelector::Nesting, SimpleSelector::Class(class)] if class == "foo"
+        ));
+        assert_eq!(
+            selector.specificity(),
+            crate::selector::Specificity::new(0, 1, 0)
+        );
+    }
+
+    #[test]
+    fn nested_declarations_keep_pseudo_element_parent_arms() {
+        // CSS Nesting 1 §5: a nested declarations rule matches exactly the same elements and
+        // pseudo-elements as its parent style rule, unlike a nested style rule whose `&` cannot
+        // represent pseudo-elements.
+        let sheet = Stylesheet::parse(
+            ".foo::before { color: black; @media (width > 1px) { color: white; } }",
+        );
+        assert_eq!(sheet.style_rules.len(), 2);
+        assert!(matches!(
+            sheet.style_rules[1].selectors.selectors[0].compounds[0]
+                .simples
+                .as_slice(),
+            [SimpleSelector::Class(class), SimpleSelector::PseudoElement(
+                crate::selector::PseudoElement::Before
+            )] if class == "foo"
+        ));
+        assert_eq!(sheet.style_rules[1].conditions.len(), 1);
+        assert_eq!(sheet.style_rules[1].declarations[0].name, "color");
+    }
+
+    #[test]
+    fn nesting_selector_never_represents_pseudo_element_parent_arms() {
+        // CSS Nesting 1 §4: `&` cannot represent pseudo-elements, identical to `:is()`.
+        let sheet = Stylesheet::parse(".foo, .foo::before { &:hover { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":is(.foo):hover".to_owned()]
+        );
+        assert_eq!(
+            sheet.style_rules[0].selectors.selectors[0].specificity(),
+            crate::selector::Specificity::new(0, 2, 0)
+        );
+
+        // A parent selector list consisting only of pseudo-element arms leaves `&` matching
+        // nothing, so an implicitly nested rule keeps an empty `:is()`.
+        let sheet = Stylesheet::parse(".foo::before { > .bar { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":is() > .bar".to_owned()]
+        );
     }
 }
 

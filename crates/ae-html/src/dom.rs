@@ -168,7 +168,20 @@ pub struct Attribute {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementData {
     /// Element namespace (`Html`, `Svg`, or `MathMl`).
+    ///
+    /// The HTML tree-construction algorithm has three foreign-content families;
+    /// a fragment parsed with an arbitrary namespace context (WHATWG HTML §13.4)
+    /// uses the `Svg` family for its non-HTML content, because that family has no
+    /// `MathML` integration points. The exact namespace URI of such an element is
+    /// recorded in [`Self::namespace_uri`].
     pub namespace: Namespace,
+    /// Exact namespace URI for an element created inside an arbitrary-namespace
+    /// fragment context, interned in the document's atom table.
+    ///
+    /// `None` for every element of a document parse and for HTML, SVG, and
+    /// `MathML` elements, whose URI is [`Namespace::as_uri`]. The empty string records the
+    /// null namespace, which a fragment context may select directly.
+    pub namespace_uri: Option<Atom>,
     /// Interned local tag name.
     pub tag: Atom,
     /// Element attributes in insertion order.
@@ -414,6 +427,7 @@ impl HtmlDocument {
         };
         self.alloc_node(NodeKind::Element(ElementData {
             namespace,
+            namespace_uri: None,
             tag,
             attributes,
             template_contents,
@@ -428,13 +442,76 @@ impl HtmlDocument {
         tag: Atom,
         attributes: Vec<Attribute>,
     ) -> Option<NodeSlot> {
+        self.create_element_with_atom_in_namespace(namespace, None, tag, attributes)
+    }
+
+    /// Allocates a detached element from an already-interned local name, keeping an
+    /// arbitrary namespace URI override.
+    ///
+    /// Spec: WHATWG HTML §13.4 (the fragment parsing algorithm takes an arbitrary
+    /// context element namespace; elements created by the foreign-content rules keep it).
+    pub fn create_element_with_atom_in_namespace(
+        &mut self,
+        namespace: Namespace,
+        namespace_uri: Option<Atom>,
+        tag: Atom,
+        attributes: Vec<Attribute>,
+    ) -> Option<NodeSlot> {
         self.alloc_node(NodeKind::Element(ElementData {
             namespace,
+            namespace_uri,
             tag,
             attributes,
             template_contents: None,
             shadow_root: None,
         }))
+    }
+
+    /// Sets the arbitrary namespace URI recorded on an element.
+    ///
+    /// Spec: WHATWG HTML §13.4; the tree builder calls this for every element it
+    /// creates inside a fragment context whose namespace is the null namespace or a
+    /// URI that is not the canonical HTML, SVG, or `MathML` URI.
+    ///
+    /// Returns `false` when `slot` is not an element or the URI cannot be interned.
+    pub fn set_element_namespace_override(&mut self, slot: NodeSlot, uri: &str) -> bool {
+        let Some(atom) = self.intern(uri) else {
+            return false;
+        };
+        match self.node_mut(slot) {
+            Some(Node {
+                kind: NodeKind::Element(element),
+                ..
+            }) => {
+                element.namespace_uri = Some(atom);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The namespace URI recorded by [`Self::set_element_namespace_override`], if any.
+    ///
+    /// `Some("")` is the null namespace.
+    #[must_use]
+    pub fn element_namespace_override(&self, slot: NodeSlot) -> Option<&str> {
+        let NodeKind::Element(element) = &self.node(slot)?.kind else {
+            return None;
+        };
+        self.atoms.resolve(element.namespace_uri?)
+    }
+
+    /// The element's namespace URI: the recorded override, or the canonical URI of
+    /// its [`Namespace`].
+    #[must_use]
+    pub fn element_namespace_uri(&self, slot: NodeSlot) -> Option<&str> {
+        let NodeKind::Element(element) = &self.node(slot)?.kind else {
+            return None;
+        };
+        match element.namespace_uri {
+            Some(atom) => self.atoms.resolve(atom),
+            None => Some(element.namespace.as_uri()),
+        }
     }
 
     /// Returns the `<template>` element's inert `DocumentFragment` slot, if any.
@@ -554,7 +631,12 @@ impl HtmlDocument {
             }
             NodeKind::Element(el) => {
                 let attributes = el.attributes.clone();
-                self.create_element_with_atom(el.namespace, el.tag, attributes)
+                self.create_element_with_atom_in_namespace(
+                    el.namespace,
+                    el.namespace_uri,
+                    el.tag,
+                    attributes,
+                )
             }
             NodeKind::Text(text) => self.create_text(text),
             NodeKind::Comment(data) => self.create_comment(data),
@@ -816,7 +898,13 @@ impl HtmlDocument {
             }
             NodeKind::Element(el) => {
                 let tag = self.atoms.resolve(el.tag).unwrap_or("");
-                let ns_prefix = el.namespace.html5lib_prefix();
+                // html5lib has prefixes for the three canonical namespaces only. An
+                // arbitrary-namespace fragment element (WHATWG HTML §13.4) dumps its
+                // exact URI in braces so it is never confused with SVG or MathML.
+                let ns_prefix = match el.namespace_uri {
+                    Some(atom) => format!("{{{}}} ", self.atoms.resolve(atom).unwrap_or("")),
+                    None => el.namespace.html5lib_prefix().to_owned(),
+                };
                 let _ = writeln!(out, "| {indent}<{ns_prefix}{tag}>");
 
                 let mut attrs: Vec<(String, &str)> = el

@@ -32,18 +32,21 @@
 //!
 //! # Arbitrary namespaces
 //!
-//! An element created with [`ae_html::Namespace`] (`HTML`, `SVG`, `MathML`)
-//! parses and serializes through the three foreign-content modes. An element created by
-//! [`crate::Document::create_element_ns_uri`] with any other URI, or with the
-//! null namespace, serializes with its qualified name and prefix (WHATWG
-//! HTML §13.3), but a fragment parse still uses HTML tree construction because
-//! `ae-html` has no arbitrary-namespace mode. Markup written into such an
-//! element's `innerHTML` therefore does not round-trip a foreign prefix.
+//! A fragment parsed for an element in the null namespace or in a namespace this
+//! crate does not model (`create_element_ns_uri` with any URI other than the
+//! canonical HTML, SVG, and `MathML` URIs) runs HTML tree construction with that
+//! element as the context: foreign content keeps the context namespace, no SVG or
+//! `MathML` name adjustments apply, and integration points do not exist. HTML start
+//! tags in that content still produce HTML elements, and an `<svg>` or `<math>`
+//! subtree inside an HTML element is real SVG or `MathML` (WHATWG HTML §13.4,
+//! §13.2.6.5). The parser records a token's tag name as the element local name
+//! verbatim, so the import keeps `p:child` as one local name rather than splitting
+//! a prefix, matching `Element.innerHTML` in a browser.
 
 use ae_base::NodeSlot;
 use ae_html::{
-    Attribute, HtmlDocument, HtmlParserOptions, Namespace, NodeKind as ArenaNodeKind,
-    parse_document, parse_fragment_with_options,
+    Attribute, FragmentContext, FragmentNamespace, HtmlDocument, HtmlParserOptions, Namespace,
+    NodeKind as ArenaNodeKind, parse_document, parse_fragment_context_with_options,
 };
 
 use crate::document::{Document, NodeKind};
@@ -161,7 +164,16 @@ fn import_element_into(
     let tag = source
         .resolve_atom(element.tag)
         .ok_or(DomError::InvalidNode)?;
-    let created = document.create_element_ns(element.namespace, tag)?;
+    // Spec: WHATWG HTML §13.4. An element the parser created inside an
+    // arbitrary-namespace fragment context keeps that exact namespace; its local
+    // name is the token's tag name verbatim (no qualified-name split).
+    let created = match element.namespace_uri {
+        Some(atom) => {
+            let uri = source.resolve_atom(atom).ok_or(DomError::InvalidNode)?;
+            document.import_element_ns_uri(uri, tag)?
+        }
+        None => document.create_element_ns(element.namespace, tag)?,
+    };
     for attribute in &element.attributes {
         let name = qualified_attribute_name(source, attribute)?;
         let prefix = match attribute.prefix {
@@ -298,12 +310,13 @@ impl Document {
 
     /// Replaces `element`'s children with the parsed `html` fragment.
     ///
-    /// The fragment is parsed in `element`'s namespace and tag context, so
-    /// `<table>` foster parenting, `<select>` filtering, and SVG/MathML foreign
-    /// content behave as in a document. Existing children are removed through the
-    /// normal remove machinery, so mutation records, live ranges, and the document
-    /// selection are updated. Parsing happens before any mutation: markup that
-    /// cannot be imported leaves the old children in place.
+    /// The fragment is parsed in `element`'s namespace, tag, and attribute context,
+    /// so `<table>` foster parenting, `<select>` filtering, SVG/MathML foreign
+    /// content, and an arbitrary-namespace or null-namespace receiver behave as in a
+    /// browser. Existing children are removed through the normal remove machinery, so
+    /// mutation records, live ranges, and the document selection are updated. Parsing
+    /// happens before any mutation: markup that cannot be imported leaves the old
+    /// children in place.
     ///
     /// A `<template>` receiver uses its template contents, not its light children.
     ///
@@ -316,15 +329,30 @@ impl Document {
     /// processing-instruction input, or a capacity error.
     pub fn set_inner_html(&mut self, element: NodeSlot, html: &str) -> Result<(), DomError> {
         let index = self.require_element(element)?;
-        // Fragment context. `ae-html` models the HTML, SVG, and MathML
-        // namespaces; an element in the null or an arbitrary namespace parses
-        // its markup with HTML rules here, so a foreign prefix in the input is
-        // not reconstructed as an arbitrary-namespace element.
-        let namespace = self.columns.namespace[index].unwrap_or(Namespace::Html);
+        // Fragment context. The parser switches on the receiver's namespace, keeps
+        // an arbitrary or null namespace on the elements it creates there, and reads
+        // the receiver's attributes for integration-point decisions (an
+        // `annotation-xml` with `encoding="text/html"`, for example).
+        let namespace = match self.columns.namespace[index] {
+            Some(Namespace::Html) => FragmentNamespace::Html,
+            Some(Namespace::Svg) => FragmentNamespace::Svg,
+            Some(Namespace::MathMl) => FragmentNamespace::MathMl,
+            None => FragmentNamespace::Other(self.columns.namespace_uri[index].as_deref()),
+        };
         let context_tag = self.columns.local_name[index]
             .clone()
             .ok_or(DomError::InvalidNode)?;
-        let parsed = parse_fragment_with_options(namespace, &context_tag, html, FRAGMENT_OPTIONS)
+        let context_attributes = self.attribute_pairs(element)?;
+        let attribute_refs: Vec<(&str, &str)> = context_attributes
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let context = FragmentContext {
+            namespace,
+            tag: &context_tag,
+            attributes: &attribute_refs,
+        };
+        let parsed = parse_fragment_context_with_options(context, html, FRAGMENT_OPTIONS)
             .map_err(|_| DomError::Capacity)?;
         let imported = import_children(&parsed.document, parsed.document.root(), self, false)?;
         let target = self
@@ -546,5 +574,151 @@ impl Document {
 fn push_serialize_children(children: Vec<NodeSlot>, steps: &mut Vec<SerializeStep>) {
     for child in children.into_iter().rev() {
         steps.push(SerializeStep::Node(child));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec: WHATWG HTML §13.4 — an element in an arbitrary namespace parses its
+    /// markup as foreign content that keeps that namespace, including the verbatim
+    /// token tag name as local name.
+    #[test]
+    fn arbitrary_namespace_fragment_keeps_namespace_and_local_names() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let host = document.create_element_ns_uri(Some("urn:example"), "ex:root")?;
+        let root = document.root();
+        document.append_child(root, host)?;
+        document.set_inner_html(
+            host,
+            "<figure></figure><font color=x></font><p:child p:a=1>t</p:child>",
+        )?;
+
+        let children = document.children(host);
+        assert_eq!(children.len(), 3);
+        assert_eq!(
+            document.element_namespace_uri(children[0])?,
+            Some("urn:example")
+        );
+        assert_eq!(document.element_local_name(children[0])?, "figure");
+        assert_eq!(
+            document.element_namespace_uri(children[1])?,
+            Some(Namespace::Html.as_uri())
+        );
+        // A colon stays in the local name; the parser does not split a prefix.
+        assert_eq!(document.element_local_name(children[2])?, "p:child");
+        assert_eq!(document.element_prefix(children[2])?, None);
+        assert_eq!(
+            document.element_namespace_uri(children[2])?,
+            Some("urn:example")
+        );
+        assert_eq!(
+            document.inner_html(host)?,
+            "<figure></figure><font color=\"x\"></font><p:child p:a=\"1\">t</p:child>"
+        );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.4 — the null namespace context is foreign content and
+    /// its element namespace URI stays `None` (the null namespace).
+    #[test]
+    fn null_namespace_fragment_context_is_foreign_content() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let host = document.create_element_ns_uri(None, "root")?;
+        let root = document.root();
+        document.append_child(root, host)?;
+        document.set_inner_html(host, "<figure>x</figure>")?;
+
+        let figure = document.children(host)[0];
+        assert_eq!(document.element_local_name(figure)?, "figure");
+        assert_eq!(document.element_namespace_uri(figure)?, None);
+        assert_eq!(document.inner_html(host)?, "<figure>x</figure>");
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.4 — the receiver's attributes decide integration points,
+    /// so `annotation-xml` with `encoding="text/html"` parses its content as HTML.
+    #[test]
+    fn fragment_context_attributes_select_html_integration_point() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let host =
+            document.create_element_ns_uri(Some(Namespace::MathMl.as_uri()), "annotation-xml")?;
+        let root = document.root();
+        document.append_child(root, host)?;
+
+        document.set_inner_html(host, "<figure></figure>")?;
+        let figure = document.children(host)[0];
+        assert_eq!(
+            document.element_namespace_uri(figure)?,
+            Some(Namespace::MathMl.as_uri())
+        );
+
+        document.set_attribute(host, "encoding", "text/html")?;
+        document.set_inner_html(host, "<figure></figure>")?;
+        let figure = document.children(host)[0];
+        assert_eq!(
+            document.element_namespace_uri(figure)?,
+            Some(Namespace::Html.as_uri())
+        );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.4, §13.2.6.5 — an `<svg>` subtree inside an HTML child
+    /// of a generic-namespace fragment re-enters real SVG content.
+    #[test]
+    fn arbitrary_namespace_fragment_html_subtree_enters_svg() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let host = document.create_element_ns_uri(Some("urn:example"), "ex:root")?;
+        let root = document.root();
+        document.append_child(root, host)?;
+        document.set_inner_html(
+            host,
+            "<div><svg viewBox=\"0 0 1 1\"><rect></rect></svg></div>",
+        )?;
+
+        let div = document.children(host)[0];
+        assert_eq!(
+            document.element_namespace_uri(div)?,
+            Some(Namespace::Html.as_uri())
+        );
+        let svg = document.children(div)[0];
+        assert_eq!(
+            document.element_namespace_uri(svg)?,
+            Some(Namespace::Svg.as_uri())
+        );
+        assert_eq!(document.attribute(svg, "viewBox")?, Some("0 0 1 1"));
+        let rect = document.children(svg)[0];
+        assert_eq!(
+            document.element_namespace_uri(rect)?,
+            Some(Namespace::Svg.as_uri())
+        );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.5 (adjust foreign attributes) — prefixed attributes
+    /// in a generic-namespace fragment keep their namespace identity on import.
+    #[test]
+    fn arbitrary_namespace_fragment_keeps_foreign_attribute_prefixes() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let host = document.create_element_ns_uri(Some("urn:example"), "ex:root")?;
+        let root = document.root();
+        document.append_child(root, host)?;
+        document.set_inner_html(host, "<p:child xlink:href=\"#a\" p:a=\"1\">t</p:child>")?;
+
+        let child = document.children(host)[0];
+        assert_eq!(document.element_local_name(child)?, "p:child");
+        assert_eq!(
+            document.get_attribute_ns(child, Some("http://www.w3.org/1999/xlink"), "href")?,
+            Some("#a")
+        );
+        assert!(
+            document
+                .attribute_names(child)?
+                .iter()
+                .any(|name| name == "xlink:href")
+        );
+        assert_eq!(document.attribute(child, "p:a")?, Some("1"));
+        Ok(())
     }
 }

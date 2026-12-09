@@ -1453,6 +1453,27 @@ impl Document {
             .collect())
     }
 
+    /// Creates one element row for the HTML fragment importer.
+    ///
+    /// The local name is kept verbatim: the parser records a token's tag name as the
+    /// element's local name without splitting a `prefix:local` qualified name, and an
+    /// arbitrary-namespace fragment element keeps the exact URI its context selected
+    /// (WHATWG HTML §13.4). The empty string is the null namespace.
+    pub(crate) fn import_element_ns_uri(
+        &mut self,
+        uri: &str,
+        local: &str,
+    ) -> Result<NodeSlot, DomError> {
+        let (namespace, namespace_uri) = if uri.is_empty() {
+            (None, None)
+        } else if let Some(namespace) = Namespace::from_uri(uri) {
+            (Some(namespace), None)
+        } else {
+            (None, Some(uri.to_owned()))
+        };
+        self.insert_element(namespace, namespace_uri, None, local)
+    }
+
     /// Writes an already-qualified unnamespaced attribute name verbatim.
     ///
     /// Used by the HTML fragment importer, whose attribute names were validated by

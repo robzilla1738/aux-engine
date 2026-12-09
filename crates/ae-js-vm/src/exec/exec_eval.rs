@@ -28,6 +28,7 @@ use super::{
 
 mod buffer_ops;
 mod exec_ops;
+mod shadow_realm;
 
 impl<'gc> Interp<'gc> {
     pub(crate) fn fail_to_vm(&mut self, fail: Fail<'gc>) -> VmError {

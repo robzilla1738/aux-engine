@@ -990,7 +990,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
 
 fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
-        "ShadowRealm" => Some("ShadowRealm is unavailable"),
         "host-gc-required" => Some("a host-exposed GC hook is absent"),
         _ => None,
     }
@@ -1003,7 +1002,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
-        "ShadowRealm" => Some("ShadowRealm"),
         _ => None,
     }
 }

@@ -164,6 +164,15 @@ pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
 /// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
 /// instance and it holds no state, so the cell carries only its prototype.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
+/// `URL` platform object (WHATWG URL §6.1). `text` is the serialized URL, which
+/// is the only internal state the object needs; `target` roots the lazily
+/// created `URLSearchParams` returned by the `searchParams` getter.
+pub(crate) const KIND_URL: u8 = 47;
+/// `URLSearchParams` platform object (WHATWG URL §6.2). `text` is the
+/// `application/x-www-form-urlencoded` serialization of the entry list, and
+/// `target` is the associated `URL` object when the pair came from
+/// `URL.searchParams`, so mutations write back into the URL's query.
+pub(crate) const KIND_URL_SEARCH_PARAMS: u8 = 48;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

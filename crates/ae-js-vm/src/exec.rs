@@ -216,6 +216,29 @@ impl Realm {
         self.script_referrer = referrer.into();
     }
 
+    /// Sets the embedder base URL that relative `new URL(input)` resolves
+    /// against (WHATWG URL §6.1.1, "base URL"). An empty string clears it, and
+    /// every `URL` and `URLSearchParams` object later created observes it.
+    ///
+    /// # Errors
+    /// Returns [`VmError::Host`] when `base` does not parse as an absolute URL
+    /// or the hidden base slot cannot be written.
+    pub fn set_url_base(&mut self, base: &str) -> Result<(), VmError> {
+        let href = if base.is_empty() {
+            String::new()
+        } else {
+            ae_url::Url::parse(base)
+                .map_err(|error| VmError::Host(format!("invalid base URL: {error}")))?
+                .href()
+        };
+        self.heap
+            .mutate(|mut scope| {
+                let cell = scope.handle_from_named_root::<JsCell>(native::URL_BASE_ROOT)?;
+                scope.mutate_cell(cell, |cell, _| href.clone_into(&mut cell.text))
+            })
+            .map_err(host_gc)
+    }
+
     /// Installs `localStorage`, `sessionStorage`, and `Storage` in this realm.
     ///
     /// Spec: WHATWG HTML §12.2.1–3 and Web IDL §3.9. The host remains owned by
@@ -963,6 +986,12 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
+        (native::URL_PROTO_ROOT, &boot.url_proto),
+        (
+            native::URL_SEARCH_PARAMS_PROTO_ROOT,
+            &boot.url_search_params_proto,
+        ),
+        (native::URL_BASE_ROOT, &boot.url_base),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1666,6 +1695,7 @@ mod exec_eval;
 mod exec_run;
 mod promise;
 mod web_storage;
+pub(crate) mod web_url;
 
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;

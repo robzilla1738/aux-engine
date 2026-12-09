@@ -4,8 +4,10 @@
 //! (direction and `unicode-bidi`); UAX #9, UAX #14, UAX #29. Shaping is `HarfRust`.
 //! Metrics and cmap coverage are `Skrifa`. Segmentation and character properties are `ICU4X`.
 //! Horizontal line metrics follow CSS Inline Layout 3 §3.2 and §5.3; decoration geometry
-//! follows CSS Text Decoration 4 §2.4–§2.8. macOS enumeration is Core Text, isolated in the
-//! Tier 1 `coretext` module.
+//! follows CSS Text Decoration 4 §2.4–§2.8. Vertical metrics and per-character
+//! orientation follow CSS Writing Modes 4 §4.2, §5.1, and §5.1.1–§5.1.2
+//! (see [`ShapedText::vertical_metrics`]). macOS enumeration is Core Text,
+//! isolated in the Tier 1 `coretext` module.
 
 #![cfg_attr(not(target_vendor = "apple"), forbid(unsafe_code))]
 
@@ -30,7 +32,8 @@ pub use linebreak::{
     BreakPoint, LineBreakRule, WordBreak, WrapOptions, line_break_opportunities, line_breaks,
 };
 pub use shape::{
-    Cluster, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, shape_text, shape_text_with,
+    Cluster, GlyphOrientation, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, TextOrientation,
+    VerticalCluster, VerticalMetrics, glyph_orientation, shape_text, shape_text_with,
 };
 
 /// Horizontal text metrics for one face at one used font size.

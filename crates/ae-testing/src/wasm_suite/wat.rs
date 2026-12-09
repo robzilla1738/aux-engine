@@ -30,7 +30,10 @@
     clippy::let_underscore_must_use
 )]
 
-use super::{Sexp, WastModule, WastModuleBody, lex_wast, parse_float_bits, parse_sexpressions};
+use super::{
+    Sexp, WastModule, WastModuleBody, custom_section_name_utf8_error, lex_wast, parse_float_bits,
+    parse_sexpressions,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -84,6 +87,13 @@ impl WatError {
 
 /// Compile a WAT/quoted/binary module command body to binary bytes.
 pub(crate) fn compile_wast_module(module: &WastModule) -> Result<Vec<u8>, WatError> {
+    // Unquoted module text is lexed while the script is parsed, so annotation
+    // handler diagnostics that classify the module as invalid are raised here,
+    // when the executor compiles it. Spec: Custom Annotation Syntax for the
+    // Wasm Text Format §Details.
+    if let Some(message) = module.annotation_invalid.first() {
+        return Err(WatError::invalid(message.clone()));
+    }
     match &module.body {
         WastModuleBody::Binary { bytes } => Ok(bytes.clone()),
         WastModuleBody::Text { source } => compile_module_sexp(source),
@@ -92,10 +102,27 @@ pub(crate) fn compile_wast_module(module: &WastModule) -> Result<Vec<u8>, WatErr
 }
 
 fn compile_quoted(source: &[u8]) -> Result<Vec<u8>, WatError> {
-    let text =
-        std::str::from_utf8(source).map_err(|_| WatError::malformed("malformed UTF-8 encoding"))?;
-    let tokens = lex_wast(text).map_err(|err| WatError::malformed(err.message))?;
-    let mut sexps = parse_sexpressions(&tokens).map_err(|err| WatError::malformed(err.message))?;
+    // The annotation handler decodes the `@custom` section name itself, so a
+    // failure there is reported as an annotation diagnostic rather than as a
+    // module-level encoding failure.
+    // Spec: Custom Annotation Syntax for the Wasm Text Format §Details.
+    let text = std::str::from_utf8(source).map_err(|error| {
+        if custom_section_name_utf8_error(source, error.valid_up_to()) {
+            WatError::malformed("@custom annotation: malformed UTF-8 encoding")
+        } else {
+            WatError::malformed("malformed UTF-8 encoding")
+        }
+    })?;
+    // Annotation handlers classify their own failures: text-format syntax and
+    // placement errors are malformed, while instruction-target validation is an
+    // invalid module. Spec: Custom Annotation Syntax for the Wasm Text Format
+    // §Details.
+    let lexed = lex_wast(text).map_err(|err| WatError::malformed(err.message))?;
+    let mut sexps =
+        parse_sexpressions(&lexed.tokens).map_err(|err| WatError::malformed(err.message))?;
+    if let Some((_, message)) = lexed.annotation_invalid.first() {
+        return Err(WatError::invalid(message.clone()));
+    }
     if sexps.len() == 1 {
         if let Some(items) = sexps[0].as_list() {
             if head(items) == Some("module") {

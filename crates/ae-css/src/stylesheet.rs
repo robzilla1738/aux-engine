@@ -24,8 +24,9 @@ use crate::parser::{
     serialize_component_values, split_top_level_commas, trim_whitespace_slice,
 };
 use crate::selector::{
-    Combinator, SelectorList, SelectorParseOptions, nest_selector_implicitly,
-    parse_complex_selector, parse_selector_list, substitute_nesting_selector,
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SelectorParseOptions,
+    SimpleSelector, absolutize_relative_selector, nest_selector_implicitly, parse_complex_selector,
+    parse_selector_list, substitute_nesting_selector,
 };
 use crate::starting_style::{StartingStyleContext, StartingStyleRule, validate_starting_style};
 use crate::tokenizer::Token;
@@ -378,6 +379,9 @@ struct BuildContext {
     layer_path: LayerPath,
     conditions: Vec<RuleCondition>,
     scopes: Vec<ScopeSpec>,
+    /// Whether the rule being built is a direct child of an `@scope` block (its declarations
+    /// and relative selectors belong to the scoping root rather than the enclosing style rule).
+    scope_body: bool,
     depth: u32,
 }
 
@@ -468,7 +472,9 @@ impl StylesheetBuilder {
         let mut elevated = context.clone();
         elevated.depth = elevated.depth.saturating_add(1);
         let context = &elevated;
-        if parent.is_none() {
+        // At the top level of a group rule the block is a `<rule-list>`; declarations are only
+        // meaningful inside `@scope`, where they match the scoping root (CSS Cascade 6 §3.5.6).
+        if parent.is_none() && !context.scope_body {
             let raw = parse_rules_from_values(values);
             return self.build_rule_list(&raw, None, context);
         }
@@ -476,7 +482,13 @@ impl StylesheetBuilder {
         for item in parse_style_block_contents(values) {
             match item {
                 StyleBlockItem::Declaration(decl) => {
-                    self.emit_declarations(parent, std::slice::from_ref(&decl), context, "");
+                    let target = declaration_target(parent, context);
+                    self.emit_declarations(
+                        target.as_ref(),
+                        std::slice::from_ref(&decl),
+                        context,
+                        "",
+                    );
                     out.push(CssRule::NestedDeclarations(vec![decl]));
                 }
                 StyleBlockItem::Rule(raw) => {
@@ -608,29 +620,24 @@ impl StylesheetBuilder {
             );
             return None;
         }
-        let mut elevated;
-        let context = if parent.is_some() {
-            elevated = context.clone();
+        let scope_body = context.scope_body;
+        let mut elevated = context.clone();
+        if parent.is_some() {
             elevated.depth = elevated.depth.saturating_add(1);
-            &elevated
-        } else {
-            context
-        };
+        }
+        // Nested rules inside this rule belong to it, not to the enclosing `@scope` block.
+        elevated.scope_body = false;
+        let context = &elevated;
         let selector_text = serialize_component_values(&raw.prelude);
-        // CSS Cascade 6 §3.5.2: style rules directly inside `@scope` may use relative
-        // selectors with a leading combinator, implicitly anchored at the scoping root —
-        // absolutize each comma-separated relative selector with `:scope`.
-        let scope_absolutized;
-        let prelude: &[ComponentValue] = if parent.is_none() && !context.scopes.is_empty() {
-            scope_absolutized = absolutize_scope_selector_list(&raw.prelude);
-            &scope_absolutized
+        // CSS Cascade 6 §3.5.3: style rules directly inside `@scope` accept relative selectors
+        // anchored at the scoping root, and selectors containing `:scope` or `&` are
+        // non-relative. The scoping `&` keeps its zero-specificity `:where(:scope)` behavior.
+        let selectors = if scope_body {
+            parse_scoped_selector_list(&raw.prelude, parent).ok()
+        } else if let Some(parent) = parent {
+            parse_nested_selector_list(&raw.prelude, parent).ok()
         } else {
-            &raw.prelude
-        };
-        let selectors = if let Some(parent) = parent {
-            parse_nested_selector_list(prelude, parent).ok()
-        } else {
-            parse_selector_list(prelude, SelectorParseOptions::default()).ok()
+            parse_selector_list(&raw.prelude, SelectorParseOptions::default()).ok()
         };
         let Some(selectors) = selectors else {
             self.diagnostic(
@@ -759,7 +766,10 @@ impl StylesheetBuilder {
                 Some(CssRule::Container { query, rules })
             }
             "scope" => {
-                let Some(scope) = parse_scope_prelude(&at.prelude, parent) else {
+                // CSS Cascade 6 §3.5.5: a nested `@scope` prelude is relative to its nesting
+                // context (an enclosing style rule or `@scope` block).
+                let nested = parent.is_some() || !context.scopes.is_empty();
+                let Some(scope) = parse_scope_prelude(&at.prelude, parent, nested) else {
                     self.diagnostic(
                         "invalid @scope prelude; rule dropped",
                         serialize_component_values(&at.prelude),
@@ -768,6 +778,7 @@ impl StylesheetBuilder {
                 };
                 let mut nested_context = context.clone();
                 nested_context.scopes.push(scope.clone());
+                nested_context.scope_body = true;
                 let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
                     self.build_nested_block(block, parent, &nested_context)
                 });
@@ -1031,9 +1042,62 @@ fn parse_layer_names(values: &[ComponentValue]) -> Vec<LayerName> {
     parse_layer_names_strict(values).unwrap_or_default()
 }
 
+/// Splits a leading combinator from a trimmed selector arm.
+///
+/// Spec: W3C Selectors Level 4 §3.4 — a relative selector may begin with a combinator.
+fn leading_combinator(values: &[ComponentValue]) -> (Option<Combinator>, usize) {
+    let (combinator, mut start) = match values.first() {
+        Some(ComponentValue::PreservedToken(Token::Delim('>'))) => (Some(Combinator::Child), 1),
+        Some(ComponentValue::PreservedToken(Token::Delim('+'))) => {
+            (Some(Combinator::NextSibling), 1)
+        }
+        Some(ComponentValue::PreservedToken(Token::Delim('~'))) => {
+            (Some(Combinator::SubsequentSibling), 1)
+        }
+        Some(ComponentValue::PreservedToken(Token::Delim('|')))
+            if matches!(
+                values.get(1),
+                Some(ComponentValue::PreservedToken(Token::Delim('|')))
+            ) =>
+        {
+            (Some(Combinator::Column), 2)
+        }
+        _ => (None, 0),
+    };
+    while matches!(
+        values.get(start),
+        Some(ComponentValue::PreservedToken(Token::Whitespace))
+    ) {
+        start += 1;
+    }
+    (combinator, start)
+}
+
 fn parse_nested_selector_list(
     prelude: &[ComponentValue],
     parent: &SelectorList,
+) -> Result<SelectorList, ()> {
+    parse_rule_selector_list(prelude, Some(parent), false)
+}
+
+/// Parses the selector list of a style rule that is a direct child of an `@scope` block.
+///
+/// Scoped style rules accept a `<relative-selector-list>` whose relative selectors are
+/// anchored at `:scope`, and a selector that does not start with a combinator but contains
+/// `:scope` or the nesting selector `&` is interpreted as non-relative.
+///
+/// Spec: W3C CSS Cascade Level 6 §3.5.3.
+fn parse_scoped_selector_list(
+    prelude: &[ComponentValue],
+    parent: Option<&SelectorList>,
+) -> Result<SelectorList, ()> {
+    parse_rule_selector_list(prelude, parent, true)
+}
+
+fn parse_rule_selector_list(
+    prelude: &[ComponentValue],
+    parent: Option<&SelectorList>,
+    scoped: bool,
 ) -> Result<SelectorList, ()> {
     let mut selectors = Vec::new();
     for part in split_top_level_commas(prelude) {
@@ -1041,47 +1105,36 @@ fn parse_nested_selector_list(
         if trimmed.is_empty() {
             return Err(());
         }
-        let mut start = 0;
-        let mut leading = None;
-        match trimmed.first() {
-            Some(ComponentValue::PreservedToken(Token::Delim('>'))) => {
-                leading = Some(Combinator::Child);
-                start = 1;
-            }
-            Some(ComponentValue::PreservedToken(Token::Delim('+'))) => {
-                leading = Some(Combinator::NextSibling);
-                start = 1;
-            }
-            Some(ComponentValue::PreservedToken(Token::Delim('~'))) => {
-                leading = Some(Combinator::SubsequentSibling);
-                start = 1;
-            }
-            Some(ComponentValue::PreservedToken(Token::Delim('|')))
-                if matches!(
-                    trimmed.get(1),
-                    Some(ComponentValue::PreservedToken(Token::Delim('|')))
-                ) =>
-            {
-                leading = Some(Combinator::Column);
-                start = 2;
-            }
-            _ => {}
-        }
-        while matches!(
-            trimmed.get(start),
-            Some(ComponentValue::PreservedToken(Token::Whitespace))
-        ) {
-            start += 1;
-        }
+        let (leading, start) = leading_combinator(trimmed);
         let complex = parse_complex_selector(&trimmed[start..], SelectorParseOptions::default())
             .map_err(|_| ())?;
-        let substituted = substitute_nesting_selector(&complex, parent);
         let flattened = if let Some(combinator) = leading {
-            nest_selector_implicitly(&substituted, parent, combinator)
-        } else if complex.contains_nesting_selector() {
-            substituted
+            if scoped {
+                // Scoped relative selectors are relative to the scoping root, not to the
+                // enclosing style rule (CSS Cascade 6 §3.5.3).
+                absolutize_relative_selector(&complex, combinator)
+            } else {
+                let parent = parent.ok_or(())?;
+                nest_selector_implicitly(
+                    &substitute_nesting_selector(&complex, parent),
+                    parent,
+                    combinator,
+                )
+            }
+        } else if scoped && (complex.contains_nesting_selector() || complex.contains_scope_pseudo())
+        {
+            // Non-relative scoped selector: `&` and `:scope` denote the scoping root, so the
+            // selector must not be nested against an enclosing style rule.
+            complex
+        } else if let Some(parent) = parent {
+            let substituted = substitute_nesting_selector(&complex, parent);
+            if complex.contains_nesting_selector() {
+                substituted
+            } else {
+                nest_selector_implicitly(&substituted, parent, Combinator::Descendant)
+            }
         } else {
-            nest_selector_implicitly(&substituted, parent, Combinator::Descendant)
+            complex
         };
         selectors.push(flattened);
     }
@@ -1094,6 +1147,7 @@ fn parse_nested_selector_list(
 fn parse_scope_prelude(
     values: &[ComponentValue],
     parent: Option<&SelectorList>,
+    nested: bool,
 ) -> Option<ScopeSpec> {
     // CSS Cascade Level 6 §3.5.2: `@scope [ (<scope-start>) ]? [ to (<scope-end>) ]?`.
     // An explicit root or limit that fails to parse invalidates the whole rule. It must
@@ -1113,7 +1167,7 @@ fn parse_scope_prelude(
     } = &trimmed[0]
     {
         pos = 1;
-        Some(parse_scope_selector(root_values, parent, false)?)
+        Some(parse_scope_selector(root_values, parent, false, nested)?)
     } else {
         None
     };
@@ -1135,7 +1189,7 @@ fn parse_scope_prelude(
             return None;
         };
         pos += 1;
-        Some(parse_scope_selector(limit_values, parent, true)?)
+        Some(parse_scope_selector(limit_values, parent, true, nested)?)
     } else if root.is_none() {
         return None;
     } else {
@@ -1162,28 +1216,117 @@ fn parse_scope_selector(
     values: &[ComponentValue],
     parent: Option<&SelectorList>,
     is_limit: bool,
+    nested: bool,
 ) -> Option<SelectorList> {
-    // `<scope-end>` is a relative selector list. Leading combinators anchor to `:scope`
-    // (CSS Cascade 6 §3.5.2), never to `<scope-start>`.
-    let source = if is_limit {
-        absolutize_scope_selector_list(values)
-    } else {
-        values.to_vec()
+    // Pseudo-elements cannot be scoping roots or limits (CSS Cascade 6 §3.5.2), and both
+    // selector lists are unforgiving: any invalid arm invalidates the whole `@scope` rule.
+    let options = SelectorParseOptions {
+        allow_pseudo_elements: false,
+        ..SelectorParseOptions::default()
     };
-    let parsed = parse_selector_list(&source, SelectorParseOptions::default()).ok()?;
-    if parsed.selectors.is_empty() {
+    let mut selectors = Vec::new();
+    for part in split_top_level_commas(values) {
+        let trimmed = trim_whitespace_slice(part);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (leading, start) = leading_combinator(trimmed);
+        if leading.is_some() && !nested && !is_limit {
+            // A top-level `<scope-start>` is a plain selector list; relative syntax is only
+            // meaningful for a nested prelude (CSS Cascade 6 §3.5.5).
+            return None;
+        }
+        let parsed = parse_complex_selector(&trimmed[start..], options).ok()?;
+        let selector = match leading {
+            Some(combinator) => {
+                if is_limit || parent.is_none() {
+                    // Anchored at the scoping root of the enclosing context.
+                    absolutize_relative_selector(&parsed, combinator)
+                } else {
+                    let parent = parent?;
+                    nest_selector_implicitly(
+                        &substitute_nesting_selector(&parsed, parent),
+                        parent,
+                        combinator,
+                    )
+                }
+            }
+            None => {
+                if is_limit {
+                    // `<scope-end>` is relative to the scoping root: `.limit` behaves like
+                    // `:scope .limit`, while `&`/`:scope` stay explicit (CSS Cascade 6 §3.5.4).
+                    if parsed.contains_nesting_selector() || parsed.contains_scope_pseudo() {
+                        parsed
+                    } else {
+                        absolutize_relative_selector(&parsed, Combinator::Descendant)
+                    }
+                } else if let Some(parent) = parent {
+                    // CSS Nesting Level 1 §3.3.1: `&` in `<scope-start>` refers to the nearest
+                    // ancestor style rule, and other selectors are nested under it implicitly.
+                    // A `:scope` refers to the outer context's scoping root and is left for
+                    // the matcher to resolve (CSS Cascade 6 §3.5.4).
+                    if parsed.contains_nesting_selector() {
+                        substitute_nesting_selector(&parsed, parent)
+                    } else if parsed.contains_scope_pseudo() {
+                        parsed
+                    } else {
+                        nest_selector_implicitly(&parsed, parent, Combinator::Descendant)
+                    }
+                } else if nested
+                    && !parsed.contains_nesting_selector()
+                    && !parsed.contains_scope_pseudo()
+                {
+                    // CSS Cascade 6 §3.5.5: an inner prelude is scoped by the outer one.
+                    absolutize_relative_selector(&parsed, Combinator::Descendant)
+                } else {
+                    parsed
+                }
+            }
+        };
+        selectors.push(selector);
+    }
+    if selectors.is_empty() {
         return None;
     }
-    let Some(parent) = parent else {
-        return Some(parsed);
+    Some(SelectorList { selectors })
+}
+
+/// Selector list matching the implicit scoping root with zero specificity.
+///
+/// Spec: CSS Cascade Level 6 §3.5.6 — declarations directly inside `@scope` are wrapped in a
+/// nested declarations rule that matches the scoping root with zero specificity, equivalent to
+/// `:where(:scope)`.
+fn implicit_scope_selector_list() -> SelectorList {
+    let scope = ComplexSelector {
+        compounds: vec![CompoundSelector {
+            simples: vec![SimpleSelector::PseudoClass(PseudoClass::Scope)],
+        }],
+        combinators: Vec::new(),
     };
-    Some(SelectorList {
-        selectors: parsed
-            .selectors
-            .iter()
-            .map(|selector| substitute_nesting_selector(selector, parent))
-            .collect(),
-    })
+    SelectorList {
+        selectors: vec![ComplexSelector {
+            compounds: vec![CompoundSelector {
+                simples: vec![SimpleSelector::PseudoClass(PseudoClass::Where(
+                    SelectorList {
+                        selectors: vec![scope],
+                    },
+                ))],
+            }],
+            combinators: Vec::new(),
+        }],
+    }
+}
+
+/// Declarations inside `@scope` belong to the scoping root, not to the enclosing style rule.
+fn declaration_target(
+    parent: Option<&SelectorList>,
+    context: &BuildContext,
+) -> Option<SelectorList> {
+    if context.scope_body {
+        Some(implicit_scope_selector_list())
+    } else {
+        parent.cloned()
+    }
 }
 
 fn parse_import(at: &RawAtRule) -> ImportRule {
@@ -1301,37 +1444,6 @@ fn unquote_simple_string(value: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-/// Whether a rule prelude begins with a combinator (`>`, `+`, `~`), making it a relative
-/// selector in the `@scope` grammar (CSS Cascade 6 §3.5.2).
-fn starts_with_combinator(prelude: &[ComponentValue]) -> bool {
-    trim_whitespace_slice(prelude).first().is_some_and(|first| {
-        matches!(
-            first,
-            ComponentValue::PreservedToken(Token::Delim('>' | '+' | '~'))
-        )
-    })
-}
-
-/// Absolutizes each comma-separated selector in a `@scope` selector list that begins with
-/// a leading combinator (`>`, `+`, `~`) by prepending `:scope` per CSS Cascade 6 §3.5.2.
-fn absolutize_scope_selector_list(prelude: &[ComponentValue]) -> Vec<ComponentValue> {
-    let parts = split_top_level_commas(prelude);
-    let mut out = Vec::with_capacity(prelude.len() + parts.len() * 2);
-    for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
-            out.push(ComponentValue::PreservedToken(Token::Comma));
-        }
-        if starts_with_combinator(part) {
-            out.push(ComponentValue::PreservedToken(Token::Colon));
-            out.push(ComponentValue::PreservedToken(Token::Ident(
-                "scope".to_owned(),
-            )));
-        }
-        out.extend(part.iter().cloned());
-    }
-    out
 }
 
 /// Drops compiled rules whose selectors reference undeclared namespace prefixes.
@@ -1687,6 +1799,322 @@ mod tests {
             }
         }
         None
+    }
+
+    /// Canonical textual rendering of a parsed selector list, used to assert the flattened
+    /// `@scope` model without depending on source whitespace.
+    fn describe(list: &SelectorList) -> Vec<String> {
+        list.selectors.iter().map(describe_complex).collect()
+    }
+
+    fn describe_complex(selector: &ComplexSelector) -> String {
+        let mut out = String::new();
+        for (index, compound) in selector.compounds.iter().enumerate() {
+            if index > 0 {
+                out.push_str(match selector.combinators[index - 1] {
+                    Combinator::Descendant => " ",
+                    Combinator::Child => " > ",
+                    Combinator::NextSibling => " + ",
+                    Combinator::SubsequentSibling => " ~ ",
+                    Combinator::Column => " || ",
+                });
+            }
+            for simple in &compound.simples {
+                out.push_str(&describe_simple(simple));
+            }
+        }
+        out
+    }
+
+    fn describe_simple(simple: &SimpleSelector) -> String {
+        match simple {
+            SimpleSelector::Universal(_) => "*".to_owned(),
+            SimpleSelector::Type { name, .. } => name.clone(),
+            SimpleSelector::Class(class) => format!(".{class}"),
+            SimpleSelector::Id(id) => format!("#{id}"),
+            SimpleSelector::Attribute(_) => "[attribute]".to_owned(),
+            SimpleSelector::PseudoClass(PseudoClass::Scope) => ":scope".to_owned(),
+            SimpleSelector::PseudoClass(PseudoClass::Is(list)) => {
+                format!(":is({})", describe(list).join(", "))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Where(list)) => {
+                format!(":where({})", describe(list).join(", "))
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Root) => ":root".to_owned(),
+            SimpleSelector::PseudoClass(other) => format!("{other:?}"),
+            SimpleSelector::PseudoElement(element) => format!("{element:?}"),
+            SimpleSelector::Nesting => "&".to_owned(),
+        }
+    }
+
+    fn scope_of(sheet: &Stylesheet) -> ScopeSpec {
+        sheet
+            .rules
+            .iter()
+            .find_map(|rule| match rule {
+                CssRule::Scope { scope, .. } => Some(scope.clone()),
+                _ => None,
+            })
+            .unwrap_or(ScopeSpec {
+                root: None,
+                limit: None,
+            })
+    }
+
+    fn describe_optional(list: Option<&SelectorList>) -> Vec<String> {
+        list.map_or_else(Vec::new, describe)
+    }
+
+    fn selector_list_text(list: &SelectorList) -> Vec<String> {
+        describe(list)
+    }
+
+    #[test]
+    fn scope_prelude_accepts_valid_forms_and_rejects_invalid_ones() {
+        // Cases ported from WPT css/css-cascade/at-scope-parsing.html.
+        for prelude in [
+            "@scope (.a)",
+            "@scope (.a + .b)",
+            "@scope (.a:hover)",
+            "@scope (.a:hover, #b, div)",
+            "@scope (:is(div, span))",
+            "@scope (.a) to (.b)",
+            "@scope (.a)to (.b)",
+            "@scope (.a) to (.b:hover, #c, div)",
+            "@scope",
+            "@scope to (.a)",
+            "@scope (.a) to (&)",
+            "@scope (.a) to (& > &)",
+            "@scope (.a) to (> .b)",
+            "@scope (.a) to (+ .b)",
+            "@scope (.a) to (~ .b)",
+        ] {
+            let sheet = Stylesheet::parse(&format!("{prelude} {{ p {{ color: red; }} }}"));
+            assert!(
+                sheet
+                    .rules
+                    .iter()
+                    .any(|rule| matches!(rule, CssRule::Scope { .. })),
+                "{prelude} must parse as an @scope rule"
+            );
+            assert_eq!(
+                sheet.style_rules.len(),
+                1,
+                "{prelude} must scope its contained style rule"
+            );
+            assert!(
+                sheet.diagnostics.is_empty(),
+                "{prelude} produced diagnostics: {:?}",
+                sheet.diagnostics
+            );
+        }
+
+        for prelude in [
+            "@scope ()",
+            "@scope to ()",
+            "@scope () to ()",
+            "@scope (.c <> .d)",
+            "@scope (.a, .c <> .d)",
+            "@scope (.a <> .b, .c)",
+            "@scope (div::before)",
+            "@scope (div::after)",
+            "@scope (slotted(div))",
+            "@scope (.a) to (div::before)",
+            "@scope (> &) to (>>)",
+            "@scope div",
+            "@scope (.a) unknown (.c)",
+            "@scope (.a) to unknown (.c)",
+            "@scope (.a) 1px (.c)",
+            "@scope (.a) to unknown(c)",
+            "@scope unknown(.a)",
+            "@scope 1px",
+            "@scope creep",
+            "@scope (.a) from (.c)",
+        ] {
+            let sheet = Stylesheet::parse(&format!("{prelude} {{ p {{ color: red; }} }}"));
+            assert!(
+                !sheet
+                    .rules
+                    .iter()
+                    .any(|rule| matches!(rule, CssRule::Scope { .. })),
+                "{prelude} must be rejected"
+            );
+            assert!(
+                !sheet.diagnostics.is_empty(),
+                "{prelude} must report a diagnostic for the dropped rule"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_end_selectors_are_relative_to_the_scoping_root() {
+        let sheet = Stylesheet::parse("@scope (.a) to (.b) { :scope { color: red; } }");
+        let scope = scope_of(&sheet);
+        assert_eq!(
+            describe_optional(scope.root.as_ref()),
+            vec![".a".to_owned()]
+        );
+        // `<scope-end>` arms get an implicit `:scope` ancestor (WPT scope-nesting.html).
+        assert_eq!(
+            describe_optional(scope.limit.as_ref()),
+            vec![":scope .b".to_owned()]
+        );
+
+        let sheet = Stylesheet::parse("@scope (.a) to (> .b) { :scope { color: red; } }");
+        assert_eq!(
+            describe_optional(scope_of(&sheet).limit.as_ref()),
+            vec![":scope > .b".to_owned()]
+        );
+
+        // `&` in `<scope-end>` denotes the scoping root, never the enclosing style rule.
+        let sheet = Stylesheet::parse("@scope (.a) to (& > .b) { :scope { color: red; } }");
+        assert_eq!(
+            describe_optional(scope_of(&sheet).limit.as_ref()),
+            vec!["& > .b".to_owned()]
+        );
+
+        let sheet =
+            Stylesheet::parse(".nest { @scope (.b) to (& .limit) { :scope { color: red; } } }");
+        let scope = &sheet.style_rules[0].scopes[0];
+        assert_eq!(
+            describe_optional(scope.limit.as_ref()),
+            vec!["& .limit".to_owned()]
+        );
+        // A nested `<scope-start>` is implicitly relative to its nesting context.
+        assert_eq!(
+            describe_optional(scope.root.as_ref()),
+            vec![":is(.nest) .b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn nested_scope_preludes_are_scoped_by_the_outer_scope() {
+        let sheet = Stylesheet::parse(
+            "@scope (.outer) { @scope (> .inner) { p { color: red; } } :scope { color: blue; } }",
+        );
+        assert_eq!(sheet.style_rules.len(), 2);
+        let inner = &sheet.style_rules[0];
+        assert_eq!(inner.scopes.len(), 2);
+        assert_eq!(
+            describe_optional(inner.scopes[0].root.as_ref()),
+            vec![".outer".to_owned()]
+        );
+        assert_eq!(
+            describe_optional(inner.scopes[1].root.as_ref()),
+            vec![":scope > .inner".to_owned()]
+        );
+
+        let sheet = Stylesheet::parse("@scope (.outer) { @scope (.inner) { p { color: red; } } }");
+        assert_eq!(sheet.style_rules[0].scopes.len(), 2);
+        assert_eq!(
+            describe_optional(sheet.style_rules[0].scopes[1].root.as_ref()),
+            vec![":scope .inner".to_owned()]
+        );
+
+        // A `:scope` prelude resolves against the enclosing scope, so it is left intact.
+        let sheet =
+            Stylesheet::parse("@scope (.outer) { @scope (:scope) { :scope { color: red; } } }");
+        assert_eq!(sheet.style_rules[0].scopes.len(), 2);
+        assert_eq!(
+            describe_optional(sheet.style_rules[0].scopes[1].root.as_ref()),
+            vec![":scope".to_owned()]
+        );
+
+        // Same for a `:scope` prelude inside a style rule: it refers to the outer context
+        // rather than being implicitly nested under the ancestor selector.
+        let sheet = Stylesheet::parse(".a { @scope (:scope > .x) { p { color: red; } } }");
+        assert_eq!(sheet.style_rules[0].scopes.len(), 1);
+        assert_eq!(
+            describe_optional(sheet.style_rules[0].scopes[0].root.as_ref()),
+            vec![":scope > .x".to_owned()]
+        );
+    }
+
+    #[test]
+    fn top_level_scope_start_rejects_relative_selectors() {
+        let sheet = Stylesheet::parse("@scope (> .a) { p { color: red; } }");
+        assert_eq!(sheet.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+        assert_ne!(sheet.diagnostics.as_slice(), &[] as &[StylesheetDiagnostic]);
+    }
+
+    #[test]
+    fn scoped_style_rules_anchor_relative_selectors_at_the_scope_root() {
+        let sheet = Stylesheet::parse("@scope (.card) { > div, > span { color: red; } }");
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":scope > div".to_owned(), ":scope > span".to_owned()]
+        );
+
+        // Even inside a nested group rule, relative selectors belong to the scoping root.
+        let sheet = Stylesheet::parse(".a { @scope (.b) { > .c { color: red; } } }");
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":scope > .c".to_owned()]
+        );
+
+        // `:scope` selectors are non-relative and must not acquire the enclosing style rule.
+        let sheet = Stylesheet::parse(".a { @scope (.b) { :scope .x { color: red; } } }");
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":scope .x".to_owned()]
+        );
+
+        // `&` directly inside `@scope` denotes the scoping root.
+        let sheet = Stylesheet::parse(".a { @scope (.b) { &.c { color: red; } } }");
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec!["&.c".to_owned()]
+        );
+        assert_eq!(
+            sheet.style_rules[0].selectors.selectors[0].specificity(),
+            crate::selector::Specificity::new(0, 1, 0)
+        );
+
+        // Nested style rules keep their nearest ancestor style rule as `&`.
+        let sheet =
+            Stylesheet::parse(".a { @scope (.b) { .c { color: blue; & .d { color: red; } } } }");
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":is(.a) .c".to_owned()]
+        );
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[1].selectors),
+            vec![":is(:is(.a) .c) .d".to_owned()]
+        );
+    }
+
+    #[test]
+    fn declarations_directly_inside_scope_match_the_scoping_root() {
+        let sheet = Stylesheet::parse("@scope (.a) { color: red; }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        let rule = &sheet.style_rules[0];
+        assert_eq!(
+            selector_list_text(&rule.selectors),
+            vec![":where(:scope)".to_owned()]
+        );
+        assert_eq!(
+            rule.selectors.selectors[0].specificity(),
+            crate::selector::Specificity::ZERO
+        );
+        assert_eq!(rule.scopes.len(), 1);
+
+        // Also true when `@scope` is nested inside a style rule: the declarations belong to
+        // the root, not to the enclosing style rule.
+        let sheet = Stylesheet::parse(".a { @scope (.b) { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":where(:scope)".to_owned()]
+        );
+
+        // Declarations in a conditional group rule inside `@scope` behave the same way.
+        let sheet = Stylesheet::parse("@scope (.a) { @media screen { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(
+            selector_list_text(&sheet.style_rules[0].selectors),
+            vec![":where(:scope)".to_owned()]
+        );
+        assert_eq!(sheet.style_rules[0].conditions.len(), 1);
     }
 }
 

@@ -40,10 +40,10 @@ pub use selector::{
     AttributeCaseSensitivity, AttributeOperator, AttributeSelector, Combinator, ComplexSelector,
     CompoundSelector, Directionality, NamespaceConstraint, NthSelector, PseudoClass, PseudoElement,
     RelativeSelector, SelectorKey, SelectorList, SelectorParseError, SelectorParseErrorKind,
-    SelectorParseOptions, SimpleSelector, Specificity, nest_selector_implicitly,
-    parse_complex_selector, parse_forgiving_selector_list, parse_relative_selector,
-    parse_relative_selector_list, parse_selector_list, parse_selector_list_str, pseudo_class_name,
-    substitute_nesting_selector,
+    SelectorParseOptions, SimpleSelector, Specificity, absolutize_relative_selector,
+    nest_selector_implicitly, parse_complex_selector, parse_forgiving_selector_list,
+    parse_relative_selector, parse_relative_selector_list, parse_selector_list,
+    parse_selector_list_str, pseudo_class_name, substitute_nesting_selector,
 };
 
 pub use conditional::{

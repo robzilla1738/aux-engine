@@ -34,16 +34,30 @@
 //! with a zero key and recompile once with a fresh key when codegen reports
 //! a wide immediate, including one produced by folding or reassociation.
 //!
-//! Not in this slice: DOMJIT, value guards, Tier 2, Tier 3 JS lowering, and
-//! whole-loop machine code. Loop OSR lives in [`loop_osr`]: the interpreter
-//! counts backedges and enters a compiled loop body with the frame's current
-//! locals; the header branch stays in the interpreter.
-
-mod loop_osr;
-
-pub use loop_osr::NumericLoopCompiler;
+//! [`loop_osr`] is the Tier 0 → Tier 1 loop edge: the interpreter counts
+//! backedges and enters a compiled loop body with the frame's current locals;
+//! the header branch stays in the interpreter.
+//!
+//! [`region`] is the guarded straight-line entry: the longest supported suffix
+//! of a function, with live-in registers and own data properties guarded as
+//! int32, a safepoint snapshot at every guard, and a Tier 0 resume that rebuilds
+//! the interpreter frame at the protected bytecode `pc`. Guarded regions are
+//! sound for arbitrary script values: int32 is the only runtime integer the
+//! leaf accepts, and every runtime-dependent integer node carries a checked
+//! range so an `i64` result can never wrap. [`compile`] keeps its documented
+//! raw-integer ABI for hosts that already hold safe values.
+//!
+//! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, and deopt of a frame
+//! that has no routine. Loop OSR and the guarded region share one interpreter
+//! entry gate (`jit_try_enter`), so both tiers are chosen by the same driver.
 
 use std::fmt;
+
+mod loop_osr;
+mod region;
+
+pub use loop_osr::NumericLoopCompiler;
+pub use region::UnsupportedReason;
 
 use ae_codegen::{
     CodegenError, CompileOptions, Function, Opcode, Value, number_remainder, random_blinding_key,
@@ -55,7 +69,10 @@ use ae_js_bytecode::{
     compile_script,
 };
 use ae_js_syntax::parse_script;
-use ae_js_vm::{Realm, VmError};
+use ae_js_vm::jit::Tier1Executor;
+
+pub use ae_js_vm::jit::{Bailout, BailoutReason, Tier1Options};
+use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 /// Bytecode was not published, or the host rejected the leaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +202,30 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
     }
 }
 
+/// Publishes a lowered leaf for a guarded region.
+///
+/// The region caller treats any error as a typed deopt; an inexact remainder
+/// is therefore returned as its `CodegenError`, never published as a value.
+pub(crate) fn publish(leaf: &Leaf) -> Result<ae_codegen::CompiledCode, BaselineError> {
+    let options = if leaf.blinded {
+        CompileOptions {
+            blinding_key: random_blinding_key()?,
+        }
+    } else {
+        CompileOptions::default()
+    };
+    match ae_codegen::compile(&leaf.func, &options) {
+        Ok(code) => Ok(code),
+        Err(CodegenError::BlindingKeyRequired) => {
+            let options = CompileOptions {
+                blinding_key: random_blinding_key()?,
+            };
+            ae_codegen::compile(&leaf.func, &options).map_err(Into::into)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// A published whole-entry baseline leaf and the value it returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmittedLeaf {
@@ -243,6 +284,196 @@ pub fn eval(source: &str) -> Result<Outcome, BaselineError> {
     }
 }
 
+/// A guarded baseline region and its machine code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tier1Program {
+    plan: ae_js_vm::jit::Tier1Region,
+    code: ae_codegen::CompiledCode,
+}
+
+impl Tier1Program {
+    /// Plans and compiles the entry function's guarded region.
+    ///
+    /// `Ok(None)` is a typed deopt; use [`tier1`] to read the exact reason.
+    ///
+    /// # Errors
+    /// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+    pub fn compile(source: &str) -> Result<Option<Self>, BaselineError> {
+        Ok(tier1(source)?.ok())
+    }
+
+    /// Plans and compiles function `function` of `source`, for hosts that
+    /// enter a non-entry function (a callee's first instruction).
+    ///
+    /// # Errors
+    /// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+    pub fn compile_function(source: &str, function: u32) -> Result<Option<Self>, BaselineError> {
+        Ok(tier1_function(source, function)?.ok())
+    }
+
+    /// The region's guard plan.
+    #[must_use]
+    pub fn plan(&self) -> &ae_js_vm::jit::Tier1Region {
+        &self.plan
+    }
+
+    /// The region's published machine code.
+    #[must_use]
+    pub fn code(&self) -> &ae_codegen::CompiledCode {
+        &self.code
+    }
+}
+
+impl Tier1Executor for Tier1Program {
+    fn execute(&mut self, args: &[u64]) -> Result<u64, String> {
+        ae_codegen::execute(&self.code, args).map_err(|error| error.to_string())
+    }
+}
+
+/// Plans the longest guarded region of `source`'s entry function.
+///
+/// `Ok(Err(reason))` is a typed deopt: the function is outside the baseline
+/// subset and Tier 0 must run it. A reason is never approximated away.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+pub fn tier1(source: &str) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> {
+    let program = bytecode(source)?;
+    plan_function(&program, program.main)
+}
+
+/// Plans the longest guarded region of function `function` in `source`.
+///
+/// This is how a callee's first instruction becomes a Tier 1 entry: the plan
+/// indexes the compiled script, and the runtime enters it on the frame that
+/// executes that function, at any call depth.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+pub fn tier1_function(
+    source: &str,
+    function: u32,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> {
+    let program = bytecode(source)?;
+    plan_function(&program, function)
+}
+
+fn plan_function(
+    program: &Program,
+    function: u32,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> {
+    let Some(func) = usize::try_from(function)
+        .ok()
+        .and_then(|index| program.functions.get(index))
+    else {
+        return Err(BaselineError::Bytecode(format!(
+            "program has no function {function}"
+        )));
+    };
+    let plan = match region::plan(function, func, &program.constants) {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let code = region::compile(&plan)?;
+    Ok(Ok(Tier1Program {
+        plan: plan.region,
+        code,
+    }))
+}
+
+/// How a [`run`] produced its completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier1Path {
+    /// The guarded region ran to completion at least once.
+    Compiled,
+    /// Tier 0 produced the completion without a successful region entry.
+    Interpreted,
+}
+
+/// Result of [`run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tier1Run {
+    /// Completion, identical to [`Realm::eval`] for the same source.
+    pub outcome: EvalOutcome,
+    /// Whether the compiled region completed at least once.
+    pub path: Tier1Path,
+    /// Every deopt observed, in order.
+    pub bailouts: Vec<Bailout>,
+    /// Region entries that ran to completion.
+    pub completed: u32,
+    /// Why the entry function has no region, when it has none.
+    pub unsupported: Option<UnsupportedReason>,
+}
+
+/// Evaluates `source` through the guarded baseline and Tier 0.
+///
+/// A guard failure rebuilds the entry frame from the safepoint snapshot and
+/// resumes the interpreter at the protected bytecode `pc`; the completion is
+/// exactly [`Realm::eval`]'s for the same source. `options` is the deopt
+/// policy (attempt limit and forced-deopt test lever).
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, publish, host, or
+/// interpreter failure. A bailout is reported in [`Tier1Run::bailouts`], never
+/// as an error.
+pub fn run(source: &str, options: Tier1Options) -> Result<Tier1Run, BaselineError> {
+    execute(source, tier1(source)?, options)
+}
+
+/// Evaluates `source` entering function `function`'s guarded region.
+///
+/// The region is entered on the frame that runs `function`, so a callee's
+/// entry guard can fail before its first instruction. [`run`] targets the
+/// script entry function.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, publish, host, or
+/// interpreter failure. A bailout is reported in [`Tier1Run::bailouts`].
+pub fn run_function(
+    source: &str,
+    function: u32,
+    options: Tier1Options,
+) -> Result<Tier1Run, BaselineError> {
+    execute(source, tier1_function(source, function)?, options)
+}
+
+fn execute(
+    source: &str,
+    planned: Result<Tier1Program, UnsupportedReason>,
+    options: Tier1Options,
+) -> Result<Tier1Run, BaselineError> {
+    let mut realm = Realm::with_config(interpreter_cage()).map_err(BaselineError::Interpreter)?;
+    match planned {
+        Ok(program) => {
+            let plan = program.plan.clone();
+            let execution = realm
+                .eval_tier1(source, &plan, Box::new(program), options)
+                .map_err(BaselineError::Interpreter)?;
+            Ok(Tier1Run {
+                outcome: execution.outcome,
+                path: if execution.completed > 0 {
+                    Tier1Path::Compiled
+                } else {
+                    Tier1Path::Interpreted
+                },
+                bailouts: execution.bailouts,
+                completed: execution.completed,
+                unsupported: None,
+            })
+        }
+        Err(reason) => {
+            let outcome = realm.eval(source).map_err(BaselineError::Interpreter)?;
+            Ok(Tier1Run {
+                outcome,
+                path: Tier1Path::Interpreted,
+                bailouts: Vec::new(),
+                completed: 0,
+                unsupported: Some(reason),
+            })
+        }
+    }
+}
+
 fn bytecode(source: &str) -> Result<Program, BaselineError> {
     let script = parse_script(source).map_err(|error| BaselineError::Syntax(error.to_string()))?;
     compile_script(&script).map_err(|error| BaselineError::Bytecode(error.to_string()))
@@ -273,7 +504,7 @@ fn interpreter_cage() -> GcConfig {
 
 /// A register holding a known number, an integer argument, or a compiled op.
 #[derive(Clone, Copy)]
-enum Sym {
+pub(crate) enum Sym {
     /// Exact integer. Not an `f64` bit pattern.
     Imm(i64),
     /// Finite `f64` that is not an exact `i64`. The payload is IEEE-754 bits.
@@ -317,22 +548,37 @@ struct Node {
     left: Sym,
     right: Sym,
     fact: Fact,
+    /// Conservative `[min, max]` of a runtime-dependent integer node in a
+    /// *guarded* region, or `None` when the whole-entry path does not track
+    /// ranges. The range is what keeps I2L arithmetic from wrapping: a node is
+    /// only planned when its exact mathematical result fits an `i64`, so the
+    /// leaf's integer equals the value JavaScript rounds.
+    range: Option<(i64, i64)>,
 }
 
-struct Leaf {
-    func: Function,
+#[derive(Debug)]
+pub(crate) struct Leaf {
+    pub(crate) func: Function,
     /// The leaf contains an `f64` operator or a bitwise not, so wide bit
     /// patterns may be blinded.
-    blinded: bool,
+    pub(crate) blinded: bool,
 }
 
-struct Shape {
+pub(crate) struct Shape {
     cells: Vec<Option<Sym>>,
     nodes: Vec<Node>,
     completion: Option<Sym>,
     returned: Option<Sym>,
     /// Largest register index that can belong to this opcode stream.
     op_count: usize,
+    /// Region mode: `GetProp` pcs whose value is a guard argument.
+    property_reads: Vec<(usize, u32)>,
+    /// Region mode: `LoadArg` pcs whose value is a guard argument.
+    argument_reads: Vec<(usize, u32)>,
+    /// Region mode: runtime operands are int32-guarded and every integer node
+    /// must have a checked range. The whole-entry path passes `false` and keeps
+    /// the documented raw-integer ABI.
+    guarded: bool,
 }
 
 fn lower(func: &ByteFunc, constants: &[Constant]) -> Option<Leaf> {
@@ -342,6 +588,9 @@ fn lower(func: &ByteFunc, constants: &[Constant]) -> Option<Leaf> {
         completion: None,
         returned: None,
         op_count: func.ops.len(),
+        property_reads: Vec::new(),
+        argument_reads: Vec::new(),
+        guarded: false,
     };
     for op in &func.ops {
         if shape.returned.is_some() || !shape.record(op, constants) {
@@ -356,6 +605,56 @@ fn lower(func: &ByteFunc, constants: &[Constant]) -> Option<Leaf> {
 }
 
 impl Shape {
+    /// A lowering stream for a planned region. `cells` is already seeded with
+    /// the guard arguments of live-in registers, so a runtime input is
+    /// `Sym::Arg` and needs no `LoadArg` opcode.
+    pub(crate) fn region(
+        op_count: usize,
+        cells: Vec<Option<Sym>>,
+        property_reads: Vec<(usize, u32)>,
+        argument_reads: Vec<(usize, u32)>,
+    ) -> Self {
+        Self {
+            cells,
+            nodes: Vec::new(),
+            completion: None,
+            returned: None,
+            op_count,
+            property_reads,
+            argument_reads,
+            guarded: true,
+        }
+    }
+
+    /// Records one op of a planned region. A guarded `GetProp` or `LoadArg`
+    /// writes the guard's leaf argument; everything else is the whole-entry
+    /// lowering rule.
+    pub(crate) fn record_region(&mut self, pc: usize, op: &Op, constants: &[Constant]) -> bool {
+        match op {
+            Op::GetProp { dst, .. } => {
+                let Some((_, arg)) = self.property_reads.iter().find(|(read, _)| *read == pc)
+                else {
+                    return false;
+                };
+                let Ok(arg) = u8::try_from(*arg) else {
+                    return false;
+                };
+                self.write(*dst, Sym::Arg(arg))
+            }
+            Op::LoadArg { dst, .. } => {
+                let Some((_, arg)) = self.argument_reads.iter().find(|(read, _)| *read == pc)
+                else {
+                    return false;
+                };
+                let Ok(arg) = u8::try_from(*arg) else {
+                    return false;
+                };
+                self.write(*dst, Sym::Arg(arg))
+            }
+            _ => self.record(op, constants),
+        }
+    }
+
     fn record(&mut self, op: &Op, constants: &[Constant]) -> bool {
         match *op {
             Op::Nop => true,
@@ -460,6 +759,7 @@ impl Shape {
                 left: sym,
                 right: sym,
                 fact,
+                range: None,
             },
         )
     }
@@ -484,6 +784,7 @@ impl Shape {
                 left: sym,
                 right: sym,
                 fact,
+                range: None,
             },
         )
     }
@@ -518,7 +819,7 @@ impl Shape {
             return self.push_node(dst, node);
         }
         if let Some(opcode) = integer_opcode(op)
-            && let Some(node) = integer_node(opcode, lhs, rhs, left_fact, right_fact)
+            && let Some(node) = self.integer_node(opcode, lhs, rhs, left_fact, right_fact)
         {
             return self.push_node(dst, node);
         }
@@ -574,7 +875,7 @@ impl Shape {
         true
     }
 
-    fn read(&self, reg: u32) -> Option<Sym> {
+    pub(crate) fn read(&self, reg: u32) -> Option<Sym> {
         let index = usize::try_from(reg).ok()?;
         self.cells.get(index).copied().flatten()
     }
@@ -614,7 +915,19 @@ impl Shape {
         true
     }
 
-    fn build(&self, ret: Sym) -> Option<Leaf> {
+    /// How `build` encodes the leaf's `x0`: an exact-integer result is
+    /// materialized as an integer, everything else as IEEE-754 bits.
+    pub(crate) fn result_kind(&self, ret: Sym) -> ae_js_vm::jit::LeafResult {
+        match self.float_bits(ret) {
+            Some(bits) if exact_i64(f64::from_bits(bits)).is_some() => {
+                ae_js_vm::jit::LeafResult::Integer
+            }
+            Some(_) => ae_js_vm::jit::LeafResult::Float,
+            None => ae_js_vm::jit::LeafResult::Integer,
+        }
+    }
+
+    pub(crate) fn build(&self, ret: Sym) -> Option<Leaf> {
         let (arg_count, live) = self.plan(ret)?;
         let mut func = Function::new(arg_count).ok()?;
         let mut values = vec![None; self.nodes.len()];
@@ -778,22 +1091,118 @@ impl Shape {
     }
 }
 
-fn integer_node(op: Opcode, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
-    if !integer_domain(lhs) || !integer_domain(rhs) {
-        return None;
-    }
-    let fact = match (lhs, rhs) {
-        (Fact::Int(left_value), Fact::Int(right_value)) => {
-            Fact::Int(js_integer_op(op, left_value, right_value)?)
+impl Shape {
+    /// An integer node. In a guarded region every runtime-dependent node also
+    /// carries the checked `[min, max]` of its exact mathematical result; a
+    /// shape whose result could wrap an `i64` or whose bitwise operand is
+    /// outside int32 is refused, and the region deopts instead.
+    fn integer_node(
+        &self,
+        op: Opcode,
+        left: Sym,
+        right: Sym,
+        lhs: Fact,
+        rhs: Fact,
+    ) -> Option<Node> {
+        if !integer_domain(lhs) || !integer_domain(rhs) {
+            return None;
         }
-        _ => Fact::Runtime,
-    };
-    Some(Node {
-        op: Arith::Int(op),
-        left,
-        right,
-        fact,
-    })
+        let fact = match (lhs, rhs) {
+            (Fact::Int(left_value), Fact::Int(right_value)) => {
+                Fact::Int(js_integer_op(op, left_value, right_value)?)
+            }
+            _ => Fact::Runtime,
+        };
+        let range = if self.guarded && matches!(fact, Fact::Runtime) {
+            Some(self.integer_range(op, left, right)?)
+        } else {
+            None
+        };
+        Some(Node {
+            op: Arith::Int(op),
+            left,
+            right,
+            fact,
+            range,
+        })
+    }
+
+    /// Conservative value range of a runtime-dependent integer node. `None`
+    /// refuses the node: a wrap, a `ToInt32` operand outside int32, or a shift
+    /// whose mask cannot be proven equal to JavaScript's for the runtime value.
+    fn integer_range(&self, op: Opcode, left: Sym, right: Sym) -> Option<(i64, i64)> {
+        let (left_min, left_max) = self.symbol_range(left)?;
+        let (right_min, right_max) = self.symbol_range(right)?;
+        let i32_min = i64::from(i32::MIN);
+        let i32_max = i64::from(i32::MAX);
+        match op {
+            Opcode::Add => (
+                i128::from(left_min).checked_add(i128::from(right_min))?,
+                i128::from(left_max).checked_add(i128::from(right_max))?,
+            )
+                .into_range(),
+            Opcode::Sub => (
+                i128::from(left_min).checked_sub(i128::from(right_max))?,
+                i128::from(left_max).checked_sub(i128::from(right_min))?,
+            )
+                .into_range(),
+            Opcode::Mul => {
+                let bounds = [
+                    i128::from(left_min).checked_mul(i128::from(right_min))?,
+                    i128::from(left_min).checked_mul(i128::from(right_max))?,
+                    i128::from(left_max).checked_mul(i128::from(right_min))?,
+                    i128::from(left_max).checked_mul(i128::from(right_max))?,
+                ];
+                let min = *bounds.iter().min()?;
+                let max = *bounds.iter().max()?;
+                (min, max).into_range()
+            }
+            // `ToInt32` is the identity on int32, and the sign-extended i64
+            // bitwise op equals the sign-extended int32 result. A wider operand
+            // or a shift is not provable, so it stays in Tier 0.
+            Opcode::And | Opcode::Or | Opcode::Xor => {
+                if left_min < i32_min
+                    || left_max > i32_max
+                    || right_min < i32_min
+                    || right_max > i32_max
+                {
+                    return None;
+                }
+                Some((i32_min, i32_max))
+            }
+            Opcode::Shl
+            | Opcode::Shr
+            | Opcode::FAdd
+            | Opcode::FSub
+            | Opcode::FMul
+            | Opcode::FDiv
+            | Opcode::FRem => None,
+        }
+    }
+
+    fn symbol_range(&self, sym: Sym) -> Option<(i64, i64)> {
+        match sym {
+            Sym::Imm(value) => Some((value, value)),
+            // A guard argument is an exact int32: that is the value guard's
+            // contract, so the leaf never sees a wider runtime input.
+            Sym::Arg(_) => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            Sym::Bin(index) => {
+                let index = usize::try_from(index).ok()?;
+                self.nodes.get(index)?.range
+            }
+            Sym::Num(_) => None,
+        }
+    }
+}
+
+trait IntoRange {
+    fn into_range(self) -> Option<(i64, i64)>;
+}
+
+impl IntoRange for (i128, i128) {
+    fn into_range(self) -> Option<(i64, i64)> {
+        i64::try_from(self.0).ok().zip(i64::try_from(self.1).ok())
+    }
 }
 
 /// `>>>` when both facts are known integers and [`Opcode::Shr`] matches.
@@ -814,6 +1223,7 @@ fn unsigned_shift(left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
         left,
         right,
         fact: Fact::Int(js),
+        range: None,
     })
 }
 
@@ -852,6 +1262,7 @@ fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Optio
         left,
         right,
         fact: Fact::Num(bits),
+        range: None,
     })
 }
 

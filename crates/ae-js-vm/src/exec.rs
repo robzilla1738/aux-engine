@@ -85,11 +85,14 @@ pub struct RealmSnapshot {
     bytes: Vec<u8>,
 }
 
-/// Loop on-stack replacement (SPEC.md §14).
+/// Tier 0 JIT entry: loop on-stack replacement and guarded straight-line
+/// regions (SPEC.md §14).
 ///
-/// Declared as a descendant of `exec` so the OSR driver reads the frame and
-/// environment state through the interpreter's own privacy boundary instead
-/// of widening it.
+/// Declared as a descendant of `exec` so the JIT entry gate reads the frame and
+/// environment state through the interpreter's own privacy boundary instead of
+/// widening it. Both mechanisms share one [`jit::JitState`] and one
+/// [`Interp::jit_try_enter`] gate; `jit::deopt` owns the guarded region and its
+/// Tier 0 resume.
 #[path = "jit/mod.rs"]
 pub mod jit;
 

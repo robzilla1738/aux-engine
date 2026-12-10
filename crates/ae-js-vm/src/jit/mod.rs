@@ -62,6 +62,15 @@
 //! there would need the body-entry state, which the backedge does not have:
 //! the header test sits between them and may write registers. Entering at the
 //! body's own pc keeps every read interpreter-exact.
+//!
+//! # One gate
+//!
+//! [`deopt`](crate::exec::jit::deopt) adds the guarded straight-line region.
+//! It shares this module's [`JitState`] and is entered by the same
+//! [`Interp::jit_try_enter`] call in the interpreter driver: the region is
+//! consulted first, and loop OSR second. A region deopt reported there leaves
+//! the loop-OSR active set intact, so a loop in the same evaluation can still
+//! enter a compiled body.
 
 use std::fmt;
 
@@ -70,6 +79,13 @@ use ae_js_bytecode::Program;
 use crate::cell::KIND_ENV;
 use crate::exec::{Fail, Interp, Val};
 use crate::value;
+
+pub(crate) mod deopt;
+
+pub use deopt::{
+    Bailout, BailoutReason, Guard, GuardSite, LeafResult, SnapshotSlot, SnapshotValue,
+    Tier1Execution, Tier1Executor, Tier1Options, Tier1Region, ValueSource,
+};
 
 /// Backedges a loop takes before a compiler is consulted.
 pub const DEFAULT_LOOP_THRESHOLD: u32 = 8;
@@ -440,6 +456,9 @@ pub struct JitState {
     decided: Vec<LoopKey>,
     active: Vec<Active>,
     report: OsrReport,
+    /// One guarded straight-line region installed by
+    /// [`deopt::Realm::eval_tier1`](crate::exec::jit::deopt).
+    region: Option<deopt::RegionState>,
 }
 
 impl fmt::Debug for JitState {
@@ -449,6 +468,7 @@ impl fmt::Debug for JitState {
             .field("config", &self.config)
             .field("compiler", &self.compiler)
             .field("active", &self.active.len())
+            .field("region", &self.region.is_some())
             .field("report", &self.report)
             .finish_non_exhaustive()
     }
@@ -672,7 +692,15 @@ impl<'gc> Interp<'gc> {
     /// interpreter must execute the opcode itself — either no compiled loop is
     /// entered here, or the loop deopted and was reported.
     pub(crate) fn jit_try_enter(&mut self) -> Result<bool, Fail<'gc>> {
-        if self.jit.active.is_empty() || self.prefix_stop.is_some() {
+        if self.prefix_stop.is_some() {
+            return Ok(false);
+        }
+        // The guarded straight-line region is consulted first; `None` means it
+        // does not apply at this pc, so the loop-OSR active set gets its turn.
+        if let Some(entered) = self.jit_try_region()? {
+            return Ok(entered);
+        }
+        if self.jit.active.is_empty() {
             return Ok(false);
         }
         let (function, pc) = match self.frames.last() {

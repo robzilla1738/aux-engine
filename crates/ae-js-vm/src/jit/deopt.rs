@@ -1,0 +1,792 @@
+//! Guarded Tier 1 region entry, safepoint snapshots, and Tier 0 deopt resume.
+//!
+//! Spec: SPEC.md §14 (four-tier pipeline, bidirectional OSR/deopt).
+//!
+//! This is the deopt half of the same per-evaluation [`super::JitState`] that
+//! loop OSR uses. The interpreter has one JIT gate, [`Interp::jit_try_enter`]:
+//! it asks the installed region first and the loop-OSR active set second. A
+//! region never owns interpreter state: before it runs, its guards are
+//! evaluated against the live frame; if one fails, the runtime publishes a
+//! typed [`BailoutReason`], rebuilds the interpreter frame from the safepoint
+//! snapshot, and Tier 0 continues at the bytecode `pc` the guard protects.
+//! Resuming at that `pc` — not restarting the function — is what makes a deopt
+//! after a completed side effect observable exactly once.
+//!
+//! # Deopt contract
+//!
+//! 1. A guard reads either a live frame register or a function argument and
+//!    checks that the value is an exact signed 32-bit integer (the leaf's
+//!    argument domain), or that an object's own data property is one.
+//! 2. Guard failure produces a [`Bailout`] carrying the protected `pc` and a
+//!    typed [`BailoutReason`]; the safepoint's [`SnapshotSlot`]s describe the
+//!    register file the interrupted region would have produced.
+//! 3. [`FrameImage`] captures the frame at region entry. The bailout consumes
+//!    it and builds a fresh [`Frame`]: registers start from the captured entry
+//!    file, each safepoint slot overwrites one register, the program counter is
+//!    the protected `pc`, and every environment, try record, `this` binding,
+//!    and capability is carried unchanged because a deopt inside one function
+//!    does not cross a frame boundary.
+//! 4. Tier 0 resumes on the rebuilt frame. At most
+//!    [`Tier1Options::attempts`] deopts in a row are allowed at one site, so a
+//!    guard that always fails cannot spin: after the last attempt the site
+//!    stays in Tier 0 for the rest of the evaluation, and the same gate may
+//!    still enter a compiled loop body at another pc.
+//!
+//! The interpreter frame is a register machine: [`Frame::regs`] holds both the
+//! locals and the expression stack, so the snapshot is a register file plus
+//! the program counter. There is no separate operand stack to reconstruct.
+
+use ae_gc::Gc;
+use ae_js_bytecode::compile_script;
+use ae_js_syntax::parse_script;
+
+use crate::cell::{JsCell, Key};
+use crate::exec::exec_run::fail_gc;
+use crate::exec::{
+    EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
+};
+
+use super::JitState;
+
+/// Where a guard reads its input without running the interpreter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    /// The live frame register with this index at region entry.
+    Register(u32),
+    /// The function argument at this index.
+    Argument(u32),
+}
+
+/// A check the runtime performs before entering a compiled region.
+///
+/// Every guard produces a signed 32-bit integer leaf argument. Int32 is the
+/// baseline's runtime integer type: it is the widest domain on which the
+/// guarded integer opcodes are provably identical to JavaScript (no `i64`
+/// wrap, `ToInt32` is the identity). A number outside that domain is a
+/// bailout, never a coercion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Guard {
+    /// `source` must be a JavaScript number with an exact signed 32-bit value.
+    Int32 {
+        /// The value the guard inspects.
+        source: ValueSource,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
+    /// `source` must be an object whose own *data* property `key` is a number
+    /// with an exact signed 32-bit value. An accessor, an inherited property,
+    /// or a wider value bails out; evaluating this guard never runs a getter.
+    OwnInt32Property {
+        /// The value the guard inspects (it must be an object).
+        source: ValueSource,
+        /// Property name.
+        key: String,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
+}
+
+/// How a compiled region encodes its result in `x0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafResult {
+    /// Signed `i64`.
+    Integer,
+    /// IEEE-754 binary64 bits.
+    Float,
+}
+
+/// One register value at a safepoint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SnapshotValue {
+    /// The value produced by guard with this index in [`Tier1Region::guards`].
+    Guard(u32),
+    /// A numeric constant the region materializes before the safepoint.
+    Number(f64),
+    /// A string constant the region materializes before the safepoint.
+    String(String),
+    /// No value: the register holds `undefined`.
+    Undefined,
+}
+
+/// One register of a safepoint register file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotSlot {
+    /// Register index.
+    pub register: u32,
+    /// Value the register must hold when Tier 0 resumes.
+    pub value: SnapshotValue,
+}
+
+/// One guard and the safepoint it protects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardSite {
+    /// Bytecode `pc` Tier 0 resumes at when this guard fails. The region's
+    /// operations before this `pc` are represented by `slots`.
+    pub pc: u32,
+    /// The check to evaluate.
+    pub guard: Guard,
+    /// Registers the region wrote before `pc`.
+    pub slots: Vec<SnapshotSlot>,
+}
+
+/// A compiled region offered to the interpreter.
+///
+/// `function`, `start_pc`, and `return_pc` index the bytecode function the
+/// region was planned for. `start_pc` is the first bytecode `pc` the region
+/// replaces; `return_pc` is the `Return` the region ends with, so on success
+/// the interpreter writes [`Self::return_register`] and lets Tier 0 execute
+/// `Return` itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tier1Region {
+    /// Function index inside the compiled script that produced the plan.
+    pub function: u32,
+    /// First bytecode `pc` the region replaces.
+    pub start_pc: u32,
+    /// Bytecode `pc` of the region's terminating `Return`.
+    pub return_pc: u32,
+    /// Register `Return` reads.
+    pub return_register: u32,
+    /// Encoding of the leaf's `x0`.
+    pub result: LeafResult,
+    /// Number of integer arguments the leaf reads.
+    pub args: u32,
+    /// Guards, in evaluation order. Every `pc` is inside the region.
+    pub guards: Vec<GuardSite>,
+}
+
+/// Test lever for forced deoptimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tier1Options {
+    /// Consecutive deopts allowed at one region site before it stays in Tier 0
+    /// for the rest of the evaluation. `1` attempts it once; a larger value
+    /// exercises repeated deopt without ever looping forever. A completed
+    /// entry resets the count.
+    pub attempts: u32,
+    /// When set, the first safepoint (the region entry or a guard `pc`) at or
+    /// after this `pc` bails out with [`BailoutReason::Forced`]. This is the
+    /// deopt-everywhere test lever, not a production policy.
+    pub force_deopt_at: Option<u32>,
+}
+
+impl Default for Tier1Options {
+    fn default() -> Self {
+        Self {
+            attempts: 1,
+            force_deopt_at: None,
+        }
+    }
+}
+
+/// Why a guarded region handed control back to the interpreter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BailoutReason {
+    /// A value source was not available in the frame (for example an argument
+    /// guard on a script frame, which has no arguments).
+    SourceUnavailable,
+    /// A live-in register was not an exact int32.
+    RegisterNotInt32 {
+        /// Frame register.
+        register: u32,
+    },
+    /// A function argument was not an exact int32.
+    ArgumentNotInt32 {
+        /// Argument index.
+        index: u32,
+    },
+    /// An own-property guard's base was not an object.
+    NotAnObject,
+    /// The object had no own property with the guarded name.
+    MissingOwnProperty {
+        /// Property name.
+        key: String,
+    },
+    /// The own property was an accessor. The guard never runs it; Tier 0 will
+    /// invoke it exactly once after the resume.
+    AccessorProperty {
+        /// Property name.
+        key: String,
+    },
+    /// The own data property was not an exact int32.
+    PropertyNotInt32 {
+        /// Property name.
+        key: String,
+    },
+    /// A test forced the safepoint (see [`Tier1Options::force_deopt_at`]).
+    Forced,
+}
+
+/// One observed deopt, in execution order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bailout {
+    /// Linked function index whose frame was rebuilt.
+    pub function: u32,
+    /// Bytecode `pc` Tier 0 resumed at.
+    pub pc: u32,
+    /// Typed reason.
+    pub reason: BailoutReason,
+}
+
+/// A compiled region the interpreter may call.
+///
+/// The runtime evaluates guards, converts their results to the leaf's integer
+/// ABI, and calls this only when every guard passed. `args` has exactly
+/// [`Tier1Region::args`] entries; the return value is `x0`, encoded per
+/// [`Tier1Region::result`].
+pub trait Tier1Executor {
+    /// Runs the leaf. A failure is a host failure, not a deopt.
+    fn execute(&mut self, args: &[u64]) -> Result<u64, String>;
+}
+
+/// Result of [`Realm::eval_tier1`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tier1Execution {
+    /// Same completion [`Realm::eval`] would report.
+    pub outcome: EvalOutcome,
+    /// Every deopt observed, in order.
+    pub bailouts: Vec<Bailout>,
+    /// Number of region entries that ran to completion.
+    pub completed: u32,
+}
+
+/// Frame state captured at region entry and consumed by a bailout.
+///
+/// Only the register file and the program counter are deopt-modifiable. Every
+/// other field is a capability or a continuation record that a deopt inside
+/// one function carries unchanged, which is why the rebuilt frame is exact
+/// without re-running the function prefix. The captured register file is the
+/// base a safepoint overlay edits, so registers the region did not touch keep
+/// their entry values.
+struct FrameImage<'gc> {
+    func: u32,
+    regs: Vec<Val<'gc>>,
+    env_base: usize,
+    entry_envs: usize,
+    this_bits: u64,
+    this_cell: Option<Gc<'gc, JsCell>>,
+    this_uninit: bool,
+    new_target: Val<'gc>,
+    callee: Val<'gc>,
+    captured_env: Option<Gc<'gc, JsCell>>,
+    first_env_done: bool,
+    return_dst: u32,
+    tries: Vec<TryRec>,
+    pending: Pending<'gc>,
+    completion: Val<'gc>,
+    strict: bool,
+    derived: bool,
+    constructing: bool,
+    args: Vec<Val<'gc>>,
+    var_env: VariableEnv<'gc>,
+    param_phase: bool,
+    eval_frame: bool,
+    classic_script: bool,
+    this_owner: Option<usize>,
+    in_function: bool,
+    super_property: bool,
+    super_call: bool,
+    async_promise: Option<Gc<'gc, JsCell>>,
+    generator: Option<Gc<'gc, JsCell>>,
+    async_suspended: bool,
+    arg_base: usize,
+    mark_base: usize,
+    native_depth: usize,
+}
+
+impl<'gc> FrameImage<'gc> {
+    /// Moves `frame`'s continuation state into an image, including the entry
+    /// register file a safepoint overlay starts from.
+    fn capture(frame: Frame<'gc>) -> Self {
+        Self {
+            func: frame.func,
+            regs: frame.regs,
+            env_base: frame.env_base,
+            entry_envs: frame.entry_envs,
+            this_bits: frame.this_bits,
+            this_cell: frame.this_cell,
+            this_uninit: frame.this_uninit,
+            new_target: frame.new_target,
+            callee: frame.callee,
+            captured_env: frame.captured_env,
+            first_env_done: frame.first_env_done,
+            return_dst: frame.return_dst,
+            tries: frame.tries,
+            pending: frame.pending,
+            completion: frame.completion,
+            strict: frame.strict,
+            derived: frame.derived,
+            constructing: frame.constructing,
+            args: frame.args,
+            var_env: frame.var_env,
+            param_phase: frame.param_phase,
+            eval_frame: frame.eval_frame,
+            classic_script: frame.classic_script,
+            this_owner: frame.this_owner,
+            in_function: frame.in_function,
+            super_property: frame.super_property,
+            super_call: frame.super_call,
+            async_promise: frame.async_promise,
+            generator: frame.generator,
+            async_suspended: frame.async_suspended,
+            arg_base: frame.arg_base,
+            mark_base: frame.mark_base,
+            native_depth: frame.native_depth,
+        }
+    }
+
+    /// Rebuilds a fresh frame whose register file is exactly `regs` and whose
+    /// program counter is `pc`. Everything else comes from the image.
+    fn into_frame(self, regs: Vec<Val<'gc>>, pc: usize) -> Frame<'gc> {
+        Frame {
+            func: self.func,
+            pc,
+            regs,
+            env_base: self.env_base,
+            entry_envs: self.entry_envs,
+            this_bits: self.this_bits,
+            this_cell: self.this_cell,
+            this_uninit: self.this_uninit,
+            new_target: self.new_target,
+            callee: self.callee,
+            captured_env: self.captured_env,
+            first_env_done: self.first_env_done,
+            return_dst: self.return_dst,
+            tries: self.tries,
+            pending: self.pending,
+            completion: self.completion,
+            strict: self.strict,
+            derived: self.derived,
+            constructing: self.constructing,
+            args: self.args,
+            var_env: self.var_env,
+            param_phase: self.param_phase,
+            eval_frame: self.eval_frame,
+            classic_script: self.classic_script,
+            this_owner: self.this_owner,
+            in_function: self.in_function,
+            super_property: self.super_property,
+            super_call: self.super_call,
+            async_promise: self.async_promise,
+            generator: self.generator,
+            async_suspended: self.async_suspended,
+            arg_base: self.arg_base,
+            mark_base: self.mark_base,
+            native_depth: self.native_depth,
+        }
+    }
+}
+
+/// Exact signed 32-bit value of a JavaScript number. Finite, integral, inside
+/// `i32`, and a round-trip through `f64`; `-0` is not an integer here.
+#[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+fn exact_i32(value: f64) -> Option<i32> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            None
+        } else {
+            Some(0)
+        };
+    }
+    if value.fract() != 0.0 {
+        return None;
+    }
+    if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+        return None;
+    }
+    let integer = value as i32;
+    if f64::from(integer) == value {
+        Some(integer)
+    } else {
+        None
+    }
+}
+
+/// One installed guarded region and its report inside an epoch's [`JitState`].
+pub(crate) struct RegionState {
+    /// Linked function index whose frame may enter the region.
+    function: u32,
+    plan: Tier1Region,
+    /// Taken out while guards and the leaf run, so a host callback cannot
+    /// re-enter the region.
+    executor: Option<Box<dyn Tier1Executor>>,
+    options: Tier1Options,
+    /// Consecutive deopts at this site.
+    attempts: u32,
+    completed: u32,
+    bailouts: Vec<Bailout>,
+    disabled: bool,
+}
+
+/// What one evaluation observed from its installed region.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RegionReport {
+    pub(crate) bailouts: Vec<Bailout>,
+    pub(crate) completed: u32,
+}
+
+impl JitState {
+    /// Installs the region for the next evaluation epoch. One region is active
+    /// at a time; a later install replaces it.
+    pub(crate) fn install_region(
+        &mut self,
+        function: u32,
+        plan: Tier1Region,
+        executor: Box<dyn Tier1Executor>,
+        options: Tier1Options,
+    ) {
+        self.region = Some(RegionState {
+            function,
+            plan,
+            executor: Some(executor),
+            options,
+            attempts: 0,
+            completed: 0,
+            bailouts: Vec::new(),
+            disabled: false,
+        });
+    }
+
+    /// Removes the region and returns what it observed. The next evaluation
+    /// starts with no guarded entry.
+    pub(crate) fn take_region_report(&mut self) -> RegionReport {
+        let Some(region) = self.region.take() else {
+            return RegionReport::default();
+        };
+        RegionReport {
+            bailouts: region.bailouts,
+            completed: region.completed,
+        }
+    }
+}
+
+/// Outcome of one guarded-region entry attempt.
+enum RegionEntry {
+    /// The leaf ran; the frame now sits on its `Return`.
+    Completed,
+    /// Tier 0 was resumed at `pc` on a rebuilt frame.
+    Bailed { pc: u32, reason: BailoutReason },
+}
+
+impl Realm {
+    /// Evaluates `source`, entering `region` wherever its function is active.
+    ///
+    /// `region.function` indexes the compile of `source`; the driver rebases
+    /// it to the linked program. The plan is only meaningful for a compile of
+    /// the same source text: function indices and `pc`s are stable for one
+    /// compile, and the executor is the caller's promise that the machine code
+    /// matches the plan. A guard failure rebuilds that frame from the safepoint
+    /// snapshot and resumes Tier 0 at the protected `pc`, so the completion is
+    /// exactly what [`Realm::eval`] reports for the same source.
+    ///
+    /// The region is installed in the epoch's [`JitState`] and entered by the
+    /// same [`Interp::jit_try_enter`] gate as loop OSR, so a loop may be
+    /// compiled in this evaluation while the guarded region deopts or
+    /// completes.
+    ///
+    /// # Errors
+    /// Returns [`VmError`] for a parse, compile, link, host, or interpreter
+    /// failure. A bailout is reported in [`Tier1Execution::bailouts`], never
+    /// as an error.
+    pub fn eval_tier1(
+        &mut self,
+        source: &str,
+        region: &Tier1Region,
+        executor: Box<dyn Tier1Executor>,
+        options: Tier1Options,
+    ) -> Result<Tier1Execution, VmError> {
+        let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
+        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
+        if usize::try_from(region.function).map_or(true, |index| index >= compiled.functions.len())
+        {
+            return Err(VmError::Host(format!(
+                "tier-1 region targets function {} of {}",
+                region.function,
+                compiled.functions.len()
+            )));
+        }
+        let compiled_main = compiled.main;
+        let entry = link(&mut self.program, compiled)?;
+        let base = entry
+            .checked_sub(compiled_main)
+            .ok_or_else(|| VmError::Host("linked function base underflow".to_owned()))?;
+        let function = base
+            .checked_add(region.function)
+            .ok_or_else(|| VmError::Host("linked function index overflows".to_owned()))?;
+        let plan = region.clone();
+        self.with_interp(move |vm| {
+            vm.jit.install_region(function, plan, executor, options);
+            let outcome = vm.run(entry);
+            let report = vm.jit.take_region_report();
+            outcome.map(|outcome| Tier1Execution {
+                outcome,
+                bailouts: report.bailouts,
+                completed: report.completed,
+            })
+        })
+    }
+}
+
+impl<'gc> Interp<'gc> {
+    /// The guarded-region half of the one interpreter JIT gate.
+    ///
+    /// `Ok(None)` means the region is not applicable here (no region, a
+    /// different function or `pc`, or the site is disabled), so
+    /// [`Interp::jit_try_enter`] may try loop OSR. `Ok(Some(true))` means the
+    /// leaf completed and the frame sits on its `Return`; `Ok(Some(false))`
+    /// means the frame was rebuilt and Tier 0 resumes at the protected `pc`.
+    pub(crate) fn jit_try_region(&mut self) -> Result<Option<bool>, Fail<'gc>> {
+        let (function, pc) = match self.frames.last() {
+            Some(frame) => (frame.func, u32::try_from(frame.pc).unwrap_or(u32::MAX)),
+            None => return Ok(None),
+        };
+        let (plan, options, mut executor) = {
+            let Some(region) = self.jit.region.as_mut() else {
+                return Ok(None);
+            };
+            if region.disabled
+                || region.function != function
+                || region.plan.start_pc != pc
+                || region.attempts >= region.options.attempts
+            {
+                return Ok(None);
+            }
+            let Some(executor) = region.executor.take() else {
+                return Ok(None);
+            };
+            region.attempts = region.attempts.saturating_add(1);
+            (region.plan.clone(), region.options, executor)
+        };
+        let entered = self.jit_enter_region(&plan, options, executor.as_mut());
+        if let Some(region) = self.jit.region.as_mut() {
+            region.executor = Some(executor);
+        }
+        match entered {
+            Ok(RegionEntry::Completed) => {
+                if let Some(region) = self.jit.region.as_mut() {
+                    region.completed = region.completed.saturating_add(1);
+                    region.attempts = 0;
+                }
+                Ok(Some(true))
+            }
+            Ok(RegionEntry::Bailed { pc, reason }) => {
+                if let Some(region) = self.jit.region.as_mut() {
+                    region.bailouts.push(Bailout {
+                        function,
+                        pc,
+                        reason,
+                    });
+                    if region.attempts >= region.options.attempts {
+                        region.disabled = true;
+                    }
+                }
+                Ok(Some(false))
+            }
+            Err(fail) => Err(fail),
+        }
+    }
+
+    /// Evaluates guards and either runs the leaf or rebuilds the frame.
+    fn jit_enter_region(
+        &mut self,
+        plan: &Tier1Region,
+        options: Tier1Options,
+        executor: &mut dyn Tier1Executor,
+    ) -> Result<RegionEntry, Fail<'gc>> {
+        let forced = options.force_deopt_at;
+        if forced.is_some_and(|pc| pc <= plan.start_pc) {
+            return self.bail_region(plan.start_pc, BailoutReason::Forced, &[], &[]);
+        }
+        let mut results: Vec<Val<'gc>> = Vec::new();
+        let mut args = vec![0_u64; usize::try_from(plan.args).unwrap_or(0)];
+        for site in &plan.guards {
+            if forced.is_some_and(|pc| pc <= site.pc) {
+                return self.bail_region(site.pc, BailoutReason::Forced, &site.slots, &results);
+            }
+            let (value, integer) = match self.evaluate_guard(&site.guard) {
+                Ok(Ok(guarded)) => guarded,
+                Ok(Err(reason)) => {
+                    return self.bail_region(site.pc, reason, &site.slots, &results);
+                }
+                Err(fail) => return Err(fail),
+            };
+            if let Some(index) = guard_arg(&site.guard) {
+                if let Some(slot) = args.get_mut(usize::try_from(index).unwrap_or(usize::MAX)) {
+                    *slot = integer.cast_unsigned();
+                }
+            }
+            results.push(value);
+        }
+        let value = executor.execute(&args).map_err(host)?;
+        let result = match plan.result {
+            LeafResult::Integer => Val::number(value.cast_signed() as f64),
+            LeafResult::Float => Val::number(f64::from_bits(value)),
+        };
+        let frame = self
+            .frames
+            .last_mut()
+            .ok_or_else(|| host("tier-1 completion without a frame"))?;
+        let register = usize::try_from(plan.return_register).unwrap_or(usize::MAX);
+        let Some(slot) = frame.regs.get_mut(register) else {
+            return Err(host("tier-1 return register is outside the frame"));
+        };
+        *slot = result;
+        frame.pc = usize::try_from(plan.return_pc).unwrap_or(usize::MAX);
+        Ok(RegionEntry::Completed)
+    }
+
+    /// Consumes the frame at region entry, rebuilds it from the safepoint
+    /// register file, and resumes Tier 0 at `pc`.
+    fn bail_region(
+        &mut self,
+        pc: u32,
+        reason: BailoutReason,
+        slots: &[SnapshotSlot],
+        results: &[Val<'gc>],
+    ) -> Result<RegionEntry, Fail<'gc>> {
+        let frame = self
+            .frames
+            .pop()
+            .ok_or_else(|| host("tier-1 bailout without a frame"))?;
+        let image = FrameImage::capture(frame);
+        let rebuilt = self.rebuild_frame(image, pc, slots, results)?;
+        self.frames.push(rebuilt);
+        Ok(RegionEntry::Bailed { pc, reason })
+    }
+
+    /// Rebuilds the interpreter frame from the captured image and the
+    /// safepoint description. The entry registers are the base; each slot
+    /// overwrites one register with a captured value, a guard result, a
+    /// constant, or `undefined`.
+    fn rebuild_frame(
+        &mut self,
+        image: FrameImage<'gc>,
+        pc: u32,
+        slots: &[SnapshotSlot],
+        results: &[Val<'gc>],
+    ) -> Result<Frame<'gc>, Fail<'gc>> {
+        let mut regs = image.regs.clone();
+        for slot in slots {
+            let value = match &slot.value {
+                SnapshotValue::Guard(index) => {
+                    let index = usize::try_from(*index).map_err(|_| host("bad snapshot guard"))?;
+                    *results
+                        .get(index)
+                        .ok_or_else(|| host("snapshot guard result is missing"))?
+                }
+                SnapshotValue::Number(number) => Val::number(*number),
+                SnapshotValue::String(text) => self.new_string(text)?,
+                SnapshotValue::Undefined => Val::undef(),
+            };
+            let index =
+                usize::try_from(slot.register).map_err(|_| host("bad snapshot register"))?;
+            let Some(destination) = regs.get_mut(index) else {
+                return Err(host("snapshot register outside the frame"));
+            };
+            *destination = value;
+        }
+        let pc = usize::try_from(pc).map_err(|_| host("snapshot pc overflows"))?;
+        Ok(image.into_frame(regs, pc))
+    }
+
+    /// Evaluates one guard. `Ok(Err(reason))` is a typed bailout; `Err(fail)`
+    /// is a host failure.
+    fn evaluate_guard(
+        &mut self,
+        guard: &Guard,
+    ) -> Result<Result<(Val<'gc>, i64), BailoutReason>, Fail<'gc>> {
+        match guard {
+            Guard::Int32 { source, .. } => {
+                let Some(value) = self.source_value(*source) else {
+                    return Ok(Err(BailoutReason::SourceUnavailable));
+                };
+                let Some(number) = self.as_number(value) else {
+                    return Ok(Err(not_int32(*source)));
+                };
+                let Some(integer) = exact_i32(number) else {
+                    return Ok(Err(not_int32(*source)));
+                };
+                Ok(Ok((value, i64::from(integer))))
+            }
+            Guard::OwnInt32Property { source, key, .. } => {
+                let Some(object) = self.source_value(*source) else {
+                    return Ok(Err(BailoutReason::SourceUnavailable));
+                };
+                let Some(cell) = object.cell else {
+                    return Ok(Err(BailoutReason::NotAnObject));
+                };
+                if !self.is_object(object)? {
+                    return Ok(Err(BailoutReason::NotAnObject));
+                }
+                let located = {
+                    let view = self.scope.get(cell).map_err(fail_gc)?;
+                    view.props
+                        .iter()
+                        .position(|prop| matches!(&prop.key, Key::Str(text) if text == key))
+                        .and_then(|index| view.props.get(index).map(|prop| (index, prop)))
+                        .map(|(index, prop)| {
+                            (
+                                index,
+                                prop.accessor,
+                                prop.value.imm,
+                                prop.value.edge.raw().raw(),
+                            )
+                        })
+                };
+                let Some((index, accessor, imm, raw)) = located else {
+                    return Ok(Err(BailoutReason::MissingOwnProperty { key: key.clone() }));
+                };
+                if accessor {
+                    return Ok(Err(BailoutReason::AccessorProperty { key: key.clone() }));
+                }
+                let value = if raw == 0 {
+                    Val::bits(imm)
+                } else {
+                    let field = self
+                        .scope
+                        .read_field(cell, move |object| &object.props[index].value.edge)
+                        .map_err(fail_gc)?;
+                    match field {
+                        Some(cell) => Val::from_cell(cell),
+                        None => Val::bits(imm),
+                    }
+                };
+                let Some(number) = self.as_number(value) else {
+                    return Ok(Err(BailoutReason::PropertyNotInt32 { key: key.clone() }));
+                };
+                let Some(integer) = exact_i32(number) else {
+                    return Ok(Err(BailoutReason::PropertyNotInt32 { key: key.clone() }));
+                };
+                Ok(Ok((value, i64::from(integer))))
+            }
+        }
+    }
+
+    /// The live value a guard inspects, or `None` when the frame does not have
+    /// that slot (a script frame has no arguments, for example).
+    fn source_value(&self, source: ValueSource) -> Option<Val<'gc>> {
+        let frame = self.frames.last()?;
+        match source {
+            ValueSource::Register(register) => {
+                frame.regs.get(usize::try_from(register).ok()?).copied()
+            }
+            ValueSource::Argument(index) => frame.args.get(usize::try_from(index).ok()?).copied(),
+        }
+    }
+}
+
+/// Leaf argument fed by a guard, when it produces one.
+const fn guard_arg(guard: &Guard) -> Option<u32> {
+    match guard {
+        Guard::Int32 { arg, .. } | Guard::OwnInt32Property { arg, .. } => Some(*arg),
+    }
+}
+
+/// Typed bailout for an int32 type guard that saw a different type or width.
+const fn not_int32(source: ValueSource) -> BailoutReason {
+    match source {
+        ValueSource::Register(register) => BailoutReason::RegisterNotInt32 { register },
+        ValueSource::Argument(index) => BailoutReason::ArgumentNotInt32 { index },
+    }
+}

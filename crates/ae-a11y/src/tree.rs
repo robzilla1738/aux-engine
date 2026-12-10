@@ -771,7 +771,9 @@ fn is_editing_host(node: &SnapshotNode) -> bool {
 
 fn has_native_focus(node: &SnapshotNode) -> bool {
     if local_eq(node, "a") || local_eq(node, "area") {
-        return attribute(node, "href").is_some_and(|href| !href.is_empty());
+        // WHATWG HTML §4.6.5: `href=""` addresses the document itself, so the
+        // element is still a link and a focusable area.
+        return attribute(node, "href").is_some();
     }
     if local_eq(node, "input") {
         return attribute(node, "type").is_none_or(|kind| !kind.eq_ignore_ascii_case("hidden"));

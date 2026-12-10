@@ -23,7 +23,8 @@ use crate::snapshot::{Forest, SnapshotNode, attribute, flat, local_eq};
 /// `image` (the ARIA 1.3 spelling; HTML-AAM maps `img` to "image or img").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// `button`, or `input` of type `button`, `submit`, `reset`, or `image`.
+    /// `button`, or `input` of type `button`, `submit`, `reset`, or `image`,
+    /// or the `summary` disclosure control of a `details` element.
     Button,
     /// `a` or `area` with `href`, or `role="link"`.
     Link,
@@ -624,7 +625,9 @@ fn explicit_role(node: &SnapshotNode) -> Explicit {
 fn native_role(node: &SnapshotNode) -> Option<Role> {
     let name = node.local_name.to_ascii_lowercase();
     match name.as_str() {
-        "button" => Some(Role::Button),
+        // HTML-AAM row `el-summary`: the summary of a details element is a
+        // disclosure button, so it takes its name from the subtree.
+        "button" | "summary" => Some(Role::Button),
         "a" | "area" => link_role(node),
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             heading_tag_level(&name).map(|level| Role::Heading { level })
@@ -672,11 +675,10 @@ fn native_role(node: &SnapshotNode) -> Option<Role> {
 }
 
 fn link_role(node: &SnapshotNode) -> Option<Role> {
-    if attribute(node, "href").is_some_and(|href| !href.is_empty()) {
-        Some(Role::Link)
-    } else {
-        None
-    }
+    // HTML-AAM rows `el-a`/`el-area`: the element is a link when the `href`
+    // attribute is present. `href=""` is the document's own URL (WHATWG HTML
+    // §4.6.5), not a missing link, so an empty value still maps to `link`.
+    attribute(node, "href").map(|_| Role::Link)
 }
 
 fn input_role(node: &SnapshotNode) -> Option<Role> {
@@ -826,6 +828,16 @@ mod tests {
                 })
                 .collect(),
             text: String::new(),
+        }
+    }
+
+    fn text(id: u32, parent: u32, value: &str) -> SnapshotNode {
+        SnapshotNode {
+            id,
+            parent: Some(parent),
+            local_name: "#text".to_owned(),
+            attributes: Vec::new(),
+            text: value.to_owned(),
         }
     }
 
@@ -1131,6 +1143,42 @@ mod tests {
     // --- name-prohibited roles (WAI-ARIA 1.2 §5.2.8.6) ---
 
     #[test]
+    fn link_and_summary_follow_the_html_aam_element_rows() {
+        // HTML-AAM rows `el-a`/`el-area`: any `href` makes a link, including
+        // the empty URL that addresses the document itself (WHATWG HTML
+        // §4.6.5). WPT `accname/name/comp_label.html` "label valid on link
+        // element" uses `href=""`.
+        let nodes = vec![element(
+            1,
+            None,
+            "a",
+            &[("href", ""), ("aria-label", "label")],
+        )];
+        assert_eq!(role_at(&nodes, 1), Some(Role::Link));
+        let area = vec![element(1, None, "area", &[("href", "")])];
+        assert_eq!(role_at(&area, 1), Some(Role::Link));
+        // A missing `href` stays a non-link anchor.
+        let anchor = vec![element(1, None, "a", &[("aria-label", "label")])];
+        assert_eq!(role_at(&anchor, 1), None);
+        // HTML-AAM row `el-summary`: the details disclosure control is a
+        // button, so it takes its name from the subtree.
+        let nodes = vec![
+            element(1, None, "details", &[]),
+            element(2, Some(1), "summary", &[("title", "title")]),
+            text(3, 2, "contents"),
+        ];
+        assert_eq!(role_at(&nodes, 2), Some(Role::Button));
+        let tree = tree_of(nodes);
+        let summary = tree
+            .first()
+            .and_then(|details| details.children.iter().find(|node| node.id == 2));
+        assert_eq!(
+            summary.map(|node| (node.role, node.name.as_str())),
+            Some((Role::Button, "contents"))
+        );
+    }
+
+    #[test]
     fn native_name_prohibited_elements_reject_the_name() {
         let cases = [
             ("code", Role::Code),
@@ -1177,12 +1225,23 @@ mod tests {
             ("superscript", Role::Superscript),
         ];
         for (token, role) in cases {
-            let tree = tree_of(vec![element(
-                1,
-                None,
-                "div",
-                &[("role", token), ("aria-label", "ignored")],
-            )]);
+            // AccName §4.3.2 step 1: prohibition precedes every name source,
+            // so `aria-labelledby` and `title` are rejected as well.
+            let tree = tree_of(vec![
+                element(
+                    1,
+                    None,
+                    "div",
+                    &[
+                        ("role", token),
+                        ("aria-label", "ignored"),
+                        ("aria-labelledby", "ref"),
+                        ("title", "ignored"),
+                    ],
+                ),
+                element(2, None, "span", &[("id", "ref")]),
+                text(3, 2, "referenced"),
+            ]);
             assert_eq!(
                 role_and_name(&tree),
                 Some((role, String::new())),

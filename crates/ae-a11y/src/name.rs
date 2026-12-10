@@ -17,7 +17,10 @@
 //!    value, not its `aria-label` (step 2.4.1 exception). Textboxes return
 //!    their value (step 2.3.1); comboboxes and listboxes return the text
 //!    alternative of the chosen option, which is itself a full §4.3.2
-//!    computation (step 2.3.2); ranges return `aria-valuetext`,
+//!    computation (step 2.3.2). A native drop-down `select` defaults its
+//!    selection to the first option when none has `selected` (WHATWG HTML
+//!    §4.10.7); an ARIA combobox or list box has no such default, so an
+//!    unselected one contributes nothing; ranges return `aria-valuetext`,
 //!    `aria-valuenow`, then the host-language value, including the
 //!    WHATWG HTML §4.10.5.7 default of a `range` input that has no `value`
 //!    attribute (step 2.3.3). A checkbox or radio is not a value control: as
@@ -825,33 +828,34 @@ fn control_value(forest: &Forest<'_>, id: u32, role: Role, expanding: &mut Vec<u
             if local_eq(node, "input") {
                 return attribute(node, "value").map_or_else(String::new, flat);
             }
-            if let Some(chosen) = chosen_option_text(forest, id, true, expanding) {
-                return chosen;
+            let options = option_descendants(forest, id);
+            if options.is_empty() {
+                // A `select` renders its options, so its own subtree text is
+                // never the value. An ARIA combobox on a non-input host
+                // without options exposes its text as the value (WPT
+                // `comp_embedded_control` span/div combobox cases).
+                if local_eq(node, "select") {
+                    return String::new();
+                }
+                return flat(&raw_text(forest, id));
             }
-            if local_eq(node, "select") {
-                // A `select` renders the chosen option, so its own option
-                // text is never the combobox value a second time.
-                return String::new();
-            }
-            // An ARIA combobox on a non-input host without options: the
-            // value is its text (WPT `comp_embedded_control` span combobox).
-            flat(&raw_text(forest, id))
+            // A native drop-down `select` selects its first option when none
+            // is marked `selected` (WHATWG HTML §4.10.7). An ARIA combobox has
+            // no such default: only an option with `aria-selected="true"` is
+            // chosen, so no selection contributes nothing.
+            let single = local_eq(node, "select");
+            chosen_option_text(forest, &options, single, expanding).unwrap_or_default()
         }
-        Role::Listbox => chosen_option_text(forest, id, false, expanding).unwrap_or_default(),
+        Role::Listbox => {
+            let options = option_descendants(forest, id);
+            chosen_option_text(forest, &options, false, expanding).unwrap_or_default()
+        }
         _ => String::new(),
     }
 }
 
-/// Text alternative of the chosen option descendants of a combobox or
-/// listbox, joined with spaces (§4.3.2 step 2.3.2). For single-select controls
-/// the first option is the default when none is selected (WHATWG HTML
-/// §4.10.7); a list box with no selected option has no chosen option.
-fn chosen_option_text(
-    forest: &Forest<'_>,
-    id: u32,
-    single: bool,
-    expanding: &mut Vec<u32>,
-) -> Option<String> {
+/// Option descendants of a combobox or listbox in tree order.
+fn option_descendants(forest: &Forest<'_>, id: u32) -> Vec<u32> {
     let mut options = Vec::new();
     let mut pending: Vec<u32> = forest.child_ids(id).iter().rev().copied().collect();
     while let Some(current) = pending.pop() {
@@ -866,9 +870,19 @@ fn chosen_option_text(
             pending.push(*child);
         }
     }
-    if options.is_empty() {
-        return None;
-    }
+    options
+}
+
+/// Text alternative of the chosen option descendants of a combobox or
+/// listbox, joined with spaces (§4.3.2 step 2.3.2). For single-select controls
+/// the first option is the default when none is selected (WHATWG HTML
+/// §4.10.7); a list box with no selected option has no chosen option.
+fn chosen_option_text(
+    forest: &Forest<'_>,
+    options: &[u32],
+    single: bool,
+    expanding: &mut Vec<u32>,
+) -> Option<String> {
     let selected: Vec<u32> = options
         .iter()
         .copied()
@@ -1369,6 +1383,59 @@ mod tests {
             text(9, 1, " times"),
         ];
         assert_eq!(name(&nodes, 2), "Flash the screen 3 times");
+    }
+
+    #[test]
+    fn aria_combobox_has_no_default_option() {
+        // Unlike a native drop-down `select` (WHATWG HTML §4.10.7), an ARIA
+        // combobox has no first-option default: only `aria-selected="true"`
+        // marks the chosen option (AccName §4.3.2 step 2.3.2).
+        let (nodes, expected) = (
+            vec![
+                element(1, None, "label", &[]),
+                element(2, Some(1), "input", &[("type", "checkbox")]),
+                text(3, 1, "Flash the screen "),
+                element(
+                    4,
+                    Some(1),
+                    "div",
+                    &[("role", "combobox"), ("aria-label", "number of times")],
+                ),
+                element(5, Some(4), "div", &[("role", "option")]),
+                text(6, 5, "1"),
+                element(7, Some(4), "div", &[("role", "option")]),
+                text(8, 7, "3"),
+                text(9, 1, " times"),
+            ],
+            "Flash the screen times",
+        );
+        assert_eq!(name(&nodes, 2), expected);
+        let mut selected = nodes;
+        selected[6] = element(
+            7,
+            Some(4),
+            "div",
+            &[("role", "option"), ("aria-selected", "true")],
+        );
+        assert_eq!(name(&selected, 2), "Flash the screen 3 times");
+    }
+
+    #[test]
+    fn native_select_still_defaults_to_the_first_option() {
+        // A drop-down `select` selects its first option when none is marked
+        // `selected` (WHATWG HTML §4.10.7).
+        let nodes = vec![
+            element(1, None, "label", &[]),
+            element(2, Some(1), "input", &[("type", "checkbox")]),
+            text(3, 1, "Flash the screen "),
+            element(4, Some(1), "select", &[]),
+            element(5, Some(4), "option", &[]),
+            text(6, 5, "1"),
+            element(7, Some(4), "option", &[]),
+            text(8, 7, "3"),
+            text(9, 1, " times"),
+        ];
+        assert_eq!(name(&nodes, 2), "Flash the screen 1 times");
     }
 
     #[test]

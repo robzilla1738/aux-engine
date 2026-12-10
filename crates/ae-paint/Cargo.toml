@@ -11,4 +11,10 @@ workspace = true
 
 [dependencies]
 ae-base.workspace = true
+ae-layout.workspace = true
 ae-raster.workspace = true
+ae-style.workspace = true
+
+[dev-dependencies]
+ae-css.workspace = true
+ae-text.workspace = true

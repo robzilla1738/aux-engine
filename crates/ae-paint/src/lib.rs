@@ -11,11 +11,15 @@
 
 use std::fmt;
 
+pub mod builder;
 pub mod cache;
 pub mod display;
 pub mod lower;
 pub mod properties;
 
+pub use builder::{
+    BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
+};
 pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestResult, PaintPropertyTrees, hit_test,

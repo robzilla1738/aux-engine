@@ -5,6 +5,16 @@ version = 4
 [[package]]
 name = "ae-a11y"
 version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-dom",
+ "ae-layout",
+ "ae-paint",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-text",
+]
 
 [[package]]
 name = "ae-agent"

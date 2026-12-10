@@ -270,11 +270,32 @@ pub(crate) fn is_text(node: &SnapshotNode) -> bool {
     local_eq(node, "#text")
 }
 
+/// Whether the element's character data is source, stylesheet, or metadata
+/// text that the rendering rules never paint.
+///
+/// A snapshot carries no computed style, so display-driven exclusion
+/// (`display: none`, `visibility: hidden`) is out of this crate's reach; this
+/// covers only the subtrees no author stylesheet can turn into page content.
+/// `noscript` is absent because this engine's parser runs with scripting
+/// disabled, so its children are ordinary rendered content.
+const UNRENDERED: &[&str] = &["head", "script", "style", "template", "title"];
+
+pub(crate) fn is_unrendered(node: &SnapshotNode) -> bool {
+    UNRENDERED.iter().any(|name| local_eq(node, name))
+}
+
+/// Whether the node contributes nothing to the accessibility tree.
+///
+/// Covers the `hidden` attribute, `aria-hidden="true"`, and the never-rendered
+/// metadata subtrees of [`is_unrendered`]: source text in `<style>`/`<script>`
+/// and a document's `<title>` are not page text, so they must not reach the
+/// text of an exposed ancestor or a name-from-content computation.
 pub(crate) fn is_hidden(node: &SnapshotNode) -> bool {
     node.attributes
         .iter()
         .any(|attribute| attribute.name.eq_ignore_ascii_case("hidden"))
         || attribute(node, "aria-hidden").is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        || is_unrendered(node)
 }
 
 pub(crate) fn is_html_labelable(node: &SnapshotNode) -> bool {

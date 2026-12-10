@@ -32,6 +32,16 @@ pub enum Role {
         /// 1 for `h1`, through 6 for `h6`. `role="heading"` defaults to 2.
         level: u8,
     },
+    /// The `html` document element, or `role="document"` (HTML-AAM
+    /// §3.5.43 `el-html`).
+    ///
+    /// The document object is the exposed ancestor WAI-ARIA 1.2 §7.3 needs
+    /// for the text of generic content: a document whose content is only
+    /// `p`/`div`/`span` text has no other object to carry it, and without
+    /// this node the page text would be dropped instead of flattened. The
+    /// role takes a name from author sources only, so a parsed document never
+    /// invents one from its contents.
+    Document,
     /// `textarea`, or a text-like `input` other than `search`.
     Textbox,
     /// `input type="search"` without a suggestions source, or
@@ -153,6 +163,7 @@ impl Role {
             Role::Button => "button",
             Role::Link => "link",
             Role::Heading { .. } => "heading",
+            Role::Document => "document",
             Role::Textbox => "textbox",
             Role::Searchbox => "searchbox",
             Role::Image => "image",
@@ -564,6 +575,7 @@ fn explicit_role(node: &SnapshotNode) -> Explicit {
             "heading" => Role::Heading {
                 level: aria_level(node, 2),
             },
+            "document" => Role::Document,
             "textbox" => Role::Textbox,
             "searchbox" => Role::Searchbox,
             "img" | "image" => Role::Image,
@@ -658,6 +670,8 @@ fn native_role(node: &SnapshotNode) -> Option<Role> {
         "form" => Some(Role::Form),
         "search" => Some(Role::Search),
         "article" => Some(Role::Article),
+        // HTML-AAM `el-html`: the document element is the document object.
+        "html" => Some(Role::Document),
         // HTML-AAM document-structure roles whose naming is prohibited at the
         // root (WAI-ARIA 1.2 §5.2.8.6).
         "code" => Some(Role::Code),
@@ -850,6 +864,25 @@ mod tests {
 
     fn role_and_name(tree: &[crate::AccessibleNode]) -> Option<(Role, String)> {
         tree.first().map(|node| (node.role, node.name.clone()))
+    }
+
+    // --- HTML-AAM el-html and document-structure roles ---
+
+    #[test]
+    fn document_element_maps_to_the_document_role() {
+        assert_eq!(
+            mapped_role(&element(1, None, "html", &[])),
+            Some(Role::Document)
+        );
+        // The explicit token wins, on any element and over the native row.
+        assert_eq!(
+            mapped_role(&element(1, None, "div", &[("role", "document")])),
+            Some(Role::Document)
+        );
+        assert_eq!(
+            mapped_role(&element(1, None, "html", &[("role", "generic")])),
+            Some(Role::Generic)
+        );
     }
 
     // --- input type states (HTML-AAM §3.5.58-§3.5.80) ---

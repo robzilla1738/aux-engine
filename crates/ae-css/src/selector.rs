@@ -840,6 +840,7 @@ pub fn parse_relative_selector(
     values: &[ComponentValue],
     options: SelectorParseOptions,
 ) -> Result<RelativeSelector, SelectorParseError> {
+    reject_unmatched_closer(values)?;
     let trimmed = trim_whitespace_slice(values);
     if trimmed.is_empty() {
         return Err(SelectorParseError::new(SelectorParseErrorKind::Empty, 0));
@@ -876,6 +877,7 @@ pub fn parse_complex_selector(
     values: &[ComponentValue],
     options: SelectorParseOptions,
 ) -> Result<ComplexSelector, SelectorParseError> {
+    reject_unmatched_closer(values)?;
     let trimmed = trim_whitespace_slice(values);
     if trimmed.is_empty() {
         return Err(SelectorParseError::new(SelectorParseErrorKind::Empty, 0));
@@ -1271,9 +1273,15 @@ fn parse_attribute_selector(
     while pos < values.len() {
         match values.get(pos) {
             Some(ComponentValue::PreservedToken(Token::Ident(ident))) => {
+                // `prefix|name` is a namespace-qualified attribute name, but `name|=value`
+                // is the dash-match operator: the `|` only introduces a namespace when an
+                // identifier follows it (Selectors 4 §6.1 and §6.4).
                 if matches!(
                     values.get(pos + 1),
                     Some(ComponentValue::PreservedToken(Token::Delim('|')))
+                ) && matches!(
+                    values.get(pos + 2),
+                    Some(ComponentValue::PreservedToken(Token::Ident(_)))
                 ) {
                     namespace = Some(NamespaceConstraint::Prefix(ident.clone()));
                     pos += 2;
@@ -1487,6 +1495,34 @@ fn parse_attribute_selector(
     })
 }
 
+/// Rejects a component-value list that contains an unmatched closing delimiter.
+///
+/// Spec: W3C CSS Syntax Level 3 §8.2 — `<any-value>`, and every selector grammar that
+/// embeds it, excludes unmatched `)`, `]`, and `}`. The tokenizer closes an unterminated
+/// block at EOF (a recoverable parse error), but a closer that does not match its opener is
+/// preserved as a plain token and makes the surrounding selector invalid, including inside a
+/// forgiving list: `:is(# foo[bar)` is invalid, not `:is()`.
+fn reject_unmatched_closer(values: &[ComponentValue]) -> Result<(), SelectorParseError> {
+    fn contains_closer(values: &[ComponentValue]) -> bool {
+        values.iter().any(|value| match value {
+            ComponentValue::PreservedToken(
+                Token::CloseParen | Token::CloseSquare | Token::CloseCurly,
+            ) => true,
+            ComponentValue::SimpleBlock { value, .. } | ComponentValue::Function { value, .. } => {
+                contains_closer(value)
+            }
+            ComponentValue::PreservedToken(_) => false,
+        })
+    }
+    if contains_closer(values) {
+        return Err(SelectorParseError::new(
+            SelectorParseErrorKind::UnexpectedToken,
+            0,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_pseudo_class(
     name: &str,
     args: Option<&[ComponentValue]>,
@@ -1633,11 +1669,10 @@ fn parse_pseudo_class(
                 has_depth: options.has_depth,
             };
             let list = parse_selector_list(args, nested)?;
-            if list
-                .selectors
-                .iter()
-                .any(|selector| selector.compounds.len() != 1)
-            {
+            // CSS Shadow Parts §3.2.3: the argument is a `<compound-selector>`. The
+            // compound restriction propagates into logical combination pseudo-classes,
+            // so `:host(:not(.a .b))` is invalid even though the outer unit is one compound.
+            if !selector_list_is_single_compound(&list) {
                 return err(SelectorParseErrorKind::InvalidSelectorList);
             }
             Ok(PseudoClass::HostSelector(list))
@@ -1645,6 +1680,9 @@ fn parse_pseudo_class(
         "host-context" => {
             let nested = options.selector_argument();
             let list = parse_selector_list(args, nested)?;
+            if !selector_list_is_single_compound(&list) {
+                return err(SelectorParseErrorKind::InvalidSelectorList);
+            }
             Ok(PseudoClass::HostContext(list))
         }
         "state" => {
@@ -1774,12 +1812,7 @@ fn parse_pseudo_element(
         }
         "slotted" => {
             let list = parse_selector_list(args, SelectorParseOptions::default())?;
-            if list.selectors.len() != 1
-                || list
-                    .selectors
-                    .first()
-                    .is_some_and(|selector| selector.compounds.len() != 1)
-            {
+            if !selector_list_is_single_compound(&list) {
                 return err();
             }
             let Some(selector) = list.selectors.into_iter().next() else {
@@ -1830,8 +1863,8 @@ fn parse_view_transition_name(
 }
 
 fn validate_pseudo_element_placement(selector: &ComplexSelector) -> Result<(), SelectorParseError> {
-    // Selectors 4 §3.8/§7: at most one pseudo-element per complex selector; it may only
-    // appear in the subject (final) compound, and no other pseudo-element may follow it.
+    // Selectors 4 §3.6.5: a pseudo-element only generates boxes inside the subject of the
+    // selector, so no other compound may carry one.
     for compound in selector
         .compounds
         .iter()
@@ -1845,19 +1878,170 @@ fn validate_pseudo_element_placement(selector: &ComplexSelector) -> Result<(), S
         }
     }
     if let Some(subject) = selector.compounds.last() {
-        let count = subject
-            .simples
-            .iter()
-            .filter(|simple| matches!(simple, SimpleSelector::PseudoElement(_)))
-            .count();
-        if count > 1 {
-            return Err(SelectorParseError::new(
-                SelectorParseErrorKind::InvalidPseudoElementPlacement,
-                0,
-            ));
+        validate_pseudo_element_chain(&subject.simples)?;
+    }
+    Ok(())
+}
+
+/// Pseudo-classes that may follow any pseudo-element (Selectors 4 §3.6.3): the logical
+/// combination pseudo-classes and the user action pseudo-classes.
+fn pseudo_class_follows_any_pseudo_element(pseudo: &PseudoClass) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::Is(_)
+            | PseudoClass::Where(_)
+            | PseudoClass::Not(_)
+            | PseudoClass::Hover
+            | PseudoClass::Active
+            | PseudoClass::Focus
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin
+    )
+}
+
+/// Pseudo-classes that may follow `::part()`. CSS Shadow Parts allows any pseudo-class
+/// there; `:has()` is excluded because a pseudo-element has no subtree to anchor it, and
+/// the host pseudo-classes only make sense against a shadow host.
+fn pseudo_class_follows_part(pseudo: &PseudoClass) -> bool {
+    !matches!(
+        pseudo,
+        PseudoClass::Has(_)
+            | PseudoClass::Host
+            | PseudoClass::HostSelector(_)
+            | PseudoClass::HostContext(_)
+    )
+}
+
+/// Pseudo-elements that may be the sub-pseudo-element of `::part()` (CSS Shadow Parts §5.4:
+/// the part pseudo-element may be followed by a pseudo-element that can apply to an element).
+fn sub_pseudo_element_of_part(pseudo: &PseudoElement) -> bool {
+    matches!(
+        pseudo,
+        PseudoElement::Before
+            | PseudoElement::After
+            | PseudoElement::Marker
+            | PseudoElement::Placeholder
+            | PseudoElement::FirstLine
+            | PseudoElement::FirstLetter
+            | PseudoElement::Selection
+            | PseudoElement::Backdrop
+            | PseudoElement::FileSelectorButton
+            | PseudoElement::TargetText
+            | PseudoElement::SpellingError
+            | PseudoElement::GrammarError
+            | PseudoElement::Cue
+            | PseudoElement::CueRegion
+            | PseudoElement::DetailsContent
+            | PseudoElement::Highlight(_)
+    )
+}
+
+/// Pseudo-classes that may follow a view-transition pseudo-element, which is tree-abiding
+/// and therefore supports the child-indexed structural states.
+///
+/// Spec: CSS View Transitions Level 1 §5 (the pseudo-element tree) and Selectors 4 §3.6.5.
+fn pseudo_class_follows_view_transition(pseudo: &PseudoClass) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::NthChild(_)
+            | PseudoClass::NthLastChild(_)
+            | PseudoClass::Empty
+    ) || pseudo_class_follows_any_pseudo_element(pseudo)
+}
+
+/// Validates the simple-selector chain of one compound against the pseudo-element rules.
+///
+/// Spec: Selectors 4 §3.6.1 (a pseudo-element is followed only by the pseudo-classes its
+/// definition allows), §3.6.4 (`::before::marker` is the one sub-pseudo-element relationship),
+/// §3.6.5 (no other selectors after a pseudo-element), and CSS Shadow Parts §5.4.
+fn validate_pseudo_element_chain(simples: &[SimpleSelector]) -> Result<(), SelectorParseError> {
+    let mut last_pseudo_element: Option<&PseudoElement> = None;
+    for simple in simples {
+        match simple {
+            SimpleSelector::PseudoElement(pseudo) => {
+                let allowed = match last_pseudo_element {
+                    None => true,
+                    // CSS Shadow Parts §5.4 — `::part(name)::before` and friends.
+                    Some(PseudoElement::Part(_)) => sub_pseudo_element_of_part(pseudo),
+                    // Selectors 4 §3.6.4 — the marker sub-pseudo-element of `::before`
+                    // and `::after` when they are list items.
+                    Some(PseudoElement::Before | PseudoElement::After) => {
+                        matches!(pseudo, PseudoElement::Marker)
+                    }
+                    Some(_) => false,
+                };
+                if !allowed {
+                    return Err(SelectorParseError::new(
+                        SelectorParseErrorKind::InvalidPseudoElementPlacement,
+                        0,
+                    ));
+                }
+                last_pseudo_element = Some(pseudo);
+            }
+            SimpleSelector::PseudoClass(pseudo) => {
+                let allowed = match last_pseudo_element {
+                    None => true,
+                    Some(PseudoElement::Part(_)) => pseudo_class_follows_part(pseudo),
+                    // CSS Scoping §3.2.4: `::slotted()` is terminal — nothing may follow it.
+                    Some(PseudoElement::Slotted(_)) => false,
+                    Some(
+                        PseudoElement::ViewTransitionGroup(_)
+                        | PseudoElement::ViewTransitionImagePair(_)
+                        | PseudoElement::ViewTransitionOld(_)
+                        | PseudoElement::ViewTransitionNew(_),
+                    ) => pseudo_class_follows_view_transition(pseudo),
+                    Some(_) => pseudo_class_follows_any_pseudo_element(pseudo),
+                };
+                if !allowed {
+                    return Err(SelectorParseError::new(
+                        SelectorParseErrorKind::InvalidPseudoElementPlacement,
+                        0,
+                    ));
+                }
+            }
+            _ => {
+                // Type, universal, id, class, attribute, and `&` selectors precede the
+                // pseudo-element; the grammar allows only pseudo-classes after it.
+                if last_pseudo_element.is_some() {
+                    return Err(SelectorParseError::new(
+                        SelectorParseErrorKind::InvalidPseudoElementPlacement,
+                        0,
+                    ));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Whether a selector list is one compound selector at every logical-combination level.
+///
+/// Spec: Selectors 4 §3.1 and the `<compound-selector>` grammar — used by `:host()`,
+/// `:host-context()`, and `::slotted()`, whose arguments are compound selectors and whose
+/// logical combination pseudo-classes pass that restriction to their own arguments.
+fn selector_list_is_compound_deep(list: &SelectorList) -> bool {
+    list.selectors.iter().all(selector_is_compound_deep)
+}
+
+fn selector_is_compound_deep(selector: &ComplexSelector) -> bool {
+    selector.compounds.len() == 1
+        && selector.compounds.iter().all(|compound| {
+            compound.simples.iter().all(|simple| match simple {
+                SimpleSelector::PseudoClass(
+                    PseudoClass::Is(inner) | PseudoClass::Where(inner) | PseudoClass::Not(inner),
+                ) => selector_list_is_compound_deep(inner),
+                _ => true,
+            })
+        })
+}
+
+/// Whether the argument is exactly one compound selector, the grammar of `:host()`,
+/// `:host-context()`, and `::slotted()`.
+fn selector_list_is_single_compound(list: &SelectorList) -> bool {
+    list.selectors.len() == 1 && selector_list_is_compound_deep(list)
 }
 
 fn simple_specificity(simple: &SimpleSelector) -> Specificity {
@@ -2285,6 +2469,74 @@ mod tests {
             }
         ));
         Ok(())
+    }
+
+    #[test]
+    fn dash_match_operator_is_not_a_namespace_prefix() -> Result<(), SelectorParseError> {
+        // `[att|=val]` is the dash-match operator (Selectors 4 §6.1); only `prefix|name`
+        // with an identifier after the `|` is a namespace-qualified attribute name.
+        let list = parse("[att|=val], a[hreflang|='en'], [*|b], [|c]")?;
+        assert_eq!(list.selectors.len(), 4);
+        let Some(SimpleSelector::Attribute(first)) = list.selectors[0]
+            .compounds
+            .first()
+            .and_then(|compound| compound.simples.first())
+        else {
+            return Err(SelectorParseError::new(
+                SelectorParseErrorKind::InvalidAttributeSelector,
+                0,
+            ));
+        };
+        assert_eq!(first.operator, AttributeOperator::DashMatch);
+        assert_eq!(first.namespace, None);
+        assert_eq!(first.name, "att");
+        Ok(())
+    }
+
+    #[test]
+    fn host_and_slotted_arguments_are_single_compounds() {
+        // CSS Shadow Parts §3.2.3: `:host( <compound-selector> )`; the restriction passes
+        // into logical combination pseudo-classes, so a complex `:not()` argument is invalid.
+        assert!(parse(":host(.a)").is_ok());
+        assert!(parse(":host(:not(.a))").is_ok());
+        assert!(parse(":host(:not(.a, .b))").is_ok());
+        assert!(parse(":host(.a .b)").is_err());
+        assert!(parse(":host(.a, .b)").is_err());
+        assert!(parse(":host(:not(.a .b))").is_err());
+        assert!(parse(":host-context(.a .b)").is_err());
+        assert!(parse("::slotted(.a)").is_ok());
+        assert!(parse("::slotted(.a .b)").is_err());
+    }
+
+    #[test]
+    fn pseudo_element_chaining_follows_pseudo_classing_rules() {
+        // Selectors 4 §3.6.3-§3.6.5, CSS Shadow Parts §5.4, CSS Scoping §3.2.4.
+        assert!(parse("::part(foo):focus").is_ok());
+        assert!(parse("::part(foo):hover").is_ok());
+        assert!(parse("::part(foo)::before").is_ok());
+        assert!(parse("::part(inner):state(bar)::after").is_ok());
+        assert!(parse("::before:hover").is_ok());
+        assert!(parse("::before::marker").is_ok());
+        // `:has()` cannot hang off a pseudo-element, and `::slotted()` is terminal.
+        assert!(parse("::part(foo):has(li)").is_err());
+        assert!(parse("::slotted(foo):hover").is_err());
+        assert!(parse("::slotted(foo)::before").is_err());
+        // Pseudo-classes that do not apply to pseudo-elements.
+        assert!(parse("my-input::after:state(foo)").is_err());
+        assert!(parse("::part(inner):state(bar)::before:state(foo)").is_err());
+        // A pseudo-element still may not appear outside the subject compound.
+        assert!(parse("::before div").is_err());
+        // A class after a pseudo-element is not part of the compound grammar.
+        assert!(parse("::before.foo").is_err());
+    }
+
+    #[test]
+    fn unmatched_closer_invalidates_even_a_forgiving_list() {
+        // CSS Syntax 3 §8.2: `<any-value>` excludes unmatched closers, so the argument is
+        // not a valid forgiving selector list.
+        assert!(parse(":is(# foo[bar)").is_err());
+        assert!(parse("div)").is_err());
+        assert!(parse(":is([) , .a)").is_err());
     }
 
     #[test]

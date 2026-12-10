@@ -82,7 +82,7 @@ pub use counter_style::{
 pub use font_face::{
     FontAxisRange, FontFaceDescriptors, FontFaceDiagnostic, FontFaceDisplay, FontFaceSource,
     FontFaceStretch, FontFaceStyle, FontFaceWeight, FontObliqueRange, UnicodeRange,
-    parse_font_face_descriptors, parse_unicode_range,
+    parse_font_face_descriptors, parse_unicode_range, parse_unicode_range_values,
 };
 
 pub use media::{

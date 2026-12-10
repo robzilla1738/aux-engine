@@ -71,9 +71,12 @@ impl fmt::Display for DashedIdent {
     }
 }
 
-/// A name code point per CSS Syntax Level 3 §4.3.3, used to validate identifiers.
+/// A name code point per CSS Syntax Level 3 §4.2 (ident code point), used to validate identifiers.
 fn is_name_code_point(c: char) -> bool {
-    c == '-' || c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii()
+    c == '-'
+        || c == '_'
+        || c.is_ascii_alphanumeric()
+        || crate::tokenizer::is_non_ascii_ident_code_point(c)
 }
 
 /// The scroll axis of a scroll progress or view progress timeline (`<axis>`).

@@ -29,25 +29,42 @@
 //! fragmentation resumption are not reordered or approximated here; those
 //! phases extend this traversal instead of bypassing it.
 //!
+//! # Paint property trees
+//!
+//! Every box also contributes the `PaintNG` property-tree nodes its computed style asks for,
+//! and each emitted item carries the ids of the nodes it paints inside:
+//!
+//! * `transform`/`transform-origin` → one transform node (`effects` module).
+//! * `opacity`/`filter` → one effect group node.
+//! * a non-`visible` `overflow` axis → one clip node, parented to the ancestor clip.
+//!
+//! Identity input is elided: an untransformed, opaque, unclipped box references its parent's
+//! nodes unchanged, and the root fragment references the tree roots. Property-tree ids are
+//! emitted in fragment pre-order, so a parent's node index always precedes its children's.
+//! Unsupported values are counted in [`effects::PropertyDiagnostics`] and the affected paint is
+//! dropped; nothing is painted with a substituted property value.
+//!
 //! # Implemented phases and extension points
 //!
 //! The current phase records one solid [`DisplayItemKind::SolidRect`] per box
 //! fragment whose computed `background-color` is a resolved, non-transparent
 //! color. The rect is the fragment's border box, matching a `background-clip:
 //! border-box` default; any other computed `background-clip` is reported as
-//! unresolved rather than painted with the wrong area. Border, border-radius,
-//! and outline geometry, glyph runs for text fragments, background images and
-//! gradients, and effect/opacity attribution are not implemented in this phase.
-//! They extend [`DisplayItemKind`] and the per-fragment emission step in
-//! [`DisplayListBuilder::build`]; none of them is stubbed with an approximate
-//! item. A box whose `background-color` cannot be resolved or painted exactly is
-//! counted in [`BuildDiagnostics`] rather than silently coerced. The root
-//! element's background is recorded as its border box only; canvas propagation
+//! unresolved rather than painted with the wrong area. Border and outline geometry, glyph runs
+//! for text fragments, and background images and gradients are not implemented in this phase.
+//! A box whose `background-color` or `border-radius` cannot be resolved or painted exactly is
+//! counted rather than silently coerced, and glyph runs and image backgrounds extend
+//! [`DisplayItemKind`] and the per-fragment emission step in [`DisplayListBuilder::build`].
+//! The root element's background is recorded as its border box only; canvas propagation
 //! (CSS 2.2 §14.2) is not implemented in this phase.
+//!
+//! Stacking contexts and `z-index` ordering are **not** implemented: items stay in fragment
+//! pre-order regardless of `z-index`, `position`, or `float`. That is a documented gap of this
+//! phase, not a silent approximation of Appendix E's full paint phases.
 //!
 //! Spec: CSS 2.2 §14.2 (background painting area) and Appendix E (painting
 //! order), CSS Backgrounds 3 §3.1 (`background-color`), CSS 2.2 §11.2
-//! (`visibility`).
+//! (`visibility`), Aux Engine SPEC §13 (`PaintNG` property trees).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,8 +75,9 @@ use ae_raster::{Color, Rect};
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
-use crate::display::{DisplayItem, DisplayItemKind, DisplayList};
-use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
+use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
+
+pub mod effects;
 
 /// Computed styles keyed by fragment identity.
 ///
@@ -102,14 +120,16 @@ pub struct BuildDiagnostics {
 
 /// Stateful display-list builder over one fragment tree.
 ///
-/// [`build_display_list`] is the frozen entry point. This type exists so tests
-/// and later paint phases can inspect [`BuildDiagnostics`] and extend the
-/// per-fragment emission step without changing the entry point.
+/// [`build_display_list`] is the frozen entry point. This type exists so tests and later paint
+/// phases can inspect [`BuildDiagnostics`], read the property trees the emitted items reference,
+/// and extend the per-fragment emission step without changing the entry point.
 #[derive(Debug)]
 pub struct DisplayListBuilder<'a> {
     fragments: &'a FragmentTree,
     styles: &'a StyleMap,
     diagnostics: BuildDiagnostics,
+    properties: PaintPropertyTrees,
+    property_diagnostics: effects::PropertyDiagnostics,
 }
 
 impl<'a> DisplayListBuilder<'a> {
@@ -120,32 +140,58 @@ impl<'a> DisplayListBuilder<'a> {
             fragments,
             styles,
             diagnostics: BuildDiagnostics::default(),
+            properties: PaintPropertyTrees::new(),
+            property_diagnostics: effects::PropertyDiagnostics::default(),
         }
     }
 
     /// Records the display list in paint order.
     ///
-    /// Calling this again restarts from the beginning of the tree and resets the
-    /// diagnostics counters.
+    /// Calling this again restarts from the beginning of the tree and rebuilds both the
+    /// diagnostics counters and the property trees from scratch.
     #[must_use]
     pub fn build(&mut self) -> DisplayList {
-        self.diagnostics = BuildDiagnostics::default();
-        let mut items = Vec::new();
-        let mut index = 0_u32;
-        walk(
+        let mut recorder = Recorder {
+            styles: self.styles,
+            properties: PaintPropertyTrees::new(),
+            diagnostics: BuildDiagnostics::default(),
+            property_diagnostics: effects::PropertyDiagnostics::default(),
+            items: Vec::new(),
+            index: 0,
+        };
+        recorder.walk(
             &self.fragments.root,
-            &mut index,
-            self.styles,
-            &mut self.diagnostics,
-            &mut items,
+            effects::PropertyContext::root(),
+            false,
         );
-        DisplayList { items }
+        self.properties = recorder.properties;
+        self.diagnostics = recorder.diagnostics;
+        self.property_diagnostics = recorder.property_diagnostics;
+        DisplayList {
+            items: recorder.items,
+        }
     }
 
     /// Returns the counters from the most recent [`Self::build`].
     #[must_use]
     pub fn diagnostics(&self) -> &BuildDiagnostics {
         &self.diagnostics
+    }
+
+    /// Returns the property trees the most recent [`Self::build`] items reference.
+    ///
+    /// Items carry plain node indices, so they are only meaningful together with the trees
+    /// that produced them. [`build_display_list`] drops these trees because its signature
+    /// predates property trees; use this builder when the list is lowered or hit-tested.
+    #[must_use]
+    pub fn properties(&self) -> &PaintPropertyTrees {
+        &self.properties
+    }
+
+    /// Returns the property-tree counters from the most recent [`Self::build`].
+    #[must_use]
+    pub fn property_diagnostics(&self) -> &effects::PropertyDiagnostics {
+        &self.property_diagnostics
     }
 }
 
@@ -154,43 +200,140 @@ impl<'a> DisplayListBuilder<'a> {
 /// This signature is the frozen paint entry point. Style input stays a decoupled
 /// side table (see [`StyleMap`]); layout and paint never reach into `ae-dom` or a
 /// render tree.
+///
+/// The returned items reference property-tree nodes, but this signature can only return the
+/// item list. A caller that lowers or hit-tests the result must build through
+/// [`DisplayListBuilder`] and pass [`DisplayListBuilder::properties`] alongside the list; node
+/// ids from one build are not interchangeable with another build's trees.
 #[must_use]
 pub fn build_display_list(fragments: &FragmentTree, styles: &StyleMap) -> DisplayList {
     let mut builder = DisplayListBuilder::new(fragments, styles);
     builder.build()
 }
 
-fn walk(
-    fragment: &Fragment,
-    index: &mut u32,
-    styles: &StyleMap,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) {
-    let slot = fragment_slot(*index);
-    *index = index.saturating_add(1);
-    diagnostics.fragments += 1;
+/// One display-list recording pass: fragment cursor, counters, trees, and items.
+struct Recorder<'a> {
+    styles: &'a StyleMap,
+    properties: PaintPropertyTrees,
+    diagnostics: BuildDiagnostics,
+    property_diagnostics: effects::PropertyDiagnostics,
+    items: Vec<DisplayItem>,
+    index: u32,
+}
 
-    let style = styles.get(&slot);
-    if style.is_some() {
-        diagnostics.styled_fragments += 1;
-    } else {
-        diagnostics.unstyled_fragments += 1;
+impl Recorder<'_> {
+    /// Visits `fragment` in pre-order, installing property nodes and emitting its background.
+    ///
+    /// `suppressed` carries an unsupported ancestor property down the subtree: the walk still
+    /// counts fragments and unsupported values, but paints nothing.
+    fn walk(&mut self, fragment: &Fragment, context: effects::PropertyContext, suppressed: bool) {
+        let slot = fragment_slot(self.index);
+        self.index = self.index.saturating_add(1);
+        self.diagnostics.fragments += 1;
+
+        let styles = self.styles;
+        let style = styles.get(&slot);
+        if style.is_some() {
+            self.diagnostics.styled_fragments += 1;
+        } else {
+            self.diagnostics.unstyled_fragments += 1;
+        }
+
+        let mut children_context = context;
+        let mut children_suppressed = suppressed;
+        // Anonymous boxes are generated by layout and are not associated with an
+        // element, so they have no background of their own even if a caller leaves a
+        // style entry at their index (CSS 2.2 §9.2.1.1). The same holds for line
+        // boxes and text runs, which paint glyphs, not rects. Property nodes follow the
+        // same rule: only an element box can introduce a transform, group, or clip.
+        if is_box(&fragment.kind)
+            && let Some(style) = style
+        {
+            let plan = effects::resolve(style, fragment.rect, &mut self.property_diagnostics);
+            let installed = effects::install(
+                &plan,
+                context,
+                suppressed,
+                &mut self.properties,
+                &mut self.property_diagnostics,
+            );
+            children_context = installed.children;
+            children_suppressed = suppressed || installed.suppress_children;
+            if paints_background(style) {
+                self.emit_background(
+                    fragment.rect,
+                    slot,
+                    style,
+                    &plan,
+                    installed.own,
+                    suppressed || installed.suppress_own,
+                );
+            }
+        }
+
+        for child in &fragment.children {
+            self.walk(child, children_context, children_suppressed);
+        }
     }
 
-    // Anonymous boxes are generated by layout and are not associated with an
-    // element, so they have no background of their own even if a caller leaves a
-    // style entry at their index (CSS 2.2 §9.2.1.1). The same holds for line
-    // boxes and text runs, which paint glyphs, not rects.
-    if is_box(&fragment.kind)
-        && let Some(style) = style
-        && paints_background(style)
-    {
-        emit_background(fragment.rect, slot, style, diagnostics, items);
-    }
-
-    for child in &fragment.children {
-        walk(child, index, styles, diagnostics, items);
+    /// Emits the solid background of one box, or counts why it was not emitted.
+    fn emit_background(
+        &mut self,
+        fragment_rect: PhysicalRect,
+        slot: NodeSlot,
+        style: &ComputedStyle,
+        plan: &effects::FragmentProperties,
+        context: effects::PropertyContext,
+        suppressed: bool,
+    ) {
+        if !clips_to_border_box(style) {
+            // A padding/content/text clip changes the painted area; this phase only
+            // knows the border box, so it reports the value instead of overpainting.
+            self.diagnostics.unresolved_backgrounds += 1;
+            return;
+        }
+        let color = match background_color(style) {
+            BackgroundColor::Resolved(color) => color,
+            BackgroundColor::Transparent => return,
+            BackgroundColor::Unresolved => {
+                self.diagnostics.unresolved_backgrounds += 1;
+                return;
+            }
+        };
+        let Some(rect) = paint_rect(fragment_rect) else {
+            self.diagnostics.invalid_rects += 1;
+            return;
+        };
+        if rect.is_empty() {
+            self.diagnostics.empty_backgrounds += 1;
+            return;
+        }
+        // `Color::srgb` validates finiteness and alpha; an out-of-range computed
+        // color is reported instead of clamped into a different paint result.
+        let Ok(color) = Color::srgb(color[0], color[1], color[2], color[3]) else {
+            self.diagnostics.unresolved_backgrounds += 1;
+            return;
+        };
+        if plan.background_is_rounded() {
+            // A solid rect fills the corners a `border-radius` would round off, so the
+            // background is counted instead of painted square.
+            self.property_diagnostics.rounded_backgrounds += 1;
+            return;
+        }
+        if suppressed {
+            self.property_diagnostics.suppressed_backgrounds += 1;
+            return;
+        }
+        let color = color.to_linear_srgb();
+        self.items.push(DisplayItem {
+            node: slot,
+            kind: DisplayItemKind::SolidRect { rect, color },
+            transform: context.transform,
+            clip: context.clip,
+            effect: context.effect,
+            scroll: context.scroll,
+        });
+        self.diagnostics.background_items += 1;
     }
 }
 
@@ -227,53 +370,6 @@ fn paints_background(style: &ComputedStyle) -> bool {
         }
         _ => true,
     }
-}
-
-fn emit_background(
-    fragment_rect: PhysicalRect,
-    slot: NodeSlot,
-    style: &ComputedStyle,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) {
-    if !clips_to_border_box(style) {
-        // A padding/content/text clip changes the painted area; this phase only
-        // knows the border box, so it reports the value instead of overpainting.
-        diagnostics.unresolved_backgrounds += 1;
-        return;
-    }
-    let color = match background_color(style) {
-        BackgroundColor::Resolved(color) => color,
-        BackgroundColor::Transparent => return,
-        BackgroundColor::Unresolved => {
-            diagnostics.unresolved_backgrounds += 1;
-            return;
-        }
-    };
-    let Some(rect) = paint_rect(fragment_rect) else {
-        diagnostics.invalid_rects += 1;
-        return;
-    };
-    if rect.is_empty() {
-        diagnostics.empty_backgrounds += 1;
-        return;
-    }
-    // `Color::srgb` validates finiteness and alpha; an out-of-range computed
-    // color is reported instead of clamped into a different paint result.
-    let Ok(color) = Color::srgb(color[0], color[1], color[2], color[3]) else {
-        diagnostics.unresolved_backgrounds += 1;
-        return;
-    };
-    let color = color.to_linear_srgb();
-    items.push(DisplayItem {
-        node: slot,
-        kind: DisplayItemKind::SolidRect { rect, color },
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
-    diagnostics.background_items += 1;
 }
 
 enum BackgroundColor {

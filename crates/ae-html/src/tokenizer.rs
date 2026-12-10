@@ -1111,6 +1111,15 @@ fn encode_units(units: &[u16]) -> (String, Vec<TokenizeError>) {
         if let Some(low) = units.get(index + 1).copied()
             && let Some(ch) = scalar_from_surrogate_pair(unit, low)
         {
+            // Astral noncharacters (U+1FFFE, U+1FFFF, … U+10FFFE, U+10FFFF)
+            // reach this branch only as surrogate pairs, so the scalar test
+            // below must run here as well. Spec: WHATWG HTML §13.2.3.1.
+            if is_html_noncharacter(u32::from(ch)) {
+                errors.push(TokenizeError {
+                    code: "noncharacter-in-input-stream",
+                    pos: start,
+                });
+            }
             out.push(ch);
             index += 2;
             continue;
@@ -1336,18 +1345,20 @@ mod tests {
 
     #[test]
     fn units_path_forms_astral_scalars_from_well_formed_pairs() {
-        let (tokens, errors) = run(Tokenizer::from_units(&[0xD83F, 0xDFFF]));
+        // U+1F600 GRINNING FACE is an ordinary astral scalar; its surrogate
+        // pair must round-trip without a stream diagnostic.
+        let (tokens, errors) = run(Tokenizer::from_units(&[0xD83D, 0xDE00]));
         assert_eq!(
             tokens,
             vec![
-                UnitToken::Characters(UnitsText(vec![0xD83F, 0xDFFF])),
+                UnitToken::Characters(UnitsText(vec![0xD83D, 0xDE00])),
                 UnitToken::Eof,
             ]
         );
         assert_eq!(errors.len(), 0);
-        let text = UnitsText(vec![0xD83F, 0xDFFF]);
+        let text = UnitsText(vec![0xD83D, 0xDE00]);
         assert!(text.is_well_formed());
-        assert_eq!(text.to_str_lossy(), "\u{1FFFF}");
+        assert_eq!(text.to_str_lossy(), "\u{1F600}");
         assert!(!UnitsText(vec![0xDFFF]).is_well_formed());
         assert_eq!(UnitsText(vec![0xDFFF]).to_str_lossy(), "\u{FFFD}");
     }

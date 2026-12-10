@@ -2002,43 +2002,53 @@ fn map_initial_state(state: TokenizerInitialState) -> ae_html::tokenizer::Tokeni
     }
 }
 
-fn map_token(token: &ae_html::tokenizer::Token) -> Option<HtmlToken> {
-    use ae_html::tokenizer::Token as Ae;
+/// Maps a units token to the fixture token shape. Character data keeps its
+/// exact code units; names, comments, and doctype identifiers are ASCII or
+/// well-formed in the corpus and convert through the lossy string view.
+fn map_unit_token(token: &ae_html::tokenizer::UnitToken) -> Option<HtmlToken> {
+    use ae_html::tokenizer::UnitToken as Ae;
     match token {
         Ae::Doctype(doctype) => Some(HtmlToken::Doctype {
-            name: doctype.name.clone(),
-            public_id: doctype.public_id.clone(),
-            system_id: doctype.system_id.clone(),
+            name: doctype
+                .name
+                .as_ref()
+                .map(ae_html::tokenizer::UnitsText::to_str_lossy),
+            public_id: doctype
+                .public_id
+                .as_ref()
+                .map(ae_html::tokenizer::UnitsText::to_str_lossy),
+            system_id: doctype
+                .system_id
+                .as_ref()
+                .map(ae_html::tokenizer::UnitsText::to_str_lossy),
             correct: !doctype.force_quirks,
         }),
         Ae::Tag(tag) => {
-            let mut attributes = BTreeMap::new();
-            for attr in &tag.attrs {
-                attributes
-                    .entry(attr.name.clone())
-                    .or_insert_with(|| attr.value.clone());
-            }
+            let name = tag.name.to_str_lossy();
             if tag.is_end_tag {
-                // html5lib fixtures surface end-tag attributes and the trailing
-                // solidus through parse errors; the canonical end tag token
-                // carries only its name.
-                Some(HtmlToken::EndTag {
-                    name: tag.name.clone(),
-                })
+                Some(HtmlToken::EndTag { name })
             } else {
+                let mut attributes = BTreeMap::new();
+                for attr in &tag.attrs {
+                    attributes
+                        .entry(attr.name.to_str_lossy())
+                        .or_insert_with(|| attr.value.to_str_lossy());
+                }
                 Some(HtmlToken::StartTag {
-                    name: tag.name.clone(),
+                    name,
                     attributes,
                     self_closing: tag.self_closing,
                 })
             }
         }
-        Ae::Comment(text) => Some(HtmlToken::Comment(text.clone())),
+        Ae::Comment(text) => Some(HtmlToken::Comment(text.to_str_lossy())),
         Ae::ProcessingInstruction { target, data } => Some(HtmlToken::ProcessingInstruction {
-            target: target.clone(),
-            data: data.clone(),
+            target: target.to_str_lossy(),
+            data: data.to_str_lossy(),
         }),
-        Ae::Characters(text) => Some(HtmlToken::Character(Html5libText::from_unicode(text))),
+        Ae::Characters(text) => Some(HtmlToken::Character(Html5libText::from_units(
+            text.units().to_vec(),
+        ))),
         Ae::NullChar => Some(HtmlToken::Character(Html5libText::from_units(vec![0]))),
         Ae::Eof => None,
     }
@@ -2050,13 +2060,8 @@ impl HtmlTokenizerExecutor for AeHtmlTokenizerExecutor {
         input: &Html5libText,
         config: &TokenizerRunConfig,
     ) -> Result<TokenizerOutput, Html5libExecutionError> {
-        // Decode exact UTF-16 units to scalar values. Lone surrogates cannot
-        // pass through the scalar-value tokenizer; substituting U+FFFD here
-        // surfaces as an honest token mismatch on the handful of fixtures that
-        // exercise unpaired surrogates rather than a fabricated pass.
-        let source = String::from_utf16_lossy(input.units());
-        let mut tokenizer = ae_html::tokenizer::Tokenizer::with_state(
-            &source,
+        let mut tokenizer = ae_html::tokenizer::Tokenizer::with_state_units(
+            input.units(),
             map_initial_state(config.initial_state),
         );
         if let Some(last) = &config.last_start_tag {
@@ -2067,9 +2072,9 @@ impl HtmlTokenizerExecutor for AeHtmlTokenizerExecutor {
         }
         let mut tokens = Vec::new();
         loop {
-            let token = tokenizer.next_token();
-            let is_eof = matches!(token, ae_html::tokenizer::Token::Eof);
-            if let Some(mapped) = map_token(&token) {
+            let token = tokenizer.next_token_units();
+            let is_eof = matches!(token, ae_html::tokenizer::UnitToken::Eof);
+            if let Some(mapped) = map_unit_token(&token) {
                 tokens.push(mapped);
             }
             if is_eof {

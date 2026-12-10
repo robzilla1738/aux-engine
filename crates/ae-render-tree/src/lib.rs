@@ -56,6 +56,10 @@
 //! tree).
 
 mod element;
+#[cfg(test)]
+mod oracle;
+#[cfg(test)]
+mod tests;
 mod walk;
 
 use std::collections::HashMap;
@@ -65,9 +69,10 @@ use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_css::stylesheet::Stylesheet;
 use ae_dom::Document;
+use ae_style::element::Element;
 use ae_style::{ComputedStyle, StyleResolver};
 
-use crate::element::DomElement;
+use crate::element::{DomElement, FactCache};
 use crate::walk::visit_elements;
 
 /// Computed styles for every element of one document, keyed by [`NodeSlot`].
@@ -172,6 +177,23 @@ impl RenderTree {
         sheets: &[Arc<Stylesheet>],
         media: MediaEnvironment,
     ) -> StyleMap {
+        let cache = FactCache::new();
+        Self::build_with(document, sheets, media, |slot| {
+            DomElement::new(document, &cache, slot)
+        })
+    }
+
+    /// Builds with a caller-chosen projection of each element slot.
+    ///
+    /// Production always projects through [`DomElement`] and its per-build [`FactCache`];
+    /// the differential test swaps in the pre-snapshot projection to prove that reading
+    /// each element's DOM facts once does not change a single computed value.
+    fn build_with<E: Element>(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        media: MediaEnvironment,
+        element_of: impl Fn(NodeSlot) -> E,
+    ) -> StyleMap {
         let mut resolver = StyleResolver::new(sheets, media);
         let mut styles = HashMap::new();
         let mut shadow_roots_skipped = 0usize;
@@ -179,8 +201,7 @@ impl RenderTree {
             if document.shadow_root(slot).is_ok_and(|root| root.is_some()) {
                 shadow_roots_skipped = shadow_roots_skipped.saturating_add(1);
             }
-            let element = DomElement::new(document, slot);
-            let style = resolver.resolve(&element);
+            let style = resolver.resolve(&element_of(slot));
             styles.insert(slot, style);
         });
         StyleMap {
@@ -188,5 +209,17 @@ impl RenderTree {
             traversal_errors,
             shadow_roots_skipped,
         }
+    }
+
+    /// Reference build with the pre-snapshot projection, for the differential test.
+    #[cfg(test)]
+    pub(crate) fn build_uncached(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        media: MediaEnvironment,
+    ) -> StyleMap {
+        Self::build_with(document, sheets, media, |slot| {
+            crate::oracle::UncachedElement::new(document, slot)
+        })
     }
 }

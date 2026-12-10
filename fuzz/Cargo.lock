@@ -7,6 +7,29 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-codegen"
+version = "0.1.0"
+
+[[package]]
+name = "ae-css"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+]
+
+[[package]]
+name = "ae-dom"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-gc",
+ "ae-html",
+ "ae-regex",
+ "ae-url",
+ "ae-webidl",
+]
+
+[[package]]
 name = "ae-encoding"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +62,17 @@ name = "ae-ipc-schema"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+]
+
+[[package]]
+name = "ae-jit"
+version = "0.1.0"
+dependencies = [
+ "ae-codegen",
+ "ae-gc",
+ "ae-js-bytecode",
+ "ae-js-syntax",
+ "ae-js-vm",
 ]
 
 [[package]]
@@ -128,6 +162,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-runtime"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-dom",
+ "ae-gc",
+ "ae-js-vm",
+ "ae-storage",
+ "ae-style",
+ "ae-url",
+]
+
+[[package]]
 name = "ae-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -142,15 +190,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-storage"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-storage-kv",
+ "aws-lc-rs",
+]
+
+[[package]]
+name = "ae-storage-kv"
+version = "0.1.0"
+
+[[package]]
+name = "ae-style"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+]
+
+[[package]]
 name = "ae-testing"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-gc",
  "ae-html",
  "ae-ipc-schema",
+ "ae-jit",
  "ae-js-syntax",
  "ae-js-vm",
  "ae-kernel",
+ "ae-runtime",
  "ae-specgen",
  "ae-wasm",
 ]
@@ -169,6 +241,13 @@ name = "ae-wasm"
 version = "0.1.0"
 dependencies = [
  "ae-gc",
+]
+
+[[package]]
+name = "ae-webidl"
+version = "0.1.0"
+dependencies = [
+ "ae-specgen",
 ]
 
 [[package]]

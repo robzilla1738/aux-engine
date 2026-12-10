@@ -929,6 +929,7 @@ fn suffix_linear(
 /// resumes at the mark, so the call's argument load and call itself stay in
 /// Tier 0. Only numeric arithmetic whose live-ins can be guarded at the region
 /// entry is planned: properties, stores, control flow, and calls are refused.
+#[allow(clippy::too_many_lines)]
 fn prefix(
     function: u32,
     func: &ByteFunc,
@@ -1067,7 +1068,6 @@ fn prefix_reads(op: &Op) -> Vec<u32> {
         Op::Un { src, .. } => vec![*src],
         Op::Bin { left, right, .. } => vec![*left, *right],
         Op::Move { src, .. } => vec![*src],
-        Op::LoadConst { .. } | Op::LoadArg { .. } | Op::Nop | Op::ArgMark => Vec::new(),
         _ => Vec::new(),
     }
 }

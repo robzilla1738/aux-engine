@@ -1768,6 +1768,10 @@ pub(crate) struct Interp<'gc> {
     /// The embedder document for `document` and DOM wrappers. `None` means the
     /// globals are not installed.
     pub(crate) dom_host: Option<Box<dyn DomHost>>,
+    /// `NodeIterator`s whose filter callback is currently running, innermost
+    /// last. A DOM removal performed by that callback runs the spec's
+    /// `NodeIterator` pre-remove steps against every entry (WHATWG DOM §6.1).
+    pub(crate) dom_active_traversers: Vec<Gc<'gc, JsCell>>,
     pub(crate) module_loader: Option<ModuleSourceLoader>,
     pub(crate) module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     pub(crate) script_referrer: String,
@@ -1815,11 +1819,15 @@ mod dom_attr;
 mod dom_event;
 mod dom_parser;
 mod dom_range;
+mod dom_traversal_filter;
+mod dom_traversal_node_iterator;
+#[cfg(test)]
+mod dom_traversal_test_host;
+mod dom_traversal_tree_walker;
 mod exec_eval;
 mod exec_run;
 mod forms_api;
 mod mutation_observer;
-mod node_iterator;
 pub(crate) mod perf_api;
 mod promise;
 mod selection;
@@ -1827,7 +1835,6 @@ mod shadow;
 mod structured_clone;
 pub(crate) mod text_codec;
 mod timers;
-mod tree_walker;
 pub(crate) mod wasm_api;
 mod web_storage;
 pub(crate) mod web_url;

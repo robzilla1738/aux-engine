@@ -45,16 +45,49 @@ const ATTR_ATTACHED: u32 = 1;
 /// Separator inside cache keys; no DOM name or namespace may contain it.
 const KEY_SEPARATOR: char = '\u{1}';
 
+/// `NamedNodeMap` interface member names, which a named property never shadows
+/// (WHATWG Web IDL §3.8.2, named property visibility).
+const ATTRIBUTE_MAP_MEMBERS: &[&str] = &[
+    "length",
+    "item",
+    "getNamedItem",
+    "getNamedItemNS",
+    "setNamedItem",
+    "setNamedItemNS",
+    "removeNamedItem",
+    "removeNamedItemNS",
+];
+
+/// Whether `name` is a Web IDL array index, in which case the index property
+/// (not a named property) answers it.
+fn dom_attribute_map_is_index(name: &str) -> bool {
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if name.len() > 1 && name.starts_with('0') {
+        return false;
+    }
+    name.parse::<u32>().is_ok_and(|index| index != u32::MAX)
+}
+
+/// Whether `name` is a `NamedNodeMap` interface member.
+fn dom_attribute_map_is_member(name: &str) -> bool {
+    ATTRIBUTE_MAP_MEMBERS.contains(&name)
+}
+
 /// The attribute parts read off a wrapper cell.
-struct AttrParts {
-    mode: u32,
+pub(crate) struct AttrParts {
+    pub(crate) mode: u32,
     /// Qualified name (`prefix:local` when there is a prefix).
-    name: String,
-    local_name: String,
-    prefix: Option<String>,
-    namespace: Option<String>,
+    pub(crate) name: String,
+    pub(crate) local_name: String,
+    pub(crate) prefix: Option<String>,
+    pub(crate) namespace: Option<String>,
     /// Owner element handle when attached, the value when detached.
-    text: String,
+    pub(crate) text: String,
+    /// Handle of the document that created the wrapper, or the document it was
+    /// last detached from. `Attr.ownerDocument` answers it while detached.
+    pub(crate) document: Option<u64>,
 }
 
 impl<'gc> Interp<'gc> {
@@ -108,7 +141,10 @@ impl<'gc> Interp<'gc> {
 
     /// Allocates an `Attr` wrapper. Attached wrappers are registered by the
     /// caller; detached ones have no identity beyond the object.
-    fn dom_attr_allocate(&mut self, parts: AttrParts) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    pub(crate) fn dom_attr_allocate(
+        &mut self,
+        parts: AttrParts,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let proto = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_ATTR_PROTO_ROOT)
@@ -121,6 +157,10 @@ impl<'gc> Interp<'gc> {
                 parts.local_name,
                 parts.prefix.unwrap_or_default(),
                 parts.namespace.unwrap_or_default(),
+                parts
+                    .document
+                    .map(|handle| handle.to_string())
+                    .unwrap_or_default(),
             ];
             cell.primitive_id = parts.mode;
             cell.text = parts.text;
@@ -150,12 +190,13 @@ impl<'gc> Interp<'gc> {
         Ok(cell)
     }
 
-    fn dom_attr_parts(&mut self, cell: Gc<'gc, JsCell>) -> Result<AttrParts, Fail<'gc>> {
+    pub(crate) fn dom_attr_parts(&mut self, cell: Gc<'gc, JsCell>) -> Result<AttrParts, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
         let mut keys = object.keys.iter();
         let local_name = keys.next().cloned().unwrap_or_default();
         let prefix = keys.next().filter(|part| !part.is_empty()).cloned();
         let namespace = keys.next().filter(|part| !part.is_empty()).cloned();
+        let document = keys.next().and_then(|part| part.parse::<u64>().ok());
         Ok(AttrParts {
             mode: object.primitive_id,
             name: object.name.clone(),
@@ -163,11 +204,12 @@ impl<'gc> Interp<'gc> {
             prefix,
             namespace,
             text: object.text.clone(),
+            document,
         })
     }
 
     /// The owner element of an attached wrapper, or `None` when detached.
-    fn dom_attr_element(&mut self, parts: &AttrParts) -> Option<u64> {
+    pub(crate) fn dom_attr_element(&mut self, parts: &AttrParts) -> Option<u64> {
         if parts.mode != ATTR_ATTACHED {
             return None;
         }
@@ -175,7 +217,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Whether the host still lists this attribute on its owner element.
-    fn dom_attr_present(&mut self, parts: &AttrParts) -> Result<bool, Fail<'gc>> {
+    pub(crate) fn dom_attr_present(&mut self, parts: &AttrParts) -> Result<bool, Fail<'gc>> {
         let Some(element) = self.dom_attr_element(parts) else {
             return Ok(false);
         };
@@ -206,6 +248,7 @@ impl<'gc> Interp<'gc> {
             prefix: attribute.prefix.clone(),
             namespace: attribute.namespace.clone(),
             text: element.to_string(),
+            document: None,
         })?;
         let value = Val::from_cell(cell);
         self.dom_cache_store(&key, value)?;
@@ -215,14 +258,24 @@ impl<'gc> Interp<'gc> {
     /// Turns `cell` into a detached attribute that owns `value`.
     fn dom_attr_detach(&mut self, cell: Gc<'gc, JsCell>, value: String) -> Result<(), Fail<'gc>> {
         let parts = self.dom_attr_parts(cell)?;
+        let mut document = parts.document;
         if let Some(element) = self.dom_attr_element(&parts) {
             let key = Self::dom_attr_key(element, parts.namespace.as_deref(), &parts.local_name);
             self.dom_cache_remove_if(&key, cell)?;
+            // The wrapper keeps belonging to the element's document after the
+            // host removes the attribute (WHATWG DOM §4.9, `ownerDocument`).
+            document = Some(self.dom_host_call(|host| host.owner_document(element))?);
         }
         self.scope
             .mutate_cell(cell, |object, _| {
                 object.primitive_id = ATTR_DETACHED;
                 object.text = value;
+                object.keys.truncate(3);
+                object.keys.push(
+                    document
+                        .map(|handle| handle.to_string())
+                        .unwrap_or_default(),
+                );
             })
             .map_err(fail_gc)
     }
@@ -242,7 +295,10 @@ impl<'gc> Interp<'gc> {
 
     /// The current value of an attribute wrapper: the host's value while it is
     /// attached, otherwise the wrapper's own value.
-    fn dom_attr_current_value(&mut self, parts: &AttrParts) -> Result<String, Fail<'gc>> {
+    pub(crate) fn dom_attr_current_value(
+        &mut self,
+        parts: &AttrParts,
+    ) -> Result<String, Fail<'gc>> {
         let Some(element) = self.dom_attr_element(parts) else {
             return Ok(parts.text.clone());
         };
@@ -262,7 +318,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         local_name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let name = self.to_string(local_name)?;
         let lowered = name.to_ascii_lowercase();
         let attribute = self.dom_host_call(|host| host.create_attribute_ns(None, &lowered, ""))?;
@@ -273,6 +329,7 @@ impl<'gc> Interp<'gc> {
             prefix: attribute.prefix,
             namespace: attribute.namespace,
             text: String::new(),
+            document: Some(document),
         })?;
         Ok(Val::from_cell(cell))
     }
@@ -287,7 +344,7 @@ impl<'gc> Interp<'gc> {
         namespace: Val<'gc>,
         qualified_name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let namespace = self.dom_namespace_argument(namespace)?;
         let name = self.to_string(qualified_name)?;
         let attribute =
@@ -299,6 +356,7 @@ impl<'gc> Interp<'gc> {
             prefix: attribute.prefix,
             namespace: attribute.namespace,
             text: String::new(),
+            document: Some(document),
         })?;
         Ok(Val::from_cell(cell))
     }
@@ -604,7 +662,16 @@ impl<'gc> Interp<'gc> {
         Ok((cell, element))
     }
 
-    /// Rebuilds the map's own index properties from the live attribute list.
+    /// Rebuilds the map's own index and named properties from the live
+    /// attribute list.
+    ///
+    /// Spec: WHATWG DOM §4.9 (`NamedNodeMap`) and WHATWG Web IDL §3.8.2
+    /// (legacy platform objects). Named properties are own, non-enumerable,
+    /// read-only properties in attribute order; an HTML element in an HTML
+    /// document only exposes qualified names that are already ASCII-lowercase.
+    /// Numeric property names and interface member names are not named
+    /// properties, so an attribute called `0` or `length` never shadows the
+    /// index property or the interface member.
     fn dom_attribute_map_refresh(
         &mut self,
         map: Gc<'gc, JsCell>,
@@ -612,6 +679,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<usize, Fail<'gc>> {
         let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
         let previous = self.scope.get(map).map_err(fail_gc)?.primitive_id as usize;
+        let previous_names = self.scope.get(map).map_err(fail_gc)?.keys.clone();
         for index in names.len()..previous {
             self.delete(Val::from_cell(map), PKey::Index(index as u32), false)?;
         }
@@ -619,10 +687,39 @@ impl<'gc> Interp<'gc> {
             let wrapper = self.dom_wrap_attribute(element, attribute)?;
             self.def_val(map, &PKey::Index(index as u32), wrapper, false, true, true)?;
         }
+        let html = self.dom_attr_is_html_element(element)?;
+        let mut supported: Vec<String> = Vec::new();
+        for attribute in &names {
+            let name = &attribute.name;
+            if html && name.to_ascii_lowercase() != *name {
+                continue;
+            }
+            if dom_attribute_map_is_index(name) || dom_attribute_map_is_member(name) {
+                continue;
+            }
+            if !supported.contains(name) {
+                supported.push(name.clone());
+            }
+        }
+        for name in &previous_names {
+            if !supported.contains(name) {
+                self.delete(Val::from_cell(map), PKey::Str(name.clone()), false)?;
+            }
+        }
+        for name in &supported {
+            let Some(attribute) = names.iter().find(|attribute| &attribute.name == name) else {
+                continue;
+            };
+            let wrapper = self.dom_wrap_attribute(element, attribute)?;
+            self.def_val(map, &PKey::Str(name.clone()), wrapper, false, false, true)?;
+        }
         let length = names.len();
         let count = u32::try_from(length).unwrap_or(u32::MAX);
         self.scope
-            .mutate_cell(map, |object, _| object.primitive_id = count)
+            .mutate_cell(map, |object, _| {
+                object.primitive_id = count;
+                object.keys = supported;
+            })
             .map_err(fail_gc)?;
         Ok(length)
     }
@@ -735,8 +832,10 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         attribute: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (_, element) = self.dom_attribute_map_element(this)?;
-        self.dom_set_attribute_node_impl(element, attribute)
+        let (map, element) = self.dom_attribute_map_element(this)?;
+        let replaced = self.dom_set_attribute_node_impl(element, attribute)?;
+        self.dom_attribute_map_refresh(map, element)?;
+        Ok(replaced)
     }
 
     /// `NamedNodeMap.removeNamedItem(qualifiedName)`.
@@ -745,7 +844,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (_, element) = self.dom_attribute_map_element(this)?;
+        let (map, element) = self.dom_attribute_map_element(this)?;
         let name = self.to_string(name)?;
         let Some(attribute) = self.dom_attribute_map_named(element, &name)? else {
             return Err(self.dom_exception("NotFoundError", "no attribute with that name"));
@@ -758,6 +857,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = wrapper.cell {
             self.dom_attr_detach(cell, value)?;
         }
+        self.dom_attribute_map_refresh(map, element)?;
         Ok(wrapper)
     }
 
@@ -768,7 +868,7 @@ impl<'gc> Interp<'gc> {
         namespace: Val<'gc>,
         local_name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (_, element) = self.dom_attribute_map_element(this)?;
+        let (map, element) = self.dom_attribute_map_element(this)?;
         let namespace = self.dom_namespace_argument(namespace)?;
         let local_name = self.to_string(local_name)?;
         let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
@@ -801,6 +901,7 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = wrapper.cell {
             self.dom_attr_detach(cell, value)?;
         }
+        self.dom_attribute_map_refresh(map, element)?;
         Ok(wrapper)
     }
 

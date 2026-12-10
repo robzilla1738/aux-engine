@@ -90,11 +90,10 @@ use crate::native::{
     DOM_CACHE_ROOT, DOM_CLICK_IN_PROGRESS_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT,
     DOM_DOCUMENT_PROTO_ROOT, DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT,
     DOM_HTML_BUTTON_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT, DOM_HTML_DIV_PROTO_ROOT,
-    DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT,
-    DOM_HTML_INPUT_PROTO_ROOT, DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT,
-    DOM_HTML_SPAN_PROTO_ROOT, DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT,
-    DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT,
-    DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT, DOM_HTML_INPUT_PROTO_ROOT,
+    DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
+    DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT, DOM_NODE_LIST_PROTO_ROOT,
+    DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -193,11 +192,13 @@ impl<'gc> Interp<'gc> {
 
     /// The prototype root for an element wrapper.
     ///
-    /// Spec: WHATWG DOM §4.6 (`Element`) and WHATWG HTML §4.4 (`HTMLElement` and
-    /// its element-specific interfaces). An HTML-namespace element takes the
-    /// interface for its local name when this tier installs one and otherwise
-    /// falls back to `HTMLElement.prototype`; an element in any other namespace
-    /// (SVG, MathML, a null namespace) stays on the generic
+    /// Spec: WHATWG DOM §1.4 "create an element" and §4.6 (`Element`), and
+    /// WHATWG HTML §4.4 (`HTMLElement` and its element-specific interfaces). An
+    /// HTML-namespace element takes the interface for its local name when this
+    /// tier installs one, `HTMLUnknownElement.prototype` when the name has no
+    /// interface (an upper-case or otherwise unmapped name), and the generic
+    /// `HTMLElement.prototype` for a valid custom element name; an element in
+    /// any other namespace (SVG, MathML, a null namespace) stays on the generic
     /// `Element.prototype`.
     fn dom_element_proto_root(&mut self, handle: u64) -> Result<&'static str, Fail<'gc>> {
         let namespace = self.dom_host_call(|host| host.namespace_uri(handle))?;
@@ -215,7 +216,10 @@ impl<'gc> Interp<'gc> {
             "option" => DOM_HTML_OPTION_PROTO_ROOT,
             "button" => DOM_HTML_BUTTON_PROTO_ROOT,
             "fieldset" => DOM_HTML_FIELDSET_PROTO_ROOT,
-            _ => DOM_HTML_ELEMENT_PROTO_ROOT,
+            _ => match crate::exec::dom_nodes_interfaces::proto_root_for_tag(&local_name) {
+                Some(root) => root,
+                None => crate::native::DOM_HTML_UNKNOWN_PROTO_ROOT,
+            },
         })
     }
 

@@ -1065,9 +1065,8 @@ fn prefix(
 
 fn prefix_reads(op: &Op) -> Vec<u32> {
     match op {
-        Op::Un { src, .. } => vec![*src],
+        Op::Un { src, .. } | Op::Move { src, .. } => vec![*src],
         Op::Bin { left, right, .. } => vec![*left, *right],
-        Op::Move { src, .. } => vec![*src],
         _ => Vec::new(),
     }
 }

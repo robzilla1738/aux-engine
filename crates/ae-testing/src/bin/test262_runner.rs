@@ -67,6 +67,36 @@ fn run() -> Result<(), String> {
         options.out.display(),
         elapsed.as_secs_f64()
     );
+    // Per-tier counters on stderr so a run is self-describing without opening
+    // the JSON. Tier 1 separates the two compiled paths (`emitted`, `osr`).
+    let mut lines = String::new();
+    for tier in &options.tiers {
+        let Some(summary) = matrix.tier_summaries.get(tier) else {
+            continue;
+        };
+        let line = format!(
+            "  {}: passed {}/{} emitted {} osr {} deoptimized {} unavailable {} harness_errors {}\n",
+            tier.report_label(),
+            summary.passed,
+            summary.total,
+            summary.emitted,
+            summary.osr,
+            summary.deoptimized,
+            summary.unavailable,
+            summary.harness_errors
+        );
+        lines.push_str(&line);
+    }
+    let osr = format!(
+        "  loop-osr: cases {} entries {} iterations {} emulated {} deopts {}\n",
+        matrix.osr.cases_with_compiled_entries,
+        matrix.osr.compiled_entries,
+        matrix.osr.compiled_iterations,
+        matrix.osr.emulated_iterations,
+        matrix.osr.deopts
+    );
+    lines.push_str(&osr);
+    let _ = std::io::stderr().lock().write_all(lines.as_bytes());
     Ok(())
 }
 

@@ -14,16 +14,18 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use ae_jit::BaselineError as JitError;
+use ae_jit::{BaselineError as JitError, NumericLoopCompiler};
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
     ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, UnaryOp, parse_script,
 };
+use ae_js_vm::jit::{OsrConfig, OsrReport, Unsupported};
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 use crate::test262::{
     JsCompletion, Test262BaselineState, Test262Case, Test262ExecutionError, Test262Executor,
-    Test262FrontMatter, Test262Tier, Test262TierRun, completion_satisfies_metadata,
+    Test262FrontMatter, Test262OsrObservation, Test262Tier, Test262TierRun,
+    completion_satisfies_metadata,
 };
 
 const DEFAULT_INCLUDES: [&str; 2] = ["assert.js", "sta.js"];
@@ -942,37 +944,39 @@ impl AeJsVmTest262Executor {
         aggregate_mode_completions(&case.metadata, completions)
     }
 
-    /// Runs `case` through the real `ae-jit` Tier 1 baseline.
+    /// Runs `case` through the real `ae-jit` Tier 1 baseline and loop OSR.
     ///
-    /// The baseline only publishes a straight-line numeric leaf for the whole
-    /// entry script, so a case emits only when every top-level statement is
-    /// part of that leaf. Everything else is reported as a deopt or an
-    /// unattemptable case and stays unavailable: the Tier 0 interpreter's
-    /// completion is never substituted for a Tier 1 result.
+    /// Two independent paths can make Tier 1 real evidence, and they are tried in
+    /// this documented precedence:
     ///
-    /// [`ae_jit::emit`] is used instead of [`ae_jit::eval`] because `eval`
-    /// materialises a Tier 0 realm to report the interpreter's text for every
-    /// deopt. The deopt classification is identical (it is the same function;
-    /// `eval` is `emit` plus that fallback), but a declined leaf is a parse and
-    /// a bytecode compile instead of a full Tier 0 execution. That makes the
-    /// full 52,341-case Tier 1 matrix measurable without a Tier 0 run, and it
-    /// removes a hidden interpreter dependency from a tier that never ran the
-    /// JS harness.
+    /// 1. `Emitted` — [`ae_jit::emit`] publishes a straight-line numeric leaf for
+    ///    the *whole* entry script and executes it. Stronger and cheaper, so it
+    ///    wins. A whole-entry leaf cannot contain a loop, so a case is never both.
+    /// 2. `Osr` — the case runs in a real realm with
+    ///    [`ae_jit::NumericLoopCompiler`] installed at a low backedge threshold.
+    ///    The cell is `Osr` only when the realm reports that a compiled loop body
+    ///    was entered, ran to its backedge, and executed machine code
+    ///    (`compiled_entries > 0`, `compiled_iterations > 0`,
+    ///    `emulated_iterations == 0`). The reported completion is the real
+    ///    interpreter completion of the case with compiled bodies, so metadata is
+    ///    evaluated exactly as Tier 0 evaluates it.
     ///
-    /// The Test262 harness includes are deliberately not evaluated because they
-    /// would force every call site to deopt; an emitted leaf is self-contained
-    /// by construction.
+    /// Installing a compiler is never evidence by itself: a case with no loop, a
+    /// refused loop, or a run-time deopt reports `Deoptimized` with the refusal
+    /// categories as diagnostics. The whole-entry path deliberately does not
+    /// evaluate the Test262 harness includes (they would force every call site to
+    /// deopt); the OSR path does, because it is a real realm run.
     ///
-    /// The strictness variants are not re-run through the baseline. An emittable
-    /// leaf contains only numeric constants and arithmetic, where strict and
-    /// sloppy semantics coincide, while the `"use strict";` directive itself
-    /// contributes a directive-prologue completion that the current
-    /// straight-line leaf cannot model. Tier 0 still executes every required
-    /// variant, so strict-mode coverage is never lost from the matrix.
-    fn execute_tier1(case: &Test262Case) -> Test262TierRun {
+    /// The strictness variants are not re-run through the whole-entry leaf: an
+    /// emittable leaf contains only numeric constants and arithmetic, where strict
+    /// and sloppy semantics coincide, while `"use strict";` is itself a directive
+    /// prologue the straight-line leaf cannot model. The OSR path does execute
+    /// every required variant, because loop bodies can observe strictness.
+    fn execute_tier1(&self, case: &Test262Case) -> Test262TierRun {
         if let Err(err) = validate_mode_flags(case) {
             return Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
+                osr: None,
                 outcome: Err(err),
             };
         }
@@ -986,15 +990,28 @@ impl AeJsVmTest262Executor {
                 "async tests need the event loop, which the baseline leaf cannot run",
             );
         }
+        if let Some((feature, reason)) = case
+            .metadata
+            .features
+            .iter()
+            .find_map(|feature| unsupported_feature(feature).map(|reason| (feature, reason)))
+        {
+            return tier1_unavailable(format!("feature '{feature}' is unavailable: {reason}"));
+        }
+        if let Some(name) = unsupported_source_capability(case) {
+            return tier1_unavailable(format!(
+                "host or engine capability '{name}' referenced by the test is unavailable"
+            ));
+        }
         match ae_jit::emit(&case.source) {
             Ok(Some(_)) => Test262TierRun {
                 baseline: Test262BaselineState::Emitted,
+                osr: None,
                 outcome: Ok(JsCompletion::Normal),
             },
-            Ok(None) => tier1_deoptimized(format!(
-                "{} is outside the straight-line numeric baseline leaf",
-                case.test_id
-            )),
+            // The whole-entry leaf declined. Fall through to loop OSR; the deopt
+            // text below is only used when no loop body compiles.
+            Ok(None) => self.execute_tier1_osr(case),
             Err(JitError::Syntax(message)) => tier1_unavailable(format!(
                 "{} did not parse, so the baseline had no entry function: {message}",
                 case.test_id
@@ -1005,6 +1022,7 @@ impl AeJsVmTest262Executor {
             )),
             Err(JitError::Codegen(err)) => Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
+                osr: None,
                 outcome: Err(execution_error(format!(
                     "tier1-baseline-jit codegen failure for {}: {err}",
                     case.test_id
@@ -1014,11 +1032,61 @@ impl AeJsVmTest262Executor {
             // `ae-jit`, not a property of the case. Report it as a harness error.
             Err(JitError::Interpreter(err)) => Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
+                osr: None,
                 outcome: Err(execution_error(format!(
                     "tier1-baseline-jit unexpectedly interpreted {}: {err}",
                     case.test_id
                 ))),
             },
+        }
+    }
+
+    /// Runs `case` in a real realm with the numeric loop compiler installed.
+    ///
+    /// This is the second Tier 1 path. It is only reached when the whole-entry
+    /// leaf declined, so the two states are mutually exclusive by construction.
+    /// The reported completion is the interpreter's, so metadata and the Tier 0
+    /// oracle are evaluated exactly as they are for Tier 0.
+    fn execute_tier1_osr(&self, case: &Test262Case) -> Test262TierRun {
+        let mut completions = Vec::new();
+        let mut observed = Test262OsrObservation::default();
+        for strict in strict_modes(&case.metadata) {
+            match self.execute_variant_observed(case, strict, true) {
+                Ok((completion, Some(observation))) => {
+                    completions.push(completion);
+                    merge_observation(&mut observed, observation);
+                }
+                // `osr = true` always reports an observation.
+                Ok((completion, None)) => completions.push(completion),
+                Err(err) => {
+                    // A realm, harness, or fuel failure is infrastructure, not a
+                    // deopt: report it as a harness error even if earlier
+                    // variants entered compiled code.
+                    return Test262TierRun {
+                        baseline: Test262BaselineState::Unreported,
+                        osr: Some(observed),
+                        outcome: Err(err),
+                    };
+                }
+            }
+        }
+        let outcome = aggregate_mode_completions(&case.metadata, completions);
+        if outcome.is_err() {
+            return Test262TierRun {
+                baseline: Test262BaselineState::Unreported,
+                osr: Some(observed),
+                outcome,
+            };
+        }
+        let baseline = if observed.executed_compiled() {
+            Test262BaselineState::Osr
+        } else {
+            Test262BaselineState::Deoptimized
+        };
+        Test262TierRun {
+            baseline,
+            osr: Some(observed),
+            outcome,
         }
     }
 
@@ -1084,6 +1152,22 @@ impl AeJsVmTest262Executor {
         case: &Test262Case,
         strict: bool,
     ) -> Result<JsCompletion, Test262ExecutionError> {
+        self.execute_variant_observed(case, strict, false)
+            .map(|(completion, _)| completion)
+    }
+
+    /// One strictness variant in a fresh realm, optionally with loop OSR armed.
+    ///
+    /// When `osr` is set the compiler is installed after the host preludes and
+    /// harness includes and the report is drained immediately after the case
+    /// source runs, so the observation belongs to the case and not to the
+    /// prologues.
+    fn execute_variant_observed(
+        &self,
+        case: &Test262Case,
+        strict: bool,
+        osr: bool,
+    ) -> Result<(JsCompletion, Option<Test262OsrObservation>), Test262ExecutionError> {
         let mut realm = Realm::new().map_err(|err| {
             execution_error(format!(
                 "create an ae-js-vm realm for {}: {err}",
@@ -1144,12 +1228,22 @@ impl AeJsVmTest262Executor {
         } else {
             case.source.as_str()
         };
+        if osr {
+            realm.set_osr_config(OsrConfig {
+                loop_threshold: TIER1_OSR_THRESHOLD,
+            });
+            realm.set_loop_compiler(Box::new(NumericLoopCompiler));
+            // Prelude and include loops are host scaffolding, not the case.
+            let _ = realm.take_osr_report();
+        }
         let completion = realm.eval(source);
-        if case.metadata.flags.contains("async") {
+        let observation = osr.then(|| osr_observation(&realm.take_osr_report()));
+        let completion = if case.metadata.flags.contains("async") {
             async_completion_from_vm(&mut realm, completion)
         } else {
             completion_from_vm(completion)
-        }
+        };
+        completion.map(|completion| (completion, observation))
     }
 }
 
@@ -1205,12 +1299,14 @@ impl Test262Executor for AeJsVmTest262Executor {
         match tier {
             Test262Tier::Tier0Interpreter => Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
+                osr: None,
                 outcome: self.execute_tier0(case),
             },
-            Test262Tier::Tier1BaselineJit => Self::execute_tier1(case),
+            Test262Tier::Tier1BaselineJit => self.execute_tier1(case),
             Test262Tier::Tier2FastOptimizingJit | Test262Tier::Tier3PeakOptimizingCompiler => {
                 Test262TierRun {
                     baseline: Test262BaselineState::Unavailable,
+                    osr: None,
                     outcome: Err(execution_error(format!(
                         "{} is unavailable: this adapter only executes the real ae-js-vm Tier 0 \
                          interpreter and the ae-jit Tier 1 baseline",
@@ -1286,26 +1382,77 @@ fn execution_error(message: impl Into<String>) -> Test262ExecutionError {
     }
 }
 
-/// Reports a Tier 1 case the baseline declined to compile; the cell stays unavailable.
-fn tier1_deoptimized(message: impl Into<String>) -> Test262TierRun {
-    Test262TierRun {
-        baseline: Test262BaselineState::Deoptimized,
-        outcome: Err(execution_error(format!(
-            "tier1-baseline-jit deoptimized: {}",
-            message.into()
-        ))),
-    }
-}
-
 /// Reports a Tier 1 case the baseline could not attempt at all.
 fn tier1_unavailable(message: impl Into<String>) -> Test262TierRun {
     Test262TierRun {
         baseline: Test262BaselineState::Unavailable,
+        osr: None,
         outcome: Err(execution_error(format!(
             "tier1-baseline-jit unavailable: {}",
             message.into()
         ))),
     }
+}
+
+/// Backedges a loop takes before Test262 Tier 1 asks for a compiled body.
+///
+/// Low on purpose: the matrix measures whether the loop-OSR path works on real
+/// corpus programs, not how quickly a production tier-up would fire.
+const TIER1_OSR_THRESHOLD: u32 = 8;
+
+/// Coarse, stable label for one compile-time loop refusal.
+fn refusal_label(reason: &Unsupported) -> &'static str {
+    match reason {
+        Unsupported::EmptyBody => "empty body",
+        Unsupported::NestedLoop => "nested loop",
+        Unsupported::ControlFlow { .. } => "control flow",
+        Unsupported::BodyOp { op, .. } => op,
+        Unsupported::ReferenceValue { .. } => "reference value",
+        Unsupported::TooManyInputs { .. } => "too many inputs",
+        Unsupported::TooManyValues { .. } => "too many values",
+        Unsupported::RegisterOutOfRange { .. } => "register out of range",
+        Unsupported::BadSpan => "bad span",
+        Unsupported::Codegen(_) => "codegen",
+    }
+}
+
+/// Converts one interpreter report into the cell-level observation.
+fn osr_observation(report: &OsrReport) -> Test262OsrObservation {
+    let mut refusals = report
+        .unsupported
+        .iter()
+        .map(|record| refusal_label(&record.reason))
+        .collect::<Vec<_>>();
+    // A case that never crossed the backedge threshold has no loops, refused
+    // loops, or deopts to report; say so explicitly instead of reporting an
+    // empty reason list, which would read as if nothing had been attempted.
+    if report.loops.is_empty() && report.unsupported.is_empty() && report.deopts.is_empty() {
+        refusals.push("below OSR threshold");
+    }
+    Test262OsrObservation {
+        compiled_loops: u64::try_from(report.loops.len()).unwrap_or(u64::MAX),
+        compiled_entries: report.entries,
+        compiled_iterations: report.iterations,
+        emulated_iterations: report.emulated_iterations,
+        deopts: u64::try_from(report.deopts.len()).unwrap_or(u64::MAX),
+        refusals,
+    }
+}
+
+/// Sums two strictness variants into one cell observation.
+fn merge_observation(total: &mut Test262OsrObservation, variant: Test262OsrObservation) {
+    total.compiled_loops = total.compiled_loops.saturating_add(variant.compiled_loops);
+    total.compiled_entries = total
+        .compiled_entries
+        .saturating_add(variant.compiled_entries);
+    total.compiled_iterations = total
+        .compiled_iterations
+        .saturating_add(variant.compiled_iterations);
+    total.emulated_iterations = total
+        .emulated_iterations
+        .saturating_add(variant.emulated_iterations);
+    total.deopts = total.deopts.saturating_add(variant.deopts);
+    total.refusals.extend(variant.refusals);
 }
 
 fn load_harness_files(
@@ -2252,14 +2399,26 @@ assert.sameValue(eval('1 + 2'), 3);
         let test = case("/*---\ndescription: tiers\n---*/\nassert.sameValue(1 + 2, 3);\n")?;
         let deopt = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
         assert_eq!(deopt.baseline, Test262BaselineState::Deoptimized);
-        assert!(matches!(
-            &deopt.outcome,
-            Err(error) if error.message.contains("tier1-baseline-jit deoptimized")
-        ));
+        // A deopt is a reported state with the interpreter's real completion,
+        // not an infrastructure failure: installing a compiler is not evidence.
+        assert_eq!(deopt.outcome, Ok(JsCompletion::Normal));
+        let observation = deopt
+            .osr
+            .as_ref()
+            .ok_or("the OSR attempt was not reported")?;
+        assert_eq!(observation.compiled_entries, 0);
+        assert!(!observation.executed_compiled());
+        // One refusal per executed strictness variant; both are "no loop".
         assert!(
-            executor
-                .execute(Test262Tier::Tier1BaselineJit, &test)
-                .is_err()
+            !observation.refusals.is_empty()
+                && observation
+                    .refusals
+                    .iter()
+                    .all(|reason| *reason == "below OSR threshold")
+        );
+        assert_eq!(
+            executor.execute(Test262Tier::Tier1BaselineJit, &test),
+            Ok(JsCompletion::Normal)
         );
         for tier in [
             Test262Tier::Tier2FastOptimizingJit,
@@ -2270,6 +2429,102 @@ assert.sameValue(eval('1 + 2'), 3);
             assert!(run.outcome.is_err());
             assert!(executor.execute(tier, &test).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_compiles_a_numeric_loop_body_and_counts_it() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("tier1-osr")?;
+        let executor = fixture.executor()?;
+        // A numeric loop whose body is a straight-line suffix: the exact shape
+        // the loop-OSR path accepts. The assertion keeps the case model honest:
+        // it must also satisfy its metadata, not merely compile.
+        let source = "/*---\ndescription: numeric loop\n---*/\n\
+                      var sum = 0;\n\
+                      for (var i = 0; i < 1000; i = i + 1) { sum = sum + i; }\n\
+                      if (sum !== 499500) throw new Error('bad sum');\n";
+        let test = case_with_id("language/osr.js", source)?;
+        let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
+        assert_eq!(run.baseline, Test262BaselineState::Osr);
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        let observation = run.osr.as_ref().ok_or("the OSR report is missing")?;
+        assert!(observation.compiled_entries > 0, "{observation:?}");
+        assert!(observation.compiled_iterations > 0, "{observation:?}");
+        assert_eq!(observation.emulated_iterations, 0, "{observation:?}");
+        assert!(observation.executed_compiled());
+
+        let matrix =
+            run_test262_single_tier_matrix(&[test], &executor, Test262Tier::Tier1BaselineJit);
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.emitted, 0);
+        assert_eq!(summary.osr, 1);
+        assert_eq!(summary.passed, 1);
+        assert_eq!(summary.osr_passed, 1);
+        assert_eq!(summary.emitted_passed, 0);
+        assert_eq!(summary.osr_not_passed(), 0);
+        assert_eq!(summary.deoptimized, 0);
+        assert_eq!(summary.harness_errors, 0);
+        assert_eq!(matrix.osr.cases_with_compiled_entries, 1);
+        assert!(matrix.osr.compiled_iterations >= 1);
+        let json = test262_parity_matrix_json(&matrix);
+        assert!(json.contains("\"osr\": 1"), "{json}");
+        assert!(json.contains("\"osr_passed\": 1"), "{json}");
+        Ok(())
+    }
+
+    #[test]
+    fn loop_osr_refusals_and_deopts_are_reported_not_passes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-osr-refusal")?;
+        let executor = fixture.executor()?;
+        // A call in the loop body is outside the numeric subset: the loop is
+        // refused once, the case still completes, and it is not a Tier 1 pass.
+        let call = case_with_id(
+            "language/osr-call.js",
+            "/*---\ndescription: call in loop\n---*/\n\
+             var x = 0;\n\
+             for (var i = 0; i < 10; i = i + 1) { x = Math.max(x, i); }\n\
+             if (x !== 9) throw new Error('bad max');\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &call);
+        assert_eq!(run.baseline, Test262BaselineState::Deoptimized);
+        let observation = run.osr.as_ref().ok_or("the OSR report is missing")?;
+        assert!(!observation.executed_compiled());
+        assert!(
+            !observation.refusals.is_empty(),
+            "a refused loop must report a reason: {observation:?}"
+        );
+        // Control flow inside the body is refused before any leaf is built.
+        let branch = case_with_id(
+            "language/osr-branch.js",
+            "/*---\ndescription: branch in loop\n---*/\n\
+             var x = 0;\n\
+             for (var i = 0; i < 10; i = i + 1) { if (i === 5) { continue; } x = x + i; }\n\
+             if (x !== 40) throw new Error('bad branch');\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &branch);
+        assert_eq!(run.baseline, Test262BaselineState::Deoptimized);
+        let observation = run.osr.as_ref().ok_or("the OSR report is missing")?;
+        assert!(!observation.executed_compiled());
+
+        let matrix = run_test262_single_tier_matrix(
+            &[call, branch],
+            &executor,
+            Test262Tier::Tier1BaselineJit,
+        );
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.osr, 0);
+        assert_eq!(summary.osr_passed, 0);
+        assert_eq!(summary.passed, 0);
+        assert_eq!(summary.deoptimized, 2);
+        assert_eq!(summary.harness_errors, 0);
+        assert!(
+            matrix.osr.refusals.values().copied().sum::<u64>() >= 2,
+            "{:?}",
+            matrix.osr.refusals
+        );
         Ok(())
     }
 

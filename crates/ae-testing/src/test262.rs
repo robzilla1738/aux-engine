@@ -118,24 +118,63 @@ impl Test262Tier {
     }
 }
 
-/// Tier 1 baseline-JIT publication state reported alongside a parity cell.
+/// Tier 1 baseline-JIT evidence reported alongside a parity cell.
 ///
-/// A Tier 1 cell is real evidence only when `ae-jit` emitted a baseline leaf for
-/// the whole entry script ([`Test262BaselineState::Emitted`]). A deoptimized,
-/// unattemptable, or unreported case never counts as a pass, so the Tier 1 pass
-/// count can never be inflated by interpreter results. Spec: SPEC.md §14 (forced
-/// four-tier execution) and §24 (Test262 gates).
+/// A Tier 1 cell is real evidence only when compiled machine code ran: either
+/// `ae-jit` emitted a leaf for the whole entry script
+/// ([`Test262BaselineState::Emitted`]) or the interpreter entered a compiled
+/// loop body through loop OSR ([`Test262BaselineState::Osr`]). A deoptimized,
+/// unattemptable, or unreported case never counts as a pass, and installing a
+/// compiler is not evidence: the case must report compiled entries that
+/// actually executed. Spec: SPEC.md §14 (forced four-tier execution, loop OSR)
+/// and §24 (Test262 gates).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Test262BaselineState {
     /// The adapter did not report a baseline attempt for this cell.
     #[default]
     Unreported,
-    /// Tier 1 emitted a baseline leaf and executed it.
+    /// Tier 1 emitted a whole-entry baseline leaf and executed it.
     Emitted,
-    /// Tier 1 parsed and compiled the case but declined to publish a leaf.
+    /// Tier 1 executed at least one loop body as compiled machine code.
+    Osr,
+    /// Tier 1 parsed and compiled the case but published no code that ran.
     Deoptimized,
     /// Tier 1 could not attempt the case (module, async, parse, host capability).
     Unavailable,
+}
+
+/// Loop-OSR evidence reported by an adapter for one cell.
+///
+/// This is the observable half of [`Test262BaselineState::Osr`]: a compiler was
+/// installed, and the interpreter reported how much of the case ran as compiled
+/// code. [`Self::executed_compiled`] is the only predicate that may turn this
+/// into a Tier 1 pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Test262OsrObservation {
+    /// Loop bodies the compiler accepted, whether or not they were entered.
+    pub compiled_loops: u64,
+    /// Times a compiled loop body was entered and ran to its backedge.
+    pub compiled_entries: u64,
+    /// Compiled iterations that executed machine code.
+    pub compiled_iterations: u64,
+    /// Compiled iterations decoded in safe Rust because the host has no
+    /// executable JIT page. Nonzero means no machine code ran.
+    pub emulated_iterations: u64,
+    /// Times a compiled body returned to the interpreter at run time.
+    pub deopts: u64,
+    /// Coarse compile-time refusal categories, one entry per refused loop.
+    pub refusals: Vec<&'static str>,
+}
+
+impl Test262OsrObservation {
+    /// Whether at least one loop body actually ran as compiled machine code.
+    ///
+    /// `compiled_entries` and `compiled_iterations` are incremented together
+    /// today; requiring both keeps the claim true if they ever diverge.
+    #[must_use]
+    pub const fn executed_compiled(&self) -> bool {
+        self.compiled_entries > 0 && self.compiled_iterations > 0 && self.emulated_iterations == 0
+    }
 }
 
 /// Canonical JavaScript completion classification supplied by an engine adapter.
@@ -207,6 +246,7 @@ pub trait Test262Executor {
     fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
         Test262TierRun {
             baseline: Test262BaselineState::Unreported,
+            osr: None,
             outcome: self.execute(tier, case),
         }
     }
@@ -217,6 +257,8 @@ pub trait Test262Executor {
 pub struct Test262TierRun {
     /// Tier 1 baseline publication state, when the adapter can report one.
     pub baseline: Test262BaselineState,
+    /// Loop-OSR evidence, present when the adapter attempted a compiled loop body.
+    pub osr: Option<Test262OsrObservation>,
     /// Completed JavaScript outcome, or an explicit harness error.
     pub outcome: Result<JsCompletion, Test262ExecutionError>,
 }
@@ -230,6 +272,8 @@ pub struct Test262TierCell {
     pub expectation_passed: bool,
     /// Tier 1 baseline publication state reported by the adapter.
     pub baseline: Test262BaselineState,
+    /// Loop-OSR evidence reported by the adapter.
+    pub osr: Option<Test262OsrObservation>,
 }
 
 /// Row for one Test262 case across all four tiers.
@@ -252,12 +296,18 @@ pub struct Test262TierSummary {
     pub total: u64,
     /// Infrastructure failures in this tier.
     pub harness_errors: u64,
-    /// Tier 1 cells whose baseline emitted and executed a leaf.
+    /// Tier 1 cells whose whole-entry baseline leaf emitted and executed.
     pub emitted: u64,
-    /// Tier 1 cells the baseline declined to publish.
+    /// Tier 1 cells that executed compiled loop bodies through loop OSR.
+    pub osr: u64,
+    /// Tier 1 cells the baseline declined to publish or compile.
     pub deoptimized: u64,
     /// Tier 1 cells the baseline could not attempt.
     pub unavailable: u64,
+    /// Emitted cells that satisfied metadata.
+    pub emitted_passed: u64,
+    /// Loop-OSR cells that satisfied metadata.
+    pub osr_passed: u64,
 }
 
 impl Test262TierSummary {
@@ -265,14 +315,43 @@ impl Test262TierSummary {
     /// expectation the leaf cannot meet).
     ///
     /// The real Tier 1 adapter reports a baseline state for every cell and only
-    /// lets `Emitted` rows pass, so there this difference is exact: every emitted
-    /// cell is counted once as passed or as emitted-not-passed. An adapter that
-    /// reports [`Test262BaselineState::Unreported`] can pass without emitting, in
-    /// which case this saturates at zero rather than underflowing.
+    /// lets `Emitted` or `Osr` rows pass, so this difference is exact there: every
+    /// emitted cell is counted once as passed or as emitted-not-passed. An
+    /// adapter that reports [`Test262BaselineState::Unreported`] can pass without
+    /// emitting, in which case this saturates at zero rather than underflowing.
     #[must_use]
     pub const fn emitted_not_passed(self) -> u64 {
-        self.emitted.saturating_sub(self.passed)
+        self.emitted.saturating_sub(self.emitted_passed)
     }
+
+    /// Loop-OSR cells that ran compiled code but did not satisfy metadata.
+    #[must_use]
+    pub const fn osr_not_passed(self) -> u64 {
+        self.osr.saturating_sub(self.osr_passed)
+    }
+}
+
+/// Loop-OSR evidence collected across a matrix.
+///
+/// Counts are sums over every reported cell; `refusals` counts cases per coarse
+/// refusal category, so one case with three refused loops contributes three
+/// entries but at most one per category.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Test262OsrSummary {
+    /// Cases that executed at least one compiled loop body.
+    pub cases_with_compiled_entries: u64,
+    /// Loop bodies the compiler accepted across all cells.
+    pub compiled_loops: u64,
+    /// Compiled loop bodies entered across all cells.
+    pub compiled_entries: u64,
+    /// Compiled iterations executed as machine code.
+    pub compiled_iterations: u64,
+    /// Compiled iterations decoded in safe Rust instead of executed.
+    pub emulated_iterations: u64,
+    /// Runtime deopts out of compiled bodies.
+    pub deopts: u64,
+    /// Cases per coarse compile-time refusal category, sorted by category.
+    pub refusals: BTreeMap<String, u64>,
 }
 
 /// Complete four-tier parity matrix.
@@ -286,6 +365,8 @@ pub struct Test262ParityMatrix {
     pub divergent_cases: Vec<String>,
     /// Tier 0 agreement, present only when a Tier 0 oracle was applied.
     pub oracle: Option<Test262OracleAgreement>,
+    /// Loop-OSR evidence collected across every executed tier.
+    pub osr: Test262OsrSummary,
 }
 
 /// Tier 0 pass/fail oracle loaded from a previous full-matrix run.
@@ -398,21 +479,22 @@ impl Test262Tier0Oracle {
     }
 }
 
-/// Agreement between a Tier 1-only run and the Tier 0 reference oracle.
+/// Agreement between a Tier 1 run and the Tier 0 reference oracle.
 ///
-/// Only emitted Tier 1 cells can claim a pass, so only those are compared. A
-/// nonempty [`Self::unsupported`] list means a Tier 1 pass exists for a case the
+/// Only cells that ran compiled code can claim a pass — whole-entry `Emitted`
+/// leaves and loop-`Osr` bodies — so only those are compared. A nonempty
+/// [`Self::unsupported`] list means a Tier 1 pass exists for a case the
 /// reference interpreter did not pass, which must be explained before it is
 /// reported as conformance.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Test262OracleAgreement {
-    /// Emitted Tier 1 cells that also appear in the oracle.
-    pub emitted_compared: u64,
-    /// Emitted Tier 1 cells the oracle also passed.
-    pub emitted_agreed: u64,
-    /// Emitted Tier 1 cells the oracle did not pass.
+    /// Compiled Tier 1 cells that also appear in the oracle.
+    pub compared: u64,
+    /// Compiled Tier 1 cells the oracle also passed.
+    pub agreed: u64,
+    /// Compiled Tier 1 cells the oracle did not pass.
     pub unsupported: Vec<String>,
-    /// Emitted Tier 1 cells absent from the oracle.
+    /// Compiled Tier 1 cells absent from the oracle.
     pub missing: u64,
 }
 
@@ -830,6 +912,7 @@ fn harness_error_case_matrix(
                     outcome: Err(message.to_owned()),
                     expectation_passed: false,
                     baseline: Test262BaselineState::Unreported,
+                    osr: None,
                 },
             )
         })
@@ -850,13 +933,24 @@ fn execute_case_matrix(
     let mut completions = Vec::new();
     for tier in tiers {
         let run = executor.execute_detailed(*tier, case);
-        // Tier 1 is evidence only when the baseline actually published and
-        // executed a whole-entry leaf; a deopt/unavailable state is never a
-        // pass even when the adapter produced a completion some other way.
-        // Tiers without a published/unpublished distinction pass only from an
+        // Tier 1 is evidence only when compiled code actually ran: a
+        // whole-entry leaf (`Emitted`) or a compiled loop body (`Osr`). A
+        // deoptimized/unavailable state is never a pass even when the adapter
+        // produced a completion some other way, and a reported `Osr` state
+        // without the observation that a body executed does not count. Tiers
+        // without a published/unpublished distinction pass only from an
         // `Unreported` row, so an explicit state is always decisive.
         let baseline_counts = match tier {
-            Test262Tier::Tier1BaselineJit => run.baseline == Test262BaselineState::Emitted,
+            Test262Tier::Tier1BaselineJit => match run.baseline {
+                Test262BaselineState::Emitted => true,
+                Test262BaselineState::Osr => run
+                    .osr
+                    .as_ref()
+                    .is_some_and(Test262OsrObservation::executed_compiled),
+                Test262BaselineState::Unreported
+                | Test262BaselineState::Deoptimized
+                | Test262BaselineState::Unavailable => false,
+            },
             Test262Tier::Tier0Interpreter
             | Test262Tier::Tier2FastOptimizingJit
             | Test262Tier::Tier3PeakOptimizingCompiler => {
@@ -877,6 +971,7 @@ fn execute_case_matrix(
                 outcome: run.outcome.map_err(|err| err.message),
                 expectation_passed,
                 baseline: run.baseline,
+                osr: run.osr,
             },
         );
     }
@@ -898,19 +993,13 @@ fn execute_case_matrix(
 fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
     let mut summaries = BTreeMap::new();
     let mut divergent = Vec::new();
+    let mut osr = Test262OsrSummary::default();
     for row in &rows {
         if !row.completions_parity {
             divergent.push(row.test_id.clone());
         }
         for (tier, cell) in &row.cells {
-            let summary = summaries.entry(*tier).or_insert(Test262TierSummary {
-                passed: 0,
-                total: 0,
-                harness_errors: 0,
-                emitted: 0,
-                deoptimized: 0,
-                unavailable: 0,
-            });
+            let summary: &mut Test262TierSummary = summaries.entry(*tier).or_default();
             summary.total += 1;
             if cell.expectation_passed {
                 summary.passed += 1;
@@ -923,9 +1012,36 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
             }
             match cell.baseline {
                 Test262BaselineState::Unreported => {}
-                Test262BaselineState::Emitted => summary.emitted += 1,
+                Test262BaselineState::Emitted => {
+                    summary.emitted += 1;
+                    if cell.expectation_passed {
+                        summary.emitted_passed += 1;
+                    }
+                }
+                Test262BaselineState::Osr => {
+                    summary.osr += 1;
+                    if cell.expectation_passed {
+                        summary.osr_passed += 1;
+                    }
+                }
                 Test262BaselineState::Deoptimized => summary.deoptimized += 1,
                 Test262BaselineState::Unavailable => summary.unavailable += 1,
+            }
+            if let Some(observation) = &cell.osr {
+                if observation.executed_compiled() {
+                    osr.cases_with_compiled_entries += 1;
+                }
+                osr.compiled_loops += observation.compiled_loops;
+                osr.compiled_entries += observation.compiled_entries;
+                osr.compiled_iterations += observation.compiled_iterations;
+                osr.emulated_iterations += observation.emulated_iterations;
+                osr.deopts += observation.deopts;
+                let mut seen = BTreeSet::new();
+                for refusal in &observation.refusals {
+                    if seen.insert(*refusal) {
+                        *osr.refusals.entry((*refusal).to_owned()).or_insert(0) += 1;
+                    }
+                }
             }
         }
     }
@@ -934,6 +1050,7 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
         tier_summaries: summaries,
         divergent_cases: divergent,
         oracle: None,
+        osr,
     }
 }
 
@@ -955,11 +1072,11 @@ impl Test262ParityMatrix {
         oracle
     }
 
-    /// Compares every emitted Tier 1 cell against `oracle`.
+    /// Compares every Tier 1 cell that ran compiled code against `oracle`.
     ///
-    /// Only emitted cells can claim a pass, so only those are compared. This is
-    /// the "Tier 0 result as parity oracle" check: a Tier 1 pass that the
-    /// reference interpreter did not produce is listed in
+    /// `Emitted` and `Osr` cells are the only ones that can claim a pass, so only
+    /// those are compared. This is the "Tier 0 result as parity oracle" check: a
+    /// Tier 1 pass that the reference interpreter did not produce is listed in
     /// [`Test262OracleAgreement::unsupported`] instead of being reported as
     /// conformance.
     pub fn apply_tier0_oracle(&mut self, oracle: &Test262Tier0Oracle) {
@@ -968,16 +1085,19 @@ impl Test262ParityMatrix {
             let Some(cell) = case.cells.get(&Test262Tier::Tier1BaselineJit) else {
                 continue;
             };
-            if cell.baseline != Test262BaselineState::Emitted {
+            if !matches!(
+                cell.baseline,
+                Test262BaselineState::Emitted | Test262BaselineState::Osr
+            ) {
                 continue;
             }
             match oracle.verdict(&case.test_id) {
                 Some(true) => {
-                    agreement.emitted_compared += 1;
-                    agreement.emitted_agreed += 1;
+                    agreement.compared += 1;
+                    agreement.agreed += 1;
                 }
                 Some(false) => {
-                    agreement.emitted_compared += 1;
+                    agreement.compared += 1;
                     agreement.unsupported.push(case.test_id.clone());
                 }
                 None => agreement.missing += 1,
@@ -1014,38 +1134,20 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
     let mut root = BTreeMap::new();
     let mut tiers = BTreeMap::new();
     for (tier, summary) in &matrix.tier_summaries {
-        let mut row = BTreeMap::new();
-        row.insert("passed".to_owned(), json_u64(summary.passed));
-        row.insert("total".to_owned(), json_u64(summary.total));
-        row.insert(
-            "harness_errors".to_owned(),
-            json_u64(summary.harness_errors),
+        tiers.insert(
+            tier.report_label().to_owned(),
+            tier_summary_json(*tier, *summary),
         );
-        row.insert("emitted".to_owned(), json_u64(summary.emitted));
-        row.insert("deoptimized".to_owned(), json_u64(summary.deoptimized));
-        row.insert("unavailable".to_owned(), json_u64(summary.unavailable));
-        if *tier == Test262Tier::Tier1BaselineJit {
-            // Every emitted cell is accounted for: these emitted cases did not
-            // satisfy metadata (negative tests, or a leaf that cannot satisfy
-            // the expectation) and are not passes.
-            row.insert(
-                "emitted_not_passed".to_owned(),
-                json_u64(summary.emitted_not_passed()),
-            );
-        }
-        tiers.insert(tier.report_label().to_owned(), JsonValue::Object(row));
     }
     root.insert("tiers".to_owned(), JsonValue::Object(tiers));
+    root.insert("osr".to_owned(), osr_summary_json(&matrix.osr));
     if let Some(oracle) = &matrix.oracle {
         let mut row = BTreeMap::new();
+        row.insert("compared".to_owned(), json_u64(oracle.compared));
+        row.insert("agreed".to_owned(), json_u64(oracle.agreed));
+        row.insert("missing".to_owned(), json_u64(oracle.missing));
         row.insert(
-            "emitted_compared".to_owned(),
-            json_u64(oracle.emitted_compared),
-        );
-        row.insert("emitted_agreed".to_owned(), json_u64(oracle.emitted_agreed));
-        row.insert("emitted_missing".to_owned(), json_u64(oracle.missing));
-        row.insert(
-            "emitted_unsupported".to_owned(),
+            "unsupported".to_owned(),
             JsonValue::Array(
                 oracle
                     .unsupported
@@ -1101,6 +1203,67 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }
 
+fn tier_summary_json(tier: Test262Tier, summary: Test262TierSummary) -> JsonValue {
+    let mut row = BTreeMap::new();
+    row.insert("passed".to_owned(), json_u64(summary.passed));
+    row.insert("total".to_owned(), json_u64(summary.total));
+    row.insert(
+        "harness_errors".to_owned(),
+        json_u64(summary.harness_errors),
+    );
+    row.insert("emitted".to_owned(), json_u64(summary.emitted));
+    row.insert("deoptimized".to_owned(), json_u64(summary.deoptimized));
+    row.insert("unavailable".to_owned(), json_u64(summary.unavailable));
+    // Every compiled Tier 1 cell is accounted for: `emitted` and `osr` are the
+    // two ways Tier 1 can run compiled code, and `passed` is their
+    // metadata-satisfying subset.
+    row.insert("osr".to_owned(), json_u64(summary.osr));
+    if tier == Test262Tier::Tier1BaselineJit {
+        row.insert(
+            "emitted_passed".to_owned(),
+            json_u64(summary.emitted_passed),
+        );
+        row.insert("osr_passed".to_owned(), json_u64(summary.osr_passed));
+        row.insert(
+            "emitted_not_passed".to_owned(),
+            json_u64(summary.emitted_not_passed()),
+        );
+        row.insert(
+            "osr_not_passed".to_owned(),
+            json_u64(summary.osr_not_passed()),
+        );
+    }
+    JsonValue::Object(row)
+}
+
+fn osr_summary_json(osr: &Test262OsrSummary) -> JsonValue {
+    let mut row = BTreeMap::new();
+    row.insert(
+        "cases_with_compiled_entries".to_owned(),
+        json_u64(osr.cases_with_compiled_entries),
+    );
+    row.insert("compiled_loops".to_owned(), json_u64(osr.compiled_loops));
+    row.insert(
+        "compiled_entries".to_owned(),
+        json_u64(osr.compiled_entries),
+    );
+    row.insert(
+        "compiled_iterations".to_owned(),
+        json_u64(osr.compiled_iterations),
+    );
+    row.insert(
+        "emulated_iterations".to_owned(),
+        json_u64(osr.emulated_iterations),
+    );
+    row.insert("deopts".to_owned(), json_u64(osr.deopts));
+    let mut refusals = BTreeMap::new();
+    for (reason, count) in &osr.refusals {
+        refusals.insert(reason.clone(), json_u64(*count));
+    }
+    row.insert("refusals".to_owned(), JsonValue::Object(refusals));
+    JsonValue::Object(row)
+}
+
 fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> JsonValue {
     let mut tiers = BTreeMap::new();
     for tier in Test262Tier::ALL {
@@ -1118,9 +1281,8 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
             let kind = match (cell.baseline, &cell.outcome) {
                 (Test262BaselineState::Deoptimized, _) => "deoptimized",
                 (Test262BaselineState::Unavailable, _) => "unavailable",
-                (Test262BaselineState::Emitted, _) | (Test262BaselineState::Unreported, Ok(_)) => {
-                    "completion"
-                }
+                (Test262BaselineState::Emitted | Test262BaselineState::Osr, _)
+                | (Test262BaselineState::Unreported, Ok(_)) => "completion",
                 (Test262BaselineState::Unreported, Err(_)) => "harness_error",
             };
             let mut sample = BTreeMap::new();
@@ -1144,6 +1306,23 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
                     );
                 }
             }
+            if let Some(osr) = &cell.osr {
+                sample.insert(
+                    "compiled_entries".to_owned(),
+                    json_u64(osr.compiled_entries),
+                );
+                if !osr.refusals.is_empty() {
+                    sample.insert(
+                        "refusals".to_owned(),
+                        JsonValue::Array(
+                            osr.refusals
+                                .iter()
+                                .map(|reason| JsonValue::String((*reason).to_owned()))
+                                .collect(),
+                        ),
+                    );
+                }
+            }
             samples.push(JsonValue::Object(sample));
             if samples.len() == per_tier {
                 break;
@@ -1158,6 +1337,7 @@ const fn baseline_label(baseline: Test262BaselineState) -> &'static str {
     match baseline {
         Test262BaselineState::Unreported => "unreported",
         Test262BaselineState::Emitted => "emitted",
+        Test262BaselineState::Osr => "osr",
         Test262BaselineState::Deoptimized => "deoptimized",
         Test262BaselineState::Unavailable => "unavailable",
     }
@@ -2114,7 +2294,7 @@ throw new TypeError("x");
         })?;
         // The scripted adapter never reports Emitted, so there is nothing to
         // compare; the oracle block is still emitted.
-        assert_eq!(agreement.emitted_compared, 0);
+        assert_eq!(agreement.compared, 0);
         assert_eq!(agreement.unsupported, [] as [String; 0]);
         assert!(test262_parity_matrix_json(&matrix).contains("\"tier0_oracle\""));
         Ok(())
@@ -2139,6 +2319,7 @@ throw new TypeError("x");
                 } else {
                     Test262BaselineState::Unreported
                 },
+                osr: None,
                 outcome: self.execute(tier, case),
             }
         }
@@ -2168,8 +2349,8 @@ throw new TypeError("x");
         let agreement = matrix.oracle.as_ref().ok_or_else(|| {
             Test262Error::Metadata("oracle agreement was not recorded".to_owned())
         })?;
-        assert_eq!(agreement.emitted_compared, 1);
-        assert_eq!(agreement.emitted_agreed, 0);
+        assert_eq!(agreement.compared, 1);
+        assert_eq!(agreement.agreed, 0);
         assert_eq!(
             agreement.unsupported,
             vec!["language/emitted.js".to_owned()]
@@ -2180,7 +2361,7 @@ throw new TypeError("x");
         let agreement = matrix.oracle.as_ref().ok_or_else(|| {
             Test262Error::Metadata("oracle agreement was not recorded".to_owned())
         })?;
-        assert_eq!(agreement.emitted_compared, 0);
+        assert_eq!(agreement.compared, 0);
         assert_eq!(agreement.missing, 1);
         Ok(())
     }
@@ -2204,6 +2385,7 @@ throw new TypeError("x");
             };
             Test262TierRun {
                 baseline,
+                osr: None,
                 outcome: self.execute(tier, case),
             }
         }

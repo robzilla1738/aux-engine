@@ -88,7 +88,7 @@
     var array_length;
     try {
       array_length = value.length;
-    } catch (error) {
+    } catch {
       array_length = undefined;
     }
     try {
@@ -863,9 +863,9 @@
   // description)`. The rejection is asserted through the same constructor check
   // as `assert_throws_js`, and a fulfilled promise is an unreached() failure so
   // it can never pass silently.
-  function promise_rejects_js(test, expected, promise, description) {
+  function promise_rejects_js(test_object, expected, promise, description) {
     return promise.then(
-      test.unreached_func("Should have rejected: " + (description || "")),
+      test_object.unreached_func("Should have rejected: " + (description || "")),
       function (error) {
         assert_throws_js(
           expected,
@@ -878,9 +878,9 @@
     );
   }
 
-  var promise_rejects_exactly = function (test, expected, promise, description) {
+  var promise_rejects_exactly = function (test_object, expected, promise, description) {
     return promise.then(
-      test.unreached_func("Should have rejected: " + (description || "")),
+      test_object.unreached_func("Should have rejected: " + (description || "")),
       function (error) {
         assert(
           error === expected,

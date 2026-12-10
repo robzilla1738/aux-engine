@@ -988,6 +988,13 @@ impl Tokenizer<'_> {
                     }
                     Some(b'\0') => {
                         self.pos += 1;
+                        // Spec: WHATWG HTML §13.2.6.5 (a U+0000 NULL character token in
+                        // foreign content is an `unexpected-null-character` parse error).
+                        // CDATA sections only occur in foreign content, and the data state
+                        // is the only other producer of `Token::NullChar`, where this error
+                        // is recorded. Reporting it here keeps the tokenizer's one
+                        // diagnostic per NULL invariant that tree construction relies on.
+                        self.record_error_offender("unexpected-null-character");
                         self.emit(Token::NullChar);
                     }
                     None => {
@@ -1053,7 +1060,7 @@ impl Tokenizer<'_> {
                     if target.eq_ignore_ascii_case("xml")
                         || target.eq_ignore_ascii_case("xml-stylesheet")
                     {
-                        self.record_error("unexpected-question-mark-instead-of-tag-name");
+                        self.record_error("disallowed-processing-instruction-target");
                         self.current_comment = format!("?{target}");
                         self.state = TokenizerState::BogusComment;
                     } else {
@@ -1072,7 +1079,7 @@ impl Tokenizer<'_> {
                     self.emit(Token::Eof);
                 }
                 _ => {
-                    self.record_error("unexpected-question-mark-instead-of-tag-name");
+                    self.record_error("invalid-processing-instruction-target");
                     self.current_comment = format!("?{}", self.temp_buf);
                     self.temp_buf.clear();
                     self.state = TokenizerState::BogusComment;

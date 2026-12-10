@@ -42,6 +42,10 @@
 //! that focus on the next read, per the focus fixup rule. `ae_dom` keeps a
 //! separate focus slot for modal dialogs, so a dialog focus set outside the DOM
 //! bridge is not reported by `document.activeElement` in this tier.
+//!
+//! Replaced content lives in `replaced`: image bytes decode through `ae-codec`
+//! into intrinsic sizes, and `<img>` resolves its used content-box size from the
+//! resource state, the dimension attributes, and the cascaded sizes.
 
 use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
@@ -59,6 +63,7 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 pub mod layout_tree;
+pub mod replaced;
 mod selectors;
 pub mod style_element;
 pub mod stylesheets;

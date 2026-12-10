@@ -437,9 +437,9 @@ impl Realm {
                 parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
             compile_module(&entry_script).map_err(|err| VmError::Compile(err.to_string()))?;
         }
+        // The byte loader is borrowed only for graph construction; dynamic
+        // `import()` needs it again from inside the interpreter.
         let prepared = {
-            // The byte loader is borrowed only for graph construction; dynamic
-            // `import()` needs it again from inside the interpreter.
             let byte_loader = self.module_byte_loader.take();
             let graph = crate::module_rec::prepare_graph(modules, entry, byte_loader.as_ref());
             self.module_byte_loader = byte_loader;
@@ -473,13 +473,84 @@ impl Realm {
             mains.push(main);
             eval_pcs.push(compiled.eval_pc);
         }
+        self.with_interp(move |vm| {
+            vm.module_graph = prepared;
+            vm.module_mains = mains;
+            vm.module_eval_pcs = eval_pcs;
+            let ran = (|| {
+                vm.install_module_envs()?;
+                vm.instantiate_modules()?;
+                vm.evaluate_module(entry_index)?;
+                vm.drain_microtasks()?;
+                Ok(())
+            })();
+            match ran {
+                Ok(()) => vm.module_outcome(),
+                Err(fail) => Err(vm.fail_to_vm(fail)),
+            }
+        })
+    }
+
+    fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
+        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
+        let main = link(&mut self.program, compiled)?;
+        self.with_interp(move |vm| vm.run(main))
+    }
+
+    /// Runs every timer due at or before `now_ms`.
+    ///
+    /// Spec: WHATWG HTML §8.6.1 and §8.4. The embedder owns the clock: this is
+    /// the only way a `setTimeout`/`setInterval` callback runs, so a harness
+    /// that pumps fixed instants is reproducible. `now_ms` is monotonic for
+    /// timer purposes; a value behind the last pump is clamped forward.
+    ///
+    /// Callbacks run with the realm's global object as `this`, in
+    /// `(deadline, id)` order, and each one is followed by a microtask
+    /// checkpoint. An uncaught callback exception is reported in
+    /// [`TimerOutcome::errors`] and does not stop the pump; a host failure
+    /// aborts it.
+    ///
+    /// # Errors
+    /// The interpreter could not be set up or the heap failed.
+    pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
+        self.with_interp(|vm| match vm.timer_pump(now_ms) {
+            Ok(outcome) => Ok(outcome),
+            Err(fail) => Err(vm.fail_to_vm(fail)),
+        })
+    }
+
+    /// The earliest pending timer deadline, or `None` when the queue is empty.
+    ///
+    /// A deterministic event-loop pump advances its clock to this instant and
+    /// calls [`Realm::run_due_timers`], so no wall-clock sleeping is needed.
+    ///
+    /// # Errors
+    /// The interpreter could not be set up or the heap failed.
+    pub fn next_timer_deadline(&mut self) -> Result<Option<i64>, VmError> {
+        self.with_interp(|vm| match vm.timers_next_deadline() {
+            Ok(deadline) => Ok(deadline),
+            Err(fail) => Err(vm.fail_to_vm(fail)),
+        })
+    }
+
+    /// Runs `run` with one live interpreter over this realm's heap.
+    ///
+    /// The realm's side state moves into the interpreter and every host object
+    /// moves back out, so a nested host call during the epoch (a timer, a DOM
+    /// listener, `import()`) sees the same realm. Script, module, and timer
+    /// evaluation differ only in the closure; a setup failure restores the
+    /// host objects exactly as a successful epoch would.
+    fn with_interp<T>(
+        &mut self,
+        run: impl for<'gc> FnOnce(&mut Interp<'gc>) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        let program = self.program.clone();
         let symbols = std::mem::take(&mut self.symbols);
         let symbol_registry = std::mem::take(&mut self.symbol_registry);
         let bigints = std::mem::take(&mut self.bigints);
         let regexp_statics = std::mem::take(&mut self.regexp_statics);
         let prng = self.prng;
         let buffer_registry = self.buffer_registry;
-        let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
         let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
@@ -504,116 +575,7 @@ impl Realm {
             vm.script_referrer = script_referrer;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
-            vm.module_graph = prepared;
-            vm.module_mains = mains;
-            vm.module_eval_pcs = eval_pcs;
-            let ran = (|| {
-                vm.install_module_envs()?;
-                vm.instantiate_modules()?;
-                vm.evaluate_module(entry_index)?;
-                vm.drain_microtasks()?;
-                Ok(())
-            })();
-            let result = match ran {
-                Ok(()) => vm.module_outcome(),
-                Err(fail) => Err(vm.fail_to_vm(fail)),
-            };
-            let program = std::mem::replace(
-                &mut vm.program,
-                Program {
-                    constants: Vec::new(),
-                    functions: Vec::new(),
-                    main: 0,
-                },
-            );
-            Ok((
-                result,
-                program,
-                vm.symbols,
-                vm.symbol_registry,
-                vm.bigints,
-                vm.regexp_statics,
-                vm.prng,
-                vm.web_storage_host.take(),
-                vm.dom_host.take(),
-                vm.module_loader.take(),
-                vm.module_byte_loader.take(),
-            ))
-        });
-        match packed {
-            Ok((
-                result,
-                program,
-                symbols,
-                symbol_registry,
-                bigints,
-                regexp_statics,
-                prng,
-                host,
-                dom,
-                loader,
-                byte_loader,
-            )) => {
-                self.program = program;
-                self.symbols = symbols;
-                self.symbol_registry = symbol_registry;
-                self.bigints = bigints;
-                self.regexp_statics = regexp_statics;
-                self.prng = prng;
-                self.web_storage_host = host.or(web_storage_host);
-                self.dom_host = dom.or(dom_host);
-                self.module_loader = loader.or(module_loader);
-                self.module_byte_loader = byte_loader.or(module_byte_loader);
-                result
-            }
-            Err(error) => {
-                self.web_storage_host = web_storage_host;
-                self.dom_host = dom_host;
-                self.module_loader = module_loader;
-                self.module_byte_loader = module_byte_loader;
-                Err(error)
-            }
-        }
-    }
-
-    fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
-        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
-        let main = link(&mut self.program, compiled)?;
-        let symbols = std::mem::take(&mut self.symbols);
-        let symbol_registry = std::mem::take(&mut self.symbol_registry);
-        let bigints = std::mem::take(&mut self.bigints);
-        let regexp_statics = std::mem::take(&mut self.regexp_statics);
-        let prng = self.prng;
-        let buffer_registry = self.buffer_registry;
-        let program = self.program.clone();
-        let mut web_storage_host = self.web_storage_host.take();
-        let mut dom_host = self.dom_host.take();
-        let mut module_loader = self.module_loader.take();
-        let mut module_byte_loader = self.module_byte_loader.take();
-        let script_referrer = self.script_referrer.clone();
-        let instruction_fuel = self.instruction_fuel;
-        let packed = self.heap.mutate(|scope| {
-            let mut vm = match Interp::boot(
-                scope,
-                program,
-                symbols,
-                symbol_registry,
-                bigints,
-                regexp_statics,
-                prng,
-                buffer_registry,
-            ) {
-                Ok(vm) => vm,
-                Err(err) => return Err(err),
-            };
-            vm.web_storage_host = web_storage_host.take();
-            vm.dom_host = dom_host.take();
-            vm.module_loader = module_loader.take();
-            vm.module_byte_loader = module_byte_loader.take();
-            vm.script_referrer = script_referrer;
-            vm.module_parent = Some(vm.lexical);
-            vm.fuel = instruction_fuel;
-            let result = vm.run(main);
+            let result = run(&mut vm);
             let program = std::mem::replace(
                 &mut vm.program,
                 Program {
@@ -963,6 +925,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
+        (native::TIMER_REGISTRY_ROOT, &boot.timers),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1665,8 +1628,10 @@ mod dom_event;
 mod exec_eval;
 mod exec_run;
 mod promise;
+mod timers;
 mod web_storage;
 
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;
 pub(crate) use promise::CombinatorKind;
+pub use timers::TimerOutcome;

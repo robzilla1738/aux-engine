@@ -1036,9 +1036,19 @@ pub(crate) const N_RE_SYM_REPLACE: u32 = 470;
 pub(crate) const N_RE_SYM_SPLIT: u32 = 471;
 pub(crate) const N_RE_SYM_MATCHALL: u32 = 472;
 pub(crate) const N_STR_MATCHALL: u32 = 473;
+// WHATWG HTML §8.6 timer globals. Both clear operations share one
+// implementation, but the two interfaces keep distinct ids so a future
+// Web IDL `[LegacyUnforgeable]` or throttling difference has a seam.
+pub(crate) const N_SET_TIMEOUT: u32 = 1033;
+pub(crate) const N_CLEAR_TIMEOUT: u32 = 1034;
+pub(crate) const N_SET_INTERVAL: u32 = 1035;
+pub(crate) const N_CLEAR_INTERVAL: u32 = 1036;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
+/// Hidden root of the timer queue (WHATWG HTML §8.6). The array holds timer
+/// record objects plus the `now`/`next` bookkeeping properties.
+pub(crate) const TIMER_REGISTRY_ROOT: &str = "web.timers";
 
 /// Canonical size of a realm's intrinsic table: the 40 realm intrinsics
 /// `$262.createRealm` swaps, followed by the 12 typed array prototypes.
@@ -1117,6 +1127,8 @@ pub(crate) struct Boot {
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 12],
     pub symbol_keys: Root<JsCell>,
+    /// The timer queue root (WHATWG HTML §8.6).
+    pub timers: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -3544,6 +3556,68 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         date_proto,
     )?;
 
+    // Spec: WHATWG HTML §8.6 (`WindowOrWorkerGlobalScope` timers). Timers are
+    // deterministic by construction: the host owns the clock and pumps
+    // `Realm::run_due_timers`, so the queue starts empty at clock 0 with the
+    // next id at 1. One rooted array holds every record, which keeps the queue
+    // alive across the per-evaluation interpreter epoch and across a realm
+    // snapshot (the root travels with the heap image).
+    let timers = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(array_proto);
+        cell
+    })?;
+    def_num(
+        scope,
+        timers,
+        "now",
+        value::float_bits(0.0),
+        true,
+        false,
+        false,
+    )?;
+    def_num(
+        scope,
+        timers,
+        "next",
+        value::float_bits(1.0),
+        true,
+        false,
+        false,
+    )?;
+    for method in [
+        Method {
+            name: "setTimeout",
+            id: N_SET_TIMEOUT,
+            length: 1,
+        },
+        Method {
+            name: "clearTimeout",
+            id: N_CLEAR_TIMEOUT,
+            length: 1,
+        },
+        Method {
+            name: "setInterval",
+            id: N_SET_INTERVAL,
+            length: 1,
+        },
+        Method {
+            name: "clearInterval",
+            id: N_CLEAR_INTERVAL,
+            length: 1,
+        },
+    ] {
+        let func = make_fn(
+            scope,
+            method.name,
+            method.length,
+            method.id,
+            function_proto,
+            false,
+        )?;
+        def_gc(scope, global, method.name, func, true, false, true)?;
+    }
+
     let lexical = blank(scope, KIND_ENV)?;
 
     // Realm capture for the constructor inventory: every function installed
@@ -3701,6 +3775,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
+        timers: scope.root(timers)?,
     };
     // A realm's canonical intrinsic table: `$262.createRealm` eval and every
     // realm-relative intrinsic lookup (GetFunctionRealm twins) read the same
@@ -4799,6 +4874,22 @@ pub(crate) fn call<'gc>(
         N_EVENT_CANCEL_BUBBLE_SET => vm.dom_event_set_cancel_bubble(this, arg(0)),
         N_EVENT_RETURN_VALUE => vm.dom_event_return_value(this),
         N_EVENT_RETURN_VALUE_SET => vm.dom_event_set_return_value(this, arg(0)),
+        N_SET_TIMEOUT => vm.timer_schedule(
+            arg(0),
+            arg(1),
+            args.get(2..).unwrap_or(&[]),
+            false,
+            args.len(),
+        ),
+        N_CLEAR_TIMEOUT => vm.timer_clear(arg(0), args.len()),
+        N_SET_INTERVAL => vm.timer_schedule(
+            arg(0),
+            arg(1),
+            args.get(2..).unwrap_or(&[]),
+            true,
+            args.len(),
+        ),
+        N_CLEAR_INTERVAL => vm.timer_clear(arg(0), args.len()),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)

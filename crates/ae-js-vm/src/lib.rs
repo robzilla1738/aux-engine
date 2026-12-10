@@ -89,7 +89,7 @@ mod regex_cache;
 mod temporal;
 mod value;
 
-pub use exec::{EvalOutcome, Realm, RealmSnapshot, VmError};
+pub use exec::{EvalOutcome, Realm, RealmSnapshot, TimerOutcome, VmError};
 
 /// Resolves `spec` against the directory of `base` the same way module evaluation does.
 ///
@@ -5572,6 +5572,10 @@ mod language_edge_tests {
         Realm::with_config(test_config())
     }
 
+    fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
+        Ok(realm.eval(source)?.value)
+    }
+
     /// A roomier cage for the cross-realm tests: `$262.createRealm` bootstraps
     /// a complete second intrinsic graph, which the narrow shared test cage
     /// cannot hold.
@@ -6168,6 +6172,162 @@ mod language_edge_tests {
             )?
             .value;
         assert_eq!(value, "true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn timers_wait_for_the_host_pump_and_keep_order() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var order = [];
+             setTimeout(function (tag) { order.push(tag); }, 30, 'third');
+             setTimeout(function (tag) { order.push(tag); }, 5, 'first');
+             setTimeout(function (tag) { order.push(tag); }, 5, 'second');",
+        )?;
+        // Nothing runs until the host pumps the clock (WHATWG HTML §8.6.1).
+        assert_eq!(eval(&mut realm, "order.length")?, "0");
+        assert_eq!(realm.next_timer_deadline()?, Some(5));
+        let first = realm.run_due_timers(5)?;
+        assert_eq!(first.fired, 2);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(eval(&mut realm, "order.join(',')")?, "first,second");
+        assert_eq!(realm.next_timer_deadline()?, Some(30));
+        let second = realm.run_due_timers(30)?;
+        assert_eq!(second.fired, 1);
+        assert_eq!(eval(&mut realm, "order.join(',')")?, "first,second,third");
+        assert_eq!(realm.next_timer_deadline()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn timer_callbacks_get_window_this_and_extra_arguments() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var seen = [];
+             setTimeout(function (a, b) {
+               seen.push(this === globalThis, a, b, arguments.length);
+             }, 0, 7, 'x');",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 1);
+        assert_eq!(eval(&mut realm, "seen.join(',')")?, "true,7,x,2");
+        Ok(())
+    }
+
+    #[test]
+    fn clear_timeout_and_clear_interval_stop_pending_timers() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var hits = 0;
+             var cancelled = setTimeout(function () { hits += 100; }, 1);
+             clearTimeout(cancelled);
+             var ticks = setInterval(function () { hits += 1; }, 2);
+             var stopAfter = setTimeout(function () { clearInterval(ticks); }, 7);",
+        )?;
+        // The cancelled one-shot never runs. The interval repeats at 2, 4, and
+        // 6; the 7 ms one-shot then clears it, so nothing fires at 8 or later.
+        assert_eq!(realm.run_due_timers(2)?.fired, 1);
+        assert_eq!(realm.run_due_timers(4)?.fired, 1);
+        assert_eq!(realm.run_due_timers(6)?.fired, 1);
+        assert_eq!(eval(&mut realm, "hits")?, "3");
+        let stop = realm.run_due_timers(7)?;
+        assert_eq!(stop.fired, 1);
+        assert_eq!(realm.next_timer_deadline()?, None);
+        let after = realm.run_due_timers(100)?;
+        assert_eq!(after.fired, 0);
+        assert_eq!(eval(&mut realm, "hits")?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn timers_scheduled_by_a_callback_run_in_the_same_pump() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var chain = [];
+             setTimeout(function () {
+               chain.push(1);
+               setTimeout(function () { chain.push(2); }, 0);
+             }, 0);",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 2);
+        assert_eq!(eval(&mut realm, "chain.join(',')")?, "1,2");
+        Ok(())
+    }
+
+    #[test]
+    fn timer_callback_exceptions_are_data_and_do_not_stop_the_pump() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var after = false;
+             setTimeout(function () { throw new TypeError('boom'); }, 0);
+             setTimeout(function () { after = true; }, 0);",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 2);
+        assert_eq!(outcome.errors, vec!["TypeError: boom".to_owned()]);
+        assert_eq!(eval(&mut realm, "after")?, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn the_clock_is_monotonic_for_timer_pumps() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var clock = [];
+             var id = setInterval(function () { clock.push(1); }, 5);",
+        )?;
+        assert_eq!(realm.run_due_timers(5)?.fired, 1);
+        // A pump behind the last instant is clamped forward, so the interval
+        // does not replay the tick it already ran.
+        assert_eq!(realm.run_due_timers(0)?.fired, 0);
+        assert_eq!(eval(&mut realm, "clock.length")?, "1");
+        assert_eq!(eval(&mut realm, "clearInterval(id), clock.length")?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_timers_survive_a_realm_snapshot() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var fired = 0; setTimeout(function () { fired = 1; }, 5);",
+        )?;
+        let saved = realm.snapshot()?;
+        realm.restore(&saved)?;
+        assert_eq!(realm.next_timer_deadline()?, Some(5));
+        assert_eq!(realm.run_due_timers(5)?.fired, 1);
+        assert_eq!(eval(&mut realm, "fired")?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn timer_arguments_are_validated_before_any_record_is_stored() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let Err(missing) = realm.eval("setTimeout()") else {
+            return Err(VmError::Host("setTimeout() accepted no handler".to_owned()));
+        };
+        assert!(
+            missing.to_string().contains("1 argument required"),
+            "unexpected error: {missing}"
+        );
+        let Err(not_callable) = realm.eval("setTimeout('alert(1)', 0)") else {
+            return Err(VmError::Host("a string handler was accepted".to_owned()));
+        };
+        assert!(
+            not_callable.to_string().contains("not of type 'Function'"),
+            "unexpected error: {not_callable}"
+        );
+        assert_eq!(realm.next_timer_deadline()?, None);
+        assert_eq!(eval(&mut realm, "typeof setTimeout")?, "function");
+        assert_eq!(eval(&mut realm, "setTimeout.length")?, "1");
+        assert_eq!(eval(&mut realm, "setInterval.length")?, "1");
         Ok(())
     }
 }

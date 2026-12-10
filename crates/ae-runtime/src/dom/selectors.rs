@@ -5,7 +5,7 @@
 //! (§18 evaluating a selector against a tree, §8.4 `:scope`).
 //!
 //! The DOM crate owns the tree; the style crate owns selector parsing and matching. This
-//! module is the adapter between them: [`DomElement`] projects one [`NodeSlot`] onto
+//! module is the adapter between them: [`StyleElement`] projects one [`NodeSlot`] onto
 //! [`ae_style::element::Element`], and the query functions hand the style matcher the
 //! candidate list in document order. No selector logic lives here beyond the
 //! `getElementsBy*` name filters, which DOM defines as string comparisons rather than
@@ -16,11 +16,12 @@ use std::collections::HashMap;
 use ae_base::NodeSlot;
 use ae_css::selector::{SelectorList, parse_selector_list_str};
 use ae_dom::{Document, DomError, Namespace};
-use ae_style::element::{Element, ElementState};
+use ae_style::element::Element;
 use ae_style::matcher::{MatchingContext, matches_selector_list};
 
+use super::style_element::StyleElement;
+
 const NODE_TYPE_ELEMENT: u16 = 1;
-const NODE_TYPE_DOCUMENT: u16 = 9;
 
 /// Why a selector query failed.
 #[derive(Debug)]
@@ -37,159 +38,6 @@ impl From<DomError> for SelectorError {
     }
 }
 
-/// One element handle borrowing the document it belongs to.
-///
-/// Spec: W3C Selectors Level 4 §18. `Clone` is cheap, equality is (document, slot) identity,
-/// and every accessor reads the tree on demand, so a query sees the live tree.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DomElement<'a> {
-    document: &'a Document,
-    slot: NodeSlot,
-}
-
-impl PartialEq for DomElement<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.slot == other.slot && std::ptr::eq(self.document, other.document)
-    }
-}
-
-impl<'a> DomElement<'a> {
-    /// Wraps `slot`; the caller guarantees it is a live element.
-    const fn new(document: &'a Document, slot: NodeSlot) -> Self {
-        Self { document, slot }
-    }
-
-    /// Attribute text, or `None` when absent or the slot is not an element.
-    fn attr(&self, name: &str) -> Option<String> {
-        self.document
-            .attribute(self.slot, name)
-            .ok()
-            .flatten()
-            .map(str::to_owned)
-    }
-
-    /// First element child, skipping text, comments, and doctypes.
-    fn child_element(&self) -> Option<Self> {
-        let mut child = self.document.first_child(self.slot).ok().flatten();
-        while let Some(node) = child {
-            if is_element(self.document, node) {
-                return Some(Self::new(self.document, node));
-            }
-            child = self.document.next_sibling(node).ok().flatten();
-        }
-        None
-    }
-
-    /// Adjacent element sibling in `forward` direction.
-    fn sibling_element(&self, forward: bool) -> Option<Self> {
-        let mut sibling = if forward {
-            self.document.next_sibling(self.slot).ok().flatten()
-        } else {
-            self.document.previous_sibling(self.slot).ok().flatten()
-        };
-        while let Some(node) = sibling {
-            if is_element(self.document, node) {
-                return Some(Self::new(self.document, node));
-            }
-            sibling = if forward {
-                self.document.next_sibling(node).ok().flatten()
-            } else {
-                self.document.previous_sibling(node).ok().flatten()
-            };
-        }
-        None
-    }
-}
-
-impl Element for DomElement<'_> {
-    fn tag_name(&self) -> String {
-        // Element local names are stored ASCII-lowercase for HTML and verbatim otherwise
-        // (`Document::create_element_ns`), which is exactly Selectors 4 §4.3's comparison
-        // basis for the `Element` trait.
-        self.document
-            .element_local_name(self.slot)
-            .map(str::to_owned)
-            .unwrap_or_default()
-    }
-
-    fn namespace(&self) -> String {
-        self.document
-            .element_namespace_uri(self.slot)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    fn id(&self) -> Option<String> {
-        self.attr("id")
-    }
-
-    fn has_class(&self, class: &str) -> bool {
-        self.class_attr()
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|token| token == class))
-    }
-
-    fn class_attr(&self) -> Option<String> {
-        self.attr("class")
-    }
-
-    fn attribute(&self, name: &str) -> Option<String> {
-        self.attr(name)
-    }
-
-    fn parent_element(&self) -> Option<Self> {
-        let parent = self.document.parent(self.slot).ok().flatten()?;
-        is_element(self.document, parent).then(|| Self::new(self.document, parent))
-    }
-
-    fn prev_sibling_element(&self) -> Option<Self> {
-        self.sibling_element(false)
-    }
-
-    fn next_sibling_element(&self) -> Option<Self> {
-        self.sibling_element(true)
-    }
-
-    fn first_child_element(&self) -> Option<Self> {
-        self.child_element()
-    }
-
-    fn is_empty_element(&self) -> bool {
-        // `:empty` looks at every child node, so a text or comment child defeats it.
-        self.document
-            .first_child(self.slot)
-            .ok()
-            .flatten()
-            .is_none()
-    }
-
-    fn is_root(&self) -> bool {
-        // WHATWG DOM §4.5: the document element is the element whose parent is the document.
-        self.document
-            .parent(self.slot)
-            .ok()
-            .flatten()
-            .is_some_and(|parent| self.document.node_type(parent) == Ok(NODE_TYPE_DOCUMENT))
-    }
-
-    fn state(&self) -> ElementState {
-        // No interactive state is tracked on `ae-dom` yet, so state pseudo-classes are false.
-        ElementState::default()
-    }
-
-    fn lang(&self) -> Option<String> {
-        self.attr("lang")
-    }
-
-    fn directionality(&self) -> String {
-        match self.attr("dir").as_deref() {
-            Some(dir) if dir.eq_ignore_ascii_case("rtl") => "rtl".to_owned(),
-            _ => "ltr".to_owned(),
-        }
-    }
-}
-
 fn is_element(document: &Document, node: NodeSlot) -> bool {
     document.node_type(node) == Ok(NODE_TYPE_ELEMENT)
 }
@@ -201,13 +49,13 @@ fn is_element(document: &Document, node: NodeSlot) -> bool {
 /// descendants but bind `:scope` to the scope element.
 struct Scope<'a> {
     root: NodeSlot,
-    element: Option<DomElement<'a>>,
+    element: Option<StyleElement<'a>>,
 }
 
 impl<'a> Scope<'a> {
     fn new(document: &'a Document, node: NodeSlot) -> Result<Self, DomError> {
         let element = if document.node_type(node)? == NODE_TYPE_ELEMENT {
-            Some(DomElement::new(document, node))
+            Some(StyleElement::new(document, node))
         } else {
             None
         };
@@ -220,7 +68,7 @@ impl<'a> Scope<'a> {
     fn context<'b>(
         &'b self,
         namespaces: &'b HashMap<String, String>,
-    ) -> MatchingContext<'b, DomElement<'a>> {
+    ) -> MatchingContext<'b, StyleElement<'a>> {
         MatchingContext {
             scope: self.element.as_ref(),
             pseudo: None,
@@ -273,7 +121,7 @@ pub(crate) fn query_selector(
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     for node in descendant_elements(document, scope.root)? {
-        if matches_selector_list(&list, &DomElement::new(document, node), &context) {
+        if matches_selector_list(&list, &StyleElement::new(document, node), &context) {
             return Ok(Some(node));
         }
     }
@@ -296,7 +144,7 @@ pub(crate) fn query_selector_all(
     let context = scope.context(&namespaces);
     let mut matches = Vec::new();
     for node in descendant_elements(document, scope.root)? {
-        if matches_selector_list(&list, &DomElement::new(document, node), &context) {
+        if matches_selector_list(&list, &StyleElement::new(document, node), &context) {
             matches.push(node);
         }
     }
@@ -316,7 +164,7 @@ pub(crate) fn matches_selector(
 ) -> Result<bool, SelectorError> {
     let list = parse(selector)?;
     let namespaces = HashMap::new();
-    let element = DomElement::new(document, element);
+    let element = StyleElement::new(document, element);
     let context = MatchingContext {
         scope: Some(&element),
         pseudo: None,
@@ -341,7 +189,7 @@ pub(crate) fn closest(
 ) -> Result<Option<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
     let namespaces = HashMap::new();
-    let start = DomElement::new(document, element);
+    let start = StyleElement::new(document, element);
     let context = MatchingContext {
         scope: Some(&start),
         pseudo: None,
@@ -353,7 +201,7 @@ pub(crate) fn closest(
     let mut current = Some(start);
     while let Some(candidate) = current {
         if matches_selector_list(&list, &candidate, &context) {
-            return Ok(Some(candidate.slot));
+            return Ok(Some(candidate.node()));
         }
         current = candidate.parent_element();
     }
@@ -453,7 +301,7 @@ mod tests {
     /// One small `ae-dom` tree shared by the adapter tests.
     ///
     /// Spec: W3C Selectors Level 4 §4-§13 selector forms evaluated against a real
-    /// [`ae_dom::Document`] through [`DomElement`].
+    /// [`ae_dom::Document`] through [`StyleElement`].
     struct Sample {
         document: Document,
         html: NodeSlot,

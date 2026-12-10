@@ -951,9 +951,11 @@ fn execute_case_matrix(
                 | Test262BaselineState::Deoptimized
                 | Test262BaselineState::Unavailable => false,
             },
-            Test262Tier::Tier0Interpreter
-            | Test262Tier::Tier2FastOptimizingJit
-            | Test262Tier::Tier3PeakOptimizingCompiler => {
+            // Tier 2 is the guarded-region engine: like Tier 1 it is evidence
+            // only when compiled code actually ran. Tier 3 has no engine yet,
+            // so its cells pass from an `Unreported` row.
+            Test262Tier::Tier2FastOptimizingJit => run.baseline == Test262BaselineState::Emitted,
+            Test262Tier::Tier0Interpreter | Test262Tier::Tier3PeakOptimizingCompiler => {
                 run.baseline == Test262BaselineState::Unreported
             }
         };

@@ -120,7 +120,8 @@ use ae_js_syntax::parse_script;
 use ae_js_vm::jit::Tier1Executor;
 
 pub use ae_js_vm::jit::{
-    Bailout, BailoutReason, PropertyCacheReport, PropertyCacheState, PropertySiteKind, Tier1Options,
+    Bailout, BailoutReason, PropertyCacheReport, PropertyCacheState, PropertySiteKind,
+    Tier1Execution, Tier1Options,
 };
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
@@ -374,6 +375,27 @@ impl Tier1Program {
     #[must_use]
     pub fn code(&self) -> &ae_codegen::CompiledCode {
         &self.code
+    }
+
+    /// Installs and runs this region in an already-prepared `realm`.
+    ///
+    /// The realm's globals (Test262 harness includes, host preludes) are
+    /// visible to `source`, while only `source`'s entry function is planned.
+    /// `completed > 0` means the compiled region actually ran; a bailout is
+    /// reported in the execution, never as an error.
+    ///
+    /// # Errors
+    /// Returns [`BaselineError`] for a host or interpreter failure.
+    pub fn eval_in(
+        self,
+        realm: &mut Realm,
+        source: &str,
+        options: Tier1Options,
+    ) -> Result<Tier1Execution, BaselineError> {
+        let plan = self.plan.clone();
+        realm
+            .eval_tier1(source, &plan, Box::new(self), options)
+            .map_err(BaselineError::Interpreter)
     }
 }
 

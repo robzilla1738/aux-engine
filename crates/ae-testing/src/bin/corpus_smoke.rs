@@ -285,15 +285,7 @@ fn smoke_test262(adapter: &str, corpus: &Path, out: &Path) -> Result<(), String>
     // an external process cannot provide. The smoke gate therefore checks the
     // interpreter and the two unreported-state tiers; the native adapter's
     // Tier 1 cell is measured by `test262_runner` and the differential oracle.
-    let matrix = run_test262_tier_matrix(
-        &cases,
-        &executor,
-        &[
-            Test262Tier::Tier0Interpreter,
-            Test262Tier::Tier2FastOptimizingJit,
-            Test262Tier::Tier3PeakOptimizingCompiler,
-        ],
-    );
+    let matrix = run_test262_tier_matrix(&cases, &executor, &[Test262Tier::Tier0Interpreter]);
     write(out, test262_parity_matrix_json(&matrix))?;
     let unmet_expectations = matrix
         .cases

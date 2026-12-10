@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use ae_jit::{BaselineError as JitError, NumericLoopCompiler};
+use ae_jit::{BaselineError as JitError, NumericLoopCompiler, Tier1Options};
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
     ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, UnaryOp, parse_script,
@@ -927,6 +927,86 @@ impl AeJsVmTest262Executor {
         &self.harness_dir
     }
 
+    /// Runs the case through the guarded-region compiler (Tier 2).
+    ///
+    /// A case is Tier 2 only when at least one strictness variant actually
+    /// entered and completed a compiled region; a plan refusal or a run whose
+    /// regions all bailed out is `Deoptimized`/`Unavailable`, never a pass.
+    /// The completion is the real interpreter completion with the region
+    /// installed, so metadata is evaluated exactly as Tier 0 evaluates it.
+    fn execute_tier2(&self, case: &Test262Case) -> Test262TierRun {
+        if let Err(err) = validate_mode_flags(case) {
+            return Test262TierRun {
+                baseline: Test262BaselineState::Unreported,
+                osr: None,
+                outcome: Err(err),
+            };
+        }
+        if case.metadata.flags.contains("module") {
+            return Test262TierRun {
+                baseline: Test262BaselineState::Unavailable,
+                osr: None,
+                outcome: Err(execution_error(
+                    "tier2-fast-optimizing-jit is unavailable: module evaluation is not a guarded region".to_owned(),
+                )),
+            };
+        }
+        if case.metadata.flags.contains("async") {
+            return Test262TierRun {
+                baseline: Test262BaselineState::Unavailable,
+                osr: None,
+                outcome: Err(execution_error(
+                    "tier2-fast-optimizing-jit is unavailable: async tests need an event loop"
+                        .to_owned(),
+                )),
+            };
+        }
+        let mut completions = Vec::new();
+        let mut compiled_any = false;
+        let mut refusal: Option<String> = None;
+        for strict in strict_modes(&case.metadata) {
+            match self.execute_region_variant(case, strict) {
+                Ok(Ok((completion, compiled))) => {
+                    completions.push(completion);
+                    compiled_any |= compiled;
+                }
+                Ok(Err(reason)) => {
+                    if refusal.is_none() {
+                        refusal = Some(reason);
+                    }
+                }
+                Err(err) => {
+                    return Test262TierRun {
+                        baseline: Test262BaselineState::Unreported,
+                        osr: None,
+                        outcome: Err(err),
+                    };
+                }
+            }
+        }
+        if completions.is_empty() {
+            let reason = refusal.unwrap_or_else(|| "no guarded region".to_owned());
+            return Test262TierRun {
+                baseline: Test262BaselineState::Unavailable,
+                osr: None,
+                outcome: Err(execution_error(format!(
+                    "tier2-fast-optimizing-jit unavailable: {reason}"
+                ))),
+            };
+        }
+        let outcome = aggregate_mode_completions(&case.metadata, completions);
+        let baseline = if compiled_any {
+            Test262BaselineState::Emitted
+        } else {
+            Test262BaselineState::Deoptimized
+        };
+        Test262TierRun {
+            baseline,
+            osr: None,
+            outcome,
+        }
+    }
+
     fn execute_tier0(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
         validate_mode_flags(case)?;
         if let Some((feature, reason)) = case
@@ -1101,6 +1181,49 @@ impl AeJsVmTest262Executor {
         }
     }
 
+    /// Runs one strictness variant through the guarded-region compiler.
+    ///
+    /// `Ok(Err(reason))` is a typed plan refusal (no region exists), not a
+    /// completion. `Ok(Ok((completion, compiled)))` reports whether compiled
+    /// code actually ran; an interpreted result after a guard bailout is
+    /// `false`, so installing a planner is never evidence by itself.
+    fn execute_region_variant(
+        &self,
+        case: &Test262Case,
+        strict: bool,
+    ) -> Result<Result<(JsCompletion, bool), String>, Test262ExecutionError> {
+        let mut realm = self.prepare_realm(case)?;
+        let strict_source;
+        let source = if strict {
+            strict_source = format!("\"use strict\";\n{}", case.source);
+            strict_source.as_str()
+        } else {
+            case.source.as_str()
+        };
+        // A parse/bytecode rejection is a typed plan refusal, not a harness
+        // failure: Tier 0 may still execute the same source (for example a
+        // legacy octal literal in a non-strict test).
+        let planned = match ae_jit::tier1(source) {
+            Ok(planned) => planned,
+            Err(err) => return Ok(Err(format!("plan failed: {err}"))),
+        };
+        let program = match planned {
+            Ok(program) => program,
+            Err(reason) => return Ok(Err(reason.to_string())),
+        };
+        let execution = program
+            .eval_in(&mut realm, source, Tier1Options::default())
+            .map_err(|err| {
+                execution_error(format!(
+                    "tier2 guarded-region run failed for {}: {err}",
+                    case.test_id
+                ))
+            })?;
+        let compiled = execution.completed > 0;
+        let completion = completion_from_vm(Ok(execution.outcome))?;
+        Ok(Ok((completion, compiled)))
+    }
+
     fn execute_module(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
         let mut realm = Realm::new().map_err(|err| {
             execution_error(format!(
@@ -1165,6 +1288,65 @@ impl AeJsVmTest262Executor {
     ) -> Result<JsCompletion, Test262ExecutionError> {
         self.execute_variant_observed(case, strict, false)
             .map(|(completion, _)| completion)
+    }
+
+    /// Creates the realm every non-module tier runs in: host preludes,
+    /// Test262 harness includes, module loader, and the cooperative fuel budget.
+    fn prepare_realm(&self, case: &Test262Case) -> Result<Realm, Test262ExecutionError> {
+        let mut realm = Realm::new().map_err(|err| {
+            execution_error(format!(
+                "create an ae-js-vm realm for {}: {err}",
+                case.test_id
+            ))
+        })?;
+        // A pathological or non-terminating program must not consume a worker
+        // forever: one hundred million bytecode instructions is orders of
+        // magnitude beyond any legitimate Test262 test and bounds the worst
+        // case cooperatively. Fuel exhaustion surfaces as a host error and is
+        // counted as a failure, never a pass.
+        realm.set_instruction_fuel(100_000_000);
+        install_module_loader(&mut realm, case);
+        if let Err(err) = realm.eval(PRINT_PRELUDE) {
+            return Err(execution_error(format!(
+                "host print prelude did not complete normally: {err}"
+            )));
+        }
+        if let Err(err) = realm.eval(AGENT_PRELUDE) {
+            return Err(execution_error(format!(
+                "host agent prelude did not complete normally: {err}"
+            )));
+        }
+        if case.metadata.flags.contains("CanBlockIsFalse")
+            && let Err(err) = realm.eval(CANNOT_BLOCK_PRELUDE)
+        {
+            return Err(execution_error(format!(
+                "host cannot-block prelude did not complete normally: {err}"
+            )));
+        }
+        if case.metadata.flags.contains("CanBlockIsTrue")
+            && let Err(err) = realm.eval(CAN_BLOCK_PRELUDE)
+        {
+            return Err(execution_error(format!(
+                "host can-block prelude did not complete normally: {err}"
+            )));
+        }
+        if !case.metadata.flags.contains("raw") {
+            for include in harness_include_names(&case.metadata) {
+                let key = normalize_include_name(include)?;
+                let source = self.harness_files.get(&key).ok_or_else(|| {
+                    execution_error(format!(
+                        "harness include '{include}' was not found below {}",
+                        self.harness_dir.display()
+                    ))
+                })?;
+                if let Err(err) = realm.eval(source) {
+                    return Err(execution_error(format!(
+                        "harness include '{include}' did not complete normally: {err}"
+                    )));
+                }
+            }
+        }
+        Ok(realm)
     }
 
     /// One strictness variant in a fresh realm, optionally with loop OSR armed.
@@ -1314,17 +1496,16 @@ impl Test262Executor for AeJsVmTest262Executor {
                 outcome: self.execute_tier0(case),
             },
             Test262Tier::Tier1BaselineJit => self.execute_tier1(case),
-            Test262Tier::Tier2FastOptimizingJit | Test262Tier::Tier3PeakOptimizingCompiler => {
-                Test262TierRun {
-                    baseline: Test262BaselineState::Unavailable,
-                    osr: None,
-                    outcome: Err(execution_error(format!(
-                        "{} is unavailable: this adapter only executes the real ae-js-vm Tier 0 \
+            Test262Tier::Tier2FastOptimizingJit => self.execute_tier2(case),
+            Test262Tier::Tier3PeakOptimizingCompiler => Test262TierRun {
+                baseline: Test262BaselineState::Unavailable,
+                osr: None,
+                outcome: Err(execution_error(format!(
+                    "{} is unavailable: this adapter only executes the real ae-js-vm Tier 0 \
                          interpreter and the ae-jit Tier 1 baseline",
-                        tier.report_label()
-                    ))),
-                }
-            }
+                    tier.report_label()
+                ))),
+            },
         }
     }
 }
@@ -2400,6 +2581,28 @@ assert.sameValue(eval('1 + 2'), 3);
             executor.execute(Test262Tier::Tier1BaselineJit, &test),
             Ok(JsCompletion::Normal)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tier2_guarded_region_is_evidence_only_when_it_runs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("tier2-region")?;
+        let executor = fixture.executor()?;
+        let emitted = case_with_id(
+            "language/tier2-emitted.js",
+            "/*---\ndescription: guarded region\n---*/\n1.5 + 1.25;\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &emitted);
+        assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        // A refused region is an explicit unavailable state with a reason, not
+        // a pass and not a harness error.
+        let refused =
+            case("/*---\ndescription: refused region\n---*/\nassert.sameValue(1 + 2, 3);\n")?;
+        let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &refused);
+        assert_eq!(run.baseline, Test262BaselineState::Unavailable, "{run:?}");
+        assert!(run.outcome.is_err());
         Ok(())
     }
 

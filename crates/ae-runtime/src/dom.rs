@@ -31,7 +31,10 @@
 //! reports `NotSupportedError` rather than corrupting either tree.
 //!
 //! Selector queries are answered by the [`selectors`] adapter, which projects the tree onto
-//! `ae-style`'s `Element` trait and matches with `ae-css` selector lists.
+//! `ae-style`'s `Element` trait through [`StyleElement`](crate::dom::StyleElement) and
+//! matches with `ae-css` selector lists. That projection is shared: it reads the live tree,
+//! so a selector sees the same nodes through `document.querySelector` and through a style
+//! pass.
 //!
 //! Focus lives here: [`RuntimeDomHost`] owns the document's focused element
 //! (WHATWG HTML §6.6.2), which backs `document.activeElement` and the
@@ -57,7 +60,10 @@ use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 pub mod layout_tree;
 mod selectors;
+pub mod style_element;
 pub mod stylesheets;
+
+pub use style_element::{HostElementState, StyleElement};
 
 /// Bit position of the document index in a packed handle.
 const DOCUMENT_SHIFT: u32 = 48;

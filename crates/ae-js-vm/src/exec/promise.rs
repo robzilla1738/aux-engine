@@ -2561,8 +2561,8 @@ impl<'gc> Interp<'gc> {
                 cont_put(&mut cell, token, &mut index, cont_u32(pending_tag));
                 cont_put(&mut cell, token, &mut index, pending_a);
                 cont_put(&mut cell, token, &mut index, pending_b);
-                cont_put(&mut cell, token, &mut index, cont_num(regs.len()));
-                for value in regs {
+                cont_put(&mut cell, token, &mut index, cont_num(regs.slot_count()));
+                for &value in regs.slots() {
                     cont_put(&mut cell, token, &mut index, value);
                 }
                 cont_put(&mut cell, token, &mut index, cont_u32(var_env_tag));
@@ -2865,6 +2865,7 @@ impl<'gc> Interp<'gc> {
         if regs.len() != value::u32_as_usize(meta.registers) {
             return Err(host("async continuation register count mismatch"));
         }
+        let regs = crate::frame::Registers::from_slots(regs);
         let depth = self.frames.len();
         let env_base = self.envs.len();
         let arg_base = self.arg_stack.len();

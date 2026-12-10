@@ -81,6 +81,7 @@ mod buffer;
 mod cell;
 mod date;
 mod exec;
+pub mod frame;
 mod intl;
 mod module_rec;
 

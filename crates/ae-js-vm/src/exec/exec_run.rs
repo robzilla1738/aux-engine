@@ -752,7 +752,7 @@ impl<'gc> Interp<'gc> {
         self.frames.push(Frame {
             func: main,
             pc: 0,
-            regs: vec![Val::undef(); value::u32_as_usize(meta.registers)],
+            regs: crate::frame::Registers::new(value::u32_as_usize(meta.registers)),
             env_base: 0,
             entry_envs: 1,
             this_bits,

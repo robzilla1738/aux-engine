@@ -81,32 +81,57 @@
     }
     var next = seen.slice(0);
     next.push(value);
-    if (typeof value.nodeType === "number" && typeof value.nodeName === "string") {
-      var label = String(value.nodeName);
-      if (value.nodeType === 1 && typeof value.id === "string" && value.id !== "") {
-        label += "#" + value.id;
-      }
-      return label + " node";
+    // A Web IDL prototype can expose an own or inherited `length` accessor that
+    // rejects a foreign receiver. Reading it to decide whether the value is
+    // array-like must not throw out of a diagnostic.
+    var array_length;
+    try {
+      array_length = value.length;
+    } catch (error) {
+      array_length = undefined;
     }
-    if (typeof value.length === "number") {
-      var items = [];
-      var limit = value.length < 20 ? value.length : 20;
-      var index = 0;
-      while (index < limit) {
-        items.push(format_value(value[index], next));
-        index += 1;
+    try {
+      if (typeof value.nodeType === "number" && typeof value.nodeName === "string") {
+        var label = String(value.nodeName);
+        if (value.nodeType === 1 && typeof value.id === "string" && value.id !== "") {
+          label += "#" + value.id;
+        }
+        return label + " node";
       }
-      if (value.length > limit) {
-        items.push("...");
+      if (typeof array_length === "number") {
+        var items = [];
+        var limit = array_length < 20 ? array_length : 20;
+        var index = 0;
+        while (index < limit) {
+          items.push(format_value(value[index], next));
+          index += 1;
+        }
+        if (array_length > limit) {
+          items.push("...");
+        }
+        return "[" + items.join(", ") + "]";
       }
-      return "[" + items.join(", ") + "]";
+    } catch (error) {
+      return "<unreadable " + error_name(error) + ">";
     }
     var keys = Object.keys(value);
     var parts = [];
     var key_index = 0;
     while (key_index < keys.length && key_index < 10) {
       var key = keys[key_index];
-      parts.push(key + ": " + format_value(value[key], next));
+      // Never invoke an accessor while formatting. A Web IDL attribute getter
+      // rejects a foreign receiver, and a diagnostic must not run test code or
+      // turn a comparison into an uncaught exception.
+      var descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor && typeof descriptor.get === "function") {
+        parts.push(key + ": <getter>");
+      } else {
+        try {
+          parts.push(key + ": " + format_value(value[key], next));
+        } catch (error) {
+          parts.push(key + ": <throws " + error_name(error) + ">");
+        }
+      }
       key_index += 1;
     }
     return "{" + parts.join(", ") + "}";
@@ -619,6 +644,24 @@
     );
   }
 
+  function assert_not_own_property(object, property_name, description) {
+    assert(
+      !Object.prototype.hasOwnProperty.call(object, property_name),
+      "assert_not_own_property",
+      description,
+      "unexpected property ${property} present",
+      { property: property_name }
+    );
+  }
+
+  function assert_class_string(object, class_string, description) {
+    assert_equals(
+      Object.prototype.toString.call(object),
+      "[object " + class_string + "]",
+      description
+    );
+  }
+
   function assert_exists(object, property_name, description) {
     assert(
       Object.prototype.hasOwnProperty.call(object, property_name),
@@ -734,6 +777,40 @@
     }
     assert(threw, "assert_throws_js", description, "${func} did not throw", { func: func });
   }
+
+  // Spec: `testharness.js` `promise_rejects_js(test, expected, promise,
+  // description)`. The rejection is asserted through the same constructor check
+  // as `assert_throws_js`, and a fulfilled promise is an unreached() failure so
+  // it can never pass silently.
+  function promise_rejects_js(test, expected, promise, description) {
+    return promise.then(
+      test.unreached_func("Should have rejected: " + (description || "")),
+      function (error) {
+        assert_throws_js(
+          expected,
+          function () {
+            throw error;
+          },
+          description
+        );
+      }
+    );
+  }
+
+  var promise_rejects_exactly = function (test, expected, promise, description) {
+    return promise.then(
+      test.unreached_func("Should have rejected: " + (description || "")),
+      function (error) {
+        assert(
+          error === expected,
+          "promise_rejects_exactly",
+          description,
+          "expected ${expected} but got ${actual}",
+          { expected: expected, actual: error }
+        );
+      }
+    );
+  };
 
   var dom_exception_names = {
     1: "IndexSizeError",
@@ -1062,11 +1139,15 @@
   window.assert_array_equals = assert_array_equals;
   window.assert_in_array = assert_in_array;
   window.assert_own_property = assert_own_property;
+  window.assert_not_own_property = assert_not_own_property;
+  window.assert_class_string = assert_class_string;
   window.assert_exists = assert_exists;
   window.assert_inherits = assert_inherits;
   window.assert_idl_attribute = assert_idl_attribute;
   window.assert_readonly = assert_readonly;
   window.assert_throws_js = assert_throws_js;
+  window.promise_rejects_js = promise_rejects_js;
+  window.promise_rejects_exactly = promise_rejects_exactly;
   window.assert_throws_dom = assert_throws_dom;
   window.assert_unreached = assert_unreached;
   window.assert_implements = assert_implements;

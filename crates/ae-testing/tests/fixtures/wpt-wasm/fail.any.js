@@ -1,0 +1,3 @@
+test(() => {
+  assert_equals(1, 2);
+}, "mismatch");

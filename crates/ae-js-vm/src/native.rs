@@ -9823,13 +9823,13 @@ fn char_code_at<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let units = vm.string_units(this)?;
     let n = vm.to_integer(index)?;
     if n < 0.0 {
         return Ok(Val::number(f64::NAN));
     }
-    let i = value::to_uint32(n);
-    match units.get(value::u32_as_usize(i)).copied() {
+    let i = value::u32_as_usize(value::to_uint32(n));
+    let unit = vm.with_string_units(this, |units| units.get(i).copied())?;
+    match unit {
         Some(unit) => Ok(Val::number(f64::from(u32::from(unit)))),
         None => Ok(Val::number(f64::NAN)),
     }

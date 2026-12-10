@@ -9,9 +9,20 @@
 //! instead of being refused:
 //!
 //! * a value operand must be an exact int32 (`Guard::Int32`);
-//! * a `GetProp` base must be an object whose own data property is an exact
-//!   int32 (`Guard::OwnInt32Property`); an accessor or wider value bails out
-//!   and Tier 0 performs the real read exactly once.
+//! * a `GetProp` base must be a plain object whose own data property is an
+//!   exact int32 (`Guard::OwnInt32Property`); a non-plain receiver, an accessor,
+//!   a missing own property, or a wider value bails out and Tier 0 performs the
+//!   real read exactly once;
+//! * a `SetProp` whose value is the region's result may end the region. Its
+//!   target must be an own writable data property of a plain object
+//!   (`Guard::WritableOwnProperty`); every other store target bails out and
+//!   Tier 0 performs the real write, including its strict-mode `TypeError`.
+//!
+//! Both property guards are inline caches: the first access records the
+//! receiver's shape and the property's slot, later accesses with a cached shape
+//! read that slot, and a third shape is a typed megamorphic deopt. A
+//! `SetProp` region defers its write until every guard passed and the leaf
+//! returned, so a deopt resumes at the region entry with nothing to undo.
 //!
 //! Int32 is the baseline's runtime integer type. Every runtime-dependent
 //! integer node carries a checked `[min, max]`: a node whose exact result could
@@ -27,7 +38,9 @@
 use std::fmt;
 
 use ae_js_bytecode::{ByteFunc, Constant, Op};
-use ae_js_vm::jit::{Guard, GuardSite, SnapshotSlot, SnapshotValue, Tier1Region, ValueSource};
+use ae_js_vm::jit::{
+    Guard, GuardSite, SnapshotSlot, SnapshotValue, StoreSite, Tier1Region, ValueSource,
+};
 
 use crate::{BaselineError, Leaf, Shape, Sym, publish};
 
@@ -59,6 +72,15 @@ pub enum UnsupportedReason {
     /// region.
     NonConstantKey {
         /// Bytecode `pc`.
+        pc: u32,
+    },
+    /// A property store the region cannot defer: it is not the region's last
+    /// operation, its value is not the region's result, or the region already
+    /// has one. A region commits a store only after every guard passed and the
+    /// leaf returned, so a deopt resumes at the region entry with nothing to
+    /// undo.
+    DeferredStore {
+        /// Bytecode `pc` of the `SetProp`.
         pc: u32,
     },
     /// A guard would have to run after arithmetic already executed, so a live
@@ -103,6 +125,12 @@ impl fmt::Display for UnsupportedReason {
                 write!(
                     formatter,
                     "property key at pc {pc} is not a constant string"
+                )
+            }
+            Self::DeferredStore { pc } => {
+                write!(
+                    formatter,
+                    "property store at pc {pc} is not the region's deferred write"
                 )
             }
             Self::GuardAfterComputation { pc } => {
@@ -226,6 +254,12 @@ fn effect(op: &Op, pc: usize) -> Result<Effect, UnsupportedReason> {
             effect.object = Some(obj);
             effect.key = Some(key);
             effect.write = Some(dst);
+            effect.effectful = true;
+        }
+        Op::SetProp { obj, key, src } => {
+            effect.object = Some(obj);
+            effect.key = Some(key);
+            effect.value.push(src);
             effect.effectful = true;
         }
         Op::SetCompletion { src } => {
@@ -360,6 +394,7 @@ fn suffix(
     let mut next_arg = 0_u32;
     let mut computed = false;
     let mut seen_completion = false;
+    let mut store: Option<DeferredStore> = None;
 
     for (offset, op) in ops.iter().enumerate() {
         if !kept.get(offset).copied().unwrap_or(false) {
@@ -368,7 +403,9 @@ fn suffix(
         let index = start + offset;
         let pc = pc_of(index);
         let effect = effect(op, index)?;
-        // A guarded `GetProp` first: its key must already be a constant string.
+        // A guarded property op first: its key must already be a constant
+        // string, and its base must be a live-in register — the leaf carries
+        // integers only, so an object value never crosses the ABI.
         if let Some(object) = effect.object {
             if !in_bounds(object, bound) {
                 return Err(UnsupportedReason::RegisterOutOfRange {
@@ -380,43 +417,74 @@ fn suffix(
                 return Err(UnsupportedReason::Lowering { pc });
             }
             let key = effect.key.ok_or(UnsupportedReason::Lowering { pc })?;
-            let text = strings
-                .get(usize::try_from(key).unwrap_or(usize::MAX))
-                .and_then(Clone::clone)
-                .ok_or(UnsupportedReason::NonConstantKey { pc })?;
-            if let Some(load) = string_pc
-                .get(usize::try_from(key).unwrap_or(usize::MAX))
-                .and_then(|pc| *pc)
-            {
-                used_key_load.push(load);
+            match op {
+                Op::GetProp { .. } => {
+                    let text =
+                        constant_key(key, &strings, &string_pc, &mut used_key_load, bound, pc)?;
+                    if computed {
+                        return Err(UnsupportedReason::GuardAfterComputation { pc });
+                    }
+                    let arg = if let Some((_, arg)) =
+                        property_reads.iter().find(|(read, _)| *read == index)
+                    {
+                        *arg
+                    } else {
+                        let arg = next_arg;
+                        next_arg = next_arg
+                            .checked_add(1)
+                            .ok_or(UnsupportedReason::TooManyArguments)?;
+                        guards.push(GuardSite {
+                            pc,
+                            guard: Guard::OwnInt32Property {
+                                source: ValueSource::Register(object),
+                                key: text,
+                                arg,
+                            },
+                            slots: snapshot_of(&provenance),
+                        });
+                        property_reads.push((index, arg));
+                        arg
+                    };
+                    let dst = effect.write.ok_or(UnsupportedReason::Lowering { pc })?;
+                    mark_defined(&mut defined, dst);
+                    provenance[usize::try_from(dst).unwrap_or(usize::MAX)] =
+                        Some(SnapshotValue::Guard(arg));
+                }
+                Op::SetProp { src, .. } => {
+                    if store.is_some() {
+                        return Err(UnsupportedReason::DeferredStore { pc });
+                    }
+                    // The write happens after the leaf, so this guard protects
+                    // the region entry, not its own `pc`: a failure or forced
+                    // deopt resumes at `start` and Tier 0 re-executes the
+                    // region with no side effect to undo. The name comes from
+                    // the live-in key register, so the plan does not have to
+                    // prove which string Tier 0 loaded into it.
+                    if !in_bounds(key, bound) {
+                        return Err(UnsupportedReason::RegisterOutOfRange { pc, register: key });
+                    }
+                    if defined[usize::try_from(key).unwrap_or(usize::MAX)] {
+                        return Err(UnsupportedReason::Lowering { pc });
+                    }
+                    let guard = u32::try_from(guards.len())
+                        .map_err(|_| UnsupportedReason::TooManyArguments)?;
+                    guards.push(GuardSite {
+                        pc: pc_of(start),
+                        guard: Guard::WritableOwnProperty {
+                            source: ValueSource::Register(object),
+                            key: ValueSource::Register(key),
+                        },
+                        slots: Vec::new(),
+                    });
+                    store = Some(DeferredStore {
+                        pc,
+                        offset,
+                        guard,
+                        source: *src,
+                    });
+                }
+                _ => return Err(UnsupportedReason::Lowering { pc }),
             }
-            if computed {
-                return Err(UnsupportedReason::GuardAfterComputation { pc });
-            }
-            let arg = if let Some((_, arg)) = property_reads.iter().find(|(read, _)| *read == index)
-            {
-                *arg
-            } else {
-                let arg = next_arg;
-                next_arg = next_arg
-                    .checked_add(1)
-                    .ok_or(UnsupportedReason::TooManyArguments)?;
-                guards.push(GuardSite {
-                    pc,
-                    guard: Guard::OwnInt32Property {
-                        source: ValueSource::Register(object),
-                        key: text,
-                        arg,
-                    },
-                    slots: snapshot_of(&provenance),
-                });
-                property_reads.push((index, arg));
-                arg
-            };
-            let dst = effect.write.ok_or(UnsupportedReason::Lowering { pc })?;
-            mark_defined(&mut defined, dst);
-            provenance[usize::try_from(dst).unwrap_or(usize::MAX)] =
-                Some(SnapshotValue::Guard(arg));
         }
 
         // Value operands: every read before a definition is a guard input.
@@ -522,7 +590,7 @@ fn suffix(
                 provenance[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
                 mark_defined(&mut defined, *dst);
             }
-            Op::GetProp { .. } | Op::Nop | Op::Return { .. } => {}
+            Op::GetProp { .. } | Op::SetProp { .. } | Op::Nop | Op::Return { .. } => {}
             _ => {
                 return Err(UnsupportedReason::Opcode {
                     pc,
@@ -536,18 +604,48 @@ fn suffix(
     }
 
     // A lone `Return` (guarding the value some other instruction produced) is
-    // not a baseline region: the tier must replace arithmetic or a property
-    // read, otherwise `emit`/`run` would report compilation for every function.
-    let replaces_arithmetic = kept.iter().enumerate().any(|(offset, keep)| {
+    // not a baseline region: the tier must replace arithmetic, a property read,
+    // or a property write, otherwise `emit`/`run` would report compilation for
+    // every function.
+    let replaces_operation = kept.iter().enumerate().any(|(offset, keep)| {
         *keep
             && matches!(
                 ops[offset],
-                Op::Bin { .. } | Op::Un { .. } | Op::GetProp { .. }
+                Op::Bin { .. } | Op::Un { .. } | Op::GetProp { .. } | Op::SetProp { .. }
             )
     });
-    if !replaces_arithmetic {
+    if !replaces_operation {
         return Err(UnsupportedReason::NoRegion);
     }
+
+    // A deferred store commits after the leaf returns, so the runtime has no
+    // value other than `x0` to write: the store must be the region's last
+    // operation and its source must be the register `Return` reads.
+    if let Some(store) = &store {
+        let terminator = ops
+            .len()
+            .checked_sub(1)
+            .ok_or(UnsupportedReason::NoRegion)?;
+        let last_kept = (0..terminator)
+            .rev()
+            .find(|offset| kept.get(*offset).copied().unwrap_or(false));
+        if last_kept != Some(store.offset) {
+            return Err(UnsupportedReason::DeferredStore { pc: store.pc });
+        }
+        let Some(Op::Return { src }) = ops.get(terminator) else {
+            return Err(UnsupportedReason::NoRegion);
+        };
+        if *src != store.source {
+            return Err(UnsupportedReason::DeferredStore { pc: store.pc });
+        }
+    }
+    let stores: Vec<StoreSite> = store
+        .iter()
+        .map(|store| StoreSite {
+            guard: store.guard,
+            pc: store.pc,
+        })
+        .collect();
 
     // Lower the kept stream with guard inputs seeded as leaf arguments.
     let mut cells = vec![None; bound];
@@ -575,6 +673,12 @@ fn suffix(
                 }
                 return Err(UnsupportedReason::NonNumericConstant { pc });
             }
+        }
+        if matches!(op, Op::SetProp { .. }) {
+            // The runtime commits the store from the leaf's result; the leaf
+            // itself computes only the value, exactly like the `Return` that
+            // follows it.
+            continue;
         }
         if !shape.record_region(index, op, constants) {
             return Err(UnsupportedReason::Lowering { pc });
@@ -609,8 +713,49 @@ fn suffix(
         result,
         args,
         guards,
+        stores,
     };
     Ok(RegionPlan { region, leaf })
+}
+
+/// A property store the region defers until after its leaf returns.
+struct DeferredStore {
+    /// Bytecode `pc` of the `SetProp`.
+    pc: u32,
+    /// Offset of the `SetProp` in `ops`.
+    offset: usize,
+    /// Index of the guard in [`Tier1Region::guards`].
+    guard: u32,
+    /// Register whose value is stored.
+    source: u32,
+}
+
+/// The constant string a property op uses as its key.
+///
+/// Records the in-region `LoadConst` that produced the string so the lowering
+/// drops that load: the guard carries the text, so the leaf never materializes
+/// it. A key the region did not materialize is not a constant this plan can
+/// name.
+fn constant_key(
+    key: u32,
+    strings: &[Option<String>],
+    string_pc: &[Option<usize>],
+    used_key_load: &mut Vec<usize>,
+    bound: usize,
+    pc: u32,
+) -> Result<String, UnsupportedReason> {
+    if !in_bounds(key, bound) {
+        return Err(UnsupportedReason::RegisterOutOfRange { pc, register: key });
+    }
+    let slot = usize::try_from(key).unwrap_or(usize::MAX);
+    let text = strings
+        .get(slot)
+        .and_then(Clone::clone)
+        .ok_or(UnsupportedReason::NonConstantKey { pc })?;
+    if let Some(load) = string_pc.get(slot).and_then(|pc| *pc) {
+        used_key_load.push(load);
+    }
+    Ok(text)
 }
 
 /// The safepoint register file: every register the region wrote before now.
@@ -653,24 +798,14 @@ mod tests {
     use ae_js_bytecode::{BIN_ADD, ByteFunc, Constant, Op};
     use ae_js_vm::jit::{Guard, ValueSource};
 
-    fn two_arg_add() -> ByteFunc {
+    fn func(ops: Vec<Op>, registers: u32, length: u32) -> ByteFunc {
         ByteFunc {
             name: None,
             source: None,
             new_target: false,
-            length: 2,
-            ops: vec![
-                Op::LoadArg { dst: 0, index: 0 },
-                Op::LoadArg { dst: 1, index: 1 },
-                Op::Bin {
-                    dst: 2,
-                    op: BIN_ADD,
-                    left: 0,
-                    right: 1,
-                },
-                Op::Return { src: 2 },
-            ],
-            registers: 3,
+            length,
+            ops,
+            registers,
             strict: true,
             arrow: true,
             is_async: false,
@@ -685,6 +820,24 @@ mod tests {
             mapped_params: Vec::new(),
             non_simple_params: false,
         }
+    }
+
+    fn two_arg_add() -> ByteFunc {
+        func(
+            vec![
+                Op::LoadArg { dst: 0, index: 0 },
+                Op::LoadArg { dst: 1, index: 1 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_ADD,
+                    left: 0,
+                    right: 1,
+                },
+                Op::Return { src: 2 },
+            ],
+            3,
+            2,
+        )
     }
 
     #[test]
@@ -733,5 +886,67 @@ mod tests {
             matches!(reason, Err(UnsupportedReason::Opcode { pc: 0, .. })),
             "{reason:?}"
         );
+    }
+
+    #[test]
+    fn a_store_that_is_not_the_last_operation_is_typed() {
+        // `SetProp` writes no register, so the only value a region can commit is
+        // the leaf's result. A store followed by another kept op has no such
+        // value, and the planner refuses it instead of committing something
+        // else.
+        let func = func(
+            vec![
+                Op::SetProp {
+                    obj: 0,
+                    key: 2,
+                    src: 1,
+                },
+                Op::LoadConst { dst: 1, idx: 0 },
+                Op::Return { src: 1 },
+            ],
+            3,
+            0,
+        );
+        let reason = plan(0, &func, &[Constant::Number(7.0)]);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::DeferredStore { pc: 0 })),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn a_trailing_store_is_guarded_at_the_region_entry() -> Result<(), Box<dyn std::error::Error>> {
+        // The store's source is the returned register, so the region may
+        // commit it; the guard is planned at `start` with no safepoint slots.
+        let func = func(
+            vec![
+                Op::SetProp {
+                    obj: 0,
+                    key: 2,
+                    src: 1,
+                },
+                Op::Nop,
+                Op::Return { src: 1 },
+            ],
+            3,
+            0,
+        );
+        let plan = plan(0, &func, &[])?;
+        assert_eq!(plan.region.start_pc, 0);
+        assert_eq!(plan.region.stores.len(), 1);
+        assert_eq!(plan.region.stores[0].guard, 0);
+        assert_eq!(plan.region.stores[0].pc, 0);
+        assert_eq!(
+            plan.region.guards[0],
+            ae_js_vm::jit::GuardSite {
+                pc: 0,
+                guard: Guard::WritableOwnProperty {
+                    source: ValueSource::Register(0),
+                    key: ValueSource::Register(2),
+                },
+                slots: Vec::new(),
+            }
+        );
+        Ok(())
     }
 }

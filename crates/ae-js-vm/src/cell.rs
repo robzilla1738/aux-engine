@@ -231,8 +231,14 @@ pub(crate) const KIND_DOM_EVENT_TARGET: u8 = 69;
 /// attribute list, so the map stays live.
 pub(crate) const KIND_DOM_STRING_MAP: u8 = 70;
 
+/// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime for [`JsCell::layout_id`].
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
+
 /// `Map.prototype.values` iterator.
 pub(crate) const ITER_MAP_VALUE: u32 = 2;
 /// `Map.prototype.entries` iterator.
@@ -531,6 +537,57 @@ impl JsCell {
     #[must_use]
     pub(crate) fn ordinary() -> Self {
         Self::blank(KIND_ORDINARY)
+    }
+
+    /// Identity of this cell's own property layout, for the JIT's property
+    /// inline caches (SPEC.md §14, Tier 1 property templates).
+    ///
+    /// The id covers every input the *ordinary* own-property fast path depends
+    /// on: the object kind, `[[Prototype]]`, and the ordered own property list
+    /// with each property's key and `[[Writable]]` / `[[Enumerable]]` /
+    /// `[[Configurable]]` / accessor state. Two cells with the same id have the
+    /// same slot layout, so a cache may reuse the slot index it recorded for
+    /// the other one. Because it hashes the layout rather than interning it, a
+    /// collision cannot make a cache wrong: a cache revalidates the recorded
+    /// slot's key and attribute bits before it reads or writes, and treats a
+    /// disagreement as a fresh lookup. The only cost of a collision is a
+    /// spurious hit.
+    #[must_use]
+    pub(crate) fn layout_id(&self) -> u64 {
+        let mut hash = FNV_OFFSET;
+        Self::mix(&mut hash, &[self.kind]);
+        Self::mix(&mut hash, &self.proto.raw().raw().to_le_bytes());
+        let count = u32::try_from(self.props.len()).unwrap_or(u32::MAX);
+        Self::mix(&mut hash, &count.to_le_bytes());
+        for prop in &self.props {
+            match &prop.key {
+                Key::Str(text) => {
+                    Self::mix(&mut hash, &[1]);
+                    let length = u32::try_from(text.len()).unwrap_or(u32::MAX);
+                    Self::mix(&mut hash, &length.to_le_bytes());
+                    Self::mix(&mut hash, text.as_bytes());
+                }
+                Key::Sym(id) => {
+                    Self::mix(&mut hash, &[2]);
+                    Self::mix(&mut hash, &id.to_le_bytes());
+                }
+            }
+            let flags = u8::from(prop.accessor)
+                | (u8::from(prop.writable) << 1)
+                | (u8::from(prop.enumerable) << 2)
+                | (u8::from(prop.configurable) << 3);
+            Self::mix(&mut hash, &[flags]);
+        }
+        hash
+    }
+
+    /// FNV-1a over `bytes`: cheap, deterministic, and independent of `std`'s
+    /// per-process hash keys, so a cache entry's id is stable for a layout.
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(FNV_PRIME);
+        }
     }
 
     /// Blank cell of `kind`.

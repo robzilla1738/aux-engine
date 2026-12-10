@@ -81,10 +81,14 @@ use crate::exec::{Fail, Interp, Val};
 use crate::value;
 
 pub(crate) mod deopt;
+pub(crate) mod property_cache;
 
 pub use deopt::{
-    Bailout, BailoutReason, Guard, GuardSite, LeafResult, SnapshotSlot, SnapshotValue,
+    Bailout, BailoutReason, Guard, GuardSite, LeafResult, SnapshotSlot, SnapshotValue, StoreSite,
     Tier1Execution, Tier1Executor, Tier1Options, Tier1Region, ValueSource,
+};
+pub use property_cache::{
+    POLYMORPHIC_LIMIT, PropertyCacheReport, PropertyCacheState, PropertySiteKind,
 };
 
 /// Backedges a loop takes before a compiler is consulted.

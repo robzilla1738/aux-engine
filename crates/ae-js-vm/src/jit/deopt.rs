@@ -32,22 +32,46 @@
 //!    stays in Tier 0 for the rest of the evaluation, and the same gate may
 //!    still enter a compiled loop body at another pc.
 //!
+//! # Property sites
+//!
+//! Property guards are inline caches ([`super::property_cache`]). The first
+//! access at a site records the receiver's shape and the property's slot;
+//! later accesses with a cached shape read that slot without searching the
+//! property list, and a third shape is a typed megamorphic bailout. A hit
+//! revalidates the slot's key and attribute bits, and a name with no own slot
+//! bails instead of reading a prototype value, so a cache can only ever serve
+//! the own property the guard proved.
+//!
+//! A region may also end `SetProp; Return`. The write is deferred: its guard
+//! runs at region entry and proves the target is an own writable data property
+//! of a plain object, the leaf computes the value, and only then does the
+//! runtime store it into the slot the cache resolved. Because nothing is
+//! written before every guard passed, a deopt resumes at the region entry and
+//! re-executes the whole region in Tier 0 with no side effect to undo.
+//!
 //! The interpreter frame is a register machine: [`Frame::regs`] holds both the
 //! locals and the expression stack, so the snapshot is a register file plus
 //! the program counter. There is no separate operand stack to reconstruct.
 
-use ae_gc::Gc;
+use ae_gc::{Gc, GcField};
 use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
-use crate::cell::{JsCell, Key};
-use crate::exec::exec_run::fail_gc;
+use crate::cell::JsCell;
+use crate::exec::exec_run::{fail_gc, write_slot};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
 };
 use crate::frame::Registers;
 
 use super::JitState;
+use super::property_cache::{
+    CacheMiss, OwnSlot, PropertyCache, PropertyCacheReport, PropertySiteKind,
+};
+
+/// Null property-value edge, used when a resolved slot's index is no longer in
+/// the receiver (which the guard's own resolution rules out).
+static ABSENT_SLOT_EDGE: GcField<JsCell> = GcField::null();
 
 /// Where a guard reads its input without running the interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +98,16 @@ pub enum Guard {
         /// Leaf argument position fed by this guard.
         arg: u32,
     },
-    /// `source` must be an object whose own *data* property `key` is a number
-    /// with an exact signed 32-bit value. An accessor, an inherited property,
-    /// or a wider value bails out; evaluating this guard never runs a getter.
+    /// `source` must be a plain object whose own *data* property `key` is a
+    /// number with an exact signed 32-bit value. An accessor, an inherited
+    /// property, a receiver of another kind, or a wider value bails out;
+    /// evaluating this guard never runs a getter and never reads a prototype
+    /// value.
+    ///
+    /// The runtime serves a repeated receiver layout from this site's inline
+    /// cache: the first access records the layout and the property's slot, and
+    /// a later access with a cached layout reads that slot directly. A third
+    /// distinct layout is a megamorphic bailout.
     OwnInt32Property {
         /// The value the guard inspects (it must be an object).
         source: ValueSource,
@@ -84,6 +115,25 @@ pub enum Guard {
         key: String,
         /// Leaf argument position fed by this guard.
         arg: u32,
+    },
+    /// `source` must be a plain object with an own writable data property named
+    /// by `key`, so the region can defer a store to it and commit the write
+    /// after its leaf returns.
+    ///
+    /// `key` is read at region entry and must already be a string primitive;
+    /// the guard never converts a key, so it cannot run a `toString` the
+    /// interpreter would run later. An accessor, a read-only property, an own
+    /// property that is missing (the prototype chain is never consulted), a
+    /// receiver of another kind, or an array-index name bails out; Tier 0 then
+    /// performs the real `[[Set]]`, including its strict-mode `TypeError`.
+    /// Evaluating this guard never writes and never runs a setter. The runtime
+    /// serves a repeated receiver layout from the site's inline cache, exactly
+    /// like [`Self::OwnInt32Property`].
+    WritableOwnProperty {
+        /// The value the guard inspects (it must be an object).
+        source: ValueSource,
+        /// The value's own-string property name.
+        key: ValueSource,
     },
 }
 
@@ -137,6 +187,10 @@ pub struct GuardSite {
 /// replaces; `return_pc` is the `Return` the region ends with, so on success
 /// the interpreter writes [`Self::return_register`] and lets Tier 0 execute
 /// `Return` itself.
+///
+/// A region that ends `SetProp; Return` defers the write: the guards prove the
+/// target slot, the leaf computes the value, and the runtime commits the write
+/// before it hands the frame back. `stores` lists those writes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tier1Region {
     /// Function index inside the compiled script that produced the plan.
@@ -153,6 +207,25 @@ pub struct Tier1Region {
     pub args: u32,
     /// Guards, in evaluation order. Every `pc` is inside the region.
     pub guards: Vec<GuardSite>,
+    /// Indices in [`Self::guards`] of the own-property stores the region
+    /// commits after its leaf returns, in execution order. The value written is
+    /// the leaf's result and the slot is that guard's resolved cache entry. A
+    /// store's guard is evaluated at region entry — its site `pc` is
+    /// [`Self::start_pc`] with no safepoint slots — because the write itself is
+    /// deferred, so a failing or forced deopt re-executes the whole region in
+    /// Tier 0 with nothing to undo.
+    pub stores: Vec<StoreSite>,
+}
+
+/// One own-property store a region defers until after its leaf returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreSite {
+    /// Index in [`Tier1Region::guards`] of the store's writability guard.
+    pub guard: u32,
+    /// Bytecode `pc` of the `SetProp` this store replaces. The guard resumes at
+    /// [`Tier1Region::start_pc`], never here, but the deopt test lever
+    /// ([`Tier1Options::force_deopt_at`]) compares against it.
+    pub pc: u32,
 }
 
 /// Test lever for forced deoptimization.
@@ -165,7 +238,9 @@ pub struct Tier1Options {
     pub attempts: u32,
     /// When set, the first safepoint (the region entry or a guard `pc`) at or
     /// after this `pc` bails out with [`BailoutReason::Forced`]. This is the
-    /// deopt-everywhere test lever, not a production policy.
+    /// deopt-everywhere test lever, not a production policy. A deferred store
+    /// is compared by the pc of its `SetProp`, and its safepoint is the region
+    /// entry, so forcing it rebuilds the frame before the region.
     pub force_deopt_at: Option<u32>,
 }
 
@@ -212,6 +287,35 @@ pub enum BailoutReason {
         /// Property name.
         key: String,
     },
+    /// A compiled store's own data property was read-only. Tier 0 performs the
+    /// assignment, including its strict-mode `TypeError`.
+    PropertyNotWritable {
+        /// Property name.
+        key: String,
+    },
+    /// A compiled store's target was outside the store subset: an exotic
+    /// receiver, or a name that resolves as an array index before the property
+    /// list. Tier 0 performs the real `[[Set]]`.
+    StoreUnsupported {
+        /// Property name.
+        key: String,
+    },
+    /// The receiver of a compiled property site was not a plain object, so its
+    /// `[[Get]]` / `[[Set]]` may consult something before the property list.
+    /// Tier 0 runs the real operation.
+    NotPlainObject {
+        /// Property name.
+        key: String,
+    },
+    /// A compiled store's key was not already a string primitive. Tier 0
+    /// converts it, running any user `toString` exactly once.
+    StoreKeyNotString,
+    /// One property site saw a third receiver layout. The site stays out of the
+    /// compiled region for the rest of the evaluation.
+    MegamorphicProperty {
+        /// Property name.
+        key: String,
+    },
     /// A test forced the safepoint (see [`Tier1Options::force_deopt_at`]).
     Forced,
 }
@@ -247,6 +351,8 @@ pub struct Tier1Execution {
     pub bailouts: Vec<Bailout>,
     /// Number of region entries that ran to completion.
     pub completed: u32,
+    /// Per property site, in plan order: what its inline cache observed.
+    pub property_caches: Vec<PropertyCacheReport>,
 }
 
 /// Frame state captured at region entry and consumed by a bailout.
@@ -413,6 +519,9 @@ pub(crate) struct RegionState {
     /// re-enter the region.
     executor: Option<Box<dyn Tier1Executor>>,
     options: Tier1Options,
+    /// One inline cache per guard site, indexed like [`Tier1Region::guards`];
+    /// only property guards use theirs.
+    caches: Vec<PropertyCache>,
     /// Consecutive deopts at this site.
     attempts: u32,
     completed: u32,
@@ -425,6 +534,7 @@ pub(crate) struct RegionState {
 pub(crate) struct RegionReport {
     pub(crate) bailouts: Vec<Bailout>,
     pub(crate) completed: u32,
+    pub(crate) property_caches: Vec<PropertyCacheReport>,
 }
 
 impl JitState {
@@ -437,11 +547,15 @@ impl JitState {
         executor: Box<dyn Tier1Executor>,
         options: Tier1Options,
     ) {
+        // The caches live for one epoch: a new evaluation starts with empty
+        // sites, so a shape recorded for one realm's objects is never reused.
+        let caches = vec![PropertyCache::new(); plan.guards.len()];
         self.region = Some(RegionState {
             function,
             plan,
             executor: Some(executor),
             options,
+            caches,
             attempts: 0,
             completed: 0,
             bailouts: Vec::new(),
@@ -455,9 +569,21 @@ impl JitState {
         let Some(region) = self.region.take() else {
             return RegionReport::default();
         };
+        let property_caches = region
+            .plan
+            .guards
+            .iter()
+            .enumerate()
+            .filter_map(|(index, site)| {
+                let (kind, name) = property_site(&site.guard)?;
+                let cache = region.caches.get(index)?;
+                Some(cache.report(site.pc, kind, name))
+            })
+            .collect();
         RegionReport {
             bailouts: region.bailouts,
             completed: region.completed,
+            property_caches,
         }
     }
 }
@@ -524,6 +650,7 @@ impl Realm {
                 outcome,
                 bailouts: report.bailouts,
                 completed: report.completed,
+                property_caches: report.property_caches,
             })
         })
     }
@@ -542,7 +669,7 @@ impl<'gc> Interp<'gc> {
             Some(frame) => (frame.func, u32::try_from(frame.pc).unwrap_or(u32::MAX)),
             None => return Ok(None),
         };
-        let (plan, options, mut executor) = {
+        let (plan, options, mut executor, mut caches) = {
             let Some(region) = self.jit.region.as_mut() else {
                 return Ok(None);
             };
@@ -557,11 +684,20 @@ impl<'gc> Interp<'gc> {
                 return Ok(None);
             };
             region.attempts = region.attempts.saturating_add(1);
-            (region.plan.clone(), region.options, executor)
+            (
+                region.plan.clone(),
+                region.options,
+                executor,
+                // Taken out for the same reason as the executor: the caches
+                // must not be borrowed from `self` while the guards read the
+                // frame and the heap.
+                std::mem::take(&mut region.caches),
+            )
         };
-        let entered = self.jit_enter_region(&plan, options, executor.as_mut());
+        let entered = self.jit_enter_region(&plan, options, executor.as_mut(), &mut caches);
         if let Some(region) = self.jit.region.as_mut() {
             region.executor = Some(executor);
+            region.caches = caches;
         }
         match entered {
             Ok(RegionEntry::Completed) => {
@@ -594,6 +730,7 @@ impl<'gc> Interp<'gc> {
         plan: &Tier1Region,
         options: Tier1Options,
         executor: &mut dyn Tier1Executor,
+        caches: &mut [PropertyCache],
     ) -> Result<RegionEntry, Fail<'gc>> {
         let forced = options.force_deopt_at;
         if forced.is_some_and(|pc| pc <= plan.start_pc) {
@@ -601,11 +738,22 @@ impl<'gc> Interp<'gc> {
         }
         let mut results: Vec<Val<'gc>> = Vec::new();
         let mut args = vec![0_u64; usize::try_from(plan.args).unwrap_or(0)];
-        for site in &plan.guards {
-            if forced.is_some_and(|pc| pc <= site.pc) {
+        for (index, site) in plan.guards.iter().enumerate() {
+            // A deferred store's guard runs at the region entry, so the pc the
+            // test lever compares against is the store's own bytecode pc while
+            // the safepoint it resumes at stays the entry.
+            let forced_pc = plan
+                .stores
+                .iter()
+                .find(|store| u32::try_from(index).ok() == Some(store.guard))
+                .map_or(site.pc, |store| store.pc);
+            if forced.is_some_and(|pc| pc <= forced_pc) {
                 return self.bail_region(site.pc, BailoutReason::Forced, &site.slots, &results);
             }
-            let (value, integer) = match self.evaluate_guard(&site.guard) {
+            let Some(cache) = caches.get_mut(index) else {
+                return Err(host("tier-1 property site has no inline cache"));
+            };
+            let (value, integer) = match self.evaluate_guard(&site.guard, cache) {
                 Ok(Ok(guarded)) => guarded,
                 Ok(Err(reason)) => {
                     return self.bail_region(site.pc, reason, &site.slots, &results);
@@ -620,6 +768,12 @@ impl<'gc> Interp<'gc> {
             results.push(value);
         }
         let value = executor.execute(&args).map_err(host)?;
+        // Deferred stores commit after every guard passed and the leaf produced
+        // the value, so a deopt on any guard re-runs the whole region in Tier 0
+        // with nothing to undo.
+        for site in &plan.stores {
+            self.commit_store(plan, site.guard, value, caches)?;
+        }
         let result = match plan.result {
             LeafResult::Integer => Val::number(value.cast_signed() as f64),
             LeafResult::Float => Val::number(f64::from_bits(value)),
@@ -635,6 +789,71 @@ impl<'gc> Interp<'gc> {
         *slot = result;
         frame.pc = usize::try_from(plan.return_pc).unwrap_or(usize::MAX);
         Ok(RegionEntry::Completed)
+    }
+
+    /// Commits one deferred own-property store.
+    ///
+    /// The store's guard already proved the receiver, the name, and the slot
+    /// before the leaf ran; nothing between then and now can touch the object
+    /// (the leaf is integer or `f64` arithmetic with no allocation, no call, and
+    /// no frame access). The write is therefore the `[[Set]]` the interpreter
+    /// would have performed for an own writable data property of a plain
+    /// object, and it is performed exactly once.
+    fn commit_store(
+        &mut self,
+        plan: &Tier1Region,
+        site: u32,
+        value: u64,
+        caches: &[PropertyCache],
+    ) -> Result<(), Fail<'gc>> {
+        let index = usize::try_from(site).map_err(|_| host("tier-1 store site overflows"))?;
+        let Some(guard) = plan.guards.get(index) else {
+            return Err(host("tier-1 store site is not a guard"));
+        };
+        let Guard::WritableOwnProperty { source, .. } = &guard.guard else {
+            return Err(host("tier-1 store site is not a writable-property guard"));
+        };
+        let Some(cache) = caches.get(index) else {
+            return Err(host("tier-1 store site has no inline cache"));
+        };
+        let Some(slot) = cache.resolved_slot() else {
+            return Err(host("tier-1 store site has no resolved slot"));
+        };
+        let Some(object) = self.source_value(*source) else {
+            return Err(host("tier-1 store receiver is not in the frame"));
+        };
+        let Some(cell) = object.cell else {
+            return Err(host("tier-1 store receiver is not an object"));
+        };
+        let value = match plan.result {
+            LeafResult::Integer => Val::number(value.cast_signed() as f64),
+            LeafResult::Float => Val::number(f64::from_bits(value)),
+        };
+        let Some(slot) = usize::try_from(slot).ok() else {
+            return Err(host("tier-1 store slot overflows"));
+        };
+        let mut stored = false;
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                let Some(prop) = object.props.get_mut(slot) else {
+                    return;
+                };
+                // The guard resolved this slot for this name in this entry and
+                // nothing ran since: only the attribute bits are re-read, so a
+                // hit can never write a slot the guard did not prove.
+                if prop.accessor || !prop.writable || !cache.proves_key(&prop.key) {
+                    return;
+                }
+                write_slot(token, &mut prop.value, value);
+                stored = true;
+            })
+            .map_err(fail_gc)?;
+        if !stored {
+            // The guard and the commit disagree on the slot, which no script
+            // can cause: the region would be writing the wrong property.
+            return Err(host("tier-1 store site no longer matches its guard"));
+        }
+        Ok(())
     }
 
     /// Consumes the frame at region entry, rebuilds it from the safepoint
@@ -694,6 +913,7 @@ impl<'gc> Interp<'gc> {
     fn evaluate_guard(
         &mut self,
         guard: &Guard,
+        cache: &mut PropertyCache,
     ) -> Result<Result<(Val<'gc>, i64), BailoutReason>, Fail<'gc>> {
         match guard {
             Guard::Int32 { source, .. } => {
@@ -712,44 +932,13 @@ impl<'gc> Interp<'gc> {
                 let Some(object) = self.source_value(*source) else {
                     return Ok(Err(BailoutReason::SourceUnavailable));
                 };
-                let Some(cell) = object.cell else {
+                let Some(cell) = self.receiver(object)? else {
                     return Ok(Err(BailoutReason::NotAnObject));
                 };
-                if !self.is_object(object)? {
-                    return Ok(Err(BailoutReason::NotAnObject));
-                }
-                let located = {
-                    let view = self.scope.get(cell).map_err(fail_gc)?;
-                    view.props
-                        .iter()
-                        .position(|prop| matches!(&prop.key, Key::Str(text) if text == key))
-                        .and_then(|index| view.props.get(index).map(|prop| (index, prop)))
-                        .map(|(index, prop)| {
-                            (
-                                index,
-                                prop.accessor,
-                                prop.value.imm,
-                                prop.value.edge.raw().raw(),
-                            )
-                        })
-                };
-                let Some((index, accessor, imm, raw)) = located else {
-                    return Ok(Err(BailoutReason::MissingOwnProperty { key: key.clone() }));
-                };
-                if accessor {
-                    return Ok(Err(BailoutReason::AccessorProperty { key: key.clone() }));
-                }
-                let value = if raw == 0 {
-                    Val::bits(imm)
-                } else {
-                    let field = self
-                        .scope
-                        .read_field(cell, move |object| &object.props[index].value.edge)
-                        .map_err(fail_gc)?;
-                    match field {
-                        Some(cell) => Val::from_cell(cell),
-                        None => Val::bits(imm),
-                    }
+                let value = match self.probe_property(cache, cell, key, PropertySiteKind::Load) {
+                    Ok(Ok((_, value))) => value,
+                    Ok(Err(reason)) => return Ok(Err(reason)),
+                    Err(fail) => return Err(fail),
                 };
                 let Some(number) = self.as_number(value) else {
                     return Ok(Err(BailoutReason::PropertyNotInt32 { key: key.clone() }));
@@ -759,7 +948,86 @@ impl<'gc> Interp<'gc> {
                 };
                 Ok(Ok((value, i64::from(integer))))
             }
+            Guard::WritableOwnProperty { source, key } => {
+                let Some(object) = self.source_value(*source) else {
+                    return Ok(Err(BailoutReason::SourceUnavailable));
+                };
+                let Some(cell) = self.receiver(object)? else {
+                    return Ok(Err(BailoutReason::NotAnObject));
+                };
+                let Some(key_value) = self.source_value(*key) else {
+                    return Ok(Err(BailoutReason::SourceUnavailable));
+                };
+                // The interpreter would convert this key at the `SetProp`; the
+                // guard must not run that conversion twice, so only a key that
+                // already is a string primitive is acceptable.
+                let Some(text) = self.primitive_string(key_value)? else {
+                    return Ok(Err(BailoutReason::StoreKeyNotString));
+                };
+                match self.probe_property(cache, cell, &text, PropertySiteKind::Store) {
+                    // A store guard feeds no leaf argument; the value it returns
+                    // is the receiver, which no safepoint slot references.
+                    Ok(Ok(_)) => Ok(Ok((object, 0))),
+                    Ok(Err(reason)) => Ok(Err(reason)),
+                    Err(fail) => Err(fail),
+                }
+            }
         }
+    }
+
+    /// The object cell behind a guard's receiver value, or `None` when the value
+    /// is not an object.
+    fn receiver(&mut self, object: Val<'gc>) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(cell) = object.cell else {
+            return Ok(None);
+        };
+        Ok(if self.is_object(object)? {
+            Some(cell)
+        } else {
+            None
+        })
+    }
+
+    /// Resolves one own property through the site's inline cache and rebuilds
+    /// its value. `Ok(Err(reason))` is a typed bailout.
+    fn probe_property(
+        &mut self,
+        cache: &mut PropertyCache,
+        cell: Gc<'gc, JsCell>,
+        key: &str,
+        kind: PropertySiteKind,
+    ) -> Result<Result<(OwnSlot, Val<'gc>), BailoutReason>, Fail<'gc>> {
+        let outcome = {
+            let view = self.scope.get(cell).map_err(fail_gc)?;
+            cache.resolve(view, key, kind)
+        };
+        let slot = match outcome {
+            Ok(slot) => slot,
+            Err(miss) => return Ok(Err(property_bailout(miss, key))),
+        };
+        let value = self.slot_value(cell, slot)?;
+        Ok(Ok((slot, value)))
+    }
+
+    /// The value of a resolved own property slot. The slot's bits are read
+    /// again so a hit never returns a value the property no longer holds; a
+    /// non-zero edge is re-verified against the heap before it becomes a
+    /// capability.
+    fn slot_value(&self, cell: Gc<'gc, JsCell>, slot: OwnSlot) -> Result<Val<'gc>, Fail<'gc>> {
+        if slot.edge == 0 {
+            return Ok(Val::bits(slot.imm));
+        }
+        let index = usize::try_from(slot.index).unwrap_or(usize::MAX);
+        let field = self
+            .scope
+            .read_field(cell, move |object| {
+                object
+                    .props
+                    .get(index)
+                    .map_or(&ABSENT_SLOT_EDGE, |prop| &prop.value.edge)
+            })
+            .map_err(fail_gc)?;
+        Ok(field.map_or_else(|| Val::bits(slot.imm), Val::from_cell))
     }
 
     /// The live value a guard inspects, or `None` when the frame does not have
@@ -773,10 +1041,34 @@ impl<'gc> Interp<'gc> {
     }
 }
 
+/// The site kind of a property guard, and its statically known name when the
+/// plan has one.
+fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
+    match guard {
+        Guard::OwnInt32Property { key, .. } => Some((PropertySiteKind::Load, Some(key.as_str()))),
+        Guard::WritableOwnProperty { .. } => Some((PropertySiteKind::Store, None)),
+        Guard::Int32 { .. } => None,
+    }
+}
+
+/// Typed bailout for one inline-cache miss.
+fn property_bailout(miss: CacheMiss, key: &str) -> BailoutReason {
+    let key = key.to_owned();
+    match miss {
+        CacheMiss::Missing => BailoutReason::MissingOwnProperty { key },
+        CacheMiss::Accessor => BailoutReason::AccessorProperty { key },
+        CacheMiss::ReadOnly => BailoutReason::PropertyNotWritable { key },
+        CacheMiss::StoreUnsupported => BailoutReason::StoreUnsupported { key },
+        CacheMiss::NotPlainObject => BailoutReason::NotPlainObject { key },
+        CacheMiss::Megamorphic => BailoutReason::MegamorphicProperty { key },
+    }
+}
+
 /// Leaf argument fed by a guard, when it produces one.
 const fn guard_arg(guard: &Guard) -> Option<u32> {
     match guard {
         Guard::Int32 { arg, .. } | Guard::OwnInt32Property { arg, .. } => Some(*arg),
+        Guard::WritableOwnProperty { .. } => None,
     }
 }
 

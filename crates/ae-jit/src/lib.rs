@@ -52,6 +52,16 @@
 //! every tagged value a compiled or OSR frame holds and rewrites it in place.
 //! The root set is the heap's own root table (one `Root<GcField<()>>` per live
 //! slot), not a second list for the collector to scan.
+//! Property guards are inline caches: the first access at a site records the
+//! receiver's shape and the property's slot, later accesses with a cached shape
+//! read that slot without searching the property list, and a third distinct
+//! shape is a typed [`BailoutReason::MegamorphicProperty`] deopt. A region may
+//! also replace a trailing `SetProp; Return`: the write is deferred until every
+//! guard passed and the leaf produced the value, so a deopt re-executes the
+//! whole region in Tier 0 with nothing to undo. A prototype-only property, an
+//! accessor, a read-only store target, and a receiver that is not a plain
+//! object all bail out typed: nothing is ever substituted for the own property
+//! the script asked for.
 //!
 //! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, and deopt of a frame
 //! that has no routine. Loop OSR and the guarded region share one interpreter
@@ -62,6 +72,9 @@ use std::fmt;
 mod loop_osr;
 mod region;
 mod safepoint;
+
+#[cfg(test)]
+mod cache_tests;
 
 pub use loop_osr::NumericLoopCompiler;
 pub use region::UnsupportedReason;
@@ -81,7 +94,9 @@ use ae_js_bytecode::{
 use ae_js_syntax::parse_script;
 use ae_js_vm::jit::Tier1Executor;
 
-pub use ae_js_vm::jit::{Bailout, BailoutReason, Tier1Options};
+pub use ae_js_vm::jit::{
+    Bailout, BailoutReason, PropertyCacheReport, PropertyCacheState, PropertySiteKind, Tier1Options,
+};
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 /// Bytecode was not published, or the host rejected the leaf.
@@ -411,6 +426,13 @@ pub struct Tier1Run {
     pub bailouts: Vec<Bailout>,
     /// Region entries that ran to completion.
     pub completed: u32,
+    /// Per property site of the region, in plan order: what its inline cache
+    /// observed. A site that resolved one receiver layout is
+    /// [`PropertyCacheState::Monomorphic`], two is
+    /// [`PropertyCacheState::Polymorphic`], and a third layout is
+    /// [`PropertyCacheState::Megamorphic`] and deopts with
+    /// [`BailoutReason::MegamorphicProperty`].
+    pub property_caches: Vec<PropertyCacheReport>,
     /// Why the entry function has no region, when it has none.
     pub unsupported: Option<UnsupportedReason>,
 }
@@ -468,6 +490,7 @@ fn execute(
                 },
                 bailouts: execution.bailouts,
                 completed: execution.completed,
+                property_caches: execution.property_caches,
                 unsupported: None,
             })
         }
@@ -478,6 +501,7 @@ fn execute(
                 path: Tier1Path::Interpreted,
                 bailouts: Vec::new(),
                 completed: 0,
+                property_caches: Vec::new(),
                 unsupported: Some(reason),
             })
         }

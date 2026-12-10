@@ -530,6 +530,12 @@ impl Realm {
             )
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_EXCEPTION_PROTO_ROOT,
+                &installed.dom_exception_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_LISTENERS_ROOT, &installed.listeners)
             .map_err(host_gc)?;
         self.heap
@@ -1813,6 +1819,7 @@ mod custom_elements;
 mod dom;
 mod dom_attr;
 mod dom_event;
+mod dom_exception;
 mod dom_parser;
 mod dom_range;
 mod exec_eval;

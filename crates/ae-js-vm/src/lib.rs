@@ -12681,6 +12681,138 @@ mod dom_tests {
     }
 
     #[test]
+    fn abort_dependents_timeout_option_signal_and_dom_exception() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            // Dependent signals fire after the source in creation order, even
+            // when one of them is a flattened intermediate `any`.
+            var source = new AbortController();
+            var dependents = [
+              AbortSignal.any([source.signal]),
+              AbortSignal.any([source.signal]),
+              AbortSignal.any([source.signal]),
+            ];
+            dependents.push(AbortSignal.any([dependents[0]]));
+            var order = '';
+            [source.signal].concat(dependents).forEach(function (signal, index) {
+              signal.addEventListener('abort', function () { order += index; });
+            });
+            var observed = '';
+            source.signal.addEventListener('abort', function () {
+              observed = [source.signal.aborted, dependents[0].aborted,
+                dependents[1].aborted, dependents[2].aborted,
+                dependents[3].aborted].join(',');
+            });
+            source.abort('reason one');
+            var dependentsShareReason = dependents.every(function (signal) {
+              return signal.reason === 'reason one';
+            });
+
+            // `AbortSignal.timeout` schedules on the realm clock and defaults
+            // its reason to a fresh TimeoutError DOMException.
+            var timed = AbortSignal.timeout(5);
+            var timeoutBefore = timed.aborted;
+            var timeoutName = '';
+            var timeoutSame = false;
+            timed.onabort = function () {
+              timeoutName = timed.reason.name;
+              timeoutSame = timed.reason instanceof DOMException;
+            };
+
+            // The `signal` listener option removes a listener when the option
+            // signal aborts; an aborted option never installs it.
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            var option = new AbortController();
+            var watched = new AbortController();
+            var watchedCalls = 0;
+            watched.signal.addEventListener('abort', function () { watchedCalls++; },
+              { signal: option.signal });
+            option.abort();
+            watched.abort();
+            var alreadyAborted = new AbortController();
+            var lateCalls = 0;
+            alreadyAborted.signal.addEventListener('abort', function () { lateCalls++; },
+              { signal: AbortSignal.abort() });
+            alreadyAborted.abort();
+            var kept = new AbortController();
+            var keptSource = new AbortController();
+            var keptCalls = 0;
+            kept.signal.addEventListener('abort', function () { keptCalls++; },
+              { signal: keptSource.signal });
+            kept.abort();
+            // The abort algorithm runs before the event, so a listener that
+            // watches its own signal is removed before it could fire.
+            var selfWatch = new AbortController();
+            var selfCalls = 0;
+            selfWatch.signal.addEventListener('abort', function () { selfCalls++; },
+              { signal: selfWatch.signal });
+            selfWatch.abort();
+            var optionTypeError = throwsType(function () {
+              new AbortController().signal.addEventListener('abort', function () {}, { signal: 5 });
+            });
+
+            // The DOMException interface object, its prototype chain, slots,
+            // legacy code, and legacy constants.
+            var exception = new DOMException('boom', 'AbortError');
+            var defaults = new DOMException();
+            var exceptionShape = [
+              exception instanceof DOMException,
+              exception instanceof Error,
+              Object.getPrototypeOf(DOMException.prototype) === Error.prototype,
+              Object.prototype.toString.call(exception) === '[object DOMException]',
+              exception.constructor === DOMException,
+              exception.name,
+              exception.message,
+              exception.code,
+              defaults.name,
+              defaults.message,
+              defaults.code,
+              String(exception),
+              DOMException.ABORT_ERR,
+              DOMException.prototype.ABORT_ERR,
+              DOMException.DATA_CLONE_ERR,
+            ].join('|');
+            var exceptionBrand = throwsType(function () {
+              Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call({});
+            });
+            ",
+        )?;
+        assert_eval(&mut realm, "order", "01234")?;
+        assert_eval(&mut realm, "observed", "true,true,true,true,true")?;
+        assert_eval(&mut realm, "dependentsShareReason", "true")?;
+        assert_eval(&mut realm, "timeoutBefore", "false")?;
+        assert_eq!(realm.next_timer_deadline()?, Some(5));
+        assert_eq!(realm.run_due_timers(5)?.fired, 1);
+        assert_eval(&mut realm, "timed.aborted", "true")?;
+        assert_eval(&mut realm, "timeoutName", "TimeoutError")?;
+        assert_eval(&mut realm, "timeoutSame", "true")?;
+        assert_eval(&mut realm, "watchedCalls", "0")?;
+        assert_eval(&mut realm, "lateCalls", "0")?;
+        assert_eval(&mut realm, "keptCalls", "1")?;
+        assert_eval(&mut realm, "selfCalls", "0")?;
+        assert_eval(&mut realm, "optionTypeError", "true")?;
+        assert_eval(
+            &mut realm,
+            "exceptionShape",
+            "true|true|true|true|true|AbortError|boom|20|Error||0|AbortError: boom|20|20|25",
+        )?;
+        assert_eval(&mut realm, "exceptionBrand", "true")?;
+        assert_eval(
+            &mut realm,
+            "Object.getOwnPropertyDescriptor(DOMException.prototype, 'code').get.name",
+            "get code",
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn abort_signal_any_composes_sources() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();
@@ -12740,10 +12872,11 @@ mod dom_tests {
               Object.prototype.toString.call(new AbortController()) === '[object AbortController]',
               typeof AbortSignal.abort === 'function',
               typeof AbortSignal.any === 'function',
-              typeof AbortSignal.timeout === 'undefined',
+              typeof AbortSignal.timeout === 'function',
               AbortController.length === 0,
               AbortSignal.abort.length === 0,
               AbortSignal.any.length === 1,
+              AbortSignal.timeout.length === 1,
               signal.addEventListener.length === 2,
               signal.removeEventListener.length === 2,
               signal.dispatchEvent.length === 1,
@@ -12764,7 +12897,7 @@ mod dom_tests {
         assert_eval(
             &mut realm,
             "shapes + '|' + illegal + '|' + branded",
-            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true|true|true",
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true|true|true",
         )?;
         Ok(())
     }

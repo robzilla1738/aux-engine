@@ -2965,20 +2965,14 @@ impl<'gc> Interp<'gc> {
         self.dom_exception(name, &message)
     }
 
-    /// A `DOMException` with `name`, using the realm's `Error` prototype chain.
+    /// A `DOMException` with `name`.
     ///
-    /// Spec: WHATWG DOM §2.9 (`DOMException` names).
+    /// Spec: WHATWG DOM §2.9 (`DOMException` names) and WHATWG Web IDL §4.4.
+    /// The instance is minted with the realm's `DOMException` prototype, so
+    /// `error instanceof DOMException` and the inherited `Error` members hold.
     pub(crate) fn dom_exception(&mut self, name: &str, message: &str) -> Fail<'gc> {
-        match self.make_error(self.error_proto, name, message) {
-            Ok(value) => {
-                // DOMException names are not on the Error prototype chain, so
-                // `name` installs as an own data property (WHATWG DOM §2.9).
-                if let (Some(cell), Ok(text)) = (value.cell, self.new_string(name)) {
-                    let _ =
-                        self.def_val(cell, &PKey::Str("name".to_owned()), text, true, false, true);
-                }
-                Fail::Throw(value)
-            }
+        match self.dom_exception_value(name, message) {
+            Ok(value) => Fail::Throw(value),
             Err(fail) => fail,
         }
     }

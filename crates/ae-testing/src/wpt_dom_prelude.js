@@ -735,6 +735,48 @@
     assert(threw, "assert_throws_js", description, "${func} did not throw", { func: func });
   }
 
+  // `testharness.js` `assert_throws_exactly`: the thrown value must be the
+  // expected value by `same_value`, not merely an instance of a constructor.
+  // A primitive expectation is valid, so the comparison is by value identity.
+  function assert_throws_exactly(exception, func, description) {
+    assert(
+      typeof func === "function",
+      "assert_throws_exactly",
+      description,
+      "${func} is not a function",
+      { func: func }
+    );
+    var threw = false;
+    try {
+      func.call();
+    } catch (error) {
+      threw = true;
+      // An assertion raised by `func` is a harness failure, not the value under
+      // test; rethrow it rather than folding it into the expected-value check.
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        error.name === "AssertionError"
+      ) {
+        throw error;
+      }
+      assert(
+        same_value(error, exception),
+        "assert_throws_exactly",
+        description,
+        "expected ${expected} but got ${actual}",
+        { expected: exception, actual: error }
+      );
+    }
+    assert(
+      threw,
+      "assert_throws_exactly",
+      description,
+      "${func} did not throw",
+      { func: func }
+    );
+  }
+
   var dom_exception_names = {
     1: "IndexSizeError",
     3: "HierarchyRequestError",
@@ -1067,6 +1109,7 @@
   window.assert_idl_attribute = assert_idl_attribute;
   window.assert_readonly = assert_readonly;
   window.assert_throws_js = assert_throws_js;
+  window.assert_throws_exactly = assert_throws_exactly;
   window.assert_throws_dom = assert_throws_dom;
   window.assert_unreached = assert_unreached;
   window.assert_implements = assert_implements;

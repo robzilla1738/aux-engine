@@ -517,11 +517,12 @@ impl SvgLayout {
         let mut fragment = Fragment::new(
             FragmentKind::InlineBlock,
             PhysicalRect::new(0.0, 0.0, self.width, self.height),
+            None,
         );
         fragment.children = self
             .rects
             .into_iter()
-            .map(|item| Fragment::new(FragmentKind::Block, item.rect))
+            .map(|item| Fragment::new(FragmentKind::Block, item.rect, None))
             .collect();
         fragment
     }

@@ -4,6 +4,8 @@
 //!
 //! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
 
+use ae_base::NodeSlot;
+
 use crate::exclusion::FloatSide;
 
 /// A border box in CSS pixels. `y` grows downward.
@@ -92,6 +94,12 @@ pub struct Fragment {
     pub children: Vec<Fragment>,
     /// Glyphs for [`FragmentKind::Text`]. Empty otherwise.
     pub glyphs: Vec<PositionedGlyph>,
+    /// Originating DOM element, or `None` for an anonymous box.
+    ///
+    /// Set on the box an element generates. Line, text, anonymous, and `MathML`
+    /// rule fragments are layout-generated and stay `None`. A split box keeps the
+    /// same slot in every fragment it produces.
+    pub node: Option<NodeSlot>,
     /// Resolved sticky insets, when this box is `position: sticky`.
     pub(crate) sticky: Option<StickyInsets>,
     /// Border widths. The padding edge is the border box inset by these.
@@ -123,12 +131,13 @@ pub(crate) struct StickyInsets {
 }
 
 impl Fragment {
-    pub(crate) fn new(kind: FragmentKind, rect: PhysicalRect) -> Self {
+    pub(crate) fn new(kind: FragmentKind, rect: PhysicalRect, node: Option<NodeSlot>) -> Self {
         Self {
             kind,
             rect,
             children: Vec::new(),
             glyphs: Vec::new(),
+            node,
             sticky: None,
             border: SideEdges::default(),
             scrollport: false,

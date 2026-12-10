@@ -379,3 +379,111 @@ fn hidden_subtrees_are_pruned() -> TestResult {
     );
     Ok(())
 }
+
+/// Every element box names the DOM element the arena recorded for it, in pre-order.
+///
+/// This is the render identity bridge: the arena owns the pre-order slot list, layout
+/// copies each slot onto the box the element generates, and a paint pass can then map a
+/// fragment to the computed style of its governing element without guessing an index.
+#[test]
+fn fragment_identity_matches_arena_preorder() -> TestResult {
+    let (document, arena) = arena(
+        "<html><body><div id=a><p id=b>alpha</p><div id=c><div id=d>gamma</div></div></div>\
+         <div id=table style=\"display: table\">\
+         <div id=row style=\"display: table-row\">\
+         <div id=cell style=\"display: table-cell\">delta</div></div></div>\
+         </body></html>",
+    )?;
+    assert_eq!(
+        arena.element_count(),
+        9,
+        "html, body, a, b, c, d, table, row, cell"
+    );
+    assert_eq!(arena.text_count(), 3, "alpha, gamma, delta");
+
+    // The arena's slot list is the pre-order in which the view materializes. Element
+    // slots are its slot entries whose DOM node is an element; text runs interleave.
+    let mut element_slots = Vec::new();
+    for slot in arena.node_slots() {
+        assert!(
+            document.node_type(*slot)? == 1 || document.node_type(*slot)? == 3,
+            "{slot:?} is an element or a text run"
+        );
+        if document.node_type(*slot)? == 1 {
+            element_slots.push(*slot);
+        }
+    }
+    assert_eq!(
+        element_slots.len(),
+        arena.element_count(),
+        "one slot per element"
+    );
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    assert!(!all.is_empty(), "the document laid out");
+
+    // Layout-generated boxes must not claim an element.
+    for fragment in &all {
+        if matches!(
+            fragment.kind,
+            FragmentKind::AnonymousBlock | FragmentKind::Line | FragmentKind::Text
+        ) {
+            assert_eq!(
+                fragment.node, None,
+                "{:?} at {:?} is layout-generated",
+                fragment.kind, fragment.rect
+            );
+        }
+    }
+
+    // Element boxes, in fragment pre-order, name the arena's elements in the same order.
+    // No float, multicol, or inline element is in this document, so each element produces
+    // exactly one box and the two pre-orders coincide.
+    let mut seen = Vec::new();
+    for fragment in &all {
+        let Some(node) = fragment.node else {
+            continue;
+        };
+        assert!(
+            arena.node_slots().contains(&node),
+            "{node:?} comes from the arena"
+        );
+        assert_eq!(
+            document.node_type(node)?,
+            1,
+            "{node:?} is an element, never a text run"
+        );
+        seen.push(node);
+    }
+    assert_eq!(seen, element_slots, "element boxes in arena pre-order");
+
+    // Spot-check the mapping by DOM id: id -> box kind -> slot.
+    for (id, kind) in [
+        ("a", FragmentKind::Block),
+        ("b", FragmentKind::Block),
+        ("c", FragmentKind::Block),
+        ("d", FragmentKind::Block),
+        ("table", FragmentKind::Table),
+        ("row", FragmentKind::TableRow),
+        ("cell", FragmentKind::TableCell),
+    ] {
+        let slot = document
+            .get_element_by_id(id)?
+            .ok_or_else(|| missing(&format!("no #{id}")))?;
+        let fragment = all
+            .iter()
+            .find(|fragment| fragment.node == Some(slot))
+            .ok_or_else(|| missing(&format!("#{id} has no element fragment")))?;
+        assert_eq!(fragment.kind, kind, "#{id} box kind");
+    }
+
+    // The document element is the root box, so fragment 0 and the DOM element agree.
+    assert_eq!(
+        result.fragment_tree.root.node,
+        element_slots.first().copied(),
+        "the root box is the document element"
+    );
+    Ok(())
+}

@@ -713,6 +713,7 @@ mod tests {
         ElementNode {
             name: "",
             style,
+            node: None,
             children,
         }
     }

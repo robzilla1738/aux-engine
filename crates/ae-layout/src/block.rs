@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use ae_base::NodeSlot;
 use ae_style::computed::ComputedStyle;
 use ae_style::{ContainerBox, Direction, PropertyValue, WritingMode};
 use ae_text::FontSet;
@@ -310,6 +311,7 @@ fn vertical_mode(style: &ComputedStyle) -> Result<Option<WritingMode>, LayoutErr
 struct OwnedElement {
     name: String,
     style: ComputedStyle,
+    node: Option<NodeSlot>,
     children: Vec<OwnedNode>,
 }
 
@@ -322,6 +324,7 @@ fn materialize(element: &OwnedElement) -> ElementNode<'_> {
     ElementNode {
         name: &element.name,
         style: &element.style,
+        node: element.node,
         children: element
             .children
             .iter()
@@ -461,6 +464,7 @@ fn logicalize(
     Ok(OwnedElement {
         name: element.name.to_owned(),
         style,
+        node: element.node,
         children,
     })
 }
@@ -1251,6 +1255,7 @@ fn place_anonymous_table_run(
     let table = ElementNode {
         name: "",
         style: &table_style,
+        node: None,
         children: run
             .nodes
             .iter()
@@ -1587,6 +1592,7 @@ fn flush_run(
     let anon = ElementNode {
         name: "",
         style: &anon_style,
+        node: None,
         children,
     };
     let mut laid = layout_child(&anon, env, exclusions, state, Role::Anonymous, None)?;
@@ -2187,6 +2193,7 @@ fn finish_box(
     let mut fragment = Fragment::new(
         kind,
         PhysicalRect::new(0.0, 0.0, border_width, border_height),
+        element.node,
     );
     fragment.children = state.children;
     record_sticky(&mut fragment, style, ctx);
@@ -3290,7 +3297,11 @@ fn margin_or_zero(spec: &crate::used::Specified, style: &UsedStyle) -> f64 {
 
 fn empty_box() -> LaidBox {
     LaidBox {
-        fragment: Fragment::new(FragmentKind::Block, PhysicalRect::new(0.0, 0.0, 0.0, 0.0)),
+        fragment: Fragment::new(
+            FragmentKind::Block,
+            PhysicalRect::new(0.0, 0.0, 0.0, 0.0),
+            None,
+        ),
         margin_top: Collapse::zero(),
         margin_bottom: Collapse::zero(),
         margin_left: 0.0,

@@ -1570,6 +1570,19 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
+    /// `Document.head` (WHATWG HTML §4.2.4). The first HTML `head` child of the
+    /// document element, or `null` when the document has no head.
+    pub(crate) fn dom_document_head(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let Some(root) = self.dom_host_call(|host| host.document_element_of(document))? else {
+            return Ok(Val::null());
+        };
+        match self.dom_head_element(root)? {
+            Some(head) => self.dom_wrap(head),
+            None => Ok(Val::null()),
+        }
+    }
+
     pub(crate) fn dom_node_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         let name = self.dom_host_call(|host| host.node_name(handle))?;

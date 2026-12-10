@@ -10229,7 +10229,7 @@ mod dom_tests {
             "plain.target === null",
             "plain.currentTarget === null",
             "plain.eventPhase === 0",
-            "plain.timeStamp === 0",
+            "plain.timeStamp > 0",
             "custom.detail.a === 1",
             "new CustomEvent('y').detail === null",
             "typeof plain.preventDefault === 'function'",
@@ -10244,8 +10244,9 @@ mod dom_tests {
             assert_eval(&mut realm, source, "true")?;
         }
 
-        // Constructors reject calls without `new`, empty types, and primitive
-        // init dictionaries. `preventDefault` needs `cancelable`.
+        // Constructors reject calls without `new` and primitive init
+        // dictionaries. An empty type is a valid DOMString (WHATWG DOM §2.2);
+        // `preventDefault` needs `cancelable`.
         eval(
             &mut realm,
             "var uncanceled = new Event('u');
@@ -10258,8 +10259,8 @@ mod dom_tests {
             "throwsType(function () { CustomEvent('x'); })",
             "throwsType(function () { new Event(); })",
             "throwsType(function () { new CustomEvent(); })",
-            "throwsType(function () { new Event(''); })",
-            "throwsType(function () { new CustomEvent(''); })",
+            "new Event('').type === ''",
+            "new CustomEvent('').type === ''",
             "throwsType(function () { new Event('x', 7); })",
             "uncanceled.defaultPrevented === false",
             "canceled.defaultPrevented === true",
@@ -10420,6 +10421,122 @@ mod dom_tests {
             "afterOneRemoval === 1",
             "stillCapture === 1",
             "afterCaptureRemoval === 1",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_events_legacy_create_event_and_listener_options() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function errorName(fn) { try { fn(); return 'none'; } catch (error) { return error.name; } }
+            var legacy = document.createEvent('Event');
+            var uninitialized = errorName(function () { document.body.dispatchEvent(legacy); });
+            legacy.initEvent('custom', true, true);
+            var log = [];
+            document.body.addEventListener('custom', function (event) {
+              log.push(event.currentTarget === document.body ? 'body' : 'other');
+              log.push(event.srcElement === document.body ? 'src' : 'nosrc');
+            });
+            var legacyResult = document.body.dispatchEvent(legacy);
+            var legacyState = legacy.type + ':' + legacy.bubbles + ':' + legacy.cancelable
+              + ':' + legacy.defaultPrevented + ':' + legacy.target.localName;
+
+            // A stopped event runs no listener; the dispatch end clears the
+            // stop flag so the next dispatch runs normally.
+            var stopped = document.createEvent('Event');
+            stopped.initEvent('stopped', true, false);
+            stopped.stopPropagation();
+            var stoppedCalls = 0;
+            document.body.addEventListener('stopped', function () { stoppedCalls++; });
+            document.body.dispatchEvent(stopped);
+            var afterStopCalls = stoppedCalls;
+            document.body.dispatchEvent(stopped);
+
+            // window joins a node event's path, capture first and bubble last.
+            var windowOrder = [];
+            window.addEventListener('window-path', function () { windowOrder.push('c'); }, true);
+            document.body.addEventListener('window-path', function () { windowOrder.push('t'); });
+            window.addEventListener('window-path', function () { windowOrder.push('b'); });
+            document.body.dispatchEvent(new Event('window-path', { bubbles: true }));
+
+            var trustedOwn = Object.getOwnPropertyDescriptor(new Event('x'), 'isTrusted');
+            ",
+        )?;
+        for source in [
+            "uninitialized === 'InvalidStateError'",
+            "log.join(',') === 'body,src'",
+            "legacyResult === true",
+            "legacyState === 'custom:true:true:false:body'",
+            "afterStopCalls === 0",
+            "stoppedCalls === 1",
+            "windowOrder.join(',') === 'c,t,b'",
+            "typeof trustedOwn.get === 'function'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        eval(
+            &mut realm,
+            r"
+            // `passive` suppresses cancellation, and a wheel listener on the
+            // body is passive by default; an explicit `passive: false` keeps
+            // `preventDefault` working.
+            function passiveProbe(event) { event.preventDefault(); }
+            var defaultEvent = new Event('wheel', { cancelable: true });
+            document.body.addEventListener('wheel', passiveProbe);
+            var defaultReturn = document.body.dispatchEvent(defaultEvent);
+            document.body.removeEventListener('wheel', passiveProbe);
+
+            var activeEvent = new Event('wheel', { cancelable: true });
+            document.body.addEventListener('wheel', passiveProbe, { passive: false });
+            var activeReturn = document.body.dispatchEvent(activeEvent);
+            document.body.removeEventListener('wheel', passiveProbe, { passive: false });
+
+            var passiveEvent = new Event('wheel', { cancelable: true });
+            document.body.addEventListener('wheel', passiveProbe, { passive: true });
+            var passiveReturn = document.body.dispatchEvent(passiveEvent);
+            document.body.removeEventListener('wheel', passiveProbe, { passive: true });
+
+            // An AbortSignal removes listeners on abort and never adds to an
+            // already-aborted one.
+            var controller = new AbortController();
+            var count = 0;
+            var target = new EventTarget();
+            var pathLengths = [];
+            target.addEventListener('go', function (event) {
+              count++;
+              pathLengths.push(event.composedPath().length);
+            }, { signal: controller.signal });
+            var goEvent = new Event('go');
+            target.dispatchEvent(goEvent);
+            controller.abort();
+            target.dispatchEvent(new Event('go'));
+            var abortedCount = count;
+            target.addEventListener('go', function () { count++; }, { signal: controller.signal });
+            target.dispatchEvent(new Event('go'));
+            var afterAbortedAdd = count;
+            ",
+        )?;
+        for source in [
+            "defaultReturn === true",
+            "defaultEvent.defaultPrevented === false",
+            "activeReturn === false",
+            "activeEvent.defaultPrevented === true",
+            "passiveReturn === true",
+            "passiveEvent.defaultPrevented === false",
+            "abortedCount === 1",
+            "afterAbortedAdd === 1",
+            "pathLengths.join(',') === '1'",
+            "goEvent.composedPath().length === 0",
+            "goEvent.target === target && goEvent.currentTarget === null",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

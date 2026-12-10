@@ -389,6 +389,8 @@ pub(crate) const N_DOM_NEXT_SIBLING: u32 = 495;
 pub(crate) const N_DOM_DOCUMENT_ELEMENT: u32 = 496;
 /// `document.body` getter.
 pub(crate) const N_DOM_BODY: u32 = 497;
+/// `Document.head` getter.
+pub(crate) const N_DOM_HEAD: u32 = 891;
 /// `Document.createDocumentFragment`.
 pub(crate) const N_DOM_CREATE_FRAGMENT: u32 = 930;
 /// `Document.createComment`.
@@ -1100,6 +1102,22 @@ pub(crate) const N_WINDOW_ADD_LISTENER: u32 = 923;
 pub(crate) const N_WINDOW_REMOVE_LISTENER: u32 = 924;
 /// `Window.dispatchEvent`.
 pub(crate) const N_WINDOW_DISPATCH_EVENT: u32 = 925;
+/// `Document.createEvent(interface)` (WHATWG DOM §4.5, legacy).
+pub(crate) const N_DOM_CREATE_EVENT: u32 = 883;
+/// Legacy `Event.initEvent(type, bubbles, cancelable)`.
+pub(crate) const N_EVENT_INIT_EVENT: u32 = 884;
+/// Legacy `CustomEvent.initCustomEvent(type, bubbles, cancelable, detail)`.
+pub(crate) const N_EVENT_INIT_CUSTOM_EVENT: u32 = 885;
+/// Legacy `Event.srcElement` getter (alias of `target`).
+pub(crate) const N_EVENT_SRC_ELEMENT: u32 = 886;
+/// `EventTarget` constructor (WHATWG DOM §2.7).
+pub(crate) const N_EVENT_TARGET_CTOR: u32 = 887;
+/// `EventTarget.prototype.addEventListener`.
+pub(crate) const N_EVENT_TARGET_ADD_LISTENER: u32 = 888;
+/// `EventTarget.prototype.removeEventListener`.
+pub(crate) const N_EVENT_TARGET_REMOVE_LISTENER: u32 = 889;
+/// `EventTarget.prototype.dispatchEvent`.
+pub(crate) const N_EVENT_TARGET_DISPATCH_EVENT: u32 = 890;
 /// `AbortController` constructor (WHATWG DOM §3.2.1).
 pub(crate) const N_ABORT_CONTROLLER_CTOR: u32 = 850;
 /// `AbortController.prototype.signal` getter.
@@ -1292,6 +1310,8 @@ pub(crate) const DOM_PARSER_PROTO_ROOT: &str = "web.dom.parser.proto";
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
 pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto";
+/// Named root of `EventTarget.prototype` (WHATWG DOM §2.7).
+pub(crate) const DOM_EVENT_TARGET_PROTO_ROOT: &str = "web.dom.eventTarget.proto";
 /// Hidden root of `TreeWalker.prototype` (WHATWG DOM §6.2).
 pub(crate) const DOM_TREE_WALKER_PROTO_ROOT: &str = "web.dom.treeWalker.proto";
 /// Hidden root of the event listener registry (one record array per listener).
@@ -5634,6 +5654,7 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCTYPE_SYSTEM_ID => vm.dom_doctype_system_id(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
+        N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
         N_DOM_INNER_HTML_SET => {
             let value = vm.dom_set_inner_html(this, arg(0))?;
@@ -5835,6 +5856,22 @@ pub(crate) fn call<'gc>(
         }
         N_DOM_CUSTOM_EVENT => {
             vm.dom_event_constructor(arg(0), arg(1), new_target, construct, true, args.len())
+        }
+        N_DOM_CREATE_EVENT => vm.dom_document_create_event(this, arg(0), args.len()),
+        N_EVENT_INIT_EVENT => vm.dom_event_init_event(this, arg(0), arg(1), arg(2), args.len()),
+        N_EVENT_INIT_CUSTOM_EVENT => {
+            vm.dom_event_init_custom_event(this, arg(0), arg(1), arg(2), arg(3), args.len())
+        }
+        N_EVENT_SRC_ELEMENT => vm.dom_event_target(this, false),
+        N_EVENT_TARGET_CTOR => vm.dom_event_target_constructor(new_target, construct),
+        N_EVENT_TARGET_ADD_LISTENER => {
+            vm.dom_event_target_add_listener(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_EVENT_TARGET_REMOVE_LISTENER => {
+            vm.dom_event_target_remove_listener(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_EVENT_TARGET_DISPATCH_EVENT => {
+            vm.dom_event_target_dispatch_event(this, arg(0), args.len())
         }
         N_EVENT_PREVENT_DEFAULT => vm.dom_event_prevent_default(this),
         N_EVENT_STOP_PROPAGATION => vm.dom_event_stop_propagation(this),
@@ -13201,6 +13238,7 @@ pub(crate) struct InstalledDom {
     pub named_node_map_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
+    pub event_target_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
     pub last_error: Root<JsCell>,
     pub click_in_progress: Root<JsCell>,
@@ -13910,6 +13948,11 @@ pub(crate) fn install_dom(
                 name: "createAttributeNS",
                 id: N_DOM_CREATE_ATTRIBUTE_NS,
                 length: 2,
+            },
+            Method {
+                name: "createEvent",
+                id: N_DOM_CREATE_EVENT,
+                length: 1,
             },
             Method {
                 name: "getElementById",
@@ -15575,12 +15618,12 @@ pub(crate) fn install_dom(
     for (key, id) in [
         ("type", N_EVENT_TYPE),
         ("target", N_EVENT_TARGET),
+        ("srcElement", N_EVENT_SRC_ELEMENT),
         ("currentTarget", N_EVENT_CURRENT_TARGET),
         ("eventPhase", N_EVENT_PHASE),
         ("bubbles", N_EVENT_BUBBLES),
         ("cancelable", N_EVENT_CANCELABLE),
         ("defaultPrevented", N_EVENT_DEFAULT_PREVENTED),
-        ("isTrusted", N_EVENT_IS_TRUSTED),
         ("timeStamp", N_EVENT_TIME_STAMP),
     ] {
         def_accessor(scope, event_proto, key, id, function_proto)?;
@@ -15632,6 +15675,11 @@ pub(crate) fn install_dom(
                 id: N_EVENT_COMPOSED_PATH,
                 length: 0,
             },
+            Method {
+                name: "initEvent",
+                id: N_EVENT_INIT_EVENT,
+                length: 1,
+            },
         ],
     )?;
     def_brand(scope, event_proto, string_proto, "Event")?;
@@ -15680,6 +15728,18 @@ pub(crate) fn install_dom(
         "detail",
         N_EVENT_DETAIL,
         function_proto,
+    )?;
+    install(
+        scope,
+        custom_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "initCustomEvent",
+            id: N_EVENT_INIT_CUSTOM_EVENT,
+            length: 1,
+        }],
     )?;
     def_brand(scope, custom_event_proto, string_proto, "CustomEvent")?;
     let custom_event_ctor = make_fn(
@@ -15741,6 +15801,83 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
+    // `Event.prototype.isTrusted` is `[LegacyUnforgeable]` (WHATWG DOM §2.2),
+    // so every event carries its own accessor. One shared getter function keeps
+    // two events' descriptors identical, and the hidden cache owns it for the
+    // event allocators.
+    let is_trusted_getter = make_fn(
+        scope,
+        "get isTrusted",
+        0,
+        N_EVENT_IS_TRUSTED,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        event_proto,
+        "isTrusted",
+        Some(is_trusted_getter),
+        None,
+    )?;
+    def_gc(
+        scope,
+        cache,
+        "event.isTrusted.getter",
+        is_trusted_getter,
+        true,
+        false,
+        true,
+    )?;
+
+    // `EventTarget` (WHATWG DOM §2.7). An author-created target has no tree
+    // position, so it dispatches on a one-entry path; its listener records live
+    // in the same shared registry under the opaque key in its cell `text`.
+    let event_target_proto = ordinary(scope)?;
+    set_proto(scope, event_target_proto, object_proto)?;
+    def_brand(scope, event_target_proto, string_proto, "EventTarget")?;
+    let event_target_ctor = def_constructible_interface(
+        scope,
+        "EventTarget",
+        0,
+        N_EVENT_TARGET_CTOR,
+        event_target_proto,
+        function_proto,
+        None,
+    )?;
+    install(
+        scope,
+        event_target_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "addEventListener",
+                id: N_EVENT_TARGET_ADD_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "removeEventListener",
+                id: N_EVENT_TARGET_REMOVE_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "dispatchEvent",
+                id: N_EVENT_TARGET_DISPATCH_EVENT,
+                length: 1,
+            },
+        ],
+    )?;
+    def_gc(
+        scope,
+        global,
+        "EventTarget",
+        event_target_ctor,
+        true,
+        false,
+        true,
+    )?;
     // `document.implementation` is `[SameObject]` per Document (WHATWG DOM §4.7).
     // The wrapper cache keys it by document handle, exactly like node wrappers,
     // so a second Document gets its own instance.
@@ -15875,6 +16012,9 @@ pub(crate) fn install_dom(
     if body.is_some() {
         def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
     }
+    // `Document.head` answers from the receiver's own tree, so a second
+    // document (`DOMParser`, `createHTMLDocument`) reports its own head.
+    def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
     def_gc_key(
         scope,
         cache,
@@ -16030,6 +16170,7 @@ pub(crate) fn install_dom(
         named_node_map_proto: scope.root(named_node_map_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
+        event_target_proto: scope.root(event_target_proto)?,
         listeners: scope.root(listeners)?,
         last_error: scope.root(last_error)?,
         click_in_progress: scope.root(click_in_progress)?,

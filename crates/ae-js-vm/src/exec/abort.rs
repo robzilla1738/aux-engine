@@ -93,6 +93,28 @@ impl<'gc> Interp<'gc> {
         Ok(self.kind(cell)? == KIND_ORDINARY && self.abort_marker(cell)? == ABORT_SIGNAL_BRAND)
     }
 
+    /// `true` when `value` is a branded `AbortSignal`.
+    ///
+    /// Used by `AddEventListenerOptions.signal`, which must reject every other
+    /// value (including `null`) with a `TypeError`.
+    pub(crate) fn abort_value_is_signal(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(false);
+        };
+        self.abort_is_signal(cell)
+    }
+
+    /// `true` when `value` is an `AbortSignal` whose aborted flag is set.
+    pub(crate) fn abort_value_aborted(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(false);
+        };
+        if !self.abort_is_signal(cell)? {
+            return Ok(false);
+        }
+        self.abort_state(cell)
+    }
+
     /// The receiver as an `AbortSignal`, with the Web IDL brand check.
     fn abort_signal_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
@@ -603,6 +625,10 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         self.abort_write_slot(signal, reason, |cell| &mut cell.promise_result)?;
         self.abort_dispatch(signal, None)?;
+        // Spec: WHATWG DOM §3.3.2 abort steps: every listener added with this
+        // signal as `AddEventListenerOptions.signal` is removed once the abort
+        // event has fired.
+        self.dom_remove_listeners_for_signal(Val::from_cell(signal))?;
         if let Some(dependents) = self.abort_read_edge(signal, |cell| &cell.parent)? {
             let length = self.abort_array_length(Val::from_cell(dependents))?;
             for index in 0..length {

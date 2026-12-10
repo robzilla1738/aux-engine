@@ -1,0 +1,226 @@
+//! Author-created `EventTarget` and the legacy `Document.createEvent` surface.
+//!
+//! Spec: WHATWG DOM §2.7 (`EventTarget`), §2.9 (`dispatchEvent`), §4.5
+//! (`Document.createEvent`), and §2.2 (`initEvent`). A constructed `EventTarget`
+//! participates in no tree, so its dispatch path is a single entry and every
+//! listener runs at `AT_TARGET`; the shared dispatch engine in
+//! [`super::dom_event`] must resolve its registry key without a host handle.
+//!
+//! The listener registry is keyed by an opaque string: decimal host handles for
+//! nodes, `window` for the realm global, and `t` plus a realm-local id for an
+//! author-created target. The target object itself is stored on the hidden DOM
+//! cache under that same key, so `event.target`, `event.currentTarget`, and
+//! `composedPath()` return the identical JavaScript object.
+
+use ae_gc::Gc;
+
+use super::exec_run::fail_gc;
+use super::window_event::WINDOW_TARGET_KEY;
+use super::{Fail, Interp, Val, host};
+use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET};
+use crate::native::{
+    DOM_CACHE_ROOT, DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_EVENT_PROTO_ROOT, DOM_EVENT_TARGET_PROTO_ROOT,
+    apply_new_target,
+};
+
+/// Walls the EventTarget id space before the u64 counter overflows.
+const EVENT_TARGET_NEXT_ID: &str = "eventTarget.nextId";
+
+/// Whether a listener-registry key names an author-created `EventTarget`.
+pub(crate) fn dom_key_is_event_target(key: &str) -> bool {
+    key.strip_prefix('t')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+impl<'gc> Interp<'gc> {
+    /// The hidden DOM cache object that owns wrapper identity and secret slots.
+    pub(crate) fn dom_cache_value(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Resolves one listener-registry key to the object it denotes.
+    pub(crate) fn dom_event_key_value(&mut self, key: &str) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
+        if key == WINDOW_TARGET_KEY {
+            return self.window_object().map(Some);
+        }
+        if dom_key_is_event_target(key) {
+            let cache = self.dom_cache_value()?;
+            let target = self.get_str(cache, key)?;
+            if target.cell.is_none() {
+                return Err(host("DOM event holds a dangling EventTarget"));
+            }
+            return Ok(Some(target));
+        }
+        let handle = key
+            .parse::<u64>()
+            .map_err(|_| host("DOM event holds a corrupt handle"))?;
+        self.dom_wrap(handle).map(Some)
+    }
+
+    /// `new EventTarget()` (WHATWG DOM §2.7).
+    pub(crate) fn dom_event_target_constructor(
+        &mut self,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Constructor EventTarget requires 'new'"));
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_TARGET_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT_TARGET);
+            object.proto = token.field(proto);
+            object
+        })?;
+        let target = apply_new_target(self, Val::from_cell(cell), new_target)?;
+        let key = self.dom_event_target_allocate_key()?;
+        self.scope
+            .mutate_cell(cell, |object, _| object.text.clone_from(&key))
+            .map_err(fail_gc)?;
+        let cache = self.dom_cache_value()?;
+        self.set_str(cache, &key, target, true)?;
+        Ok(target)
+    }
+
+    /// Reserves a fresh `t<id>` registry key and stores it on the hidden cache.
+    fn dom_event_target_allocate_key(&mut self) -> Result<String, Fail<'gc>> {
+        let cache = self.dom_cache_value()?;
+        let raw = self.get_str(cache, EVENT_TARGET_NEXT_ID)?;
+        let next = self
+            .primitive_string(raw)?
+            .and_then(|text| text.parse::<u64>().ok())
+            .unwrap_or(0);
+        let following = next
+            .checked_add(1)
+            .ok_or_else(|| host("EventTarget id space exhausted"))?;
+        let stored = self.new_string(&following.to_string())?;
+        self.set_str(cache, EVENT_TARGET_NEXT_ID, stored, true)?;
+        Ok(format!("t{next}"))
+    }
+
+    /// The receiver as an `EventTarget` cell, with the Web IDL brand check.
+    fn dom_event_target_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_EVENT_TARGET {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(cell)
+    }
+
+    /// The registry key stored on an `EventTarget` cell.
+    fn dom_event_target_registry_key(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<String, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.text.clone())
+    }
+
+    /// `EventTarget.prototype.addEventListener(type, callback, options)`.
+    pub(crate) fn dom_event_target_add_listener(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        callback: Val<'gc>,
+        options: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count < 2 {
+            return Err(self.type_error(&format!(
+                "2 arguments required, but only {arg_count} present"
+            )));
+        }
+        let cell = self.dom_event_target_cell(this)?;
+        let key = self.dom_event_target_registry_key(cell)?;
+        self.dom_add_listener_for(&key, false, type_arg, callback, options)
+    }
+
+    /// `EventTarget.prototype.removeEventListener(type, callback, options)`.
+    pub(crate) fn dom_event_target_remove_listener(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        callback: Val<'gc>,
+        options: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count < 2 {
+            return Err(self.type_error(&format!(
+                "2 arguments required, but only {arg_count} present"
+            )));
+        }
+        let cell = self.dom_event_target_cell(this)?;
+        let key = self.dom_event_target_registry_key(cell)?;
+        self.dom_remove_listener_for(&key, type_arg, callback, options)
+    }
+
+    /// `EventTarget.prototype.dispatchEvent(event)`.
+    pub(crate) fn dom_event_target_dispatch_event(
+        &mut self,
+        this: Val<'gc>,
+        event: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let cell = self.dom_event_target_cell(this)?;
+        let key = self.dom_event_target_registry_key(cell)?;
+        self.dom_dispatch_path(event, &[key])
+    }
+
+    /// `Document.createEvent(interface)` (WHATWG DOM §4.5, legacy).
+    ///
+    /// The returned event has the initialized flag unset, so `dispatchEvent`
+    /// throws `InvalidStateError` until `initEvent` runs. Only the interface
+    /// names this tier implements are accepted; everything else is a
+    /// `NotSupportedError` rather than a fabricated event.
+    pub(crate) fn dom_document_create_event(
+        &mut self,
+        this: Val<'gc>,
+        interface: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let name = self.to_string(interface)?.to_ascii_lowercase();
+        let (proto_root, custom) = match name.as_str() {
+            "event" | "events" | "htmlevents" | "svgevents" => (DOM_EVENT_PROTO_ROOT, false),
+            "customevent" => (DOM_CUSTOM_EVENT_PROTO_ROOT, true),
+            _ => {
+                return Err(self.dom_exception(
+                    "NotSupportedError",
+                    "The provided interface is not supported",
+                ));
+            }
+        };
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(proto_root)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object
+        })?;
+        if custom {
+            self.dom_event_set_detail(cell, Val::null())?;
+        }
+        let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
+        Ok(event)
+    }
+}

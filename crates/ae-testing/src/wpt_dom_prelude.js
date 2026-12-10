@@ -49,6 +49,7 @@
     single: null,
     singleDone: false,
     cleanups: [],
+    // The test whose body is currently running, for the global add_cleanup.
     // Deterministic test queue: `{ entry, object, func }` in registration order.
     // `entry` is null for the global `step_timeout()`, which belongs to no test.
     queue: [],
@@ -173,6 +174,8 @@
     return "FAIL";
   }
 
+  var current_entry = null;
+
   function begin(name, kind) {
     var entry = {
       name: String(name),
@@ -192,6 +195,30 @@
     entry.status = status;
     entry.message = message;
     entry.error_name = name || "";
+    // Spec: testharness.js runs a test's cleanups as soon as that test
+    // settles, before the next test starts. Deferring them to end of file
+    // leaks elements between tests and changes observable document state.
+    run_cleanups(entry);
+  }
+
+  function run_cleanups(entry) {
+    var remaining = [];
+    var index = 0;
+    while (index < state.cleanups.length) {
+      var record = state.cleanups[index];
+      if (record.entry === entry) {
+        try {
+          record.func();
+        } catch (error) {
+          var cleanup = begin("cleanup()", "harness");
+          settle(cleanup, "ERROR", error_message(error), error_name(error));
+        }
+      } else {
+        remaining.push(record);
+      }
+      index += 1;
+    }
+    state.cleanups = remaining;
   }
 
   function fail(entry, error) {
@@ -347,7 +374,7 @@
       },
       add_cleanup: function (func) {
         if (typeof func === "function") {
-          state.cleanups.push(func);
+          state.cleanups.push({ entry: entry, func: func });
         }
       },
       force_timeout: function () {
@@ -359,7 +386,19 @@
 
   function call(func, entry) {
     var object = make_test_object(entry);
-    return func.call(object, object);
+    var previous = current_entry;
+    current_entry = entry;
+    try {
+      return func.call(object, object);
+    } finally {
+      current_entry = previous;
+    }
+  }
+
+  function add_cleanup(func) {
+    if (typeof func === "function" && current_entry) {
+      state.cleanups.push({ entry: current_entry, func: func });
+    }
   }
 
   function test(func, name, _properties) {
@@ -1033,7 +1072,7 @@
     index = 0;
     while (index < state.cleanups.length) {
       try {
-        state.cleanups[index]();
+        state.cleanups[index].func();
       } catch (error) {
         var cleanup = begin("cleanup()", "harness");
         settle(cleanup, "ERROR", error_message(error), error_name(error));
@@ -1047,6 +1086,7 @@
   // Browser testharness.js installs these as global properties so test files can
   // shadow them with their own lexical declarations.
   window.__wpt = state;
+  window.add_cleanup = add_cleanup;
   window.test = test;
   window.async_test = async_test;
   window.promise_test = promise_test;

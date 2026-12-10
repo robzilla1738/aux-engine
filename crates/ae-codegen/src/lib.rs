@@ -5,7 +5,10 @@
 //! signed integer after `fcvtzs` when the caller asks for that conversion.
 //! Division by zero publishes `Infinity` or `NaN` and does not trap. `frem` is
 //! ECMAScript remainder: the finite case is `fdiv`, a toward-zero round, `fmul`,
-//! and `fsub`.
+//! and `fsub`. That expansion is exact for some operand pairs only, so
+//! [`compile`] proves every `frem` pair first and returns
+//! [`CodegenError::InexactRemainder`] instead of a wrong result; the caller
+//! deopts and interprets the leaf.
 //!
 //! Spec: SPEC.md §4 (strict W^X, constant blinding, speculative bounds-check masking)
 //! and §14 (`ae-codegen`).
@@ -64,14 +67,17 @@ impl CompiledCode {
 
 /// Lowers `func` to `AArch64` machine code.
 ///
-/// The pipeline saturates an e-graph, masks bounds checks, extracts a schedule,
-/// blinds wide constants, runs the ISLE table, colors registers, and encodes.
-/// It does not call [`interpret`].
+/// The pipeline proves every `frem` operand pair against the exact remainder,
+/// saturates an e-graph, masks bounds checks, extracts a schedule, blinds wide
+/// constants, runs the ISLE table, colors registers, and encodes. It does not
+/// call [`interpret`].
 ///
 /// # Errors
 /// Returns [`CodegenError`] when the function is incomplete, a wide immediate
-/// has a zero blinding key, or an instruction cannot be encoded.
+/// has a zero blinding key, a `frem` pair is not exactly representable by the
+/// division expansion, or an instruction cannot be encoded.
 pub fn compile(func: &Function, options: &CompileOptions) -> Result<CompiledCode, CodegenError> {
+    ir::verify_remainders(func)?;
     let (mut graph, ret) = egraph::build(func)?;
     rewrite::saturate(&mut graph)?;
     spectre::mask_bounds_checks(&mut graph)?;
@@ -303,40 +309,44 @@ mod tests {
     }
 
     #[test]
-    fn frem_emits_fdiv_and_matches_number_remainder() -> Result<(), CodegenError> {
-        let mut func = Function::new(2)?;
-        let remainder = func.binary(Opcode::FRem, func.arg(0)?, func.arg(1)?)?;
-        func.set_return(remainder)?;
-        let code = compile(&func, &CompileOptions::default())?;
-        assert!(has_fp(code.bytes(), 0x1E60_1800), "fdiv missing");
-        assert!(
-            has_word(code.bytes(), 0x1E65_C000, 0xFFFF_FC00),
-            "frintz missing"
-        );
-        assert!(has_fp(code.bytes(), 0x1E60_0800), "fmul missing");
-        assert!(has_fp(code.bytes(), 0x1E60_3800), "fsub missing");
-        let cases: [(f64, f64, u64); 14] = [
-            (5.0, 2.0, 1.0_f64.to_bits()),
-            (-5.0, 2.0, (-1.0_f64).to_bits()),
-            (-4.0, 2.0, (-0.0_f64).to_bits()),
-            (0.0, 2.0, 0.0_f64.to_bits()),
-            (-0.0, 2.0, (-0.0_f64).to_bits()),
-            (5.0, f64::INFINITY, 5.0_f64.to_bits()),
-            (-5.0, f64::NEG_INFINITY, (-5.0_f64).to_bits()),
-            (0.0, f64::INFINITY, 0.0_f64.to_bits()),
-            (-0.0, f64::INFINITY, (-0.0_f64).to_bits()),
-            (1.5, 0.5, 0.0_f64.to_bits()),
-            (-1.5, 0.5, (-0.0_f64).to_bits()),
-            (5.5, 2.0, 1.5_f64.to_bits()),
-            (-5.5, -2.0, (-1.5_f64).to_bits()),
-            (8.0, -3.0, 2.0_f64.to_bits()),
+    fn frem_emits_fdiv_and_matches_ieee_remainder() -> Result<(), CodegenError> {
+        let exact: [(f64, f64); 14] = [
+            (5.0, 2.0),
+            (-5.0, 2.0),
+            (-4.0, 2.0),
+            (0.0, 2.0),
+            (-0.0, 2.0),
+            (5.0, f64::INFINITY),
+            (-5.0, f64::NEG_INFINITY),
+            (0.0, f64::INFINITY),
+            (-0.0, f64::INFINITY),
+            (1.5, 0.5),
+            (-1.5, 0.5),
+            (5.5, 2.0),
+            (-5.5, -2.0),
+            (8.0, -3.0),
         ];
-        for (left, right, expected) in cases {
-            let args = [left.to_bits(), right.to_bits()];
-            assert_eq!(interpret(&func, &args)?, expected, "{left} % {right}");
-            agree(&func, &args, 0)?;
+        for (left, right) in exact {
+            let func = frem_const(left, right)?;
+            let code = compile(&func, &CompileOptions::default())?;
+            assert!(has_fp(code.bytes(), 0x1E60_1800), "fdiv missing");
+            assert!(
+                has_word(code.bytes(), 0x1E65_C000, 0xFFFF_FC00),
+                "frintz missing"
+            );
+            assert!(has_fp(code.bytes(), 0x1E60_0800), "fmul missing");
+            assert!(has_fp(code.bytes(), 0x1E60_3800), "fsub missing");
+            let expected = (left % right).to_bits();
+            assert_eq!(interpret(&func, &[])?, expected, "{left} % {right}");
+            assert_eq!(emulate(&code, &[])?, expected, "{left} % {right}");
+            agree(&func, &[], 0)?;
         }
-        let nan_cases: [(f64, f64); 8] = [
+        Ok(())
+    }
+
+    #[test]
+    fn frem_special_pairs_are_exact_or_deopt() -> Result<(), CodegenError> {
+        let special: [(f64, f64); 8] = [
             (1.0, 0.0),
             (-1.0, 0.0),
             (0.0, 0.0),
@@ -346,19 +356,82 @@ mod tests {
             (2.0, f64::NAN),
             (f64::INFINITY, f64::INFINITY),
         ];
-        for (left, right) in nan_cases {
-            let args = [left.to_bits(), right.to_bits()];
-            assert!(
-                f64::from_bits(interpret(&func, &args)?).is_nan(),
-                "{left} % {right}"
-            );
-            agree(&func, &args, 0)?;
+        for (left, right) in special {
+            let func = frem_const(left, right)?;
+            let expected = (left % right).to_bits();
+            assert!(f64::from_bits(interpret(&func, &[])?).is_nan());
+            match compile(&func, &CompileOptions::default()) {
+                Ok(code) => assert_eq!(
+                    emulate(&code, &[])?,
+                    expected,
+                    "{left} % {right} was published inexactly"
+                ),
+                Err(CodegenError::InexactRemainder { .. }) => {}
+                Err(error) => return Err(error),
+            }
         }
-        let big = [1e16_f64.to_bits(), 3.0_f64.to_bits()];
-        let formula = 1e16_f64 - 3.0 * (1e16_f64 / 3.0).trunc();
-        assert_eq!(interpret(&func, &big)?, formula.to_bits());
-        agree(&func, &big, 0)?;
         Ok(())
+    }
+
+    #[test]
+    fn frem_repros_deopt_instead_of_publishing_a_wrong_result() -> Result<(), CodegenError> {
+        // Exact IEEE remainders the `fdiv`/`frintz`/`fmul`/`fsub` expansion
+        // cannot reproduce. Each pair must be a typed deopt, never a value.
+        let repros: [(f64, f64); 7] = [
+            (1e308, 3.0),
+            (9_223_372_036_854_775_807.0, 255.0),
+            (1e21, 4_294_967_295.0),
+            (1.0, 1e-6),
+            (5.0, 5e-324),
+            (1e16, 3.0),
+            (64.0, std::f64::consts::E),
+        ];
+        for (left, right) in repros {
+            let func = frem_const(left, right)?;
+            let expected = (left % right).to_bits();
+            assert_eq!(interpret(&func, &[])?, expected, "{left} % {right}");
+            match compile(&func, &CompileOptions::default()) {
+                Err(CodegenError::InexactRemainder {
+                    dividend: Some(dividend),
+                    divisor: Some(divisor),
+                }) => {
+                    assert_eq!(dividend, left.to_bits(), "{left} % {right} dividend");
+                    assert_eq!(divisor, right.to_bits(), "{left} % {right} divisor");
+                }
+                other => {
+                    return Err(CodegenError::Internal(match other {
+                        Ok(_) => "an inexact remainder was published",
+                        Err(_) => "an inexact remainder was reported untyped",
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frem_on_arguments_is_a_typed_deopt() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let remainder = func.binary(Opcode::FRem, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(remainder)?;
+        assert!(matches!(
+            compile(&func, &CompileOptions::default()),
+            Err(CodegenError::InexactRemainder {
+                dividend: None,
+                divisor: None
+            })
+        ));
+        Ok(())
+    }
+
+    /// A zero-argument leaf that returns `left % right` from two constants.
+    fn frem_const(left: f64, right: f64) -> Result<Function, CodegenError> {
+        let mut func = Function::new(0)?;
+        let dividend = f64_const(&mut func, left)?;
+        let divisor = f64_const(&mut func, right)?;
+        let remainder = func.binary(Opcode::FRem, dividend, divisor)?;
+        func.set_return(remainder)?;
+        Ok(func)
     }
 
     #[test]

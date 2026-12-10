@@ -1,8 +1,11 @@
 //! Straight-line SSA that later tiers lower into `ae-codegen`.
 //!
-//! Integer opcodes are wrapping `u64` math. Float add, subtract, multiply, and
-//! division carry IEEE-754 binary64 bit patterns in those same integer registers.
-//! [`interpret`] is the reference semantics of this IR. `compile` does not call it.
+//! Integer opcodes are wrapping `u64` math. Float add, subtract, multiply,
+//! division, and remainder carry IEEE-754 binary64 bit patterns in those same
+//! integer registers. [`interpret`] is the reference semantics of this IR.
+//! `compile` does not call it; it proves each `frem` against
+//! [`remainder_sequence`] instead, and refuses a pair the expansion cannot
+//! reproduce.
 
 use crate::error::CodegenError;
 
@@ -45,8 +48,12 @@ pub enum Opcode {
     FDiv,
     /// ECMAScript `Number::remainder`. Operands and the result are `f64` bit patterns.
     ///
-    /// See [`number_remainder`]. The finite case lowers through division, a
-    /// toward-zero round, multiply, and subtract. It does not trap.
+    /// See [`number_remainder`] for the exact result. Arm64 has no `frem`, so
+    /// [`crate::compile`] lowers the finite case through division, a toward-zero
+    /// round, multiply, and subtract. That expansion reproduces the exact
+    /// remainder for some operand pairs only; a pair it cannot reproduce is
+    /// reported as [`crate::CodegenError::InexactRemainder`] and the caller
+    /// deopts instead of publishing a wrong result. It does not trap.
     FRem,
 }
 
@@ -101,27 +108,107 @@ fn float_bits(value: f64) -> u64 {
 
 /// ECMAScript `Number::remainder` on IEEE-754 binary64 bit patterns.
 ///
-/// A NaN operand, an infinite dividend, or a zero divisor produces NaN. A zero
-/// dividend or an infinite divisor produces the dividend. Otherwise the result
-/// is `n - d * trunc(n / d)` toward zero, and a zero result keeps the dividend's sign.
+/// Rust's `%` on `f64` is IEEE-754 `fmod`: it is exact, truncates toward zero,
+/// and gives a zero result the dividend's sign. It already implements every
+/// special case `Number::remainder` names: NaN for a NaN operand, an infinite
+/// dividend, or a zero divisor, and the dividend for a zero dividend or an
+/// infinite divisor. `1e308 % 3` is `2`, not the `0` a floating-point
+/// `n - d * trunc(n / d)` would produce.
 #[must_use]
 pub fn number_remainder(dividend: u64, divisor: u64) -> u64 {
     let n = f64::from_bits(dividend);
     let d = f64::from_bits(divisor);
+    (n % d).to_bits()
+}
+
+/// Bit pattern produced by the `frem` expansion in `regalloc`.
+///
+/// The expansion is `fdiv`, `frintz` (toward zero), `fmul`, `fsub`, then two
+/// selects: an infinite divisor over a finite dividend returns the dividend,
+/// and a zero result takes the dividend's sign. This function is the model the
+/// compiler checks `frem` against in [`verify_remainders`]; it must stay in
+/// lockstep with `regalloc::emit_remainder`.
+#[must_use]
+pub(crate) fn remainder_sequence(dividend: u64, divisor: u64) -> u64 {
+    let n = f64::from_bits(dividend);
+    let d = f64::from_bits(divisor);
     let quotient = (n / d).trunc();
-    let raw = (n - d * quotient).to_bits();
+    let product = d * quotient;
+    let raw = (n - product).to_bits();
     let chosen = if d.is_infinite() && n.is_finite() {
         dividend
     } else {
         raw
     };
-    // `±0` is the only pattern whose low 63 bits are clear. The dividend's sign
-    // replaces that pattern, so `-4 % 2` is `-0`.
+    // `±0` is the only pattern whose low 63 bits are clear.
     if chosen.trailing_zeros() >= 63 {
         dividend & 0x8000_0000_0000_0000
     } else {
         chosen
     }
+}
+
+/// `true` when [`remainder_sequence`] reproduces [`number_remainder`] exactly.
+#[must_use]
+pub(crate) fn remainder_sequence_is_exact(dividend: u64, divisor: u64) -> bool {
+    remainder_sequence(dividend, divisor) == number_remainder(dividend, divisor)
+}
+
+/// Refuses an `frem` whose `fdiv`/`frintz`/`fmul`/`fsub` expansion is not exact.
+///
+/// The pass propagates every compile-time constant through the same IEEE-754
+/// operations the emitted leaf runs, then compares [`remainder_sequence`] with
+/// [`number_remainder`] for each `frem` operand pair. A pair that differs, or
+/// that no constant reaches (a function argument, for example), is a typed
+/// deopt: the caller must interpret the leaf instead of publishing it.
+pub(crate) fn verify_remainders(func: &Function) -> Result<(), CodegenError> {
+    let mut known: Vec<Option<u64>> = Vec::with_capacity(func.insts.len());
+    for inst in &func.insts {
+        let value = match inst.kind {
+            InstKind::Const => Some(inst.immediate.cast_unsigned()),
+            InstKind::Binary(op) => {
+                let pair = known_operand(inst.left, &known).zip(known_operand(inst.right, &known));
+                match pair {
+                    Some((left, right)) => {
+                        let result = if op == Opcode::FRem {
+                            if !remainder_sequence_is_exact(left, right) {
+                                return Err(CodegenError::InexactRemainder {
+                                    dividend: Some(left),
+                                    divisor: Some(right),
+                                });
+                            }
+                            number_remainder(left, right)
+                        } else {
+                            op.apply(left, right)
+                        };
+                        Some(result)
+                    }
+                    None if op == Opcode::FRem => {
+                        return Err(CodegenError::InexactRemainder {
+                            dividend: known_operand(inst.left, &known),
+                            divisor: known_operand(inst.right, &known),
+                        });
+                    }
+                    None => None,
+                }
+            }
+            InstKind::CheckedIndex => known_operand(inst.left, &known)
+                .zip(known_operand(inst.right, &known))
+                .map(|(index, length)| masked_index(index, length)),
+            InstKind::FloatToInt => known_operand(inst.left, &known).map(fcvtzs),
+        };
+        known.push(value);
+    }
+    Ok(())
+}
+
+fn known_operand(value: Option<Value>, known: &[Option<u64>]) -> Option<u64> {
+    let value = value?;
+    if value.argument_index().is_some() {
+        return None;
+    }
+    let index = usize::try_from(value.instruction_index()?).ok()?;
+    known.get(index).copied().flatten()
 }
 
 /// `FCVTZS Xd, Dn`: round a binary64 value toward zero and saturate to `i64`.
@@ -464,4 +551,139 @@ fn eval_defined(
         .get(index)
         .copied()
         .ok_or(CodegenError::BadValue { raw: value.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{number_remainder, remainder_sequence, remainder_sequence_is_exact};
+
+    fn bits(value: f64) -> u64 {
+        value.to_bits()
+    }
+
+    /// IEEE `%` is the reference: the test never restates the expected number by
+    /// hand where Rust can produce it.
+    fn assert_exact(dividend: f64, divisor: f64) {
+        let expected = (dividend % divisor).to_bits();
+        assert_eq!(
+            number_remainder(bits(dividend), bits(divisor)),
+            expected,
+            "{dividend:?} % {divisor:?}"
+        );
+    }
+
+    #[test]
+    fn remainder_matches_ieee_fmod_on_the_reported_repros() {
+        assert_exact(1e308, 3.0);
+        assert_exact(9_223_372_036_854_775_807.0, 255.0);
+        assert_exact(1e21, 4_294_967_295.0);
+        assert_exact(1.0, 1e-6);
+        assert_exact(5.0, 5e-324);
+        assert_eq!(
+            number_remainder(bits(1e308), bits(3.0)),
+            bits(2.0),
+            "1e308 % 3"
+        );
+        assert_eq!(
+            number_remainder(bits(9_223_372_036_854_775_807.0), bits(255.0)),
+            bits(128.0),
+            "9223372036854775807 % 255"
+        );
+        assert_eq!(
+            number_remainder(bits(1e21), bits(4_294_967_295.0)),
+            bits(342_470_140.0),
+            "1e21 % 4294967295"
+        );
+        assert_eq!(
+            number_remainder(bits(5.0), bits(5e-324)),
+            bits(0.0),
+            "5 % 5e-324"
+        );
+    }
+
+    #[test]
+    fn remainder_special_values_follow_the_specification() {
+        for (dividend, divisor) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 2.0),
+            (f64::NEG_INFINITY, 2.0),
+            (f64::INFINITY, f64::INFINITY),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+        ] {
+            let result = number_remainder(bits(dividend), bits(divisor));
+            assert!(
+                f64::from_bits(result).is_nan(),
+                "{dividend:?} % {divisor:?} was not NaN"
+            );
+        }
+        for (dividend, divisor) in [
+            (0.0, 2.0),
+            (-0.0, 2.0),
+            (-0.0, -2.0),
+            (1.0, f64::INFINITY),
+            (-1.0, f64::NEG_INFINITY),
+        ] {
+            assert_exact(dividend, divisor);
+        }
+        // A zero result keeps the dividend's sign.
+        assert_eq!(
+            number_remainder(bits(-4.0), bits(2.0)),
+            bits(-0.0),
+            "-4 % 2"
+        );
+        assert_eq!(number_remainder(bits(4.0), bits(-2.0)), bits(0.0), "4 % -2");
+        assert_eq!(number_remainder(bits(-4.0), bits(2.0)) >> 63, 1);
+        assert_eq!(number_remainder(bits(4.0), bits(-2.0)) >> 63, 0);
+        assert_eq!(number_remainder(bits(5.0), bits(f64::INFINITY)), bits(5.0));
+        assert_eq!(
+            number_remainder(bits(-0.0), bits(f64::INFINITY)),
+            bits(-0.0)
+        );
+    }
+
+    #[test]
+    fn sequence_model_is_exact_only_where_the_lowering_is() {
+        for (dividend, divisor) in [
+            (5.0, 2.0),
+            (-5.0, 2.0),
+            (-4.0, 2.0),
+            (5.5, 2.0),
+            (-5.5, -2.0),
+            (1.0, f64::INFINITY),
+            (-5.0, f64::NEG_INFINITY),
+            (0.0, f64::INFINITY),
+            (1.0, 0.0),
+            (f64::INFINITY, 2.0),
+            (f64::NAN, 2.0),
+        ] {
+            assert!(
+                remainder_sequence_is_exact(bits(dividend), bits(divisor)),
+                "{dividend:?} % {divisor:?} should be exact"
+            );
+            assert_eq!(
+                remainder_sequence(bits(dividend), bits(divisor)),
+                number_remainder(bits(dividend), bits(divisor))
+            );
+        }
+        for (dividend, divisor) in [
+            (1e308, 3.0),
+            (9_223_372_036_854_775_807.0, 255.0),
+            (1e21, 4_294_967_295.0),
+            (1.0, 1e-6),
+            (5.0, 5e-324),
+            (64.0, std::f64::consts::E),
+        ] {
+            assert!(
+                !remainder_sequence_is_exact(bits(dividend), bits(divisor)),
+                "{dividend:?} % {divisor:?} must not be claimed exact"
+            );
+            assert_ne!(
+                remainder_sequence(bits(dividend), bits(divisor)),
+                number_remainder(bits(dividend), bits(divisor))
+            );
+        }
+    }
 }

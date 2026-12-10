@@ -13,7 +13,11 @@
 //! Computed bitwise not of a known integer complements it when that is the
 //! JavaScript result, and any other bitwise not deopts.
 //! Remainder follows `Number::remainder`. [`eval`]
-//! publishes that leaf with the existing W^X path.
+//! publishes that leaf with the existing W^X path. The baseline `frem`
+//! expansion is not exact for every operand pair, so codegen proves the pair;
+//! a pair it cannot reproduce is a counted deopt, never a wrong value. On the
+//! cusp of a quotient (`1e308 % 3`, `9223372036854775807 % 255`, `1 % 1e-6`)
+//! the interpreter runs instead.
 //! Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
 //!
 //! An operation on known integers is compiled only when its ECMAScript number
@@ -90,7 +94,8 @@ impl From<CodegenError> for BaselineError {
 pub enum Baseline {
     /// Arm64 for a straight-line integer leaf. Argument count is the leaf's `x0` upward count.
     Code(ae_codegen::CompiledCode),
-    /// The function is outside this integer subset. The interpreter must run it.
+    /// The function is outside the compiled subset, or a `frem` operand pair is
+    /// not exactly representable. The interpreter must run it.
     Deopt,
 }
 
@@ -127,7 +132,9 @@ pub enum Outcome {
 /// new opcode. Numbers that are not that integer case lower to `fadd`,
 /// `fsub`, and `fmul`, including a non-finite result (`Infinity` or `NaN`).
 /// Division lowers to `fdiv` for known numeric inputs, including a non-finite
-/// result. Remainder lowers to `frem` for the same inputs. Computed unary minus
+/// result. Remainder lowers to `frem` for the same inputs only when codegen
+/// proves the division expansion reproduces the exact remainder; an unproven
+/// or inexact pair is a counted deopt, not a value. Computed unary minus
 /// xors the sign bit of a known number. A finite constant minus stays folded.
 /// A runtime unary minus deopts. Unary plus of a known number reuses that
 /// number, and any other unary plus deopts. Computed bitwise not xors a known
@@ -139,8 +146,9 @@ pub enum Outcome {
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a leaf cannot read a blinding
 /// key from [`random_blinding_key`], or when codegen rejects a leaf for a
-/// reason other than a missing blinding key. A missing key on a leaf that
-/// started with a zero key is retried once with a fresh key, not a deopt.
+/// reason other than a missing blinding key or an inexact `frem` pair. A
+/// missing key on a leaf that started with a zero key is retried once with a
+/// fresh key, not a deopt.
 #[must_use = "a deopt must be interpreted"]
 pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, BaselineError> {
     let Some(leaf) = lower(func, constants) else {
@@ -155,6 +163,10 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
     };
     match ae_codegen::compile(&leaf.func, &options) {
         Ok(code) => Ok(Baseline::Code(code)),
+        // A remainder pair the `fdiv`/`frintz`/`fmul`/`fsub` expansion cannot
+        // reproduce exactly is a typed deopt, not an error and never a
+        // published value. The caller counts it and interprets the leaf.
+        Err(CodegenError::InexactRemainder { .. }) => Ok(Baseline::Deopt),
         Err(CodegenError::BlindingKeyRequired) => {
             // A wide integer immediate, possibly folded or reassociated from
             // narrow operands in codegen. Recompile with a fresh key so it is
@@ -165,6 +177,7 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
             };
             match ae_codegen::compile(&leaf.func, &options) {
                 Ok(code) => Ok(Baseline::Code(code)),
+                Err(CodegenError::InexactRemainder { .. }) => Ok(Baseline::Deopt),
                 Err(error) => Err(error.into()),
             }
         }
@@ -1673,6 +1686,35 @@ mod tests {
             Outcome::Deoptimized { value } => {
                 return Err(BaselineError::Bytecode(format!(
                     "(1/0)%2 interpreted {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inexact_f64_remainder_is_a_counted_deopt() -> Result<(), BaselineError> {
+        // IEEE remainders the `fdiv`/`frintz`/`fmul`/`fsub` expansion cannot
+        // reproduce. `emit` must report a deopt so the harness counts it, and
+        // `eval` must return the interpreter's value, never a wrong leaf value.
+        for source in [
+            "1e308 % 3",
+            "9223372036854775807 % 255",
+            "1e21 % 4294967295",
+            "1 % 1e-6",
+            "5 % 5e-324",
+        ] {
+            assert!(emit(source)?.is_none(), "{source} was published");
+            assert!(
+                matches!(eval(source)?, Outcome::Deoptimized { .. }),
+                "{source} did not deopt"
+            );
+        }
+        match eval("1e308 % 3")? {
+            Outcome::Deoptimized { value } => assert_eq!(value, "2"),
+            Outcome::Emitted { value, .. } => {
+                return Err(BaselineError::Bytecode(format!(
+                    "1e308 % 3 emitted {value:#x}"
                 )));
             }
         }

@@ -7,6 +7,10 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-codec"
+version = "0.1.0"
+
+[[package]]
 name = "ae-codegen"
 version = "0.1.0"
 
@@ -98,11 +102,14 @@ dependencies = [
 name = "ae-js-vm"
 version = "0.1.0"
 dependencies = [
+ "ae-encoding",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
  "ae-js-syntax",
  "ae-regex",
+ "ae-url",
+ "ae-wasm",
  "fixed_decimal",
  "icu_calendar",
  "icu_casemap",
@@ -136,6 +143,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-layout"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-style",
+ "ae-text",
+]
+
+[[package]]
 name = "ae-net"
 version = "0.1.0"
 dependencies = [
@@ -162,17 +179,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "ae-runtime"
+name = "ae-render-tree"
 version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-css",
  "ae-dom",
+ "ae-style",
+]
+
+[[package]]
+name = "ae-runtime"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-codec",
+ "ae-css",
+ "ae-dom",
  "ae-gc",
  "ae-js-vm",
+ "ae-layout",
+ "ae-render-tree",
  "ae-storage",
  "ae-style",
+ "ae-text",
  "ae-url",
+ "ae-xml",
 ]
 
 [[package]]
@@ -228,6 +260,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-text"
+version = "0.1.0"
+dependencies = [
+ "harfrust",
+ "icu_properties",
+ "icu_segmenter",
+ "skrifa",
+]
+
+[[package]]
 name = "ae-url"
 version = "0.1.0"
 dependencies = [
@@ -251,6 +293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-xml"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -267,6 +316,8 @@ name = "aux-engine-fuzz"
 version = "0.1.0"
 dependencies = [
  "ae-ipc-schema",
+ "ae-jit",
+ "ae-js-vm",
  "ae-testing",
  "libfuzzer-sys",
 ]
@@ -305,6 +356,26 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "bytes"
@@ -495,6 +566,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "font-types"
+version = "0.12.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -558,6 +638,19 @@ dependencies = [
  "r-efi",
  "rand_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "harfrust"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "read-fonts",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -1317,6 +1410,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "foldhash",
+ "font-types",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1541,6 +1648,19 @@ name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+
+[[package]]
+name = "skrifa"
+version = "0.50.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts",
+ "smallvec",
+ "yoke",
+]
 
 [[package]]
 name = "slab"

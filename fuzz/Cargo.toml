@@ -10,9 +10,15 @@ publish = false
 
 [dependencies]
 ae-ipc-schema = { path = "../crates/ae-ipc-schema" }
+ae-jit = { path = "../crates/ae-jit" }
+ae-js-vm = { path = "../crates/ae-js-vm" }
 ae-testing = { path = "../crates/ae-testing" }
 libfuzzer-sys = "=0.4.10"
 
 [[bin]]
 name = "ipc_schema_decode"
 path = "fuzz_targets/ipc_schema_decode.rs"
+
+[[bin]]
+name = "jit_diff"
+path = "targets/jit_diff/main.rs"

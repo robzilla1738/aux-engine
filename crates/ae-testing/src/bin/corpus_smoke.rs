@@ -28,7 +28,7 @@ use ae_testing::html5lib::{
 };
 use ae_testing::test262::{
     JsCompletion, Test262Case, Test262ExecutionError, Test262Executor, Test262Tier,
-    load_test262_cases, run_test262_parity_matrix, test262_parity_matrix_json,
+    load_test262_cases, run_test262_tier_matrix, test262_parity_matrix_json,
 };
 use ae_testing::wasm_suite::load_wast;
 use ae_testing::wpt::{
@@ -280,7 +280,20 @@ fn smoke_test262(adapter: &str, corpus: &Path, out: &Path) -> Result<(), String>
     let cases =
         load_test262_cases(&paths, corpus).map_err(|e| format!("load Test262 corpus: {e}"))?;
     let executor = ProcessTest262Executor { adapter };
-    let matrix = run_test262_parity_matrix(&cases, &executor);
+    // A process adapter reports completions, not JIT baseline evidence: Tier 1
+    // is evidence only when compiled code actually ran (`Emitted`/`Osr`), which
+    // an external process cannot provide. The smoke gate therefore checks the
+    // interpreter and the two unreported-state tiers; the native adapter's
+    // Tier 1 cell is measured by `test262_runner` and the differential oracle.
+    let matrix = run_test262_tier_matrix(
+        &cases,
+        &executor,
+        &[
+            Test262Tier::Tier0Interpreter,
+            Test262Tier::Tier2FastOptimizingJit,
+            Test262Tier::Tier3PeakOptimizingCompiler,
+        ],
+    );
     write(out, test262_parity_matrix_json(&matrix))?;
     let unmet_expectations = matrix
         .cases

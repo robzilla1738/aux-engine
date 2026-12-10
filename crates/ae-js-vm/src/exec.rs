@@ -102,6 +102,10 @@ pub struct Realm {
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
     web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder sink for `console` records. `None` drops them: the
+    /// namespace object exists in every realm, but nothing captures output
+    /// until [`Realm::install_console`] attaches a host.
+    console_host: Option<Box<dyn ConsoleHost>>,
     /// The embedder document behind the `document` platform object. `None`
     /// means no DOM globals are exposed in this realm.
     dom_host: Option<Box<dyn DomHost>>,
@@ -189,6 +193,7 @@ impl Realm {
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
             web_storage_host: None,
+            console_host: None,
             dom_host: None,
             module_loader: None,
             module_byte_loader: None,
@@ -607,6 +612,7 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let mut console_host = self.console_host.take();
         let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
@@ -625,6 +631,7 @@ impl Realm {
                 buffer_registry,
             )?;
             vm.web_storage_host = web_storage_host.take();
+            vm.console_host = console_host.take();
             vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
             vm.module_byte_loader = module_byte_loader.take();
@@ -663,6 +670,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.console_host.take(),
                 vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
@@ -678,6 +686,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                console,
                 dom,
                 loader,
                 byte_loader,
@@ -689,6 +698,7 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.console_host = console.or(console_host);
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
@@ -696,6 +706,7 @@ impl Realm {
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
+                self.console_host = console_host;
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
@@ -715,6 +726,7 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let mut console_host = self.console_host.take();
         let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
@@ -736,6 +748,7 @@ impl Realm {
                 Err(err) => return Err(err),
             };
             vm.web_storage_host = web_storage_host.take();
+            vm.console_host = console_host.take();
             vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
             vm.module_byte_loader = module_byte_loader.take();
@@ -761,6 +774,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.console_host.take(),
                 vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
@@ -776,6 +790,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                console,
                 dom,
                 loader,
                 byte_loader,
@@ -787,6 +802,7 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.console_host = console.or(console_host);
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
@@ -794,6 +810,7 @@ impl Realm {
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
+                self.console_host = console_host;
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
@@ -1101,6 +1118,8 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         (native::URL_BASE_ROOT, &boot.url_base),
         (native::PERF_OBJECT_ROOT, &boot.performance),
         (native::PERF_LAST_ERROR_ROOT, &boot.performance_last_error),
+        (native::CONSOLE_COUNTERS_ROOT, &boot.console_counters),
+        (native::CONSOLE_TIMERS_ROOT, &boot.console_timers),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1766,6 +1785,8 @@ pub(crate) struct Interp<'gc> {
     /// the owning [`Realm`] on every eval; the source is shared, not restarted.
     pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder console sink for the active evaluation.
+    pub(crate) console_host: Option<Box<dyn ConsoleHost>>,
     /// The embedder document for `document` and DOM wrappers. `None` means the
     /// globals are not installed.
     pub(crate) dom_host: Option<Box<dyn DomHost>>,
@@ -1808,6 +1829,7 @@ pub(crate) struct Interp<'gc> {
 }
 
 mod abort;
+mod console;
 mod custom_elements;
 mod dom;
 mod dom_attr;
@@ -1829,6 +1851,7 @@ mod web_storage;
 pub(crate) mod web_url;
 mod window_event;
 
+pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;
 pub(crate) use promise::CombinatorKind;

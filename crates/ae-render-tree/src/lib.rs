@@ -46,6 +46,8 @@
 //! - Element state is limited to `:any-link` (derived from a hyperlink `href`); form-control
 //!   states, `:visited`, and history-dependent states stay false until the DOM/runtime
 //!   exposes them.
+//! - `dir=auto` directionality is inherited from the parent rather than computed from the
+//!   element's first strong character; that needs the bidi milestone.
 //! - Pseudo-elements (`::before`, `::selection`, …) are not resolved; the map is keyed by
 //!   element [`ae_base::NodeSlot`] and has no pseudo key.
 //!
@@ -74,9 +76,10 @@ use crate::walk::visit_elements;
 /// only (CSS Cascade 5 §3). Lookup is by slot, so a reclaimed slot can never alias another
 /// element's style.
 ///
-/// The map owns one [`Arc<ComputedStyle>`] per element. Sharing between elements is an
-/// implementation detail of [`ae_style::StyleResolver`]; callers must compare values, not
-/// pointers, unless they deliberately want identity.
+/// The map holds one entry per element; entries may share one [`Arc<ComputedStyle>`] when the
+/// resolver's style-sharing cache found identical inputs. Sharing is an implementation detail
+/// of [`ae_style::StyleResolver`]; callers must compare values, not pointers, unless they
+/// deliberately want identity.
 #[derive(Debug, Default)]
 pub struct StyleMap {
     styles: HashMap<NodeSlot, Arc<ComputedStyle>>,
@@ -146,13 +149,12 @@ impl RenderTree {
 
     /// Resolves the cascade with `sheets` as author-origin stylesheets, in document order.
     ///
-    /// Each sheet participates exactly as a `<style>` element's parsed sheet does: later
-    /// sheets lose to earlier sheets at equal specificity and origin (CSS Cascade 5 §6.4.4),
-    /// and `@media` conditions evaluate against
-    /// [`MediaEnvironment::default`]. Parse author CSS with
-    /// [`ae_css::stylesheet::Stylesheet::parse`]; a [`Stylesheet`] is the flattened form
-    /// (nesting desugared, `@layer` order registered, conditions attached) that the resolver
-    /// consumes, which is why rules are passed as sheets rather than as raw
+    /// Each sheet participates exactly as a `<style>` element's parsed sheet does: at equal
+    /// specificity and origin a later sheet wins over an earlier one (CSS Cascade 5 §6.4.4),
+    /// and `@media` conditions evaluate against [`MediaEnvironment::default`]. Parse author
+    /// CSS with [`ae_css::stylesheet::Stylesheet::parse`]; a [`Stylesheet`] is the flattened
+    /// form (nesting desugared, `@layer` order registered, conditions attached) that the
+    /// resolver consumes, which is why rules are passed as sheets rather than as raw
     /// [`ae_css::StyleRule`] parse nodes.
     #[must_use]
     pub fn build_with_sheets(document: &Document, sheets: &[Arc<Stylesheet>]) -> StyleMap {

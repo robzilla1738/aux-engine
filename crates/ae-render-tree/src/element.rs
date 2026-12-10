@@ -181,8 +181,10 @@ impl Element for DomElement<'_> {
         // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
         // `href` attribute. Form-control and history states stay false: the DOM does not
         // expose them yet, and pretending otherwise would style controls wrongly.
-        let tag = self.tag_name();
-        let link = matches!(tag.as_str(), "a" | "area" | "link") && self.attr("href").is_some();
+        let link = matches!(
+            self.document.element_local_name(self.slot).ok(),
+            Some("a" | "area" | "link")
+        ) && self.attr("href").is_some();
         ElementState {
             link,
             ..ElementState::default()

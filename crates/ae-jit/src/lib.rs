@@ -405,6 +405,32 @@ impl Tier1Executor for Tier1Program {
     }
 }
 
+/// Plans the best guarded region anywhere in `source`.
+///
+/// The entry function is tried first (the common hot path); every other linked
+/// function is then tried in bytecode order. This lets a case whose entry body
+/// only calls harness functions still contribute a compiled helper region, and
+/// the returned program's region targets that function. A case whose functions
+/// all refuse reports the entry function's typed refusal.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+pub fn tier2(source: &str) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> {
+    let program = bytecode(source)?;
+    let count = u32::try_from(program.functions.len()).unwrap_or(u32::MAX);
+    let mut refusal = None;
+    for function in 0..count {
+        match plan_function(&program, function) {
+            Ok(Ok(program)) => return Ok(Ok(program)),
+            Ok(Err(reason)) => {
+                refusal.get_or_insert(reason);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Err(refusal.unwrap_or(UnsupportedReason::NoRegion)))
+}
+
 /// Plans the region of `source`'s entry function.
 ///
 /// A call site the frame-elision planner can replace is preferred; otherwise

@@ -1203,7 +1203,7 @@ impl AeJsVmTest262Executor {
         // A parse/bytecode rejection is a typed plan refusal, not a harness
         // failure: Tier 0 may still execute the same source (for example a
         // legacy octal literal in a non-strict test).
-        let planned = match ae_jit::tier1(source) {
+        let planned = match ae_jit::tier2(source) {
             Ok(planned) => planned,
             Err(err) => return Ok(Err(format!("plan failed: {err}"))),
         };
@@ -2594,6 +2594,15 @@ assert.sameValue(eval('1 + 2'), 3);
             "/*---\ndescription: guarded region\n---*/\n1.5 + 1.25;\n",
         )?;
         let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &emitted);
+        assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        // The entry body only calls; the planner scans linked functions and
+        // enters the helper's guarded region when the call runs it.
+        let helper = case_with_id(
+            "language/tier2-helper.js",
+            "/*---\ndescription: helper region\n---*/\nfunction add(a, b) { return a + b; }\nadd(1, 2);\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &helper);
         assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
         assert_eq!(run.outcome, Ok(JsCompletion::Normal));
         // A refused region is an explicit unavailable state with a reason, not

@@ -666,6 +666,51 @@ fn describe(op: &Op) -> &'static str {
         Op::Object { .. } => "object literal",
         Op::Array { .. } => "array literal",
         Op::Closure { .. } => "closure",
+        // Coarse families for the common refusals, so a corpus report says what
+        // is missing instead of collapsing every non-numeric opcode into one
+        // bucket. These are diagnostics only; the refusal itself is unchanged.
+        Op::Call { .. }
+        | Op::CallName { .. }
+        | Op::SpreadDirect { .. }
+        | Op::SpreadArg { .. }
+        | Op::Arg { .. }
+        | Op::ArgMark => "call",
+        Op::GetProp { .. }
+        | Op::GetPropMemo { .. }
+        | Op::SetProp { .. }
+        | Op::DelProp { .. }
+        | Op::ToPropKey { .. }
+        | Op::SetProto { .. } => "property access",
+        Op::GetSuper { .. }
+        | Op::GetSuperMemo { .. }
+        | Op::SetSuper { .. }
+        | Op::SetSuperMemo { .. }
+        | Op::SuperCall { .. } => "super",
+        Op::ArrayElem { .. }
+        | Op::ArrayHole { .. }
+        | Op::SpreadArr { .. }
+        | Op::SpreadObj { .. }
+        | Op::ArgsRest { .. }
+        | Op::RestObj { .. } => "spread or rest",
+        Op::GetIterator { .. }
+        | Op::IterStep { .. }
+        | Op::IterClose { .. }
+        | Op::GetAsyncIterator { .. }
+        | Op::ForIn { .. }
+        | Op::ForInNext { .. } => "iteration",
+        Op::Jump { .. } | Op::JumpIf { .. } | Op::Unwind { .. } => "branch",
+        Op::Throw { .. } | Op::Try { .. } | Op::TryEnd => "exception",
+        Op::FinallyEnd => "finally",
+        Op::Declare { .. }
+        | Op::InitName { .. }
+        | Op::SetVarName { .. }
+        | Op::TypeofName { .. }
+        | Op::DeleteName { .. }
+        | Op::EnterEnv
+        | Op::EnterVarEnv
+        | Op::LeaveEnv
+        | Op::EnterWith { .. } => "binding",
+        Op::RegExp { .. } => "regexp literal",
         _ => "unsupported opcode",
     }
 }

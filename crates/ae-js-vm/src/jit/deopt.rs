@@ -42,6 +42,7 @@ use ae_js_syntax::parse_script;
 
 use crate::cell::{JsCell, Key};
 use crate::exec::exec_run::fail_gc;
+use crate::frame::{FrameError, Registers};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
 };
@@ -258,7 +259,7 @@ pub struct Tier1Execution {
 /// their entry values.
 struct FrameImage<'gc> {
     func: u32,
-    regs: Vec<Val<'gc>>,
+    regs: Registers<'gc>,
     env_base: usize,
     entry_envs: usize,
     this_bits: u64,
@@ -335,7 +336,7 @@ impl<'gc> FrameImage<'gc> {
 
     /// Rebuilds a fresh frame whose register file is exactly `regs` and whose
     /// program counter is `pc`. Everything else comes from the image.
-    fn into_frame(self, regs: Vec<Val<'gc>>, pc: usize) -> Frame<'gc> {
+    fn into_frame(self, regs: Registers<'gc>, pc: usize) -> Frame<'gc> {
         Frame {
             func: self.func,
             pc,
@@ -627,7 +628,7 @@ impl<'gc> Interp<'gc> {
             .frames
             .last_mut()
             .ok_or_else(|| host("tier-1 completion without a frame"))?;
-        let register = usize::try_from(plan.return_register).unwrap_or(usize::MAX);
+        let register = plan.return_register;
         let Some(slot) = frame.regs.get_mut(register) else {
             return Err(host("tier-1 return register is outside the frame"));
         };
@@ -679,9 +680,7 @@ impl<'gc> Interp<'gc> {
                 SnapshotValue::String(text) => self.new_string(text)?,
                 SnapshotValue::Undefined => Val::undef(),
             };
-            let index =
-                usize::try_from(slot.register).map_err(|_| host("bad snapshot register"))?;
-            let Some(destination) = regs.get_mut(index) else {
+            let Some(destination) = regs.get_mut(slot.register) else {
                 return Err(host("snapshot register outside the frame"));
             };
             *destination = value;
@@ -769,7 +768,7 @@ impl<'gc> Interp<'gc> {
         let frame = self.frames.last()?;
         match source {
             ValueSource::Register(register) => {
-                frame.regs.get(usize::try_from(register).ok()?).copied()
+                frame.regs.get(u32::try_from(register).ok()?)
             }
             ValueSource::Argument(index) => frame.args.get(usize::try_from(index).ok()?).copied(),
         }

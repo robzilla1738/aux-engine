@@ -408,6 +408,11 @@ impl<'gc> Registers<'gc> {
         self.values.get(usize::try_from(slot).ok()?).copied()
     }
 
+    /// Mutable slot access for the deopt frame overlay.
+    pub(crate) fn get_mut(&mut self, slot: u32) -> Option<&mut Val<'gc>> {
+        self.values.get_mut(usize::try_from(slot).ok()?)
+    }
+
     /// Writes one slot.
     ///
     /// # Errors

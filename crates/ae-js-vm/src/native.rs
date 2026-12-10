@@ -15202,7 +15202,10 @@ pub(crate) fn install_dom(
     // accessor here rather than through `Node.prototype`, and only the host
     // (through `createAttribute`/`getAttributeNode`) mints an instance.
     let attr_proto = ordinary(scope)?;
-    set_proto(scope, attr_proto, object_proto)?;
+    // Spec: WHATWG DOM §4.9 — `Attr` instances are nodes, so `Attr.prototype`
+    // inherits `Node.prototype` even though the host models attributes outside
+    // the node tree.
+    set_proto(scope, attr_proto, node_proto)?;
     let attr_value_get = make_fn(
         scope,
         "get value",

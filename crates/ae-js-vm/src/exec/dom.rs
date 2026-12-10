@@ -83,7 +83,8 @@ use ae_gc::Gc;
 use super::exec_run::fail_gc;
 use super::{CallMode, Fail, Interp, PKey, Val, host};
 use crate::cell::{
-    JsCell, KIND_DOM_COLLECTION, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_DOM_TOKEN_LIST,
+    JsCell, KIND_DOM_ATTR, KIND_DOM_COLLECTION, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE,
+    KIND_DOM_TOKEN_LIST,
 };
 use crate::native::{
     DOM_CACHE_ROOT, DOM_CLICK_IN_PROGRESS_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT,
@@ -900,12 +901,30 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// Rejects an `Attr` where the DOM insertion algorithms take a node.
+    ///
+    /// Spec: WHATWG DOM §4.2.3 — pre-insert validity throws
+    /// `HierarchyRequestError` for a node that is not Document, DocumentType,
+    /// DocumentFragment, Element, or CharacterData. The host has no attribute
+    /// nodes, so the wrapper is caught here before handle conversion.
+    fn dom_reject_attribute_child(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if let Some(cell) = value.cell
+            && self.kind(cell)? == KIND_DOM_ATTR
+        {
+            return Err(self.dom_host_fail(DomHostError::HierarchyRequest(
+                "an attribute cannot be inserted into a node tree".to_owned(),
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn dom_append_child(
         &mut self,
         this: Val<'gc>,
         child: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
+        self.dom_reject_attribute_child(child)?;
         let child = self.dom_node_argument(child)?;
         self.dom_host_call(|host| host.append_child(parent, child))?;
         self.dom_wrap(child)
@@ -929,6 +948,7 @@ impl<'gc> Interp<'gc> {
         child: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
+        self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
         let child = self.dom_nullable_node_argument(child)?;
         let inserted = self.dom_host_call(|host| host.insert_before(parent, node, child))?;
@@ -942,6 +962,7 @@ impl<'gc> Interp<'gc> {
         child: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
+        self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
         let child = self.dom_node_argument(child)?;
         let replaced = self.dom_host_call(|host| host.replace_child(parent, node, child))?;

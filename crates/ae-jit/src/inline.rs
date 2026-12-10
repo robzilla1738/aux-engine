@@ -134,18 +134,34 @@ pub(crate) fn plan(
 ) -> Result<RegionPlan, CallRefusal> {
     let mut first = None;
     for (index, op) in func.ops.iter().enumerate() {
-        let Op::Call {
-            dst, callee, mode, ..
-        } = op
-        else {
-            continue;
+        let (dst, callee) = match op {
+            Op::Call {
+                dst, callee, mode, ..
+            } => {
+                let pc = pc_of(index);
+                if *mode != CALL {
+                    first = first.or(Some(CallRefusal::NotInlined { pc }));
+                    continue;
+                }
+                (*dst, Callee::Register(*callee))
+            }
+            // A direct `foo(...)` whose binding is statically initialized to a
+            // script function in this frame is the named analogue of the
+            // register-callee path; the entry guard proves the binding still
+            // holds that function.
+            Op::CallName { dst, name } => (
+                *dst,
+                match named_function(func, index, *name) {
+                    // A top-level function declaration that no `SetName`
+                    // reassigns is fixed for the whole script, so the region
+                    // needs no runtime callee check.
+                    Some(function) if name_is_immutable(func, *name) => Callee::Static(function),
+                    _ => Callee::Name(*name),
+                },
+            ),
+            _ => continue,
         };
-        let pc = pc_of(index);
-        if *mode != CALL {
-            first = first.or(Some(CallRefusal::NotInlined { pc }));
-            continue;
-        }
-        match site(function, func, functions, constants, index, *dst, *callee) {
+        match site(function, func, functions, constants, index, dst, callee) {
             Ok(plan) => return Ok(plan),
             Err(reason) => first = first.or(Some(reason)),
         }
@@ -161,13 +177,17 @@ fn site(
     constants: &[Constant],
     call: usize,
     dst: u32,
-    callee: u32,
+    callee: Callee,
 ) -> Result<RegionPlan, CallRefusal> {
     let pc = pc_of(call);
     let Some(mark) = call_mark(func, call) else {
         return Err(CallRefusal::NotInlined { pc });
     };
-    let Some(callee_function) = callee_function(func, mark, callee) else {
+    let Some(callee_function) = (match callee {
+        Callee::Register(register) => callee_function(func, mark, register),
+        Callee::Name(name) => named_function(func, mark, name),
+        Callee::Static(function) => Some(function),
+    }) else {
         return Err(CallRefusal::NotInlined { pc });
     };
     if callee_function == function {
@@ -211,14 +231,20 @@ fn site(
     // no leaf slot.
     let args = u32::from(leaf.func.arg_count());
     let mut guards = Vec::with_capacity(lowering.sources.len().saturating_add(1));
-    guards.push(GuardSite {
-        pc: pc_of(mark),
-        guard: Guard::Function {
-            source: ValueSource::Register(callee),
-            function: callee_function,
-        },
-        slots: Vec::new(),
-    });
+    if !matches!(callee, Callee::Static(_)) {
+        guards.push(GuardSite {
+            pc: pc_of(mark),
+            guard: Guard::Function {
+                source: match callee {
+                    Callee::Register(register) => ValueSource::Register(register),
+                    Callee::Name(name) => ValueSource::Name(name),
+                    Callee::Static(_) => unreachable!(),
+                },
+                function: callee_function,
+            },
+            slots: Vec::new(),
+        });
+    }
     for (index, source) in lowering.sources.iter().enumerate() {
         let Ok(arg) = u32::try_from(index) else {
             return Err(CallRefusal::NotInlined { pc });
@@ -252,6 +278,49 @@ fn site(
 
 fn pc_of(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+/// Where a call's callee comes from: a register or a frame-local name.
+#[derive(Clone, Copy)]
+enum Callee {
+    Register(u32),
+    Name(u32),
+    /// A script function binding statically proven not to change.
+    Static(u32),
+}
+
+/// Resolves a `CallName` binding to the script function it was initialized
+/// with, when the binding has not been reassigned before the call.
+fn named_function(func: &ByteFunc, mark: usize, name: u32) -> Option<u32> {
+    let mut index = mark;
+    while let Some(previous) = index.checked_sub(1) {
+        match func.ops.get(previous)? {
+            Op::InitName {
+                name: initialized,
+                src,
+            } if *initialized == name => {
+                return callee_function(func, previous, *src);
+            }
+            Op::SetName { name: assigned, .. } | Op::SetNameRef { name: assigned, .. }
+                if *assigned == name =>
+            {
+                return None;
+            }
+            _ => index = previous,
+        }
+    }
+    None
+}
+
+/// Whether no instruction reassigns the binding `name`.
+fn name_is_immutable(func: &ByteFunc, name: u32) -> bool {
+    !func.ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::SetName { name: assigned, .. } | Op::SetNameRef { name: assigned, .. }
+                if *assigned == name
+        )
+    })
 }
 
 /// The `ArgMark` whose pending argument list the `Call` at `call` consumes.
@@ -296,8 +365,11 @@ fn callee_function(func: &ByteFunc, mark: usize, callee: u32) -> Option<u32> {
 /// returns a driver object instead of a value, and a class constructor called
 /// without `new` throws: each is left to Tier 0.
 fn inlinable_callee(callee: &ByteFunc) -> bool {
-    callee.arrow
-        && !callee.is_async
+    // An ordinary function is eligible when its body never observes the frame
+    // it would not get: `arguments`, `this`, closures, or `eval` lower to ops
+    // the body planner refuses. Only async/generator/constructor shapes and
+    // non-simple parameter lists are refused up front.
+    !callee.is_async
         && !callee.is_generator
         && !callee.derived
         && !callee.class_ctor
@@ -319,6 +391,9 @@ struct Lowering<'a> {
     bindings: Vec<(u32, Option<Sym>)>,
     /// Callee `ResolveNameRef` destinations: register and binding name.
     references: Vec<(u32, u32)>,
+    /// Register the callee's `arguments` object would occupy. It is skipped
+    /// only when the body never reads the binding; any read fails the body.
+    arguments_dst: Option<u32>,
     /// The callee body phase. Its register file is not the caller's, so a
     /// register the body has not written is not a live-in and must never be
     /// guarded as one.
@@ -334,6 +409,7 @@ impl<'a> Lowering<'a> {
             arguments: Vec::new(),
             bindings: Vec::new(),
             references: Vec::new(),
+            arguments_dst: None,
             in_body: false,
             constants,
         }
@@ -416,6 +492,10 @@ impl<'a> Lowering<'a> {
                 return self.shape.read(*src);
             }
             let lowered = match op {
+                Op::MakeArguments { dst } => {
+                    self.arguments_dst = Some(*dst);
+                    true
+                }
                 Op::Declare { .. }
                 | Op::InitName { .. }
                 | Op::GetName { .. }
@@ -444,6 +524,9 @@ impl<'a> Lowering<'a> {
                 true
             }
             Op::InitName { name, src } => {
+                if self.arguments_dst == Some(*src) {
+                    return true;
+                }
                 if !self.seed(*src) {
                     return false;
                 }

@@ -341,15 +341,14 @@ fn a_call_inside_a_callee_body_is_refused() -> Test {
 }
 
 #[test]
-fn a_named_callee_stays_in_tier0() -> Test {
-    // `f(20)` is a `CallName`: the callee is an identifier binding, and this tier
-    // has no side-effect-free way to prove which function that binding holds at
-    // the call. The call is reported unsupported and interpreted.
+fn an_immutable_named_callee_is_inlined() -> Test {
+    // `f(20)` is a `CallName`. The script declares `f` once and never
+    // reassigns the binding, so the region needs no runtime callee check.
     let source = "function f(x) { return x + 1 } f(20);";
     let run = with(source)?;
-    assert!(run.unsupported.is_some(), "{run:?}");
+    assert!(run.unsupported.is_none(), "{run:?}");
     assert!(run.bailouts.is_empty(), "{run:?}");
-    assert_eq!(run.path, Tier1Path::Interpreted, "{run:?}");
+    assert_eq!(run.path, Tier1Path::Compiled, "{run:?}");
     assert_eq!(run.outcome.value, "21");
     assert_eq!(run.outcome, tier0(source)?);
 
@@ -411,5 +410,24 @@ fn every_guard_is_a_safepoint_at_the_call() -> Test {
         assert_eq!(site.pc, region.start_pc, "{region:?}");
         assert_eq!(site.slots, Vec::<SnapshotSlot>::new(), "{region:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_named_call_to_a_small_leaf_is_inlined() -> Test {
+    let source = "function add(a, b) { return a + b; } var r = add(20, 22);";
+    let expected = tier0(source)?;
+    let run = with(source)?;
+    assert_eq!(run.outcome, expected, "{run:?}");
+    assert_eq!(run.path, Tier1Path::Compiled, "{run:?}");
+    assert!(run.completed > 0);
+    let region = plan(source)?;
+    assert!(
+        region
+            .guards
+            .iter()
+            .all(|site| !matches!(site.guard, Guard::Function { .. })),
+        "an immutable binding needs no callee identity guard: {region:?}"
+    );
     Ok(())
 }

@@ -1,0 +1,6 @@
+@charset "utf-8";
+@import url("a.css") layer(base) supports(display:grid);
+@layer base, theme;
+@namespace svg url(http://www.w3.org/2000/svg);
+a:hover > b + c ~ d, :is(e, f):not(.g)::before { color: #fff; margin: 0 auto !important }
+@media (min-width: 30em) and (prefers-color-scheme: dark) { :root { --x: 1 } }

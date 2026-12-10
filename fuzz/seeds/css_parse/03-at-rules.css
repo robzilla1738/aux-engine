@@ -1,0 +1,6 @@
+@font-face { font-family: X; src: url(x.woff2) format("woff2"); font-weight: 400 }
+@page :first { margin: 1in }
+@counter-style thumbs { system: cyclic; symbols: "*" }
+@property --angle { syntax: "<angle>"; inherits: false; initial-value: 0deg }
+@keyframes spin { from { rotate: 0deg } 50% { rotate: 180deg } to { rotate: 360deg } }
+@container card (width > 400px) { .x { color: blue } }

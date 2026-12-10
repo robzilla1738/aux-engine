@@ -1,0 +1,785 @@
+{
+  "bundle_check": {
+    "bundle": {
+      "artifacts_sha256": "b9fedb0c1b68da4fcb63baf5c73e9652c2ae35a66225f1582f2a90382e5d9cda",
+      "bundle_bytes": 1431,
+      "bundle_file_sha256": "ea29ee901056b147bcf59f7c82d5fe48e5912c01b05667e90fb55524b7109b86",
+      "bundle_sha256": "bef5bb4efa7f7e8700ea8f1999d718ce57e9195f0a9561894f30d75f0ea62e33",
+      "commit": "dba91a5903b829e883d5dc777cf49ab47c754c63",
+      "generator_version": 3,
+      "inputs_sha256": "293c5e523d071e02a66a931f5d3d41579f116aa24d38af464e8d3f87ed48309e",
+      "roadmap_reftest": [
+        {
+          "coverage_permille": 651,
+          "detail": {
+            "artifacts": 510,
+            "errors": 14,
+            "failed": 79,
+            "max_channel_delta": 255,
+            "skipped": 0,
+            "tests": 267,
+            "threshold_violations": 79
+          },
+          "format": "wpt-reftest",
+          "harness_errors": 14,
+          "id": "reftest",
+          "passed": 174,
+          "path": "evidence/wpt-reftest-css-color.json",
+          "remaining": 93,
+          "status": "partial",
+          "suite": "reftest",
+          "total": 267
+        }
+      ],
+      "summary": {
+        "artifacts": 510,
+        "inputs": 1,
+        "reftests": 1,
+        "suites": {
+          "html5lib": 0,
+          "reftest": 1,
+          "test262": 0,
+          "wast": 0,
+          "wpt": 0
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "python3 tools/evidence/bundle.py --input reftest=evidence/wpt-reftest-css-color.json --out /tmp/wave3-E2-bundle/reftest-bundle.json",
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "evidence-bundle: 1 inputs, commit dba91a5903b8, bundle_sha256 bef5bb4efa7f7e8700ea8f1999d718ce57e9195f0a9561894f30d75f0ea62e33, file_sha256 ea29ee901056b147bcf59f7c82d5fe48e5912c01b05667e90fb55524b7109b86, artifacts 510 -> /private/tmp/wave3-E2-bundle/reftest-bundle.json, manifest /private/tmp/wave3-E2-bundle/reftest-bundle.manifest.json"
+      },
+      {
+        "command": "python3 tools/evidence/bundle.py --input reftest=evidence/wpt-reftest-css-color.json --check /tmp/wave3-E2-bundle/reftest-bundle.json",
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "evidence-bundle: /private/tmp/wave3-E2-bundle/reftest-bundle.json is up to date"
+      },
+      {
+        "command": "python3 tools/evidence/bundle.py --input reftest=evidence/wpt-reftest-css-color.json --check evidence/roadmap-bundle.json",
+        "exit_code": 1,
+        "stderr": "evidence-bundle: /private/tmp/wave3-E2/evidence/roadmap-bundle.json: cannot read bundle: No such file or directory",
+        "stdout": ""
+      }
+    ]
+  },
+  "cli": {
+    "binary": "/tmp/wave3-target-E2/release/ae-shell-headless",
+    "binary_bytes": 26051168,
+    "binary_sha256": "eb760d73ca2933a432ff85d0146ee49eb200a9e26e34191246128ff28fb1e675",
+    "cold_series": {
+      "runs": [
+        {
+          "exit_code": 0,
+          "output_bytes": 192278,
+          "output_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+          "stderr": "",
+          "stdout": "rendered /tmp/wave3-E2-cli-cold-0.png (240x200, 192278 bytes)",
+          "wall_ms": 66.87
+        },
+        {
+          "exit_code": 0,
+          "output_bytes": 192278,
+          "output_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+          "stderr": "",
+          "stdout": "rendered /tmp/wave3-E2-cli-cold-1.png (240x200, 192278 bytes)",
+          "wall_ms": 20.319
+        },
+        {
+          "exit_code": 0,
+          "output_bytes": 192278,
+          "output_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+          "stderr": "",
+          "stdout": "rendered /tmp/wave3-E2-cli-cold-2.png (240x200, 192278 bytes)",
+          "wall_ms": 19.198
+        }
+      ],
+      "summary": {
+        "all_ms": [
+          66.87,
+          20.319,
+          19.198
+        ],
+        "max_ms": 66.87,
+        "median_ms": 20.319,
+        "min_ms": 19.198,
+        "runs": 3
+      }
+    },
+    "deterministic_bytes": true,
+    "distinct_output_hashes": 1,
+    "fixture": "crates/ae-shell-headless/tests/pages/inline.html",
+    "fixture_bytes": 789,
+    "fixture_sha256": "fdf3455d4c37f93fb36232bc7638a02df1e047653df4f1e1063d51d28d72d161",
+    "golden_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+    "host": {
+      "cpu_count": 10,
+      "load_average_after": [
+        30.63,
+        30.45,
+        35.99
+      ],
+      "load_average_before": [
+        30.63,
+        30.45,
+        35.99
+      ]
+    },
+    "matches_golden": true,
+    "warm_series": {
+      "runs": [
+        {
+          "exit_code": 0,
+          "output_bytes": 192278,
+          "output_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+          "stderr": "",
+          "stdout": "rendered /tmp/wave3-E2-cli-warm-0.png (240x200, 192278 bytes)",
+          "wall_ms": 23.868
+        },
+        {
+          "exit_code": 0,
+          "output_bytes": 192278,
+          "output_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+          "stderr": "",
+          "stdout": "rendered /tmp/wave3-E2-cli-warm-1.png (240x200, 192278 bytes)",
+          "wall_ms": 37.473
+        },
+        {
+          "exit_code": 0,
+          "output_bytes": 192278,
+          "output_sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+          "stderr": "",
+          "stdout": "rendered /tmp/wave3-E2-cli-warm-2.png (240x200, 192278 bytes)",
+          "wall_ms": 23.34
+        }
+      ],
+      "summary": {
+        "all_ms": [
+          23.868,
+          37.473,
+          23.34
+        ],
+        "max_ms": 37.473,
+        "median_ms": 23.868,
+        "min_ms": 23.34,
+        "runs": 3
+      }
+    }
+  },
+  "commit": "dba91a5903b829e883d5dc777cf49ab47c754c63",
+  "commit_short": "dba91a5903",
+  "e3_resolve_cost": {
+    "depth_summary": {
+      "5": {
+        "max_ratio": 0.99,
+        "mean_ratio": 0.9867,
+        "mean_speedup_percent": -1.33,
+        "min_ratio": 0.98,
+        "range": 0.01,
+        "ratios": [
+          0.99,
+          0.99,
+          0.98
+        ]
+      },
+      "20": {
+        "max_ratio": 1.16,
+        "mean_ratio": 1.1467,
+        "mean_speedup_percent": 14.67,
+        "min_ratio": 1.12,
+        "range": 0.04,
+        "ratios": [
+          1.12,
+          1.16,
+          1.16
+        ]
+      },
+      "50": {
+        "max_ratio": 1.35,
+        "mean_ratio": 1.3333,
+        "mean_speedup_percent": 33.33,
+        "min_ratio": 1.31,
+        "range": 0.04,
+        "ratios": [
+          1.31,
+          1.35,
+          1.34
+        ]
+      }
+    },
+    "flat_in_n": {
+      "5": true,
+      "20": true,
+      "50": true
+    },
+    "rows": [
+      {
+        "baseline_ns_per_element": 12442,
+        "baseline_over_memo_from_rounded_ns": 0.9781,
+        "cited_ratio": "0.99x",
+        "depth": 5,
+        "elements": 100,
+        "memo_ns_per_element": 12721,
+        "ratio": 0.99,
+        "speedup_percent": -1.0
+      },
+      {
+        "baseline_ns_per_element": 57249,
+        "baseline_over_memo_from_rounded_ns": 1.1323,
+        "cited_ratio": "1.12x",
+        "depth": 20,
+        "elements": 100,
+        "memo_ns_per_element": 50558,
+        "ratio": 1.12,
+        "speedup_percent": 12.0
+      },
+      {
+        "baseline_ns_per_element": 171560,
+        "baseline_over_memo_from_rounded_ns": 1.3169,
+        "cited_ratio": "1.31x",
+        "depth": 50,
+        "elements": 100,
+        "memo_ns_per_element": 130275,
+        "ratio": 1.31,
+        "speedup_percent": 31.0
+      },
+      {
+        "baseline_ns_per_element": 10294,
+        "baseline_over_memo_from_rounded_ns": 0.9859,
+        "cited_ratio": "0.99x",
+        "depth": 5,
+        "elements": 1000,
+        "memo_ns_per_element": 10441,
+        "ratio": 0.99,
+        "speedup_percent": -1.0
+      },
+      {
+        "baseline_ns_per_element": 61154,
+        "baseline_over_memo_from_rounded_ns": 1.1778,
+        "cited_ratio": "1.16x",
+        "depth": 20,
+        "elements": 1000,
+        "memo_ns_per_element": 51923,
+        "ratio": 1.16,
+        "speedup_percent": 16.0
+      },
+      {
+        "baseline_ns_per_element": 228750,
+        "baseline_over_memo_from_rounded_ns": 1.3456,
+        "cited_ratio": "1.35x",
+        "depth": 50,
+        "elements": 1000,
+        "memo_ns_per_element": 170000,
+        "ratio": 1.35,
+        "speedup_percent": 35.0
+      },
+      {
+        "baseline_ns_per_element": 10077,
+        "baseline_over_memo_from_rounded_ns": 0.9632,
+        "cited_ratio": "0.98x",
+        "depth": 5,
+        "elements": 10000,
+        "memo_ns_per_element": 10462,
+        "ratio": 0.98,
+        "speedup_percent": -2.0
+      },
+      {
+        "baseline_ns_per_element": 60333,
+        "baseline_over_memo_from_rounded_ns": 1.1677,
+        "cited_ratio": "1.16x",
+        "depth": 20,
+        "elements": 10000,
+        "memo_ns_per_element": 51667,
+        "ratio": 1.16,
+        "speedup_percent": 16.0
+      },
+      {
+        "baseline_ns_per_element": 235000,
+        "baseline_over_memo_from_rounded_ns": 1.3429,
+        "cited_ratio": "1.34x",
+        "depth": 50,
+        "elements": 10000,
+        "memo_ns_per_element": 175000,
+        "ratio": 1.34,
+        "speedup_percent": 34.0
+      }
+    ],
+    "source": {
+      "commit": "fefb2cbacb03d751280b8b3bc8e2c70ed3fb85e7",
+      "commit_subject": "perf(ae-render-tree): snapshot each element's DOM facts once per build",
+      "kind": "commit-message-table",
+      "measurement": "release build, /usr/bin/time -p user CPU time, one build subtracted from K builds, median of 5",
+      "note": "ratios are the commit's rounded ratio column; the ns columns are rounded integers, so a ratio recomputed from them can differ in the second decimal",
+      "re_measured": false
+    }
+  },
+  "fixtures": [
+    {
+      "contract_height": 146,
+      "decoration_ink_bands": [],
+      "decoration_ink_pixels": 0,
+      "golden": "crates/ae-shell-headless/tests/golden/block.png",
+      "height": 146,
+      "non_white_pixels": 22846,
+      "png_bytes": 140384,
+      "png_chunks": [
+        "IHDR",
+        "IDAT",
+        "IEND"
+      ],
+      "png_header": {
+        "bit_depth": 8,
+        "color_type": 6,
+        "ihdr_height": 146,
+        "ihdr_width": 240,
+        "interlace": 0
+      },
+      "sha256": "25bd34fc9bdbf42f25098c1f3808b5749da4cd5d1fff2a758ea32702b60adfda",
+      "stem": "block",
+      "text_ink_bands": [
+        {
+          "band": [
+            0,
+            0,
+            240,
+            24
+          ],
+          "dark_pixels": 128
+        },
+        {
+          "band": [
+            20,
+            44,
+            220,
+            116
+          ],
+          "dark_pixels": 332
+        }
+      ],
+      "text_ink_pixels": 460,
+      "width": 240
+    },
+    {
+      "contract_height": 200,
+      "decoration_ink_bands": [
+        {
+          "band": [
+            0,
+            139,
+            144,
+            141
+          ],
+          "dark_pixels": 0
+        },
+        {
+          "band": [
+            0,
+            153,
+            128,
+            154
+          ],
+          "dark_pixels": 128
+        },
+        {
+          "band": [
+            0,
+            187,
+            96,
+            189
+          ],
+          "dark_pixels": 21
+        }
+      ],
+      "decoration_ink_pixels": 149,
+      "golden": "crates/ae-shell-headless/tests/golden/inline.png",
+      "height": 200,
+      "non_white_pixels": 5724,
+      "png_bytes": 192278,
+      "png_chunks": [
+        "IHDR",
+        "IDAT",
+        "IEND"
+      ],
+      "png_header": {
+        "bit_depth": 8,
+        "color_type": 6,
+        "ihdr_height": 200,
+        "ihdr_width": 240,
+        "interlace": 0
+      },
+      "sha256": "ae478d74b2e0d6910548dc9e17c1ada733a7c2cb8316ae9276cabf37ed4d35df",
+      "stem": "inline",
+      "text_ink_bands": [
+        {
+          "band": [
+            0,
+            0,
+            240,
+            24
+          ],
+          "dark_pixels": 155
+        },
+        {
+          "band": [
+            0,
+            24,
+            180,
+            116
+          ],
+          "dark_pixels": 513
+        }
+      ],
+      "text_ink_pixels": 668,
+      "width": 240
+    },
+    {
+      "contract_height": 104,
+      "decoration_ink_bands": [],
+      "decoration_ink_pixels": 0,
+      "golden": "crates/ae-shell-headless/tests/golden/flex-grid.png",
+      "height": 104,
+      "non_white_pixels": 15296,
+      "png_bytes": 100017,
+      "png_chunks": [
+        "IHDR",
+        "IDAT",
+        "IEND"
+      ],
+      "png_header": {
+        "bit_depth": 8,
+        "color_type": 6,
+        "ihdr_height": 104,
+        "ihdr_width": 240,
+        "interlace": 0
+      },
+      "sha256": "a9ccacadb9182cc86f956da74f59e5e37e87f92ecf4ccdf20a7abf3059e133f0",
+      "stem": "flex-grid",
+      "text_ink_bands": [
+        {
+          "band": [
+            0,
+            0,
+            240,
+            24
+          ],
+          "dark_pixels": 167
+        }
+      ],
+      "text_ink_pixels": 167,
+      "width": 240
+    }
+  ],
+  "reftest": {
+    "artifact_hashes": {
+      "pass_rows_total": 174,
+      "pass_rows_with_equal_hashes": 174,
+      "path_entries": 0,
+      "shape": {
+        "actual_only": 1,
+        "both": 253,
+        "expected_only": 3,
+        "none": 10
+      },
+      "unique_actual": 104,
+      "unique_expected": 90
+    },
+    "corpus_selection": {
+      "candidate_documents": 289,
+      "directory": "../corpora/wpt/css/css-color",
+      "reference_documents": 152,
+      "selected_reftests": 267,
+      "unselected_documents": 22
+    },
+    "counters": {
+      "errors": 14,
+      "executed": 267,
+      "failed": 79,
+      "passed": 174,
+      "skipped": 0,
+      "total": 267
+    },
+    "cross_checks": {
+      "executed_equals_pass_fail_error": true,
+      "skipped_equals_zero": true,
+      "statuses": {
+        "error": 14,
+        "fail": 79,
+        "pass": 174
+      },
+      "statuses_sum_to_total": true,
+      "total_equals_row_count": true
+    },
+    "error_reasons": {
+      "unsupported layout input element: br": 3,
+      "unsupported layout input element: canvas": 1,
+      "unsupported layout input element: img": 3,
+      "unsupported layout value display: block": 1,
+      "unsupported layout value display: list-item": 2,
+      "unsupported layout value left: auto": 4
+    },
+    "errors": [
+      {
+        "artifact_hashes": [
+          "expected"
+        ],
+        "failing_side": "actual",
+        "name": "body-opacity-0-to-1-stacking-context.html",
+        "reason": "unsupported layout value left: auto"
+      },
+      {
+        "artifact_hashes": [
+          "expected"
+        ],
+        "failing_side": "actual",
+        "name": "canvas-change-opacity.html",
+        "reason": "unsupported layout input element: canvas"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "clip-opacity-out-of-flow.html",
+        "reason": "unsupported layout value left: auto"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "composited-filters-under-opacity.html",
+        "reason": "unsupported layout value left: auto"
+      },
+      {
+        "artifact_hashes": [
+          "expected"
+        ],
+        "failing_side": "actual",
+        "name": "currentcolor-003.html",
+        "reason": "unsupported layout input element: br"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "currentcolor-004.html",
+        "reason": "unsupported layout value display: block"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "currentcolor-005.html",
+        "reason": "unsupported layout input element: br"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "filters-under-will-change-opacity.html",
+        "reason": "unsupported layout value left: auto"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "light-dark-image-none-interpolation.html",
+        "reason": "unsupported layout value display: list-item"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "light-dark-image-none.html",
+        "reason": "unsupported layout value display: list-item"
+      },
+      {
+        "artifact_hashes": [
+          "actual"
+        ],
+        "failing_side": "expected",
+        "name": "system-color-hightlights-vs-getSelection-001.html",
+        "reason": "unsupported layout input element: br"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "tagged-images-001.html",
+        "reason": "unsupported layout input element: img"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "tagged-images-002.html",
+        "reason": "unsupported layout input element: img"
+      },
+      {
+        "artifact_hashes": [],
+        "failing_side": "actual",
+        "name": "untagged-images-001.html",
+        "reason": "unsupported layout input element: img"
+      }
+    ],
+    "fail_differing_pixels": {
+      "max": 153600,
+      "median": 18432,
+      "min": 257
+    },
+    "fail_max_channel_delta": [
+      1,
+      4,
+      8,
+      11,
+      15,
+      18,
+      20,
+      22,
+      23,
+      25,
+      27,
+      28,
+      61,
+      63,
+      64,
+      67,
+      78,
+      107,
+      128,
+      141,
+      150,
+      153,
+      215,
+      247,
+      255
+    ],
+    "fail_shapes": {
+      "channel-delta": 78,
+      "size-mismatch": 1
+    },
+    "harness": "aux-engine/wpt-reftest-runner",
+    "pass_rate": 0.651685393258427,
+    "policy": {
+      "background": "#ffffff",
+      "channel_threshold": 0,
+      "pixel_budget": 0
+    },
+    "receipt": "evidence/wpt-reftest-css-color.json",
+    "receipt_sha256": "3f766426ae6d35ac0d14d248fbd2737409d9e452050ba23042679b839b22f579",
+    "schema": "aux-engine-wpt-reftest/1",
+    "suite": "css-color",
+    "viewport": {
+      "height": 600,
+      "width": 800
+    }
+  },
+  "reftest_rerun": {
+    "baseline": "evidence/wpt-reftest-css-color.json",
+    "baseline_counters": {
+      "errors": 14,
+      "executed": 267,
+      "failed": 79,
+      "passed": 174,
+      "skipped": 0,
+      "total": 267
+    },
+    "baseline_render_ancestry": {
+      "baseline_evidence_commit": "de2a5b0a9",
+      "baseline_generation_base": "65eaca1fdf5761a2fdb76d59cb47db0e3c8e5abf",
+      "baseline_parents": [
+        "65eaca1fdf5761a2fdb76d59cb47db0e3c8e5abf"
+      ],
+      "font_commit": "72b257ce9",
+      "font_commit_is_ancestor_of_baseline_evidence": false,
+      "font_commit_is_ancestor_of_head": true,
+      "render_path_commits_between_base_and_head": [
+        "72b257ce9 Render builtin face as a hand-written 5x8 pixel font",
+        "1f40c3178 Add golden render regression for block, inline, and flex-grid pages"
+      ]
+    },
+    "baseline_sha256": "3f766426ae6d35ac0d14d248fbd2737409d9e452050ba23042679b839b22f579",
+    "command": "wpt_reftest_runner --tests ../corpora/wpt/css/css-color --corpus-root ../corpora/wpt --suite css-color --artifact-paths none",
+    "counters_equal": true,
+    "hash_by_status": {
+      "error": {
+        "hash_changed": 4,
+        "hash_identical": 10,
+        "rows": 14
+      },
+      "fail": {
+        "hash_changed": 61,
+        "hash_identical": 18,
+        "rows": 79
+      },
+      "pass": {
+        "hash_changed": 168,
+        "hash_identical": 6,
+        "rows": 174
+      }
+    },
+    "reason_changes": [
+      {
+        "baseline_reason": "channel delta 64 exceeds threshold 0 (3600 differing pixels)",
+        "name": "color-mix-currentcolor-003.html",
+        "rerun_reason": "channel delta 64 exceeds threshold 0 (2133 differing pixels)"
+      },
+      {
+        "baseline_reason": "channel delta 63 exceeds threshold 0 (4608 differing pixels)",
+        "name": "color-mix-currentcolor-nested-for-color-property.html",
+        "rerun_reason": "channel delta 63 exceeds threshold 0 (2650 differing pixels)"
+      },
+      {
+        "baseline_reason": "channel delta 255 exceeds threshold 0 (5904 differing pixels)",
+        "name": "color-mix-currentcolor-visited.html",
+        "rerun_reason": "channel delta 255 exceeds threshold 0 (4186 differing pixels)"
+      },
+      {
+        "baseline_reason": "channel delta 255 exceeds threshold 0 (30240 differing pixels)",
+        "name": "contrast-color-001.html",
+        "rerun_reason": "channel delta 255 exceeds threshold 0 (17595 differing pixels)"
+      },
+      {
+        "baseline_reason": "channel delta 255 exceeds threshold 0 (257 differing pixels)",
+        "name": "opacity-overlapping-letters.html",
+        "rerun_reason": "channel delta 177 exceeds threshold 0 (207 differing pixels)"
+      }
+    ],
+    "repeat": {
+      "byte_identical": true,
+      "second_run": "/tmp/wave3-E2-reftest-root2.json",
+      "second_run_sha256": "b81c2968a1b234de83b13664370fb5af0027364e2d22baf0735289d519c31ba8"
+    },
+    "rerun": "evidence/render/reftest-css-color-dba91a590.json",
+    "rerun_counters": {
+      "errors": 14,
+      "executed": 267,
+      "failed": 79,
+      "passed": 174,
+      "skipped": 0,
+      "total": 267
+    },
+    "rerun_sha256": "b81c2968a1b234de83b13664370fb5af0027364e2d22baf0735289d519c31ba8",
+    "rows_common": 267,
+    "rows_only_baseline": [],
+    "rows_only_rerun": [],
+    "runner": {
+      "bytes": 3833824,
+      "path": "/tmp/wave3-target-E2/release/wpt_reftest_runner",
+      "sha256": "3d161b6e3d141199fab3a43dd5cea306a0c6545d7634b5b0f7eaab01d32455a9"
+    },
+    "status_changes": [],
+    "text_correlation": {
+      "error": {
+        "changed_with_source_text": 4,
+        "changed_without_source_text": 0,
+        "identical_with_source_text": 9,
+        "identical_without_source_text": 1
+      },
+      "fail": {
+        "changed_with_source_text": 61,
+        "changed_without_source_text": 0,
+        "identical_with_source_text": 0,
+        "identical_without_source_text": 18
+      },
+      "pass": {
+        "changed_with_source_text": 168,
+        "changed_without_source_text": 0,
+        "identical_with_source_text": 0,
+        "identical_without_source_text": 6
+      }
+    }
+  },
+  "schema": "aux-engine-render-metrics/1"
+}

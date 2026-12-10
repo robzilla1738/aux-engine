@@ -335,7 +335,17 @@ dependencies = [
 name = "ae-shell-headless"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
+ "ae-codec",
+ "ae-css",
+ "ae-dom",
  "ae-embed",
+ "ae-layout",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-text",
 ]
 
 [[package]]

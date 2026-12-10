@@ -427,6 +427,12 @@ impl Realm {
             .map_err(host_gc)?;
         self.heap
             .register_named_root(
+                native::DOM_NODE_ITERATOR_PROTO_ROOT,
+                &installed.node_iterator_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
                 native::DOM_STATIC_RANGE_PROTO_ROOT,
                 &installed.static_range_proto,
             )
@@ -1800,6 +1806,7 @@ mod dom_range;
 mod exec_eval;
 mod exec_run;
 mod forms_api;
+mod node_iterator;
 pub(crate) mod perf_api;
 mod promise;
 mod selection;

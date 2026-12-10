@@ -597,15 +597,10 @@ pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 pub(crate) const N_DOM_RANGE_CTOR: u32 = 1034;
 /// `new StaticRange(init)`, WHATWG DOM §5.5.
 pub(crate) const N_DOM_STATIC_RANGE_CTOR: u32 = 1035;
-/// `Range.startContainer`.
 pub(crate) const N_DOM_RANGE_START_CONTAINER: u32 = 1036;
-/// `Range.startOffset`.
 pub(crate) const N_DOM_RANGE_START_OFFSET: u32 = 1037;
-/// `Range.endContainer`.
 pub(crate) const N_DOM_RANGE_END_CONTAINER: u32 = 1038;
-/// `Range.endOffset`.
 pub(crate) const N_DOM_RANGE_END_OFFSET: u32 = 1039;
-/// `Range.collapsed`.
 pub(crate) const N_DOM_RANGE_COLLAPSED: u32 = 1040;
 /// `Range.commonAncestorContainer`.
 pub(crate) const N_DOM_RANGE_COMMON_ANCESTOR: u32 = 1041;
@@ -936,12 +931,24 @@ pub(crate) const N_DOM_SELECTION_SELECT_ALL_CHILDREN: u32 = 2516;
 pub(crate) const N_DOM_SELECTION_DELETE_FROM_DOCUMENT: u32 = 2517;
 /// `Selection` stringifier.
 pub(crate) const N_DOM_SELECTION_TO_STRING: u32 = 2518;
-/// `Range.startContainer`.
-/// `Range.startOffset`.
-/// `Range.endContainer`.
-/// `Range.endOffset`.
-/// `Range.collapsed`.
-/// `Range` stringifier.
+/// `Document.createNodeIterator(root, whatToShow, filter)`, WHATWG DOM §4.5.
+pub(crate) const N_DOM_CREATE_NODE_ITERATOR: u32 = 2530;
+/// `NodeIterator.root` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_ROOT: u32 = 2531;
+/// `NodeIterator.referenceNode` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_REFERENCE: u32 = 2532;
+/// `NodeIterator.pointerBeforeReferenceNode` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_POINTER_BEFORE: u32 = 2533;
+/// `NodeIterator.whatToShow` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_WHAT_TO_SHOW: u32 = 2534;
+/// `NodeIterator.filter` getter.
+pub(crate) const N_DOM_NODE_ITERATOR_FILTER: u32 = 2535;
+/// `NodeIterator.nextNode()`.
+pub(crate) const N_DOM_NODE_ITERATOR_NEXT: u32 = 2536;
+/// `NodeIterator.previousNode()`.
+pub(crate) const N_DOM_NODE_ITERATOR_PREVIOUS: u32 = 2537;
+/// `NodeIterator.detach()`.
+pub(crate) const N_DOM_NODE_ITERATOR_DETACH: u32 = 2538;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -1156,6 +1163,8 @@ pub(crate) const DOM_TOKEN_LIST_PROTO_ROOT: &str = "web.dom.tokenList.proto";
 pub(crate) const DOM_TOKEN_LIST_CACHE_ROOT: &str = "web.dom.tokenList.cache";
 /// Hidden root of `DOMImplementation.prototype` (WHATWG DOM §4.7).
 pub(crate) const DOM_IMPLEMENTATION_PROTO_ROOT: &str = "web.dom.implementation.proto";
+/// Hidden root of `NodeIterator.prototype` (WHATWG DOM §6.1).
+pub(crate) const DOM_NODE_ITERATOR_PROTO_ROOT: &str = "web.dom.nodeIterator.proto";
 /// Hidden root of the realm document's single `DOMImplementation` object.
 pub(crate) const DOM_IMPLEMENTATION_ROOT: &str = "web.dom.implementation";
 /// `Range.prototype` (WHATWG DOM §5.6).
@@ -5184,6 +5193,15 @@ pub(crate) fn call<'gc>(
         N_DOM_TREE_WALKER_NEXT_SIBLING => vm.dom_tree_walker_next_sibling(this),
         N_DOM_TREE_WALKER_PREVIOUS_NODE => vm.dom_tree_walker_previous_node(this),
         N_DOM_TREE_WALKER_NEXT_NODE => vm.dom_tree_walker_next_node(this),
+        N_DOM_CREATE_NODE_ITERATOR => vm.dom_create_node_iterator(this, arg(0), arg(1), arg(2)),
+        N_DOM_NODE_ITERATOR_ROOT => vm.dom_node_iterator_root(this),
+        N_DOM_NODE_ITERATOR_REFERENCE => vm.dom_node_iterator_reference(this),
+        N_DOM_NODE_ITERATOR_POINTER_BEFORE => vm.dom_node_iterator_pointer_before(this),
+        N_DOM_NODE_ITERATOR_WHAT_TO_SHOW => vm.dom_node_iterator_mask(this),
+        N_DOM_NODE_ITERATOR_FILTER => vm.dom_node_iterator_filter(this),
+        N_DOM_NODE_ITERATOR_NEXT => vm.dom_node_iterator_next(this),
+        N_DOM_NODE_ITERATOR_PREVIOUS => vm.dom_node_iterator_previous(this),
+        N_DOM_NODE_ITERATOR_DETACH => vm.dom_node_iterator_detach(this),
         N_DOM_DOCTYPE => vm.dom_doctype(this),
         N_DOM_GET_BY_ID => vm.dom_get_element_by_id(this, arg(0)),
         N_DOM_GET_BY_ID_IN => vm.dom_get_element_by_id_in(this, arg(0)),
@@ -12710,6 +12728,7 @@ pub(crate) struct InstalledDom {
     pub range_proto: Root<JsCell>,
     pub range_cache: Root<JsCell>,
     pub static_range_proto: Root<JsCell>,
+    pub node_iterator_proto: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub tree_walker_proto: Root<JsCell>,
@@ -13331,6 +13350,11 @@ pub(crate) fn install_dom(
                 length: 0,
             },
             Method {
+                name: "createNodeIterator",
+                id: N_DOM_CREATE_NODE_ITERATOR,
+                length: 1,
+            },
+            Method {
                 name: "getElementById",
                 id: N_DOM_GET_BY_ID,
                 length: 1,
@@ -13909,6 +13933,7 @@ pub(crate) fn install_dom(
     }
     def_brand(scope, selection_proto, string_proto, "Selection")?;
     let selection_ctor = def_interface(scope, "Selection", selection_proto, function_proto, None)?;
+
     // `Range` (WHATWG DOM §5.6). Every live range is created by the host; the
     // wrapper prototype carries the boundary-point accessors, the §5.6 mutation
     // members, the stringifier, and the four `compareBoundaryPoints` constants
@@ -14083,6 +14108,56 @@ pub(crate) fn install_dom(
         1,
         N_DOM_STATIC_RANGE_CTOR,
         static_range_proto,
+        function_proto,
+        None,
+    )?;
+    // `NodeIterator` (WHATWG DOM §6.1). The interface has no constructor: only
+    // `document.createNodeIterator` mints an instance. `root`, `referenceNode`,
+    // and `filter` are getters over the hidden iterator state; `nextNode` and
+    // `previousNode` walk the live host tree.
+    let node_iterator_proto = ordinary(scope)?;
+    set_proto(scope, node_iterator_proto, object_proto)?;
+    install(
+        scope,
+        node_iterator_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "nextNode",
+                id: N_DOM_NODE_ITERATOR_NEXT,
+                length: 0,
+            },
+            Method {
+                name: "previousNode",
+                id: N_DOM_NODE_ITERATOR_PREVIOUS,
+                length: 0,
+            },
+            Method {
+                name: "detach",
+                id: N_DOM_NODE_ITERATOR_DETACH,
+                length: 0,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("root", N_DOM_NODE_ITERATOR_ROOT),
+        ("referenceNode", N_DOM_NODE_ITERATOR_REFERENCE),
+        (
+            "pointerBeforeReferenceNode",
+            N_DOM_NODE_ITERATOR_POINTER_BEFORE,
+        ),
+        ("whatToShow", N_DOM_NODE_ITERATOR_WHAT_TO_SHOW),
+        ("filter", N_DOM_NODE_ITERATOR_FILTER),
+    ] {
+        def_accessor(scope, node_iterator_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, node_iterator_proto, string_proto, "NodeIterator")?;
+    let node_iterator_ctor = def_interface(
+        scope,
+        "NodeIterator",
+        node_iterator_proto,
         function_proto,
         None,
     )?;
@@ -15039,7 +15114,7 @@ pub(crate) fn install_dom(
         ("Range", range_ctor),
         ("StaticRange", static_range_ctor),
         ("Selection", selection_ctor),
-        ("Range", range_ctor),
+        ("NodeIterator", node_iterator_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
         ("NodeFilter", node_filter_ctor),
@@ -15079,6 +15154,7 @@ pub(crate) fn install_dom(
         range_proto: scope.root(range_proto)?,
         range_cache: scope.root(range_cache)?,
         static_range_proto: scope.root(static_range_proto)?,
+        node_iterator_proto: scope.root(node_iterator_proto)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         tree_walker_proto: scope.root(tree_walker_proto)?,

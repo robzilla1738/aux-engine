@@ -194,6 +194,12 @@ pub(crate) const KIND_URL_SEARCH_PARAMS: u8 = 62;
 /// singleton and 1 for the cached `Range`; a `Range` stores its four boundary
 /// fields in `keys` as decimal node handle, start offset, node handle, end offset.
 pub(crate) const KIND_DOM_SELECTION: u8 = 63;
+/// Host-backed `NodeIterator` (WHATWG DOM §6.1). `text` stores the root node
+/// handle as decimal, `keys[0]` the reference node handle, `iter_index` the
+/// `whatToShow` bitmask, `primitive_id` the pointer-before-reference and active
+/// flags, and `promise_result` owns the filter value. The iterator keeps no
+/// node list: every step re-reads the live host tree.
+pub(crate) const KIND_DOM_NODE_ITERATOR: u8 = 64;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

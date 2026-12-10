@@ -350,7 +350,7 @@ fn compare_cell(cell: &Test262TierCell, reference: Option<&JsCompletion>) -> Tie
                 TierComparison::DeoptWithoutReference
             }
         }
-        Test262BaselineState::Unreported | Test262BaselineState::Emitted => match &cell.outcome {
+        Test262BaselineState::Unreported | Test262BaselineState::Emitted | Test262BaselineState::Osr => match &cell.outcome {
             Err(message) => TierComparison::TierError {
                 message: message.clone(),
             },
@@ -859,6 +859,7 @@ mod tests {
             outcome: outcome.map_err(str::to_owned),
             expectation_passed: false,
             baseline,
+            osr: None,
         }
     }
 
@@ -891,6 +892,7 @@ mod tests {
             tier_summaries: BTreeMap::new(),
             divergent_cases: Vec::new(),
             oracle: None,
+            osr: ae_testing::test262::Test262OsrSummary::default(),
         }
     }
 

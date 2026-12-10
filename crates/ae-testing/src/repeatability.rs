@@ -374,6 +374,7 @@ fn test262_detail(cell: &Test262TierCell) -> String {
     let baseline = match cell.baseline {
         Test262BaselineState::Unreported => "unreported",
         Test262BaselineState::Emitted => "emitted",
+        Test262BaselineState::Osr => "osr",
         Test262BaselineState::Deoptimized => "deoptimized",
         Test262BaselineState::Unavailable => "unavailable",
     };
@@ -566,6 +567,7 @@ mod tests {
             outcome,
             expectation_passed,
             baseline,
+            osr: None,
         }
     }
 
@@ -579,6 +581,7 @@ mod tests {
             tier_summaries: BTreeMap::new(),
             divergent_cases: Vec::new(),
             oracle: None,
+            osr: crate::test262::Test262OsrSummary::default(),
         }
     }
 

@@ -47,7 +47,10 @@ pub(crate) fn element_edge(object: &JsCell, index: u32) -> &GcField<JsCell> {
         .map_or(&ABSENT_ELEMENT, |element| &element.slot.edge)
 }
 
-fn canonical_index(text: &str) -> Option<u32> {
+/// The canonical array index spelled by `text`, or `None` when the property
+/// name is not one. Both `[[Get]]`/`[[Set]]` key conversion and the JIT's store
+/// cache need the same predicate, so it lives here.
+pub(crate) fn canonical_index(text: &str) -> Option<u32> {
     if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
         return None;
     }

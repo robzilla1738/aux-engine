@@ -7,9 +7,12 @@
 //! heap so it survives the per-evaluation interpreter epoch.
 //!
 //! Listener storage is one hidden rooted array of record arrays
-//! `[target, type, callback, flags]`, where `target` is a decimal host handle
-//! for a node or [`WINDOW_TARGET_KEY`](super::window_event::WINDOW_TARGET_KEY)
-//! for the realm global. Records are strong references for the
+//! `[target, type, callback, flags, signal]`, where `target` is a decimal host
+//! handle for a node, [`WINDOW_TARGET_KEY`](super::window_event::WINDOW_TARGET_KEY)
+//! for the realm global, or an opaque `t<id>` key for an author-created
+//! `EventTarget` (`exec/dom_events_target.rs`). The flags pack `capture`,
+//! `once`, `removed`, and `passive`; `signal` is the `AbortSignal` whose abort
+//! steps remove the record. Records are strong references for the
 //! life of the realm, as the document requires. A removal sets the record's
 //! `removed` bit instead of compacting the array, so a dispatch snapshot taken
 //! before the removal observes exactly the WHATWG rule that a removed listener
@@ -17,7 +20,9 @@
 //!
 //! Dispatch order is WHATWG DOM: capture from the root down to the target's
 //! parent, the target's capture listeners, the target's bubble listeners, then
-//! bubbling up to the root when `bubbles` is set. A listener exception is
+//! bubbling up to the root when `bubbles` is set. A node's path also reaches
+//! the realm global once it reaches the realm document (unless the type is
+//! `load`, WHATWG DOM §4.5). A listener exception is
 //! recorded as data in the hidden `web.dom.lastError` root and dispatch
 //! continues — the realm has no global error handler in this tier, so this
 //! mirrors `ae_dom::DispatchOutcome`'s trace-as-data convention rather than
@@ -28,11 +33,11 @@ use ae_gc::Gc;
 
 use super::exec_run::{fail_gc, write_slot};
 use super::window_event::WINDOW_TARGET_KEY;
-use super::{CallMode, Fail, Interp, Val, host};
+use super::{CallMode, Fail, Interp, PKey, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT};
 use crate::native::{
-    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_EVENT_PROTO_ROOT, DOM_LAST_ERROR_ROOT, DOM_LISTENERS_ROOT,
-    apply_new_target,
+    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DOCUMENT_ROOT, DOM_EVENT_PROTO_ROOT, DOM_LAST_ERROR_ROOT,
+    DOM_LISTENERS_ROOT, apply_new_target,
 };
 use crate::value;
 
@@ -52,19 +57,29 @@ const FLAG_TRUSTED: u32 = 1 << 5;
 const FLAG_DISPATCHING: u32 = 1 << 6;
 /// `EventInit.composed`. Retained even though this tier has no shadow trees.
 const FLAG_COMPOSED: u32 = 1 << 7;
-/// The event completed a dispatch; `composedPath()` returns an empty path.
-const FLAG_DISPATCHED: u32 = 1 << 10;
 /// `eventPhase` occupies bits 8-9: 0 `NONE`, 1 `CAPTURING_PHASE`,
 /// 2 `AT_TARGET`, 3 `BUBBLING_PHASE`.
 const PHASE_SHIFT: u32 = 8;
 const PHASE_MASK: u32 = 3 << PHASE_SHIFT;
+/// The event's initialized flag (`new Event` and `initEvent` set it).
+const FLAG_INITIALIZED: u32 = 1 << 10;
+/// The in-passive-listener flag: the running listener is passive, so
+/// `preventDefault`/`returnValue` cannot set the canceled flag.
+const FLAG_IN_PASSIVE: u32 = 1 << 11;
 
 /// Listener record flag: the callback runs during capture.
 const LISTENER_CAPTURE: u32 = 1 << 0;
 /// Listener record flag: remove the listener before invoking it.
 const LISTENER_ONCE: u32 = 1 << 1;
 /// Listener record flag: removed by `removeEventListener` or `once`.
-const LISTENER_REMOVED: u32 = 1 << 2;
+pub(crate) const LISTENER_REMOVED: u32 = 1 << 2;
+/// Listener record flag: the listener is passive (WHATWG DOM §2.7).
+const LISTENER_PASSIVE: u32 = 1 << 3;
+
+/// The `flags` slot of one listener record.
+pub(crate) const RECORD_FLAGS_SLOT: &str = "3";
+/// The `signal` slot of one listener record (`undefined` when absent).
+pub(crate) const RECORD_SIGNAL_SLOT: &str = "4";
 
 /// `eventPhase` at the target.
 const PHASE_AT_TARGET: u32 = 2;
@@ -182,16 +197,7 @@ impl<'gc> Interp<'gc> {
 
     /// Resolves a stored dispatch key to the object it denotes.
     fn dom_event_target_value(&mut self, key: &str) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        if key.is_empty() {
-            return Ok(None);
-        }
-        if key == WINDOW_TARGET_KEY {
-            return self.window_object().map(Some);
-        }
-        let handle = key
-            .parse::<u64>()
-            .map_err(|_| host("DOM event holds a corrupt handle"))?;
-        self.dom_wrap(handle).map(Some)
+        self.dom_event_key_value(key)
     }
 
     /// `CustomEvent.detail`; `undefined` for a plain `Event`.
@@ -207,7 +213,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn dom_event_set_detail(
+    pub(crate) fn dom_event_set_detail(
         &mut self,
         cell: Gc<'gc, JsCell>,
         detail: Val<'gc>,
@@ -221,9 +227,9 @@ impl<'gc> Interp<'gc> {
 
     /// `Event(type, eventInitDict)` / `CustomEvent(type, customEventInitDict)`.
     ///
-    /// Spec: WHATWG DOM §2.9 (`Event` constructor) and UI Events
-    /// (`CustomEvent` constructor). Calling either constructor without `new`
-    /// is a `TypeError`, and an empty type is a `TypeError`.
+    /// Spec: WHATWG DOM §2.2 (`Event` constructor) and §2.4 (`CustomEvent`
+    /// constructor). Calling either constructor without `new` is a `TypeError`;
+    /// an empty type is a valid `DOMString`.
     pub(crate) fn dom_event_constructor(
         &mut self,
         type_arg: Val<'gc>,
@@ -241,9 +247,6 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error(&format!("Constructor {name} requires 'new'")));
         }
         let type_name = self.to_string(type_arg)?;
-        if type_name.is_empty() {
-            return Err(self.type_error("The event type must not be empty"));
-        }
         let dictionary = self.dom_dictionary(init)?;
         let (bubbles, cancelable, composed) = match dictionary {
             Some(dictionary) => (
@@ -278,6 +281,7 @@ impl<'gc> Interp<'gc> {
         if composed {
             flags |= FLAG_COMPOSED;
         }
+        flags |= FLAG_INITIALIZED;
         let proto_root = if custom {
             DOM_CUSTOM_EVENT_PROTO_ROOT
         } else {
@@ -287,18 +291,65 @@ impl<'gc> Interp<'gc> {
             .scope
             .handle_from_named_root::<JsCell>(proto_root)
             .map_err(fail_gc)?;
+        let time_stamp = self.dom_event_next_time_stamp()?;
         let cell = self.alloc_with(|token| {
             let mut object = JsCell::blank(KIND_DOM_EVENT);
             object.proto = token.field(proto);
             object.primitive_id = flags;
             object.text = type_name;
+            object.number = time_stamp;
             object
         })?;
         let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
         if custom {
             self.dom_event_set_detail(cell, detail)?;
         }
         apply_new_target(self, event, new_target)
+    }
+
+    /// The next deterministic event timestamp.
+    ///
+    /// This tier has no wall clock, so the realm exposes a monotonic virtual
+    /// millisecond counter: every constructed event gets a strictly larger
+    /// `timeStamp`, which is what `Event-constructors` requires while staying
+    /// reproducible across runs.
+    fn dom_event_next_time_stamp(&mut self) -> Result<f64, Fail<'gc>> {
+        let cache = self.dom_cache_value()?;
+        let raw = self.get_str(cache, "event.timeStamp")?;
+        let next = self
+            .primitive_string(raw)?
+            .and_then(|text| text.parse::<u64>().ok())
+            .unwrap_or(0);
+        let following = next
+            .checked_add(1)
+            .ok_or_else(|| host("Event timestamp counter exhausted"))?;
+        let stored = self.new_string(&following.to_string())?;
+        self.set_str(cache, "event.timeStamp", stored, true)?;
+        Ok(following as f64)
+    }
+
+    /// Gives one event its own `isTrusted` accessor.
+    ///
+    /// Spec: WHATWG DOM §2.2 `[LegacyUnforgeable] readonly attribute boolean
+    /// isTrusted`. The getter is the same function object as the one on
+    /// `Event.prototype`, so two events report identical descriptors.
+    pub(crate) fn dom_event_attach_own_is_trusted(
+        &mut self,
+        event: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let cache = self.dom_cache_value()?;
+        let getter = self.get_str(cache, "event.isTrusted.getter")?;
+        if getter.cell.is_none() {
+            return Err(host("Event prototype lost the isTrusted getter"));
+        }
+        self.def_accessor(
+            event,
+            &PKey::Str("isTrusted".to_owned()),
+            Some(getter),
+            None,
+            true,
+        )
     }
 
     fn dom_dictionary(&mut self, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
@@ -316,14 +367,105 @@ impl<'gc> Interp<'gc> {
         self.to_boolean(value)
     }
 
+    /// `Event.initEvent(type, bubbles, cancelable)` (legacy).
+    ///
+    /// Spec: WHATWG DOM §2.2. A no-op while the event is being dispatched, so
+    /// a listener cannot re-initialize the running event; otherwise the whole
+    /// event state returns to the initialized defaults.
+    pub(crate) fn dom_event_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let cell = self.dom_event_cell(this)?;
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        if self.dom_event_flag(cell, FLAG_DISPATCHING)? {
+            return Ok(Val::undef());
+        }
+        self.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+        Ok(Val::undef())
+    }
+
+    /// `CustomEvent.initCustomEvent(type, bubbles, cancelable, detail)`.
+    ///
+    /// Spec: WHATWG DOM §2.4. Same dispatch guard as `initEvent`, plus the
+    /// `detail` slot; an omitted `detail` defaults to `null`.
+    pub(crate) fn dom_event_init_custom_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        detail: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let cell = self.dom_event_cell(this)?;
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        if self.dom_event_flag(cell, FLAG_DISPATCHING)? {
+            return Ok(Val::undef());
+        }
+        self.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+        let detail = if arg_count < 4 { Val::null() } else { detail };
+        self.dom_event_set_detail(cell, detail)?;
+        Ok(Val::undef())
+    }
+
+    /// The "initialize event" steps (WHATWG DOM §2.2).
+    ///
+    /// Unsets stop propagation, stop immediate propagation, and the canceled
+    /// flag; sets `isTrusted` false; clears `target`; and stores the new type,
+    /// `bubbles`, and `cancelable` values.
+    fn dom_event_initialize(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        type_name: &str,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let mut flags = self.dom_event_flags(cell)?;
+        flags &= !(FLAG_STOP | FLAG_STOP_IMMEDIATE | FLAG_DEFAULT_PREVENTED | FLAG_TRUSTED);
+        flags &= !PHASE_MASK;
+        flags |= FLAG_INITIALIZED;
+        if bubbles {
+            flags |= FLAG_BUBBLES;
+        } else {
+            flags &= !FLAG_BUBBLES;
+        }
+        if cancelable {
+            flags |= FLAG_CANCELABLE;
+        } else {
+            flags &= !FLAG_CANCELABLE;
+        }
+        self.dom_event_set_flags(cell, flags)?;
+        self.scope
+            .mutate_cell(cell, |object, _| type_name.clone_into(&mut object.text))
+            .map_err(fail_gc)?;
+        self.dom_event_set_target_key(cell, 0, None)
+    }
+
     pub(crate) fn dom_event_prevent_default(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
-        // Spec: WHATWG DOM §2.9, cancel an event. Passive listeners do not
-        // exist in this lane, so cancelable is the only gate.
-        if self.dom_event_flag(cell, FLAG_CANCELABLE)? {
+        // Spec: WHATWG DOM §2.9, set the canceled flag. A passive listener's
+        // `preventDefault` is a no-op, as is a non-cancelable event's.
+        if self.dom_event_flag(cell, FLAG_CANCELABLE)?
+            && !self.dom_event_flag(cell, FLAG_IN_PASSIVE)?
+        {
             self.dom_event_set_flag(cell, FLAG_DEFAULT_PREVENTED, true)?;
         }
         Ok(Val::undef())
@@ -349,36 +491,73 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Event.composedPath()`. This tier has no shadow trees, so the path is
-    /// the plain ancestor chain from the target through the document. A
-    /// `Window` target has no host handle and no ancestors, so its path is the
-    /// window itself.
+    /// the dispatch target's plain ancestor chain, plus the realm global when
+    /// the chain reaches the realm document. The path is empty before a
+    /// dispatch starts and after it completes (WHATWG DOM §2.9, dispatch sets
+    /// the path to the empty list at the end).
     pub(crate) fn dom_event_composed_path(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
         let array = self.new_array()?;
-        if self.dom_event_flag(cell, FLAG_DISPATCHED)? {
+        if !self.dom_event_flag(cell, FLAG_DISPATCHING)? {
             return Ok(array);
         }
         let key = self.dom_event_target_key(cell, 0)?;
         if key.is_empty() {
             return Ok(array);
         }
-        if key == WINDOW_TARGET_KEY {
-            let window = self.window_object()?;
-            self.set_str(array, "0", window, true)?;
-            return Ok(array);
-        }
-        let target = key
-            .parse::<u64>()
-            .map_err(|_| host("DOM event holds a corrupt handle"))?;
-        let path = self.dom_ancestor_path(target)?;
-        for (index, handle) in path.iter().enumerate() {
-            let wrapper = self.dom_wrap(*handle)?;
-            self.set_str(array, &index.to_string(), wrapper, true)?;
+        let type_name = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        let keys = self.dom_event_dispatch_keys(&key, &type_name)?;
+        for (index, key) in keys.iter().enumerate() {
+            let Some(value) = self.dom_event_key_value(key)? else {
+                return Err(host("DOM event path holds an empty key"));
+            };
+            self.set_str(array, &index.to_string(), value, true)?;
         }
         Ok(array)
+    }
+
+    /// The full dispatch path for one target key, target first.
+    ///
+    /// A `Window` target is its own path. An author-created `EventTarget` is
+    /// also alone. A node walks `parentNode` to its root, and the realm global
+    /// joins the path when that root is the realm document and the event is not
+    /// a `load` event (WHATWG DOM §4.5, a document's get-the-parent algorithm).
+    pub(crate) fn dom_event_dispatch_keys(
+        &mut self,
+        target_key: &str,
+        type_name: &str,
+    ) -> Result<Vec<String>, Fail<'gc>> {
+        let single = target_key == WINDOW_TARGET_KEY
+            || super::dom_events_target::dom_key_is_event_target(target_key);
+        if single {
+            return Ok(vec![target_key.to_owned()]);
+        }
+        let target = target_key
+            .parse::<u64>()
+            .map_err(|_| host("DOM event holds a corrupt handle"))?;
+        let handles = self.dom_ancestor_path(target)?;
+        let append_window = type_name != "load"
+            && handles.last().copied() == Some(self.dom_primary_document_handle()?);
+        let mut keys: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.to_string())
+            .collect();
+        if append_window {
+            keys.push(WINDOW_TARGET_KEY.to_owned());
+        }
+        Ok(keys)
+    }
+
+    /// The realm document's host handle.
+    pub(crate) fn dom_primary_document_handle(&mut self) -> Result<u64, Fail<'gc>> {
+        let cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_DOCUMENT_ROOT)
+            .map_err(fail_gc)?;
+        self.dom_cell_handle(cell)
     }
 
     pub(crate) fn dom_event_type(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -478,7 +657,10 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.dom_event_cell(this)?;
-        if !self.to_boolean(value)? && self.dom_event_flag(cell, FLAG_CANCELABLE)? {
+        if !self.to_boolean(value)?
+            && self.dom_event_flag(cell, FLAG_CANCELABLE)?
+            && !self.dom_event_flag(cell, FLAG_IN_PASSIVE)?
+        {
             self.dom_event_set_flag(cell, FLAG_DEFAULT_PREVENTED, true)?;
         }
         Ok(Val::undef())
@@ -503,33 +685,57 @@ impl<'gc> Interp<'gc> {
                 "2 arguments required, but only {arg_count} present"
             )));
         }
-        let key = self.dom_handle(this)?.to_string();
-        self.dom_add_listener_for(&key, type_arg, callback, options)
+        let handle = self.dom_handle(this)?;
+        let default_passive_target = self.dom_node_default_passive_target(handle)?;
+        let key = handle.to_string();
+        self.dom_add_listener_for(&key, default_passive_target, type_arg, callback, options)
     }
 
     /// `addEventListener` for one listener-registry key.
     ///
-    /// Spec: WHATWG DOM §2.7. A node registers under its decimal host handle
-    /// and the `Window` target (`exec/window_event.rs`) under
-    /// [`WINDOW_TARGET_KEY`], so both share the duplicate and `once` rules.
+    /// Spec: WHATWG DOM §2.7. A node registers under its decimal host handle,
+    /// the `Window` target (`exec/window_event.rs`) under
+    /// [`WINDOW_TARGET_KEY`], and an author-created `EventTarget` under its
+    /// opaque key, so every target shares the duplicate, `once`, `passive`, and
+    /// signal rules.
+    ///
+    /// `default_passive_target` is true when this target belongs to the
+    /// default-passive set (a `Window`, a `Document`, the document element, or
+    /// the body element); the event type is tested here because the type is
+    /// converted inside this method.
     pub(crate) fn dom_add_listener_for(
         &mut self,
         key: &str,
+        default_passive_target: bool,
         type_arg: Val<'gc>,
         callback: Val<'gc>,
         options: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let type_name = self.to_string(type_arg)?;
-        let Some(callback) = self.dom_listener_callback(callback)? else {
+        let callback = self.dom_listener_callback(callback)?;
+        let options = self.dom_listener_options(options)?;
+        // Spec: WHATWG DOM §3.3.2, an already-aborted signal never adds.
+        if let Some(signal) = options.signal
+            && self.abort_value_aborted(signal)?
+        {
+            return Ok(Val::undef());
+        }
+        let Some(callback) = callback else {
             return Ok(Val::undef());
         };
-        let (capture, once) = self.dom_listener_options(options)?;
+        let capture = options.capture;
+        let passive = options
+            .passive
+            .unwrap_or_else(|| Self::dom_default_passive(&type_name, default_passive_target));
         let mut flags = 0;
         if capture {
             flags |= LISTENER_CAPTURE;
         }
-        if once {
+        if options.once {
             flags |= LISTENER_ONCE;
+        }
+        if passive {
+            flags |= LISTENER_PASSIVE;
         }
         let registry = self.dom_listener_registry()?;
         // WHATWG DOM §2.7: adding an event listener with the same type,
@@ -562,7 +768,18 @@ impl<'gc> Interp<'gc> {
         self.set_str(record, "0", handle_text, true)?;
         self.set_str(record, "1", type_value, true)?;
         self.set_str(record, "2", callback, true)?;
-        self.set_str(record, "3", Val::number(f64::from(flags)), true)?;
+        self.set_str(
+            record,
+            RECORD_FLAGS_SLOT,
+            Val::number(f64::from(flags)),
+            true,
+        )?;
+        self.set_str(
+            record,
+            RECORD_SIGNAL_SLOT,
+            options.signal.unwrap_or_else(Val::undef),
+            true,
+        )?;
         let index = self.dom_listener_count(registry)?;
         self.set_str(registry, &index.to_string(), record, true)?;
         Ok(Val::undef())
@@ -592,7 +809,8 @@ impl<'gc> Interp<'gc> {
     /// `removeEventListener` for one listener-registry key.
     ///
     /// Spec: WHATWG DOM §2.7, remove an event listener. Only `capture` is
-    /// compared; the first matching record loses its `removed` flag.
+    /// read from `options`; the first matching record loses its `removed`
+    /// flag.
     pub(crate) fn dom_remove_listener_for(
         &mut self,
         key: &str,
@@ -601,10 +819,11 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let type_name = self.to_string(type_arg)?;
-        let Some(callback) = self.dom_listener_callback(callback)? else {
+        let callback = self.dom_listener_callback(callback)?;
+        let capture = self.dom_remove_listener_capture(options)?;
+        let Some(callback) = callback else {
             return Ok(Val::undef());
         };
-        let (capture, _) = self.dom_listener_options(options)?;
         let capture = u32::from(capture);
         let registry = self.dom_listener_registry()?;
         let length = self.dom_listener_count(registry)?;
@@ -616,6 +835,9 @@ impl<'gc> Interp<'gc> {
             let record_handle = self.dom_record_string(record, 0)?;
             let record_type = self.dom_record_string(record, 1)?;
             let record_flags = self.dom_record_flags(record)?;
+            if record_flags & LISTENER_REMOVED != 0 {
+                continue;
+            }
             if record_handle != key
                 || record_type != type_name
                 || u32::from(record_flags & LISTENER_CAPTURE != 0) != capture
@@ -626,12 +848,7 @@ impl<'gc> Interp<'gc> {
             if !self.same_value(registered, callback)? {
                 continue;
             }
-            self.set_str(
-                record,
-                "3",
-                Val::number(f64::from(record_flags | LISTENER_REMOVED)),
-                true,
-            )?;
+            self.dom_set_record_flags(record, record_flags | LISTENER_REMOVED)?;
             break;
         }
         Ok(Val::undef())
@@ -650,11 +867,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
         let target = self.dom_handle(this)?;
-        let path: Vec<String> = self
-            .dom_ancestor_path(target)?
-            .into_iter()
-            .map(|handle| handle.to_string())
-            .collect();
+        let event_cell = self.dom_event_argument(event)?;
+        let type_name = self.scope.get(event_cell).map_err(fail_gc)?.text.clone();
+        let path = self.dom_event_dispatch_keys(&target.to_string(), &type_name)?;
         self.dom_dispatch_path(event, &path)
     }
 
@@ -675,13 +890,20 @@ impl<'gc> Interp<'gc> {
                 self.dom_exception("InvalidStateError", "The event is already being dispatched")
             );
         }
+        if !self.dom_event_flag(event_cell, FLAG_INITIALIZED)? {
+            return Err(
+                self.dom_exception("InvalidStateError", "The event has not been initialized")
+            );
+        }
         let type_name = self.scope.get(event_cell).map_err(fail_gc)?.text.clone();
-        // Reset the per-dispatch flags from any previous dispatch (an event may
-        // be dispatched again after it completes), then mark it running. The
-        // canceled (`defaultPrevented`) flag persists across dispatches, as in
-        // the spec.
+        // Spec: WHATWG DOM §2.9 dispatch step 1 and §2.9 dispatchEvent step 2:
+        // mark the event running, drop the trusted bit (a script dispatch is
+        // never trusted), and leave the stop flags as they are — an event that
+        // was stopped before dispatch runs no listener and is cleared at the
+        // end. The canceled (`defaultPrevented`) flag persists across
+        // dispatches, as in the spec.
         let flags = (self.dom_event_flags(event_cell)?
-            & !(PHASE_MASK | FLAG_STOP | FLAG_STOP_IMMEDIATE))
+            & !(PHASE_MASK | FLAG_TRUSTED | FLAG_DISPATCHING))
             | FLAG_DISPATCHING;
         self.dom_event_set_flags(event_cell, flags)?;
         self.dom_event_set_target_key(event_cell, 0, path.first().map(String::as_str))?;
@@ -738,7 +960,7 @@ impl<'gc> Interp<'gc> {
         final_flags &= !PHASE_MASK;
         final_flags &= !FLAG_STOP_IMMEDIATE;
         final_flags &= !FLAG_STOP;
-        final_flags |= FLAG_DISPATCHED;
+        final_flags &= !FLAG_IN_PASSIVE;
         self.dom_event_set_flags(event_cell, final_flags)?;
         self.dom_event_set_target_key(event_cell, 1, None)?;
         Ok(Val::bool(
@@ -786,12 +1008,10 @@ impl<'gc> Interp<'gc> {
                 _ => {}
             }
             if flags & LISTENER_ONCE != 0 {
-                self.set_str(
-                    record,
-                    "3",
-                    Val::number(f64::from(flags | LISTENER_REMOVED)),
-                    true,
-                )?;
+                self.dom_set_record_flags(record, flags | LISTENER_REMOVED)?;
+            }
+            if flags & LISTENER_PASSIVE != 0 {
+                self.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, true)?;
             }
             let callback = self.get_str(record, "2")?;
             let called = if self.is_callable(callback)? {
@@ -801,16 +1021,27 @@ impl<'gc> Interp<'gc> {
                 if self.is_callable(method)? {
                     self.call_value(method, callback, &[event], CallMode::Call)
                 } else {
-                    Ok(Val::undef())
+                    // Spec: WHATWG DOM §2.9 inner invoke step 13, "call a user
+                    // object's operation": a non-callable `handleEvent` is a
+                    // TypeError reported for the callback's realm, not a throw
+                    // into the dispatcher.
+                    let fail = self.type_error("The provided value is not a function");
+                    match fail {
+                        Fail::Throw(value) => {
+                            self.dom_record_listener_error(value)?;
+                            Ok(Val::undef())
+                        }
+                        fail => return Err(fail),
+                    }
                 }
             };
+            self.dom_event_set_flag(event_cell, FLAG_IN_PASSIVE, false)?;
             match called {
                 Ok(_) => {}
                 Err(Fail::Throw(value)) => self.dom_record_listener_error(value)?,
                 Err(fail) => return Err(fail),
             }
         }
-        self.dom_event_set_target_key(event_cell, 1, None)?;
         Ok(())
     }
 
@@ -836,13 +1067,13 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(root))
     }
 
-    fn dom_listener_count(&mut self, registry: Val<'gc>) -> Result<usize, Fail<'gc>> {
+    pub(crate) fn dom_listener_count(&mut self, registry: Val<'gc>) -> Result<usize, Fail<'gc>> {
         let raw = self.get_str(registry, "length")?;
         let length = self.to_number(raw)?;
         Ok(usize::try_from(value::to_uint32(length)).unwrap_or(0))
     }
 
-    /// `[key, type, callback, flags]` records for one target key and type.
+    /// `[key, type, callback, flags, signal]` records for one target key and type.
     fn dom_listener_snapshot(
         &mut self,
         key: &str,
@@ -871,46 +1102,39 @@ impl<'gc> Interp<'gc> {
         Ok(self.primitive_string(value)?.unwrap_or_default())
     }
 
-    fn dom_record_flags(&mut self, record: Val<'gc>) -> Result<u32, Fail<'gc>> {
-        let value = self.get_str(record, "3")?;
+    pub(crate) fn dom_record_flags(&mut self, record: Val<'gc>) -> Result<u32, Fail<'gc>> {
+        let value = self.get_str(record, RECORD_FLAGS_SLOT)?;
         let number = self.to_number(value)?;
         Ok(value::to_uint32(number))
     }
 
-    /// Callback-interface conversion: a callable, or an object with a callable
-    /// `handleEvent`. A nullish callback makes `addEventListener` a no-op.
+    pub(crate) fn dom_set_record_flags(
+        &mut self,
+        record: Val<'gc>,
+        flags: u32,
+    ) -> Result<(), Fail<'gc>> {
+        self.set_str(
+            record,
+            RECORD_FLAGS_SLOT,
+            Val::number(f64::from(flags)),
+            true,
+        )
+    }
+
+    /// Callback-interface conversion for an `EventListener`.
+    ///
+    /// Spec: WHATWG Web IDL §3.2.24 (callback interface types). Every object is
+    /// accepted; the `handleEvent` lookup happens per dispatch, so an object
+    /// without the member is a valid listener whose invocation throws a
+    /// reported TypeError. A nullish callback makes `addEventListener` a no-op.
     fn dom_listener_callback(&mut self, callback: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         if self.is_nullish(callback) {
             return Ok(None);
         }
         if self.is_object(callback)? {
-            if self.is_callable(callback)? {
-                return Ok(Some(callback));
-            }
-            let method = self.get_str(callback, "handleEvent")?;
-            if self.is_callable(method)? {
-                return Ok(Some(callback));
-            }
+            return Ok(Some(callback));
         }
         Err(self.type_error("parameter 2 is not of type 'EventListener'"))
-    }
-
-    /// `(capture, once)` from a boolean or `AddEventListenerOptions` dictionary.
-    fn dom_listener_options(&mut self, options: Val<'gc>) -> Result<(bool, bool), Fail<'gc>> {
-        if self.is_nullish(options) {
-            return Ok((false, false));
-        }
-        if let Some(capture) = self.as_bool(options) {
-            return Ok((capture, false));
-        }
-        if self.is_object(options)? {
-            let capture = self.get_str(options, "capture")?;
-            let capture = self.to_boolean(capture)?;
-            let once = self.get_str(options, "once")?;
-            let once = self.to_boolean(once)?;
-            return Ok((capture, once));
-        }
-        Ok((self.to_boolean(options)?, false))
     }
 
     /// The ancestor chain from `target` through its root, target first.

@@ -1044,6 +1044,10 @@ pub(crate) const N_DOM_ATTR_MAP_SET_NAMED_ITEM_NS: u32 = 2560;
 pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM: u32 = 2561;
 /// `NamedNodeMap.removeNamedItemNS(namespace, localName)`.
 pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS: u32 = 2562;
+/// `HTMLElement.dataset` (WHATWG HTML §3.2.6.5).
+pub(crate) const N_DOM_DATASET: u32 = 2563;
+/// `getElementsByTagNameNS`.
+pub(crate) const N_DOM_GET_BY_TAG_NAME_NS: u32 = 2564;
 /// `DOMParser` constructor (WHATWG DOM Parsing §3).
 pub(crate) const N_DOM_PARSER_CTOR: u32 = 2590;
 /// `DOMParser.parseFromString(str, type)`.
@@ -1272,6 +1276,8 @@ pub(crate) const DOM_FORM_DATA_PROTO_ROOT: &str = "web.dom.formData.proto";
 pub(crate) const DOM_ATTR_PROTO_ROOT: &str = "web.dom.attr.proto";
 /// Hidden root of `NamedNodeMap.prototype` (WHATWG DOM §4.9).
 pub(crate) const DOM_NAMED_NODE_MAP_PROTO_ROOT: &str = "web.dom.namedNodeMap.proto";
+/// Hidden root of `DOMStringMap.prototype` (WHATWG HTML §3.2.6.5).
+pub(crate) const DOM_STRING_MAP_PROTO_ROOT: &str = "web.dom.stringMap.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 /// Hidden root of `Document.prototype`-shaped wrappers.
@@ -5500,6 +5506,7 @@ pub(crate) fn call<'gc>(
         N_DOM_MATCHES => vm.dom_matches(this, arg(0)),
         N_DOM_CLOSEST => vm.dom_closest(this, arg(0)),
         N_DOM_GET_BY_TAG_NAME => vm.dom_get_elements_by_tag_name(this, arg(0)),
+        N_DOM_GET_BY_TAG_NAME_NS => vm.dom_get_elements_by_tag_name_ns(this, arg(0), arg(1)),
         N_DOM_GET_BY_CLASS_NAME => vm.dom_get_elements_by_class_name(this, arg(0)),
         N_DOM_APPEND_CHILD => {
             let value = vm.dom_append_child(this, arg(0))?;
@@ -5670,6 +5677,7 @@ pub(crate) fn call<'gc>(
         N_DOM_CLASS_NAME => vm.dom_class_name(this),
         N_DOM_CLASS_NAME_SET => vm.dom_set_class_name_observed(this, arg(0)),
         N_DOM_ATTRIBUTES => vm.dom_attributes(this),
+        N_DOM_DATASET => vm.dom_element_dataset(this),
         N_DOM_HAS_ATTRIBUTE => vm.dom_has_attribute(this, arg(0)),
         N_DOM_REMOVE_ATTRIBUTE => vm.dom_remove_attribute_observed(this, arg(0)),
         N_DOM_GET_ATTRIBUTE_NAMES => vm.dom_get_attribute_names(this),
@@ -13239,6 +13247,7 @@ pub(crate) struct InstalledDom {
     pub form_data_proto: Root<JsCell>,
     pub attr_proto: Root<JsCell>,
     pub named_node_map_proto: Root<JsCell>,
+    pub string_map_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub event_target_proto: Root<JsCell>,
@@ -13583,6 +13592,15 @@ pub(crate) fn install_dom(
     mutate(scope, html_element_ctor, |cell, _| {
         cell.native_id = N_DOM_HTML_ELEMENT_CTOR;
     })?;
+    // WHATWG HTML §3.2.6.5: `[SameObject] readonly attribute DOMStringMap
+    // dataset`, the live view of the element's `data-*` attributes.
+    def_accessor(
+        scope,
+        html_element_proto,
+        "dataset",
+        N_DOM_DATASET,
+        function_proto,
+    )?;
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
     let html_div_ctor = def_interface(
@@ -13699,6 +13717,11 @@ pub(crate) fn install_dom(
                 name: "getElementsByTagName",
                 id: N_DOM_GET_BY_TAG_NAME,
                 length: 1,
+            },
+            Method {
+                name: "getElementsByTagNameNS",
+                id: N_DOM_GET_BY_TAG_NAME_NS,
+                length: 2,
             },
             Method {
                 name: "getElementsByClassName",
@@ -13979,6 +14002,11 @@ pub(crate) fn install_dom(
                 name: "getElementsByTagName",
                 id: N_DOM_GET_BY_TAG_NAME,
                 length: 1,
+            },
+            Method {
+                name: "getElementsByTagNameNS",
+                id: N_DOM_GET_BY_TAG_NAME_NS,
+                length: 2,
             },
             Method {
                 name: "getElementsByClassName",
@@ -15630,6 +15658,20 @@ pub(crate) fn install_dom(
         function_proto,
         None,
     )?;
+
+    // `DOMStringMap` (WHATWG HTML §3.2.6.5) has no interface members: every
+    // property is a `data-*` named getter/setter/deleter, which the interpreter
+    // serves from the associated element's live attribute list.
+    let string_map_proto = ordinary(scope)?;
+    set_proto(scope, string_map_proto, object_proto)?;
+    def_brand(scope, string_map_proto, string_proto, "DOMStringMap")?;
+    let string_map_ctor = def_interface(
+        scope,
+        "DOMStringMap",
+        string_map_proto,
+        function_proto,
+        None,
+    )?;
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
     let event_proto = ordinary(scope)?;
@@ -16138,6 +16180,7 @@ pub(crate) fn install_dom(
         ("FormData", form_data_ctor),
         ("Attr", attr_ctor),
         ("NamedNodeMap", named_node_map_ctor),
+        ("DOMStringMap", string_map_ctor),
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
@@ -16187,6 +16230,7 @@ pub(crate) fn install_dom(
         form_data_proto: scope.root(form_data_proto)?,
         attr_proto: scope.root(attr_proto)?,
         named_node_map_proto: scope.root(named_node_map_proto)?,
+        string_map_proto: scope.root(string_map_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         event_target_proto: scope.root(event_target_proto)?,

@@ -228,7 +228,7 @@ impl<'gc> Interp<'gc> {
 
     /// Wraps an attached attribute, reusing the cached wrapper for the same
     /// `(element, namespace, local name)` identity.
-    fn dom_wrap_attribute(
+    pub(crate) fn dom_wrap_attribute(
         &mut self,
         element: u64,
         attribute: &AttributeName,
@@ -363,7 +363,7 @@ impl<'gc> Interp<'gc> {
 
     /// Whether `element` is in the HTML namespace, where §4.9 lowercases a
     /// qualified-name lookup before matching.
-    fn dom_attr_is_html_element(&mut self, element: u64) -> Result<bool, Fail<'gc>> {
+    pub(crate) fn dom_attr_is_html_element(&mut self, element: u64) -> Result<bool, Fail<'gc>> {
         Ok(self
             .dom_host_call(|host| host.namespace_uri(element))?
             .as_deref()
@@ -645,7 +645,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The element a `NamedNodeMap` receiver belongs to.
-    fn dom_attribute_map_element(
+    pub(crate) fn dom_attribute_map_element(
         &mut self,
         this: Val<'gc>,
     ) -> Result<(Gc<'gc, JsCell>, u64), Fail<'gc>> {
@@ -681,7 +681,9 @@ impl<'gc> Interp<'gc> {
         let previous = self.scope.get(map).map_err(fail_gc)?.primitive_id as usize;
         let previous_names = self.scope.get(map).map_err(fail_gc)?.keys.clone();
         for index in names.len()..previous {
-            self.delete(Val::from_cell(map), PKey::Index(index as u32), false)?;
+            // The refresh is engine bookkeeping: Web IDL §3.9.4 would report a
+            // supported index undeletable, so remove the stale slot directly.
+            self.remove_own_property(map, &PKey::Index(index as u32))?;
         }
         for (index, attribute) in names.iter().enumerate() {
             let wrapper = self.dom_wrap_attribute(element, attribute)?;

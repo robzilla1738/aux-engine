@@ -225,6 +225,11 @@ pub(crate) const KIND_DOM_OBSERVER: u8 = 68;
 /// registry key (`t` followed by the realm-local id) and the object is its own
 /// dispatch target: it has no ancestor path, so every listener runs at target.
 pub(crate) const KIND_DOM_EVENT_TARGET: u8 = 69;
+/// `[SameObject]` `DOMStringMap` (WHATWG HTML §3.2.6.5) over one element's
+/// `data-*` attributes. `text` stores the element's host handle as decimal;
+/// every named property and supported name is re-derived from the host
+/// attribute list, so the map stays live.
+pub(crate) const KIND_DOM_STRING_MAP: u8 = 70;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

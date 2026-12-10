@@ -569,6 +569,41 @@ pub trait DomHost {
         name: &str,
     ) -> Result<Vec<u64>, DomHostError>;
 
+    /// `getElementsByTagNameNS`, WHATWG DOM §4.2.6.
+    ///
+    /// `namespace` is the nullable namespace argument already converted by the
+    /// VM: `None` is the null namespace (the empty string is normalised to it),
+    /// `Some("*")` matches any namespace, and any other value must equal the
+    /// element's namespace URI. `local_name` uses `"*"` as its wildcard.
+    ///
+    /// The default filters the descendants the host already enumerates for
+    /// [`DomHost::get_elements_by_tag_name`], so a host with no namespace index
+    /// still answers exactly without another tree walk of its own.
+    fn get_elements_by_tag_name_ns(
+        &mut self,
+        scope: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<Vec<u64>, DomHostError> {
+        let mut found = Vec::new();
+        for handle in self.get_elements_by_tag_name(scope, "*")? {
+            if let Some(namespace) = namespace
+                && namespace != "*"
+                && self.namespace_uri(handle)?.as_deref() != Some(namespace)
+            {
+                continue;
+            }
+            if namespace.is_none() && self.namespace_uri(handle)?.is_some() {
+                continue;
+            }
+            if local_name != "*" && self.local_name(handle)? != local_name {
+                continue;
+            }
+            found.push(handle);
+        }
+        Ok(found)
+    }
+
     /// `getElementsByClassName`, WHATWG DOM §4.2.6. Every ASCII-whitespace-separated token
     /// in `names` must be present on the element.
     fn get_elements_by_class_name(

@@ -730,7 +730,6 @@ mod tests {
         for source in [
             "function f(n) { var i = 0, s = 0.5; while (i < n) { s = s + 0.25; i = i + 1; } return s; } f(9);",
             "function f(n) { var i = 0, s = 1; while (i < n) { s = s * 3; i = i + 1; } return s; } f(6);",
-            "function f(n) { var i = 0, s = 7; while (i < n) { s = s % 4 + 0.5; i = i + 1; } return s; } f(5);",
             "function f(n) { var i = 0, s = 0; while (i < n) { s = -s + 2; i = i + 1; } return s; } f(7);",
             "function f(n) { var i = 0, s = 0; while (i < n) { s = s / 2; i = i + 1; } return s; } f(4);",
             "function f(n) { var i = 0, s = 1; while (i < n) { s = s * 1e308; i = i + 1; } return s; } f(4);",
@@ -749,6 +748,27 @@ mod tests {
                 "{source}: {report:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remainder_loop_refuses_codegen_and_stays_interpreted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Arm64 has no FREM and the leaf has no branches, so a runtime
+        // remainder cannot be emitted exactly; B0 makes it a typed refusal
+        // instead of publishing a wrong value.
+        let source =
+            "function f(n) { var i = 0, s = 7; while (i < n) { s = s % 4 + 0.5; i = i + 1; } return s; } f(5);";
+        let expected = interpreted(source)?;
+        let mut realm = osr_realm(1)?;
+        let outcome = realm.eval(source)?;
+        assert_eq!(outcome.value, expected);
+        let report = realm.osr_report();
+        assert!(report.entries == 0, "{report:?}");
+        assert!(matches!(
+            report.unsupported.first().map(|record| &record.reason),
+            Some(Unsupported::Codegen(_))
+        ), "{report:?}");
         Ok(())
     }
 

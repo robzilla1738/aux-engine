@@ -49,6 +49,19 @@ pub enum CodegenError {
     },
     /// A multi-lane immediate needed blinding and the key was zero.
     BlindingKeyRequired,
+    /// `frem` cannot be published exactly.
+    ///
+    /// Arm64 has no `frem`, so the finite case lowers to `fdiv`, `frintz`,
+    /// `fmul`, and `fsub`. That expansion reproduces IEEE truncating remainder
+    /// only for some operand pairs. This reports a pair it cannot reproduce, or
+    /// an operand the compiler cannot prove while lowering. The caller must
+    /// interpret the leaf (deopt); the result is never approximated.
+    InexactRemainder {
+        /// Bit pattern of a proven dividend, or `None` when it is not constant.
+        dividend: Option<u64>,
+        /// Bit pattern of a proven divisor, or `None` when it is not constant.
+        divisor: Option<u64>,
+    },
     /// Graph coloring could not assign the fixed register set.
     RegisterAllocation,
     /// Spill slots did not fit in one `sub sp` immediate.
@@ -113,6 +126,12 @@ impl fmt::Display for CodegenError {
             Self::BlindingKeyRequired => {
                 formatter.write_str("wide immediate requires a non-zero blinding key")
             }
+            Self::InexactRemainder { dividend, divisor } => {
+                formatter.write_str("frem is not exactly representable for ")?;
+                describe_operand(formatter, "dividend", *dividend)?;
+                formatter.write_str(", ")?;
+                describe_operand(formatter, "divisor", *divisor)
+            }
             Self::RegisterAllocation => formatter.write_str("register allocation failed"),
             Self::FrameTooLarge => formatter.write_str("spill frame does not fit an add immediate"),
             Self::Encode => formatter.write_str("instruction immediate is not encodable"),
@@ -135,3 +154,14 @@ impl fmt::Display for CodegenError {
 }
 
 impl std::error::Error for CodegenError {}
+
+fn describe_operand(
+    formatter: &mut fmt::Formatter<'_>,
+    name: &str,
+    bits: Option<u64>,
+) -> fmt::Result {
+    match bits {
+        Some(bits) => write!(formatter, "{name} 0x{bits:016x}"),
+        None => write!(formatter, "{name} is not constant"),
+    }
+}

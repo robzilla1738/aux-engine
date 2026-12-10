@@ -598,6 +598,10 @@ fn free_scratch(reserved: &[u8]) -> Result<u8, CodegenError> {
 /// An infinite divisor selects a finite dividend. A zero result keeps the
 /// dividend's sign. `x14` and `x15` are free after the operands are in `d30`
 /// and `d31`, including when a spill reload used them.
+///
+/// This expansion is not exact for every operand pair, so `compile` proves the
+/// pair first and reports [`CodegenError::InexactRemainder`] instead. The model
+/// of this sequence is `ir::remainder_sequence`; keep the two in lockstep.
 fn emit_remainder(code: &mut Vec<PInst>, dividend: u8, divisor: u8, dest: u8) {
     emit_raw_remainder(code, dividend, divisor);
     select_finite_over_infinite_divisor(code);

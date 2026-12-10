@@ -163,8 +163,8 @@ mod gc;
 mod memory64;
 mod module;
 mod op;
-mod threads;
 pub mod simd;
+mod threads;
 mod types;
 mod validate;
 

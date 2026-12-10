@@ -5,6 +5,26 @@
 //! It mirrors the selector-query adapter the runtime already uses and adds the two pieces
 //! the cascade needs from a render tree: the inline `style` attribute and attribute
 //! namespaces.
+//!
+//! # Why the reads are snapshotted
+//!
+//! [`ae_style::StyleResolver::resolve`] has no entry point that accepts an
+//! already-resolved parent style, so every call recurses to the document element. In a
+//! tree-order build the ancestors of element *n* were just resolved for element *n - 1*,
+//! yet the resolver projects them again: the ancestor Bloom filter alone re-reads
+//! `tag_name`, `id`, and `class_attr` for every ancestor of every call, and rule matching
+//! re-reads whatever the selectors name. Each of those reads is a `ae-dom` lookup that
+//! lowercases the queried attribute name, scans the element's attribute span, and — when
+//! the name is absent — clones every attribute of the element for the local-name fallback.
+//!
+//! A build borrows the document immutably, so one snapshot per [`NodeSlot`] answers every
+//! later read for that element with the same value. [`FactCache`] holds those snapshots,
+//! taken on first use, so an element projected `s` times (once per resolve body in its
+//! subtree) is read from the DOM once and answers `s` times. It changes no observable
+//! projection behaviour, only when the DOM is read.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use ae_base::NodeSlot;
 use ae_dom::Document;
@@ -15,15 +35,23 @@ use crate::walk::is_element;
 /// `Node.DOCUMENT_NODE` (WHATWG DOM §4.4).
 const NODE_TYPE_DOCUMENT: u16 = 9;
 
-/// One element handle borrowing the document it belongs to.
+/// HTML namespace URI (WHATWG HTML §2.1.3).
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
+/// One element handle borrowing the document and the build's fact cache.
 ///
-/// `Clone` is cheap, equality is `(document, slot)` identity, and every accessor reads the
-/// live tree on demand. Construct one only for a slot [`is_element`] accepted: the trait's
-/// accessors cannot report a stale handle, so the invariant lives in the constructor.
-#[derive(Clone, Copy, Debug)]
+/// `Clone` is cheap (three reference-count bumps at most), equality is `(document, slot)`
+/// identity, and every accessor reads the facts held by the handle: the resolver calls
+/// each accessor several times per element, and going back through the cache's slot table
+/// for every one of them would cost more than the reference-count bump. Construct one only
+/// for a slot [`is_element`] accepted: the trait's accessors cannot report a stale handle,
+/// so the invariant lives in the constructor.
+#[derive(Clone, Debug)]
 pub(crate) struct DomElement<'a> {
     document: &'a Document,
+    cache: &'a FactCache,
     slot: NodeSlot,
+    facts: Rc<NodeFacts>,
 }
 
 impl PartialEq for DomElement<'_> {
@@ -33,11 +61,20 @@ impl PartialEq for DomElement<'_> {
 }
 
 impl<'a> DomElement<'a> {
-    /// Wraps an element slot of `document`.
+    /// Wraps an element slot of `document`, reading its facts through `cache`.
     ///
     /// The caller must pass a slot that [`is_element`] accepted for this document.
-    pub(crate) const fn new(document: &'a Document, slot: NodeSlot) -> Self {
-        Self { document, slot }
+    pub(crate) fn new(document: &'a Document, cache: &'a FactCache, slot: NodeSlot) -> Self {
+        Self {
+            document,
+            cache,
+            slot,
+            facts: cache.facts(document, slot),
+        }
+    }
+
+    fn element(&self, slot: Option<NodeSlot>) -> Option<Self> {
+        slot.map(|slot| Self::new(self.document, self.cache, slot))
     }
 
     /// Attribute text by qualified name, falling back to a local-name match.
@@ -47,47 +84,7 @@ impl<'a> DomElement<'a> {
     /// `xlink:href`; the namespace gate in the matcher then rejects it unless the selector
     /// asked for that namespace.
     fn attr(&self, name: &str) -> Option<String> {
-        if let Ok(Some(value)) = self.document.attribute(self.slot, name) {
-            return Some(value.to_owned());
-        }
-        self.document
-            .attribute_pairs_ns(self.slot)
-            .ok()?
-            .into_iter()
-            .find(|attribute| attribute.local_name == name)
-            .map(|attribute| attribute.value)
-    }
-
-    /// First element child, skipping text, comments, and doctypes.
-    fn child_element(&self) -> Option<Self> {
-        let mut child = self.document.first_child(self.slot).ok().flatten();
-        while let Some(node) = child {
-            if is_element(self.document, node) {
-                return Some(Self::new(self.document, node));
-            }
-            child = self.document.next_sibling(node).ok().flatten();
-        }
-        None
-    }
-
-    /// Adjacent element sibling in `forward` direction.
-    fn sibling_element(&self, forward: bool) -> Option<Self> {
-        let mut sibling = if forward {
-            self.document.next_sibling(self.slot).ok().flatten()
-        } else {
-            self.document.previous_sibling(self.slot).ok().flatten()
-        };
-        while let Some(node) = sibling {
-            if is_element(self.document, node) {
-                return Some(Self::new(self.document, node));
-            }
-            sibling = if forward {
-                self.document.next_sibling(node).ok().flatten()
-            } else {
-                self.document.previous_sibling(node).ok().flatten()
-            };
-        }
-        None
+        self.facts.attribute(name).map(str::to_owned)
     }
 }
 
@@ -95,31 +92,26 @@ impl Element for DomElement<'_> {
     fn tag_name(&self) -> String {
         // `ae-dom` stores HTML local names ASCII-lowercase and foreign names verbatim
         // (WHATWG DOM createElement), which is exactly Selectors 4's matching basis.
-        self.document
-            .element_local_name(self.slot)
-            .map_or_else(|_| String::new(), str::to_owned)
+        self.facts.tag.to_string()
     }
 
     fn namespace(&self) -> String {
-        self.document
-            .element_namespace_uri(self.slot)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .to_owned()
+        self.facts.namespace.to_string()
     }
 
     fn id(&self) -> Option<String> {
-        self.attr("id")
+        self.facts.id.as_deref().map(str::to_owned)
     }
 
     fn has_class(&self, class: &str) -> bool {
-        self.class_attr()
+        self.facts
+            .class
+            .as_deref()
             .is_some_and(|classes| classes.split_ascii_whitespace().any(|token| token == class))
     }
 
     fn class_attr(&self) -> Option<String> {
-        self.attr("class")
+        self.facts.class.as_deref().map(str::to_owned)
     }
 
     fn attribute(&self, name: &str) -> Option<String> {
@@ -129,31 +121,23 @@ impl Element for DomElement<'_> {
     fn attribute_namespace(&self, name: &str) -> String {
         // The trait reports one namespace per name, so an attribute that exists in no
         // namespace wins over a same-local-name namespaced twin.
-        self.document
-            .attribute_pairs_ns(self.slot)
-            .ok()
-            .into_iter()
-            .flatten()
-            .find(|attribute| attribute.name == name || attribute.local_name == name)
-            .and_then(|attribute| attribute.namespace)
-            .unwrap_or_default()
+        self.facts.attribute_namespace(name).to_owned()
     }
 
     fn parent_element(&self) -> Option<Self> {
-        let parent = self.document.parent(self.slot).ok().flatten()?;
-        is_element(self.document, parent).then(|| Self::new(self.document, parent))
+        self.element(self.facts.parent)
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
-        self.sibling_element(false)
+        self.element(sibling_element(self.document, self.slot, false))
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
-        self.sibling_element(true)
+        self.element(sibling_element(self.document, self.slot, true))
     }
 
     fn first_child_element(&self) -> Option<Self> {
-        self.child_element()
+        self.element(first_element_child(self.document, self.slot))
     }
 
     fn is_empty_element(&self) -> bool {
@@ -166,55 +150,287 @@ impl Element for DomElement<'_> {
     }
 
     fn is_root(&self) -> bool {
-        self.document
-            .parent(self.slot)
-            .ok()
-            .flatten()
-            .is_some_and(|parent| {
-                self.document
-                    .node_type(parent)
-                    .is_ok_and(|node_type| node_type == NODE_TYPE_DOCUMENT)
-            })
+        self.facts.parent.is_some_and(|parent| {
+            self.document
+                .node_type(parent)
+                .is_ok_and(|kind| kind == NODE_TYPE_DOCUMENT)
+        })
     }
 
     fn state(&self) -> ElementState {
         // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
         // `href` attribute. Form-control and history states stay false: the DOM does not
         // expose them yet, and pretending otherwise would style controls wrongly.
-        let link = matches!(
-            self.document.element_local_name(self.slot).ok(),
-            Some("a" | "area" | "link")
-        ) && self.attr("href").is_some();
         ElementState {
-            link,
+            link: self.facts.link,
             ..ElementState::default()
         }
     }
 
     fn lang(&self) -> Option<String> {
         // WHATWG HTML §4.6.7 uses `lang`; XML uses `xml:lang`. The matcher walks ancestors.
-        self.attr("lang").or_else(|| self.attr("xml:lang"))
+        self.facts.lang.as_deref().map(str::to_owned)
     }
 
     fn directionality(&self) -> String {
         // WHATWG HTML §3.2.6.4: `dir` is inherited. `dir=auto` is resolved from the
         // element's first strong character, which needs the bidi milestone; until then it
         // falls through to the inherited direction rather than guessing from byte order.
-        let mut current = Some(*self);
-        while let Some(element) = current {
-            match element.attr("dir") {
-                Some(dir) if dir.eq_ignore_ascii_case("rtl") => return "rtl".to_owned(),
-                Some(dir) if dir.eq_ignore_ascii_case("ltr") => return "ltr".to_owned(),
-                _ => current = element.parent_element(),
-            }
-        }
-        "ltr".to_owned()
+        self.cache.direction(self.document, self.slot).to_string()
     }
 
     fn style_attribute(&self) -> Option<String> {
         // CSS Cascade 5 §6.1 criterion 3: inline declarations are element-attached cascade
         // participants. The resolver must see them on ancestors too, because their custom
         // properties inherit.
-        self.attr("style")
+        self.facts.style.as_deref().map(str::to_owned)
     }
+}
+
+/// Per-build memo of the [`NodeFacts`] projection of each element.
+///
+/// Slots are dense (`ae-base` `NodeSlot` indexes pinned Struct-of-Arrays tables), so the
+/// cache is a vector read, not a hash lookup. The document cannot change while the build
+/// holds `&Document`, which is what makes one snapshot per slot sound.
+#[derive(Debug, Default)]
+pub(crate) struct FactCache {
+    slots: RefCell<Vec<Option<Rc<NodeFacts>>>>,
+    directions: RefCell<Vec<Option<Rc<str>>>>,
+}
+
+impl FactCache {
+    /// Creates an empty cache for one build.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Facts for `slot`, loading them on first use.
+    ///
+    /// Loading reads only the document: it never recurses into the cache, so a slot is
+    /// loaded at most once and the second check below cannot observe a different snapshot.
+    fn facts(&self, document: &Document, slot: NodeSlot) -> Rc<NodeFacts> {
+        let index = slot.index();
+        if let Some(Some(facts)) = self.slots.borrow().get(index) {
+            return Rc::clone(facts);
+        }
+        let loaded = Rc::new(NodeFacts::load(document, slot));
+        let mut slots = self.slots.borrow_mut();
+        if index >= slots.len() {
+            slots.resize_with(index + 1, || None);
+        }
+        if let Some(existing) = &slots[index] {
+            return Rc::clone(existing);
+        }
+        slots[index] = Some(Rc::clone(&loaded));
+        loaded
+    }
+
+    /// Inherited directionality of `slot`, memoised for the walk that computed it.
+    ///
+    /// WHATWG HTML §3.2.6.4: the nearest `dir` that is `ltr` or `rtl` on the element or an
+    /// ancestor decides; otherwise the direction is `ltr`. Filling every slot on the walked
+    /// chain keeps later queries at one vector read.
+    fn direction(&self, document: &Document, slot: NodeSlot) -> Rc<str> {
+        let mut chain: Vec<NodeSlot> = Vec::new();
+        let mut resolved: Option<Rc<str>> = None;
+        let mut current = Some(slot);
+        while let Some(node) = current {
+            if let Some(Some(direction)) = self.directions.borrow().get(node.index()) {
+                resolved = Some(Rc::clone(direction));
+                break;
+            }
+            chain.push(node);
+            let facts = self.facts(document, node);
+            match facts.dir.as_deref() {
+                Some(dir) if dir.eq_ignore_ascii_case("rtl") => {
+                    resolved = Some(Rc::from("rtl"));
+                    break;
+                }
+                Some(dir) if dir.eq_ignore_ascii_case("ltr") => {
+                    resolved = Some(Rc::from("ltr"));
+                    break;
+                }
+                _ => current = facts.parent,
+            }
+        }
+        let resolved = resolved.unwrap_or_else(|| Rc::from("ltr"));
+        let mut directions = self.directions.borrow_mut();
+        for node in chain {
+            let index = node.index();
+            if index >= directions.len() {
+                directions.resize_with(index + 1, || None);
+            }
+            directions[index] = Some(Rc::clone(&resolved));
+        }
+        resolved
+    }
+}
+
+/// One attribute as the DOM exposes it: qualified name, local name, namespace, value.
+#[derive(Debug)]
+struct AttributeFact {
+    name: Box<str>,
+    local: Box<str>,
+    namespace: Option<Box<str>>,
+    value: Box<str>,
+}
+
+/// Everything the style engine can learn about one element, read once per build.
+///
+/// The snapshot is taken when the resolver first asks for the element and reused for every
+/// body that projects it afterwards — at depth `d` an ancestor is projected once per body
+/// below it, which is what makes one snapshot cheaper than repeated `ae-dom` reads.
+#[derive(Debug)]
+struct NodeFacts {
+    tag: Box<str>,
+    namespace: Box<str>,
+    is_html: bool,
+    id: Option<Box<str>>,
+    class: Option<Box<str>>,
+    style: Option<Box<str>>,
+    lang: Option<Box<str>>,
+    dir: Option<Box<str>>,
+    link: bool,
+    /// The only structural relation every resolve body reads; siblings and children are
+    /// read from the document on demand because only combinators and `:empty`/`:root`
+    /// ask for them.
+    parent: Option<NodeSlot>,
+    attributes: Box<[AttributeFact]>,
+}
+
+impl NodeFacts {
+    fn load(document: &Document, slot: NodeSlot) -> Self {
+        let tag = document
+            .element_local_name(slot)
+            .map_or_else(|_| Box::from(""), Box::from);
+        let namespace = document
+            .element_namespace_uri(slot)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let is_html = namespace == HTML_NAMESPACE;
+        let parent = document.parent(slot).ok().flatten();
+        let mut facts = Self {
+            tag,
+            namespace: Box::from(namespace),
+            is_html,
+            // Filled from the attribute snapshot below.
+            id: None,
+            class: None,
+            style: None,
+            lang: None,
+            dir: None,
+            link: false,
+            parent,
+            attributes: attribute_snapshot(document, slot),
+        };
+        facts.id = facts.attribute("id").map(Box::from);
+        facts.class = facts.attribute("class").map(Box::from);
+        facts.style = facts.attribute("style").map(Box::from);
+        facts.lang = facts
+            .attribute("lang")
+            .or_else(|| facts.attribute("xml:lang"))
+            .map(Box::from);
+        facts.dir = facts.attribute("dir").map(Box::from);
+        facts.link = matches!(&*facts.tag, "a" | "area" | "link")
+            && facts
+                .attributes
+                .iter()
+                .any(|attribute| &*attribute.local == "href");
+        facts
+    }
+
+    /// Attribute text by qualified name, then local name.
+    ///
+    /// Spec: WHATWG DOM §4.9 `getAttribute` matches the qualified name, lowercasing the
+    /// query for HTML elements in HTML documents. CSS attribute selectors name the local
+    /// part (CSS Namespaces 3 §2.2), so a miss falls back to the first local-name match —
+    /// which is how `[href]` sees `xlink:href`. A query that `ae-dom` would reject as an
+    /// invalid name can never equal a stored name (stored names were validated on write),
+    /// so skipping the validation step here observes the same answers.
+    fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|attribute| self.qualified_name_matches(&attribute.name, name))
+            .or_else(|| {
+                self.attributes
+                    .iter()
+                    .find(|attribute| &*attribute.local == name)
+            })
+            .map(|attribute| &*attribute.value)
+    }
+
+    fn qualified_name_matches(&self, stored: &str, query: &str) -> bool {
+        if self.is_html {
+            stored.len() == query.len()
+                && stored
+                    .bytes()
+                    .zip(query.bytes())
+                    .all(|(stored, query)| stored == query.to_ascii_lowercase())
+        } else {
+            stored == query
+        }
+    }
+
+    /// Namespace URI of the first attribute named `name`, qualified name first.
+    ///
+    /// The name comparison is the literal one the trait documents for `attribute_namespace`
+    /// (qualified name, then local name); unlike `getAttribute` it is not lowercased, which
+    /// is how the pre-snapshot projection answered it.
+    fn attribute_namespace(&self, name: &str) -> &str {
+        self.attributes
+            .iter()
+            .find(|attribute| &*attribute.name == name || &*attribute.local == name)
+            .and_then(|attribute| attribute.namespace.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+fn attribute_snapshot(document: &Document, slot: NodeSlot) -> Box<[AttributeFact]> {
+    document
+        .attribute_pairs_ns(slot)
+        .map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|attribute| AttributeFact {
+                    name: attribute.name.into_boxed_str(),
+                    local: attribute.local_name.into_boxed_str(),
+                    namespace: attribute.namespace.map(String::into_boxed_str),
+                    value: attribute.value.into_boxed_str(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// First element child of `slot`, skipping text, comments, and doctypes.
+fn first_element_child(document: &Document, slot: NodeSlot) -> Option<NodeSlot> {
+    let mut child = document.first_child(slot).ok().flatten();
+    while let Some(node) = child {
+        if is_element(document, node) {
+            return Some(node);
+        }
+        child = document.next_sibling(node).ok().flatten();
+    }
+    None
+}
+
+/// Adjacent element sibling of `slot` in `forward` direction.
+fn sibling_element(document: &Document, slot: NodeSlot, forward: bool) -> Option<NodeSlot> {
+    let mut sibling = if forward {
+        document.next_sibling(slot).ok().flatten()
+    } else {
+        document.previous_sibling(slot).ok().flatten()
+    };
+    while let Some(node) = sibling {
+        if is_element(document, node) {
+            return Some(node);
+        }
+        sibling = if forward {
+            document.next_sibling(node).ok().flatten()
+        } else {
+            document.previous_sibling(node).ok().flatten()
+        };
+    }
+    None
 }

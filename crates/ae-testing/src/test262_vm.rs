@@ -2279,7 +2279,8 @@ assert.sameValue(eval('1 + 2'), 3);
         assert_eq!(summary.deoptimized, 1);
         assert_eq!(summary.unavailable, 0);
         assert_eq!(summary.passed, 1);
-        assert_eq!(summary.harness_errors, 1);
+        // A deopt is a reported baseline state, not an infrastructure failure.
+        assert_eq!(summary.harness_errors, 0);
 
         let deopt_row = matrix
             .cases

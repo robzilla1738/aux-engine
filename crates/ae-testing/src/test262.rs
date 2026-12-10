@@ -607,7 +607,10 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
             if cell.expectation_passed {
                 summary.passed += 1;
             }
-            if cell.outcome.is_err() {
+            // Deoptimized/Unavailable are reported baseline states, not
+            // infrastructure failures: only an unreported cell with an error
+            // outcome is a harness error.
+            if cell.outcome.is_err() && cell.baseline == Test262BaselineState::Unreported {
                 summary.harness_errors += 1;
             }
             match cell.baseline {

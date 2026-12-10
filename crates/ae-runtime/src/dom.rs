@@ -56,6 +56,7 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 mod selectors;
+pub mod stylesheets;
 
 /// Bit position of the document index in a packed handle.
 const DOCUMENT_SHIFT: u32 = 48;

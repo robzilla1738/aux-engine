@@ -297,6 +297,7 @@ dependencies = [
  "ae-dom",
  "ae-gc",
  "ae-js-vm",
+ "ae-render-tree",
  "ae-storage",
  "ae-style",
  "ae-url",

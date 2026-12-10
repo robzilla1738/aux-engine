@@ -1,0 +1,589 @@
+//! Display-list builder over real `ae-layout` fragment trees.
+//!
+//! These are engine tests, not WPT or Chromium reftest runs. They pin the
+//! pre-order fragment identity contract, background geometry against real
+//! fragment rects, paint order, and the diagnostics that distinguish skipped
+//! paint inputs from transparent ones.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ae_base::NodeSlot;
+use ae_css::color::Rgba;
+use ae_css::parse_component_values_str;
+use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentKind, FragmentTree, Node, layout};
+use ae_paint::{
+    BuildDiagnostics, DisplayItem, DisplayItemKind, DisplayListBuilder, StyleMap,
+    build_display_list, fragment_slot,
+};
+use ae_raster::{Color, LinearColor, Rect};
+use ae_style::computed::{ComputedStyle, PropertyValue, compute_value};
+use ae_text::{FontSet, builtin_face};
+
+type TestResult = Result<(), String>;
+
+fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
+    let mut properties = HashMap::new();
+    for (name, value) in pairs {
+        properties.insert(
+            (*name).to_owned(),
+            compute_value(name, &parse_component_values_str(value)),
+        );
+    }
+    ComputedStyle {
+        properties,
+        custom_properties: HashMap::new(),
+        had_invalid_var: false,
+    }
+}
+
+fn fonts() -> Result<FontSet, String> {
+    Ok(FontSet::new(vec![
+        builtin_face().map_err(|err| err.to_string())?,
+    ]))
+}
+
+fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode<'a> {
+    ElementNode {
+        name: "",
+        style,
+        children,
+    }
+}
+
+fn layout_document<'a>(
+    root_style: &'a ComputedStyle,
+    children: Vec<Node<'a>>,
+) -> Result<FragmentTree, String> {
+    let root = ElementNode {
+        name: "html",
+        style: root_style,
+        children,
+    };
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    Ok(laid.fragment_tree)
+}
+
+fn preorder<'a>(fragment: &'a Fragment, out: &mut Vec<&'a Fragment>) {
+    out.push(fragment);
+    for child in &fragment.children {
+        preorder(child, out);
+    }
+}
+
+fn fragments(tree: &FragmentTree) -> Vec<&Fragment> {
+    let mut out = Vec::new();
+    preorder(&tree.root, &mut out);
+    out
+}
+
+fn style_map(
+    fragments: &[&Fragment],
+    style_at: impl Fn(usize, &Fragment) -> Option<ComputedStyle>,
+) -> Result<StyleMap, String> {
+    let mut map = StyleMap::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        if let Some(style) = style_at(index, fragment) {
+            let index = u32::try_from(index).map_err(|err| err.to_string())?;
+            map.insert(fragment_slot(index), Arc::new(style));
+        }
+    }
+    Ok(map)
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn expected_rect(fragment: &Fragment) -> Result<Rect, String> {
+    Rect::from_xywh(
+        fragment.rect.x as f32,
+        fragment.rect.y as f32,
+        fragment.rect.width as f32,
+        fragment.rect.height as f32,
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn linear(color: Rgba) -> Result<LinearColor, String> {
+    Color::srgb(color.r, color.g, color.b, color.a)
+        .map(Color::to_linear_srgb)
+        .map_err(|err| err.to_string())
+}
+
+fn solid(item: &DisplayItem) -> Result<(&Rect, &LinearColor), String> {
+    match &item.kind {
+        DisplayItemKind::SolidRect { rect, color } => Ok((rect, color)),
+        other => Err(format!("expected a solid rect, got {other:?}")),
+    }
+}
+
+fn kinds(tree: &FragmentTree) -> Vec<FragmentKind> {
+    fragments(tree)
+        .iter()
+        .map(|fragment| fragment.kind.clone())
+        .collect()
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn root_background_paints_the_layout_border_box() -> TestResult {
+    let root_style = styles(&[("padding", "1px"), ("background-color", "rgb(16, 32, 48)")]);
+    let child_style = styles(&[("display", "block"), ("height", "20px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 0).then(|| styles(&[("background-color", "rgb(16, 32, 48)")]))
+    })?;
+
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].node, fragment_slot(0));
+    let (rect, color) = solid(&list.items[0])?;
+    assert_eq!(*rect, expected_rect(&tree.root)?);
+    assert_eq!(*color, linear(Rgba::from_u8(16, 32, 48, 255))?);
+    // The root border box is the padded 200px-wide document.
+    assert_eq!(rect.x0, 0.0);
+    assert_eq!(rect.y0, 0.0);
+    assert_eq!(rect.x1, 200.0);
+    assert_eq!(rect.y1, tree.root.rect.height as f32);
+    Ok(())
+}
+
+#[test]
+fn preorder_paints_parent_before_children() -> TestResult {
+    let root_style = styles(&[("background-color", "rgb(255, 0, 0)"), ("padding", "0px")]);
+    let a_style = styles(&[("display", "block"), ("height", "20px")]);
+    let b_style = styles(&[("display", "block"), ("height", "30px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![
+            Node::Element(element(&a_style, Vec::new())),
+            Node::Element(element(&b_style, Vec::new())),
+        ],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, fragment| match index {
+        0 => Some(styles(&[("background-color", "rgb(255, 0, 0)")])),
+        1 => Some(styles(&[("background-color", "rgb(0, 255, 0)")])),
+        _ if fragment.kind == FragmentKind::Block => {
+            Some(styles(&[("background-color", "rgb(0, 0, 255)")]))
+        }
+        _ => None,
+    })?;
+
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 3);
+    assert_eq!(
+        list.items.iter().map(|item| item.node).collect::<Vec<_>>(),
+        vec![fragment_slot(0), fragment_slot(1), fragment_slot(2)]
+    );
+    let first = solid(&list.items[0])?;
+    let second = solid(&list.items[1])?;
+    let third = solid(&list.items[2])?;
+    assert_eq!(*first.0, expected_rect(&tree.root)?);
+    assert_eq!(*second.0, expected_rect(all[1])?);
+    assert_eq!(*third.0, expected_rect(all[2])?);
+    // The second child is placed directly below the first by normal flow.
+    assert_eq!(third.0.y0, second.0.y1);
+    assert_eq!(*first.1, linear(Rgba::from_u8(255, 0, 0, 255))?);
+    assert_eq!(*second.1, linear(Rgba::from_u8(0, 255, 0, 255))?);
+    assert_eq!(*third.1, linear(Rgba::from_u8(0, 0, 255, 255))?);
+    Ok(())
+}
+
+#[test]
+fn transparent_and_missing_styles_emit_nothing() -> TestResult {
+    let root_style = styles(&[("background-color", "transparent"), ("padding", "0px")]);
+    let child_style = styles(&[("display", "block"), ("height", "10px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 0).then(|| styles(&[("background-color", "transparent")]))
+    })?;
+
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 0);
+    assert_eq!(all.len(), 2, "root plus one child block");
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    assert_eq!(builder.build().items.len(), 0);
+    assert_eq!(builder.diagnostics().styled_fragments, 1);
+    assert_eq!(builder.diagnostics().unstyled_fragments, 1);
+    assert_eq!(builder.diagnostics().background_items, 0);
+    Ok(())
+}
+
+#[test]
+fn semi_transparent_background_keeps_straight_alpha() -> TestResult {
+    let root_style = styles(&[
+        ("height", "10px"),
+        ("background-color", "rgba(255, 0, 0, 0.5)"),
+    ]);
+    let tree = layout_document(&root_style, Vec::new())?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 0).then(|| styles(&[("background-color", "rgba(255, 0, 0, 0.5)")]))
+    })?;
+
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 1);
+    let (_, color) = solid(&list.items[0])?;
+    assert_eq!(
+        *color,
+        LinearColor {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.5,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn currentcolor_background_resolves_against_computed_color() -> TestResult {
+    let root_style = styles(&[
+        ("height", "10px"),
+        ("color", "rgb(0, 128, 0)"),
+        ("background-color", "currentcolor"),
+    ]);
+    let tree = layout_document(&root_style, Vec::new())?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 0).then(|| {
+            styles(&[
+                ("color", "rgb(0, 128, 0)"),
+                ("background-color", "currentcolor"),
+            ])
+        })
+    })?;
+
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 1);
+    let (_, color) = solid(&list.items[0])?;
+    assert_eq!(*color, linear(Rgba::from_u8(0, 128, 0, 255))?);
+    Ok(())
+}
+
+#[test]
+fn unresolved_background_value_is_counted_not_approximated() -> TestResult {
+    let root_style = styles(&[("background-color", "linear-gradient(red, blue)")]);
+    let tree = layout_document(&root_style, Vec::new())?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 0).then(|| styles(&[("background-color", "linear-gradient(red, blue)")]))
+    })?;
+
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(list.items.len(), 0);
+    assert_eq!(
+        *builder.diagnostics(),
+        BuildDiagnostics {
+            fragments: all.len(),
+            styled_fragments: 1,
+            unstyled_fragments: all.len() - 1,
+            background_items: 0,
+            unresolved_backgrounds: 1,
+            invalid_rects: 0,
+            empty_backgrounds: 0,
+        }
+    );
+    assert!(matches!(
+        root_style.get("background-color"),
+        Some(PropertyValue::Tokens(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn non_border_box_background_clip_is_reported_not_overpainted() -> TestResult {
+    let root_style = styles(&[
+        ("height", "10px"),
+        ("background-color", "rgb(1, 2, 3)"),
+        ("background-clip", "content-box"),
+    ]);
+    let tree = layout_document(&root_style, Vec::new())?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 0).then(|| {
+            styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("background-clip", "content-box"),
+            ])
+        })
+    })?;
+
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(list.items.len(), 0);
+    assert_eq!(builder.diagnostics().unresolved_backgrounds, 1);
+    assert_eq!(builder.diagnostics().background_items, 0);
+    Ok(())
+}
+
+#[test]
+fn zero_area_background_is_counted_not_emitted() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let zero_style = styles(&[("display", "block"), ("height", "0px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&zero_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| {
+        (index == 1).then(|| styles(&[("background-color", "rgb(10, 20, 30)")]))
+    })?;
+
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(list.items.len(), 0);
+    assert_eq!(builder.diagnostics().empty_backgrounds, 1);
+    assert_eq!(builder.diagnostics().background_items, 0);
+    assert_eq!(builder.diagnostics().styled_fragments, 1);
+    assert_eq!(builder.diagnostics().unstyled_fragments, 1);
+    Ok(())
+}
+
+#[test]
+fn line_and_text_fragments_consume_indices_and_never_paint() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let text_style = styles(&[("color", "black")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&text_style, vec![Node::Text("hi")]))],
+    )?;
+    let all = fragments(&tree);
+    let present = kinds(&tree);
+    assert!(present.contains(&FragmentKind::Line));
+    assert!(present.contains(&FragmentKind::Text));
+
+    // Give every fragment — including line and text — a background. Only the
+    // root block may paint.
+    let map = style_map(&all, |_, _| {
+        Some(styles(&[("background-color", "rgb(1, 2, 3)")]))
+    })?;
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].node, fragment_slot(0));
+    assert_eq!(*solid(&list.items[0])?.0, expected_rect(&tree.root)?);
+    assert_eq!(builder.diagnostics().styled_fragments, all.len());
+    assert_eq!(builder.diagnostics().background_items, 1);
+    assert_eq!(
+        builder.diagnostics().unstyled_fragments,
+        0,
+        "every fragment had a style entry"
+    );
+    Ok(())
+}
+
+#[test]
+fn table_row_and_cell_backgrounds_follow_preorder_and_fragment_rects() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let table_style = styles(&[("display", "table")]);
+    let row_style = styles(&[("display", "table-row")]);
+    let cell_style = styles(&[("display", "table-cell")]);
+    let text_style = styles(&[("color", "black")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(
+            &table_style,
+            vec![Node::Element(element(
+                &row_style,
+                vec![Node::Element(element(
+                    &cell_style,
+                    vec![Node::Element(element(&text_style, vec![Node::Text("x")]))],
+                ))],
+            ))],
+        ))],
+    )?;
+    let all = fragments(&tree);
+    let present = kinds(&tree);
+    assert!(present.contains(&FragmentKind::Table));
+    assert!(present.contains(&FragmentKind::TableRow));
+    assert!(present.contains(&FragmentKind::TableCell));
+
+    let map = style_map(&all, |_, _| {
+        Some(styles(&[("background-color", "rgb(4, 5, 6)")]))
+    })?;
+    let list = build_display_list(&tree, &map);
+
+    // Root block, table wrapper, row, and cell paint; the inner line and text do
+    // not add items even though they carry style entries in this test.
+    let painted: Vec<(usize, &Fragment)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, fragment)| {
+            matches!(
+                fragment.kind,
+                FragmentKind::Block
+                    | FragmentKind::Table
+                    | FragmentKind::TableRow
+                    | FragmentKind::TableCell
+            )
+        })
+        .map(|(index, fragment)| (index, *fragment))
+        .collect();
+    assert_eq!(list.items.len(), painted.len());
+    for (item, (index, fragment)) in list.items.iter().zip(&painted) {
+        let index = u32::try_from(*index).map_err(|err| err.to_string())?;
+        assert_eq!(item.node, fragment_slot(index));
+        assert_eq!(*solid(item)?.0, expected_rect(fragment)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn float_and_inline_block_paint_in_tree_preorder() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let float_style = styles(&[("float", "left"), ("width", "50px"), ("height", "20px")]);
+    let inline_block_style = styles(&[
+        ("display", "inline-block"),
+        ("width", "30px"),
+        ("height", "10px"),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&inline_block_style, Vec::new())),
+        ],
+    )?;
+    let all = fragments(&tree);
+    let present = kinds(&tree);
+    assert!(
+        present
+            .iter()
+            .any(|kind| matches!(kind, FragmentKind::Float { .. }))
+    );
+    assert!(present.contains(&FragmentKind::InlineBlock));
+
+    let map = style_map(&all, |_, _| {
+        Some(styles(&[("background-color", "rgb(9, 9, 9)")]))
+    })?;
+    let list = build_display_list(&tree, &map);
+
+    // Fragment order here is root block, line box, inline-block, float.
+    let expected: Vec<(usize, &Fragment)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, fragment)| {
+            matches!(
+                fragment.kind,
+                FragmentKind::Block | FragmentKind::InlineBlock | FragmentKind::Float { .. }
+            )
+        })
+        .map(|(index, fragment)| (index, *fragment))
+        .collect();
+    assert_eq!(list.items.len(), expected.len());
+    for (item, (index, fragment)) in list.items.iter().zip(&expected) {
+        let index = u32::try_from(*index).map_err(|err| err.to_string())?;
+        assert_eq!(item.node, fragment_slot(index));
+        assert_eq!(*solid(item)?.0, expected_rect(fragment)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn visibility_hidden_box_paints_no_background_but_visible_child_does() -> TestResult {
+    let root_style = styles(&[
+        ("visibility", "hidden"),
+        ("background-color", "rgb(255, 0, 0)"),
+    ]);
+    let child_style = styles(&[
+        ("display", "block"),
+        ("height", "10px"),
+        ("visibility", "visible"),
+        ("background-color", "rgb(0, 255, 0)"),
+    ]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |index, _| match index {
+        0 => Some(styles(&[
+            ("visibility", "hidden"),
+            ("background-color", "rgb(255, 0, 0)"),
+        ])),
+        _ => Some(styles(&[
+            ("visibility", "visible"),
+            ("background-color", "rgb(0, 255, 0)"),
+        ])),
+    })?;
+
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].node, fragment_slot(1));
+    assert_eq!(
+        *solid(&list.items[0])?.1,
+        linear(Rgba::from_u8(0, 255, 0, 255))?
+    );
+    Ok(())
+}
+
+#[test]
+fn rebuild_resets_diagnostics_and_repeats_the_same_list() -> TestResult {
+    let root_style = styles(&[("padding", "0px"), ("background-color", "rgb(1, 2, 3)")]);
+    let child_style = styles(&[("display", "block"), ("height", "12px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+    let all = fragments(&tree);
+    let map = style_map(&all, |_, _| {
+        Some(styles(&[("background-color", "rgb(1, 2, 3)")]))
+    })?;
+
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let first = builder.build();
+    let first_diagnostics = *builder.diagnostics();
+    let second = builder.build();
+
+    assert_eq!(first, second);
+    assert_eq!(*builder.diagnostics(), first_diagnostics);
+    assert_eq!(first_diagnostics.fragments, all.len());
+    assert_eq!(first_diagnostics.background_items, 2);
+    Ok(())
+}
+
+#[test]
+fn node_slot_identity_is_generation_zero_preorder_index() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let child_style = styles(&[("display", "block"), ("height", "8px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    )?;
+
+    assert_eq!(fragment_slot(0), NodeSlot::new(0, 0));
+    assert_eq!(fragment_slot(7), NodeSlot::new(7, 0));
+    assert_ne!(fragment_slot(7), NodeSlot::new(7, 1));
+
+    // Key only the second fragment: the first painted item must carry index 1.
+    let mut map = StyleMap::new();
+    map.insert(
+        fragment_slot(1),
+        Arc::new(styles(&[("background-color", "rgb(7, 0, 0)")])),
+    );
+    let list = build_display_list(&tree, &map);
+
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].node, NodeSlot::new(1, 0));
+    Ok(())
+}

@@ -240,9 +240,11 @@ name = "ae-paint"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-css",
  "ae-layout",
  "ae-raster",
  "ae-style",
+ "ae-text",
 ]
 
 [[package]]

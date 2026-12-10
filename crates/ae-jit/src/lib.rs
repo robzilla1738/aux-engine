@@ -47,6 +47,12 @@
 //! range so an `i64` result can never wrap. [`compile`] keeps its documented
 //! raw-integer ABI for hosts that already hold safe values.
 //!
+//! `safepoint` is the GC half of a compiled frame: a stack map per safepoint
+//! and one persistent root per live tagged slot, so a moving collection sees
+//! every tagged value a compiled or OSR frame holds and rewrites it in place.
+//! The root set is the heap's own root table (one `Root<GcField<()>>` per live
+//! slot), not a second list for the collector to scan.
+//!
 //! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, and deopt of a frame
 //! that has no routine. Loop OSR and the guarded region share one interpreter
 //! entry gate (`jit_try_enter`), so both tiers are chosen by the same driver.
@@ -55,9 +61,13 @@ use std::fmt;
 
 mod loop_osr;
 mod region;
+mod safepoint;
 
 pub use loop_osr::NumericLoopCompiler;
 pub use region::UnsupportedReason;
+pub use safepoint::{
+    CompiledFrame, DeoptFrame, LiveRoot, Publication, SafepointError, SafepointTable, StackMap,
+};
 
 use ae_codegen::{
     CodegenError, CompileOptions, Function, Opcode, Value, number_remainder, random_blinding_key,

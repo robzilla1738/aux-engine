@@ -17,6 +17,7 @@
 //! Line-end white space and the terminating newline take the paragraph level
 //! (rule L1); the painted sequence applies rule L2.
 
+use ae_base::NodeSlot;
 use ae_css::LengthPercentage;
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
@@ -77,6 +78,9 @@ pub(crate) enum InlineBody<'a> {
         text: &'a str,
         style: &'a ComputedStyle,
         inherited: Inherited,
+        /// The element whose character data this run is, or `None` when the
+        /// element is itself anonymous. Its slot becomes the run's identity.
+        node: Option<NodeSlot>,
     },
     Float(&'a ElementNode<'a>),
     Atomic {
@@ -200,6 +204,8 @@ struct Run {
     is_float: bool,
     is_marker: bool,
     element: Option<usize>,
+    /// Element a text run belongs to; its slot identifies the text fragment.
+    node: Option<NodeSlot>,
     shaped: Option<ShapedRun>,
     atomic: Option<AtomicBox>,
     lead: f64,
@@ -222,6 +228,7 @@ impl Run {
             is_float,
             is_marker,
             element,
+            node: None,
             shaped: None,
             atomic: None,
             lead: 0.0,
@@ -412,6 +419,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 text,
                 style,
                 inherited,
+                node,
             } => {
                 let used = resolve(style, inherited)?;
                 let prepared = prepare_text(text, used.white_space, used.tab_size);
@@ -420,6 +428,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 }
                 let shaped = shape_text(&prepared, &used.font, ctx.fonts)?;
                 let mut run = Run::new(false, false, None);
+                run.node = *node;
                 run.lead = lead;
                 run.tail = tail;
                 run.edges.clone_from(&item.edges);
@@ -1087,6 +1096,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 self.pen - origin,
                 self.frame.height,
                 glyphs,
+                self.runs[run].node,
             ));
         }
     }
@@ -1324,11 +1334,12 @@ fn text_fragment(
     width: f64,
     height: f64,
     glyphs: Vec<PositionedGlyph>,
+    node: Option<NodeSlot>,
 ) -> Fragment {
     let mut fragment = Fragment::new(
         FragmentKind::Text,
         PhysicalRect::new(x, y, width, height),
-        None,
+        node,
     );
     fragment.glyphs = glyphs;
     fragment
@@ -1567,6 +1578,7 @@ fn layout_ruby(
                     text,
                     style: element.style,
                     inherited: child_inherited,
+                    node: element.node,
                 },
             )),
             Node::Element(nested) => {

@@ -35,8 +35,9 @@ pub struct ElementNode<'a> {
     pub style: &'a ComputedStyle,
     /// Originating DOM element, or `None` for an anonymous box.
     ///
-    /// Layout never reads the slot; it copies it onto the fragments the element
-    /// generates so a caller can map a fragment back to the style that governs it.
+    /// Layout never interprets the slot; it copies it onto the fragments the
+    /// element generates and onto the text runs shaped from its own character
+    /// data, so a caller can map a fragment back to the style that governs it.
     pub node: Option<NodeSlot>,
     /// Child nodes in source order.
     pub children: Vec<Node<'a>>,

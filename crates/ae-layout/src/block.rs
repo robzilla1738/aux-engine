@@ -1151,6 +1151,7 @@ fn layout_grouped(
                         text,
                         style: element.style,
                         inherited: ctx.inherited,
+                        node: element.node,
                     },
                 ));
             }
@@ -1392,6 +1393,7 @@ fn push_inline<'a>(
                         text,
                         style: element.style,
                         inherited: next,
+                        node: element.node,
                     },
                 );
                 item.edges.clone_from(&edges);
@@ -1592,7 +1594,11 @@ fn flush_run(
     let anon = ElementNode {
         name: "",
         style: &anon_style,
-        node: None,
+        // The wrapper has no box identity of its own, but the run's character
+        // data is `element`'s: carrying its slot here lets the inline formatter
+        // attribute those text fragments. `finish_box` keeps the wrapper's own
+        // fragment anonymous, so element boxes are unaffected.
+        node: element.node,
         children,
     };
     let mut laid = layout_child(&anon, env, exclusions, state, Role::Anonymous, None)?;
@@ -2190,10 +2196,17 @@ fn finish_box(
     let border_height = if through { 0.0 } else { border_height };
     place_absolutes(element, env, border_height, first, &mut state)?;
     let border_width = (metrics.solved.border_box - state.collapsed_inline).max(0.0);
+    // An anonymous block wraps inline content but generates no element box, so
+    // it never claims the slot it carries for its text runs' identity.
+    let node = if ctx.role == Role::Anonymous {
+        None
+    } else {
+        element.node
+    };
     let mut fragment = Fragment::new(
         kind,
         PhysicalRect::new(0.0, 0.0, border_width, border_height),
-        element.node,
+        node,
     );
     fragment.children = state.children;
     record_sticky(&mut fragment, style, ctx);
@@ -3197,6 +3210,7 @@ fn inline_items<'a>(
                     text,
                     style: element.style,
                     inherited: *inherited,
+                    node: element.node,
                 },
             )),
             Node::Element(nested) => push_inline(

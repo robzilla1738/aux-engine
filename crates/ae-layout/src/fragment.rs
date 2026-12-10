@@ -94,11 +94,14 @@ pub struct Fragment {
     pub children: Vec<Fragment>,
     /// Glyphs for [`FragmentKind::Text`]. Empty otherwise.
     pub glyphs: Vec<PositionedGlyph>,
-    /// Originating DOM element, or `None` for an anonymous box.
+    /// Originating DOM element, or `None` for a fragment with no governing
+    /// element.
     ///
-    /// Set on the box an element generates. Line, text, anonymous, and `MathML`
-    /// rule fragments are layout-generated and stay `None`. A split box keeps the
-    /// same slot in every fragment it produces.
+    /// Set on the box an element generates and on the text runs shaped from its
+    /// own character data (so a run names the inline element whose style shaped
+    /// it, not an ancestor). Line boxes, anonymous blocks, and `MathML` rules are
+    /// layout-generated and stay `None`. A split box keeps the same slot in every
+    /// fragment it produces.
     pub node: Option<NodeSlot>,
     /// Resolved sticky insets, when this box is `position: sticky`.
     pub(crate) sticky: Option<StickyInsets>,

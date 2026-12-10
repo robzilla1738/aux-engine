@@ -69,6 +69,35 @@ fn text_runs<'a>(element: &'a ElementNode<'a>, out: &mut Vec<&'a str>) {
     }
 }
 
+/// Slots named by a fragment tree's text fragments, in pre-order.
+fn text_owner_slots(fragments: &[&Fragment]) -> Vec<NodeSlot> {
+    fragments
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .filter_map(|fragment| fragment.node)
+        .collect()
+}
+
+/// Layout-generated boxes claim no element; every text run names an element.
+fn check_fragment_kinds(document: &Document, fragments: &[&Fragment]) {
+    for fragment in fragments {
+        match fragment.kind {
+            FragmentKind::AnonymousBlock | FragmentKind::Line => assert_eq!(
+                fragment.node, None,
+                "{:?} at {:?} is layout-generated",
+                fragment.kind, fragment.rect
+            ),
+            FragmentKind::Text => assert!(
+                fragment
+                    .node
+                    .is_some_and(|node| document.node_type(node).ok() == Some(1)),
+                "a text run names an owning element"
+            ),
+            _ => {}
+        }
+    }
+}
+
 /// Element names of a borrowed layout view, in pre-order.
 fn view_elements<'a>(element: &ElementNode<'a>, out: &mut Vec<&'a str>) {
     out.push(element.name);
@@ -424,25 +453,33 @@ fn fragment_identity_matches_arena_preorder() -> TestResult {
     fragments(&result.fragment_tree.root, &mut all);
     assert!(!all.is_empty(), "the document laid out");
 
-    // Layout-generated boxes must not claim an element.
-    for fragment in &all {
-        if matches!(
-            fragment.kind,
-            FragmentKind::AnonymousBlock | FragmentKind::Line | FragmentKind::Text
-        ) {
-            assert_eq!(
-                fragment.node, None,
-                "{:?} at {:?} is layout-generated",
-                fragment.kind, fragment.rect
-            );
-        }
+    // Layout-generated boxes must not claim an element; a text run names the element
+    // whose character data shaped it.
+    check_fragment_kinds(&document, &all);
+
+    // The document's text runs, in fragment pre-order, name their owning element.
+    let mut expected_owners = Vec::new();
+    for id in ["b", "d", "cell"] {
+        let slot = document
+            .get_element_by_id(id)?
+            .ok_or_else(|| missing(&format!("no #{id}")))?;
+        expected_owners.push(slot);
     }
+    assert_eq!(
+        text_owner_slots(&all),
+        expected_owners,
+        "text runs name their owner"
+    );
 
     // Element boxes, in fragment pre-order, name the arena's elements in the same order.
     // No float, multicol, or inline element is in this document, so each element produces
-    // exactly one box and the two pre-orders coincide.
+    // exactly one box and the two pre-orders coincide. Text runs are excluded: they repeat
+    // the slot of the element that owns them.
     let mut seen = Vec::new();
-    for fragment in &all {
+    for fragment in all
+        .iter()
+        .filter(|fragment| !matches!(fragment.kind, FragmentKind::Text))
+    {
         let Some(node) = fragment.node else {
             continue;
         };
@@ -485,5 +522,101 @@ fn fragment_identity_matches_arena_preorder() -> TestResult {
         element_slots.first().copied(),
         "the root box is the document element"
     );
+    Ok(())
+}
+
+/// A text run names the element that owns its character data, not an ancestor.
+///
+/// Layout emits one `Text` fragment per shaped run, so a paragraph with a nested
+/// inline produces three runs: the paragraph's own text, the `em`'s text, and the
+/// paragraph's text again. Each fragment carries the slot of the element whose
+/// computed style shaped it. Line boxes stay layout-generated and anonymous.
+#[test]
+fn text_runs_name_the_element_that_owns_them() -> TestResult {
+    let (document, arena) = arena("<html><body><p id=para>a <em id=em>b</em> c</p></body></html>")?;
+    assert_eq!(
+        arena.text_count(),
+        3,
+        "runs before, inside, and after the em"
+    );
+
+    let para = document
+        .get_element_by_id("para")?
+        .ok_or_else(|| missing("no para"))?;
+    let em = document
+        .get_element_by_id("em")?
+        .ok_or_else(|| missing("no em"))?;
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+
+    let text: Vec<&Fragment> = all
+        .iter()
+        .copied()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .collect();
+    assert_eq!(text.len(), 3, "one text fragment per run");
+    let nodes: Vec<Option<NodeSlot>> = text.iter().map(|fragment| fragment.node).collect();
+    assert_eq!(
+        nodes,
+        [Some(para), Some(em), Some(para)],
+        "paragraph, em, paragraph"
+    );
+    assert!(
+        text.windows(2).all(|pair| pair[0].rect.x < pair[1].rect.x),
+        "runs press left to right in source order"
+    );
+
+    for fragment in all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Line))
+    {
+        assert_eq!(
+            fragment.node, None,
+            "a line box has no owning element at {:?}",
+            fragment.rect
+        );
+    }
+    Ok(())
+}
+
+/// Text directly inside a block keeps the block's slot when layout has to wrap the
+/// block's inline run in an anonymous block; the wrapper itself stays anonymous.
+#[test]
+fn anonymous_block_text_keeps_the_block_slot() -> TestResult {
+    let (document, arena) =
+        arena("<html><body><div id=outer>lead<div id=inner>inner</div>tail</div></body></html>")?;
+    let outer = document
+        .get_element_by_id("outer")?
+        .ok_or_else(|| missing("no outer"))?;
+    let inner = document
+        .get_element_by_id("inner")?
+        .ok_or_else(|| missing("no inner"))?;
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+
+    let text_nodes: Vec<Option<NodeSlot>> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .map(|fragment| fragment.node)
+        .collect();
+    assert_eq!(
+        text_nodes,
+        [Some(outer), Some(inner), Some(outer)],
+        "the block owns the text around its nested block"
+    );
+
+    let wrappers: Vec<&Fragment> = all
+        .iter()
+        .copied()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::AnonymousBlock))
+        .collect();
+    assert_eq!(wrappers.len(), 2, "one wrapper per inline run");
+    for wrapper in wrappers {
+        assert_eq!(wrapper.node, None, "the wrapper has no element");
+    }
     Ok(())
 }

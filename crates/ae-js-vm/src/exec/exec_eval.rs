@@ -2235,21 +2235,12 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn read_reg(&self, reg: u32) -> Result<Val<'gc>, Fail<'gc>> {
         let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
-        frame
-            .regs
-            .get(value::u32_as_usize(reg))
-            .copied()
-            .ok_or_else(|| host("bad register"))
+        frame.regs.get(reg).ok_or_else(|| host("bad register"))
     }
 
     pub(crate) fn write_reg(&mut self, reg: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
-        let slot = frame
-            .regs
-            .get_mut(value::u32_as_usize(reg))
-            .ok_or_else(|| host("bad register"))?;
-        *slot = value;
-        Ok(())
+        frame.regs.set(reg, value).map_err(|_| host("bad register"))
     }
 
     pub(crate) fn const_str(&self, idx: u32) -> Result<String, Fail<'gc>> {

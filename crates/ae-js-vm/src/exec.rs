@@ -1319,7 +1319,13 @@ impl<'a> Cursor<'a> {
 }
 
 /// NaN-box bits plus the only object capability.
+///
+/// This is one tagged slot of the canonical frame image ([`crate::frame`]):
+/// `bits` at [`crate::frame::BITS_OFFSET`] and the capability at
+/// [`crate::frame::CAPABILITY_OFFSET`]. The bits are a cache of the capability;
+/// a frame reconstructed after a move calls [`Val::from_cell`] to rebuild them.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct Val<'gc> {
     bits: u64,
     cell: Option<Gc<'gc, JsCell>>,
@@ -1380,10 +1386,16 @@ impl<'gc> Val<'gc> {
     }
 
     pub(crate) fn from_cell(cell: Gc<'gc, JsCell>) -> Self {
-        Self {
-            bits: value::heap_bits(cell.compressed().raw()),
-            cell: Some(cell),
-        }
+        Self::from_parts(value::heap_bits(cell.compressed().raw()), Some(cell))
+    }
+
+    /// Rebuilds a value from a frame word and its GC capability.
+    ///
+    /// The capability is authoritative for identity and liveness; `bits` is
+    /// its cached NaN-box spelling. [`crate::frame::Registers`] refreshes the
+    /// cache from the capability at a safepoint.
+    pub(crate) fn from_parts(bits: u64, cell: Option<Gc<'gc, JsCell>>) -> Self {
+        Self { bits, cell }
     }
 
     /// Both values are the same heap object.
@@ -1395,7 +1407,7 @@ impl<'gc> Val<'gc> {
     }
 
     fn bits(bits: u64) -> Self {
-        Self { bits, cell: None }
+        Self::from_parts(bits, None)
     }
 }
 
@@ -1596,10 +1608,18 @@ enum VariableEnv<'gc> {
     Declarative(Gc<'gc, JsCell>),
 }
 
+/// One activation of a bytecode function.
+///
+/// This is the canonical frame for every execution tier ([`crate::frame`]).
+/// `regs` is the same register file a compiled baseline leaf addresses; the
+/// remaining fields are host-side state that compiled code cannot observe yet.
 struct Frame<'gc> {
     func: u32,
     pc: usize,
-    regs: Vec<Val<'gc>>,
+    /// Bytecode registers, in slot order. This is the canonical frame image:
+    /// slot `i` is register `i`, and compiled code reads it at
+    /// [`crate::frame::TAGGED_SLOT_BYTES`]-wide offsets from the image base.
+    regs: crate::frame::Registers<'gc>,
     env_base: usize,
     entry_envs: usize,
     this_bits: u64,

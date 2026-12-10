@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use ae_jit::{BaselineError as JitError, Outcome as JitOutcome};
+use ae_jit::BaselineError as JitError;
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
     ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, UnaryOp, parse_script,
@@ -855,11 +855,13 @@ const AGENT_PRELUDE: &str = r#"(function() {
 /// real `ae-jit` Tier 1 baseline.
 ///
 /// A fresh realm is constructed for every required strictness variant. Tier 0
-/// runs the interpreter; Tier 1 runs [`ae_jit::eval`] and reports whether a
-/// baseline leaf was emitted for the whole entry script. A deoptimized Tier 1
-/// case is an unavailable cell, never an interpreter pass, and tiers 2–3 remain
-/// visible harness errors until those execution engines exist and can be driven
-/// without changing script/harness state semantics.
+/// runs the interpreter; Tier 1 runs [`ae_jit::emit`] and reports whether a
+/// baseline leaf was emitted for the whole entry script. A deoptimized or
+/// unattemptable Tier 1 case is a reported baseline state, never an interpreter
+/// pass and never a harness error. Tiers 2–3 report [`Test262BaselineState::Unavailable`]
+/// until those execution engines exist and can be driven without changing
+/// script/harness state semantics, so their cells are also unavailable rather
+/// than fabricated passes.
 pub struct AeJsVmTest262Executor {
     harness_dir: PathBuf,
     harness_files: BTreeMap<String, String>,
@@ -946,9 +948,20 @@ impl AeJsVmTest262Executor {
     /// entry script, so a case emits only when every top-level statement is
     /// part of that leaf. Everything else is reported as a deopt or an
     /// unattemptable case and stays unavailable: the Tier 0 interpreter's
-    /// completion is never substituted for a Tier 1 result. The Test262 harness
-    /// includes are deliberately not evaluated because they would force every
-    /// call site to deopt; an emitted leaf is self-contained by construction.
+    /// completion is never substituted for a Tier 1 result.
+    ///
+    /// [`ae_jit::emit`] is used instead of [`ae_jit::eval`] because `eval`
+    /// materialises a Tier 0 realm to report the interpreter's text for every
+    /// deopt. The deopt classification is identical (it is the same function;
+    /// `eval` is `emit` plus that fallback), but a declined leaf is a parse and
+    /// a bytecode compile instead of a full Tier 0 execution. That makes the
+    /// full 52,341-case Tier 1 matrix measurable without a Tier 0 run, and it
+    /// removes a hidden interpreter dependency from a tier that never ran the
+    /// JS harness.
+    ///
+    /// The Test262 harness includes are deliberately not evaluated because they
+    /// would force every call site to deopt; an emitted leaf is self-contained
+    /// by construction.
     ///
     /// The strictness variants are not re-run through the baseline. An emittable
     /// leaf contains only numeric constants and arithmetic, where strict and
@@ -973,17 +986,13 @@ impl AeJsVmTest262Executor {
                 "async tests need the event loop, which the baseline leaf cannot run",
             );
         }
-        match ae_jit::eval(&case.source) {
-            Ok(JitOutcome::Emitted { .. }) => Test262TierRun {
+        match ae_jit::emit(&case.source) {
+            Ok(Some(_)) => Test262TierRun {
                 baseline: Test262BaselineState::Emitted,
                 outcome: Ok(JsCompletion::Normal),
             },
-            Ok(JitOutcome::Deoptimized { .. }) => tier1_deoptimized(format!(
+            Ok(None) => tier1_deoptimized(format!(
                 "{} is outside the straight-line numeric baseline leaf",
-                case.test_id
-            )),
-            Err(JitError::Interpreter(err)) => tier1_deoptimized(format!(
-                "{} deoptimized and its interpreter completion was {err}",
                 case.test_id
             )),
             Err(JitError::Syntax(message)) => tier1_unavailable(format!(
@@ -998,6 +1007,15 @@ impl AeJsVmTest262Executor {
                 baseline: Test262BaselineState::Unreported,
                 outcome: Err(execution_error(format!(
                     "tier1-baseline-jit codegen failure for {}: {err}",
+                    case.test_id
+                ))),
+            },
+            // `emit` never constructs an interpreter, so this arm is a bug in
+            // `ae-jit`, not a property of the case. Report it as a harness error.
+            Err(JitError::Interpreter(err)) => Test262TierRun {
+                baseline: Test262BaselineState::Unreported,
+                outcome: Err(execution_error(format!(
+                    "tier1-baseline-jit unexpectedly interpreted {}: {err}",
                     case.test_id
                 ))),
             },
@@ -1875,7 +1893,7 @@ mod tests {
     use super::*;
     use crate::test262::{
         Test262Error, parse_test262_frontmatter, run_test262_parity_matrix,
-        test262_parity_matrix_json,
+        run_test262_single_tier_matrix, test262_parity_matrix_json,
     };
 
     static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
@@ -2346,6 +2364,108 @@ assert.sameValue(eval('1 + 2'), 3);
                 "{name}"
             );
         }
+        Ok(())
+    }
+
+    /// Decodes an `ae_codegen` leaf return into the JavaScript spelling of the
+    /// number it encodes, for comparison against the interpreter's display text.
+    ///
+    /// The leaf ABI returns an exact integer as that integer and every other
+    /// numeric result as its IEEE-754 bit pattern. A returned word is therefore
+    /// read as an integer or as a float, and the oracle accepts the spelling of
+    /// either reading — each is a deterministic function of the same word.
+    fn leaf_value_matches(value: u64, interpreter: &str) -> bool {
+        // Exact integers are returned in two's complement, so a negative leaf
+        // value is all ones rather than an out-of-range unsigned integer.
+        let as_integer = i64::from_ne_bytes(value.to_ne_bytes());
+        if as_integer.to_string() == interpreter {
+            return true;
+        }
+        let float = f64::from_bits(value);
+        let text = if float.is_nan() {
+            "NaN".to_owned()
+        } else if float == f64::INFINITY {
+            "Infinity".to_owned()
+        } else if float == f64::NEG_INFINITY {
+            "-Infinity".to_owned()
+        } else if float == 0.0 {
+            // JavaScript spells both zeros as "0".
+            "0".to_owned()
+        } else {
+            format!("{float}")
+        };
+        text == interpreter
+    }
+
+    #[test]
+    fn tier1_emitted_values_match_the_interpreter_oracle() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Tier 1 breadth is tiny by design: `ae_jit` only accepts a
+        // straight-line whole-entry leaf of integer or binary64 arithmetic. Every
+        // source below is exactly that shape, so each one must publish a leaf,
+        // and the published value must equal the Tier 0 interpreter's value for
+        // the same source. This is the parity oracle the emitted cell rests on:
+        // "Emitted" means the compiled leaf ran, not that a completion was
+        // invented, and the value it returned is checked against the reference
+        // interpreter rather than assumed.
+        let expressions = [
+            ("20+22", "42"),
+            ("(20+22)*2-4", "80"),
+            ("1.5+1.25", "2.75"),
+            ("1.5/0.5", "3"),
+            ("5%2", "1"),
+            ("-5%2", "-1"),
+            ("8>>>1", "4"),
+            ("+(20+22)", "42"),
+            ("~(20+22)", "-43"),
+            ("1/0", "Infinity"),
+            ("0/0", "NaN"),
+            ("(1/0)-(1/0)", "NaN"),
+        ];
+        for (expression, expected) in expressions {
+            let source = format!("/*---\ndescription: oracle\n---*/\n{expression};\n");
+            let leaf = ae_jit::emit(&source)
+                .map_err(|err| format!("{expression}: baseline error: {err}"))?
+                .ok_or_else(|| format!("{expression}: baseline declined to publish a leaf"))?;
+            let mut realm = Realm::new().map_err(|err| format!("{expression}: realm: {err}"))?;
+            let interpreted = realm
+                .eval(&source)
+                .map_err(|err| format!("{expression}: interpreter: {err}"))?;
+            assert!(
+                leaf_value_matches(leaf.value, &interpreted.value),
+                "{expression}: leaf 0x{:016X} != interpreter {:?} (expected {expected})",
+                leaf.value,
+                interpreted.value
+            );
+            assert_eq!(interpreted.value, expected, "{expression}");
+        }
+
+        // The same cases through the real adapter: every emitted cell is counted,
+        // every one passes positive metadata, and nothing is deoptimized or
+        // silently turned into a harness error.
+        let fixture = Fixture::new("tier1-value-oracle")?;
+        let executor = fixture.executor()?;
+        let cases = expressions
+            .iter()
+            .enumerate()
+            .map(|(index, (expression, _))| {
+                case_with_id(
+                    &format!("language/oracle-{index}.js"),
+                    &format!("/*---\ndescription: oracle\n---*/\n{expression};\n"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let matrix =
+            run_test262_single_tier_matrix(&cases, &executor, Test262Tier::Tier1BaselineJit);
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.total, u64::try_from(cases.len())?);
+        assert_eq!(summary.emitted, summary.total);
+        assert_eq!(summary.passed, summary.total);
+        assert_eq!(summary.emitted_not_passed(), 0);
+        assert_eq!(summary.deoptimized, 0);
+        assert_eq!(summary.unavailable, 0);
+        assert_eq!(summary.harness_errors, 0);
+        assert_eq!(matrix.divergent_cases, [] as [String; 0]);
         Ok(())
     }
 

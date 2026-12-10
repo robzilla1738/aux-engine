@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "ae-a11y"
+version = "0.1.0"
+
+[[package]]
 name = "ae-base"
 version = "0.1.0"
 
@@ -22,6 +26,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-devtools"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-gc",
+ "ae-js-vm",
+]
+
+[[package]]
 name = "ae-dom"
 version = "0.1.0"
 dependencies = [
@@ -31,6 +44,17 @@ dependencies = [
  "ae-regex",
  "ae-url",
  "ae-webidl",
+]
+
+[[package]]
+name = "ae-embed"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-devtools",
+ "ae-dom",
+ "ae-js-vm",
+ "ae-runtime",
 ]
 
 [[package]]
@@ -45,6 +69,13 @@ name = "ae-gc"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+]
+
+[[package]]
+name = "ae-gpu"
+version = "0.1.0"
+dependencies = [
+ "ae-shader",
 ]
 
 [[package]]
@@ -169,6 +200,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-paint"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-layout",
+ "ae-raster",
+ "ae-style",
+]
+
+[[package]]
+name = "ae-raster"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+ "ae-shader",
+]
+
+[[package]]
 name = "ae-regex"
 version = "0.1.0"
 dependencies = [
@@ -215,6 +265,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-shader"
+version = "0.1.0"
+
+[[package]]
+name = "ae-shell-headless"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-dom",
+ "ae-embed",
+ "ae-layout",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-text",
+]
+
+[[package]]
 name = "ae-specgen"
 version = "0.1.0"
 dependencies = [
@@ -247,6 +317,7 @@ name = "ae-testing"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-codec",
  "ae-gc",
  "ae-html",
  "ae-ipc-schema",
@@ -254,7 +325,11 @@ dependencies = [
  "ae-js-syntax",
  "ae-js-vm",
  "ae-kernel",
+ "ae-layout",
+ "ae-paint",
+ "ae-raster",
  "ae-runtime",
+ "ae-shell-headless",
  "ae-specgen",
  "ae-wasm",
 ]

@@ -1560,14 +1560,18 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        assert_eq!(list.items.len(), 1, "only the root background survives");
+        // The root keeps its own background and 1px top border; its overflow is
+        // unsupported, so the descendant paint is suppressed.
+        assert_eq!(list.items.len(), 2, "root background and border survive");
         assert_eq!(list.items[0].node, fragment_slot(0));
         assert!(list.items[0].clip.is_none());
+        assert_eq!(list.items[1].node, fragment_slot(0));
         let diagnostics = builder.property_diagnostics();
         assert_eq!(diagnostics.unsupported_overflow_clips, 1);
         assert_eq!(diagnostics.clip_nodes, 0);
         assert_eq!(diagnostics.suppressed_backgrounds, 1);
         assert_eq!(builder.diagnostics().background_items, 1);
+        assert_eq!(builder.diagnostics().border_items, 1);
         Ok(())
     }
 
@@ -1600,9 +1604,11 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        assert_eq!(builder.property_diagnostics().rounded_backgrounds, 1);
-        assert_eq!(builder.diagnostics().background_items, 1, "child only");
-        let clip = list.items[0].clip.ok_or("child must be clipped")?;
+        // Both the root's rounded background and the clipped child's are painted;
+        // A6 resolves the radius, so effects must not count it unresolved.
+        assert_eq!(builder.property_diagnostics().rounded_backgrounds, 0);
+        assert_eq!(builder.diagnostics().background_items, 2);
+        let clip = list.items[1].clip.ok_or("child must be clipped")?;
         let node = paint(builder.properties().clips.node(clip))?;
         assert_eq!(
             node.shape,
@@ -1617,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_background_is_counted_not_painted_square() -> TestResult {
+    fn rounded_background_is_painted_with_a_rounded_path() -> TestResult {
         let root_style = styles(&[
             ("height", "20px"),
             ("border-top-left-radius", "5px"),
@@ -1640,9 +1646,14 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        assert_eq!(list.items.len(), 0);
-        assert_eq!(builder.diagnostics().background_items, 0);
-        assert_eq!(builder.property_diagnostics().rounded_backgrounds, 1);
+        // A6 paints the resolved radius as a rounded fill path instead of a
+        // square rect; the effects layer must not also count it as unresolved.
+        assert_eq!(list.items.len(), 1);
+        assert!(matches!(
+            list.items[0].kind,
+            crate::DisplayItemKind::FillPath { .. }
+        ));
+        assert_eq!(builder.diagnostics().background_items, 1);
         Ok(())
     }
 
@@ -1882,7 +1893,8 @@ mod tests {
         let mut builder = DisplayListBuilder::new(&tree, &map);
         let list = builder.build();
 
-        let clip = list.items[0].clip.ok_or("child must be clipped")?;
+        // The root's own rounded background is item 0; the clipped child is item 1.
+        let clip = list.items[1].clip.ok_or("child must be clipped")?;
         let node = paint(builder.properties().clips.node(clip))?;
         // A 50% radius on a 20x20 border box reduces to a 10px circle.
         assert_eq!(

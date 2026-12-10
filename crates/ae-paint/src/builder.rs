@@ -79,12 +79,13 @@ use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
-use ae_raster::{Color, Rect};
+use ae_raster::Rect;
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
-use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
+use crate::display::{DisplayItem, DisplayList, PaintPropertyTrees};
 
+mod box_decoration;
 pub mod effects;
 
 pub mod text;
@@ -108,8 +109,7 @@ pub fn fragment_slot(preorder_index: u32) -> NodeSlot {
 ///
 /// The builder never fails: a malformed or unsupported per-fragment paint input
 /// is skipped and counted here so callers can distinguish "painted nothing
-/// because transparent" from "painted nothing because the value was not
-/// usable".
+/// because transparent" from "painted nothing because the value was not usable".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildDiagnostics {
     /// Fragments visited in paint order.
@@ -126,6 +126,25 @@ pub struct BuildDiagnostics {
     pub invalid_rects: usize,
     /// Box fragments with a zero-area paint rectangle.
     pub empty_backgrounds: usize,
+    /// Border paint items emitted.
+    pub border_items: usize,
+    /// Outline paint items emitted.
+    pub outline_items: usize,
+    /// Border sides whose width or color was present but not usable.
+    pub unresolved_borders: usize,
+    /// Border and outline styles this phase cannot paint exactly.
+    ///
+    /// Counted per side: `groove`, `ridge`, `inset`, `outset`, `auto`, and a
+    /// non-solid style on a box whose four sides differ.
+    pub unsupported_border_styles: usize,
+    /// `border-radius` values that were not parseable or not resolvable here.
+    pub unresolved_border_radii: usize,
+    /// Rounded boxes whose four sides do not share one border decoration.
+    pub unsupported_radius_borders: usize,
+    /// Collapsing-model table edges the fragment tree does not expose.
+    pub collapsed_table_borders: usize,
+    /// Outline values that were present but not usable.
+    pub unresolved_outlines: usize,
 }
 
 /// Stateful display-list builder over one fragment tree.
@@ -289,14 +308,24 @@ impl Recorder<'_> {
             children_context = installed.children;
             children_suppressed = suppressed || installed.suppress_children;
             if paints_visible(style) {
-                self.emit_background(
-                    fragment.rect,
-                    slot,
-                    style,
-                    &plan,
-                    installed.own,
-                    suppressed || installed.suppress_own,
-                );
+                if suppressed || installed.suppress_own {
+                    self.property_diagnostics.suppressed_backgrounds += 1;
+                } else {
+                    let start = self.items.len();
+                    box_decoration::emit_box(
+                        fragment,
+                        slot,
+                        style,
+                        &mut self.diagnostics,
+                        &mut self.items,
+                    );
+                    for item in &mut self.items[start..] {
+                        item.transform = installed.own.transform;
+                        item.clip = installed.own.clip;
+                        item.effect = installed.own.effect;
+                        item.scroll = installed.own.scroll;
+                    }
+                }
             }
         }
 
@@ -322,72 +351,12 @@ impl Recorder<'_> {
             self.walk(child, children_context, children_suppressed, child_in_math);
         }
     }
-
-    /// Emits the solid background of one box, or counts why it was not emitted.
-    fn emit_background(
-        &mut self,
-        fragment_rect: PhysicalRect,
-        slot: NodeSlot,
-        style: &ComputedStyle,
-        plan: &effects::FragmentProperties,
-        context: effects::PropertyContext,
-        suppressed: bool,
-    ) {
-        if !clips_to_border_box(style) {
-            // A padding/content/text clip changes the painted area; this phase only
-            // knows the border box, so it reports the value instead of overpainting.
-            self.diagnostics.unresolved_backgrounds += 1;
-            return;
-        }
-        let color = match background_color(style) {
-            BackgroundColor::Resolved(color) => color,
-            BackgroundColor::Transparent => return,
-            BackgroundColor::Unresolved => {
-                self.diagnostics.unresolved_backgrounds += 1;
-                return;
-            }
-        };
-        let Some(rect) = paint_rect(fragment_rect) else {
-            self.diagnostics.invalid_rects += 1;
-            return;
-        };
-        if rect.is_empty() {
-            self.diagnostics.empty_backgrounds += 1;
-            return;
-        }
-        // `Color::srgb` validates finiteness and alpha; an out-of-range computed
-        // color is reported instead of clamped into a different paint result.
-        let Ok(color) = Color::srgb(color[0], color[1], color[2], color[3]) else {
-            self.diagnostics.unresolved_backgrounds += 1;
-            return;
-        };
-        if plan.background_is_rounded() {
-            // A solid rect fills the corners a `border-radius` would round off, so the
-            // background is counted instead of painted square.
-            self.property_diagnostics.rounded_backgrounds += 1;
-            return;
-        }
-        if suppressed {
-            self.property_diagnostics.suppressed_backgrounds += 1;
-            return;
-        }
-        let color = color.to_linear_srgb();
-        self.items.push(DisplayItem {
-            node: slot,
-            kind: DisplayItemKind::SolidRect { rect, color },
-            transform: context.transform,
-            clip: context.clip,
-            effect: context.effect,
-            scroll: context.scroll,
-        });
-        self.diagnostics.background_items += 1;
-    }
 }
 
-/// Box kinds that own a `background-color` paint area.
+/// Box kinds that own a box decoration paint area.
 ///
 /// `Line`, `Text`, `AnonymousBlock`, and `MathRule` are excluded: they are
-/// layout-generated or rule geometry, never element backgrounds.
+/// layout-generated or rule geometry, never element decoration.
 fn is_box(kind: &FragmentKind) -> bool {
     match kind {
         FragmentKind::Block
@@ -406,6 +375,21 @@ fn is_box(kind: &FragmentKind) -> bool {
     }
 }
 
+/// Converts a fragment border box to a raster rect.
+///
+/// Returns `None` for non-finite, negative-size, or non-representable rects;
+/// the caller reports those instead of painting an approximation.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn paint_rect(rect: PhysicalRect) -> Option<Rect> {
+    Rect::from_xywh(
+        rect.x as f32,
+        rect.y as f32,
+        rect.width as f32,
+        rect.height as f32,
+    )
+    .ok()
+}
+
 /// Whether the resolved `visibility` lets this fragment paint.
 ///
 /// Spec: CSS 2.2 §11.2 — `hidden` boxes take up space but paint nothing, and
@@ -417,62 +401,4 @@ fn paints_visible(style: &ComputedStyle) -> bool {
         }
         _ => true,
     }
-}
-
-enum BackgroundColor {
-    /// Resolved sRGB channels, possibly fully transparent.
-    Resolved([f32; 4]),
-    /// `background-color` is absent or explicitly transparent.
-    Transparent,
-    /// Present but not a resolvable color in this paint phase.
-    Unresolved,
-}
-
-/// Whether the computed `background-clip` keeps the background in the border box.
-///
-/// Spec: CSS Backgrounds 3 §3.7 — the initial value is `border-box`. Other
-/// values are not approximated by this phase.
-fn clips_to_border_box(style: &ComputedStyle) -> bool {
-    match style.get("background-clip") {
-        None => true,
-        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("border-box"),
-        Some(_) => false,
-    }
-}
-
-/// Resolves the computed `background-color` for one box.
-///
-/// Spec: CSS Backgrounds 3 §3.2 — the initial value is `transparent`, and
-/// `currentcolor` resolves against the element's computed `color`.
-fn background_color(style: &ComputedStyle) -> BackgroundColor {
-    match style.get("background-color") {
-        None => BackgroundColor::Transparent,
-        Some(PropertyValue::Color(rgba)) if rgba.a <= 0.0 => BackgroundColor::Transparent,
-        Some(PropertyValue::Color(rgba)) => {
-            BackgroundColor::Resolved([rgba.r, rgba.g, rgba.b, rgba.a])
-        }
-        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
-            let rgba = style.current_color();
-            BackgroundColor::Resolved([rgba.r, rgba.g, rgba.b, rgba.a])
-        }
-        Some(_) => BackgroundColor::Unresolved,
-    }
-}
-
-/// Converts a fragment border box to a raster rect.
-///
-/// Returns `None` for non-finite, negative-size, or non-representable rects;
-/// the caller reports those instead of painting an approximation.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn paint_rect(rect: PhysicalRect) -> Option<Rect> {
-    // Layout geometry is CSS pixels and fits in f32 for any real device surface.
-    // A value that overflows f32 becomes infinite and is rejected by
-    // `Rect::from_xywh` below, which is why the narrowing cast is not silent.
-    Rect::from_xywh(
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-    )
-    .ok()
 }

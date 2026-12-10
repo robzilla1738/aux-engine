@@ -898,6 +898,50 @@ pub(crate) const N_FORM_DATA_KEYS: u32 = 2440;
 pub(crate) const N_FORM_DATA_VALUES: u32 = 2441;
 /// `FormData.prototype.entries`.
 pub(crate) const N_FORM_DATA_ENTRIES: u32 = 2442;
+/// `Document.getSelection` / `Window.getSelection`.
+pub(crate) const N_DOM_GET_SELECTION: u32 = 2500;
+/// `Selection.anchorNode`.
+pub(crate) const N_DOM_SELECTION_ANCHOR_NODE: u32 = 2501;
+/// `Selection.anchorOffset`.
+pub(crate) const N_DOM_SELECTION_ANCHOR_OFFSET: u32 = 2502;
+/// `Selection.focusNode`.
+pub(crate) const N_DOM_SELECTION_FOCUS_NODE: u32 = 2503;
+/// `Selection.focusOffset`.
+pub(crate) const N_DOM_SELECTION_FOCUS_OFFSET: u32 = 2504;
+/// `Selection.isCollapsed`.
+pub(crate) const N_DOM_SELECTION_IS_COLLAPSED: u32 = 2505;
+/// `Selection.rangeCount`.
+pub(crate) const N_DOM_SELECTION_RANGE_COUNT: u32 = 2506;
+/// `Selection.type`.
+pub(crate) const N_DOM_SELECTION_TYPE: u32 = 2507;
+/// `Selection.direction`.
+pub(crate) const N_DOM_SELECTION_DIRECTION: u32 = 2508;
+/// `Selection.getRangeAt`.
+pub(crate) const N_DOM_SELECTION_GET_RANGE_AT: u32 = 2509;
+/// `Selection.addRange`.
+pub(crate) const N_DOM_SELECTION_ADD_RANGE: u32 = 2510;
+/// `Selection.removeRange`.
+pub(crate) const N_DOM_SELECTION_REMOVE_RANGE: u32 = 2511;
+/// `Selection.removeAllRanges` / `Selection.empty`.
+pub(crate) const N_DOM_SELECTION_REMOVE_ALL_RANGES: u32 = 2512;
+/// `Selection.collapse` / `Selection.setPosition`.
+pub(crate) const N_DOM_SELECTION_COLLAPSE: u32 = 2513;
+/// `Selection.collapseToStart`.
+pub(crate) const N_DOM_SELECTION_COLLAPSE_TO_START: u32 = 2514;
+/// `Selection.collapseToEnd`.
+pub(crate) const N_DOM_SELECTION_COLLAPSE_TO_END: u32 = 2515;
+/// `Selection.selectAllChildren`.
+pub(crate) const N_DOM_SELECTION_SELECT_ALL_CHILDREN: u32 = 2516;
+/// `Selection.deleteFromDocument`.
+pub(crate) const N_DOM_SELECTION_DELETE_FROM_DOCUMENT: u32 = 2517;
+/// `Selection` stringifier.
+pub(crate) const N_DOM_SELECTION_TO_STRING: u32 = 2518;
+/// `Range.startContainer`.
+/// `Range.startOffset`.
+/// `Range.endContainer`.
+/// `Range.endOffset`.
+/// `Range.collapsed`.
+/// `Range` stringifier.
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -5427,6 +5471,27 @@ pub(crate) fn call<'gc>(
         N_DOM_FOCUS => vm.dom_focus(this),
         N_DOM_BLUR => vm.dom_blur(this),
         N_DOM_ACTIVE_ELEMENT => vm.dom_active_element(this),
+        N_DOM_GET_SELECTION => vm.dom_get_selection(this),
+        N_DOM_SELECTION_ANCHOR_NODE => vm.dom_selection_anchor_node(this),
+        N_DOM_SELECTION_ANCHOR_OFFSET => vm.dom_selection_anchor_offset(this),
+        N_DOM_SELECTION_FOCUS_NODE => vm.dom_selection_focus_node(this),
+        N_DOM_SELECTION_FOCUS_OFFSET => vm.dom_selection_focus_offset(this),
+        N_DOM_SELECTION_IS_COLLAPSED => vm.dom_selection_is_collapsed(this),
+        N_DOM_SELECTION_RANGE_COUNT => vm.dom_selection_range_count(this),
+        N_DOM_SELECTION_TYPE => vm.dom_selection_type(this),
+        N_DOM_SELECTION_DIRECTION => vm.dom_selection_direction(this),
+        N_DOM_SELECTION_GET_RANGE_AT => vm.dom_selection_get_range_at(this, arg(0), args.len()),
+        N_DOM_SELECTION_ADD_RANGE => vm.dom_selection_add_range(this, arg(0), args.len()),
+        N_DOM_SELECTION_REMOVE_RANGE => vm.dom_selection_remove_range(this, arg(0), args.len()),
+        N_DOM_SELECTION_REMOVE_ALL_RANGES => vm.dom_selection_remove_all_ranges(this),
+        N_DOM_SELECTION_COLLAPSE => vm.dom_selection_collapse(this, arg(0), arg(1), args.len()),
+        N_DOM_SELECTION_COLLAPSE_TO_START => vm.dom_selection_collapse_to(this, true),
+        N_DOM_SELECTION_COLLAPSE_TO_END => vm.dom_selection_collapse_to(this, false),
+        N_DOM_SELECTION_SELECT_ALL_CHILDREN => {
+            vm.dom_selection_select_all_children(this, arg(0), args.len())
+        }
+        N_DOM_SELECTION_DELETE_FROM_DOCUMENT => vm.dom_selection_delete_from_document(this),
+        N_DOM_SELECTION_TO_STRING => vm.dom_selection_to_string(this),
         N_DOM_EVENT => {
             vm.dom_event_constructor(arg(0), arg(1), new_target, construct, false, args.len())
         }
@@ -13297,6 +13362,12 @@ pub(crate) fn install_dom(
                 id: N_DOM_CREATE_TREE_WALKER,
                 length: 1,
             },
+            // Selection API §Extensions to `Document`.
+            Method {
+                name: "getSelection",
+                id: N_DOM_GET_SELECTION,
+                length: 0,
+            },
         ],
     )?;
     def_accessor(
@@ -13750,6 +13821,94 @@ pub(crate) fn install_dom(
         cell
     })?;
 
+    // `Selection` (Selection API §Selection interface). The realm document owns
+    // one instance; the VM caches it on the DOM cache root and the host stores
+    // the anchor, focus, and single range.
+    let selection_proto = ordinary(scope)?;
+    set_proto(scope, selection_proto, object_proto)?;
+    install(
+        scope,
+        selection_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "getRangeAt",
+                id: N_DOM_SELECTION_GET_RANGE_AT,
+                length: 1,
+            },
+            Method {
+                name: "addRange",
+                id: N_DOM_SELECTION_ADD_RANGE,
+                length: 1,
+            },
+            Method {
+                name: "removeRange",
+                id: N_DOM_SELECTION_REMOVE_RANGE,
+                length: 1,
+            },
+            Method {
+                name: "removeAllRanges",
+                id: N_DOM_SELECTION_REMOVE_ALL_RANGES,
+                length: 0,
+            },
+            Method {
+                name: "empty",
+                id: N_DOM_SELECTION_REMOVE_ALL_RANGES,
+                length: 0,
+            },
+            Method {
+                name: "collapse",
+                id: N_DOM_SELECTION_COLLAPSE,
+                length: 1,
+            },
+            Method {
+                name: "setPosition",
+                id: N_DOM_SELECTION_COLLAPSE,
+                length: 1,
+            },
+            Method {
+                name: "collapseToStart",
+                id: N_DOM_SELECTION_COLLAPSE_TO_START,
+                length: 0,
+            },
+            Method {
+                name: "collapseToEnd",
+                id: N_DOM_SELECTION_COLLAPSE_TO_END,
+                length: 0,
+            },
+            Method {
+                name: "selectAllChildren",
+                id: N_DOM_SELECTION_SELECT_ALL_CHILDREN,
+                length: 1,
+            },
+            Method {
+                name: "deleteFromDocument",
+                id: N_DOM_SELECTION_DELETE_FROM_DOCUMENT,
+                length: 0,
+            },
+            Method {
+                name: "toString",
+                id: N_DOM_SELECTION_TO_STRING,
+                length: 0,
+            },
+        ],
+    )?;
+    for (key, id) in [
+        ("anchorNode", N_DOM_SELECTION_ANCHOR_NODE),
+        ("anchorOffset", N_DOM_SELECTION_ANCHOR_OFFSET),
+        ("focusNode", N_DOM_SELECTION_FOCUS_NODE),
+        ("focusOffset", N_DOM_SELECTION_FOCUS_OFFSET),
+        ("isCollapsed", N_DOM_SELECTION_IS_COLLAPSED),
+        ("rangeCount", N_DOM_SELECTION_RANGE_COUNT),
+        ("type", N_DOM_SELECTION_TYPE),
+        ("direction", N_DOM_SELECTION_DIRECTION),
+    ] {
+        def_accessor(scope, selection_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, selection_proto, string_proto, "Selection")?;
+    let selection_ctor = def_interface(scope, "Selection", selection_proto, function_proto, None)?;
     // `Range` (WHATWG DOM §5.6). Every live range is created by the host; the
     // wrapper prototype carries the boundary-point accessors, the §5.6 mutation
     // members, the stringifier, and the four `compareBoundaryPoints` constants
@@ -14837,6 +14996,25 @@ pub(crate) fn install_dom(
             },
         ],
     )?;
+    // Selection API §Extensions to `Window`: `Window.getSelection()` forwards to
+    // `document.getSelection()`. The realm global is the `Window` object.
+    let window_get_selection = make_fn(
+        scope,
+        "getSelection",
+        0,
+        N_DOM_GET_SELECTION,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "getSelection",
+        window_get_selection,
+        true,
+        false,
+        true,
+    )?;
     // Web IDL §3.7.1: each interface is a function object with a non-writable,
     // non-enumerable, non-configurable `prototype`; calling or constructing it
     // throws "Illegal constructor" because every instance is host-created.
@@ -14860,6 +15038,8 @@ pub(crate) fn install_dom(
         ("DOMImplementation", implementation_ctor),
         ("Range", range_ctor),
         ("StaticRange", static_range_ctor),
+        ("Selection", selection_ctor),
+        ("Range", range_ctor),
         ("NodeList", node_list_ctor),
         ("HTMLCollection", html_collection_ctor),
         ("NodeFilter", node_filter_ctor),

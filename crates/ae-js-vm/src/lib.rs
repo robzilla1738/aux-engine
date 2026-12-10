@@ -190,15 +190,16 @@ pub enum DomHostError {
     /// The operation is not supported for this node
     /// (`NotSupportedError`, WHATWG DOM §4.2.2 and §4.4).
     NotSupported(String),
+    /// An offset is past the node's length or splits a Unicode scalar
+    /// (`IndexSizeError`, WHATWG DOM §5.2, §5.6, §4.10, and Selection API
+    /// §Selection interface).
+    IndexSize(String),
     /// A selector argument failed to parse
     /// (`SyntaxError`, WHATWG DOM §4.2.6 and §4.6).
     Syntax(String),
     /// A boundary-point container is a node kind the operation forbids
     /// (`InvalidNodeTypeError`, WHATWG DOM §5.6).
     InvalidNodeType(String),
-    /// An offset is past the node or splits a Unicode scalar
-    /// (`IndexSizeError`, WHATWG DOM §5.6 and §4.10).
-    IndexSize(String),
     /// The operation needs both boundary points in one tree
     /// (`WrongDocumentError`, WHATWG DOM §5.6).
     WrongDocument(String),
@@ -218,9 +219,9 @@ impl std::fmt::Display for DomHostError {
             | Self::InvalidCharacter(message)
             | Self::Namespace(message)
             | Self::NotSupported(message)
+            | Self::IndexSize(message)
             | Self::Syntax(message)
             | Self::InvalidNodeType(message)
-            | Self::IndexSize(message)
             | Self::WrongDocument(message)
             | Self::InvalidState(message)
             | Self::Host(message) => formatter.write_str(message),
@@ -281,6 +282,19 @@ pub struct ShadowRootInfo {
     pub mode: String,
     /// `"named"` or `"manual"`.
     pub slot_assignment: String,
+}
+
+/// One selection boundary point: a node handle and a UTF-16 code-unit offset.
+///
+/// Spec: Selection API §Definition ("anchor", "focus", and boundary points).
+/// For a `Text` or `Comment` node the offset counts UTF-16 code units; for any
+/// other node it is a child index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionPoint {
+    /// Node handle from this host.
+    pub node: u64,
+    /// UTF-16 offset in character data, or a child index for other nodes.
+    pub offset: u32,
 }
 
 /// Host owning the document behind the JavaScript `document` platform object.
@@ -1008,6 +1022,116 @@ pub trait DomHost {
     fn set_shadow_inner_html(&mut self, _root: u64, _html: &str) -> Result<(), DomHostError> {
         Err(DomHostError::NotSupported(
             "the node is not a shadow root".to_owned(),
+        ))
+    }
+
+    /// The document selection's anchor, or `None` when the selection is empty.
+    ///
+    /// Spec: Selection API §Selection interface (`anchorNode`, `anchorOffset`)
+    /// and §Definition ("anchor"). The default reports an empty selection.
+    fn selection_anchor(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        Ok(None)
+    }
+
+    /// The document selection's focus, or `None` when the selection is empty.
+    ///
+    /// Spec: Selection API §Selection interface (`focusNode`, `focusOffset`).
+    fn selection_focus(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        Ok(None)
+    }
+
+    /// The document selection's single range as ordered start and end points.
+    ///
+    /// Spec: Selection API §Definition: a selection is associated with at most
+    /// one range, and `getRangeAt(0)` returns it.
+    fn selection_range(
+        &mut self,
+    ) -> Result<Option<(SelectionPoint, SelectionPoint)>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Whether the selection's focus precedes its anchor ("backward").
+    ///
+    /// Spec: Selection API §Definition (direction) and §Selection interface
+    /// (`direction`).
+    fn selection_is_backwards(&mut self) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
+    /// Replaces the selection with the single range `anchor`..`focus`.
+    ///
+    /// Spec: Selection API §Selection interface (`setBaseAndExtent`, `collapse`,
+    /// `selectAllChildren`). The host validates both points and stores the range
+    /// in tree order while remembering the anchor-to-focus direction.
+    fn set_selection(
+        &mut self,
+        anchor: SelectionPoint,
+        focus: SelectionPoint,
+    ) -> Result<(), DomHostError> {
+        let _ = (anchor, focus);
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// Dissociates the selection from its range.
+    ///
+    /// Spec: Selection API §Selection interface (`removeAllRanges`, `empty`).
+    fn clear_selection(&mut self) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// Collapses the selection to its start (`true`) or end (`false`).
+    ///
+    /// Spec: Selection API §Selection interface (`collapseToStart`,
+    /// `collapseToEnd`).
+    fn collapse_selection(&mut self, to_start: bool) -> Result<(), DomHostError> {
+        let _ = to_start;
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// `Selection.selectAllChildren(node)`: selects the node's contents.
+    ///
+    /// Spec: Selection API §Selection interface (`selectAllChildren`).
+    fn select_all_children(&mut self, node: u64) -> Result<(), DomHostError> {
+        let _ = node;
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// `Selection.deleteFromDocument()`: deletes the selected contents.
+    ///
+    /// Spec: Selection API §Selection interface (`deleteFromDocument`) and
+    /// WHATWG DOM §5.6 (`deleteContents`).
+    fn delete_selection_contents(&mut self) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// The selection's stringified range, or `""` when it is empty.
+    ///
+    /// Spec: Selection API §Selection interface (stringifier).
+    fn selection_string(&mut self) -> Result<String, DomHostError> {
+        Ok(String::new())
+    }
+
+    /// Stringifies an arbitrary ordered range.
+    ///
+    /// Spec: WHATWG DOM §5.6 (the `Range` stringifier).
+    fn range_string(
+        &mut self,
+        start: SelectionPoint,
+        end: SelectionPoint,
+    ) -> Result<String, DomHostError> {
+        let _ = (start, end);
+        Err(DomHostError::NotSupported(
+            "this host cannot stringify a range".to_owned(),
         ))
     }
 }

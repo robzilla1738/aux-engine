@@ -1213,3 +1213,198 @@ fn namespaced_elements_and_attributes_reach_the_real_tree() -> TestResult {
     assert_eq!(document.attribute_names(element)?, ["plain"]);
     Ok(())
 }
+
+/// Selection API §Selection interface over the runtime document: the
+/// `[SameObject]` selection, anchor/focus, `getRangeAt(0)` identity, and
+/// `collapse` reach the real tree. Detached nodes and doctypes follow the
+/// specified abort/error split.
+#[test]
+fn selection_singleton_and_boundary_accessors_reach_the_runtime_document() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        var hello = document.createTextNode('Hello ');
+        host.appendChild(hello);
+        var bold = document.createElement('b');
+        bold.textContent = 'world';
+        host.appendChild(bold);
+        document.body.appendChild(host);
+
+        function throwsName(fn) {
+          try { fn(); return 'no throw'; } catch (e) { return e.name; }
+        }
+
+        var selection = document.getSelection();
+        var shared = window.getSelection() === selection && getSelection() === selection;
+        var initial = selection.rangeCount === 0
+          && selection.type === 'None'
+          && selection.direction === 'none'
+          && selection.isCollapsed === true
+          && selection.anchorNode === null
+          && selection.focusNode === null
+          && selection.anchorOffset === 0
+          && selection.focusOffset === 0
+          && selection.toString() === '';
+
+        selection.selectAllChildren(host);
+        var selected = selection.rangeCount === 1
+          && selection.type === 'Range'
+          && selection.direction === 'forward'
+          && selection.isCollapsed === false
+          && selection.anchorNode === host
+          && selection.anchorOffset === 0
+          && selection.focusNode === host
+          && selection.focusOffset === 2
+          && selection.toString() === 'Hello world';
+
+        var range = selection.getRangeAt(0);
+        var rangeOk = range === selection.getRangeAt(0)
+          && range.startContainer === host
+          && range.startOffset === 0
+          && range.endContainer === host
+          && range.endOffset === 2
+          && range.collapsed === false
+          && range.toString() === 'Hello world';
+        var rangeTooHigh = throwsName(function () { selection.getRangeAt(1); });
+
+        selection.collapse(bold.firstChild, 3);
+        var caret = selection.type === 'Caret'
+          && selection.isCollapsed === true
+          && selection.anchorNode === bold.firstChild
+          && selection.anchorOffset === 3
+          && selection.focusOffset === 3
+          && selection.toString() === '';
+
+        var detached = document.createElement('p');
+        detached.textContent = 'x';
+        selection.collapse(detached.firstChild, 1);
+        var detachedCollapseAborts = selection.anchorNode === bold.firstChild
+          && selection.anchorOffset === 3;
+
+        selection.collapse(null);
+        var clearedByNull = selection.rangeCount === 0 && selection.type === 'None';
+
+        var doctype = document.implementation.createDocumentType('x', '', '');
+        var doctypeError = throwsName(function () { selection.collapse(doctype, 0); });
+        var offsetError = throwsName(function () { selection.collapse(bold.firstChild, 99); });
+        ",
+    )?;
+
+    for source in [
+        "shared",
+        "initial",
+        "selected",
+        "rangeOk",
+        "caret",
+        "detachedCollapseAborts",
+        "clearedByNull",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    assert_eq!(window.eval("rangeTooHigh")?.value, "IndexSizeError");
+    assert_eq!(window.eval("doctypeError")?.value, "InvalidNodeTypeError");
+    assert_eq!(window.eval("offsetError")?.value, "IndexSizeError");
+
+    let document = window.document().ok_or_else(|| missing("no document"))?;
+    assert!(document.selection().range().is_none());
+    Ok(())
+}
+
+/// Selection API §Selection interface: `removeAllRanges`, `addRange`,
+/// `removeRange`, and `deleteFromDocument` update the real tree and report the
+/// specified empty-selection errors.
+#[test]
+fn selection_range_add_remove_and_delete_mutate_the_tree() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        var hello = document.createTextNode('Hello ');
+        host.appendChild(hello);
+        var bold = document.createElement('b');
+        bold.textContent = 'world';
+        host.appendChild(bold);
+        document.body.appendChild(host);
+
+        function throwsName(fn) {
+          try { fn(); return 'no throw'; } catch (e) { return e.name; }
+        }
+
+        var selection = document.getSelection();
+        selection.selectAllChildren(host);
+        var saved = selection.getRangeAt(0);
+        selection.removeAllRanges();
+        var removedAll = selection.rangeCount === 0
+          && selection.type === 'None'
+          && selection.toString() === '';
+        var emptyRangeError = throwsName(function () { selection.getRangeAt(0); });
+        var emptyStateError = throwsName(function () { selection.collapseToStart(); });
+        selection.addRange(saved);
+        var restored = selection.rangeCount === 1 && selection.toString() === 'Hello world';
+        selection.removeRange(saved);
+        var removedOne = selection.rangeCount === 0;
+
+        var beforeAnchor = selection.anchorNode;
+        var detachedHost = document.createElement('div');
+        detachedHost.textContent = 'zz';
+        selection.selectAllChildren(detachedHost);
+        var selectDetachedAborts = selection.anchorNode === beforeAnchor;
+
+        selection.selectAllChildren(bold.firstChild);
+        var textSelected = selection.toString() === 'world';
+        selection.deleteFromDocument();
+        var deleted = bold.textContent === ''
+          && selection.type === 'Caret'
+          && selection.isCollapsed === true
+          && selection.anchorNode === bold.firstChild
+          && selection.anchorOffset === 0;
+        ",
+    )?;
+
+    for source in [
+        "removedAll",
+        "restored",
+        "removedOne",
+        "selectDetachedAborts",
+        "textSelected",
+        "deleted",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    assert_eq!(window.eval("emptyRangeError")?.value, "IndexSizeError");
+    assert_eq!(window.eval("emptyStateError")?.value, "InvalidStateError");
+
+    // The host selection is the one the script left: the deleted `world` text
+    // node is collapsed at offset 0 and its data is empty.
+    let document = window.document().ok_or_else(|| missing("no document"))?;
+    let body = document
+        .first_child(
+            document
+                .first_child(document.root())?
+                .ok_or_else(|| missing("no document element"))?,
+        )?
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("no seeded host"))?;
+    let bold = document
+        .first_child(host)?
+        .and_then(|text| document.next_sibling(text).ok().flatten())
+        .ok_or_else(|| missing("host has no bold child"))?;
+    let text = document
+        .first_child(bold)?
+        .ok_or_else(|| missing("bold has no text child"))?;
+    assert_eq!(document.text_content(text)?, "");
+    let range = document
+        .selection()
+        .range()
+        .ok_or_else(|| missing("selection is empty"))?;
+    assert_eq!(range.start().node, text);
+    assert_eq!(range.start().offset, 0);
+    assert_eq!(range.end().node, text);
+    assert_eq!(range.end().offset, 0);
+    Ok(())
+}

@@ -189,6 +189,11 @@ pub(crate) const KIND_URL: u8 = 61;
 /// `target` is the associated `URL` object when the pair came from
 /// `URL.searchParams`, so mutations write back into the URL's query.
 pub(crate) const KIND_URL_SEARCH_PARAMS: u8 = 62;
+/// Host-backed document `Selection` (Selection API §Selection interface) or its
+/// `Range` handle (WHATWG DOM §5.6). `primitive_id` is 0 for the `Selection`
+/// singleton and 1 for the cached `Range`; a `Range` stores its four boundary
+/// fields in `keys` as decimal node handle, start offset, node handle, end offset.
+pub(crate) const KIND_DOM_SELECTION: u8 = 63;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

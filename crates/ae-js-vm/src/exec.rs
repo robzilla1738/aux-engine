@@ -1802,6 +1802,7 @@ mod exec_run;
 mod forms_api;
 pub(crate) mod perf_api;
 mod promise;
+mod selection;
 mod shadow;
 mod structured_clone;
 pub(crate) mod text_codec;

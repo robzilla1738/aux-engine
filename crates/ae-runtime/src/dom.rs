@@ -24,7 +24,9 @@ use ae_dom::{
     CollapseTo, CompareHow, Document, DomError, LiveRangeId, Namespace, Range, ShadowOptions,
     ShadowRootMode, SlotAssignmentMode,
 };
-use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError, ShadowRootInfo};
+use ae_js_vm::{
+    AttributeName, AttributeValue, DomHost, DomHostError, SelectionPoint, ShadowRootInfo,
+};
 
 mod selectors;
 
@@ -48,6 +50,10 @@ pub struct RuntimeDomHost {
     /// the pair when it attaches a root. A stale handle reports `None` because
     /// the document rejects the generation, exactly like a stale node handle.
     shadow_hosts: HashMap<u64, u64>,
+    /// `true` when the selection's focus precedes its anchor (Selection API
+    /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
+    /// the direction lives beside it.
+    selection_backwards: bool,
 }
 
 /// The embedder-visible half of an installed document.
@@ -79,6 +85,7 @@ impl RuntimeDomHost {
                 document: Rc::clone(&document),
                 focused: None,
                 shadow_hosts: HashMap::new(),
+                selection_backwards: false,
             },
             document,
         ))
@@ -1074,6 +1081,152 @@ impl DomHost for RuntimeDomHost {
                 document.append_child(root, child)?;
             }
             Ok(())
+        })
+    }
+
+    fn selection_anchor(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        let backwards = self.selection_backwards;
+        self.read(|document| {
+            Ok(document.selection().range().map(|range| {
+                let point = if backwards {
+                    range.end()
+                } else {
+                    range.start()
+                };
+                SelectionPoint {
+                    node: pack(point.node),
+                    offset: point.offset,
+                }
+            }))
+        })
+    }
+
+    fn selection_focus(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        let backwards = self.selection_backwards;
+        self.read(|document| {
+            Ok(document.selection().range().map(|range| {
+                let point = if backwards {
+                    range.start()
+                } else {
+                    range.end()
+                };
+                SelectionPoint {
+                    node: pack(point.node),
+                    offset: point.offset,
+                }
+            }))
+        })
+    }
+
+    fn selection_range(
+        &mut self,
+    ) -> Result<Option<(SelectionPoint, SelectionPoint)>, DomHostError> {
+        self.read(|document| {
+            Ok(document.selection().range().map(|range| {
+                (
+                    SelectionPoint {
+                        node: pack(range.start().node),
+                        offset: range.start().offset,
+                    },
+                    SelectionPoint {
+                        node: pack(range.end().node),
+                        offset: range.end().offset,
+                    },
+                )
+            }))
+        })
+    }
+
+    fn selection_is_backwards(&mut self) -> Result<bool, DomHostError> {
+        Ok(self.selection_backwards)
+    }
+
+    fn set_selection(
+        &mut self,
+        anchor: SelectionPoint,
+        focus: SelectionPoint,
+    ) -> Result<(), DomHostError> {
+        let anchor_node = unpack(anchor.node);
+        let focus_node = unpack(focus.node);
+        let ordered = self.with(|document| {
+            document.set_selection(anchor_node, anchor.offset, focus_node, focus.offset)?;
+            Ok(document.selection().range())
+        })?;
+        // Selection API §Definition: the anchor is the range's end only when the
+        // focus precedes it. A collapsed selection is directionless, which this
+        // model reports as forward.
+        self.selection_backwards = ordered.is_some_and(|range| {
+            !(range.start().node == anchor_node && range.start().offset == anchor.offset)
+        });
+        Ok(())
+    }
+
+    fn clear_selection(&mut self) -> Result<(), DomHostError> {
+        self.with(|document| {
+            document.clear_selection();
+            Ok(())
+        })?;
+        self.selection_backwards = false;
+        Ok(())
+    }
+
+    fn collapse_selection(&mut self, to_start: bool) -> Result<(), DomHostError> {
+        let to = if to_start {
+            CollapseTo::Start
+        } else {
+            CollapseTo::End
+        };
+        self.with(|document| document.collapse_selection(to))?;
+        self.selection_backwards = false;
+        Ok(())
+    }
+
+    fn select_all_children(&mut self, node: u64) -> Result<(), DomHostError> {
+        let slot = unpack(node);
+        self.with(|document| {
+            // Selection API §Selection interface: a `CharacterData` node selects
+            // its data, every other node selects its child count.
+            let length = match document.node_type(slot)? {
+                3 | 8 => u32::try_from(document.text_content(slot)?.encode_utf16().count())
+                    .map_err(|_| DomError::Capacity)?,
+                _ => {
+                    let mut length = 0u32;
+                    let mut child = document.first_child(slot)?;
+                    while let Some(node) = child {
+                        length = length.checked_add(1).ok_or(DomError::Capacity)?;
+                        child = document.next_sibling(node)?;
+                    }
+                    length
+                }
+            };
+            document.set_selection(slot, 0, slot, length)
+        })?;
+        self.selection_backwards = false;
+        Ok(())
+    }
+
+    fn delete_selection_contents(&mut self) -> Result<(), DomHostError> {
+        self.with(Document::delete_selection_contents)
+    }
+
+    fn selection_string(&mut self) -> Result<String, DomHostError> {
+        self.read(Document::extract_selection)
+    }
+
+    fn range_string(
+        &mut self,
+        start: SelectionPoint,
+        end: SelectionPoint,
+    ) -> Result<String, DomHostError> {
+        self.read(|document| {
+            let range = Range::set(
+                document,
+                unpack(start.node),
+                start.offset,
+                unpack(end.node),
+                end.offset,
+            )?;
+            range.extract(document)
         })
     }
 }

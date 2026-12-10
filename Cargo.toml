@@ -15,6 +15,7 @@ members = [
     "crates/ae-workers",
     "crates/ae-css",
     "crates/ae-style",
+    "crates/ae-render-tree",
     "crates/ae-text",
     "crates/ae-layout",
     "crates/ae-ipc-schema",
@@ -79,6 +80,7 @@ ae-storage = { path = "crates/ae-storage" }
 ae-workers = { path = "crates/ae-workers" }
 ae-css = { path = "crates/ae-css" }
 ae-style = { path = "crates/ae-style" }
+ae-render-tree = { path = "crates/ae-render-tree" }
 ae-text = { path = "crates/ae-text" }
 ae-layout = { path = "crates/ae-layout" }
 ae-ipc-schema = { path = "crates/ae-ipc-schema" }

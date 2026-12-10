@@ -269,6 +269,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-render-tree"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-css",
+ "ae-dom",
+ "ae-style",
+]
+
+[[package]]
 name = "ae-renderer"
 version = "0.1.0"
 dependencies = [

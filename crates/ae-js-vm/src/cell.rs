@@ -200,6 +200,18 @@ pub(crate) const KIND_DOM_SELECTION: u8 = 63;
 /// flags, and `promise_result` owns the filter value. The iterator keeps no
 /// node list: every step re-reads the live host tree.
 pub(crate) const KIND_DOM_NODE_ITERATOR: u8 = 64;
+/// `Attr` wrapper (WHATWG DOM §4.9). `name` is the qualified name, `keys` holds
+/// the local name, prefix, and namespace URI (`""` is the null prefix or null
+/// namespace), and `primitive_id` selects the mode: attached (`1`) or detached
+/// (`0`). An attached wrapper stores its owner element's host handle as decimal
+/// in `text` and reads the value back from the host on every access, so the
+/// wrapper stays live; a detached wrapper owns its value in `text`.
+pub(crate) const KIND_DOM_ATTR: u8 = 65;
+/// Live `NamedNodeMap` (WHATWG DOM §4.9) over one element's attributes. `text`
+/// stores the element's host handle as decimal; `primitive_id` records how many
+/// own indexed properties the map currently defines, and every name/value read
+/// goes back to the host so the map stays live.
+pub(crate) const KIND_DOM_ATTR_MAP: u8 = 66;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

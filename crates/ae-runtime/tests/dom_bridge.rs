@@ -730,7 +730,11 @@ fn inner_html_and_element_reflection_reach_the_real_tree() -> TestResult {
           && p.attributes.length === 1
           && p.attributes[0].name === 'data-k'
           && p.attributes[0].value === 'v'
-          && Array.isArray(p.attributes);
+          // WHATWG DOM §4.9: `Element.attributes` is a live `NamedNodeMap`, not
+          // an array; the indexed properties are the map's own entries.
+          && p.attributes instanceof NamedNodeMap
+          && typeof p.attributes.item === 'function'
+          && Array.isArray(p.attributes) === false;
         var attributeMethodsOk = p.hasAttribute('data-k') === true
           && p.hasAttribute('missing') === false
           && p.getAttributeNames().length === 1;

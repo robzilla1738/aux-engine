@@ -12,8 +12,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use ae_testing::test262::{
-    Test262Case, Test262Tier, Test262Tier0Oracle, collect_test262_files, load_selected_test262_cases,
-    load_test262_case, load_test262_cases, run_test262_parity_matrix_parallel,
+    Test262Case, Test262Tier, Test262Tier0Oracle, load_selected_test262_cases,
     run_test262_tier_matrix_parallel, test262_parity_matrix_json,
 };
 use ae_testing::test262_vm::AeJsVmTest262Executor;

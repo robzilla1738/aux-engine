@@ -65,7 +65,7 @@ fn layout_document<'a>(
     children: Vec<Node<'a>>,
 ) -> Result<FragmentTree, String> {
     let root = ElementNode {
-                   node: None,
+        node: None,
         name: "html",
         style: root_style,
         children,

@@ -802,18 +802,20 @@ mod tests {
         // Arm64 has no FREM and the leaf has no branches, so a runtime
         // remainder cannot be emitted exactly; B0 makes it a typed refusal
         // instead of publishing a wrong value.
-        let source =
-            "function f(n) { var i = 0, s = 7; while (i < n) { s = s % 4 + 0.5; i = i + 1; } return s; } f(5);";
+        let source = "function f(n) { var i = 0, s = 7; while (i < n) { s = s % 4 + 0.5; i = i + 1; } return s; } f(5);";
         let expected = interpreted(source)?;
         let mut realm = osr_realm(1)?;
         let outcome = realm.eval(source)?;
         assert_eq!(outcome.value, expected);
         let report = realm.osr_report();
         assert!(report.entries == 0, "{report:?}");
-        assert!(matches!(
-            report.unsupported.first().map(|record| &record.reason),
-            Some(Unsupported::Codegen(_))
-        ), "{report:?}");
+        assert!(
+            matches!(
+                report.unsupported.first().map(|record| &record.reason),
+                Some(Unsupported::Codegen(_))
+            ),
+            "{report:?}"
+        );
         Ok(())
     }
 

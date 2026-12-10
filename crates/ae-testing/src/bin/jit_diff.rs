@@ -350,7 +350,9 @@ fn compare_cell(cell: &Test262TierCell, reference: Option<&JsCompletion>) -> Tie
                 TierComparison::DeoptWithoutReference
             }
         }
-        Test262BaselineState::Unreported | Test262BaselineState::Emitted | Test262BaselineState::Osr => match &cell.outcome {
+        Test262BaselineState::Unreported
+        | Test262BaselineState::Emitted
+        | Test262BaselineState::Osr => match &cell.outcome {
             Err(message) => TierComparison::TierError {
                 message: message.clone(),
             },

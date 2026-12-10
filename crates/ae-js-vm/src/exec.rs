@@ -1815,6 +1815,7 @@ mod dom_attr;
 mod dom_event;
 mod dom_parser;
 mod dom_range;
+mod dom_range_data;
 mod exec_eval;
 mod exec_run;
 mod forms_api;

@@ -875,6 +875,31 @@ pub trait DomHost {
     /// `Node.textContent` setter, WHATWG DOM §4.4. A document is a no-op and
     /// is handled by the VM before this method runs.
     fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError>;
+    /// `Text.splitText(offset)`, WHATWG DOM §4.11, split a `Text` node.
+    ///
+    /// `node` is a `Text` handle, branded by the VM. The host shortens it to the
+    /// first `offset` code units, creates the tail node, inserts it after `node`
+    /// when `node` has a parent, rewrites every live range and the selection
+    /// (including the parent-index point the insertion creates), and queues the
+    /// `characterData` record. Returns the new node's handle.
+    ///
+    /// A host that cannot maintain the live range registry reports
+    /// `NotSupportedError` instead of splitting without the §4.11 step 7 steps.
+    fn split_text(&mut self, _node: u64, _offset: u32) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "splitText is not implemented by this host".to_owned(),
+        ))
+    }
+    /// `Node.normalize()`, WHATWG DOM §4.4.
+    ///
+    /// The host removes empty `Text` descendants and merges each run of
+    /// contiguous `Text` siblings into the first node of the run, rewriting live
+    /// range and selection points exactly as §4.4 steps 5–6 require.
+    fn normalize(&mut self, _node: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "normalize is not implemented by this host".to_owned(),
+        ))
+    }
     /// `Node.removeChild(child)`, WHATWG DOM §4.2.3 pre-remove.
     fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
     /// `Node.nodeType`, WHATWG DOM §4.4.
@@ -8330,6 +8355,138 @@ mod dom_tests {
             Ok(created)
         }
 
+        /// The next sibling of `node`, read from its parent's child list.
+        fn sibling_after(&self, node: u64) -> Result<Option<u64>, DomHostError> {
+            let Some(parent) = self.parent_of(node)? else {
+                return Ok(None);
+            };
+            let index = self.child_index(parent, node)?;
+            let after = index.checked_add(1).ok_or_else(Self::too_large)?;
+            Ok(self
+                .child_list(parent)?
+                .get(usize::try_from(after).unwrap_or(usize::MAX))
+                .copied())
+        }
+
+        /// Spec: WHATWG DOM §4.11, split a `Text` node with the live range steps.
+        ///
+        /// A parentless node still splits: the tail node is returned detached and
+        /// only the character data changes. Points past the split inside `node`
+        /// move to the tail; when the node is linked, the parent point at the
+        /// insertion index advances by one (§4.11 step 7.4–7.5).
+        fn split_text_node(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
+            if self.node_kind(node)? != 3 {
+                return Err(DomHostError::TypeMismatch(
+                    "node is not a Text node".to_owned(),
+                ));
+            }
+            let length = self.node_len(node)?;
+            if offset > length {
+                return Err(DomHostError::IndexSize(
+                    "offset is past the node's length".to_owned(),
+                ));
+            }
+            let data = self.data(node)?;
+            let head = Self::utf16_slice(&data, 0, offset);
+            let tail = Self::utf16_slice(&data, offset, length);
+            let created = self.new_data(3, &tail);
+            self.set_data(node, &head)?;
+            let Some(parent) = self.parent_of(node)? else {
+                return Ok(created);
+            };
+            let index = self.child_index(parent, node)?;
+            let after = index.checked_add(1).ok_or_else(Self::too_large)?;
+            let next = self
+                .child_list(parent)?
+                .get(usize::try_from(after).unwrap_or(usize::MAX))
+                .copied();
+            self.insert_before(parent, created, next)?;
+            for slot in &mut self.ranges {
+                let Some(range) = &mut slot.range else {
+                    continue;
+                };
+                for point in [&mut range.start, &mut range.end] {
+                    if point.0 == node && point.1 > offset {
+                        point.0 = created;
+                        point.1 = point
+                            .1
+                            .checked_sub(offset)
+                            .ok_or_else(|| Self::too_large())?;
+                    }
+                    if point.0 == parent && point.1 == after {
+                        point.1 = point.1.checked_add(1).ok_or_else(|| Self::too_large())?;
+                    }
+                }
+            }
+            Ok(created)
+        }
+
+        /// Spec: WHATWG DOM §4.4, `normalize()`, with the §4.4 steps 5–6 range
+        /// rewrites.
+        fn normalize_node(&mut self, node: u64) -> Result<(), DomHostError> {
+            self.any(node)?;
+            let mut text_nodes = Vec::new();
+            for candidate in self.preorder(node)? {
+                if candidate != node && self.node_kind(candidate)? == 3 {
+                    text_nodes.push(candidate);
+                }
+            }
+            for text in text_nodes {
+                if self.parent_of(text)?.is_none() {
+                    continue;
+                }
+                let length = self.node_len(text)?;
+                if length == 0 {
+                    self.detach(text);
+                    continue;
+                }
+                let mut following = Vec::new();
+                let mut cursor = self.sibling_after(text)?;
+                while let Some(current) = cursor {
+                    if self.node_kind(current)? != 3 {
+                        break;
+                    }
+                    following.push(current);
+                    cursor = self.sibling_after(current)?;
+                }
+                let mut data = self.data(text)?;
+                for current in &following {
+                    data.push_str(&self.data(*current)?);
+                }
+                self.set_data(text, &data)?;
+                let parent = self.parent_of(text)?.ok_or_else(|| {
+                    DomHostError::Host("normalized text node has no parent".to_owned())
+                })?;
+                let mut offset = length;
+                for current in &following {
+                    let index = self.child_index(parent, *current)?;
+                    for slot in &mut self.ranges {
+                        let Some(range) = &mut slot.range else {
+                            continue;
+                        };
+                        for point in [&mut range.start, &mut range.end] {
+                            if point.0 == *current {
+                                point.0 = text;
+                                point.1 = offset
+                                    .checked_add(point.1)
+                                    .ok_or_else(|| Self::too_large())?;
+                            } else if point.0 == parent && point.1 == index {
+                                point.0 = text;
+                                point.1 = offset;
+                            }
+                        }
+                    }
+                    offset = offset
+                        .checked_add(self.node_len(*current)?)
+                        .ok_or_else(|| Self::too_large())?;
+                }
+                for current in following {
+                    self.detach(current);
+                }
+            }
+            Ok(())
+        }
+
         /// Spec: WHATWG DOM §5.6, the extract/clone steps.
         fn extract_range(
             &mut self,
@@ -9047,6 +9204,14 @@ mod dom_tests {
                     Ok(())
                 }
             }
+        }
+
+        fn split_text(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
+            self.split_text_node(node, offset)
+        }
+
+        fn normalize(&mut self, node: u64) -> Result<(), DomHostError> {
+            self.normalize_node(node)
         }
 
         fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
@@ -11448,6 +11613,104 @@ mod dom_tests {
             "errorName(function () {
                CharacterData.prototype.substringData.call(new Comment('x'), 9, 0);
              }) === 'IndexSizeError'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// `Text.splitText()` and `Node.normalize()` over the bridge.
+    ///
+    /// Spec: WHATWG DOM §4.11 (split a `Text` node) and §4.4 (`normalize()`).
+    /// The test host mirrors `ae-dom`'s live range steps, so a registered range
+    /// must follow the split and the merge instead of staying a snapshot.
+    #[test]
+    fn dom_split_text_and_normalize() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var parent = document.createElement('div');
+            document.body.appendChild(parent);
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            ",
+        )?;
+
+        for source in [
+            // `splitText` is a `Text` member with Web IDL's required argument.
+            "typeof new Comment('x').splitText === 'undefined'",
+            "typeof Object.getOwnPropertyDescriptor(Text.prototype, 'splitText').value === 'function'",
+            "throwsType(function () { Text.prototype.splitText.call(new Comment('x'), 0); })",
+            "throwsType(function () { Text.prototype.splitText.call(document.createElement('div'), 0); })",
+            "throwsType(function () { new Text('abc').splitText(); })",
+            "errorName(function () { new Text('abc').splitText(4); }) === 'IndexSizeError'",
+            // The split keeps the head, returns the tail, and a detached node
+            // still splits (§4.11 step 7 guards only the insertion).
+            "(function () { var text = new Text('abcdef'); var tail = text.splitText(2);\
+               return text.data === 'ab' && tail.data === 'cdef' &&\
+                 tail.parentNode === null && tail instanceof Text; })()",
+            // A linked split inserts the tail after the original and moves a
+            // range point that sat past the split offset.
+            "(function () { var text = new Text('abcdef'); parent.appendChild(text);\
+               var range = document.createRange();\
+               range.setStart(text, 4); range.setEnd(text, 5);\
+               var tail = text.splitText(3);\
+               return text.data === 'abc' && tail.data === 'def' &&\
+                 text.nextSibling === tail && tail.previousSibling === text &&\
+                 range.startContainer === tail && range.startOffset === 1 &&\
+                 range.endContainer === tail && range.endOffset === 2; })()",
+            // A parent-index point at the insertion slot advances by one.
+            "(function () { parent.textContent = ''; var head = new Text('xy');\
+               parent.appendChild(head); var slot = document.createRange();\
+               slot.setStart(parent, 1); slot.setEnd(parent, 1);\
+               var tail = head.splitText(1);\
+               return slot.startContainer === parent && slot.startOffset === 2 &&\
+                 tail.parentNode === parent && parent.childNodes.length === 2; })()",
+            // normalize() drops the empty text and merges the rest.
+            "(function () { parent.textContent = ''; parent.appendChild(new Text(''));\
+               parent.appendChild(new Text('ab')); parent.appendChild(new Text('cd'));\
+               parent.normalize();\
+               return parent.childNodes.length === 1 && parent.firstChild.data === 'abcd'; })()",
+            // A live range that spans merged nodes keeps its position.
+            "(function () { parent.textContent = '';\
+               parent.appendChild(new Text('A')); parent.appendChild(new Text('BB'));\
+               parent.appendChild(new Text('CCC')); parent.appendChild(new Text('DDDD'));\
+               var span = document.createRange();\
+               span.setStart(parent.childNodes[0], 0);\
+               span.setEnd(parent.childNodes[3], 4);\
+               parent.normalize();\
+               return span.startContainer === parent.firstChild && span.startOffset === 0 &&\
+                 span.endContainer === parent.firstChild && span.endOffset === 10; })()",
+            // A parent-index point inside the run becomes an offset in the
+            // merged node (§4.4 step 6.3).
+            "(function () { parent.textContent = '';\
+               parent.appendChild(document.createElement('span'));\
+               parent.appendChild(new Text('A')); parent.appendChild(new Text('BB'));\
+               parent.appendChild(new Text('CCC')); parent.appendChild(new Text('DDDD'));\
+               parent.appendChild(document.createElement('span'));\
+               var indices = document.createRange();\
+               indices.setStart(parent, 3); indices.setEnd(parent, 4);\
+               parent.normalize();\
+               return indices.startContainer === parent.childNodes[1] &&\
+                 indices.startOffset === 3 && indices.endContainer === parent.childNodes[1] &&\
+                 indices.endOffset === 6; })()",
+            // normalize() is a Node member, so every wrapper has it.
+            "typeof document.normalize === 'function' && typeof new Comment('x').normalize === 'function'",
+            "document.normalize() === undefined && parent.normalize() === undefined",
+            // A comment breaks a text run and is never merged.
+            "(function () { parent.textContent = ''; parent.appendChild(new Text('a'));\
+               parent.appendChild(new Comment('-')); parent.appendChild(new Text('b'));\
+               parent.normalize();\
+               return parent.childNodes.length === 3 && parent.childNodes[0].data === 'a' &&\
+                 parent.childNodes[2].data === 'b'; })()",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

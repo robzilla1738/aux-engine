@@ -529,6 +529,10 @@ pub(crate) const N_DOM_DELETE_DATA: u32 = 998;
 pub(crate) const N_DOM_REPLACE_DATA: u32 = 999;
 /// `CharacterData.substringData(offset, count)`.
 pub(crate) const N_DOM_SUBSTRING_DATA: u32 = 1000;
+/// `Text.splitText(offset)`, WHATWG DOM §4.11.
+pub(crate) const N_DOM_SPLIT_TEXT: u32 = 2563;
+/// `Node.normalize()`, WHATWG DOM §4.4.
+pub(crate) const N_DOM_NORMALIZE: u32 = 2564;
 /// `ChildNode.before(...nodes)`.
 pub(crate) const N_DOM_BEFORE: u32 = 1001;
 /// `ChildNode.after(...nodes)`.
@@ -5651,6 +5655,8 @@ pub(crate) fn call<'gc>(
         N_DOM_DELETE_DATA => vm.dom_delete_data(this, arg(0), arg(1), args.len()),
         N_DOM_REPLACE_DATA => vm.dom_replace_data(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_SUBSTRING_DATA => vm.dom_substring_data(this, arg(0), arg(1), args.len()),
+        N_DOM_SPLIT_TEXT => vm.dom_split_text(this, arg(0), args.len()),
+        N_DOM_NORMALIZE => vm.dom_normalize(this),
         N_DOM_BEFORE => vm.dom_before(this, args),
         N_DOM_AFTER => vm.dom_after(this, args),
         N_DOM_REPLACE_WITH => vm.dom_replace_with(this, args),
@@ -13328,6 +13334,13 @@ pub(crate) fn install_dom(
                 id: N_DOM_DISPATCH_EVENT,
                 length: 1,
             },
+            // WHATWG DOM §4.4: `normalize()` merges contiguous `Text`
+            // descendants and drops the empty ones.
+            Method {
+                name: "normalize",
+                id: N_DOM_NORMALIZE,
+                length: 0,
+            },
         ],
     )?;
     for (key, id) in [
@@ -14069,6 +14082,20 @@ pub(crate) fn install_dom(
     )?;
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
+    install(
+        scope,
+        text_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        // WHATWG DOM §4.11: `splitText(offset)` is declared by `Text`, not by
+        // `CharacterData`, so only a `Text` wrapper reaches it.
+        &[Method {
+            name: "splitText",
+            id: N_DOM_SPLIT_TEXT,
+            length: 1,
+        }],
+    )?;
     let text_ctor = def_constructible_interface(
         scope,
         "Text",

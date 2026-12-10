@@ -1013,6 +1013,17 @@ impl DomHost for RuntimeDomHost {
         self.with_at(index, |document| document.set_text_content(slot, text))
     }
 
+    fn split_text(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
+        let (index, slot) = unpack(node);
+        let created = self.with_at(index, |document| document.split_text(slot, offset))?;
+        Ok(pack_in(index, created))
+    }
+
+    fn normalize(&mut self, node: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(node);
+        self.with_at(index, |document| document.normalize(slot))
+    }
+
     fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
         let (index, parent_slot) = unpack(parent);
         let (child_document, child_slot) = unpack(child);

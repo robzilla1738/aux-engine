@@ -16,7 +16,9 @@
 //! anonymous boxes. Those layout-generated fragments normally have no entry in
 //! the style table. The builder never invents a style for them: a missing entry
 //! paints no background of its own, which is exactly the CSS result for
-//! anonymous boxes (CSS 2.2 §9.2.1.1) and line boxes. Generation numbers are
+//! anonymous boxes (CSS 2.2 §9.2.1.1) and line boxes. A text fragment is the
+//! exception to "no entry": it paints glyph runs, so the caller must key it with
+//! the computed style that shaped its run (see [`text`]). Generation numbers are
 //! ignored by construction: a fragment tree is an immutable snapshot, so there
 //! is no recycled-handle ABA problem to defend against.
 //!
@@ -24,10 +26,12 @@
 //!
 //! Fragments are visited in tree pre-order, so every box paints its background
 //! before its descendants paint theirs. That matches CSS 2.2 Appendix E for the
-//! in-flow, non-positioned, non-floating subset this phase covers. Stacking
-//! contexts, positioned descendants, float and inline paint phases, and
-//! fragmentation resumption are not reordered or approximated here; those
-//! phases extend this traversal instead of bypassing it.
+//! in-flow, non-positioned, non-floating subset this phase covers. A text
+//! fragment's glyph run paints at the fragment's own pre-order position: after
+//! its ancestors' backgrounds and before its next sibling's. Stacking contexts,
+//! positioned descendants, float and inline paint phases, and fragmentation
+//! resumption are not reordered or approximated here; those phases extend this
+//! traversal instead of bypassing it.
 //!
 //! # Paint property trees
 //!
@@ -48,14 +52,18 @@
 //!
 //! The current phase records one solid [`DisplayItemKind::SolidRect`] per box
 //! fragment whose computed `background-color` is a resolved, non-transparent
-//! color. The rect is the fragment's border box, matching a `background-clip:
-//! border-box` default; any other computed `background-clip` is reported as
-//! unresolved rather than painted with the wrong area. Border and outline geometry, glyph runs
-//! for text fragments, and background images and gradients are not implemented in this phase.
-//! A box whose `background-color` or `border-radius` cannot be resolved or painted exactly is
-//! counted rather than silently coerced, and glyph runs and image backgrounds extend
-//! [`DisplayItemKind`] and the per-fragment emission step in [`DisplayListBuilder::build`].
-//! The root element's background is recorded as its border box only; canvas propagation
+//! color, one [`DisplayItemKind::GlyphRun`] per exactly resolvable text
+//! fragment, and paint property nodes for transforms, opacity groups, and
+//! overflow clips. Box rects are the fragment's border box, matching a
+//! `background-clip: border-box` default; any other computed `background-clip`
+//! is reported as unresolved rather than painted with the wrong area. Border,
+//! border-radius, and outline geometry and background images/gradients are not
+//! implemented in this phase; they extend [`DisplayItemKind`] and the
+//! per-fragment emission step in [`DisplayListBuilder::build`], and none of them
+//! is stubbed with an approximate item. A box whose `background-color` cannot be
+//! resolved or painted exactly is counted in [`BuildDiagnostics`] rather than
+//! silently coerced. The root element's background is recorded as its border box
+//! only; canvas propagation
 //! (CSS 2.2 §14.2) is not implemented in this phase.
 //!
 //! Stacking contexts and `z-index` ordering are **not** implemented: items stay in fragment
@@ -78,6 +86,8 @@ use ae_style::computed::PropertyValue;
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
 
 pub mod effects;
+
+pub mod text;
 
 /// Computed styles keyed by fragment identity.
 ///
@@ -130,6 +140,7 @@ pub struct DisplayListBuilder<'a> {
     diagnostics: BuildDiagnostics,
     properties: PaintPropertyTrees,
     property_diagnostics: effects::PropertyDiagnostics,
+    text: text::TextDiagnostics,
 }
 
 impl<'a> DisplayListBuilder<'a> {
@@ -142,6 +153,7 @@ impl<'a> DisplayListBuilder<'a> {
             diagnostics: BuildDiagnostics::default(),
             properties: PaintPropertyTrees::new(),
             property_diagnostics: effects::PropertyDiagnostics::default(),
+            text: text::TextDiagnostics::default(),
         }
     }
 
@@ -156,6 +168,7 @@ impl<'a> DisplayListBuilder<'a> {
             properties: PaintPropertyTrees::new(),
             diagnostics: BuildDiagnostics::default(),
             property_diagnostics: effects::PropertyDiagnostics::default(),
+            text: text::TextDiagnostics::default(),
             items: Vec::new(),
             index: 0,
         };
@@ -163,10 +176,12 @@ impl<'a> DisplayListBuilder<'a> {
             &self.fragments.root,
             effects::PropertyContext::root(),
             false,
+            false,
         );
         self.properties = recorder.properties;
         self.diagnostics = recorder.diagnostics;
         self.property_diagnostics = recorder.property_diagnostics;
+        self.text = recorder.text;
         DisplayList {
             items: recorder.items,
         }
@@ -193,6 +208,12 @@ impl<'a> DisplayListBuilder<'a> {
     pub fn property_diagnostics(&self) -> &effects::PropertyDiagnostics {
         &self.property_diagnostics
     }
+
+    /// Returns the text-painting counters from the most recent [`Self::build`].
+    #[must_use]
+    pub fn text_diagnostics(&self) -> &text::TextDiagnostics {
+        &self.text
+    }
 }
 
 /// Builds a paint-order display list from a laid-out fragment tree.
@@ -217,16 +238,24 @@ struct Recorder<'a> {
     properties: PaintPropertyTrees,
     diagnostics: BuildDiagnostics,
     property_diagnostics: effects::PropertyDiagnostics,
+    text: text::TextDiagnostics,
     items: Vec<DisplayItem>,
     index: u32,
 }
 
 impl Recorder<'_> {
-    /// Visits `fragment` in pre-order, installing property nodes and emitting its background.
+    /// Visits `fragment` in pre-order, installing property nodes and emitting its paint.
     ///
     /// `suppressed` carries an unsupported ancestor property down the subtree: the walk still
-    /// counts fragments and unsupported values, but paints nothing.
-    fn walk(&mut self, fragment: &Fragment, context: effects::PropertyContext, suppressed: bool) {
+    /// counts fragments and unsupported values, but paints nothing. `in_math` marks `MathML`
+    /// descendants, whose glyphs layout scaled without recording the used size.
+    fn walk(
+        &mut self,
+        fragment: &Fragment,
+        context: effects::PropertyContext,
+        suppressed: bool,
+        in_math: bool,
+    ) {
         let slot = fragment_slot(self.index);
         self.index = self.index.saturating_add(1);
         self.diagnostics.fragments += 1;
@@ -259,7 +288,7 @@ impl Recorder<'_> {
             );
             children_context = installed.children;
             children_suppressed = suppressed || installed.suppress_children;
-            if paints_background(style) {
+            if paints_visible(style) {
                 self.emit_background(
                     fragment.rect,
                     slot,
@@ -271,8 +300,26 @@ impl Recorder<'_> {
             }
         }
 
+        // A text fragment paints its shaped glyphs; it never contributes a box
+        // background. A suppressed ancestor property suppresses text as well.
+        if matches!(fragment.kind, FragmentKind::Text) {
+            if suppressed {
+                self.text.hidden_text_fragments += 1;
+            } else {
+                text::emit_text(
+                    fragment,
+                    slot,
+                    style.map(Arc::as_ref),
+                    in_math,
+                    &mut self.text,
+                    &mut self.items,
+                );
+            }
+        }
+
+        let child_in_math = in_math || matches!(fragment.kind, FragmentKind::Math);
         for child in &fragment.children {
-            self.walk(child, children_context, children_suppressed);
+            self.walk(child, children_context, children_suppressed, child_in_math);
         }
     }
 
@@ -359,11 +406,11 @@ fn is_box(kind: &FragmentKind) -> bool {
     }
 }
 
-/// Whether the resolved `visibility` lets this box paint.
+/// Whether the resolved `visibility` lets this fragment paint.
 ///
 /// Spec: CSS 2.2 §11.2 — `hidden` boxes take up space but paint nothing, and
 /// descendants may opt back in, so this decision stays per fragment.
-fn paints_background(style: &ComputedStyle) -> bool {
+fn paints_visible(style: &ComputedStyle) -> bool {
     match style.get("visibility") {
         Some(PropertyValue::Keyword(keyword)) => {
             !keyword.eq_ignore_ascii_case("hidden") && !keyword.eq_ignore_ascii_case("collapse")

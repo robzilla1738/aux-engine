@@ -1,0 +1,1430 @@
+//! Glyph-run display items for laid-out text fragments.
+//!
+//! `emit_text` turns one [`FragmentKind::Text`](ae_layout::FragmentKind::Text)
+//! fragment into one [`DisplayItemKind::GlyphRun`] item. Layout has already
+//! shaped and positioned every glyph; paint never re-shapes, re-orders, or
+//! substitutes anything. The run is a straight transcription of
+//! [`PositionedGlyph`] coordinates plus the computed style values a rasterizer
+//! needs to bind the glyph ids to a face and draw the text.
+//!
+//! # Run identity
+//!
+//! `ae-layout` emits exactly one text fragment per shaped run
+//! (`inline::Painter::paint_text`), so a fragment is by construction contiguous
+//! in style and face, and paint emits exactly one run per fragment. The item's
+//! [`NodeSlot`] is the text fragment's pre-order index, so a run stays attached
+//! to the fragment that produced it even when adjacent fragments share a style.
+//! Runs are not merged: merging would break fragment identity, and concatenating
+//! glyph lists silently across fragment boundaries is exactly the approximation
+//! this phase forbids.
+//!
+//! # Style contract
+//!
+//! A text fragment carries no style of its own, so the caller must key
+//! [`StyleMap`](super::StyleMap) at the text fragment's pre-order index with the
+//! computed style that produced its run (the inline element the text belongs
+//! to). That is the only way paint can know the face, size, color, and
+//! decorations without guessing from an ancestor, which would be wrong for any
+//! nested inline. A text fragment with no entry is counted as
+//! [`TextDiagnostics::unstyled_text_fragments`] and paints nothing.
+//!
+//! # Geometry
+//!
+//! Glyph `x`/`y` are copied from the fragment in the fragment tree's coordinate
+//! space, narrowed to the `f32` render space (the same precision every raster
+//! primitive uses). The reported baseline is the `y` of the run's first glyph;
+//! glyphs deliberately keep their own `y` because mark positioning can move a
+//! glyph off that baseline. Runs whose geometry is not representable in `f32`
+//! are counted in [`TextDiagnostics::invalid_geometry`], never clamped.
+//!
+//! Missing glyphs are kept exactly as shaped: `glyph_id` stays `u32::MAX` where
+//! the font had no `cmap` entry, and the `missing` flag is preserved and counted
+//! in [`TextDiagnostics::missing_glyphs`]. Paint never falls back to a
+//! substitute glyph.
+//!
+//! # Decorations
+//!
+//! `text-decoration-line` resolves to zero or more of underline, overline, and
+//! line-through. Each line carries the computed `text-decoration-color`,
+//! `text-decoration-style`, `text-decoration-thickness`, and (for underlines)
+//! `text-underline-offset`. Thickness and offset are either an exact CSS pixel
+//! value ([`DecorationMetric::Px`]) or the computed keyword `auto`
+//! ([`DecorationMetric::Auto`]), which means "use the face's suggested metric":
+//! paint has no font tables, so it must not invent a number. Offsets are
+//! measured from the run baseline toward the bottom of the page, matching the
+//! `ae_text::DecorationMetrics` positive-down convention.
+//!
+//! Painting order inside the item follows CSS Text Decoration 4 §5.1: underlines
+//! and overlines paint below the glyphs, line-throughs above them. Decoration
+//! continuity across several fragments of one decorating box is not averaged
+//! here; each fragment carries the segment its own computed style produces.
+//!
+//! # Remaining gaps
+//!
+//! Text inside a `MathML` box is skipped and counted
+//! ([`TextDiagnostics::math_scaled_text`]): layout scales those glyphs by
+//! `scriptlevel`/large-operator factors that the fragment does not record, so the
+//! computed `font-size` is not the size the glyphs were shaped at. Blink is
+//! ignored, as conforming user agents may do (CSS Text Decoration 4 §2.1).
+//! Text-range and glyph-ink hit testing are not part of this phase.
+//!
+//! Spec: CSS 2.2 §16.3.1 (text decoration), CSS Text Decoration 4 §2.1–§2.5,
+//! §2.8, and §5.1 (line, style, color, thickness, offset, and painting order),
+//! CSS Fonts 4 §2.2–§2.4 and §5.2 (weight, stretch, style, absolute sizes),
+//! CSS Color 4 §3.1 and §4.4 (initial color, `currentcolor`), CSS 2.2 §11.2
+//! (`visibility`), and Aux Engine SPEC §13.
+
+use ae_base::NodeSlot;
+use ae_css::color::Rgba;
+use ae_css::parser::ComponentValue;
+use ae_css::tokenizer::Token;
+use ae_css::{LengthPercentage, LengthUnit};
+use ae_layout::{Fragment, PositionedGlyph};
+use ae_raster::{Color, LinearColor, Rect};
+use ae_style::ComputedStyle;
+use ae_style::computed::PropertyValue;
+
+use crate::display::{DisplayItem, DisplayItemKind};
+use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
+
+/// Identity of the CSS font face a run was shaped with.
+///
+/// Paint carries the requested face identity rather than an opaque font handle:
+/// the shaped glyph ids in [`GlyphRun::glyphs`] are only meaningful together
+/// with the face they came from, and resolving that face needs the embedder's
+/// font set, which paint does not own. The fields mirror the resolved
+/// `ae-layout`/`ae-text` font query fields that select a face: family list,
+/// weight, italic, stretch, and size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFaceId {
+    /// `font-family` list in cascade order. Empty means the UA default face.
+    pub families: Vec<String>,
+    /// Computed `font-weight`, `1..=1000`. `400` is `normal`.
+    pub weight: u16,
+    /// Computed `font-style` is `italic` or `oblique`.
+    pub italic: bool,
+    /// Computed `font-stretch` percentage. `100` is `normal`.
+    pub stretch: f32,
+    /// Used font size in CSS pixels.
+    pub size_px: f32,
+}
+
+/// One shaped glyph in the fragment tree's paint space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapedGlyph {
+    /// Font glyph id, `u32::MAX` when the face had no `cmap` entry.
+    pub glyph_id: u32,
+    /// UTF-8 byte index in the shaped string.
+    pub cluster: u32,
+    /// Ink origin on the baseline.
+    pub x: f32,
+    /// Baseline, `y` down.
+    pub y: f32,
+    /// Horizontal advance in CSS pixels.
+    pub advance: f32,
+    /// The cluster was kept even though the face does not cover it.
+    pub missing: bool,
+}
+
+/// Which line decoration a run paints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDecorationLine {
+    /// A line below the text (`text-decoration-line: underline`).
+    Underline,
+    /// A line above the text (`text-decoration-line: overline`).
+    Overline,
+    /// A line through the text (`text-decoration-line: line-through`).
+    LineThrough,
+}
+
+/// Stroke style of a line decoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDecorationStyle {
+    /// A single solid stroke (`solid`, the initial value).
+    Solid,
+    /// Two parallel solid strokes (`double`).
+    Double,
+    /// A dotted stroke (`dotted`).
+    Dotted,
+    /// A dashed stroke (`dashed`).
+    Dashed,
+    /// A wavy stroke (`wavy`).
+    Wavy,
+}
+
+/// A resolved decoration measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecorationMetric {
+    /// An exact CSS pixel value from the computed style.
+    Px(f32),
+    /// The computed keyword `auto`: the face's suggested metric applies.
+    Auto,
+}
+
+/// One line decoration across a glyph run.
+///
+/// `offset` is measured from the run baseline toward the bottom of the page.
+/// Underlines use the computed `text-underline-offset`; overlines and
+/// line-throughs have no offset property, so their position comes from the
+/// face metrics and is always [`DecorationMetric::Auto`].
+///
+/// A [`DecorationMetric::Px`] thickness is an exact computed length; the raster
+/// layer floors it at one device pixel as CSS Text Decoration 4 §2.4 requires,
+/// because the device scale is not known here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextDecoration {
+    /// Which line this is.
+    pub line: TextDecorationLine,
+    /// Computed stroke style.
+    pub style: TextDecorationStyle,
+    /// Straight-alpha linear-light decoration color.
+    pub color: LinearColor,
+    /// Stroke thickness.
+    pub thickness: DecorationMetric,
+    /// Offset from the baseline, positive downward.
+    pub offset: DecorationMetric,
+}
+
+/// One contiguous run of shaped glyphs, with its face and decorations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphRun {
+    /// The layout text fragment's box, used as the conservative cull bounds.
+    pub bounds: Rect,
+    /// Face the glyph ids were shaped with, at [`FontFaceId::size_px`].
+    pub face: FontFaceId,
+    /// Straight-alpha linear-light text color.
+    pub color: LinearColor,
+    /// Baseline of the run, `y` of its first glyph; `y` down.
+    pub baseline: f32,
+    /// Glyphs in visual order, exactly as laid out.
+    pub glyphs: Vec<ShapedGlyph>,
+    /// Decoration lines for this run, painted per CSS Text Decoration 4 §5.1.
+    pub decorations: Vec<TextDecoration>,
+}
+
+/// Coverage counters for text painting.
+///
+/// Counters are reset by every [`super::DisplayListBuilder::build`] and are
+/// reported independently of [`super::BuildDiagnostics`] so background-only
+/// callers keep their existing accounting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextDiagnostics {
+    /// Text fragments visited.
+    pub text_fragments: usize,
+    /// Text fragments that emitted a glyph run.
+    pub glyph_runs: usize,
+    /// Text fragments with no [`super::StyleMap`] entry.
+    pub unstyled_text_fragments: usize,
+    /// Text fragments skipped because a font property was not resolvable.
+    pub unresolved_faces: usize,
+    /// Text fragments skipped because the text color was not resolvable.
+    pub unresolved_colors: usize,
+    /// Text fragments skipped because their geometry was not representable.
+    pub invalid_geometry: usize,
+    /// Text fragments skipped because `visibility` hides them.
+    pub hidden_text_fragments: usize,
+    /// Text fragments skipped because they carry `MathML` scaling.
+    pub math_scaled_text: usize,
+    /// Glyphs kept with `missing = true` (never substituted).
+    pub missing_glyphs: usize,
+    /// Decoration lines emitted.
+    pub decoration_lines: usize,
+    /// Runs whose decoration values were not resolvable; no lines were emitted.
+    pub unresolved_decorations: usize,
+}
+
+/// A style value paint cannot resolve exactly in this phase.
+struct Unresolved;
+
+/// Emits the glyph run for one text fragment, if it is fully resolvable.
+///
+/// `in_math` is true when a `MathML` box is an ancestor: layout scales those
+/// glyphs in a way the fragment does not record, so paint counts the fragment
+/// instead of rendering it at the wrong size.
+pub(super) fn emit_text(
+    fragment: &Fragment,
+    slot: NodeSlot,
+    style: Option<&ComputedStyle>,
+    in_math: bool,
+    diagnostics: &mut TextDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    diagnostics.text_fragments += 1;
+    let Some(style) = style else {
+        diagnostics.unstyled_text_fragments += 1;
+        return;
+    };
+    if in_math {
+        diagnostics.math_scaled_text += 1;
+        return;
+    }
+    if !super::paints_visible(style) {
+        diagnostics.hidden_text_fragments += 1;
+        return;
+    }
+    let Ok(face) = face_id(style) else {
+        diagnostics.unresolved_faces += 1;
+        return;
+    };
+    let Ok(color) = text_color(style) else {
+        diagnostics.unresolved_colors += 1;
+        return;
+    };
+    let Some(bounds) = super::paint_rect(fragment.rect) else {
+        diagnostics.invalid_geometry += 1;
+        return;
+    };
+    let mut glyphs = Vec::with_capacity(fragment.glyphs.len());
+    for glyph in &fragment.glyphs {
+        let Some(shaped) = shaped_glyph(glyph) else {
+            diagnostics.invalid_geometry += 1;
+            return;
+        };
+        glyphs.push(shaped);
+    }
+    let Some(first) = glyphs.first() else {
+        // Layout never builds an empty text fragment; a caller-constructed one
+        // has no baseline and no ink, so it paints nothing.
+        diagnostics.invalid_geometry += 1;
+        return;
+    };
+    diagnostics.missing_glyphs += glyphs.iter().filter(|glyph| glyph.missing).count();
+    let baseline = first.y;
+    let decorations = if let Ok(resolved) = decorations(style, color, face.size_px) {
+        resolved
+    } else {
+        diagnostics.unresolved_decorations += 1;
+        Vec::new()
+    };
+    diagnostics.decoration_lines += decorations.len();
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::GlyphRun(GlyphRun {
+            bounds,
+            face,
+            color,
+            baseline,
+            glyphs,
+            decorations,
+        }),
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
+    diagnostics.glyph_runs += 1;
+}
+
+/// Resolves the face identity a run's glyph ids belong to.
+fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
+    let size_px = font_size_px(style).ok_or(Unresolved)?;
+    let weight = font_weight(style).ok_or(Unresolved)?;
+    let italic = font_italic(style).ok_or(Unresolved)?;
+    let stretch = font_stretch(style).ok_or(Unresolved)?;
+    let size_px = narrow(size_px)
+        .filter(|size| *size >= 0.0)
+        .ok_or(Unresolved)?;
+    let stretch = narrow(stretch)
+        .filter(|stretch| *stretch >= 0.0)
+        .ok_or(Unresolved)?;
+    Ok(FontFaceId {
+        families: font_families(style),
+        weight,
+        italic,
+        stretch,
+        size_px,
+    })
+}
+
+/// Resolves the computed `color`, falling back to the initial `CanvasText`.
+fn text_color(style: &ComputedStyle) -> Result<LinearColor, Unresolved> {
+    let rgba = match style.get("color") {
+        // CSS Color 4 §3.1: the initial `color` is `CanvasText`, which this
+        // engine's cascade resolves to opaque black.
+        None => Rgba::from_u8(0, 0, 0, 255),
+        Some(PropertyValue::Color(rgba)) => *rgba,
+        // CSS Color 4 §4.4: `currentcolor` on `color` itself is treated as
+        // `inherit`, which the resolver already applied; keep the engine's
+        // documented resolution for hand-built styles.
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
+            style.current_color()
+        }
+        Some(_) => return Err(Unresolved),
+    };
+    linear(rgba)
+}
+
+/// Resolves the decoration lines of one run.
+///
+/// Returns no lines when the computed `text-decoration-line` is absent or
+/// `none`. Any single decoration value that cannot be resolved exactly discards
+/// all lines for the run so a partially correct decoration set is never painted.
+fn decorations(
+    style: &ComputedStyle,
+    text_color: LinearColor,
+    size_px: f32,
+) -> Result<Vec<TextDecoration>, Unresolved> {
+    let lines = decoration_lines(style)?;
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let style_value = decoration_style(style)?;
+    let color = decoration_color(style, text_color)?;
+    let em_px = f64::from(size_px);
+    let thickness = decoration_metric(style.get("text-decoration-thickness"), em_px, false)?;
+    // Only underlines read `text-underline-offset`; an unresolvable value must
+    // not discard overlines or line-throughs that do not depend on it.
+    let underline_offset = if lines.contains(&TextDecorationLine::Underline) {
+        decoration_metric(style.get("text-underline-offset"), em_px, true)?
+    } else {
+        DecorationMetric::Auto
+    };
+    Ok(lines
+        .into_iter()
+        .map(|line| TextDecoration {
+            line,
+            style: style_value,
+            color,
+            thickness,
+            offset: match line {
+                TextDecorationLine::Underline => underline_offset,
+                // CSS Text Decoration 4 §2.5 and §2.8: only underlines have a
+                // computed offset; the other lines are placed from face metrics.
+                TextDecorationLine::Overline | TextDecorationLine::LineThrough => {
+                    DecorationMetric::Auto
+                }
+            },
+        })
+        .collect())
+}
+
+/// Parses `text-decoration-line` into the lines it requests.
+fn decoration_lines(style: &ComputedStyle) -> Result<Vec<TextDecorationLine>, Unresolved> {
+    let mut lines = Vec::new();
+    let Some(value) = style.get("text-decoration-line") else {
+        return Ok(lines);
+    };
+    match value {
+        PropertyValue::Keyword(keyword) => push_line(&mut lines, keyword)?,
+        PropertyValue::Tokens(tokens) => {
+            for token in tokens {
+                match token {
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                        push_line(&mut lines, ident)?;
+                    }
+                    _ => return Err(Unresolved),
+                }
+            }
+        }
+        _ => return Err(Unresolved),
+    }
+    Ok(lines)
+}
+
+/// Adds one `text-decoration-line` keyword, rejecting unknown values.
+fn push_line(lines: &mut Vec<TextDecorationLine>, keyword: &str) -> Result<(), Unresolved> {
+    let line = match keyword.to_ascii_lowercase().as_str() {
+        // CSS Text Decoration 4 §2.1: `none` adds no line, and conforming user
+        // agents may simply not blink.
+        "none" | "blink" => return Ok(()),
+        "underline" => TextDecorationLine::Underline,
+        "overline" => TextDecorationLine::Overline,
+        "line-through" => TextDecorationLine::LineThrough,
+        _ => return Err(Unresolved),
+    };
+    if !lines.contains(&line) {
+        lines.push(line);
+    }
+    Ok(())
+}
+
+/// Resolves `text-decoration-style`.
+fn decoration_style(style: &ComputedStyle) -> Result<TextDecorationStyle, Unresolved> {
+    let keyword = match style.get("text-decoration-style") {
+        // CSS Text Decoration 4 §2.2: the initial value is `solid`.
+        None => return Ok(TextDecorationStyle::Solid),
+        Some(PropertyValue::Keyword(keyword)) => keyword.to_ascii_lowercase(),
+        Some(_) => return Err(Unresolved),
+    };
+    match keyword.as_str() {
+        "solid" => Ok(TextDecorationStyle::Solid),
+        "double" => Ok(TextDecorationStyle::Double),
+        "dotted" => Ok(TextDecorationStyle::Dotted),
+        "dashed" => Ok(TextDecorationStyle::Dashed),
+        "wavy" => Ok(TextDecorationStyle::Wavy),
+        _ => Err(Unresolved),
+    }
+}
+
+/// Resolves `text-decoration-color` against the run's text color.
+fn decoration_color(
+    style: &ComputedStyle,
+    text_color: LinearColor,
+) -> Result<LinearColor, Unresolved> {
+    match style.get("text-decoration-color") {
+        // CSS Text Decoration 4 §2.3: the initial value is `currentcolor`.
+        None => Ok(text_color),
+        Some(PropertyValue::Color(rgba)) => linear(*rgba),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
+            Ok(text_color)
+        }
+        Some(_) => Err(Unresolved),
+    }
+}
+
+/// Resolves one decoration length against the run's em size.
+///
+/// `allow_negative` is false for thickness, which CSS requires to be
+/// non-negative (CSS Text Decoration 4 §2.4).
+fn decoration_metric(
+    value: Option<&PropertyValue>,
+    em_px: f64,
+    allow_negative: bool,
+) -> Result<DecorationMetric, Unresolved> {
+    let px = match value {
+        // CSS Text Decoration 4 §2.4/§2.8: the initial value is `auto`.
+        None => return Ok(DecorationMetric::Auto),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("auto") => {
+            return Ok(DecorationMetric::Auto);
+        }
+        Some(value) => length_px(value, em_px).ok_or(Unresolved)?,
+    };
+    if !px.is_finite() || (!allow_negative && px < 0.0) {
+        return Err(Unresolved);
+    }
+    Ok(DecorationMetric::Px(narrow(px).ok_or(Unresolved)?))
+}
+
+/// Resolves a computed length-percentage or token value to CSS pixels.
+///
+/// Only units paint can evaluate without layout context are accepted:
+/// absolute lengths, `em` (the run's own size), and percentages of `1em`
+/// (CSS Text Decoration 4 §2.4/§2.8 define decoration percentages against
+/// `1em`). Root-, line-height-, metrics-, and viewport-relative units and
+/// `calc()` expressions depend on context paint does not have.
+fn length_px(value: &PropertyValue, em_px: f64) -> Option<f64> {
+    match value {
+        PropertyValue::LengthPercentage(length) => length_percentage_px(length, em_px),
+        PropertyValue::Percentage(percent) => Some(percent / 100.0 * em_px),
+        // `text-decoration-thickness` and `text-underline-offset` are not in the
+        // typed length grammar, so the cascade stores their dimensions as tokens.
+        PropertyValue::Tokens(tokens) => {
+            let length = LengthPercentage::parse(tokens).ok()?;
+            length_percentage_px(&length, em_px)
+        }
+        _ => None,
+    }
+}
+
+fn length_percentage_px(length: &LengthPercentage, em_px: f64) -> Option<f64> {
+    match length {
+        LengthPercentage::Length(value, unit) => match unit {
+            LengthUnit::Em => Some(value * em_px),
+            unit => unit.to_px_absolute(*value),
+        },
+        LengthPercentage::Percentage(percent) => Some(percent / 100.0 * em_px),
+        LengthPercentage::Calc(_) => None,
+    }
+}
+
+/// Resolves the used `font-size` in CSS pixels.
+///
+/// Relative `font-size` values resolve against the parent element, which paint
+/// cannot see from a text fragment's own style, so they are reported instead of
+/// guessed. `larger`/`smaller` are relative for the same reason.
+fn font_size_px(style: &ComputedStyle) -> Option<f64> {
+    match style.get("font-size") {
+        None => Some(16.0),
+        Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
+        Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
+            unit.to_px_absolute(*value)
+        }
+        Some(_) => None,
+    }
+}
+
+/// Absolute `font-size` keywords as this engine sizes them, so paint and
+/// `ae-layout` agree on the shaped size.
+///
+/// Spec: CSS Fonts 4 §5.2 (absolute-size mapping is UA-defined).
+fn absolute_font_size(keyword: &str) -> Option<f64> {
+    Some(match keyword.to_ascii_lowercase().as_str() {
+        "xx-small" => 9.6,
+        "x-small" => 12.0,
+        "small" => 16.0 * 8.0 / 9.0,
+        "medium" => 16.0,
+        "large" => 19.2,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "xxx-large" => 48.0,
+        _ => return None,
+    })
+}
+
+/// Resolves `font-weight` to the numeric face weight.
+///
+/// Spec: CSS Fonts 4 §2.2. `bolder`/`lighter` depend on the parent's weight,
+/// which the fragment does not carry.
+fn font_weight(style: &ComputedStyle) -> Option<u16> {
+    match style.get("font-weight") {
+        None => Some(400),
+        Some(PropertyValue::Keyword(keyword)) => match keyword.to_ascii_lowercase().as_str() {
+            "normal" => Some(400),
+            "bold" => Some(700),
+            _ => None,
+        },
+        Some(PropertyValue::Number(number)) => finite_weight(*number),
+        Some(_) => None,
+    }
+}
+
+fn finite_weight(value: f64) -> Option<u16> {
+    if !value.is_finite() {
+        return None;
+    }
+    let rounded = value.round();
+    if !(1.0..=1000.0).contains(&rounded) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let weight = rounded as u16;
+    Some(weight)
+}
+
+/// Resolves `font-style` to the italic flag used for face selection.
+fn font_italic(style: &ComputedStyle) -> Option<bool> {
+    match style.get("font-style") {
+        None => Some(false),
+        Some(PropertyValue::Keyword(keyword)) => match keyword.to_ascii_lowercase().as_str() {
+            "normal" => Some(false),
+            "italic" | "oblique" => Some(true),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
+/// Resolves `font-stretch` to a percentage.
+///
+/// Spec: CSS Fonts 4 §2.3.
+fn font_stretch(style: &ComputedStyle) -> Option<f64> {
+    match style.get("font-stretch") {
+        None => Some(100.0),
+        Some(PropertyValue::Keyword(keyword)) => stretch_keyword(keyword),
+        Some(
+            PropertyValue::Percentage(percent)
+            | PropertyValue::LengthPercentage(LengthPercentage::Percentage(percent)),
+        ) => Some(*percent),
+        Some(_) => None,
+    }
+}
+
+fn stretch_keyword(keyword: &str) -> Option<f64> {
+    Some(match keyword.to_ascii_lowercase().as_str() {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "normal" => 100.0,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        _ => return None,
+    })
+}
+
+/// Reads the `font-family` list in cascade order.
+fn font_families(style: &ComputedStyle) -> Vec<String> {
+    match style.get("font-family") {
+        Some(PropertyValue::Keyword(name)) => vec![name.clone()],
+        Some(PropertyValue::Tokens(tokens)) => family_list(tokens),
+        _ => Vec::new(),
+    }
+}
+
+fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
+    let mut families = Vec::new();
+    let mut current = String::new();
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Comma) => {
+                push_family(&mut families, &mut current);
+            }
+            ComponentValue::PreservedToken(Token::Ident(ident) | Token::String(ident)) => {
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(ident);
+            }
+            _ => {}
+        }
+    }
+    push_family(&mut families, &mut current);
+    families
+}
+
+fn push_family(families: &mut Vec<String>, current: &mut String) {
+    let name = current.trim().to_owned();
+    if !name.is_empty() {
+        families.push(name);
+    }
+    current.clear();
+}
+
+/// Narrows one laid-out glyph without changing its geometry.
+fn shaped_glyph(glyph: &PositionedGlyph) -> Option<ShapedGlyph> {
+    Some(ShapedGlyph {
+        glyph_id: glyph.glyph_id,
+        cluster: glyph.cluster,
+        x: finite(narrow(glyph.x)?)?,
+        y: finite(narrow(glyph.y)?)?,
+        advance: finite(narrow(glyph.advance)?)?,
+        missing: glyph.missing,
+    })
+}
+
+/// Converts a computed sRGB color into the paint color space.
+fn linear(rgba: Rgba) -> Result<LinearColor, Unresolved> {
+    Color::srgb(rgba.r, rgba.g, rgba.b, rgba.a)
+        .map(Color::to_linear_srgb)
+        .map_err(|_| Unresolved)
+}
+
+/// Narrows an `f64` layout value into the `f32` render space.
+#[allow(clippy::cast_possible_truncation)]
+fn narrow(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+fn finite(value: f32) -> Option<f32> {
+    value.is_finite().then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Text-painting tests over real `ae-layout` fragment trees.
+    //!
+    //! These are engine tests, not WPT or Chromium reftest runs. They pin the
+    //! run-to-fragment identity, glyph coordinates, face identity, decoration
+    //! geometry, missing-glyph handling, and paint order.
+
+    // Glyph geometry is compared exactly: these tests pin the copied `f32`
+    // coordinates, so strict float comparison is the assertion, not a mistake.
+    #![allow(
+        clippy::float_cmp,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss
+    )]
+
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use ae_base::NodeSlot;
+    use ae_css::color::Rgba;
+    use ae_css::parse_component_values_str;
+    use ae_layout::{
+        ConstraintSpace, ElementNode, Fragment, FragmentKind, FragmentTree, Node, layout,
+    };
+    use ae_raster::{Color, LinearColor, Rect};
+    use ae_style::computed::{ComputedStyle, compute_value};
+    use ae_text::{FontSet, builtin_face};
+
+    use super::{
+        DecorationMetric, GlyphRun, TextDecorationLine, TextDecorationStyle, TextDiagnostics,
+    };
+    use crate::builder::{DisplayListBuilder, StyleMap, build_display_list, fragment_slot};
+    use crate::display::{DisplayItem, DisplayItemKind};
+
+    type TestResult = Result<(), String>;
+
+    fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
+        let mut properties = HashMap::new();
+        for (name, value) in pairs {
+            properties.insert(
+                (*name).to_owned(),
+                compute_value(name, &parse_component_values_str(value)),
+            );
+        }
+        ComputedStyle {
+            properties,
+            custom_properties: HashMap::new(),
+            had_invalid_var: false,
+        }
+    }
+
+    fn fonts() -> Result<FontSet, String> {
+        Ok(FontSet::new(vec![
+            builtin_face().map_err(|err| err.to_string())?,
+        ]))
+    }
+
+    fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode<'a> {
+        ElementNode {
+            name: "",
+            style,
+            children,
+        }
+    }
+
+    fn layout_document<'a>(
+        root_style: &'a ComputedStyle,
+        children: Vec<Node<'a>>,
+    ) -> Result<FragmentTree, String> {
+        let root = ElementNode {
+            name: "html",
+            style: root_style,
+            children,
+        };
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        Ok(laid.fragment_tree)
+    }
+
+    fn preorder<'a>(fragment: &'a Fragment, out: &mut Vec<&'a Fragment>) {
+        out.push(fragment);
+        for child in &fragment.children {
+            preorder(child, out);
+        }
+    }
+
+    fn fragments(tree: &FragmentTree) -> Vec<&Fragment> {
+        let mut out = Vec::new();
+        preorder(&tree.root, &mut out);
+        out
+    }
+
+    fn text_indices(all: &[&Fragment]) -> Vec<usize> {
+        all.iter()
+            .enumerate()
+            .filter(|(_, fragment)| fragment.kind == FragmentKind::Text)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn index_of(all: &[&Fragment], kind: &FragmentKind) -> Result<usize, String> {
+        all.iter()
+            .position(|fragment| fragment.kind == *kind)
+            .ok_or_else(|| format!("no {kind:?} fragment"))
+    }
+
+    fn style_map(
+        all: &[&Fragment],
+        style_at: impl Fn(usize, &Fragment) -> Option<ComputedStyle>,
+    ) -> Result<StyleMap, String> {
+        let mut map = StyleMap::new();
+        for (index, fragment) in all.iter().enumerate() {
+            if let Some(style) = style_at(index, fragment) {
+                let index = u32::try_from(index).map_err(|err| err.to_string())?;
+                map.insert(fragment_slot(index), Arc::new(style));
+            }
+        }
+        Ok(map)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn expected_rect(fragment: &Fragment) -> Result<Rect, String> {
+        Rect::from_xywh(
+            fragment.rect.x as f32,
+            fragment.rect.y as f32,
+            fragment.rect.width as f32,
+            fragment.rect.height as f32,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    fn linear(rgba: Rgba) -> Result<LinearColor, String> {
+        Color::srgb(rgba.r, rgba.g, rgba.b, rgba.a)
+            .map(Color::to_linear_srgb)
+            .map_err(|err| err.to_string())
+    }
+
+    fn run_of(item: &DisplayItem) -> Result<&GlyphRun, String> {
+        match &item.kind {
+            DisplayItemKind::GlyphRun(run) => Ok(run),
+            other => Err(format!("expected a glyph run, got {other:?}")),
+        }
+    }
+
+    fn runs(items: &[DisplayItem]) -> Vec<&GlyphRun> {
+        items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                DisplayItemKind::GlyphRun(run) => Some(run),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn solid_count(items: &[DisplayItem]) -> usize {
+        items
+            .iter()
+            .filter(|item| matches!(&item.kind, DisplayItemKind::SolidRect { .. }))
+            .count()
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn assert_run_matches_fragment(run: &GlyphRun, fragment: &Fragment) -> TestResult {
+        assert_eq!(
+            run.glyphs.len(),
+            fragment.glyphs.len(),
+            "run must carry every laid-out glyph"
+        );
+        for (shaped, source) in run.glyphs.iter().zip(&fragment.glyphs) {
+            assert_eq!(shaped.glyph_id, source.glyph_id, "glyph id is copied");
+            assert_eq!(shaped.cluster, source.cluster, "cluster is copied");
+            assert_eq!(shaped.x, source.x as f32, "x is copied, never re-shaped");
+            assert_eq!(shaped.y, source.y as f32, "y is copied, never re-shaped");
+            assert_eq!(shaped.advance, source.advance as f32, "advance is copied");
+            assert_eq!(shaped.missing, source.missing, "missing flag is preserved");
+        }
+        assert_eq!(
+            run.bounds,
+            expected_rect(fragment)?,
+            "bounds are the run box"
+        );
+        Ok(())
+    }
+
+    fn one_run(items: &[DisplayItem]) -> Result<&GlyphRun, String> {
+        let [item] = items else {
+            return Err(format!("expected exactly one item, got {}", items.len()));
+        };
+        run_of(item)
+    }
+
+    #[test]
+    fn single_run_copies_fragment_glyphs_and_face() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace"), ("color", "rgb(10, 20, 30)")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("abc")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        let run = one_run(&list.items)?;
+        assert_eq!(
+            list.items[0].node,
+            fragment_slot(u32::try_from(index).map_err(|err| err.to_string())?)
+        );
+        assert_eq!(run.face.families, vec!["monospace".to_owned()]);
+        assert_eq!(run.face.size_px, 16.0);
+        assert_eq!(run.face.weight, 400);
+        assert!(!run.face.italic);
+        assert_eq!(run.face.stretch, 100.0);
+        assert_eq!(run.color, linear(Rgba::from_u8(10, 20, 30, 255))?);
+        assert_eq!(
+            run.baseline, all[index].glyphs[0].y as f32,
+            "the baseline is the first laid-out glyph's baseline"
+        );
+        assert_eq!(run.glyphs.len(), 3);
+        assert_run_matches_fragment(run, all[index])?;
+        assert_eq!(run.decorations.len(), 0, "no decorations requested");
+        assert_eq!(
+            *builder.text_diagnostics(),
+            TextDiagnostics {
+                text_fragments: 1,
+                glyph_runs: 1,
+                ..TextDiagnostics::default()
+            }
+        );
+        assert_eq!(builder.diagnostics().background_items, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_lines_emit_one_run_per_line() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace"), ("color", "black")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(
+                &text,
+                vec![Node::Text("hello world hello world hello world")],
+            ))],
+        )?;
+        let all = fragments(&tree);
+        let indices = text_indices(&all);
+        assert_eq!(indices.len(), 3, "the text must wrap onto three lines");
+        let map = style_map(&all, |candidate, _| {
+            indices.contains(&candidate).then(|| text.clone())
+        })?;
+
+        let list = build_display_list(&tree, &map);
+        let runs = runs(&list.items);
+        assert_eq!(runs.len(), 3);
+        for (run, index) in runs.iter().zip(&indices) {
+            assert_run_matches_fragment(run, all[*index])?;
+        }
+        let baselines: Vec<f32> = runs.iter().map(|run| run.baseline).collect();
+        assert!(baselines[0] < baselines[1] && baselines[1] < baselines[2]);
+        // Line boxes stack directly under each other at the used line height.
+        let step_up = baselines[1] - baselines[0];
+        let step_down = baselines[2] - baselines[1];
+        assert!(
+            (step_up - 16.0).abs() <= 1.0e-3,
+            "line height step {step_up}"
+        );
+        assert!(
+            (step_down - 16.0).abs() <= 1.0e-3,
+            "line height step {step_down}"
+        );
+        // Every line starts at the same inline start edge.
+        assert!(runs.iter().all(|run| run.bounds.x0 == runs[0].bounds.x0));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_styles_split_into_one_run_per_fragment_in_preorder() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let normal = styles(&[("font-family", "monospace"), ("color", "black")]);
+        let emphasis = styles(&[
+            ("font-family", "monospace"),
+            ("color", "black"),
+            ("font-style", "italic"),
+            ("font-size", "10px"),
+        ]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(
+                &normal,
+                vec![
+                    Node::Text("ab"),
+                    Node::Element(element(&emphasis, vec![Node::Text("cd")])),
+                    Node::Text("ef"),
+                ],
+            ))],
+        )?;
+        let all = fragments(&tree);
+        let indices = text_indices(&all);
+        assert_eq!(indices.len(), 3, "one fragment per shaped run");
+        let styles_by_run = [normal.clone(), emphasis.clone(), normal.clone()];
+        let map = style_map(&all, |candidate, _| {
+            indices
+                .iter()
+                .position(|index| *index == candidate)
+                .map(|run| styles_by_run[run].clone())
+        })?;
+
+        let list = build_display_list(&tree, &map);
+
+        assert_eq!(list.items.len(), 3);
+        let expected_nodes: Vec<NodeSlot> = indices
+            .iter()
+            .map(|index| {
+                u32::try_from(*index)
+                    .map(fragment_slot)
+                    .map_err(|err| err.to_string())
+            })
+            .collect::<Result<_, String>>()?;
+        assert_eq!(
+            list.items.iter().map(|item| item.node).collect::<Vec<_>>(),
+            expected_nodes
+        );
+        let runs = runs(&list.items);
+        assert_eq!(runs.len(), 3);
+        for (run, index) in runs.iter().zip(&indices) {
+            assert_run_matches_fragment(run, all[*index])?;
+        }
+        let sizes: Vec<f32> = runs.iter().map(|run| run.face.size_px).collect();
+        assert_eq!(sizes, vec![16.0, 10.0, 16.0]);
+        let italics: Vec<bool> = runs.iter().map(|run| run.face.italic).collect();
+        assert_eq!(italics, vec![false, true, false]);
+        // Runs are laid out back to back with no gaps.
+        assert_eq!(runs[0].bounds.x1, runs[1].bounds.x0);
+        assert_eq!(runs[1].bounds.x1, runs[2].bounds.x0);
+        Ok(())
+    }
+
+    #[test]
+    fn decorations_carry_computed_thickness_offset_and_color() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[
+            ("font-family", "monospace"),
+            ("color", "black"),
+            ("text-decoration-line", "underline overline line-through"),
+            ("text-decoration-thickness", "2px"),
+            ("text-decoration-color", "rgb(0, 128, 0)"),
+            ("text-underline-offset", "3px"),
+        ]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let list = build_display_list(&tree, &map);
+        let run = one_run(&list.items)?;
+
+        let lines: Vec<TextDecorationLine> = run.decorations.iter().map(|line| line.line).collect();
+        assert_eq!(
+            lines,
+            vec![
+                TextDecorationLine::Underline,
+                TextDecorationLine::Overline,
+                TextDecorationLine::LineThrough
+            ]
+        );
+        let green = linear(Rgba::from_u8(0, 128, 0, 255))?;
+        for line in &run.decorations {
+            assert_eq!(line.style, TextDecorationStyle::Solid);
+            assert_eq!(line.color, green);
+            assert_eq!(line.thickness, DecorationMetric::Px(2.0));
+        }
+        assert_eq!(
+            run.decorations[0].offset,
+            DecorationMetric::Px(3.0),
+            "underline offset is the computed text-underline-offset"
+        );
+        assert_eq!(
+            run.decorations[1].offset,
+            DecorationMetric::Auto,
+            "overline position comes from face metrics"
+        );
+        assert_eq!(
+            run.decorations[2].offset,
+            DecorationMetric::Auto,
+            "line-through position comes from face metrics"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_decoration_metrics_stay_symbolic() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[
+            ("font-family", "monospace"),
+            ("text-decoration-line", "underline"),
+        ]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let run = one_run(&list.items)?;
+
+        assert_eq!(run.decorations.len(), 1);
+        assert_eq!(run.decorations[0].thickness, DecorationMetric::Auto);
+        assert_eq!(run.decorations[0].offset, DecorationMetric::Auto);
+        assert_eq!(builder.text_diagnostics().decoration_lines, 1);
+        assert_eq!(builder.text_diagnostics().unresolved_decorations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyphs_are_kept_and_counted_without_substitution() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        // The builtin face covers ASCII only, so `é` has no `cmap` entry.
+        let text = styles(&[("font-family", "monospace")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("aé")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let run = one_run(&list.items)?;
+
+        assert_run_matches_fragment(run, all[index])?;
+        assert_eq!(run.glyphs.len(), 2, "the missing glyph is not dropped");
+        assert!(run.glyphs[1].missing);
+        assert_eq!(run.glyphs[1].glyph_id, u32::MAX);
+        assert_eq!(builder.text_diagnostics().missing_glyphs, 1);
+        assert_eq!(builder.text_diagnostics().glyph_runs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_run_keeps_visual_order_and_positions() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[
+            ("font-family", "monospace"),
+            ("direction", "rtl"),
+            ("unicode-bidi", "bidi-override"),
+        ]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("abc")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let list = build_display_list(&tree, &map);
+        let run = one_run(&list.items)?;
+
+        assert_run_matches_fragment(run, all[index])?;
+        let clusters: Vec<u32> = run.glyphs.iter().map(|glyph| glyph.cluster).collect();
+        assert_eq!(clusters, vec![2, 1, 0], "visual order is preserved");
+        let positions: Vec<f32> = run.glyphs.iter().map(|glyph| glyph.x).collect();
+        assert_eq!(positions, vec![0.0, 16.0, 32.0]);
+        assert!(run.glyphs.iter().all(|glyph| glyph.y == run.baseline));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_text_emits_no_run() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("")]))],
+        )?;
+        let all = fragments(&tree);
+        assert_eq!(text_indices(&all).len(), 0);
+        let map = style_map(&all, |candidate, _| (candidate == 0).then(|| root.clone()))?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(*builder.text_diagnostics(), TextDiagnostics::default());
+        assert_eq!(solid_count(&list.items), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn backgrounds_paint_before_glyphs_in_fragment_preorder() -> TestResult {
+        let root = styles(&[("padding", "0px"), ("background-color", "rgb(255, 0, 0)")]);
+        let block = styles(&[("display", "block"), ("background-color", "rgb(0, 255, 0)")]);
+        let text = styles(&[("font-family", "monospace")]);
+        let tree = layout_document(
+            &root,
+            vec![
+                Node::Element(element(&block, vec![Node::Text("a")])),
+                Node::Element(element(&block, vec![Node::Text("b")])),
+            ],
+        )?;
+        let all = fragments(&tree);
+        let indices = text_indices(&all);
+        assert_eq!(indices.len(), 2);
+        let map = style_map(&all, |candidate, fragment| {
+            if indices.contains(&candidate) {
+                Some(text.clone())
+            } else if candidate == 0 {
+                Some(styles(&[
+                    ("background-color", "rgb(255, 0, 0)"),
+                    ("padding", "0px"),
+                ]))
+            } else if fragment.kind == FragmentKind::Block {
+                Some(styles(&[("background-color", "rgb(0, 255, 0)")]))
+            } else {
+                None
+            }
+        })?;
+
+        let list = build_display_list(&tree, &map);
+
+        // Root background, block A background, text A glyphs, block B
+        // background, text B glyphs: backgrounds always precede the text they
+        // contain, and sibling order is fragment pre-order.
+        let kinds: Vec<&str> = list
+            .items
+            .iter()
+            .map(|item| match &item.kind {
+                DisplayItemKind::SolidRect { .. } => "rect",
+                DisplayItemKind::GlyphRun(_) => "run",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["rect", "rect", "run", "rect", "run"]);
+        let block_indices: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, fragment)| fragment.kind == FragmentKind::Block)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(block_indices.len(), 3, "root plus two blocks");
+        let nodes: Vec<usize> = list.items.iter().map(|item| item.node.index()).collect();
+        assert_eq!(
+            nodes,
+            vec![
+                block_indices[0],
+                block_indices[1],
+                indices[0],
+                block_indices[2],
+                indices[1]
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_text_paints_nothing() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace"), ("visibility", "hidden")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(builder.text_diagnostics().text_fragments, 1);
+        assert_eq!(builder.text_diagnostics().hidden_text_fragments, 1);
+        assert_eq!(builder.text_diagnostics().glyph_runs, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn relative_font_size_is_reported_not_guessed() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace"), ("font-size", "120%")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(builder.text_diagnostics().unresolved_faces, 1);
+        assert_eq!(
+            builder.text_diagnostics().glyph_runs,
+            0,
+            "relative font-size needs the parent size paint cannot see"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_text_color_is_reported_not_guessed() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace"), ("color", "notacolor")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(builder.text_diagnostics().unresolved_colors, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unstyled_text_fragment_paints_nothing() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        assert_eq!(text_indices(&all).len(), 1);
+        let map = StyleMap::new();
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(builder.text_diagnostics().unstyled_text_fragments, 1);
+        assert_eq!(builder.text_diagnostics().text_fragments, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn context_dependent_decoration_length_is_reported() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[
+            ("font-family", "monospace"),
+            ("text-decoration-line", "underline"),
+            ("text-decoration-thickness", "1rem"),
+        ]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let run = one_run(&list.items)?;
+
+        assert!(
+            run.decorations.is_empty(),
+            "no partially correct decoration"
+        );
+        assert_eq!(builder.text_diagnostics().unresolved_decorations, 1);
+        assert_eq!(builder.text_diagnostics().decoration_lines, 0);
+        assert_eq!(builder.text_diagnostics().glyph_runs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_and_unstyled_counters_reset_on_rebuild() -> TestResult {
+        let root = styles(&[("padding", "0px")]);
+        let text = styles(&[("font-family", "monospace")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("x")]))],
+        )?;
+        let all = fragments(&tree);
+        let index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |candidate, _| {
+            (candidate == index).then(|| text.clone())
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let first = builder.build();
+        let first_diagnostics = *builder.text_diagnostics();
+        let second = builder.build();
+
+        assert_eq!(first, second);
+        assert_eq!(*builder.text_diagnostics(), first_diagnostics);
+        assert_eq!(first_diagnostics.glyph_runs, 1);
+        Ok(())
+    }
+}

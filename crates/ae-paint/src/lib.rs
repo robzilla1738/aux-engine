@@ -17,6 +17,10 @@ pub mod display;
 pub mod lower;
 pub mod properties;
 
+pub use builder::text::{
+    DecorationMetric, FontFaceId, GlyphRun, ShapedGlyph, TextDecoration, TextDecorationLine,
+    TextDecorationStyle, TextDiagnostics,
+};
 pub use builder::{
     BuildDiagnostics, DisplayListBuilder, StyleMap, build_display_list, fragment_slot,
 };

@@ -118,6 +118,16 @@ const CAN_BLOCK_PRELUDE: &str = r#"(function() {
 /// lazy outcome that reports its settled state instead of suspending.
 const AGENT_PRELUDE: &str = r#"(function() {
   if (typeof $262 === "undefined" || $262.agent) return;
+  // Test262 has no browser event loop. The realm installs the JS platform
+  // timers, but a pending real timer can never fire in this host, so the
+  // harness fallbacks (atomicsHelper's promise-based setTimeout) must own
+  // them. Removing the globals restores the deterministic pre-timer realm.
+  try {
+    delete globalThis.setTimeout;
+    delete globalThis.setInterval;
+    delete globalThis.clearTimeout;
+    delete globalThis.clearInterval;
+  } catch (error) {}
   // The host replaces built-in `Atomics` methods with shims written in
   // JavaScript. A host function is a built-in function object of this host,
   // so it must keep presenting the observable surface of the built-in it

@@ -14282,6 +14282,12 @@ pub(crate) fn install_dom(
     // host-snapshotted collections. The prototype carries `length` and `item`;
     // indexed reads are own non-writable properties on each instance, which is
     // also what `Object.keys` and `hasOwnProperty` observe.
+    // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) share one cell
+    // shape. `querySelectorAll` fills a hidden array with a snapshot; the
+    // `[SameObject]` and `getElementsBy*` collections store only the scope
+    // handle, query kind, and query argument and re-read the host on every
+    // read. `length`/`item` live on the prototype; snapshot instances also carry
+    // own non-writable indexed properties.
     let node_list_proto = ordinary(scope)?;
     set_proto(scope, node_list_proto, object_proto)?;
     install(

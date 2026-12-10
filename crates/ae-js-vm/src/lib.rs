@@ -10623,8 +10623,8 @@ mod dom_tests {
         Ok(())
     }
 
-    /// Web IDL interface objects and the static `NodeList`/`HTMLCollection`
-    /// shapes the bridge hands to script.
+    /// Web IDL interface objects and the `NodeList`/`HTMLCollection` shapes the
+    /// bridge hands to script.
     ///
     /// Spec: WHATWG Web IDL §3.7.1 (interface objects, illegal constructors),
     /// WHATWG DOM §4.4 (`Node`), §4.5 (`Document`), §4.6 (`Element`), §4.8
@@ -10796,7 +10796,7 @@ mod dom_tests {
             "elems.item(1) === span.nextSibling",
             "document.body.children instanceof HTMLCollection",
             "document.children instanceof HTMLCollection",
-            // `childNodes` is a NodeList snapshot.
+            // `childNodes` is a live NodeList.
             "kids instanceof NodeList",
             "Array.isArray(kids) === false",
             "kids.length === 2",
@@ -10814,6 +10814,115 @@ mod dom_tests {
                var length = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
                length.call({});
              })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// Live `childNodes`/`children`/`getElementsBy*`: the collection re-reads
+    /// the host on `length`, `item`, indexed reads, named lookup, and iteration,
+    /// while `querySelectorAll` stays a static snapshot.
+    ///
+    /// Spec: WHATWG DOM §4.2.6 (`ParentNode` queries), §4.4
+    /// (`Node.childNodes`), §4.8 (`NodeList`), §4.9 (`HTMLCollection`), and
+    /// WHATWG Web IDL §3.7.4–§3.7.5 (iterable declarations).
+    #[test]
+    fn dom_collections_are_live() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var host = document.body;
+            var a = document.createElement('p');
+            a.setAttribute('id', 'a');
+            a.setAttribute('class', 'x');
+            host.appendChild(a);
+            var b = document.createElement('p');
+            b.setAttribute('name', 'bee');
+            b.setAttribute('class', 'x');
+            var kids = host.childNodes;
+            var elems = host.children;
+            var tags = document.getElementsByTagName('p');
+            var classes = document.getElementsByClassName('x');
+            var snapshot = document.querySelectorAll('p');
+            var sameChildNodes = host.childNodes === kids;
+            var sameChildren = host.children === elems;
+            host.appendChild(b);
+            host.appendChild(document.createTextNode('t'));
+            var afterGrow = [kids.length, elems.length, tags.length, classes.length, snapshot.length].join(',');
+            var secondKid = kids[1];
+            var secondItem = kids.item(1);
+            var secondTag = tags[1];
+            var byId = elems.namedItem('a');
+            var byName = elems.namedItem('bee');
+            var noName = elems.namedItem('nope');
+            var emptyName = elems.namedItem('');
+            a.setAttribute('class', 'y');
+            var afterReclass = [classes.length, document.getElementsByClassName('y').length].join(',');
+            host.removeChild(b);
+            host.removeChild(host.lastChild);
+            var afterShrink = [kids.length, elems.length, tags.length, classes.length, snapshot.length].join(',');
+            var missingItem = kids.item(1) === null;
+            var missingIndex = kids[2] === undefined;
+            var missingTag = tags[1] === undefined;
+            var liveOwnKeys = Object.keys(kids).join(',');
+            var liveHasZero = kids.hasOwnProperty(0);
+            var liveHasTwo = kids.hasOwnProperty(2);
+            var liveInZero = 0 in kids;
+            var liveInTwo = 2 in kids;
+            var liveIndexDesc = Object.getOwnPropertyDescriptor(kids, 0);
+            var freshSnapshot = document.querySelectorAll('p').length;
+            var iterated = [];
+            kids.forEach(function (node, index, list) {
+              iterated.push(index + ':' + (node === list[index]) + ':' + (list === kids));
+            });
+            var spread = [...elems];
+            var c = document.createElement('p');
+            host.appendChild(c);
+            var afterGrowAgain = [tags.length, kids.length, elems.length].join(',');
+            var d = document.createElement('p');
+            d.setAttribute('name', 'a');
+            host.insertBefore(d, a);
+            var idBeatsName = elems.namedItem('a');
+            ",
+        )?;
+        for source in [
+            // `childNodes` and `children` are `[SameObject]`.
+            "sameChildNodes && sameChildren",
+            "kids !== elems",
+            // Every live collection saw the appends; the `querySelectorAll`
+            // snapshot did not.
+            "afterGrow === '3,2,2,2,1'",
+            "secondKid === b && secondItem === b && secondTag === b",
+            // Named lookup: ID first, then the `name` attribute, never "".
+            "byId === a && byName === b",
+            "noName === null && emptyName === null",
+            // A class mutation is reflected without re-querying.
+            "afterReclass === '1,1'",
+            // Removals shrink every live collection.
+            "afterShrink === '1,1,1,0,1'",
+            "missingItem && missingIndex && missingTag",
+            // Web IDL own-property view of the supported indices.
+            "liveOwnKeys === '0'",
+            "liveHasZero && !liveHasTwo",
+            "liveInZero && !liveInTwo",
+            "liveIndexDesc.value === a",
+            "liveIndexDesc.writable === false && liveIndexDesc.enumerable === true",
+            // Iteration reads the current members, and the indexed getter backs
+            // the callback's `list[index]` read.
+            "iterated.join(',') === '0:true:true'",
+            "spread.length === 1 && spread[0] === a",
+            // The static `querySelectorAll` snapshot is unchanged by mutation.
+            "snapshot.length === 1 && snapshot[0] === a",
+            "freshSnapshot === 1",
+            // Growth after a shrink is still live.
+            "afterGrowAgain === '2,2,2'",
+            // An earlier `name` match does not outrank a later ID match.
+            "idBeatsName === a",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }

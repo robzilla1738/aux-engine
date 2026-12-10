@@ -9,11 +9,12 @@
 use std::env;
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ae_testing::test262::{
-    Test262Case, Test262Tier, Test262Tier0Oracle, collect_test262_files, load_test262_case,
-    load_test262_cases, run_test262_tier_matrix_parallel, test262_parity_matrix_json,
+    Test262Case, Test262Tier, Test262Tier0Oracle, collect_test262_files, load_selected_test262_cases,
+    load_test262_case, load_test262_cases, run_test262_parity_matrix_parallel,
+    run_test262_tier_matrix_parallel, test262_parity_matrix_json,
 };
 use ae_testing::test262_vm::AeJsVmTest262Executor;
 
@@ -179,84 +180,14 @@ impl RunnerOptions {
 }
 
 fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, String> {
-    let tests = &options.tests;
-    let metadata = fs::metadata(tests)
-        .map_err(|err| format!("inspect tests path {}: {err}", tests.display()))?;
-    if metadata.is_file() {
-        let root = tests
-            .parent()
-            .ok_or_else(|| format!("tests file {} has no parent directory", tests.display()))?;
-        let case = load_test262_case(tests, root)
-            .map_err(|err| format!("load {}: {err}", tests.display()))?;
-        if options
-            .filter
-            .as_ref()
-            .is_some_and(|filter| !case.test_id.contains(filter))
-            || options
-                .exclude
-                .as_ref()
-                .is_some_and(|exclude| case.test_id.contains(exclude))
-        {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![case]);
-    }
-    if !metadata.is_dir() {
-        return Err(format!(
-            "tests path {} is neither a file nor a directory",
-            tests.display()
-        ));
-    }
-    let files = collect_test262_files(tests)
-        .map_err(|err| format!("collect Test262 files below {}: {err}", tests.display()))?;
-    if files.is_empty() {
-        return Err(format!(
-            "no Test262 JavaScript files found below {}",
-            tests.display()
-        ));
-    }
-    let mut selected = Vec::new();
-    let mut skipped = 0usize;
-    for path in files {
-        let test_id = path_test_id(&path, tests)?;
-        if options
-            .filter
-            .as_ref()
-            .is_some_and(|filter| !test_id.contains(filter))
-            || options
-                .exclude
-                .as_ref()
-                .is_some_and(|exclude| test_id.contains(exclude))
-        {
-            continue;
-        }
-        // The conformance floor is the non-staging corpus. Staging proposals
-        // are not passes and are not part of the denominator.
-        if test_id.split('/').any(|part| part == "staging") {
-            continue;
-        }
-        if skipped < options.skip {
-            skipped += 1;
-            continue;
-        }
-        selected.push(path);
-        if options.limit.is_some_and(|limit| selected.len() >= limit) {
-            break;
-        }
-    }
-    load_test262_cases(&selected, tests)
-        .map_err(|err| format!("load Test262 corpus below {}: {err}", tests.display()))
-}
-
-fn path_test_id(path: &Path, root: &Path) -> Result<String, String> {
-    let relative = path.strip_prefix(root).map_err(|_| {
-        format!(
-            "test path {} is outside corpus root {}",
-            path.display(),
-            root.display()
-        )
-    })?;
-    Ok(relative.to_string_lossy().replace('\\', "/"))
+    load_selected_test262_cases(
+        &options.tests,
+        options.filter.as_deref(),
+        options.exclude.as_deref(),
+        options.skip,
+        options.limit,
+    )
+    .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

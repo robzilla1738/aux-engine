@@ -8,6 +8,7 @@ pub mod html5lib;
 pub mod ipc_fuzz;
 pub mod oracle;
 pub mod perf;
+pub mod repeatability;
 pub mod test262;
 pub mod test262_vm;
 pub mod url_suite;

@@ -427,6 +427,9 @@ pub enum Test262Error {
     Yaml(YamlError),
     /// Valid YAML that violates Test262 metadata shape.
     Metadata(String),
+    /// A runner selection is unusable (path kind, empty tree, or a path outside
+    /// the corpus root).
+    Selection(String),
 }
 
 impl fmt::Display for Test262Error {
@@ -436,6 +439,7 @@ impl fmt::Display for Test262Error {
             Self::Frontmatter(msg) => write!(f, "Test262 frontmatter error: {msg}"),
             Self::Yaml(err) => write!(f, "{err}"),
             Self::Metadata(msg) => write!(f, "Test262 metadata error: {msg}"),
+            Self::Selection(msg) => write!(f, "Test262 selection error: {msg}"),
         }
     }
 }
@@ -559,6 +563,90 @@ pub fn load_test262_cases(
     }
     cases.sort_by(|left, right| left.test_id.cmp(&right.test_id));
     Ok(cases)
+}
+
+/// Loads the deterministic Test262 slice selected by a runner-style filter.
+///
+/// This is the single selection authority shared by `test262_runner` and the
+/// repeatability gate: one explicit file or a recursive sorted tree, substring
+/// `filter`/`exclude` matching on the corpus-relative test id, `staging/` paths
+/// excluded from the conformance denominator, `skip` applied after filtering,
+/// and `limit` applied to the first selected paths. Selection happens before
+/// frontmatter loading, and cases are returned in `test_id` order.
+///
+/// # Errors
+/// Returns [`Test262Error`] when the path cannot be inspected, the tree cannot
+/// be read, a directory contains no Test262 JavaScript file, or a selected case
+/// is malformed.
+pub fn load_selected_test262_cases(
+    tests: &Path,
+    filter: Option<&str>,
+    exclude: Option<&str>,
+    skip: usize,
+    limit: Option<usize>,
+) -> Result<Vec<Test262Case>, Test262Error> {
+    let metadata = fs::metadata(tests).map_err(|err| {
+        Test262Error::Io(format!("inspect tests path {}: {err}", tests.display()))
+    })?;
+    if metadata.is_file() {
+        let root = tests.parent().ok_or_else(|| {
+            Test262Error::Selection(format!(
+                "tests file {} has no parent directory",
+                tests.display()
+            ))
+        })?;
+        let case = load_test262_case(tests, root)?;
+        if filter.is_some_and(|filter| !case.test_id.contains(filter))
+            || exclude.is_some_and(|exclude| case.test_id.contains(exclude))
+        {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![case]);
+    }
+    if !metadata.is_dir() {
+        return Err(Test262Error::Selection(format!(
+            "tests path {} is neither a file nor a directory",
+            tests.display()
+        )));
+    }
+    let files = collect_test262_files(tests)?;
+    if files.is_empty() {
+        return Err(Test262Error::Selection(format!(
+            "no Test262 JavaScript files found below {}",
+            tests.display()
+        )));
+    }
+    let mut selected = Vec::new();
+    let mut skipped = 0usize;
+    for path in files {
+        let relative = path.strip_prefix(tests).map_err(|_| {
+            Test262Error::Selection(format!(
+                "test path {} is outside corpus root {}",
+                path.display(),
+                tests.display()
+            ))
+        })?;
+        let test_id = relative.to_string_lossy().replace('\\', "/");
+        if filter.is_some_and(|filter| !test_id.contains(filter))
+            || exclude.is_some_and(|exclude| test_id.contains(exclude))
+        {
+            continue;
+        }
+        // The conformance floor is the non-staging corpus. Staging proposals
+        // are not passes and are not part of the denominator.
+        if test_id.split('/').any(|part| part == "staging") {
+            continue;
+        }
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
+        selected.push(path);
+        if limit.is_some_and(|limit| selected.len() >= limit) {
+            break;
+        }
+    }
+    load_test262_cases(&selected, tests)
 }
 
 /// Runs every case in all four mandatory execution tiers and evaluates both Test262 metadata

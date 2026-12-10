@@ -499,6 +499,61 @@ fn float_and_inline_block_paint_in_tree_preorder() -> TestResult {
 }
 
 #[test]
+fn flex_and_grid_containers_paint_their_fragment_boxes() -> TestResult {
+    let root_style = styles(&[("padding", "0px")]);
+    let flex_style = styles(&[("display", "flex"), ("height", "40px")]);
+    let item_style = styles(&[("width", "20px"), ("height", "10px")]);
+    let flex_tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(
+            &flex_style,
+            vec![
+                Node::Element(element(&item_style, Vec::new())),
+                Node::Element(element(&item_style, Vec::new())),
+            ],
+        ))],
+    )?;
+    assert!(kinds(&flex_tree).contains(&FragmentKind::Flex));
+    let all = fragments(&flex_tree);
+    let map = style_map(&all, |_, _| {
+        Some(styles(&[("background-color", "rgb(3, 4, 5)")]))
+    })?;
+    let list = build_display_list(&flex_tree, &map);
+    // Root block, flex container, and its two items.
+    assert_eq!(list.items.len(), 4);
+    for (item, fragment) in list.items.iter().zip(&all) {
+        assert_eq!(*solid(item)?.0, expected_rect(fragment)?);
+    }
+
+    let grid_style = styles(&[
+        ("display", "grid"),
+        ("grid-template-columns", "20px 30px"),
+        ("height", "40px"),
+    ]);
+    let grid_tree = layout_document(
+        &root_style,
+        vec![Node::Element(element(
+            &grid_style,
+            vec![
+                Node::Element(element(&item_style, Vec::new())),
+                Node::Element(element(&item_style, Vec::new())),
+            ],
+        ))],
+    )?;
+    assert!(kinds(&grid_tree).contains(&FragmentKind::Grid));
+    let all = fragments(&grid_tree);
+    let map = style_map(&all, |_, _| {
+        Some(styles(&[("background-color", "rgb(3, 4, 5)")]))
+    })?;
+    let list = build_display_list(&grid_tree, &map);
+    assert_eq!(list.items.len(), 4);
+    for (item, fragment) in list.items.iter().zip(&all) {
+        assert_eq!(*solid(item)?.0, expected_rect(fragment)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn visibility_hidden_box_paints_no_background_but_visible_child_does() -> TestResult {
     let root_style = styles(&[
         ("visibility", "hidden"),

@@ -93,7 +93,6 @@ pub struct RealmSnapshot {
 /// widening it. Both mechanisms share one [`jit::JitState`] and one
 /// [`Interp::jit_try_enter`] gate; `jit::deopt` owns the guarded region and its
 /// Tier 0 resume.
-#[path = "jit/mod.rs"]
 pub mod jit;
 
 /// Reads the source of a resolved module id for `import()`.

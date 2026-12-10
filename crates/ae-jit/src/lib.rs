@@ -166,6 +166,44 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
     }
 }
 
+/// A published whole-entry baseline leaf and the value it returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedLeaf {
+    /// `x0` after the published leaf returned. Same encoding as [`Outcome::Emitted::value`].
+    pub value: u64,
+    /// Bytes that were published.
+    pub code: ae_codegen::CompiledCode,
+}
+
+/// Tries to publish the whole entry script on the baseline, never interpreting.
+///
+/// `Ok(Some(leaf))` is exactly the condition under which [`eval`] returns
+/// [`Outcome::Emitted`]: the entry bytecode function lowered to a single
+/// straight-line leaf with no arguments, codegen accepted it, and
+/// [`ae_codegen::execute`] returned. Everything [`eval`] would report as
+/// [`Outcome::Deoptimized`] — including an entry leaf that needs arguments this
+/// entry point cannot supply — is `Ok(None)`.
+///
+/// The interpreter is never constructed, so this is the cheap classification a
+/// conformance harness needs: a declined leaf costs one parse and one bytecode
+/// compile, not a Tier 0 execution. [`Baseline::Deopt`] is reported as a state,
+/// never as an error.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, publish, or execute failure.
+/// [`BaselineError::Interpreter`] cannot happen here.
+pub fn emit(source: &str) -> Result<Option<EmittedLeaf>, BaselineError> {
+    let program = bytecode(source)?;
+    let func = entry(&program)?;
+    match compile(func, &program.constants)? {
+        Baseline::Code(code) if code.arg_count() == 0 => {
+            let value = ae_codegen::execute(&code, &[])?;
+            Ok(Some(EmittedLeaf { value, code }))
+        }
+        Baseline::Code(_) | Baseline::Deopt => Ok(None),
+    }
+}
+
 /// Evaluates `source` on the baseline, or on the interpreter when it will not compile.
 ///
 /// The emitted path calls [`ae_codegen::execute`] and does not interpret the script.
@@ -175,14 +213,12 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
 /// # Errors
 /// Returns [`BaselineError`] for a parse, bytecode, publish, or interpreter failure.
 pub fn eval(source: &str) -> Result<Outcome, BaselineError> {
-    let program = bytecode(source)?;
-    let func = entry(&program)?;
-    match compile(func, &program.constants)? {
-        Baseline::Code(code) if code.arg_count() == 0 => {
-            let value = ae_codegen::execute(&code, &[])?;
-            Ok(Outcome::Emitted { value, code })
-        }
-        Baseline::Code(_) | Baseline::Deopt => Ok(Outcome::Deoptimized {
+    match emit(source)? {
+        Some(leaf) => Ok(Outcome::Emitted {
+            value: leaf.value,
+            code: leaf.code,
+        }),
+        None => Ok(Outcome::Deoptimized {
             value: interpret(source)?,
         }),
     }
@@ -994,7 +1030,7 @@ fn i64_to_f64(value: i64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Baseline, BaselineError, Outcome, bytecode, compile, entry, eval};
+    use super::{Baseline, BaselineError, Outcome, bytecode, compile, emit, entry, eval};
     use ae_codegen::{CompileOptions, Function, Opcode};
     use ae_js_bytecode::{
         BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
@@ -1068,6 +1104,59 @@ mod tests {
                 )))
             }
         }
+    }
+
+    #[test]
+    fn emit_mirrors_eval_and_never_interprets() -> Result<(), BaselineError> {
+        // `emit` is the honest classification primitive: `Some` exactly when
+        // `eval` publishes a zero-argument whole-entry leaf, `None` for every
+        // deopt — and a deopt is a reported state, never an `Interpreter` error.
+        for source in [
+            "20+22",
+            "(20+22)*2-4",
+            "1.5+1.25",
+            "1.5/0.5",
+            "5%2",
+            "8>>>1",
+            "+(20+22)",
+            "~(20+22)",
+            "1000000+1",
+            "var x = 1; x + 1;",
+            "missing();",
+            "'a' + 'b'",
+            "1.5 << 1",
+        ] {
+            let emitted = emit(source)?;
+            match eval(source) {
+                Ok(Outcome::Emitted { value, code }) => {
+                    let leaf = emitted.ok_or_else(|| {
+                        BaselineError::Bytecode(format!("{source} emitted in eval only"))
+                    })?;
+                    assert_eq!(leaf.value, value, "{source}");
+                    // Wide immediates are blinded with a fresh key per compile, so
+                    // two compilations of the same source need not be byte-equal.
+                    // The published shape and the returned value must agree.
+                    assert_eq!(leaf.code.arg_count(), code.arg_count(), "{source}");
+                    assert_eq!(leaf.code.arg_count(), 0, "{source}");
+                }
+                Ok(Outcome::Deoptimized { .. }) => {
+                    assert!(
+                        emitted.is_none(),
+                        "{source} deoptimized in eval but emit returned a leaf"
+                    );
+                }
+                Err(BaselineError::Interpreter(_)) => {
+                    // The interpreter rejected a deopt: `emit` must still report
+                    // the deopt as data instead of running the interpreter.
+                    assert!(
+                        emitted.is_none(),
+                        "{source} did not compile, so emit must not publish"
+                    );
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
     }
 
     #[test]

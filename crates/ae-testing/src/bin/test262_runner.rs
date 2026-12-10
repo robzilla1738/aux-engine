@@ -12,8 +12,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ae_testing::test262::{
-    Test262Case, collect_test262_files, load_test262_case, load_test262_cases,
-    run_test262_parity_matrix_parallel, test262_parity_matrix_json,
+    Test262Case, Test262Tier, Test262Tier0Oracle, collect_test262_files, load_test262_case,
+    load_test262_cases, run_test262_tier_matrix_parallel, test262_parity_matrix_json,
 };
 use ae_testing::test262_vm::AeJsVmTest262Executor;
 
@@ -29,12 +29,44 @@ fn run() -> Result<(), String> {
     let options = RunnerOptions::parse(&args)?;
     let executor = AeJsVmTest262Executor::new(&options.harness).map_err(|err| err.message)?;
     let cases = load_selected_cases(&options)?;
-    let matrix = run_test262_parity_matrix_parallel(&cases, &executor, options.jobs);
+    let started = std::time::Instant::now();
+    let mut matrix =
+        run_test262_tier_matrix_parallel(&cases, &executor, options.jobs, &options.tiers);
+    if let Some(oracle_path) = &options.tier0_oracle {
+        let text = fs::read_to_string(oracle_path)
+            .map_err(|err| format!("read tier0 oracle {}: {err}", oracle_path.display()))?;
+        let oracle = Test262Tier0Oracle::parse(&text)
+            .map_err(|err| format!("parse tier0 oracle {}: {err}", oracle_path.display()))?;
+        matrix.apply_tier0_oracle(&oracle);
+    }
+    let elapsed = started.elapsed();
     if let Some(parent) = options.out.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
     }
     fs::write(&options.out, test262_parity_matrix_json(&matrix))
-        .map_err(|err| format!("write {}: {err}", options.out.display()))
+        .map_err(|err| format!("write {}: {err}", options.out.display()))?;
+    if let Some(oracle_path) = &options.tier0_oracle_out {
+        let oracle = matrix.tier0_oracle();
+        if let Some(parent) = oracle_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("create {}: {err}", parent.display()))?;
+        }
+        fs::write(oracle_path, oracle.to_lines())
+            .map_err(|err| format!("write {}: {err}", oracle_path.display()))?;
+    }
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "test262-runner: {} cases, tiers {:?}, {} in {:.1}s",
+        matrix.cases.len(),
+        options
+            .tiers
+            .iter()
+            .map(|tier| tier.report_label())
+            .collect::<Vec<_>>(),
+        options.out.display(),
+        elapsed.as_secs_f64()
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +79,9 @@ struct RunnerOptions {
     filter: Option<String>,
     exclude: Option<String>,
     jobs: usize,
+    tiers: Vec<Test262Tier>,
+    tier0_oracle: Option<PathBuf>,
+    tier0_oracle_out: Option<PathBuf>,
 }
 
 impl RunnerOptions {
@@ -59,6 +94,9 @@ impl RunnerOptions {
         let mut filter = None;
         let mut exclude = None;
         let mut jobs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let mut tiers = Test262Tier::ALL.to_vec();
+        let mut tier0_oracle = None;
+        let mut tier0_oracle_out = None;
         let mut index = 1;
         while index < args.len() {
             let name = args[index].as_str();
@@ -94,15 +132,36 @@ impl RunnerOptions {
                     }
                     jobs = parsed;
                 }
+                "--tier" => {
+                    tiers = match value.as_str() {
+                        "all" => Test262Tier::ALL.to_vec(),
+                        "0" | "tier0" => vec![Test262Tier::Tier0Interpreter],
+                        "1" | "tier1" => vec![Test262Tier::Tier1BaselineJit],
+                        "2" | "tier2" => vec![Test262Tier::Tier2FastOptimizingJit],
+                        "3" | "tier3" => vec![Test262Tier::Tier3PeakOptimizingCompiler],
+                        other => {
+                            return Err(format!(
+                                "--tier must be all, 0, 1, 2, or 3 (got '{other}')"
+                            ));
+                        }
+                    };
+                }
+                "--tier0-oracle" => tier0_oracle = Some(PathBuf::from(value)),
+                "--tier0-oracle-out" => tier0_oracle_out = Some(PathBuf::from(value)),
                 _ if name.starts_with('-') => return Err(format!("unknown option {name}")),
                 _ => return Err(format!("unexpected positional argument {name}")),
             }
             index += 2;
         }
         let usage = || {
-            "usage: test262_runner --tests PATH --harness PATH --out FILE [--limit N] [--filter TEXT] [--exclude TEXT] [--jobs N]"
+            "usage: test262_runner --tests PATH --harness PATH --out FILE [--limit N] [--filter TEXT] [--exclude TEXT] [--jobs N] [--tier all|0|1|2|3] [--tier0-oracle FILE] [--tier0-oracle-out FILE]"
                 .to_owned()
         };
+        // The oracle is derived from Tier 0 rows, so writing one from a run that
+        // never executes Tier 0 would silently produce an empty file.
+        if tier0_oracle_out.is_some() && !tiers.contains(&Test262Tier::Tier0Interpreter) {
+            return Err("--tier0-oracle-out needs a run that includes tier 0".to_owned());
+        }
         Ok(Self {
             tests: tests.ok_or_else(usage)?,
             harness: harness.ok_or_else(usage)?,
@@ -112,6 +171,9 @@ impl RunnerOptions {
             filter,
             exclude,
             jobs,
+            tiers,
+            tier0_oracle,
+            tier0_oracle_out,
         })
     }
 }
@@ -200,6 +262,7 @@ fn path_test_id(path: &Path, root: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{RunnerOptions, load_selected_cases};
+    use ae_testing::test262::Test262Tier;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -258,6 +321,64 @@ mod tests {
         assert_eq!(options.limit, Some(7));
         assert_eq!(options.filter.as_deref(), Some("language/"));
         assert!(options.jobs > 0);
+        assert_eq!(options.tiers, Test262Tier::ALL.to_vec());
+        assert!(options.tier0_oracle.is_none());
+        assert!(options.tier0_oracle_out.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tier1_only_selection_and_oracle_io_are_explicit() -> Result<(), String> {
+        let base = [
+            "test262_runner",
+            "--tests",
+            "tests",
+            "--harness",
+            "harness",
+            "--out",
+            "out.json",
+            "--tier",
+        ];
+        let mut args = base.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        args.push("1".to_owned());
+        args.push("--tier0-oracle".to_owned());
+        args.push("tier0.oracle".to_owned());
+        let options = RunnerOptions::parse(&args)?;
+        assert_eq!(options.tiers, vec![Test262Tier::Tier1BaselineJit]);
+        assert_eq!(options.tier0_oracle, Some(PathBuf::from("tier0.oracle")));
+        assert!(options.jobs > 0);
+
+        // A Tier 1-only run cannot write a Tier 0 oracle.
+        args.push("--tier0-oracle-out".to_owned());
+        args.push("write.oracle".to_owned());
+        assert!(RunnerOptions::parse(&args).is_err());
+
+        // A run that includes Tier 0 can.
+        let mut tier0_args = base.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        tier0_args.push("0".to_owned());
+        tier0_args.push("--tier0-oracle-out".to_owned());
+        tier0_args.push("write.oracle".to_owned());
+        let options = RunnerOptions::parse(&tier0_args)?;
+        assert_eq!(options.tiers, vec![Test262Tier::Tier0Interpreter]);
+        assert_eq!(
+            options.tier0_oracle_out,
+            Some(PathBuf::from("write.oracle"))
+        );
+
+        assert!(
+            RunnerOptions::parse(&[
+                "test262_runner".to_owned(),
+                "--tests".to_owned(),
+                "t".to_owned(),
+                "--harness".to_owned(),
+                "h".to_owned(),
+                "--out".to_owned(),
+                "o".to_owned(),
+                "--tier".to_owned(),
+                "4".to_owned(),
+            ])
+            .is_err()
+        );
         Ok(())
     }
 
@@ -279,6 +400,9 @@ mod tests {
             filter: Some("z/".to_owned()),
             exclude: None,
             jobs: 1,
+            tiers: Test262Tier::ALL.to_vec(),
+            tier0_oracle: None,
+            tier0_oracle_out: None,
         };
         let cases = load_selected_cases(&options)?;
         assert_eq!(cases.len(), 1);
@@ -303,6 +427,9 @@ mod tests {
             filter: None,
             exclude: None,
             jobs: 1,
+            tiers: Test262Tier::ALL.to_vec(),
+            tier0_oracle: None,
+            tier0_oracle_out: None,
         };
         let cases = load_selected_cases(&options)?;
         assert_eq!(cases.len(), 1);
@@ -326,6 +453,9 @@ mod tests {
             filter: None,
             exclude: Some("slow/".to_owned()),
             jobs: 1,
+            tiers: Test262Tier::ALL.to_vec(),
+            tier0_oracle: None,
+            tier0_oracle_out: None,
         };
         let cases = load_selected_cases(&options)?;
         assert_eq!(cases.len(), 1);

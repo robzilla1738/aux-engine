@@ -121,10 +121,10 @@ impl Test262Tier {
 /// Tier 1 baseline-JIT publication state reported alongside a parity cell.
 ///
 /// A Tier 1 cell is real evidence only when `ae-jit` emitted a baseline leaf for
-/// the whole entry script ([`Test262BaselineState::Emitted`]). A deoptimized or
-/// unattemptable case stays unavailable in the matrix and never counts as a pass,
-/// so the Tier 1 pass count can never be inflated by interpreter results.
-/// Spec: SPEC.md §14 (forced four-tier execution) and §24 (Test262 gates).
+/// the whole entry script ([`Test262BaselineState::Emitted`]). A deoptimized,
+/// unattemptable, or unreported case never counts as a pass, so the Tier 1 pass
+/// count can never be inflated by interpreter results. Spec: SPEC.md §14 (forced
+/// four-tier execution) and §24 (Test262 gates).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Test262BaselineState {
     /// The adapter did not report a baseline attempt for this cell.
@@ -200,8 +200,10 @@ pub trait Test262Executor {
     /// Executes `case` and reports the Tier 1 baseline publication state.
     ///
     /// The default forwards to [`Test262Executor::execute`] and reports
-    /// [`Test262BaselineState::Unreported`], so adapters that cannot distinguish
-    /// emitted leaves from interpreter execution keep their existing behaviour.
+    /// [`Test262BaselineState::Unreported`]. Because a Tier 1 pass requires the
+    /// [`Test262BaselineState::Emitted`] state, an adapter that cannot report one
+    /// produces no Tier 1 passes: "we cannot tell whether a leaf emitted" is not
+    /// evidence that one did.
     fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
         Test262TierRun {
             baseline: Test262BaselineState::Unreported,
@@ -258,6 +260,21 @@ pub struct Test262TierSummary {
     pub unavailable: u64,
 }
 
+impl Test262TierSummary {
+    /// Emitted cells that did not satisfy metadata (negative tests or an
+    /// expectation the leaf cannot meet).
+    ///
+    /// The real Tier 1 adapter reports a baseline state for every cell and only
+    /// lets `Emitted` rows pass, so there this difference is exact: every emitted
+    /// cell is counted once as passed or as emitted-not-passed. An adapter that
+    /// reports [`Test262BaselineState::Unreported`] can pass without emitting, in
+    /// which case this saturates at zero rather than underflowing.
+    #[must_use]
+    pub const fn emitted_not_passed(self) -> u64 {
+        self.emitted.saturating_sub(self.passed)
+    }
+}
+
 /// Complete four-tier parity matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Test262ParityMatrix {
@@ -265,8 +282,138 @@ pub struct Test262ParityMatrix {
     pub cases: Vec<Test262CaseMatrix>,
     /// Aggregate summaries keyed by tier.
     pub tier_summaries: BTreeMap<Test262Tier, Test262TierSummary>,
-    /// IDs whose completions differ across tiers or hit harness errors.
+    /// IDs whose completions differ across the executed tiers or hit harness errors.
     pub divergent_cases: Vec<String>,
+    /// Tier 0 agreement, present only when a Tier 0 oracle was applied.
+    pub oracle: Option<Test262OracleAgreement>,
+}
+
+/// Tier 0 pass/fail oracle loaded from a previous full-matrix run.
+///
+/// The wire format is deliberately line-oriented (`PASS <test_id>` /
+/// `FAIL <test_id>`, `#` comments, blank lines ignored) so a Tier 1-only run can
+/// read the Tier 0 reference result without a JSON parser and without loading
+/// the corpus twice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Test262Tier0Oracle {
+    passed: BTreeSet<String>,
+    failed: BTreeSet<String>,
+}
+
+impl Test262Tier0Oracle {
+    /// Parses the line-oriented oracle format written by [`Self::to_lines`].
+    ///
+    /// # Errors
+    /// Returns [`Test262Error::Metadata`] for an unknown verdict keyword, a
+    /// missing identifier, or a repeated identifier.
+    pub fn parse(text: &str) -> Result<Self, Test262Error> {
+        let mut oracle = Self::default();
+        for (index, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((verdict, test_id)) = line.split_once(' ') else {
+                return Err(Test262Error::Metadata(format!(
+                    "tier0 oracle line {} must be '<PASS|FAIL> <test_id>'",
+                    index + 1
+                )));
+            };
+            let test_id = test_id.trim();
+            if test_id.is_empty() {
+                return Err(Test262Error::Metadata(format!(
+                    "tier0 oracle line {} has no test id",
+                    index + 1
+                )));
+            }
+            if !matches!(verdict, "PASS" | "FAIL") {
+                return Err(Test262Error::Metadata(format!(
+                    "tier0 oracle line {} has unknown verdict '{verdict}'",
+                    index + 1
+                )));
+            }
+            if !oracle.insert(test_id, verdict == "PASS") {
+                return Err(Test262Error::Metadata(format!(
+                    "tier0 oracle line {} repeats '{test_id}'",
+                    index + 1
+                )));
+            }
+        }
+        Ok(oracle)
+    }
+
+    /// Records one Tier 0 verdict, returning `false` when the id already exists.
+    pub fn insert(&mut self, test_id: &str, passed: bool) -> bool {
+        let duplicate = self.passed.contains(test_id) || self.failed.contains(test_id);
+        if duplicate {
+            return false;
+        }
+        if passed {
+            self.passed.insert(test_id.to_owned());
+        } else {
+            self.failed.insert(test_id.to_owned());
+        }
+        true
+    }
+
+    /// Deterministic oracle text, sorted by identifier.
+    #[must_use]
+    pub fn to_lines(&self) -> String {
+        let mut lines = String::new();
+        for test_id in &self.passed {
+            lines.push_str("PASS ");
+            lines.push_str(test_id);
+            lines.push('\n');
+        }
+        for test_id in &self.failed {
+            lines.push_str("FAIL ");
+            lines.push_str(test_id);
+            lines.push('\n');
+        }
+        lines
+    }
+
+    /// Tier 0 verdict for `test_id`, or `None` when the oracle did not run it.
+    #[must_use]
+    pub fn verdict(&self, test_id: &str) -> Option<bool> {
+        if self.passed.contains(test_id) {
+            return Some(true);
+        }
+        if self.failed.contains(test_id) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Number of recorded verdicts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.passed.len() + self.failed.len()
+    }
+
+    /// Whether no verdicts are recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Agreement between a Tier 1-only run and the Tier 0 reference oracle.
+///
+/// Only emitted Tier 1 cells can claim a pass, so only those are compared. A
+/// nonempty [`Self::unsupported`] list means a Tier 1 pass exists for a case the
+/// reference interpreter did not pass, which must be explained before it is
+/// reported as conformance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Test262OracleAgreement {
+    /// Emitted Tier 1 cells that also appear in the oracle.
+    pub emitted_compared: u64,
+    /// Emitted Tier 1 cells the oracle also passed.
+    pub emitted_agreed: u64,
+    /// Emitted Tier 1 cells the oracle did not pass.
+    pub unsupported: Vec<String>,
+    /// Emitted Tier 1 cells absent from the oracle.
+    pub missing: u64,
 }
 
 /// Errors produced while loading Test262 corpus files or metadata.
@@ -421,11 +568,41 @@ pub fn run_test262_parity_matrix(
     cases: &[Test262Case],
     executor: &dyn Test262Executor,
 ) -> Test262ParityMatrix {
+    run_test262_tier_matrix(cases, executor, &Test262Tier::ALL)
+}
+
+/// Runs only `tiers` for every case.
+///
+/// This exists so a Tier 1-only measurement can cover the full corpus without
+/// paying for Tier 0. `tier_summaries` then contains only the executed tiers and
+/// `completions_parity` compares only those tiers (vacuously true for a single
+/// tier, where no cross-tier claim is possible).
+///
+/// # Panics
+/// Panics when `tiers` is empty: a matrix with no executed tier would report
+/// zero totals that look like conformance.
+#[must_use]
+pub fn run_test262_tier_matrix(
+    cases: &[Test262Case],
+    executor: &dyn Test262Executor,
+    tiers: &[Test262Tier],
+) -> Test262ParityMatrix {
+    assert!(!tiers.is_empty(), "a tier matrix needs at least one tier");
     let rows = cases
         .iter()
-        .map(|case| execute_case_matrix(case, executor))
+        .map(|case| execute_case_matrix(case, executor, tiers))
         .collect::<Vec<_>>();
     summarize_case_matrix(rows)
+}
+
+/// Runs a single tier over every case.
+#[must_use]
+pub fn run_test262_single_tier_matrix(
+    cases: &[Test262Case],
+    executor: &dyn Test262Executor,
+    tier: Test262Tier,
+) -> Test262ParityMatrix {
+    run_test262_tier_matrix(cases, executor, &[tier])
 }
 
 /// Runs the four-tier matrix with cases distributed over worker threads.
@@ -444,12 +621,34 @@ pub fn run_test262_parity_matrix_parallel<E>(
 where
     E: Test262Executor + Sync,
 {
+    run_test262_tier_matrix_parallel(cases, executor, jobs, &Test262Tier::ALL)
+}
+
+/// Runs only `tiers` over every case with work distributed over worker threads.
+///
+/// This is the measurement path a Tier 1-only corpus run uses: Tier 0 is never
+/// entered, so the run costs one parse and one bytecode compile per case instead
+/// of a full interpreter execution.
+///
+/// # Panics
+/// Panics when `tiers` is empty.
+#[must_use]
+pub fn run_test262_tier_matrix_parallel<E>(
+    cases: &[Test262Case],
+    executor: &E,
+    jobs: usize,
+    tiers: &[Test262Tier],
+) -> Test262ParityMatrix
+where
+    E: Test262Executor + Sync,
+{
+    assert!(!tiers.is_empty(), "a tier matrix needs at least one tier");
     if cases.is_empty() {
         return summarize_case_matrix(Vec::new());
     }
     let jobs = jobs.clamp(1, cases.len());
     if jobs == 1 {
-        return run_test262_parity_matrix(cases, executor);
+        return run_test262_tier_matrix(cases, executor, tiers);
     }
     // Work-stealing granularity: contiguous chunks of the sorted corpus have
     // wildly different costs (pathological tests cluster by directory), so a
@@ -469,7 +668,7 @@ where
                     let Some(case) = cases.get(index) else {
                         break;
                     };
-                    let row = execute_case_matrix_catching(case, executor);
+                    let row = execute_case_matrix_catching(case, executor, tiers);
                     let completed =
                         COMPLETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if completed.is_multiple_of(2000) {
@@ -515,24 +714,30 @@ where
 fn execute_case_matrix_catching(
     case: &Test262Case,
     executor: &dyn Test262Executor,
+    tiers: &[Test262Tier],
 ) -> Test262CaseMatrix {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        execute_case_matrix(case, executor)
+        execute_case_matrix(case, executor, tiers)
     }))
     .unwrap_or_else(|_| {
         harness_error_case_matrix(
             case.test_id.clone(),
             "engine panicked while executing Test262 case",
+            tiers,
         )
     })
 }
 
-fn harness_error_case_matrix(test_id: String, message: &str) -> Test262CaseMatrix {
-    let cells = Test262Tier::ALL
-        .into_iter()
+fn harness_error_case_matrix(
+    test_id: String,
+    message: &str,
+    tiers: &[Test262Tier],
+) -> Test262CaseMatrix {
+    let cells = tiers
+        .iter()
         .map(|tier| {
             (
-                tier,
+                *tier,
                 Test262TierCell {
                     outcome: Err(message.to_owned()),
                     expectation_passed: false,
@@ -548,17 +753,28 @@ fn harness_error_case_matrix(test_id: String, message: &str) -> Test262CaseMatri
     }
 }
 
-fn execute_case_matrix(case: &Test262Case, executor: &dyn Test262Executor) -> Test262CaseMatrix {
+fn execute_case_matrix(
+    case: &Test262Case,
+    executor: &dyn Test262Executor,
+    tiers: &[Test262Tier],
+) -> Test262CaseMatrix {
     let mut cells = BTreeMap::new();
     let mut completions = Vec::new();
-    for tier in Test262Tier::ALL {
-        let run = executor.execute_detailed(tier, case);
-        // A deoptimized or unattemptable Tier 1 cell is unavailable, never a
-        // pass, even when the adapter produced a completion some other way.
-        let baseline_counts = matches!(
-            run.baseline,
-            Test262BaselineState::Unreported | Test262BaselineState::Emitted
-        );
+    for tier in tiers {
+        let run = executor.execute_detailed(*tier, case);
+        // Tier 1 is evidence only when the baseline actually published and
+        // executed a whole-entry leaf; a deopt/unavailable state is never a
+        // pass even when the adapter produced a completion some other way.
+        // Tiers without a published/unpublished distinction pass only from an
+        // `Unreported` row, so an explicit state is always decisive.
+        let baseline_counts = match tier {
+            Test262Tier::Tier1BaselineJit => run.baseline == Test262BaselineState::Emitted,
+            Test262Tier::Tier0Interpreter
+            | Test262Tier::Tier2FastOptimizingJit
+            | Test262Tier::Tier3PeakOptimizingCompiler => {
+                run.baseline == Test262BaselineState::Unreported
+            }
+        };
         let expectation_passed = baseline_counts
             && run
                 .outcome
@@ -568,7 +784,7 @@ fn execute_case_matrix(case: &Test262Case, executor: &dyn Test262Executor) -> Te
             completions.push(completion.clone());
         }
         cells.insert(
-            tier,
+            *tier,
             Test262TierCell {
                 outcome: run.outcome.map_err(|err| err.message),
                 expectation_passed,
@@ -576,10 +792,14 @@ fn execute_case_matrix(case: &Test262Case, executor: &dyn Test262Executor) -> Te
             },
         );
     }
-    let parity = completions.len() == Test262Tier::ALL.len()
-        && completions
-            .first()
-            .is_some_and(|first| completions.iter().all(|item| item == first));
+    // Parity is a cross-tier claim: it needs at least two executed tiers. A
+    // single-tier run reports true because every executed tier agrees with
+    // itself, and `divergent_cases` stays empty.
+    let parity = completions.len() < 2
+        || (completions.len() == tiers.len()
+            && completions
+                .first()
+                .is_some_and(|first| completions.iter().all(|item| item == first)));
     Test262CaseMatrix {
         test_id: case.test_id.clone(),
         cells,
@@ -625,6 +845,57 @@ fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
         cases: rows,
         tier_summaries: summaries,
         divergent_cases: divergent,
+        oracle: None,
+    }
+}
+
+impl Test262ParityMatrix {
+    /// Builds the Tier 0 pass/fail oracle from this matrix.
+    ///
+    /// Every Tier 0 row is recorded. A row with a harness error is recorded as
+    /// `FAIL`: it is not a pass, and a Tier 1 emitted pass for it still needs an
+    /// explanation.
+    #[must_use]
+    pub fn tier0_oracle(&self) -> Test262Tier0Oracle {
+        let mut oracle = Test262Tier0Oracle::default();
+        for case in &self.cases {
+            let Some(cell) = case.cells.get(&Test262Tier::Tier0Interpreter) else {
+                continue;
+            };
+            oracle.insert(&case.test_id, cell.expectation_passed);
+        }
+        oracle
+    }
+
+    /// Compares every emitted Tier 1 cell against `oracle`.
+    ///
+    /// Only emitted cells can claim a pass, so only those are compared. This is
+    /// the "Tier 0 result as parity oracle" check: a Tier 1 pass that the
+    /// reference interpreter did not produce is listed in
+    /// [`Test262OracleAgreement::unsupported`] instead of being reported as
+    /// conformance.
+    pub fn apply_tier0_oracle(&mut self, oracle: &Test262Tier0Oracle) {
+        let mut agreement = Test262OracleAgreement::default();
+        for case in &self.cases {
+            let Some(cell) = case.cells.get(&Test262Tier::Tier1BaselineJit) else {
+                continue;
+            };
+            if cell.baseline != Test262BaselineState::Emitted {
+                continue;
+            }
+            match oracle.verdict(&case.test_id) {
+                Some(true) => {
+                    agreement.emitted_compared += 1;
+                    agreement.emitted_agreed += 1;
+                }
+                Some(false) => {
+                    agreement.emitted_compared += 1;
+                    agreement.unsupported.push(case.test_id.clone());
+                }
+                None => agreement.missing += 1,
+            }
+        }
+        self.oracle = Some(agreement);
     }
 }
 
@@ -665,9 +936,38 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
         row.insert("emitted".to_owned(), json_u64(summary.emitted));
         row.insert("deoptimized".to_owned(), json_u64(summary.deoptimized));
         row.insert("unavailable".to_owned(), json_u64(summary.unavailable));
+        if *tier == Test262Tier::Tier1BaselineJit {
+            // Every emitted cell is accounted for: these emitted cases did not
+            // satisfy metadata (negative tests, or a leaf that cannot satisfy
+            // the expectation) and are not passes.
+            row.insert(
+                "emitted_not_passed".to_owned(),
+                json_u64(summary.emitted_not_passed()),
+            );
+        }
         tiers.insert(tier.report_label().to_owned(), JsonValue::Object(row));
     }
     root.insert("tiers".to_owned(), JsonValue::Object(tiers));
+    if let Some(oracle) = &matrix.oracle {
+        let mut row = BTreeMap::new();
+        row.insert(
+            "emitted_compared".to_owned(),
+            json_u64(oracle.emitted_compared),
+        );
+        row.insert("emitted_agreed".to_owned(), json_u64(oracle.emitted_agreed));
+        row.insert("emitted_missing".to_owned(), json_u64(oracle.missing));
+        row.insert(
+            "emitted_unsupported".to_owned(),
+            JsonValue::Array(
+                oracle
+                    .unsupported
+                    .iter()
+                    .map(|id| JsonValue::String(id.clone()))
+                    .collect(),
+            ),
+        );
+        root.insert("tier0_oracle".to_owned(), JsonValue::Object(row));
+    }
     root.insert(
         "divergent_cases".to_owned(),
         JsonValue::Array(
@@ -724,24 +1024,32 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
             if cell.expectation_passed {
                 continue;
             }
+            // A declined or unattempted baseline is a reported state, not a
+            // harness failure. Only an unreported cell with an error outcome is
+            // labelled `harness_error`.
+            let kind = match (cell.baseline, &cell.outcome) {
+                (Test262BaselineState::Deoptimized, _) => "deoptimized",
+                (Test262BaselineState::Unavailable, _) => "unavailable",
+                (Test262BaselineState::Emitted, _) | (Test262BaselineState::Unreported, Ok(_)) => {
+                    "completion"
+                }
+                (Test262BaselineState::Unreported, Err(_)) => "harness_error",
+            };
             let mut sample = BTreeMap::new();
             sample.insert("test_id".to_owned(), JsonValue::String(row.test_id.clone()));
+            sample.insert("kind".to_owned(), JsonValue::String(kind.to_owned()));
+            sample.insert(
+                "baseline".to_owned(),
+                JsonValue::String(baseline_label(cell.baseline).to_owned()),
+            );
             match &cell.outcome {
                 Ok(completion) => {
-                    sample.insert(
-                        "kind".to_owned(),
-                        JsonValue::String("completion".to_owned()),
-                    );
                     sample.insert(
                         "completion".to_owned(),
                         JsonValue::String(format!("{completion:?}")),
                     );
                 }
                 Err(message) => {
-                    sample.insert(
-                        "kind".to_owned(),
-                        JsonValue::String("harness_error".to_owned()),
-                    );
                     sample.insert(
                         "message".to_owned(),
                         JsonValue::String(truncate_diagnostic(message, 500)),
@@ -756,6 +1064,15 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
         tiers.insert(tier.report_label().to_owned(), JsonValue::Array(samples));
     }
     JsonValue::Object(tiers)
+}
+
+const fn baseline_label(baseline: Test262BaselineState) -> &'static str {
+    match baseline {
+        Test262BaselineState::Unreported => "unreported",
+        Test262BaselineState::Emitted => "emitted",
+        Test262BaselineState::Deoptimized => "deoptimized",
+        Test262BaselineState::Unavailable => "unavailable",
+    }
 }
 
 fn truncate_diagnostic(message: &str, max_chars: usize) -> String {
@@ -1640,6 +1957,201 @@ throw new TypeError("x");
         );
         let json = test262_parity_matrix_json(&matrix);
         assert!(json.contains("tier0-interpreter"));
+        Ok(())
+    }
+
+    #[test]
+    fn single_tier_matrix_touches_only_the_requested_tier() -> Result<(), Test262Error> {
+        let metadata = parse_test262_frontmatter(SOURCE)?;
+        let case = Test262Case {
+            test_id: "language/example.js".to_owned(),
+            path: PathBuf::from("language/example.js"),
+            source: SOURCE.to_owned(),
+            metadata,
+        };
+        let matrix = run_test262_single_tier_matrix(
+            std::slice::from_ref(&case),
+            &ScriptedExecutor,
+            Test262Tier::Tier1BaselineJit,
+        );
+        assert_eq!(matrix.tier_summaries.len(), 1);
+        assert!(
+            matrix
+                .tier_summaries
+                .contains_key(&Test262Tier::Tier1BaselineJit)
+        );
+        assert_eq!(matrix.cases[0].cells.len(), 1);
+        // One tier cannot diverge from itself, and the singled tier's throw does
+        // not satisfy the runtime-TypeError metadata through a passing cell.
+        assert_eq!(matrix.divergent_cases, [] as [String; 0]);
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.total, 1);
+        // This adapter reports no Tier 1 baseline state, and an unreported cell
+        // is not evidence that a leaf emitted: no pass is counted.
+        assert_eq!(summary.passed, 0);
+        assert_eq!(summary.emitted, 0);
+        assert_eq!(summary.emitted_not_passed(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tier0_oracle_round_trips_and_is_applied() -> Result<(), Test262Error> {
+        // A pass/fail oracle must survive a write/read cycle exactly.
+        let mut oracle = Test262Tier0Oracle::default();
+        assert!(oracle.insert("a/one.js", true));
+        assert!(oracle.insert("b/two.js", false));
+        assert!(!oracle.insert("a/one.js", false));
+        let text = oracle.to_lines();
+        let parsed = Test262Tier0Oracle::parse(&text)?;
+        assert_eq!(parsed, oracle);
+        assert_eq!(parsed.verdict("a/one.js"), Some(true));
+        assert_eq!(parsed.verdict("b/two.js"), Some(false));
+        assert_eq!(parsed.verdict("c/missing.js"), None);
+
+        assert!(Test262Tier0Oracle::parse("MAYBE x.js\n").is_err());
+        assert!(Test262Tier0Oracle::parse("PASS\n").is_err());
+        assert!(Test262Tier0Oracle::parse("# comment\n\nPASS x.js\n").is_ok());
+
+        let metadata = parse_test262_frontmatter(SOURCE)?;
+        let case = Test262Case {
+            test_id: "language/example.js".to_owned(),
+            path: PathBuf::from("language/example.js"),
+            source: SOURCE.to_owned(),
+            metadata,
+        };
+        let mut matrix = run_test262_parity_matrix(std::slice::from_ref(&case), &ScriptedExecutor);
+        matrix.apply_tier0_oracle(&Test262Tier0Oracle::parse("FAIL language/example.js\n")?);
+        let agreement = matrix.oracle.as_ref().ok_or_else(|| {
+            Test262Error::Metadata("oracle agreement was not recorded".to_owned())
+        })?;
+        // The scripted adapter never reports Emitted, so there is nothing to
+        // compare; the oracle block is still emitted.
+        assert_eq!(agreement.emitted_compared, 0);
+        assert_eq!(agreement.unsupported, [] as [String; 0]);
+        assert!(test262_parity_matrix_json(&matrix).contains("\"tier0_oracle\""));
+        Ok(())
+    }
+
+    /// Reports a published Tier 1 leaf with a normal completion.
+    struct EmittingExecutor;
+
+    impl Test262Executor for EmittingExecutor {
+        fn execute(
+            &self,
+            _tier: Test262Tier,
+            _case: &Test262Case,
+        ) -> Result<JsCompletion, Test262ExecutionError> {
+            Ok(JsCompletion::Normal)
+        }
+
+        fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+            Test262TierRun {
+                baseline: if tier == Test262Tier::Tier1BaselineJit {
+                    Test262BaselineState::Emitted
+                } else {
+                    Test262BaselineState::Unreported
+                },
+                outcome: self.execute(tier, case),
+            }
+        }
+    }
+
+    #[test]
+    fn tier0_oracle_flags_an_emitted_pass_the_interpreter_did_not_produce()
+    -> Result<(), Test262Error> {
+        let source = "/*---\ndescription: emitted\n---*/\n20+22;\n";
+        let case = Test262Case {
+            test_id: "language/emitted.js".to_owned(),
+            path: PathBuf::from("language/emitted.js"),
+            source: source.to_owned(),
+            metadata: parse_test262_frontmatter(source)?,
+        };
+        let mut matrix = run_test262_single_tier_matrix(
+            std::slice::from_ref(&case),
+            &EmittingExecutor,
+            Test262Tier::Tier1BaselineJit,
+        );
+        // The emitted cell is a pass on its own, but the Tier 0 oracle did not
+        // pass this case, so it is reported as unsupported rather than counted.
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.emitted, 1);
+        assert_eq!(summary.passed, 1);
+        matrix.apply_tier0_oracle(&Test262Tier0Oracle::parse("FAIL language/emitted.js\n")?);
+        let agreement = matrix.oracle.as_ref().ok_or_else(|| {
+            Test262Error::Metadata("oracle agreement was not recorded".to_owned())
+        })?;
+        assert_eq!(agreement.emitted_compared, 1);
+        assert_eq!(agreement.emitted_agreed, 0);
+        assert_eq!(
+            agreement.unsupported,
+            vec!["language/emitted.js".to_owned()]
+        );
+        assert_eq!(agreement.missing, 0);
+        // An absent oracle row is counted separately, never as agreement.
+        matrix.apply_tier0_oracle(&Test262Tier0Oracle::parse("PASS other.js\n")?);
+        let agreement = matrix.oracle.as_ref().ok_or_else(|| {
+            Test262Error::Metadata("oracle agreement was not recorded".to_owned())
+        })?;
+        assert_eq!(agreement.emitted_compared, 0);
+        assert_eq!(agreement.missing, 1);
+        Ok(())
+    }
+
+    /// Reports a Tier 1 baseline state this crate must never turn into a pass.
+    struct DecliningExecutor;
+
+    impl Test262Executor for DecliningExecutor {
+        fn execute(
+            &self,
+            _tier: Test262Tier,
+            _case: &Test262Case,
+        ) -> Result<JsCompletion, Test262ExecutionError> {
+            Ok(JsCompletion::Normal)
+        }
+
+        fn execute_detailed(&self, tier: Test262Tier, case: &Test262Case) -> Test262TierRun {
+            let baseline = match tier {
+                Test262Tier::Tier1BaselineJit => Test262BaselineState::Deoptimized,
+                _ => Test262BaselineState::Unavailable,
+            };
+            Test262TierRun {
+                baseline,
+                outcome: self.execute(tier, case),
+            }
+        }
+    }
+
+    #[test]
+    fn deoptimized_cells_never_pass_and_are_never_harness_errors() -> Result<(), Test262Error> {
+        // A positive test that would "complete normally" must still not count:
+        // the adapter reported that the baseline declined to publish a leaf.
+        let source = "/*---\ndescription: positive\n---*/\n1 + 1;\n";
+        let case = Test262Case {
+            test_id: "language/positive.js".to_owned(),
+            path: PathBuf::from("language/positive.js"),
+            source: source.to_owned(),
+            metadata: parse_test262_frontmatter(source)?,
+        };
+        let matrix = run_test262_parity_matrix(std::slice::from_ref(&case), &DecliningExecutor);
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.passed, 0);
+        assert_eq!(summary.deoptimized, 1);
+        assert_eq!(summary.emitted, 0);
+        assert_eq!(summary.harness_errors, 0);
+        // Every row is accounted for exactly once.
+        assert_eq!(
+            summary.emitted + summary.deoptimized + summary.unavailable,
+            summary.total
+        );
+        let tiers = matrix.tier_summaries[&Test262Tier::Tier2FastOptimizingJit];
+        assert_eq!(tiers.unavailable, 1);
+        assert_eq!(tiers.harness_errors, 0);
+        // The evidence file must not call a reported baseline state a harness
+        // error: that was the bug that made every deopt look like a failure.
+        let json = test262_parity_matrix_json(&matrix);
+        assert!(json.contains("\"kind\": \"deoptimized\""), "{json}");
+        assert!(!json.contains("\"kind\": \"harness_error\""), "{json}");
         Ok(())
     }
 

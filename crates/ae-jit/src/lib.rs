@@ -38,14 +38,27 @@
 //! backedges and enters a compiled loop body with the frame's current locals;
 //! the header branch stays in the interpreter.
 //!
-//! [`region`] is the guarded straight-line entry: the longest supported suffix
-//! of a function, with live-in registers and own data properties guarded as
-//! int32, a safepoint snapshot at every guard, and a Tier 0 resume that rebuilds
-//! the interpreter frame at the protected bytecode `pc`. Guarded regions are
-//! sound for arbitrary script values: int32 is the only runtime integer the
-//! leaf accepts, and every runtime-dependent integer node carries a checked
-//! range so an `i64` result can never wrap. [`compile`] keeps its documented
-//! raw-integer ABI for hosts that already hold safe values.
+//! [`region`] is the guarded region entry: the longest supported suffix of a
+//! function, with live-in registers and own data properties guarded as int32,
+//! a safepoint snapshot at every guard, and a Tier 0 resume that rebuilds the
+//! interpreter frame at the protected bytecode `pc`. Guarded regions are sound
+//! for arbitrary script values: int32 is the only runtime integer the leaf
+//! accepts, and every runtime-dependent integer node carries a checked range so
+//! an `i64` result can never wrap and an intermediate that is not its own
+//! `f64` value is never chained into another operation. [`compile`] keeps its
+//! documented raw-integer ABI for hosts that already hold safe values.
+//!
+//! A guarded region also plans forward conditional branches. A diamond, a
+//! one-armed `if`, and an early `Return` are if-converted: both arms are planned
+//! from the same entry state and every register whose value differs at the join
+//! becomes a branchless select over the branch predicate. A comparison lowers to
+//! an internal `0`/`1`; consumed by arithmetic it is the number `ToNumber` of
+//! the Boolean, and one that would escape as the region result refuses instead
+//! of publishing a number where JavaScript observes a Boolean. Every guard a
+//! branch makes control-dependent is anchored at the region's first instruction
+//! with an empty safepoint, so a failing guard replays the whole region in
+//! Tier 0. A branch region never commits a deferred store: a write is
+//! control-dependent, so only the straight-line planner publishes one.
 //!
 //! `safepoint` is the GC half of a compiled frame: a stack map per safepoint
 //! and one persistent root per live tagged slot, so a moving collection sees
@@ -63,9 +76,6 @@
 //! object all bail out typed: nothing is ever substituted for the own property
 //! the script asked for.
 //!
-//! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, and deopt of a frame
-//! that has no routine. Loop OSR and the guarded region share one interpreter
-//! entry gate (`jit_try_enter`), so both tiers are chosen by the same driver.
 //! The `inline` module is the frame-elision entry: an ordinary `Call` through a
 //! register whose callee is statically a small arrow leaf is replaced by one
 //! leaf call. The region starts at the call's `ArgMark`, so the argument
@@ -588,6 +598,10 @@ pub(crate) enum Sym {
     Arg(u8),
     /// Index into [`Shape::nodes`].
     Bin(u32),
+    /// A register that holds no number on at least one control-flow path (an
+    /// unassigned local after a one-sided branch). Consuming it refuses the
+    /// region; it is never materialized.
+    Undef,
 }
 
 /// Compile-time knowledge of a symbol.
@@ -624,6 +638,10 @@ enum Arith {
     /// `ToNumber` of a boolean. The value already is `0` or `1`; this node only
     /// turns the static type from boolean into number so it may be published.
     ToNumber,
+    /// Branchless choice: `left` is the predicate, `right` the taken arm, and
+    /// [`Node::third`] the predicate-false arm. The join of an if-converted
+    /// branch uses one per register whose value differs between the arms.
+    Select,
 }
 
 #[derive(Clone, Copy)]
@@ -676,6 +694,9 @@ struct Node {
     op: Arith,
     left: Sym,
     right: Sym,
+    /// Third operand of [`Arith::Select`] (the predicate-false arm). Every
+    /// other operator stores [`Sym::Undef`] here.
+    third: Sym,
     fact: Fact,
     /// Conservative `[min, max]` of a runtime-dependent integer node in a
     /// *guarded* region, or `None` when the whole-entry path does not track
@@ -855,6 +876,7 @@ impl Shape {
                     op: Arith::ToNumber,
                     left: sym,
                     right: sym,
+                    third: Sym::Undef,
                     fact: Fact::Runtime,
                     range: Some((0, 1)),
                 },
@@ -887,6 +909,7 @@ impl Shape {
                 };
                 self.write_number(dst, -value)
             }
+            Sym::Undef => false,
             Sym::Arg(_) | Sym::Bin(_) => {
                 if matches!(fact, Fact::Runtime) && !self.int32_exact(sym) {
                     return false;
@@ -898,6 +921,7 @@ impl Shape {
                         op: Arith::Neg,
                         left: sym,
                         right: sym,
+                        third: Sym::Undef,
                         fact,
                         range: None,
                     },
@@ -944,6 +968,7 @@ impl Shape {
                 op: Arith::BitNot,
                 left: sym,
                 right: sym,
+                third: Sym::Undef,
                 fact,
                 range,
             },
@@ -1092,6 +1117,7 @@ impl Shape {
                 op: Arith::Compare(op),
                 left: lhs,
                 right: rhs,
+                third: Sym::Undef,
                 fact,
                 range: Some(range),
             },
@@ -1104,6 +1130,165 @@ impl Shape {
         };
         self.nodes.push(node);
         self.write(dst, Sym::Bin(index))
+    }
+
+    fn push_node_at(&mut self, node: Node) -> Option<Sym> {
+        let index = u32::try_from(self.nodes.len()).ok()?;
+        self.nodes.push(node);
+        Some(Sym::Bin(index))
+    }
+
+    /// `select(predicate, taken, other)`: the join of an if-converted branch.
+    ///
+    /// A known predicate folds to its arm. A numeric predicate must be exactly
+    /// `0`/`1` (an internal predicate product). The arms must share one
+    /// representation: an integer register (int32, boolean `0`/`1`, or an exact
+    /// integer) or a binary64 bit pattern. Mixing the two is refused, because a
+    /// bitwise select over an integer and a binary64 pattern is not a number.
+    pub(crate) fn select_node(&mut self, predicate: Sym, taken: Sym, other: Sym) -> Option<Sym> {
+        match self.known(predicate)? {
+            Fact::Bool(Some(value)) => return Some(if value { taken } else { other }),
+            Fact::Int(0) => return Some(other),
+            Fact::Int(1) => return Some(taken),
+            Fact::Bool(None) => {}
+            Fact::Int(_) | Fact::Runtime => {
+                let (min, max) = self.symbol_range(predicate)?;
+                if min < 0 || max > 1 {
+                    return None;
+                }
+            }
+            Fact::Num(_) | Fact::Float => return None,
+        }
+        let taken_fact = self.known(taken)?;
+        let other_fact = self.known(other)?;
+        let taken_float = matches!(taken_fact, Fact::Num(_) | Fact::Float);
+        let other_float = matches!(other_fact, Fact::Num(_) | Fact::Float);
+        let (fact, range) = if taken_float || other_float {
+            // A bit pattern select. Only values that already materialize as
+            // binary64 bits may mix; a runtime integer arm would need the
+            // widening here, and a boolean arm would change the language type.
+            if !self.float_arm(taken) || !self.float_arm(other) {
+                return None;
+            }
+            (Fact::Float, None)
+        } else {
+            let boolean =
+                matches!(taken_fact, Fact::Bool(_)) || matches!(other_fact, Fact::Bool(_));
+            let (taken_min, taken_max) = self.symbol_range(taken)?;
+            let (other_min, other_max) = self.symbol_range(other)?;
+            let fact = if boolean {
+                Fact::Bool(None)
+            } else {
+                Fact::Runtime
+            };
+            (
+                fact,
+                Some((taken_min.min(other_min), taken_max.max(other_max))),
+            )
+        };
+        self.push_node_at(Node {
+            op: Arith::Select,
+            left: predicate,
+            right: taken,
+            third: other,
+            fact,
+            range,
+        })
+    }
+
+    /// `left && right` for two internal `0`/`1` predicates.
+    pub(crate) fn and_predicate(&mut self, left: Sym, right: Sym) -> Option<Sym> {
+        let lhs = self.known(left)?;
+        let rhs = self.known(right)?;
+        if !integer_domain(lhs) || !integer_domain(rhs) {
+            return None;
+        }
+        let node = self.integer_node(Opcode::Mul, left, right, lhs, rhs)?;
+        self.push_node_at(node)
+    }
+
+    /// Truthiness of a value as an internal `0`/`1`.
+    ///
+    /// Exact for a boolean, for an integer (only `0` is falsy), and for the
+    /// exact int32 domain. A binary64 value has no straight-line `ToBoolean`,
+    /// so it refuses.
+    pub(crate) fn truthiness(&mut self, sym: Sym) -> Option<Sym> {
+        match self.known(sym)? {
+            Fact::Bool(Some(value)) => Some(Sym::Imm(i64::from(value))),
+            Fact::Bool(None) => Some(sym),
+            Fact::Int(0) => Some(Sym::Imm(0)),
+            Fact::Int(_) => Some(Sym::Imm(1)),
+            Fact::Runtime => {
+                if !self.int32_exact(sym) {
+                    return None;
+                }
+                self.push_node_at(Node {
+                    op: Arith::Compare(CmpOp::Ne),
+                    left: sym,
+                    right: Sym::Imm(0),
+                    third: Sym::Undef,
+                    fact: Fact::Bool(None),
+                    range: Some((0, 1)),
+                })
+            }
+            Fact::Num(_) | Fact::Float => None,
+        }
+    }
+
+    /// The negation of [`Shape::truthiness`] for a value it has accepted.
+    pub(crate) fn negated_truthiness(&mut self, sym: Sym) -> Option<Sym> {
+        match self.known(sym)? {
+            Fact::Bool(Some(value)) => Some(Sym::Imm(i64::from(!value))),
+            Fact::Bool(None) => {
+                let one = Sym::Imm(1);
+                let node =
+                    self.integer_node(Opcode::Sub, one, sym, Fact::Int(1), Fact::Bool(None))?;
+                self.push_node_at(node)
+            }
+            Fact::Int(0) => Some(Sym::Imm(1)),
+            Fact::Int(_) => Some(Sym::Imm(0)),
+            Fact::Runtime => {
+                if !self.int32_exact(sym) {
+                    return None;
+                }
+                self.push_node_at(Node {
+                    op: Arith::Compare(CmpOp::Eq),
+                    left: sym,
+                    right: Sym::Imm(0),
+                    third: Sym::Undef,
+                    fact: Fact::Bool(None),
+                    range: Some((0, 1)),
+                })
+            }
+            Fact::Num(_) | Fact::Float => None,
+        }
+    }
+
+    /// Whether the arm materializes as a binary64 bit pattern. A boolean arm
+    /// is refused: its JavaScript type would become a number.
+    fn float_arm(&self, sym: Sym) -> bool {
+        matches!(
+            self.known(sym),
+            Some(Fact::Int(_) | Fact::Num(_) | Fact::Float)
+        )
+    }
+
+    /// Whether the value is a JavaScript boolean in a `0`/`1` register.
+    pub(crate) fn is_boolean(&self, sym: Sym) -> bool {
+        matches!(self.known(sym), Some(Fact::Bool(_)))
+    }
+
+    /// The path-sensitive register file of an in-progress branch plan.
+    pub(crate) fn take_cells(&mut self) -> Vec<Option<Sym>> {
+        std::mem::take(&mut self.cells)
+    }
+
+    pub(crate) fn put_cells(&mut self, cells: Vec<Option<Sym>>) {
+        self.cells = cells;
+    }
+
+    pub(crate) fn set_returned(&mut self, sym: Sym) {
+        self.returned = Some(sym);
     }
 
     fn set_completion(&mut self, src: u32) -> bool {
@@ -1155,6 +1340,7 @@ impl Shape {
                 let index = usize::try_from(index).ok()?;
                 Some(self.nodes.get(index)?.fact)
             }
+            Sym::Undef => None,
         }
     }
 
@@ -1250,6 +1436,22 @@ impl Shape {
                     compare_int32(&mut func, op, left, right).ok()?
                 }
                 Arith::ToNumber => Self::materialize_int(&mut func, node.left, &values)?,
+                Arith::Select => {
+                    let predicate = Self::materialize_int(&mut func, node.left, &values)?;
+                    // The node's fact names the shared representation the
+                    // planner proved; both arms must be built that way.
+                    let (taken, other) = match node.fact {
+                        Fact::Float => (
+                            self.materialize_float(&mut func, node.right, &values)?,
+                            self.materialize_float(&mut func, node.third, &values)?,
+                        ),
+                        Fact::Int(_) | Fact::Num(_) | Fact::Bool(_) | Fact::Runtime => (
+                            Self::materialize_int(&mut func, node.right, &values)?,
+                            Self::materialize_int(&mut func, node.third, &values)?,
+                        ),
+                    };
+                    emit_select(&mut func, predicate, taken, other).ok()?
+                }
             };
             *values.get_mut(index)? = Some(value);
         }
@@ -1274,7 +1476,7 @@ impl Shape {
         let mut stack = vec![ret];
         while let Some(sym) = stack.pop() {
             match sym {
-                Sym::Imm(_) | Sym::Num(_) => {}
+                Sym::Imm(_) | Sym::Num(_) | Sym::Undef => {}
                 Sym::Arg(index) => {
                     count = count.max(index.checked_add(1)?);
                 }
@@ -1289,6 +1491,11 @@ impl Shape {
                         Arith::Int(_) | Arith::Compare(_) => {
                             stack.push(node.left);
                             stack.push(node.right);
+                        }
+                        Arith::Select => {
+                            stack.push(node.left);
+                            stack.push(node.right);
+                            stack.push(node.third);
                         }
                         Arith::Float(_) => {
                             if !self.float_immediate(node.left) {
@@ -1318,7 +1525,7 @@ impl Shape {
     fn float_immediate(&self, sym: Sym) -> bool {
         match sym {
             Sym::Imm(_) | Sym::Num(_) => true,
-            Sym::Arg(_) => false,
+            Sym::Arg(_) | Sym::Undef => false,
             Sym::Bin(index) => {
                 let Some(index) = usize::try_from(index).ok() else {
                     return false;
@@ -1360,7 +1567,7 @@ impl Shape {
                 let index = usize::try_from(index).ok()?;
                 values.get(index).copied().flatten()
             }
-            Sym::Num(_) => None,
+            Sym::Num(_) | Sym::Undef => None,
         }
     }
 
@@ -1400,6 +1607,7 @@ impl Shape {
                     }
                 }
             }
+            Sym::Undef => None,
         }
     }
 }
@@ -1463,10 +1671,28 @@ fn compare_int32(
     }
 }
 
+/// `predicate == 0 ? other : taken` by bit selection.
+///
+/// The predicate is an internal `0`/`1`; `0 - predicate` is `0` or all ones, so
+/// the result is a bitwise merge with no overflow and no branch. Both arms are
+/// in the same representation (integer register or binary64 bit pattern).
+fn emit_select(
+    func: &mut Function,
+    predicate: Value,
+    taken: Value,
+    other: Value,
+) -> Result<Value, CodegenError> {
+    let zero = func.iconst(0)?;
+    let mask = func.binary(Opcode::Sub, zero, predicate)?;
+    let difference = func.binary(Opcode::Xor, taken, other)?;
+    let masked = func.binary(Opcode::And, difference, mask)?;
+    func.binary(Opcode::Xor, other, masked)
+}
+
 fn argument_index(sym: Sym) -> Option<u8> {
     match sym {
         Sym::Arg(index) => Some(index),
-        Sym::Imm(_) | Sym::Num(_) | Sym::Bin(_) => None,
+        Sym::Imm(_) | Sym::Num(_) | Sym::Bin(_) | Sym::Undef => None,
     }
 }
 
@@ -1501,6 +1727,7 @@ impl Shape {
             op: Arith::Int(op),
             left,
             right,
+            third: Sym::Undef,
             fact,
             range,
         })
@@ -1510,6 +1737,8 @@ impl Shape {
     /// refuses the node: a wrap, a `ToInt32` operand outside int32, or a shift
     /// whose mask cannot be proven equal to JavaScript's for the runtime value.
     fn integer_range(&self, op: Opcode, left: Sym, right: Sym) -> Option<(i64, i64)> {
+        self.exact_operand(left)?;
+        self.exact_operand(right)?;
         let (left_min, left_max) = self.symbol_range(left)?;
         let (right_min, right_max) = self.symbol_range(right)?;
         let i32_min = i64::from(i32::MIN);
@@ -1559,6 +1788,25 @@ impl Shape {
         }
     }
 
+    /// A computed intermediate may feed another integer node only when its
+    /// exact `i64` is also its `f64` value, i.e. it lies in `[-2^53, 2^53]`.
+    /// Outside that range JavaScript rounds the intermediate before the next
+    /// operation, and exact-`i64` chaining would round once at the end.
+    /// Constants and booleans are exact `f64` values; guards are `int32`.
+    fn exact_operand(&self, sym: Sym) -> Option<()> {
+        match self.known(sym)? {
+            Fact::Int(_) | Fact::Bool(_) => Some(()),
+            Fact::Runtime => {
+                let (min, max) = self.symbol_range(sym)?;
+                if min < -EXACT_F64_INTEGER || max > EXACT_F64_INTEGER {
+                    return None;
+                }
+                Some(())
+            }
+            Fact::Num(_) | Fact::Float => None,
+        }
+    }
+
     fn symbol_range(&self, sym: Sym) -> Option<(i64, i64)> {
         match sym {
             Sym::Imm(value) => Some((value, value)),
@@ -1569,10 +1817,18 @@ impl Shape {
                 let index = usize::try_from(index).ok()?;
                 self.nodes.get(index)?.range
             }
-            Sym::Num(_) => None,
+            Sym::Num(_) | Sym::Undef => None,
         }
     }
 }
+
+/// A bytecode operator whose leaf result is an exact `i64` when it is planned.
+pub(crate) fn integer_binary(op: u8) -> bool {
+    integer_opcode(op).is_some() || op == BIN_USHR
+}
+
+/// Largest integer magnitude a binary64 value represents exactly.
+const EXACT_F64_INTEGER: i64 = 1 << 53;
 
 trait IntoRange {
     fn into_range(self) -> Option<(i64, i64)>;
@@ -1601,6 +1857,7 @@ fn unsigned_shift(left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
         op: Arith::Int(Opcode::Shr),
         left,
         right,
+        third: Sym::Undef,
         fact: Fact::Int(js),
         range: None,
     })
@@ -1649,6 +1906,7 @@ fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Node 
         op: Arith::Float(op),
         left,
         right,
+        third: Sym::Undef,
         fact,
         range: None,
     }
@@ -1689,7 +1947,7 @@ fn const_f64(sym: Sym) -> Option<f64> {
     match sym {
         Sym::Imm(integer) => Some(i64_to_f64(integer)),
         Sym::Num(bits) => Some(f64::from_bits(bits)),
-        Sym::Arg(_) | Sym::Bin(_) => None,
+        Sym::Arg(_) | Sym::Bin(_) | Sym::Undef => None,
     }
 }
 

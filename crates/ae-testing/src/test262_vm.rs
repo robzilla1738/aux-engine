@@ -817,11 +817,12 @@ const AGENT_PRELUDE: &str = r#"(function() {
   // capture here lets the host advance its virtual clock by the requested
   // delay before delegating, so a finite wait expires deterministically while
   // the test polls.
-  var innerTimer = null;
+  // The deterministic agent scheduler owns the clock. A real global
+  // `setTimeout` (installed by the JS API) must not capture agent callbacks:
+  // the Test262 runner does not run a browser event loop, so delegating would
+  // strand the callback and end the async test without `$DONE`.
   function hostTimer(callback, delay) {
-    advance(typeof delay === "number" ? delay : 0);
-    if (innerTimer !== null) return innerTimer(callback, 0);
-    return schedule(callback, 0);
+    return schedule(callback, delay);
   }
 
   var agentHost = {
@@ -843,7 +844,7 @@ const AGENT_PRELUDE: &str = r#"(function() {
   };
   Object.defineProperty(agentHost, "setTimeout", {
     get: function() { return hostTimer; },
-    set: function(fn) { innerTimer = fn; },
+    set: function() {},
     enumerable: false,
     configurable: true
   });

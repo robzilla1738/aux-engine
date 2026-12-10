@@ -381,6 +381,7 @@ name = "ae-testing"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-codec",
  "ae-gc",
  "ae-html",
  "ae-ipc-schema",
@@ -388,7 +389,11 @@ dependencies = [
  "ae-js-syntax",
  "ae-js-vm",
  "ae-kernel",
+ "ae-layout",
+ "ae-paint",
+ "ae-raster",
  "ae-runtime",
+ "ae-shell-headless",
  "ae-specgen",
  "ae-wasm",
 ]

@@ -298,6 +298,24 @@ impl CascadeInput {
     }
 }
 
+/// Whether `input` survives rolling back a `revert-rule` declaration at `winner`.
+///
+/// Spec: CSS Cascade Level 6 §5 (the `revert-rule` keyword) — the cascaded value is
+/// recomputed "as if the current style rule had not been present": every declaration from
+/// that declaration block is removed and the cascade runs again, so another rule in the same
+/// layer, a rule in another layer, a lower origin, or defaulting supplies the value. A chain
+/// of `revert-rule` winners therefore unwinds one rule at a time.
+///
+/// Rule identity is the cascade order key. [`CascadeInput::order`] is
+/// `sheet ordinal << 32 | rule source order` and one style rule (one declaration block) has
+/// one source order, so equal `(origin, order)` values mean "the same rule". Every
+/// element-attached declaration of one element shares `u64::MAX`, which is exactly the single
+/// `style` attribute rule that Cascade 6 §5 also reverts as a unit.
+#[must_use]
+pub(crate) fn keep_for_revert_rule(input: &CascadeInput, winner: &CascadeInput) -> bool {
+    input.origin != winner.origin || input.order != winner.order
+}
+
 /// Lexicographic comparison of layer positions, treating missing trailing segments as
 /// implicitly smaller (a parent layer's own content always sits in its implicit sub-layer,
 /// which sorts after nested layers — so positions are always fully terminated with
@@ -640,6 +658,29 @@ mod tests {
         values
             .iter()
             .any(|v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == needle))
+    }
+
+    #[test]
+    fn revert_rule_identity_is_the_whole_declaration_block() {
+        // Two declarations from one rule share the cascade order key, so rolling back either
+        // one removes both. A declaration from another rule at the same specificity is kept:
+        // the cascade re-runs rather than trusting source order.
+        let same_rule_red = input("color", "red", false, CascadeOrigin::Author, 5);
+        let same_rule_blue = input("color", "blue", false, CascadeOrigin::Author, 5);
+        let other_rule = input("color", "green", false, CascadeOrigin::Author, 4);
+        assert!(!keep_for_revert_rule(&same_rule_red, &same_rule_blue));
+        assert!(!keep_for_revert_rule(&same_rule_blue, &same_rule_red));
+        assert!(keep_for_revert_rule(&other_rule, &same_rule_red));
+        // Cascade order keys are unique per origin: the same number in another origin is a
+        // different rule.
+        let user_rule = input("color", "green", false, CascadeOrigin::User, 5);
+        assert!(keep_for_revert_rule(&user_rule, &same_rule_red));
+        // The style attribute is one rule: every inline declaration shares its order key.
+        let mut inline_red = input("color", "red", false, CascadeOrigin::Author, u64::MAX);
+        inline_red.element_attached = true;
+        let mut inline_blue = input("color", "blue", false, CascadeOrigin::Author, u64::MAX);
+        inline_blue.element_attached = true;
+        assert!(!keep_for_revert_rule(&inline_red, &inline_blue));
     }
 
     #[test]

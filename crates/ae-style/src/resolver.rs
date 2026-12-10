@@ -818,6 +818,26 @@ impl StyleResolver {
                         Self::inherit_or_initial(style, name, parent_style, false);
                         return;
                     }
+                    "revert-rule" => {
+                        let pool = remaining.get_or_insert_with(|| {
+                            all_inputs
+                                .iter()
+                                .filter(|input| {
+                                    cascade_property_key(&input.declaration.name) == name
+                                })
+                                .cloned()
+                                .collect()
+                        });
+                        let excluded = current.clone();
+                        pool.retain(|input| crate::cascade::keep_for_revert_rule(input, &excluded));
+                        let winners = cascade_declarations(pool);
+                        if let Some(next) = winners.into_iter().next() {
+                            current = next.input;
+                            continue;
+                        }
+                        Self::inherit_or_initial(style, name, parent_style, false);
+                        return;
+                    }
                     // `unset` (Cascade 5 §7.3.2). `trim_keyword` only yields CSS-wide keywords.
                     _ => {
                         Self::inherit_or_initial(style, name, parent_style, false);
@@ -1530,7 +1550,7 @@ fn trim_keyword(values: &[ComponentValue]) -> Option<String> {
         let lower = ident.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+            "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule"
         ) {
             return Some(lower);
         }
@@ -1571,10 +1591,13 @@ fn keep_for_revert(input: &CascadeInput, winner_origin: CascadeOrigin) -> bool {
 
 /// Whether `input` survives rolling back a `revert-layer` declaration at `winner`.
 ///
-/// Spec: CSS Cascade Level 5 §7.3.5 — an inline `revert-layer` drops only inline styles in
-/// that origin. A normal layer drops that same layer. An important layer drops the open
-/// interval between its important slot and its normal slot, so a later normal declaration
-/// does not beat an earlier layer that the important rollback was supposed to reach.
+/// Spec: CSS Cascade Level 5 §7.3.5 — the value is recomputed "as if no rules were specified
+/// in the current cascade layer — or between its normal and important levels". An inline
+/// `revert-layer` therefore drops only inline styles in that origin, and a normal rollback
+/// drops that same layer. An important rollback drops the whole layer (its normal
+/// declarations included) plus the open interval between its normal and important slots, so
+/// neither a later normal nor a later important declaration beats the earlier layer that the
+/// important rollback was supposed to reach.
 fn keep_for_revert_layer(input: &CascadeInput, winner: &CascadeInput) -> bool {
     if input.origin != winner.origin {
         return true;
@@ -1585,10 +1608,7 @@ fn keep_for_revert_layer(input: &CascadeInput, winner: &CascadeInput) -> bool {
     if !winner.declaration.important {
         return input.element_attached || input.layer_position != winner.layer_position;
     }
-    if !input.element_attached
-        && input.declaration.important
-        && input.layer_position == winner.layer_position
-    {
+    if !input.element_attached && input.layer_position == winner.layer_position {
         return false;
     }
     let mut important_slot = winner.clone();
@@ -1692,6 +1712,23 @@ fn resolve_custom_property_with_rollback(
                 });
                 let excluded = current.clone();
                 pool.retain(|input| keep_for_revert_layer(input, &excluded));
+                let winners = cascade_declarations(pool);
+                if let Some(next) = winners.into_iter().next() {
+                    current = next.input;
+                    continue;
+                }
+                return resolve_custom_unset(name, inherited_custom, registry);
+            }
+            Some("revert-rule") => {
+                let pool = remaining.get_or_insert_with(|| {
+                    all_inputs
+                        .iter()
+                        .filter(|input| input.declaration.name == name)
+                        .cloned()
+                        .collect()
+                });
+                let excluded = current.clone();
+                pool.retain(|input| crate::cascade::keep_for_revert_rule(input, &excluded));
                 let winners = cascade_declarations(pool);
                 if let Some(next) = winners.into_iter().next() {
                     current = next.input;

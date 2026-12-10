@@ -40,7 +40,7 @@ pub fn is_cascade_wide_keyword(values: &[ComponentValue]) -> bool {
         trimmed,
         [ComponentValue::PreservedToken(Token::Ident(ident))] if matches!(
             ident.to_ascii_lowercase().as_str(),
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule"
         )
     )
 }

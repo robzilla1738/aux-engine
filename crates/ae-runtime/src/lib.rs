@@ -40,8 +40,8 @@ use std::rc::Rc;
 use ae_dom::Document;
 use ae_gc::GcConfig;
 use ae_js_vm::{
-    ConsoleHost, ConsoleRecord, EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError,
-    WebStorageType,
+    ConsoleHost, ConsoleRecord, EvalOutcome, Realm, TimerOutcome, VmError, WebStorageHost,
+    WebStorageHostError, WebStorageType,
 };
 use ae_storage::StorageError;
 
@@ -235,6 +235,33 @@ impl WindowProxy {
     /// Returns the VM error for a syntax error, exception, or host failure.
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
         self.realm.eval(source)
+    }
+
+    /// Runs every `setTimeout`/`setInterval` callback due at or before
+    /// `now_ms`.
+    ///
+    /// Spec: WHATWG HTML §8.6.1 and §8.4. The clock belongs to the embedder:
+    /// the realm never reads the wall clock, so an event loop or conformance
+    /// harness that pumps fixed instants is reproducible. `now_ms` is
+    /// monotonic for timer purposes; a value behind the last pump is clamped
+    /// forward. Callback exceptions are reported in [`TimerOutcome::errors`]
+    /// and do not stop the pump.
+    ///
+    /// # Errors
+    /// Returns the VM error for a host failure while the interpreter runs.
+    pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
+        self.realm.run_due_timers(now_ms)
+    }
+
+    /// The earliest pending timer deadline, or `None` when no timer is queued.
+    ///
+    /// A deterministic pump advances its clock to this instant and calls
+    /// [`WindowProxy::run_due_timers`]; nothing has to sleep.
+    ///
+    /// # Errors
+    /// Returns the VM error for a host failure while the queue is read.
+    pub fn next_timer_deadline(&mut self) -> Result<Option<i64>, VmError> {
+        self.realm.next_timer_deadline()
     }
 
     /// Installs the real `localStorage`/`sessionStorage` objects for `context`.
@@ -579,6 +606,7 @@ mod tests {
 
     use super::{
         EventLoop, RuntimeError, Task, TaskSource, Turn, WebStorageError, WebStorageRuntime,
+        WindowProxy,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1127,6 +1155,35 @@ mod tests {
             .map(|record| record.text)
             .collect();
         assert_eq!(texts, vec!["<body> <div> #document"]);
+        Ok(())
+    }
+
+    #[test]
+    fn window_timers_run_on_the_embedder_clock_and_see_the_document() -> TestResult {
+        let mut window = WindowProxy::with_config(ae_gc::GcConfig::default())?;
+        window.install_dom()?;
+        window.eval(
+            "var seen = null;
+             document.body.setAttribute('data-timer', 'pending');
+             setTimeout(function () {
+               seen = document.body.getAttribute('data-timer');
+               document.body.setAttribute('data-timer', 'done');
+             }, 10);",
+        )?;
+        // The callback waits for the embedder's clock; nothing runs during eval.
+        assert_eq!(window.eval("seen === null")?.value, "true");
+        assert_eq!(window.next_timer_deadline()?, Some(10));
+        let outcome = window.run_due_timers(10)?;
+        assert_eq!(outcome.fired, 1);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(window.eval("seen")?.value, "pending");
+        assert_eq!(
+            window
+                .eval("document.body.getAttribute('data-timer')")?
+                .value,
+            "done"
+        );
+        assert_eq!(window.next_timer_deadline()?, None);
         Ok(())
     }
 }

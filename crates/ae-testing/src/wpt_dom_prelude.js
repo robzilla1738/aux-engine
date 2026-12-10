@@ -14,12 +14,13 @@
 // so the state lives in `__wpt` and the functions are assigned onto `window`.
 //
 // Deliberate limits, all reported honestly instead of faked:
-//   * `async_test` runs on a deterministic step queue. A zero-delay
+//   * `async_test` runs on a deterministic queue. A zero-delay
 //     `step_timeout(fn, 0)` is a microtask, so it runs before the file's scripts
-//     finish and the outcome is reproducible; a positive delay needs a real timer,
-//     which this harness does not have, so that row is UNSUPPORTED and the step
-//     never runs. An async test that has not settled when the queue is drained and
-//     the file finishes is FAIL ("did not settle"), never PASS.
+//     finish and the outcome is reproducible. A positive delay goes to the
+//     realm's timer queue; the runner pumps that queue on a virtual clock, so
+//     the delay is observed in order without sleeping. An async test that has
+//     not settled when the queue and the timers are drained and the file
+//     finishes is FAIL ("did not settle"), never PASS.
 //   * A step that is still queued after its test settled is discarded with a
 //     visible harness ERROR row instead of running against a completed test.
 //   * A `promise_test` whose promise has not settled when the file's scripts finish
@@ -228,23 +229,28 @@
   }
 
   // Spec: `testharness.js` `Test.prototype.step_timeout`. A zero (or negative)
-  // delay is a microtask, which this harness can order deterministically. A
-  // positive or NaN delay needs a real timer, so the row is UNSUPPORTED and the
-  // step never runs; running it early would silently change its meaning.
+  // delay is a microtask, which orders deterministically against the file's
+  // other steps. A positive delay goes through the realm's timer queue; the
+  // runner pumps a virtual clock, so the step runs at its declared delay in
+  // order with the other pending timers instead of sleeping.
   function schedule_step(entry, object, func, timeout) {
     var delay = step_delay(timeout);
-    if (!(delay <= 0)) {
+    if (!(delay > 0)) {
+      enqueue(entry, object, func);
+      return 0;
+    }
+    if (typeof window.setTimeout !== "function") {
       settle(
         entry,
         "UNSUPPORTED",
-        "step_timeout(" + format_value(delay) + ") needs a real timer; " +
-          "this harness only runs zero-delay steps as microtasks",
+        "step_timeout(" + format_value(delay) + ") needs a timer and this realm has none",
         ""
       );
       return 0;
     }
-    enqueue(entry, object, func);
-    return 0;
+    return window.setTimeout(function () {
+      run_step({ entry: entry, object: object, func: func });
+    }, delay);
   }
 
   function run_step(task) {
@@ -455,23 +461,27 @@
   }
 
   // Spec: `testharness.js` global `step_timeout`. It belongs to no test, so a step
-  // failure and a real-delay refusal are harness rows. A failure keeps its own
+  // failure and a missing-timer refusal are harness rows. A failure keeps its own
   // status (FAIL, or UNSUPPORTED for a missing-surface/optional-feature error) so
   // the runner's missing-global upgrade still applies to it.
   function step_timeout(func, timeout) {
     var delay = step_delay(timeout);
-    if (!(delay <= 0)) {
+    if (!(delay > 0)) {
+      enqueue(null, null, func);
+      return 0;
+    }
+    if (typeof window.setTimeout !== "function") {
       note(
         "step_timeout(" + format_value(delay) + ")",
         "UNSUPPORTED",
-        "step_timeout(" + format_value(delay) + ") needs a real timer; " +
-          "this harness only runs zero-delay steps as microtasks",
+        "step_timeout(" + format_value(delay) + ") needs a timer and this realm has none",
         ""
       );
       return 0;
     }
-    enqueue(null, null, func);
-    return 0;
+    return window.setTimeout(function () {
+      run_step({ entry: null, object: null, func: func });
+    }, delay);
   }
 
   function setup(func_or_properties, maybe_properties) {
@@ -957,6 +967,22 @@
     return true;
   };
 
+  // True while any declared row is still PENDING. The runner pumps the realm's
+  // timer queue only while a test can still observe a callback: once every row
+  // has settled the file is finished, so leftover timers are abandoned the way
+  // a closing test page abandons them instead of being run against a settled
+  // harness.
+  state.hasPending = function () {
+    var index = 0;
+    while (index < state.results.length) {
+      if (state.results[index].status === "PENDING") {
+        return true;
+      }
+      index += 1;
+    }
+    return false;
+  };
+
   state.pump = function () {
     if (state.pumping) {
       return 0;
@@ -998,7 +1024,7 @@
         entry.status = "FAIL";
         entry.message =
           entry.kind === "async"
-            ? "async test did not settle before the runner finished; a pending step needs a real timer or a host event"
+            ? "async test did not settle before the runner finished; a pending step needs a host event"
             : "test did not settle before the runner finished";
         entry.error_name = "AssertionError";
       }

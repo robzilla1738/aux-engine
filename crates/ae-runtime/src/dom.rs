@@ -46,11 +46,12 @@ use std::rc::Rc;
 
 use ae_base::NodeSlot;
 use ae_dom::{
-    CollapseTo, CompareHow, Document, DomError, LiveRangeId, Namespace, Range, ShadowOptions,
-    ShadowRootMode, SlotAssignmentMode,
+    CollapseTo, CompareHow, Document, DomError, LiveRangeId, Namespace, ObserverId, Range,
+    ShadowOptions, ShadowRootMode, SlotAssignmentMode,
 };
 use ae_js_vm::{
-    AttributeName, AttributeValue, DomHost, DomHostError, SelectionPoint, ShadowRootInfo,
+    AttributeName, AttributeValue, DomHost, DomHostError, MutationObserverInit, MutationRecord,
+    MutationRecordKind, SelectionPoint, ShadowRootInfo,
 };
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
@@ -97,6 +98,10 @@ pub struct RuntimeDomHost {
     /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
     /// the direction lives beside it.
     selection_backwards: bool,
+    /// Host observers in creation order. The realm stores the returned index as
+    /// the opaque observer handle; the identifier itself is not representation-
+    /// stable across documents, so the host owns the mapping.
+    observers: Vec<ObserverId>,
 }
 
 /// The embedder-visible half of one installed document.
@@ -130,6 +135,7 @@ impl RuntimeDomHost {
                 focused: None,
                 shadow_hosts: HashMap::new(),
                 selection_backwards: false,
+                observers: Vec::new(),
             },
             document,
         ))
@@ -1694,6 +1700,70 @@ impl DomHost for RuntimeDomHost {
         self.read_at(index, |document| document.previous_sibling(slot))
             .map(|found| found.map(|slot| pack_in(index, slot)))
     }
+    fn create_observer(&mut self) -> Result<u64, DomHostError> {
+        let observer = self.with(Document::create_observer)?;
+        self.observers.push(observer);
+        let handle = u64::try_from(self.observers.len() - 1)
+            .map_err(|_| DomHostError::Host("too many mutation observers".to_owned()))?;
+        Ok(handle)
+    }
+
+    fn observe(
+        &mut self,
+        observer: u64,
+        target: u64,
+        options: MutationObserverInit,
+    ) -> Result<(), DomHostError> {
+        let observer = self.observer(observer)?;
+        let (index, target) = unpack(target);
+        self.with_at(index, |document| {
+            document.observe(
+                observer,
+                target,
+                ae_dom::ObserveOptions {
+                    subtree: options.subtree,
+                    child_list: options.child_list,
+                    attributes: options.attributes,
+                    attribute_old_value: options.attribute_old_value,
+                    attribute_filter: options.attribute_filter,
+                    character_data: options.character_data,
+                    character_data_old_value: options.character_data_old_value,
+                },
+            )
+        })
+    }
+
+    fn take_records(&mut self, observer: u64) -> Result<Vec<MutationRecord>, DomHostError> {
+        let observer = self.observer(observer)?;
+        self.with(|document| document.take_records(observer))
+            .map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| MutationRecord {
+                        kind: match record.kind {
+                            ae_dom::MutationKind::ChildList => MutationRecordKind::ChildList,
+                            ae_dom::MutationKind::Attributes => MutationRecordKind::Attributes,
+                            ae_dom::MutationKind::CharacterData => {
+                                MutationRecordKind::CharacterData
+                            }
+                        },
+                        target: pack(record.target),
+                        added: record.added.into_iter().map(pack).collect(),
+                        removed: record.removed.into_iter().map(pack).collect(),
+                        previous_sibling: record.previous_sibling.map(pack),
+                        next_sibling: record.next_sibling.map(pack),
+                        attribute_name: record.attribute_name,
+                        attribute_namespace: None,
+                        old_value: record.old_value,
+                    })
+                    .collect()
+            })
+    }
+
+    fn disconnect_observer(&mut self, observer: u64) -> Result<(), DomHostError> {
+        let observer = self.observer(observer)?;
+        self.with(|document| document.disconnect(observer))
+    }
 }
 
 /// The VM-facing `ShadowRootMode` string.
@@ -1739,6 +1809,16 @@ fn body_of(document: &Document) -> Result<Option<NodeSlot>, DomError> {
         child = document.next_sibling(node)?;
     }
     Ok(None)
+}
+
+impl RuntimeDomHost {
+    /// Resolves the opaque observer handle the realm stores.
+    fn observer(&self, handle: u64) -> Result<ObserverId, DomHostError> {
+        usize::try_from(handle)
+            .ok()
+            .and_then(|index| self.observers.get(index).copied())
+            .ok_or_else(|| DomHostError::NotFound("unknown mutation observer".to_owned()))
+    }
 }
 
 /// A borrowed runtime document for embedder assertions.

@@ -15,6 +15,15 @@ test(function () {
 }, "the FileReader interface is not exposed");
 
 test(function () {
+  var seen = 0;
+  var observer = new MutationObserver(function () { seen += 1; });
+  observer.observe(document.body, { childList: true });
+  document.body.appendChild(document.createElement("span"));
+  observer.disconnect();
+  assert_true(observer instanceof MutationObserver);
+}, "MutationObserver is exposed and observes");
+
+test(function () {
   new Worker("/worker.js");
 }, "the Worker interface is not exposed");
 

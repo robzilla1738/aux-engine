@@ -593,6 +593,14 @@ pub(crate) const N_DOM_GET_ATTRIBUTE_NS: u32 = 1030;
 pub(crate) const N_DOM_REMOVE_ATTRIBUTE_NS: u32 = 1031;
 /// `Element.hasAttributeNS`.
 pub(crate) const N_DOM_HAS_ATTRIBUTE_NS: u32 = 1032;
+/// `new MutationObserver(callback)`, WHATWG DOM §4.3.1.
+pub(crate) const N_DOM_MUTATION_OBSERVER: u32 = 2800;
+/// `MutationObserver.observe(target, options)`.
+pub(crate) const N_DOM_OBSERVE: u32 = 2801;
+/// `MutationObserver.disconnect()`.
+pub(crate) const N_DOM_DISCONNECT: u32 = 2802;
+/// `MutationObserver.takeRecords()`.
+pub(crate) const N_DOM_TAKE_RECORDS: u32 = 2803;
 /// `Document.createRange()`, WHATWG DOM §5.6.
 pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 /// `new Range()`, WHATWG DOM §5.6.
@@ -1231,6 +1239,12 @@ pub(crate) const DOM_IMPLEMENTATION_PROTO_ROOT: &str = "web.dom.implementation.p
 pub(crate) const DOM_NODE_ITERATOR_PROTO_ROOT: &str = "web.dom.nodeIterator.proto";
 /// Hidden root of the realm document's single `DOMImplementation` object.
 pub(crate) const DOM_IMPLEMENTATION_ROOT: &str = "web.dom.implementation";
+/// Hidden root of `MutationObserver.prototype` (WHATWG DOM §4.3).
+pub(crate) const DOM_MUTATION_OBSERVER_PROTO_ROOT: &str = "web.dom.mutationObserver.proto";
+/// Hidden root of `MutationRecord.prototype` (WHATWG DOM §4.3.3).
+pub(crate) const DOM_MUTATION_RECORD_PROTO_ROOT: &str = "web.dom.mutationRecord.proto";
+/// Hidden root of the creation-ordered array of live `MutationObserver` objects.
+pub(crate) const DOM_OBSERVERS_ROOT: &str = "web.dom.observers";
 /// `Range.prototype` (WHATWG DOM §5.6).
 pub(crate) const DOM_RANGE_PROTO_ROOT: &str = "web.dom.range.proto";
 /// Per-live-range wrapper cache, keyed by the packed range handle.
@@ -5666,6 +5680,12 @@ pub(crate) fn call<'gc>(
         N_DOM_IMPL_CREATE_HTML_DOCUMENT => {
             vm.dom_implementation_create_html_document(this, arg(0), args.len())
         }
+        N_DOM_MUTATION_OBSERVER => {
+            vm.dom_mutation_observer_constructor(arg(0), new_target, construct, args.len())
+        }
+        N_DOM_OBSERVE => vm.dom_observer_observe(this, arg(0), arg(1)),
+        N_DOM_DISCONNECT => vm.dom_observer_disconnect(this),
+        N_DOM_TAKE_RECORDS => vm.dom_observer_take_records(this),
         N_DOM_CREATE_RANGE => vm.dom_create_range(this),
         N_DOM_RANGE_CTOR => vm.dom_range_constructor(new_target, construct, "Range"),
         N_DOM_STATIC_RANGE_CTOR => vm.dom_static_range_constructor(args, new_target, construct),
@@ -13102,6 +13122,9 @@ pub(crate) struct InstalledDom {
     pub token_list_cache: Root<JsCell>,
     pub implementation_proto: Root<JsCell>,
     pub implementation: Root<JsCell>,
+    pub mutation_observer_proto: Root<JsCell>,
+    pub mutation_record_proto: Root<JsCell>,
+    pub observers: Root<JsCell>,
     pub range_proto: Root<JsCell>,
     pub range_cache: Root<JsCell>,
     pub static_range_proto: Root<JsCell>,
@@ -14617,6 +14640,73 @@ pub(crate) fn install_dom(
         false,
     )?;
 
+    // `MutationObserver` and `MutationRecord` (WHATWG DOM §4.3). The record
+    // shape is a plain object on `MutationRecord.prototype`; the observer holds
+    // its host handle and callback, and the creation-ordered hidden array below
+    // is the notification order. Records themselves stay in the host queue.
+    let mutation_record_proto = ordinary(scope)?;
+    set_proto(scope, mutation_record_proto, object_proto)?;
+    def_brand(scope, mutation_record_proto, string_proto, "MutationRecord")?;
+    let mutation_record_ctor = def_interface(
+        scope,
+        "MutationRecord",
+        mutation_record_proto,
+        function_proto,
+        None,
+    )?;
+
+    let mutation_observer_proto = ordinary(scope)?;
+    set_proto(scope, mutation_observer_proto, object_proto)?;
+    install(
+        scope,
+        mutation_observer_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "observe",
+                id: N_DOM_OBSERVE,
+                length: 1,
+            },
+            Method {
+                name: "disconnect",
+                id: N_DOM_DISCONNECT,
+                length: 0,
+            },
+            Method {
+                name: "takeRecords",
+                id: N_DOM_TAKE_RECORDS,
+                length: 0,
+            },
+        ],
+    )?;
+    def_brand(
+        scope,
+        mutation_observer_proto,
+        string_proto,
+        "MutationObserver",
+    )?;
+    let mutation_observer_ctor = def_constructible_interface(
+        scope,
+        "MutationObserver",
+        1,
+        N_DOM_MUTATION_OBSERVER,
+        mutation_observer_proto,
+        function_proto,
+        None,
+    )?;
+
+    // Creation-ordered notification list (WHATWG DOM §4.3, notify mutation
+    // observers walks all observers and notifies the ones with records in
+    // creation order).
+    let observer_array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
+    let observers = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_ARRAY);
+        cell.proto = token.field(observer_array_proto);
+        cell
+    })?;
+
     // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) are static,
     // host-snapshotted collections. The prototype carries `length` and `item`;
     // indexed reads are own non-writable properties on each instance, which is
@@ -15695,6 +15785,8 @@ pub(crate) fn install_dom(
         ("DocumentType", doctype_ctor),
         ("DOMTokenList", token_list_ctor),
         ("DOMImplementation", implementation_ctor),
+        ("MutationObserver", mutation_observer_ctor),
+        ("MutationRecord", mutation_record_ctor),
         ("Range", range_ctor),
         ("StaticRange", static_range_ctor),
         ("Selection", selection_ctor),
@@ -15740,6 +15832,9 @@ pub(crate) fn install_dom(
         token_list_cache: scope.root(token_list_cache)?,
         implementation_proto: scope.root(implementation_proto)?,
         implementation: scope.root(implementation)?,
+        mutation_observer_proto: scope.root(mutation_observer_proto)?,
+        mutation_record_proto: scope.root(mutation_record_proto)?,
+        observers: scope.root(observers)?,
         range_proto: scope.root(range_proto)?,
         range_cache: scope.root(range_cache)?,
         static_range_proto: scope.root(static_range_proto)?,

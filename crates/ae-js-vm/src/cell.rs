@@ -217,6 +217,10 @@ pub(crate) const KIND_DOM_ATTR_MAP: u8 = 66;
 /// internal state; the kind exists so `parseFromString` can brand its receiver
 /// like every other platform object.
 pub(crate) const KIND_DOM_PARSER: u8 = 67;
+/// Host-backed `MutationObserver` (WHATWG DOM §4.3). `text` stores the host
+/// observer handle as decimal and `target` holds the callback; the host owns the
+/// record queue, so the cell keeps no records.
+pub(crate) const KIND_DOM_OBSERVER: u8 = 68;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

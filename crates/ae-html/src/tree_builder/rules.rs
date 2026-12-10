@@ -703,7 +703,7 @@ impl TreeBuilder<'_> {
             "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details"
             | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer"
             | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre"
-            | "search" | "section" | "summary" | "ul" => {
+            | "search" | "section" | "select" | "summary" | "ul" => {
                 if self.in_scope_named(Scope::Default, name) {
                     self.generate_implied_end_tags(false);
                     self.expect_to_close(name);
@@ -1283,13 +1283,13 @@ impl TreeBuilder<'_> {
                             R::Done
                         }
                         "select" => {
-                            if self.in_scope_named(Scope::Select, "select") {
-                                self.pop_until_named("select");
-                                self.set_mode(self.reset_insertion_mode());
-                            } else {
-                                self.parse_error("unmatched-select-end");
-                            }
-                            R::Done
+                            // Current HTML matches `select` end tags like any other
+                            // ordinary element: there is no select scope, so lenient
+                            // content left open inside the select is closed with it.
+                            // Spec: WHATWG HTML §13.2.6.4.7 (block end tags).
+                            let result = self.step_in_body(TreeToken::Tag(tag));
+                            self.set_mode(self.reset_insertion_mode());
+                            result
                         }
                         "template" => self.step_in_head(TreeToken::Tag(tag)),
                         // Formatting end tags must not cross the select boundary and rewrite an

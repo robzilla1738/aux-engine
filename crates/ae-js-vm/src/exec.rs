@@ -387,6 +387,12 @@ impl Realm {
             .register_named_root(native::DOM_FRAGMENT_PROTO_ROOT, &installed.fragment_proto)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_SHADOW_ROOT_PROTO_ROOT,
+                &installed.shadow_root_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_COMMENT_PROTO_ROOT, &installed.comment_proto)
             .map_err(host_gc)?;
         self.heap
@@ -1758,6 +1764,7 @@ mod exec_eval;
 mod exec_run;
 pub(crate) mod perf_api;
 mod promise;
+mod shadow;
 mod structured_clone;
 pub(crate) mod text_codec;
 mod tree_walker;

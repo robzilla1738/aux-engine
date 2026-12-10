@@ -27,9 +27,12 @@
 //!   `None`), so text runs are keyed with the nearest ancestor element's style. That is the
 //!   style that shaped the run only while no inline element intervenes; a styled nested
 //!   inline is not recoverable from the fragment tree at this revision.
-//! - `ae-paint::lower_display_list` rejects glyph runs because `ae-raster` has no Tier A
-//!   glyph atlas. A document that paints text therefore fails with
-//!   [`PaintError::Unsupported`] instead of rendering the boxes and dropping the text.
+//! - Text rasterizes through `ae-raster`'s Tier A glyph atlas: `ae-text` draws each glyph
+//!   outline at the run's device size and the atlas caches the coverage mask by
+//!   `(face, size, glyph id)`. The atlas key has no variation coordinates, so a variable
+//!   face reports [`RenderError::Paint`] instead of drawing the wrong instance.
+//! - Decoration lines lower to solid rectangles. `double`, `dotted`, `dashed`, and `wavy`
+//!   need pattern or multi-stroke rasterization and report a typed paint error.
 //! - `ae-codec` at this revision decodes PNG only. The encoder below writes a valid
 //!   non-interlaced 8-bit RGBA PNG using stored (uncompressed) DEFLATE blocks, so output
 //!   files are correct but larger than a compressed encoder would produce.
@@ -47,13 +50,19 @@ use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalRect};
-use ae_paint::{BuildDiagnostics, DisplayListBuilder, PaintError};
-use ae_raster::{CpuRasterizer, LinearColor, RasterError};
+use ae_paint::{
+    BuildDiagnostics, DecorationGeometry, DecorationMetrics, DisplayListBuilder, FontFaceId,
+    PaintError, TextProvider,
+};
+use ae_raster::{
+    CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, LinearColor, OutlineSource, Path,
+    RasterError,
+};
 use ae_render_tree::RenderTree;
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
 use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
 use ae_text::TextError;
-use ae_text::{FontSet, builtin_face};
+use ae_text::{FontQuery, FontSet, OutlineCommand, builtin_face};
 
 /// Default layout viewport width in CSS pixels for [`RenderOptions`].
 pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1024.0;
@@ -145,8 +154,14 @@ pub struct RenderDiagnostics {
     pub missing_element_styles: usize,
     /// Display-list items recorded.
     pub display_items: usize,
-    /// Glyph runs recorded (lowering rejects these until a glyph atlas exists).
+    /// Glyph runs recorded and lowered.
     pub glyph_runs: usize,
+    /// Glyph masks in the atlas after rendering (one per distinct face, size, glyph).
+    pub glyph_masks: usize,
+    /// Glyph atlas cache hits, i.e. repeated glyphs that reused a mask.
+    pub glyph_atlas_hits: usize,
+    /// Glyph atlas cache misses, i.e. masks rasterized from an outline.
+    pub glyph_atlas_misses: usize,
     /// Raster commands after lowering.
     pub scene_commands: usize,
     /// Paint builder coverage counters.
@@ -227,7 +242,8 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
 
     let face = builtin_face().map_err(RenderError::Font)?;
     let fonts = Arc::new(FontSet::new(vec![face]));
-    let arena = LayoutArena::build(&document, &styles, fonts).map_err(RenderError::Layout)?;
+    let arena =
+        LayoutArena::build(&document, &styles, Arc::clone(&fonts)).map_err(RenderError::Layout)?;
     let laid = arena
         .layout(&ConstraintSpace::horizontal(base.viewport_width))
         .map_err(RenderError::Layout)?;
@@ -239,12 +255,14 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles);
     let mut builder = DisplayListBuilder::new(&laid.fragment_tree, &paint_styles);
     let display_list = builder.build();
-    let scene = ae_paint::lower_display_list(
+    let mut text = GlyphText::new(Arc::clone(&fonts));
+    let scene = ae_paint::lower_display_list_with_text(
         width,
         height,
         base.background,
         &display_list,
         builder.properties(),
+        &mut text,
     )
     .map_err(RenderError::Paint)?;
 
@@ -267,6 +285,9 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
         missing_element_styles: keying.missing_element_styles,
         display_items: display_list.items.len(),
         glyph_runs: builder.text_diagnostics().glyph_runs,
+        glyph_masks: text.atlas.len(),
+        glyph_atlas_hits: text.atlas.hits(),
+        glyph_atlas_misses: text.atlas.misses(),
         scene_commands: scene.commands.len(),
         paint: *builder.diagnostics(),
     };
@@ -278,6 +299,151 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
         layout_root,
         diagnostics,
     })
+}
+
+/// Text resources for one render: the layout font set plus the glyph atlas.
+///
+/// The atlas lives for exactly one [`render_html`] call, so masks are shared across
+/// every repeat of a glyph on that page and never leak into the next render.
+struct GlyphText {
+    fonts: Arc<FontSet>,
+    atlas: GlyphAtlas,
+}
+
+impl GlyphText {
+    fn new(fonts: Arc<FontSet>) -> Self {
+        Self {
+            fonts,
+            atlas: GlyphAtlas::new(),
+        }
+    }
+}
+
+impl TextProvider for GlyphText {
+    fn face_key(&mut self, face: &FontFaceId) -> Option<u32> {
+        // The run carries the identity it was shaped with; matching it again
+        // resolves the same face the layout engine used. Text fragments keep no
+        // face index of their own (see the module gaps).
+        let query = FontQuery {
+            families: face.families.clone(),
+            weight: face.weight,
+            italic: face.italic,
+            stretch: f64::from(face.stretch),
+            size_px: f64::from(face.size_px),
+            ..FontQuery::default()
+        };
+        let index = self.fonts.match_family(&query)?;
+        u32::try_from(index).ok()
+    }
+
+    fn glyph_mask(
+        &mut self,
+        face_key: u32,
+        glyph_id: u32,
+        device_ppem: f32,
+    ) -> Result<Option<Arc<GlyphMask>>, PaintError> {
+        let Ok(key) = GlyphKey::new(FaceId(face_key), device_ppem, glyph_id) else {
+            return Ok(None);
+        };
+        let Self { fonts, atlas } = self;
+        let source = FaceOutlines { fonts };
+        match atlas.mask(&source, key) {
+            Ok(mask) => Ok(mask),
+            Err(RasterError::Unsupported(reason)) => Err(PaintError::Unsupported(reason)),
+            Err(error) => Err(PaintError::Raster(error.to_string())),
+        }
+    }
+
+    fn decoration_metrics(&mut self, face_key: u32, size_px: f32) -> Option<DecorationMetrics> {
+        let index = usize::try_from(face_key).ok()?;
+        let face = self.fonts.get(index)?;
+        let metrics = ae_text::DecorationMetrics::for_face(face, f64::from(size_px));
+        Some(DecorationMetrics {
+            underline: decoration_geometry(metrics.underline),
+            overline: decoration_geometry(metrics.overline),
+            line_through: decoration_geometry(metrics.line_through),
+        })
+    }
+}
+
+/// Narrows one face decoration metric into the paint value space.
+fn decoration_geometry(line: ae_text::DecorationLine) -> DecorationGeometry {
+    DecorationGeometry {
+        offset_px: narrow_metric(line.offset_px),
+        thickness_px: narrow_metric(line.thickness_px),
+    }
+}
+
+/// Narrows a font-unit metric to binary32.
+fn narrow_metric(value: f64) -> f32 {
+    #[allow(clippy::cast_possible_truncation)] // face metrics are far inside f32 range
+    let narrowed = value as f32;
+    narrowed
+}
+
+/// [`OutlineSource`] over the render's [`FontSet`].
+struct FaceOutlines<'a> {
+    fonts: &'a FontSet,
+}
+
+impl OutlineSource for FaceOutlines<'_> {
+    fn outline(&self, key: GlyphKey) -> Result<Option<Path>, RasterError> {
+        let index = usize::try_from(key.face.0)
+            .map_err(|_| RasterError::Validation("face key does not fit usize".into()))?;
+        let Some(face) = self.fonts.get(index) else {
+            return Ok(None);
+        };
+        if face.is_variable() {
+            // The atlas key is (face, size, glyph) and has no instance
+            // coordinates, so drawing a variable face here would silently use the
+            // default instance instead of the shaped one.
+            return Err(RasterError::Unsupported(format!(
+                "variable-font outlines are not keyed by instance coordinates yet (face {index})"
+            )));
+        }
+        let ppem = f64::from(key.ppem());
+        let mut outline = ae_text::GlyphOutline::default();
+        if !face.write_glyph_outline(key.glyph_id, ppem, &[], &mut outline) {
+            return Ok(None);
+        }
+        let mut builder = Path::builder();
+        for command in outline.commands() {
+            match *command {
+                OutlineCommand::MoveTo { x, y } => builder.move_to(px(x)?, px(y)?),
+                OutlineCommand::LineTo { x, y } => builder.line_to(px(x)?, px(y)?),
+                OutlineCommand::QuadTo { cx, cy, x, y } => {
+                    builder.quad_to(px(cx)?, px(cy)?, px(x)?, px(y)?)
+                }
+                OutlineCommand::CubicTo {
+                    c1x,
+                    c1y,
+                    c2x,
+                    c2y,
+                    x,
+                    y,
+                } => builder.cubic_to(px(c1x)?, px(c1y)?, px(c2x)?, px(c2y)?, px(x)?, px(y)?),
+                OutlineCommand::Close => {
+                    builder.close();
+                    Ok(())
+                }
+            }
+            .map_err(|err| RasterError::Validation(err.to_string()))?;
+        }
+        Ok(Some(builder.finish()))
+    }
+}
+
+/// Narrows one outline coordinate, rejecting non-finite results.
+fn px(value: f64) -> Result<f32, RasterError> {
+    #[allow(clippy::cast_possible_truncation)] // checked for finiteness below
+    let narrowed = value as f32;
+    if narrowed.is_finite() {
+        Ok(narrowed)
+    } else {
+        Err(RasterError::Validation(format!(
+            "glyph outline coordinate {value} is not representable"
+        )))
+    }
 }
 
 /// Media features for the viewport this render uses.
@@ -531,7 +697,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use ae_paint::PaintError;
     use ae_raster::LinearColor;
 
     use super::{PNG_SIGNATURE, RenderError, RenderOptions, render_html};
@@ -585,6 +750,70 @@ mod tests {
 
     fn remove(path: &Path) {
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Decoded RGBA pixels of one rendered page.
+    struct DecodedImage {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    }
+
+    impl DecodedImage {
+        fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+            let width = usize::try_from(self.width).unwrap_or(0);
+            let row = usize::try_from(y).unwrap_or(0);
+            let column = usize::try_from(x).unwrap_or(0);
+            let index = (row.saturating_mul(width).saturating_add(column)) * 4;
+            [
+                self.rgba[index],
+                self.rgba[index + 1],
+                self.rgba[index + 2],
+                self.rgba[index + 3],
+            ]
+        }
+
+        /// Whether any pixel centre in `x0..x1` × `y0..y1` is darker than white.
+        fn has_ink_in(&self, x0: u32, x1: u32, y0: u32, y1: u32) -> bool {
+            for y in y0..y1.min(self.height) {
+                for x in x0..x1.min(self.width) {
+                    let [red, green, blue, _] = self.pixel(x, y);
+                    if red < 250 || green < 250 || blue < 250 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        /// Contiguous runs of rows with ink in the `x0..x1` column strip.
+        fn ink_row_bands(&self, x0: u32, x1: u32) -> Vec<(u32, u32)> {
+            let mut bands = Vec::new();
+            let mut current: Option<(u32, u32)> = None;
+            for y in 0..self.height {
+                if self.has_ink_in(x0, x1, y, y + 1) {
+                    current = Some(match current {
+                        Some((start, _)) => (start, y + 1),
+                        None => (y, y + 1),
+                    });
+                } else if let Some(band) = current.take() {
+                    bands.push(band);
+                }
+            }
+            if let Some(band) = current {
+                bands.push(band);
+            }
+            bands
+        }
+    }
+
+    fn decode(page: &super::RenderedPage) -> Result<DecodedImage, Box<dyn Error>> {
+        let image = ae_codec::decode_png(&page.png)?;
+        Ok(DecodedImage {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.rgba().to_vec(),
+        })
     }
 
     #[test]
@@ -689,34 +918,141 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_inline_text_reports_the_glyph_atlas_gap() -> TestResult {
-        // Text is laid out (wrapped across three lines) but cannot be rasterized: paint
-        // lowering rejects glyph runs until the Tier A glyph atlas exists. The pipeline
-        // must return that typed gap instead of rendering the boxes and dropping the text.
+    fn wrapped_text_renders_ink_with_a_clean_margin() -> TestResult {
+        let html = "<!doctype html><html><head><style>\
+                    html, body { margin: 0 }\
+                    p { width: 80px; margin: 0; font-size: 16px; line-height: 20px }\
+                    </style></head><body>\
+                    <p>the quick brown fox jumps</p>\
+                    </body></html>";
+        let page = render_html(html, options(240.0))?;
+        assert!(page.diagnostics.glyph_runs >= 3, "the paragraph wraps");
+        assert!(
+            page.diagnostics.glyph_masks > 0,
+            "at least one glyph mask must be rasterized"
+        );
+        assert!(
+            page.diagnostics.glyph_atlas_hits > 0,
+            "repeated letters must reuse a cached mask"
+        );
+
+        let image = decode(&page)?;
+        assert!(
+            image.has_ink_in(0, 80, 0, image.height),
+            "the text column must contain visible ink"
+        );
+        assert!(
+            !image.has_ink_in(80, image.width, 0, image.height),
+            "the area right of the 80 px paragraph must stay blank"
+        );
+        assert_file_round_trip("text", &page.png)
+    }
+
+    #[test]
+    fn wrapped_lines_land_on_distinct_baselines() -> TestResult {
+        let html = "<!doctype html><html><head><style>\
+                    html, body { margin: 0 }\
+                    p { width: 80px; margin: 0; font-size: 16px; line-height: 20px }\
+                    </style></head><body>\
+                    <p>the quick brown fox jumps</p>\
+                    </body></html>";
+        let page = render_html(html, options(240.0))?;
+        let image = decode(&page)?;
+        let bands = image.ink_row_bands(0, 80);
+        assert!(
+            bands.len() >= 3,
+            "wrapped lines must occupy distinct ink bands, got {bands:?}"
+        );
+        // Each line's ink band is separated by a blank band, and the band tops
+        // step by the used line height.
+        for pair in bands.windows(2) {
+            let step = pair[1].0.saturating_sub(pair[0].0);
+            assert!(
+                (19..=21).contains(&step),
+                "line band step {step} should be the 20 px line height"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decorations_paint_at_their_face_offsets() -> TestResult {
+        // line-height 24 puts the baseline at 4 + 12.8 = 16.8 px. The builtin face
+        // reports ascent 12.8, auto underline offset 1.6, overline at -ascent, and
+        // line-through at half the ascent.
+        let page_for = |declarations: &str| {
+            let html = format!(
+                "<!doctype html><html><head><style>\
+                 html, body {{ margin: 0 }}\
+                 p {{ width: 60px; margin: 0; font-size: 16px; line-height: 24px;\
+                      {declarations} }}\
+                 </style></head><body><p>M</p></body></html>"
+            );
+            render_html(&html, options(240.0))
+        };
+        let base = "text-decoration-line:";
+
+        // Glyph ink spans x 2.4..13.6, so column 15 carries decoration ink only.
+        let plain = decode(&page_for("text-decoration-line: none")?)?;
+        assert!(
+            !plain.has_ink_in(15, 16, 0, plain.height),
+            "the undecorated page has no ink at the fragment edge"
+        );
+
+        // Computed 3 px underline offset and 2 px thickness for every line.
+        let geometry = "text-decoration-thickness: 2px; text-underline-offset: 3px;";
+        let underline = decode(&page_for(&format!("{base} underline; {geometry}"))?)?;
+        assert!(
+            underline.has_ink_in(15, 16, 19, 22),
+            "2 px underline at baseline + 3 px is rows 19..=21"
+        );
+        assert!(!underline.has_ink_in(15, 16, 0, 19));
+        assert!(!underline.has_ink_in(15, 16, 22, underline.height));
+
+        let overline = decode(&page_for(&format!("{base} overline; {geometry}"))?)?;
+        assert!(
+            overline.has_ink_in(15, 16, 4, 6),
+            "auto overline sits on the 12.8 px ascent, rows 4..=5"
+        );
+        assert!(!overline.has_ink_in(15, 16, 6, overline.height));
+
+        let line_through = decode(&page_for(&format!("{base} line-through; {geometry}"))?)?;
+        assert!(
+            line_through.has_ink_in(15, 16, 10, 13),
+            "auto line-through sits half an ascent above the baseline, rows 10..=12"
+        );
+        assert!(!line_through.has_ink_in(15, 16, 13, line_through.height));
+
+        // Without explicit metrics the face's suggested thickness (0.8 px, floored
+        // to one device pixel) and offset (1.6 px) apply.
+        let automatic = decode(&page_for(&format!("{base} underline"))?)?;
+        assert!(
+            automatic.has_ink_in(15, 16, 18, 20),
+            "auto underline is rows 18..=19 at baseline 16.8"
+        );
+        assert!(!automatic.has_ink_in(15, 16, 0, 18));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyphs_draw_nothing_and_do_not_fail_the_render() -> TestResult {
+        // The builtin face maps ASCII only, so a lone `é` is a kept missing
+        // cluster. Paint must drop it rather than substitute a glyph.
         let html = "<!doctype html><html><head><style>\
                     html, body { margin: 0 }\
                     p { width: 60px; margin: 0; font-size: 16px; line-height: 20px }\
-                    </style></head><body>\
-                    <p>the quick brown fox wraps</p>\
-                    </body></html>";
-        match render_html(html, options(240.0)) {
-            Err(RenderError::Paint(PaintError::Unsupported(message))) => {
-                assert!(
-                    message.contains("glyph run"),
-                    "expected the glyph-run gap, got {message}"
-                );
-            }
-            Err(other) => {
-                return Err(format!("expected a typed glyph-atlas error, got {other}").into());
-            }
-            Ok(page) => {
-                return Err(format!(
-                    "text rendered without a glyph atlas ({} bytes)",
-                    page.png.len()
-                )
-                .into());
-            }
-        }
+                    </style></head><body><p>é</p></body></html>";
+        let page = render_html(html, options(240.0))?;
+        assert_eq!(page.diagnostics.glyph_runs, 1, "the run is still recorded");
+        assert_eq!(
+            page.diagnostics.glyph_masks, 0,
+            "no mask is rasterized for a missing glyph"
+        );
+        let image = decode(&page)?;
+        assert!(
+            !image.has_ink_in(0, image.width, 0, image.height),
+            "a page of missing glyphs renders blank"
+        );
         Ok(())
     }
 

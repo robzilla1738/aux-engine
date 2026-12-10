@@ -367,6 +367,16 @@ impl HybridRasterizer {
                         self.execute_tier_b(scene, &mut target, path, *fill_rule, *color, *clip)?;
                     }
                 }
+                DisplayCommand::GlyphRun { .. } => {
+                    // Glyph masks are produced and composited by the CPU Tier A
+                    // atlas. Uploading them as GPU textures is a separate pipeline
+                    // that this tier does not have; a silent CPU fallback inside a
+                    // GPU scene would break the exact CPU/GPU equivalence contract.
+                    return Err(RasterError::Unsupported(
+                        "glyph runs rasterize through the CPU Tier A glyph atlas; the hybrid GPU path has no glyph mask pipeline yet"
+                            .into(),
+                    ));
+                }
             }
         }
         self.flush_tier_a(scene, &mut target, &mut batch)?;

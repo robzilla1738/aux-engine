@@ -5,6 +5,11 @@
 //! The face is an SFNT we assemble ourselves: ASCII U+0020..=U+007E maps to glyphs
 //! 1..=95, every glyph advances 1000 units on a 1000-unit em, ascent is 800, and
 //! descent is -200. At 20px that is 20px per character, 16px ascent, and 4px descent.
+//!
+//! Every glyph except U+0020 draws the same hollow box (the `.notdef` shape), so a
+//! face used as a last resort paints visible text instead of silently rendering
+//! blank. The box advances identically to the empty outline it replaces, so layout
+//! geometry is unchanged; only the ink differs.
 
 use crate::error::TextError;
 
@@ -15,6 +20,50 @@ const ADVANCE_I16: i16 = 1000;
 const ASCENT: i16 = 800;
 const DESCENT: i16 = -200;
 
+/// Outer ring of the `.notdef` box, in font units, `y` up, clockwise.
+const BOX_OUTER: [(i16, i16); 4] = [(150, 700), (850, 700), (850, -100), (150, -100)];
+
+/// Counter (hole) of the `.notdef` box, counter-clockwise so the non-zero winding
+/// rule punches it out.
+const BOX_INNER: [(i16, i16); 4] = [(300, 550), (300, 50), (700, 50), (700, 550)];
+
+/// Byte length of one simple `glyf` record: 10-byte header, two `u16` contour
+/// ends, zero instructions, eight on-curve flags, and eight 16-bit deltas per axis.
+const BOX_GLYPH_LEN: usize = 56;
+
+/// [`BOX_GLYPH_LEN`] as an SFNT offset arithmetic operand.
+const BOX_GLYPH_LEN_U32: u32 = 56;
+
+/// The `.notdef` box as a TrueType simple glyph record.
+///
+/// Spec: OpenType `glyf` (simple glyph description).
+fn box_glyph() -> Vec<u8> {
+    let points: Vec<(i16, i16)> = BOX_OUTER.iter().chain(BOX_INNER.iter()).copied().collect();
+    let mut glyph = Vec::with_capacity(BOX_GLYPH_LEN);
+    push_i16(&mut glyph, 2);
+    push_i16(&mut glyph, 150);
+    push_i16(&mut glyph, -100);
+    push_i16(&mut glyph, 850);
+    push_i16(&mut glyph, 700);
+    push_u16(&mut glyph, 3);
+    push_u16(&mut glyph, 7);
+    push_u16(&mut glyph, 0);
+    // Every point is on-curve with 16-bit (not short, not same) deltas.
+    glyph.extend(std::iter::repeat_n(0x01, points.len()));
+    let mut previous = (0i16, 0i16);
+    for (x, _) in &points {
+        push_i16(&mut glyph, x - previous.0);
+        previous.0 = *x;
+    }
+    previous = (0, 0);
+    for (_, y) in &points {
+        push_i16(&mut glyph, y - previous.1);
+        previous.1 = *y;
+    }
+    debug_assert_eq!(glyph.len(), BOX_GLYPH_LEN);
+    glyph
+}
+
 /// Builds the Aux Mono test face.
 ///
 /// # Errors
@@ -23,7 +72,7 @@ pub fn builtin_mono_font() -> Result<Vec<u8>, TextError> {
     let tables = [
         (*b"OS/2", os2_table()),
         (*b"cmap", cmap_table()),
-        (*b"glyf", Vec::new()),
+        (*b"glyf", glyf_table()),
         (*b"head", head_table()),
         (*b"hhea", hhea_table()),
         (*b"hmtx", hmtx_table()),
@@ -173,8 +222,8 @@ fn maxp_table() -> Vec<u8> {
     let mut table = Vec::with_capacity(32);
     push_u32(&mut table, 0x0001_0000);
     push_u16(&mut table, GLYPH_COUNT);
-    push_u16(&mut table, 0);
-    push_u16(&mut table, 0);
+    push_u16(&mut table, 8);
+    push_u16(&mut table, 2);
     push_u16(&mut table, 0);
     push_u16(&mut table, 0);
     push_u16(&mut table, 2);
@@ -189,19 +238,43 @@ fn maxp_table() -> Vec<u8> {
     table
 }
 
+/// Left side bearing in font units. It matches the box's `xMin`, so the scaler's
+/// left-side-bearing adjustment is zero and the outline draws where the glyph data
+/// places it.
+const LSB: i16 = 150;
+
 fn hmtx_table() -> Vec<u8> {
     let mut table = Vec::with_capacity(usize::from(GLYPH_COUNT) * 4);
     for _ in 0..GLYPH_COUNT {
         push_u16(&mut table, ADVANCE);
-        push_i16(&mut table, 0);
+        push_i16(&mut table, LSB);
     }
     table
 }
 
 fn loca_table() -> Vec<u8> {
+    // `head.indexToLocFormat` is 1 (long offsets). Glyph 0 draws the box; glyph 1
+    // is U+0020 and stays empty, so glyphs 1 and 2 share their start offset.
     let mut table = Vec::with_capacity((usize::from(GLYPH_COUNT) + 1) * 4);
-    for _ in 0..=GLYPH_COUNT {
-        push_u32(&mut table, 0);
+    for glyph in 0..=GLYPH_COUNT {
+        let offset = if glyph == 0 {
+            0
+        } else {
+            let records = u32::from(glyph).saturating_sub(1).max(1);
+            BOX_GLYPH_LEN_U32.saturating_mul(records)
+        };
+        push_u32(&mut table, offset);
+    }
+    table
+}
+
+/// The `glyf` table: one box for `.notdef` and one for every mapped scalar except
+/// the space, in glyph order.
+fn glyf_table() -> Vec<u8> {
+    let drawn = 1 + (usize::from(GLYPH_COUNT) - 2);
+    let mut table = Vec::with_capacity(drawn * BOX_GLYPH_LEN);
+    for _ in 0..drawn {
+        table.extend_from_slice(&box_glyph());
     }
     table
 }

@@ -11,11 +11,17 @@
 
 use skrifa::font::attribute::Style;
 use skrifa::font::name::NameId;
+use skrifa::outline::OutlinePen;
+use skrifa::raw::model::glyph::outline::{DrawMemory, DrawOptions};
 use skrifa::{Font, GlyphId};
 
 use crate::bidi::{BaseDirection, UnicodeBidi};
 use crate::builtin::builtin_mono_font;
 use crate::error::TextError;
+
+/// Largest glyph size this accessor draws, in pixels per em. It matches the
+/// `ae-raster` atlas bound so an outline and its cached mask use one size.
+const MAX_OUTLINE_PPEM: f32 = 16384.0;
 
 /// One design-axis location, in the font's axis units (`wght` 700, `wdth` 100).
 pub type Variation = (String, f32);
@@ -681,6 +687,198 @@ impl Face {
     pub fn is_variable(&self) -> bool {
         !self.font.axes().is_empty()
     }
+
+    /// Draws `glyph_id` at `size_px` into `sink`, in CSS pixels, `y` down from the
+    /// glyph origin on the alphabetic baseline.
+    ///
+    /// `variations` selects the same instance shaping used, so the outline matches
+    /// the glyphs `ae-layout` positioned. Returns `false` when the face has no
+    /// outline for `glyph_id`, when the size is not a positive finite length at or
+    /// below 16384 px per em, or when the scaler rejects the glyph; a
+    /// mapped-but-empty glyph (a space) returns `true` and emits nothing.
+    ///
+    /// The face owns the only font stack: callers rasterize these commands rather
+    /// than parsing font bytes themselves.
+    pub fn write_glyph_outline(
+        &self,
+        glyph_id: u32,
+        size_px: f64,
+        variations: &[Variation],
+        sink: &mut dyn OutlineSink,
+    ) -> bool {
+        if glyph_id == u32::MAX
+            || !size_px.is_finite()
+            || size_px <= 0.0
+            || size_px > f64::from(MAX_OUTLINE_PPEM)
+        {
+            return false;
+        }
+        let ppem = narrow_ppem(size_px);
+        let font = self.instantiate(variations);
+        let Some(glyph) = font.outline_glyphs().get(GlyphId::new(glyph_id)) else {
+            return false;
+        };
+        // The instance already carries the variation coordinates, so the scaler
+        // draws the same glyphs shaping measured; only the size is chosen here.
+        let options = DrawOptions::new().with_ppem(Some(ppem));
+        let mut pen = SinkPen { sink };
+        glyph.draw(&options, DrawMemory::Scratch, &mut pen).is_ok()
+    }
+}
+
+/// Receiver for glyph outline commands in CSS pixels, `y` down.
+///
+/// The coordinates are the glyph origin's device-pixel frame: `(0, 0)` is the pen
+/// position on the alphabetic baseline.
+pub trait OutlineSink {
+    /// Starts a new subpath.
+    fn move_to(&mut self, x: f64, y: f64);
+    /// Adds a straight segment.
+    fn line_to(&mut self, x: f64, y: f64);
+    /// Adds a quadratic Bézier segment.
+    fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64);
+    /// Adds a cubic Bézier segment.
+    fn cubic_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64);
+    /// Closes the current subpath.
+    fn close(&mut self);
+}
+
+/// One collected outline segment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OutlineCommand {
+    /// Starts a new subpath.
+    MoveTo {
+        /// Origin `x` in CSS pixels.
+        x: f64,
+        /// Origin `y` in CSS pixels, `y` down.
+        y: f64,
+    },
+    /// Straight segment endpoint.
+    LineTo {
+        /// Endpoint `x`.
+        x: f64,
+        /// Endpoint `y`.
+        y: f64,
+    },
+    /// Quadratic segment.
+    QuadTo {
+        /// Control point `x`.
+        cx: f64,
+        /// Control point `y`.
+        cy: f64,
+        /// Endpoint `x`.
+        x: f64,
+        /// Endpoint `y`.
+        y: f64,
+    },
+    /// Cubic segment.
+    CubicTo {
+        /// First control point `x`.
+        c1x: f64,
+        /// First control point `y`.
+        c1y: f64,
+        /// Second control point `x`.
+        c2x: f64,
+        /// Second control point `y`.
+        c2y: f64,
+        /// Endpoint `x`.
+        x: f64,
+        /// Endpoint `y`.
+        y: f64,
+    },
+    /// Closes the current subpath.
+    Close,
+}
+
+/// One glyph outline collected in paint order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GlyphOutline {
+    commands: Vec<OutlineCommand>,
+}
+
+impl GlyphOutline {
+    /// Collected commands.
+    #[must_use]
+    pub fn commands(&self) -> &[OutlineCommand] {
+        &self.commands
+    }
+
+    /// Whether the glyph has no ink (a space, or a face without an outline).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+}
+
+impl OutlineSink for GlyphOutline {
+    fn move_to(&mut self, x: f64, y: f64) {
+        self.commands.push(OutlineCommand::MoveTo { x, y });
+    }
+
+    fn line_to(&mut self, x: f64, y: f64) {
+        self.commands.push(OutlineCommand::LineTo { x, y });
+    }
+
+    fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64) {
+        self.commands.push(OutlineCommand::QuadTo { cx, cy, x, y });
+    }
+
+    fn cubic_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+        self.commands.push(OutlineCommand::CubicTo {
+            c1x,
+            c1y,
+            c2x,
+            c2y,
+            x,
+            y,
+        });
+    }
+
+    fn close(&mut self) {
+        self.commands.push(OutlineCommand::Close);
+    }
+}
+
+/// Bridges Skrifa's `y`-up pen to an [`OutlineSink`] in this crate's `y`-down frame.
+struct SinkPen<'a> {
+    sink: &'a mut dyn OutlineSink,
+}
+
+impl OutlinePen for SinkPen<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.sink.move_to(f64::from(x), -f64::from(y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.sink.line_to(f64::from(x), -f64::from(y));
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.sink
+            .quad_to(f64::from(cx0), -f64::from(cy0), f64::from(x), -f64::from(y));
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.sink.cubic_to(
+            f64::from(cx0),
+            -f64::from(cy0),
+            f64::from(cx1),
+            -f64::from(cy1),
+            f64::from(x),
+            -f64::from(y),
+        );
+    }
+
+    fn close(&mut self) {
+        self.sink.close();
+    }
+}
+
+/// Narrows a used font size to the `f32` pixels-per-em the scaler takes.
+fn narrow_ppem(size_px: f64) -> f32 {
+    #[allow(clippy::cast_possible_truncation)] // bounded by MAX_OUTLINE_PPEM above
+    let ppem = size_px as f32;
+    ppem
 }
 
 /// The Aux Mono face used by layout geometry tests.
@@ -976,8 +1174,8 @@ fn css_weight(value: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Face, FontQuery, FontSet, GenericFamily, best_match, family_matches,
-        parse_variation_settings, stretch_prefer, weight_rank,
+        Face, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand, best_match,
+        family_matches, parse_variation_settings, stretch_prefer, weight_rank,
     };
 
     const ASCII_END: u16 = 0x7E;
@@ -1256,6 +1454,63 @@ mod tests {
         let set = FontSet::new(Vec::new());
         assert_eq!(set.match_family(&query(&["Aux Mono"])), None);
         assert_eq!(set.face_for_cluster(&query(&["Aux Mono"]), "A"), None);
+    }
+
+    // ----- glyph outlines -----
+
+    #[test]
+    fn builtin_glyph_outline_draws_a_y_down_box() -> Result<(), String> {
+        let face = crate::builtin_face().map_err(|err| err.to_string())?;
+        let mut outline = GlyphOutline::default();
+        assert!(
+            face.write_glyph_outline(34, 16.0, &[], &mut outline),
+            "the mapped glyph has an outline"
+        );
+        let commands = outline.commands();
+        assert_eq!(
+            commands.len(),
+            10,
+            "two rings of four points and a close each"
+        );
+        let Some(OutlineCommand::MoveTo { x, y }) = commands.first().copied() else {
+            return Err("an outline must start with a move".to_owned());
+        };
+        // Box outer ring: x 150..850, y -100..700 font units at a 1000-unit em.
+        // The `y`-up font frame becomes `y` down, so the top is negative. Skrifa
+        // scales through 26.6 fixed point, hence the 1/64 px tolerance.
+        assert!((x - 2.4).abs() <= 0.02, "outer left edge {x}");
+        assert!((y + 11.2).abs() <= 0.02, "outer top edge {y}");
+        assert!(matches!(commands.last(), Some(OutlineCommand::Close)));
+        Ok(())
+    }
+
+    #[test]
+    fn space_has_no_ink_but_is_drawable() -> Result<(), String> {
+        let face = crate::builtin_face().map_err(|err| err.to_string())?;
+        let mut space = GlyphOutline::default();
+        assert!(
+            face.write_glyph_outline(1, 16.0, &[], &mut space),
+            "U+0020 maps to glyph 1 and is drawable"
+        );
+        assert!(space.is_empty(), "a space carries no ink");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_sentinel_and_zero_size_are_rejected() -> Result<(), String> {
+        let face = crate::builtin_face().map_err(|err| err.to_string())?;
+        let mut outline = GlyphOutline::default();
+        assert!(!face.write_glyph_outline(u32::MAX, 16.0, &[], &mut outline));
+        assert!(outline.is_empty());
+        assert!(!face.write_glyph_outline(34, 0.0, &[], &mut outline));
+        assert!(!face.write_glyph_outline(34, f64::NAN, &[], &mut outline));
+        assert!(
+            !face.write_glyph_outline(34, 20_000.0, &[], &mut outline),
+            "a size past the atlas bound is rejected, not clamped"
+        );
+        // A glyph id past the face's glyph count has no outline.
+        assert!(!face.write_glyph_outline(500, 16.0, &[], &mut outline));
+        Ok(())
     }
 
     // ----- font-variation-settings -----

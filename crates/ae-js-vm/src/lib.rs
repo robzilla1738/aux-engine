@@ -12896,7 +12896,11 @@ mod dom_tests {
             "throwsName(function () { document.createTreeWalker(); }) === 'TypeError'",
             "throwsName(function () { document.createTreeWalker({}); }) === 'TypeError'",
             "throwsName(function () { document.createTreeWalker(body, 0, 5); }) === 'TypeError'",
-            "throwsName(function () { document.createTreeWalker(body, 0, { acceptNode: 1 }); }) === 'TypeError'",
+            // A callback interface accepts any object at conversion time; a
+            // non-callable `acceptNode` is only reported when a traversal
+            // actually filters a node (Web IDL §3.11.3, WHATWG DOM §6).
+            "var deferred = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT, { acceptNode: 1 });
+             throwsName(function () { deferred.nextNode(); }) === 'TypeError'",
             "throwsName(function () { document.createTreeWalker(body, 0xFFFFFFFF, function () { return Symbol(); }).nextNode(); }) === 'TypeError'",
         ] {
             assert_eval(&mut realm, source, "true")?;

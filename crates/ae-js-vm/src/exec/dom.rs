@@ -300,6 +300,9 @@ impl<'gc> Interp<'gc> {
         let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
             let node = self.dom_node_or_text(*value, document)?;
+            if self.dom_host_call(|host| host.parent(node))?.is_some() {
+                self.dom_pre_remove_node(node)?;
+            }
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -984,6 +987,9 @@ impl<'gc> Interp<'gc> {
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(child)?;
         let child = self.dom_node_argument(child)?;
+        if self.dom_host_call(|host| host.parent(child))?.is_some() {
+            self.dom_pre_remove_node(child)?;
+        }
         self.dom_host_call(|host| host.append_child(parent, child))?;
         self.dom_wrap(child)
     }
@@ -995,6 +1001,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
         let child = self.dom_node_argument(child)?;
+        self.dom_pre_remove_child_of(parent, child)?;
         self.dom_host_call(|host| host.remove_child(parent, child))?;
         self.dom_wrap(child)
     }
@@ -1009,6 +1016,9 @@ impl<'gc> Interp<'gc> {
         self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
         let child = self.dom_nullable_node_argument(child)?;
+        if self.dom_host_call(|host| host.parent(node))?.is_some() {
+            self.dom_pre_remove_node(node)?;
+        }
         let inserted = self.dom_host_call(|host| host.insert_before(parent, node, child))?;
         self.dom_wrap(inserted)
     }
@@ -1023,6 +1033,10 @@ impl<'gc> Interp<'gc> {
         self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
         let child = self.dom_node_argument(child)?;
+        if self.dom_host_call(|host| host.parent(node))?.is_some() {
+            self.dom_pre_remove_node(node)?;
+        }
+        self.dom_pre_remove_child_of(parent, child)?;
         let replaced = self.dom_host_call(|host| host.replace_child(parent, node, child))?;
         self.dom_wrap(replaced)
     }
@@ -1054,6 +1068,7 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn dom_remove(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if let Some(parent) = self.dom_host_call(|host| host.parent(handle))? {
+            self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.remove_child(parent, handle))?;
         }
         Ok(Val::undef())
@@ -1101,6 +1116,7 @@ impl<'gc> Interp<'gc> {
         let document = self.dom_document_of(parent)?;
         let fragment = self.dom_build_fragment(args, document)?;
         for child in self.dom_host_call(|host| host.child_nodes(parent))? {
+            self.dom_pre_remove_node(child)?;
             self.dom_host_call(|host| host.remove_child(parent, child))?;
         }
         self.dom_host_call(|host| host.append_child(parent, fragment))?;
@@ -1252,6 +1268,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         let text = self.to_string(value)?;
+        self.dom_pre_remove_children(handle)?;
         self.dom_host_call(|host| host.set_text_content(handle, &text))?;
         Ok(Val::undef())
     }
@@ -1285,6 +1302,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
         let html = self.to_string(value)?;
+        self.dom_pre_remove_children(element)?;
         self.dom_host_call(|host| host.set_inner_html(element, &html))?;
         Ok(Val::undef())
     }
@@ -2360,6 +2378,7 @@ impl<'gc> Interp<'gc> {
         let document = self.dom_document_of(parent)?;
         let node = self.dom_convert_nodes(args, document)?;
         if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
+            self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
         } else {
             self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
@@ -2892,6 +2911,9 @@ impl<'gc> Interp<'gc> {
         let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
             return Ok(Val::null());
         };
+        if self.dom_host_call(|host| host.parent(inserted))?.is_some() {
+            self.dom_pre_remove_node(inserted)?;
+        }
         self.dom_host_call(|host| host.insert_before(parent, inserted, reference))?;
         self.dom_wrap(inserted)
     }

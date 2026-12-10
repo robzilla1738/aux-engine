@@ -62,6 +62,15 @@
 //! `Document` itself is not constructible: `new Document()` needs an origin, a
 //! URL, and (for `createHTMLDocument`) a second document tree, none of which this
 //! single-document realm models, so it keeps throwing `Illegal constructor`.
+//!
+//! HTML forms (WHATWG HTML §4.10) are host state: `Document.forms`,
+//! `HTMLFormElement`, `HTMLFormControlsCollection`, the form control interfaces
+//! (`HTMLInputElement`, `HTMLTextAreaElement`, `HTMLSelectElement`,
+//! `HTMLOptionElement`, `HTMLButtonElement`, `HTMLFieldSetElement`), and
+//! `FormData` are installed by [`super::forms_api`]. `form.elements` and
+//! `select.options` are snapshot collections like every other collection in
+//! this tier, while `value`, `checked`, `disabled`, `selectedIndex`, and
+//! `option.selected` read live host control state on every access.
 
 use ae_gc::Gc;
 
@@ -73,9 +82,12 @@ use crate::cell::{
 use crate::native::{
     DOM_CACHE_ROOT, DOM_CLICK_IN_PROGRESS_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT,
     DOM_DOCUMENT_PROTO_ROOT, DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT,
-    DOM_HTML_COLLECTION_PROTO_ROOT, DOM_HTML_DIV_PROTO_ROOT, DOM_HTML_ELEMENT_PROTO_ROOT,
-    DOM_HTML_SPAN_PROTO_ROOT, DOM_IMPLEMENTATION_ROOT, DOM_NODE_LIST_PROTO_ROOT,
-    DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_HTML_BUTTON_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT, DOM_HTML_DIV_PROTO_ROOT,
+    DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT,
+    DOM_HTML_INPUT_PROTO_ROOT, DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT,
+    DOM_HTML_SPAN_PROTO_ROOT, DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_ROOT,
+    DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT,
+    DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -177,11 +189,18 @@ impl<'gc> Interp<'gc> {
         Ok(match local_name.as_str() {
             "div" => DOM_HTML_DIV_PROTO_ROOT,
             "span" => DOM_HTML_SPAN_PROTO_ROOT,
+            "form" => DOM_HTML_FORM_PROTO_ROOT,
+            "input" => DOM_HTML_INPUT_PROTO_ROOT,
+            "textarea" => DOM_HTML_TEXTAREA_PROTO_ROOT,
+            "select" => DOM_HTML_SELECT_PROTO_ROOT,
+            "option" => DOM_HTML_OPTION_PROTO_ROOT,
+            "button" => DOM_HTML_BUTTON_PROTO_ROOT,
+            "fieldset" => DOM_HTML_FIELDSET_PROTO_ROOT,
             _ => DOM_HTML_ELEMENT_PROTO_ROOT,
         })
     }
 
-    fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
         let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
         text.parse::<u64>()
             .map_err(|_| host("DOM wrapper holds a corrupt handle"))
@@ -379,7 +398,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The receiver's handle, requiring the element node brand.
-    fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
             return Err(self.type_error("Illegal invocation"));
@@ -423,7 +442,7 @@ impl<'gc> Interp<'gc> {
     /// the prototype. Liveness is deliberately out of scope: every read is a
     /// snapshot taken when the bridge API was called, which is why the wrappers
     /// are copied into a fixed array here.
-    fn dom_collection(
+    pub(crate) fn dom_collection(
         &mut self,
         handles: &[u64],
         proto_root: &str,
@@ -460,7 +479,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The hidden items array of a collection receiver, with the Web IDL brand check.
-    fn dom_collection_items(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_collection_items(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };

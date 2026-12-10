@@ -812,6 +812,92 @@ pub(crate) const N_CE_WHEN_DEFINED_EXECUTOR: u32 = 2324;
 /// The `HTMLElement` constructor (WHATWG HTML §4.13.3): a registered custom
 /// element constructor's `super()` creates or adopts the element.
 pub(crate) const N_DOM_HTML_ELEMENT_CTOR: u32 = 2325;
+/// `Document.forms`, WHATWG HTML §4.10.4.
+pub(crate) const N_DOM_FORMS: u32 = 2400;
+/// `HTMLFormElement.elements`, WHATWG HTML §4.10.4.
+pub(crate) const N_DOM_FORM_ELEMENTS: u32 = 2401;
+/// `HTMLFormElement.length`, WHATWG HTML §4.10.4.
+pub(crate) const N_DOM_FORM_LENGTH: u32 = 2402;
+/// `HTMLFormElement.submit()`, WHATWG HTML §4.10.21.3.1.
+pub(crate) const N_DOM_FORM_SUBMIT: u32 = 2403;
+/// `HTMLFormElement.requestSubmit(submitter)`, WHATWG HTML §4.10.21.3.2.
+pub(crate) const N_DOM_FORM_REQUEST_SUBMIT: u32 = 2404;
+/// `HTMLFormElement.reset()`, WHATWG HTML §4.10.23.
+pub(crate) const N_DOM_FORM_RESET: u32 = 2405;
+/// `HTMLFormElement.checkValidity()`, WHATWG HTML §4.10.21.3.
+pub(crate) const N_DOM_FORM_CHECK_VALIDITY: u32 = 2406;
+/// `HTMLFormElement.reportValidity()`, WHATWG HTML §4.10.21.3.
+pub(crate) const N_DOM_FORM_REPORT_VALIDITY: u32 = 2407;
+/// `HTMLFormControlsCollection.namedItem(name)`, WHATWG HTML §4.10.4.
+pub(crate) const N_DOM_FORM_CONTROLS_NAMED_ITEM: u32 = 2408;
+/// A form control's reflected `name`, WHATWG HTML §4.10.18.5.
+pub(crate) const N_DOM_CONTROL_NAME: u32 = 2409;
+/// A form control's reflected `name` setter.
+pub(crate) const N_DOM_CONTROL_NAME_SET: u32 = 2410;
+/// A form control's reflected `disabled` getter, WHATWG HTML §4.10.18.5.
+pub(crate) const N_DOM_CONTROL_DISABLED: u32 = 2411;
+/// A form control's reflected `disabled` setter.
+pub(crate) const N_DOM_CONTROL_DISABLED_SET: u32 = 2412;
+/// A form control's `form` owner, WHATWG HTML §4.10.18.3.
+pub(crate) const N_DOM_CONTROL_FORM: u32 = 2413;
+/// `HTMLInputElement.value` / `HTMLTextAreaElement.value` / `HTMLButtonElement.value`.
+pub(crate) const N_DOM_CONTROL_VALUE: u32 = 2414;
+/// The `value` IDL setter of a form control.
+pub(crate) const N_DOM_CONTROL_VALUE_SET: u32 = 2415;
+/// `HTMLInputElement.checked`.
+pub(crate) const N_DOM_INPUT_CHECKED: u32 = 2416;
+/// `HTMLInputElement.checked` setter.
+pub(crate) const N_DOM_INPUT_CHECKED_SET: u32 = 2417;
+/// `HTMLInputElement.type` / `HTMLButtonElement.type` / `HTMLTextAreaElement.type`.
+pub(crate) const N_DOM_CONTROL_TYPE: u32 = 2418;
+/// `HTMLInputElement.type` / `HTMLButtonElement.type` setter.
+pub(crate) const N_DOM_CONTROL_TYPE_SET: u32 = 2419;
+/// `HTMLSelectElement.selectedIndex`, WHATWG HTML §4.10.7.
+pub(crate) const N_DOM_SELECT_SELECTED_INDEX: u32 = 2420;
+/// `HTMLSelectElement.selectedIndex` setter.
+pub(crate) const N_DOM_SELECT_SELECTED_INDEX_SET: u32 = 2421;
+/// `HTMLSelectElement.options`, WHATWG HTML §4.10.7.
+pub(crate) const N_DOM_SELECT_OPTIONS: u32 = 2422;
+/// `HTMLSelectElement.length`, WHATWG HTML §4.10.7.
+pub(crate) const N_DOM_SELECT_LENGTH: u32 = 2423;
+/// `HTMLOptionElement.value`, WHATWG HTML §4.10.10.
+pub(crate) const N_DOM_OPTION_VALUE: u32 = 2424;
+/// `HTMLOptionElement.value` setter.
+pub(crate) const N_DOM_OPTION_VALUE_SET: u32 = 2425;
+/// `HTMLOptionElement.text`, WHATWG HTML §4.10.10.
+pub(crate) const N_DOM_OPTION_TEXT: u32 = 2426;
+/// `HTMLOptionElement.text` setter.
+pub(crate) const N_DOM_OPTION_TEXT_SET: u32 = 2427;
+/// `HTMLOptionElement.selected`, WHATWG HTML §4.10.10.
+pub(crate) const N_DOM_OPTION_SELECTED: u32 = 2428;
+/// `HTMLOptionElement.selected` setter.
+pub(crate) const N_DOM_OPTION_SELECTED_SET: u32 = 2429;
+/// `HTMLOptionElement.index`, WHATWG HTML §4.10.10.
+pub(crate) const N_DOM_OPTION_INDEX: u32 = 2430;
+/// `new FormData(form?)`, WHATWG XHR §5.1.
+pub(crate) const N_FORM_DATA: u32 = 2431;
+/// `FormData.append(name, value)`.
+pub(crate) const N_FORM_DATA_APPEND: u32 = 2432;
+/// `FormData.delete(name)`.
+pub(crate) const N_FORM_DATA_DELETE: u32 = 2433;
+/// `FormData.get(name)`.
+pub(crate) const N_FORM_DATA_GET: u32 = 2434;
+/// `FormData.getAll(name)`.
+pub(crate) const N_FORM_DATA_GET_ALL: u32 = 2435;
+/// `FormData.has(name)`.
+pub(crate) const N_FORM_DATA_HAS: u32 = 2436;
+/// `FormData.set(name, value)`.
+pub(crate) const N_FORM_DATA_SET: u32 = 2437;
+/// `FormData.forEach(callback, thisArg)`.
+pub(crate) const N_FORM_DATA_FOR_EACH: u32 = 2438;
+/// `FormData.prototype.keys` / `values` / `entries` / `@@iterator`.
+pub(crate) const N_FORM_DATA_ITERATOR: u32 = 2439;
+/// `FormData.prototype.keys`.
+pub(crate) const N_FORM_DATA_KEYS: u32 = 2440;
+/// `FormData.prototype.values`.
+pub(crate) const N_FORM_DATA_VALUES: u32 = 2441;
+/// `FormData.prototype.entries`.
+pub(crate) const N_FORM_DATA_ENTRIES: u32 = 2442;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -989,6 +1075,25 @@ pub(crate) const DOM_CHARACTER_DATA_PROTO_ROOT: &str = "web.dom.characterData.pr
 pub(crate) const DOM_NODE_LIST_PROTO_ROOT: &str = "web.dom.nodeList.proto";
 /// Hidden root of `HTMLCollection.prototype` (WHATWG DOM §4.9).
 pub(crate) const DOM_HTML_COLLECTION_PROTO_ROOT: &str = "web.dom.htmlCollection.proto";
+/// Hidden root of `HTMLFormElement.prototype` (WHATWG HTML §4.10.4).
+pub(crate) const DOM_HTML_FORM_PROTO_ROOT: &str = "web.dom.htmlFormElement.proto";
+/// Hidden root of `HTMLFormControlsCollection.prototype` (WHATWG HTML §4.10.4).
+pub(crate) const DOM_HTML_FORM_CONTROLS_PROTO_ROOT: &str =
+    "web.dom.htmlFormControlsCollection.proto";
+/// Hidden root of `HTMLInputElement.prototype` (WHATWG HTML §4.10.5).
+pub(crate) const DOM_HTML_INPUT_PROTO_ROOT: &str = "web.dom.htmlInputElement.proto";
+/// Hidden root of `HTMLTextAreaElement.prototype` (WHATWG HTML §4.10.9).
+pub(crate) const DOM_HTML_TEXTAREA_PROTO_ROOT: &str = "web.dom.htmlTextAreaElement.proto";
+/// Hidden root of `HTMLSelectElement.prototype` (WHATWG HTML §4.10.7).
+pub(crate) const DOM_HTML_SELECT_PROTO_ROOT: &str = "web.dom.htmlSelectElement.proto";
+/// Hidden root of `HTMLOptionElement.prototype` (WHATWG HTML §4.10.10).
+pub(crate) const DOM_HTML_OPTION_PROTO_ROOT: &str = "web.dom.htmlOptionElement.proto";
+/// Hidden root of `HTMLButtonElement.prototype` (WHATWG HTML §4.10.6).
+pub(crate) const DOM_HTML_BUTTON_PROTO_ROOT: &str = "web.dom.htmlButtonElement.proto";
+/// Hidden root of `HTMLFieldSetElement.prototype` (WHATWG HTML §4.10.15).
+pub(crate) const DOM_HTML_FIELDSET_PROTO_ROOT: &str = "web.dom.htmlFieldSetElement.proto";
+/// Hidden root of `FormData.prototype` (WHATWG XHR §5.1).
+pub(crate) const DOM_FORM_DATA_PROTO_ROOT: &str = "web.dom.formData.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 /// Hidden root of `Document.prototype`-shaped wrappers.
@@ -5084,6 +5189,48 @@ pub(crate) fn call<'gc>(
         N_DOM_GET_ATTRIBUTE_NS => vm.dom_get_attribute_ns(this, arg(0), arg(1)),
         N_DOM_REMOVE_ATTRIBUTE_NS => vm.dom_remove_attribute_ns_observed(this, arg(0), arg(1)),
         N_DOM_HAS_ATTRIBUTE_NS => vm.dom_has_attribute_ns(this, arg(0), arg(1)),
+        N_DOM_FORMS => vm.dom_document_forms(this),
+        N_DOM_FORM_ELEMENTS => vm.dom_form_elements(this),
+        N_DOM_FORM_LENGTH => vm.dom_form_length(this),
+        N_DOM_FORM_SUBMIT => vm.dom_form_submit(this),
+        N_DOM_FORM_REQUEST_SUBMIT => vm.dom_form_request_submit(this, arg(0)),
+        N_DOM_FORM_RESET => vm.dom_form_reset(this),
+        N_DOM_FORM_CHECK_VALIDITY => vm.dom_form_check_validity(this),
+        N_DOM_FORM_REPORT_VALIDITY => vm.dom_form_report_validity(this),
+        N_DOM_FORM_CONTROLS_NAMED_ITEM => vm.dom_form_controls_named_item(this, arg(0)),
+        N_DOM_CONTROL_NAME => vm.dom_control_name(this),
+        N_DOM_CONTROL_NAME_SET => vm.dom_set_control_name(this, arg(0)),
+        N_DOM_CONTROL_DISABLED => vm.dom_control_disabled(this),
+        N_DOM_CONTROL_DISABLED_SET => vm.dom_set_control_disabled(this, arg(0)),
+        N_DOM_CONTROL_FORM => vm.dom_control_form(this),
+        N_DOM_CONTROL_VALUE => vm.dom_control_value(this),
+        N_DOM_CONTROL_VALUE_SET => vm.dom_set_control_value(this, arg(0)),
+        N_DOM_INPUT_CHECKED => vm.dom_input_checked(this),
+        N_DOM_INPUT_CHECKED_SET => vm.dom_set_input_checked(this, arg(0)),
+        N_DOM_CONTROL_TYPE => vm.dom_control_type(this),
+        N_DOM_CONTROL_TYPE_SET => vm.dom_set_control_type(this, arg(0)),
+        N_DOM_SELECT_SELECTED_INDEX => vm.dom_select_selected_index(this),
+        N_DOM_SELECT_SELECTED_INDEX_SET => vm.dom_set_select_selected_index(this, arg(0)),
+        N_DOM_SELECT_OPTIONS => vm.dom_select_options(this),
+        N_DOM_SELECT_LENGTH => vm.dom_select_length(this),
+        N_DOM_OPTION_VALUE => vm.dom_option_value(this),
+        N_DOM_OPTION_VALUE_SET => vm.dom_set_option_value(this, arg(0)),
+        N_DOM_OPTION_TEXT => vm.dom_option_text(this),
+        N_DOM_OPTION_TEXT_SET => vm.dom_set_option_text(this, arg(0)),
+        N_DOM_OPTION_SELECTED => vm.dom_option_selected(this),
+        N_DOM_OPTION_SELECTED_SET => vm.dom_set_option_selected(this, arg(0)),
+        N_DOM_OPTION_INDEX => vm.dom_option_index(this),
+        N_FORM_DATA => vm.dom_form_data_constructor(arg(0), new_target, construct, args.len()),
+        N_FORM_DATA_APPEND => vm.dom_form_data_append(this, arg(0), arg(1)),
+        N_FORM_DATA_DELETE => vm.dom_form_data_delete(this, arg(0)),
+        N_FORM_DATA_GET => vm.dom_form_data_get(this, arg(0)),
+        N_FORM_DATA_GET_ALL => vm.dom_form_data_get_all(this, arg(0)),
+        N_FORM_DATA_HAS => vm.dom_form_data_has(this, arg(0)),
+        N_FORM_DATA_SET => vm.dom_form_data_set(this, arg(0), arg(1)),
+        N_FORM_DATA_FOR_EACH => vm.dom_form_data_for_each(this, arg(0), arg(1)),
+        N_FORM_DATA_ITERATOR | N_FORM_DATA_ENTRIES => vm.dom_form_data_iterator(this, "entries"),
+        N_FORM_DATA_KEYS => vm.dom_form_data_iterator(this, "keys"),
+        N_FORM_DATA_VALUES => vm.dom_form_data_iterator(this, "values"),
         N_DOM_GET_ATTRIBUTE => vm.dom_get_attribute(this, arg(0)),
         N_DOM_ID => vm.dom_id(this),
         N_DOM_ID_SET => vm.dom_set_id_observed(this, arg(0)),
@@ -11951,6 +12098,41 @@ fn def_accessor<'gc>(
     def_getter(scope, obj, key, getter)
 }
 
+/// Defines one Web IDL attribute with a getter and optional setter.
+///
+/// Used by the HTML forms interfaces, whose reflected members are all plain
+/// getter/setter pairs (WHATWG HTML §4.10); the accessor functions carry the
+/// same `[native code]` shape as [`def_accessor`].
+fn def_dom_accessor<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter_id: u32,
+    setter_id: Option<u32>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    let getter = make_fn(
+        scope,
+        &format!("get {key}"),
+        0,
+        getter_id,
+        function_proto,
+        false,
+    )?;
+    let setter = match setter_id {
+        Some(id) => Some(make_fn(
+            scope,
+            &format!("set {key}"),
+            1,
+            id,
+            function_proto,
+            false,
+        )?),
+        None => None,
+    };
+    def_accessor_pair(scope, obj, key, Some(getter), setter)
+}
+
 fn def_brand<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,
@@ -12466,6 +12648,15 @@ pub(crate) struct InstalledDom {
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub tree_walker_proto: Root<JsCell>,
+    pub html_form_proto: Root<JsCell>,
+    pub html_form_controls_proto: Root<JsCell>,
+    pub html_input_proto: Root<JsCell>,
+    pub html_textarea_proto: Root<JsCell>,
+    pub html_select_proto: Root<JsCell>,
+    pub html_option_proto: Root<JsCell>,
+    pub html_button_proto: Root<JsCell>,
+    pub html_fieldset_proto: Root<JsCell>,
+    pub form_data_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
@@ -13115,6 +13306,8 @@ pub(crate) fn install_dom(
         N_DOM_DOCTYPE,
         function_proto,
     )?;
+    // WHATWG HTML §4.10.4: `[SameObject] readonly attribute HTMLCollection forms`.
+    def_accessor(scope, document_proto, "forms", N_DOM_FORMS, function_proto)?;
     // WHATWG HTML, `Document.title`. It reads and writes through the document
     // element (and a `head`/`title` created on demand), so the setter is a real
     // host mutation rather than an own value on the document.
@@ -13965,6 +14158,350 @@ pub(crate) fn install_dom(
     let tree_walker_ctor =
         def_interface(scope, "TreeWalker", tree_walker_proto, function_proto, None)?;
 
+    // HTML forms (WHATWG HTML §4.10). Every form interface chains through
+    // `HTMLElement.prototype`; the wrapper selection in `dom_element_proto_root`
+    // picks the most specific installed prototype by tag name. `elements` and
+    // the control members read live host state, while the collections remain
+    // host snapshots like every other collection in this tier.
+    let html_form_proto = ordinary(scope)?;
+    set_proto(scope, html_form_proto, html_element_proto)?;
+    let html_form_ctor = def_interface(
+        scope,
+        "HTMLFormElement",
+        html_form_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    install(
+        scope,
+        html_form_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "submit",
+                id: N_DOM_FORM_SUBMIT,
+                length: 0,
+            },
+            Method {
+                name: "requestSubmit",
+                id: N_DOM_FORM_REQUEST_SUBMIT,
+                length: 0,
+            },
+            Method {
+                name: "reset",
+                id: N_DOM_FORM_RESET,
+                length: 0,
+            },
+            Method {
+                name: "checkValidity",
+                id: N_DOM_FORM_CHECK_VALIDITY,
+                length: 0,
+            },
+            Method {
+                name: "reportValidity",
+                id: N_DOM_FORM_REPORT_VALIDITY,
+                length: 0,
+            },
+        ],
+    )?;
+    for (key, getter, setter) in [
+        ("name", N_DOM_CONTROL_NAME, Some(N_DOM_CONTROL_NAME_SET)),
+        ("elements", N_DOM_FORM_ELEMENTS, None),
+        ("length", N_DOM_FORM_LENGTH, None),
+    ] {
+        def_dom_accessor(scope, html_form_proto, key, getter, setter, function_proto)?;
+    }
+
+    let html_form_controls_proto = ordinary(scope)?;
+    set_proto(scope, html_form_controls_proto, html_collection_proto)?;
+    install(
+        scope,
+        html_form_controls_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "namedItem",
+            id: N_DOM_FORM_CONTROLS_NAMED_ITEM,
+            length: 1,
+        }],
+    )?;
+    let html_form_controls_ctor = def_interface(
+        scope,
+        "HTMLFormControlsCollection",
+        html_form_controls_proto,
+        function_proto,
+        Some(html_collection_ctor),
+    )?;
+
+    let html_input_proto = ordinary(scope)?;
+    set_proto(scope, html_input_proto, html_element_proto)?;
+    let html_input_ctor = def_interface(
+        scope,
+        "HTMLInputElement",
+        html_input_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    for (key, getter, setter) in [
+        ("name", N_DOM_CONTROL_NAME, Some(N_DOM_CONTROL_NAME_SET)),
+        ("value", N_DOM_CONTROL_VALUE, Some(N_DOM_CONTROL_VALUE_SET)),
+        (
+            "checked",
+            N_DOM_INPUT_CHECKED,
+            Some(N_DOM_INPUT_CHECKED_SET),
+        ),
+        (
+            "disabled",
+            N_DOM_CONTROL_DISABLED,
+            Some(N_DOM_CONTROL_DISABLED_SET),
+        ),
+        ("type", N_DOM_CONTROL_TYPE, Some(N_DOM_CONTROL_TYPE_SET)),
+        ("form", N_DOM_CONTROL_FORM, None),
+    ] {
+        def_dom_accessor(scope, html_input_proto, key, getter, setter, function_proto)?;
+    }
+
+    let html_textarea_proto = ordinary(scope)?;
+    set_proto(scope, html_textarea_proto, html_element_proto)?;
+    let html_textarea_ctor = def_interface(
+        scope,
+        "HTMLTextAreaElement",
+        html_textarea_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    for (key, getter, setter) in [
+        ("name", N_DOM_CONTROL_NAME, Some(N_DOM_CONTROL_NAME_SET)),
+        ("value", N_DOM_CONTROL_VALUE, Some(N_DOM_CONTROL_VALUE_SET)),
+        (
+            "disabled",
+            N_DOM_CONTROL_DISABLED,
+            Some(N_DOM_CONTROL_DISABLED_SET),
+        ),
+        ("type", N_DOM_CONTROL_TYPE, None),
+        ("form", N_DOM_CONTROL_FORM, None),
+    ] {
+        def_dom_accessor(
+            scope,
+            html_textarea_proto,
+            key,
+            getter,
+            setter,
+            function_proto,
+        )?;
+    }
+
+    let html_button_proto = ordinary(scope)?;
+    set_proto(scope, html_button_proto, html_element_proto)?;
+    let html_button_ctor = def_interface(
+        scope,
+        "HTMLButtonElement",
+        html_button_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    for (key, getter, setter) in [
+        ("name", N_DOM_CONTROL_NAME, Some(N_DOM_CONTROL_NAME_SET)),
+        ("value", N_DOM_CONTROL_VALUE, Some(N_DOM_CONTROL_VALUE_SET)),
+        (
+            "disabled",
+            N_DOM_CONTROL_DISABLED,
+            Some(N_DOM_CONTROL_DISABLED_SET),
+        ),
+        ("type", N_DOM_CONTROL_TYPE, Some(N_DOM_CONTROL_TYPE_SET)),
+        ("form", N_DOM_CONTROL_FORM, None),
+    ] {
+        def_dom_accessor(
+            scope,
+            html_button_proto,
+            key,
+            getter,
+            setter,
+            function_proto,
+        )?;
+    }
+
+    let html_select_proto = ordinary(scope)?;
+    set_proto(scope, html_select_proto, html_element_proto)?;
+    let html_select_ctor = def_interface(
+        scope,
+        "HTMLSelectElement",
+        html_select_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    for (key, getter, setter) in [
+        ("name", N_DOM_CONTROL_NAME, Some(N_DOM_CONTROL_NAME_SET)),
+        ("value", N_DOM_CONTROL_VALUE, Some(N_DOM_CONTROL_VALUE_SET)),
+        (
+            "selectedIndex",
+            N_DOM_SELECT_SELECTED_INDEX,
+            Some(N_DOM_SELECT_SELECTED_INDEX_SET),
+        ),
+        ("options", N_DOM_SELECT_OPTIONS, None),
+        ("length", N_DOM_SELECT_LENGTH, None),
+        (
+            "disabled",
+            N_DOM_CONTROL_DISABLED,
+            Some(N_DOM_CONTROL_DISABLED_SET),
+        ),
+        ("type", N_DOM_CONTROL_TYPE, None),
+        ("form", N_DOM_CONTROL_FORM, None),
+    ] {
+        def_dom_accessor(
+            scope,
+            html_select_proto,
+            key,
+            getter,
+            setter,
+            function_proto,
+        )?;
+    }
+
+    let html_option_proto = ordinary(scope)?;
+    set_proto(scope, html_option_proto, html_element_proto)?;
+    let html_option_ctor = def_interface(
+        scope,
+        "HTMLOptionElement",
+        html_option_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    for (key, getter, setter) in [
+        ("value", N_DOM_OPTION_VALUE, Some(N_DOM_OPTION_VALUE_SET)),
+        ("text", N_DOM_OPTION_TEXT, Some(N_DOM_OPTION_TEXT_SET)),
+        (
+            "selected",
+            N_DOM_OPTION_SELECTED,
+            Some(N_DOM_OPTION_SELECTED_SET),
+        ),
+        ("index", N_DOM_OPTION_INDEX, None),
+    ] {
+        def_dom_accessor(
+            scope,
+            html_option_proto,
+            key,
+            getter,
+            setter,
+            function_proto,
+        )?;
+    }
+
+    let html_fieldset_proto = ordinary(scope)?;
+    set_proto(scope, html_fieldset_proto, html_element_proto)?;
+    let html_fieldset_ctor = def_interface(
+        scope,
+        "HTMLFieldSetElement",
+        html_fieldset_proto,
+        function_proto,
+        Some(html_element_ctor),
+    )?;
+    for (key, getter, setter) in [
+        ("name", N_DOM_CONTROL_NAME, Some(N_DOM_CONTROL_NAME_SET)),
+        (
+            "disabled",
+            N_DOM_CONTROL_DISABLED,
+            Some(N_DOM_CONTROL_DISABLED_SET),
+        ),
+        ("form", N_DOM_CONTROL_FORM, None),
+    ] {
+        def_dom_accessor(
+            scope,
+            html_fieldset_proto,
+            key,
+            getter,
+            setter,
+            function_proto,
+        )?;
+    }
+
+    // `FormData` (WHATWG XHR §5.1). The entries array is the cell's hidden
+    // target, the same slot every collection uses, so the constructor and the
+    // setters can grow it without a new cell kind.
+    let form_data_proto = ordinary(scope)?;
+    set_proto(scope, form_data_proto, object_proto)?;
+    install(
+        scope,
+        form_data_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "append",
+                id: N_FORM_DATA_APPEND,
+                length: 2,
+            },
+            Method {
+                name: "delete",
+                id: N_FORM_DATA_DELETE,
+                length: 1,
+            },
+            Method {
+                name: "get",
+                id: N_FORM_DATA_GET,
+                length: 1,
+            },
+            Method {
+                name: "getAll",
+                id: N_FORM_DATA_GET_ALL,
+                length: 1,
+            },
+            Method {
+                name: "has",
+                id: N_FORM_DATA_HAS,
+                length: 1,
+            },
+            Method {
+                name: "set",
+                id: N_FORM_DATA_SET,
+                length: 2,
+            },
+            Method {
+                name: "forEach",
+                id: N_FORM_DATA_FOR_EACH,
+                length: 1,
+            },
+            Method {
+                name: "keys",
+                id: N_FORM_DATA_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "values",
+                id: N_FORM_DATA_VALUES,
+                length: 0,
+            },
+            Method {
+                name: "entries",
+                id: N_FORM_DATA_ENTRIES,
+                length: 0,
+            },
+        ],
+    )?;
+    def_brand(scope, form_data_proto, string_proto, "FormData")?;
+    let form_data_iter = make_fn(
+        scope,
+        "[Symbol.iterator]",
+        0,
+        N_FORM_DATA_ITERATOR,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, form_data_proto, SYM_ITERATOR, form_data_iter)?;
+    let form_data_ctor = def_constructible_interface(
+        scope,
+        "FormData",
+        0,
+        N_FORM_DATA,
+        form_data_proto,
+        function_proto,
+        None,
+    )?;
+
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
     let event_proto = ordinary(scope)?;
@@ -14327,6 +14864,15 @@ pub(crate) fn install_dom(
         ("HTMLCollection", html_collection_ctor),
         ("NodeFilter", node_filter_ctor),
         ("TreeWalker", tree_walker_ctor),
+        ("HTMLFormElement", html_form_ctor),
+        ("HTMLFormControlsCollection", html_form_controls_ctor),
+        ("HTMLInputElement", html_input_ctor),
+        ("HTMLTextAreaElement", html_textarea_ctor),
+        ("HTMLButtonElement", html_button_ctor),
+        ("HTMLSelectElement", html_select_ctor),
+        ("HTMLOptionElement", html_option_ctor),
+        ("HTMLFieldSetElement", html_fieldset_ctor),
+        ("FormData", form_data_ctor),
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
@@ -14356,6 +14902,15 @@ pub(crate) fn install_dom(
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         tree_walker_proto: scope.root(tree_walker_proto)?,
+        html_form_proto: scope.root(html_form_proto)?,
+        html_form_controls_proto: scope.root(html_form_controls_proto)?,
+        html_input_proto: scope.root(html_input_proto)?,
+        html_textarea_proto: scope.root(html_textarea_proto)?,
+        html_select_proto: scope.root(html_select_proto)?,
+        html_option_proto: scope.root(html_option_proto)?,
+        html_button_proto: scope.root(html_button_proto)?,
+        html_fieldset_proto: scope.root(html_fieldset_proto)?,
+        form_data_proto: scope.root(form_data_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         listeners: scope.root(listeners)?,

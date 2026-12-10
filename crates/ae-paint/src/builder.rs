@@ -15,51 +15,50 @@
 //! Every fragment consumes one index, including line boxes, text runs, and
 //! anonymous boxes. Those layout-generated fragments normally have no entry in
 //! the style table. The builder never invents a style for them: a missing entry
-//! paints no background of its own, which is exactly the CSS result for
+//! paints no decoration of its own, which is exactly the CSS result for
 //! anonymous boxes (CSS 2.2 §9.2.1.1) and line boxes. Generation numbers are
 //! ignored by construction: a fragment tree is an immutable snapshot, so there
 //! is no recycled-handle ABA problem to defend against.
 //!
 //! # Paint order
 //!
-//! Fragments are visited in tree pre-order, so every box paints its background
-//! before its descendants paint theirs. That matches CSS 2.2 Appendix E for the
-//! in-flow, non-positioned, non-floating subset this phase covers. Stacking
-//! contexts, positioned descendants, float and inline paint phases, and
-//! fragmentation resumption are not reordered or approximated here; those
-//! phases extend this traversal instead of bypassing it.
+//! Fragments are visited in tree pre-order, so every box paints its background,
+//! border, and outline before its descendants paint theirs. That matches CSS 2.2
+//! Appendix E for the in-flow, non-positioned, non-floating subset this phase
+//! covers. Stacking contexts, positioned descendants, float and inline paint
+//! phases, and fragmentation resumption are not reordered or approximated here;
+//! those phases extend this traversal instead of bypassing it.
 //!
 //! # Implemented phases and extension points
 //!
-//! The current phase records one solid [`DisplayItemKind::SolidRect`] per box
-//! fragment whose computed `background-color` is a resolved, non-transparent
-//! color. The rect is the fragment's border box, matching a `background-clip:
-//! border-box` default; any other computed `background-clip` is reported as
-//! unresolved rather than painted with the wrong area. Border, border-radius,
-//! and outline geometry, glyph runs for text fragments, background images and
-//! gradients, and effect/opacity attribution are not implemented in this phase.
-//! They extend [`DisplayItemKind`] and the per-fragment emission step in
+//! `box_decoration::emit_box` records one box's decoration: a solid
+//! [`crate::display::DisplayItemKind::SolidRect`] for a resolved, transparent-or-opaque
+//! `background-color` over the border box, path items for borders and
+//! `border-radius`, and path items for `outline`. Glyph runs for text fragments,
+//! background images and gradients, box and text shadows, and effect/opacity
+//! attribution are not implemented in this phase. They extend
+//! [`crate::display::DisplayItemKind`] and the per-fragment emission step in
 //! [`DisplayListBuilder::build`]; none of them is stubbed with an approximate
-//! item. A box whose `background-color` cannot be resolved or painted exactly is
-//! counted in [`BuildDiagnostics`] rather than silently coerced. The root
-//! element's background is recorded as its border box only; canvas propagation
-//! (CSS 2.2 §14.2) is not implemented in this phase.
+//! item. A box whose decoration cannot be resolved or painted exactly is counted
+//! in [`BuildDiagnostics`] rather than silently coerced. The root element's
+//! background is recorded as its border box only; canvas propagation (CSS 2.2
+//! §14.2) is not implemented in this phase.
 //!
-//! Spec: CSS 2.2 §14.2 (background painting area) and Appendix E (painting
-//! order), CSS Backgrounds 3 §3.1 (`background-color`), CSS 2.2 §11.2
-//! (`visibility`).
+//! Spec: CSS 2.2 §14.2 (background painting area), §8.5 (borders), and
+//! Appendix E (painting order), CSS Backgrounds 3 §3.1 (`background-color`),
+//! §3.7 (`background-clip`), §5.5 (`border-radius`), CSS UI 4 §2 (outlines),
+//! CSS 2.2 §11.2 (`visibility`).
+
+mod box_decoration;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
-use ae_layout::{Fragment, FragmentKind, FragmentTree, PhysicalRect};
-use ae_raster::{Color, Rect};
+use ae_layout::{Fragment, FragmentKind, FragmentTree};
 use ae_style::ComputedStyle;
-use ae_style::computed::PropertyValue;
 
-use crate::display::{DisplayItem, DisplayItemKind, DisplayList};
-use crate::properties::{EffectNodeId, ScrollNodeId, TransformNodeId};
+use crate::display::{DisplayItem, DisplayList};
 
 /// Computed styles keyed by fragment identity.
 ///
@@ -80,8 +79,7 @@ pub fn fragment_slot(preorder_index: u32) -> NodeSlot {
 ///
 /// The builder never fails: a malformed or unsupported per-fragment paint input
 /// is skipped and counted here so callers can distinguish "painted nothing
-/// because transparent" from "painted nothing because the value was not
-/// usable".
+/// because transparent" from "painted nothing because the value was not usable".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildDiagnostics {
     /// Fragments visited in paint order.
@@ -98,6 +96,25 @@ pub struct BuildDiagnostics {
     pub invalid_rects: usize,
     /// Box fragments with a zero-area paint rectangle.
     pub empty_backgrounds: usize,
+    /// Border paint items emitted.
+    pub border_items: usize,
+    /// Outline paint items emitted.
+    pub outline_items: usize,
+    /// Border sides whose width or color was present but not usable.
+    pub unresolved_borders: usize,
+    /// Border and outline styles this phase cannot paint exactly.
+    ///
+    /// Counted per side: `groove`, `ridge`, `inset`, `outset`, `auto`, and a
+    /// non-solid style on a box whose four sides differ.
+    pub unsupported_border_styles: usize,
+    /// `border-radius` values that were not parseable or not resolvable here.
+    pub unresolved_border_radii: usize,
+    /// Rounded boxes whose four sides do not share one border decoration.
+    pub unsupported_radius_borders: usize,
+    /// Collapsing-model table edges the fragment tree does not expose.
+    pub collapsed_table_borders: usize,
+    /// Outline values that were present but not usable.
+    pub unresolved_outlines: usize,
 }
 
 /// Stateful display-list builder over one fragment tree.
@@ -179,14 +196,13 @@ fn walk(
     }
 
     // Anonymous boxes are generated by layout and are not associated with an
-    // element, so they have no background of their own even if a caller leaves a
+    // element, so they have no decoration of their own even if a caller leaves a
     // style entry at their index (CSS 2.2 §9.2.1.1). The same holds for line
-    // boxes and text runs, which paint glyphs, not rects.
+    // boxes and text runs, which paint glyphs, not box decoration.
     if is_box(&fragment.kind)
         && let Some(style) = style
-        && paints_background(style)
     {
-        emit_background(fragment.rect, slot, style, diagnostics, items);
+        box_decoration::emit_box(fragment, slot, style, diagnostics, items);
     }
 
     for child in &fragment.children {
@@ -194,10 +210,10 @@ fn walk(
     }
 }
 
-/// Box kinds that own a `background-color` paint area.
+/// Box kinds that own a box decoration paint area.
 ///
 /// `Line`, `Text`, `AnonymousBlock`, and `MathRule` are excluded: they are
-/// layout-generated or rule geometry, never element backgrounds.
+/// layout-generated or rule geometry, never element decoration.
 fn is_box(kind: &FragmentKind) -> bool {
     match kind {
         FragmentKind::Block
@@ -214,122 +230,4 @@ fn is_box(kind: &FragmentKind) -> bool {
         | FragmentKind::Text
         | FragmentKind::MathRule => false,
     }
-}
-
-/// Whether the resolved `visibility` lets this box paint.
-///
-/// Spec: CSS 2.2 §11.2 — `hidden` boxes take up space but paint nothing, and
-/// descendants may opt back in, so this decision stays per fragment.
-fn paints_background(style: &ComputedStyle) -> bool {
-    match style.get("visibility") {
-        Some(PropertyValue::Keyword(keyword)) => {
-            !keyword.eq_ignore_ascii_case("hidden") && !keyword.eq_ignore_ascii_case("collapse")
-        }
-        _ => true,
-    }
-}
-
-fn emit_background(
-    fragment_rect: PhysicalRect,
-    slot: NodeSlot,
-    style: &ComputedStyle,
-    diagnostics: &mut BuildDiagnostics,
-    items: &mut Vec<DisplayItem>,
-) {
-    if !clips_to_border_box(style) {
-        // A padding/content/text clip changes the painted area; this phase only
-        // knows the border box, so it reports the value instead of overpainting.
-        diagnostics.unresolved_backgrounds += 1;
-        return;
-    }
-    let color = match background_color(style) {
-        BackgroundColor::Resolved(color) => color,
-        BackgroundColor::Transparent => return,
-        BackgroundColor::Unresolved => {
-            diagnostics.unresolved_backgrounds += 1;
-            return;
-        }
-    };
-    let Some(rect) = paint_rect(fragment_rect) else {
-        diagnostics.invalid_rects += 1;
-        return;
-    };
-    if rect.is_empty() {
-        diagnostics.empty_backgrounds += 1;
-        return;
-    }
-    // `Color::srgb` validates finiteness and alpha; an out-of-range computed
-    // color is reported instead of clamped into a different paint result.
-    let Ok(color) = Color::srgb(color[0], color[1], color[2], color[3]) else {
-        diagnostics.unresolved_backgrounds += 1;
-        return;
-    };
-    let color = color.to_linear_srgb();
-    items.push(DisplayItem {
-        node: slot,
-        kind: DisplayItemKind::SolidRect { rect, color },
-        transform: TransformNodeId::ROOT,
-        clip: None,
-        effect: EffectNodeId::ROOT,
-        scroll: ScrollNodeId::ROOT,
-    });
-    diagnostics.background_items += 1;
-}
-
-enum BackgroundColor {
-    /// Resolved sRGB channels, possibly fully transparent.
-    Resolved([f32; 4]),
-    /// `background-color` is absent or explicitly transparent.
-    Transparent,
-    /// Present but not a resolvable color in this paint phase.
-    Unresolved,
-}
-
-/// Whether the computed `background-clip` keeps the background in the border box.
-///
-/// Spec: CSS Backgrounds 3 §3.7 — the initial value is `border-box`. Other
-/// values are not approximated by this phase.
-fn clips_to_border_box(style: &ComputedStyle) -> bool {
-    match style.get("background-clip") {
-        None => true,
-        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("border-box"),
-        Some(_) => false,
-    }
-}
-
-/// Resolves the computed `background-color` for one box.
-///
-/// Spec: CSS Backgrounds 3 §3.2 — the initial value is `transparent`, and
-/// `currentcolor` resolves against the element's computed `color`.
-fn background_color(style: &ComputedStyle) -> BackgroundColor {
-    match style.get("background-color") {
-        None => BackgroundColor::Transparent,
-        Some(PropertyValue::Color(rgba)) if rgba.a <= 0.0 => BackgroundColor::Transparent,
-        Some(PropertyValue::Color(rgba)) => {
-            BackgroundColor::Resolved([rgba.r, rgba.g, rgba.b, rgba.a])
-        }
-        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
-            let rgba = style.current_color();
-            BackgroundColor::Resolved([rgba.r, rgba.g, rgba.b, rgba.a])
-        }
-        Some(_) => BackgroundColor::Unresolved,
-    }
-}
-
-/// Converts a fragment border box to a raster rect.
-///
-/// Returns `None` for non-finite, negative-size, or non-representable rects;
-/// the caller reports those instead of painting an approximation.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn paint_rect(rect: PhysicalRect) -> Option<Rect> {
-    // Layout geometry is CSS pixels and fits in f32 for any real device surface.
-    // A value that overflows f32 becomes infinite and is rejected by
-    // `Rect::from_xywh` below, which is why the narrowing cast is not silent.
-    Rect::from_xywh(
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-    )
-    .ok()
 }

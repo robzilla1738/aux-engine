@@ -297,6 +297,14 @@ fn unresolved_background_value_is_counted_not_approximated() -> TestResult {
             unresolved_backgrounds: 1,
             invalid_rects: 0,
             empty_backgrounds: 0,
+            border_items: 0,
+            outline_items: 0,
+            unresolved_borders: 0,
+            unsupported_border_styles: 0,
+            unresolved_border_radii: 0,
+            unsupported_radius_borders: 0,
+            collapsed_table_borders: 0,
+            unresolved_outlines: 0,
         }
     );
     assert!(matches!(

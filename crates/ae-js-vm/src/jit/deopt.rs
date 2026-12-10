@@ -62,7 +62,7 @@ use ae_gc::{Gc, GcField};
 use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
-use crate::cell::{BIND_IMPORT, JsCell, KIND_FUNCTION, Key};
+use crate::cell::{BIND_IMPORT, JsCell, KIND_FUNCTION};
 use crate::exec::exec_run::{fail_gc, write_slot};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,

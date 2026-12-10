@@ -116,6 +116,10 @@ const COLLECTION_CHILDREN: u32 = 2;
 const COLLECTION_TAG_NAME: u32 = 3;
 /// A live `HTMLCollection` over the scope's `getElementsByClassName` matches.
 const COLLECTION_CLASS_NAME: u32 = 4;
+/// A live `HTMLCollection` over the scope's `getElementsByTagNameNS` matches.
+/// The namespace rides `name` (`""` is the null namespace, `"*"` any) and the
+/// local name rides `keys[0]`.
+const COLLECTION_TAG_NAME_NS: u32 = 5;
 
 /// The HTML namespace, WHATWG Infra §6.
 pub(crate) const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
@@ -607,10 +611,18 @@ impl<'gc> Interp<'gc> {
     ///
     /// A live collection re-runs its `(scope, query)` host call on every read;
     /// a snapshot collection reads the wrappers captured at creation.
-    fn dom_collection_handles(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<u64>, Fail<'gc>> {
-        let (source, scope_text, argument) = {
+    pub(crate) fn dom_collection_handles(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Vec<u64>, Fail<'gc>> {
+        let (source, scope_text, argument, local_name) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.iter_index, object.text.clone(), object.name.clone())
+            (
+                object.iter_index,
+                object.text.clone(),
+                object.name.clone(),
+                object.keys.first().cloned().unwrap_or_default(),
+            )
         };
         if source == COLLECTION_SNAPSHOT {
             let items = match self
@@ -649,6 +661,16 @@ impl<'gc> Interp<'gc> {
             }
             COLLECTION_CLASS_NAME => {
                 self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
+            }
+            COLLECTION_TAG_NAME_NS => {
+                let namespace = if argument.is_empty() {
+                    None
+                } else {
+                    Some(argument.as_str())
+                };
+                self.dom_host_call(|host| {
+                    host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
+                })
             }
             _ => Err(host("DOM collection has an unknown source")),
         }
@@ -864,6 +886,38 @@ impl<'gc> Interp<'gc> {
             DOM_HTML_COLLECTION_PROTO_ROOT,
             1,
         )
+    }
+
+    /// `getElementsByTagNameNS(namespace, localName)`, WHATWG DOM §4.2.6.
+    ///
+    /// `namespace` is nullable; the empty string is the null namespace (the
+    /// spec normalises it) and `"*"` is the wildcard. Both query strings live on
+    /// the collection cell: the namespace in `name` (`""` meaning null) and the
+    /// local name in `keys[0]`, so every later read still re-runs the host query.
+    pub(crate) fn dom_get_elements_by_tag_name_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        local_name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_document_or_element_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?.unwrap_or_default();
+        let local_name = self.to_string(local_name)?;
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_HTML_COLLECTION_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
+            cell.proto = token.field(proto);
+            cell.text = scope.to_string();
+            namespace.clone_into(&mut cell.name);
+            cell.keys = vec![local_name];
+            cell.iter_index = COLLECTION_TAG_NAME_NS;
+            cell.primitive_id = 1;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
     }
 
     pub(crate) fn dom_get_elements_by_class_name(

@@ -256,18 +256,10 @@ impl<'gc> Interp<'gc> {
         {
             return Ok(value);
         }
-        // WHATWG DOM §4.8/§4.9 and Web IDL §3.9.2: `NodeList`/`HTMLCollection`
-        // have a live indexed property getter, so an in-range index re-reads the
-        // host and an out-of-range index falls through to `undefined`. An own
-        // property (a snapshot's stored index or a script's shadow) wins.
-        if self.kind(cell)? == crate::cell::KIND_DOM_COLLECTION
-            && self.dom_collection_is_live(cell)?
-            && let Some(index) = Self::key_index(&key)
-            && self.prop_at(cell, &key)?.is_none()
-            && let Some(value) = self.dom_collection_index(cell, index)?
-        {
-            return Ok(value);
-        }
+        // WHATWG DOM §4.8/§4.9 and Web IDL §3.9.1: `NodeList`/`HTMLCollection`/
+        // `NamedNodeMap`/`DOMStringMap` expose their supported indices and names
+        // through `[[GetOwnProperty]]`, which the ordinary walk consults in
+        // `own_get`; no separate fast path is needed here.
         // Legacy live-caller magic: reading `caller` on a function object
         // bypasses the inherited %ThrowTypeError% poison and resolves the
         // receiver's active invocation instead, unless an own property
@@ -599,6 +591,14 @@ impl<'gc> Interp<'gc> {
             if is_length(&key) || index_char(&text, &key).is_some() {
                 return self.reject_delete(strict);
             }
+        }
+        // Web IDL §3.9.4: a supported index or a visible named property with no
+        // deleter reports failure; an unsupported index succeeds immediately.
+        if let Some(deleted) = self.dom_legacy_delete(cell, &key)? {
+            if !deleted {
+                return self.reject_delete(strict);
+            }
+            return Ok(true);
         }
         if let Some(view) = self.prop_at(cell, &key)? {
             if !view.configurable {
@@ -1382,6 +1382,9 @@ impl<'gc> Interp<'gc> {
             indexed.sort_unstable();
             indexed.dedup();
             let mut keys: Vec<PKey> = indexed.into_iter().map(PKey::Index).collect();
+            if let Some(shape) = self.dom_legacy_shape(cell)? {
+                keys.extend(self.dom_legacy_named_keys(cell, shape)?);
+            }
             keys.extend(named.into_iter().map(PKey::Str));
             let object = self.scope.get(cell).map_err(fail_gc)?;
             for prop in &object.props {
@@ -1415,6 +1418,11 @@ impl<'gc> Interp<'gc> {
         let mut keys = Vec::new();
         for (index, _) in indexed {
             keys.push(PKey::Index(index));
+        }
+        // Web IDL §3.9.6: supported property names follow the indices and
+        // precede the object's own string and symbol keys.
+        if let Some(shape) = self.dom_legacy_shape(cell)? {
+            keys.extend(self.dom_legacy_named_keys(cell, shape)?);
         }
         for text in named {
             keys.push(PKey::Str(text));
@@ -1478,7 +1486,8 @@ impl<'gc> Interp<'gc> {
         // WHATWG Web IDL §3.9.4: every supported property index of a live
         // `NodeList`/`HTMLCollection` is a non-writable, enumerable,
         // configurable own data property whose value is the live member. An own
-        // property (script shadow) takes precedence.
+        // property (script shadow) takes precedence. §3.9.1 adds the named
+        // properties of `HTMLCollection`, `NamedNodeMap`, and `DOMStringMap`.
         if kind == crate::cell::KIND_DOM_COLLECTION
             && self.dom_collection_is_live(cell)?
             && self.prop_at(cell, key)?.is_none()
@@ -1494,6 +1503,9 @@ impl<'gc> Interp<'gc> {
                 configurable: true,
                 accessor: false,
             }));
+        }
+        if let Some(own) = self.dom_legacy_named_own_property(cell, key)? {
+            return Ok(Some(own));
         }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
@@ -1956,6 +1968,11 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_ARRAY {
             return self.array_define_own_property(cell, key, desc);
+        }
+        // Web IDL §3.9.3: the legacy platform object internal method decides
+        // whether a supported index or name is definable at all.
+        if let Some(allowed) = self.dom_legacy_define(cell, key, desc)? {
+            return Ok(allowed);
         }
         self.ordinary_define_property(cell, key, desc)
     }
@@ -10425,6 +10442,12 @@ impl<'gc> Interp<'gc> {
                 return Ok(Some(self.new_string_units(&[unit])?));
             }
         }
+        // WHATWG Web IDL §3.9.1: a supported property index or name of a legacy
+        // platform object answers through `[[GetOwnProperty]]` before the
+        // prototype chain is consulted.
+        if let Some(value) = self.dom_legacy_own_get(cell, key)? {
+            return Ok(Some(value));
+        }
         if let Some(view) = self.prop_at(cell, key)? {
             if view.accessor {
                 let getter = self.read_edge(cell, value::undef(), view.getter, move |object| {
@@ -10499,6 +10522,11 @@ impl<'gc> Interp<'gc> {
                 }
             }
         }
+        // Web IDL §3.9.2 step 1: a legacy platform object with a named property
+        // setter writes the property itself when it is the receiver.
+        if self.dom_legacy_named_set(start, key, value, receiver)? {
+            return Ok(true);
+        }
         let mut current = Some(start);
         let mut seen = ChainSeen::new();
         while let Some(cell) = current {
@@ -10507,6 +10535,14 @@ impl<'gc> Interp<'gc> {
                 return Ok(false);
             }
             let kind = self.kind(cell)?;
+            // Web IDL §3.9.2 step 2: the `[[Set]]` own-descriptor lookup ignores
+            // named properties (`ignoreNamedProps` is true), so a supported name
+            // never blocks the ordinary receiver write; the write's
+            // `[[DefineOwnProperty]]` decides whether it succeeds.
+            if self.dom_legacy_named_ignored_for_set(cell, key)? {
+                current = self.proto_of(cell)?;
+                continue;
+            }
             if kind == KIND_PROXY && !private_keyed(key) {
                 return self.proxy_set(cell, key, value, receiver);
             }
@@ -10702,15 +10738,11 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_ARRAY && is_length(key) {
             return Ok(true);
         }
-        // WHATWG Web IDL §3.9.4: a supported property index of a live
-        // `NodeList`/`HTMLCollection` is an own property for `in` and
-        // `hasOwnProperty` as long as no own property shadows it.
-        if kind == crate::cell::KIND_DOM_COLLECTION
-            && self.dom_collection_is_live(cell)?
-            && self.prop_at(cell, key)?.is_none()
-            && let Some(index) = Self::key_index(key)
-        {
-            return self.dom_collection_has_index(cell, index);
+        // WHATWG Web IDL §3.9.1: a supported property index or name of a legacy
+        // platform object (`NodeList`/`HTMLCollection`, `NamedNodeMap`,
+        // `DOMStringMap`) is an own property for `in` and `hasOwnProperty`.
+        if let Some(has) = self.dom_legacy_own_has(cell, key)? {
+            return Ok(has);
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") {
             return Ok(true);
@@ -10764,6 +10796,23 @@ impl<'gc> Interp<'gc> {
             getter: prop.getter.raw().raw(),
             setter: prop.setter.raw().raw(),
         }))
+    }
+
+    /// Removes one own property regardless of its attributes or the object's
+    /// exotic internal methods.
+    ///
+    /// Used for engine bookkeeping that the script-visible `[[Delete]]` must not
+    /// be able to veto — the `NamedNodeMap` index refresh retires slots whose
+    /// attribute no longer exists.
+    pub(crate) fn remove_own_property(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+    ) -> Result<(), Fail<'gc>> {
+        if let Some(view) = self.prop_at(cell, key)? {
+            self.remove_prop(cell, view.index)?;
+        }
+        Ok(())
     }
 
     fn element_at(

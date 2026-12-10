@@ -66,9 +66,24 @@
 //! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, and deopt of a frame
 //! that has no routine. Loop OSR and the guarded region share one interpreter
 //! entry gate (`jit_try_enter`), so both tiers are chosen by the same driver.
+//! The `inline` module is the frame-elision entry: an ordinary `Call` through a
+//! register whose callee is statically a small arrow leaf is replaced by one
+//! leaf call. The region starts at the call's `ArgMark`, so the argument
+//! expressions, the callee's parameter bindings, and its straight-line body
+//! are one leaf; the callee's interpreter frame is never pushed. A guard that
+//! fails resumes Tier 0 at the `ArgMark`, which re-evaluates the arguments and
+//! pushes the callee frame exactly once. See `inline`'s module docs for the
+//! exact subset and for what is deliberately left to Tier 0.
+//!
+//! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, deopt of a frame
+//! that has no routine, and inlining of a callee that observes its environment
+//! (`arguments`, `this`, a closure, `eval`) or calls again. Loop OSR and the
+//! guarded region share one interpreter entry gate (`jit_try_enter`), so both
+//! tiers are chosen by the same driver.
 
 use std::fmt;
 
+mod inline;
 mod loop_osr;
 mod region;
 mod safepoint;
@@ -317,7 +332,7 @@ pub struct Tier1Program {
 }
 
 impl Tier1Program {
-    /// Plans and compiles the entry function's guarded region.
+    /// Plans and compiles the entry function's region.
     ///
     /// `Ok(None)` is a typed deopt; use [`tier1`] to read the exact reason.
     ///
@@ -355,10 +370,12 @@ impl Tier1Executor for Tier1Program {
     }
 }
 
-/// Plans the longest guarded region of `source`'s entry function.
+/// Plans the region of `source`'s entry function.
 ///
-/// `Ok(Err(reason))` is a typed deopt: the function is outside the baseline
-/// subset and Tier 0 must run it. A reason is never approximated away.
+/// A call site the frame-elision planner can replace is preferred; otherwise
+/// this is the longest straight-line suffix. `Ok(Err(reason))` is a typed
+/// deopt: the function is outside the baseline subset and Tier 0 must run it. A
+/// reason is never approximated away.
 ///
 /// # Errors
 /// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
@@ -367,11 +384,12 @@ pub fn tier1(source: &str) -> Result<Result<Tier1Program, UnsupportedReason>, Ba
     plan_function(&program, program.main)
 }
 
-/// Plans the longest guarded region of function `function` in `source`.
+/// Plans the region of function `function` in `source`.
 ///
 /// This is how a callee's first instruction becomes a Tier 1 entry: the plan
 /// indexes the compiled script, and the runtime enters it on the frame that
-/// executes that function, at any call depth.
+/// executes that function, at any call depth. A frame-elision region is
+/// installed for the function that contains the call, not for the callee.
 ///
 /// # Errors
 /// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
@@ -395,7 +413,18 @@ fn plan_function(
             "program has no function {function}"
         )));
     };
-    let plan = match region::plan(function, func, &program.constants) {
+    // A call site the frame-elision planner replaces is the more valuable
+    // region (a whole interpreter frame instead of a few arithmetic ops), so it
+    // is tried first. A call it refuses is reported as the typed reason only
+    // when no straight-line suffix of the same function plans.
+    let planned = match inline::plan(function, func, &program.functions, &program.constants) {
+        Ok(plan) => Ok(plan),
+        Err(call) => match region::plan(function, func, &program.constants) {
+            Ok(plan) => Ok(plan),
+            Err(suffix) => Err(call.reason().unwrap_or(suffix)),
+        },
+    };
+    let plan = match planned {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -433,6 +462,10 @@ pub struct Tier1Run {
     /// [`PropertyCacheState::Megamorphic`] and deopts with
     /// [`BailoutReason::MegamorphicProperty`].
     pub property_caches: Vec<PropertyCacheReport>,
+    /// Peak interpreter frame depth while the region was installed. A
+    /// frame-elision region leaves this at the caller's depth for every elided
+    /// call; Tier 0 pushing a callee frame after a bailout raises it by one.
+    pub max_frames: u32,
     /// Why the entry function has no region, when it has none.
     pub unsupported: Option<UnsupportedReason>,
 }
@@ -491,6 +524,7 @@ fn execute(
                 bailouts: execution.bailouts,
                 completed: execution.completed,
                 property_caches: execution.property_caches,
+                max_frames: execution.max_frames,
                 unsupported: None,
             })
         }
@@ -502,6 +536,7 @@ fn execute(
                 bailouts: Vec::new(),
                 completed: 0,
                 property_caches: Vec::new(),
+                max_frames: 0,
                 unsupported: Some(reason),
             })
         }
@@ -714,7 +749,7 @@ impl Shape {
         }
     }
 
-    fn load_const(&mut self, dst: u32, idx: u32, constants: &[Constant]) -> bool {
+    pub(crate) fn load_const(&mut self, dst: u32, idx: u32, constants: &[Constant]) -> bool {
         let Some(index) = usize::try_from(idx).ok() else {
             return false;
         };
@@ -737,7 +772,7 @@ impl Shape {
         self.write(dst, Sym::Arg(index))
     }
 
-    fn copy(&mut self, dst: u32, src: u32) -> bool {
+    pub(crate) fn copy(&mut self, dst: u32, src: u32) -> bool {
         let Some(sym) = self.read(src) else {
             return false;
         };
@@ -746,7 +781,7 @@ impl Shape {
 
     /// `ToNumber` of a value this shape already knows. The destination is that
     /// symbol, not a new node. A runtime value, or any other opcode, returns false.
-    fn plus(&mut self, dst: u32, op: u8, src: u32) -> bool {
+    pub(crate) fn plus(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_PLUS {
             return false;
         }
@@ -761,7 +796,7 @@ impl Shape {
 
     /// Finite constant unary minus. `-1/0` is this minus, then division.
     /// A non-constant source returns false.
-    fn negate_const(&mut self, dst: u32, op: u8, src: u32) -> bool {
+    pub(crate) fn negate_const(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_MINUS {
             return false;
         }
@@ -776,7 +811,7 @@ impl Shape {
 
     /// Sign-bit flip of a computed number. `fsub` from zero is not negation:
     /// `-(+0)` is `-0`. A runtime source deopts.
-    fn negate_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
+    pub(crate) fn negate_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_MINUS {
             return false;
         }
@@ -801,7 +836,7 @@ impl Shape {
     /// Complement of a computed integer. JavaScript complements `ToInt32`,
     /// so a wider integer deopts: `~(2 ** 31)` is not the 64-bit complement.
     /// A runtime or float source deopts.
-    fn bit_not_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
+    pub(crate) fn bit_not_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_BITNOT {
             return false;
         }
@@ -833,7 +868,7 @@ impl Shape {
         false
     }
 
-    fn binary(&mut self, dst: u32, op: u8, left: u32, right: u32) -> bool {
+    pub(crate) fn binary(&mut self, dst: u32, op: u8, left: u32, right: u32) -> bool {
         let Some(lhs) = self.read(left) else {
             return false;
         };
@@ -909,6 +944,15 @@ impl Shape {
         true
     }
 
+    /// Starts a new register file for an inlined callee body. Register indices
+    /// are per function, so the caller's cells are dropped; the value graph and
+    /// every `Sym` already recorded survive, which is what binds a parameter to
+    /// the argument value its caller computed.
+    pub(crate) fn switch_stream(&mut self, op_count: usize) {
+        self.op_count = op_count;
+        self.cells.clear();
+    }
+
     pub(crate) fn read(&self, reg: u32) -> Option<Sym> {
         let index = usize::try_from(reg).ok()?;
         self.cells.get(index).copied().flatten()
@@ -927,7 +971,7 @@ impl Shape {
         }
     }
 
-    fn write(&mut self, reg: u32, sym: Sym) -> bool {
+    pub(crate) fn write(&mut self, reg: u32, sym: Sym) -> bool {
         let Some(index) = usize::try_from(reg).ok() else {
             return false;
         };
@@ -947,6 +991,18 @@ impl Shape {
         };
         *slot = Some(sym);
         true
+    }
+
+    /// Drops the recorded value of `reg` for a write this region models outside
+    /// the arithmetic rules, such as a memoized reference capsule. A later read
+    /// of the register is refused instead of observing a stale value.
+    pub(crate) fn forget(&mut self, reg: u32) {
+        if let Some(slot) = usize::try_from(reg)
+            .ok()
+            .and_then(|index| self.cells.get_mut(index))
+        {
+            *slot = None;
+        }
     }
 
     /// How `build` encodes the leaf's `x0`: an exact-integer result is

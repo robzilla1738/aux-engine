@@ -1,0 +1,2012 @@
+//! Per-fragment paint property trees: transforms, groups, and overflow clips.
+//!
+//! The display-list builder records item geometry in document coordinates. This module adds
+//! the `PaintNG` property-tree nodes those items reference, so a compositor can animate a
+//! transform, an opacity, or a clip without repainting the item:
+//!
+//! * `transform` (with `transform-origin`) becomes one [`TransformNode`](crate::TransformNode)
+//!   per transformed box.
+//! * `opacity` and `filter` become one [`EffectNode`](crate::EffectNode) group per box.
+//! * a non-`visible` `overflow` axis becomes a [`ClipNode`](crate::ClipNode) holding the
+//!   padding box of the box, rounded by a uniform `border-radius` when one applies.
+//!
+//! Every plan is elided when it is identity, so an untransformed, fully opaque, unclipped box
+//! reuses its parent's ids unchanged and contributes no nodes at all.
+//!
+//! # Coordinate space
+//!
+//! Item rectangles stay in document space (see the [parent module](super)). A transform node's
+//! local matrix is therefore a document-space-to-document-space map:
+//! `translate(origin) * M * translate(-origin)`, with `origin` resolved against the fragment's
+//! border box. Because parent and child matrices are expressed in the same space, the tree
+//! composes exactly as CSS does — `to_root(child) == parent.local * child.local` — and no item
+//! geometry is pre-transformed or double-transformed. Spec: CSS Transforms 1 §5 (`transform`
+//! post-multiplication) and §5.1 (`transform-origin`).
+//!
+//! # Unsupported values are counted, never approximated
+//!
+//! A value this phase cannot represent exactly is counted in [`PropertyDiagnostics`] and the
+//! affected paint is dropped: an unsupported transform, group effect, backdrop filter, or
+//! blend mode suppresses the box *and* its subtree, because the transform or group applies to
+//! both. An unsupported overflow clip suppresses only the subtree, because a box's own
+//! background is not clipped by its own overflow (CSS 2.2 §11.1.1). Nothing is painted with a
+//! substituted value.
+//!
+//! # Known gaps
+//!
+//! - **Paint order for stacking contexts, positioned descendants, floats, and `z-index`** is not
+//!   implemented; items stay in fragment-tree pre-order. This module never reorders paint.
+//! - **Scroll containers** are not modelled: every item keeps [`ScrollNodeId::ROOT`] because
+//!   `ae-layout` exposes no scrollport offset or geometry on `Fragment` yet.
+//! - **3D transforms** (`perspective`, `rotate3d`, `translate3d`, `matrix3d`, `preserve-3d`) are
+//!   not representable by the 2D [`AffineTransform`] model and are counted as unsupported.
+//! - **`calc()` lengths and percentages** in `transform`, `transform-origin`, and `border-radius`
+//!   need a font/viewport context paint does not own, so they are counted instead of being
+//!   resolved against a guessed reference. `calc()` angles are exact and are supported.
+//! - **Per-side or elliptical border radii** cannot be expressed by
+//!   [`ClipShape::RoundedRect`]'s single radius, so they are counted rather than rounded
+//!   approximately. Rounded *backgrounds* are not painted at all yet (see
+//!   [`PropertyDiagnostics::rounded_backgrounds`]).
+//! - **`clip-path`, `mask`, rounded `background-clip`, `contain: paint`, and
+//!   `overflow-clip-margin`** are not attributed to the clip tree; they stay out of this phase.
+//! - **The root element's `overflow`** clips its own descendants instead of propagating to the
+//!   viewport (CSS Overflow 3 §3.3); the two differ only when the root box is smaller than the
+//!   viewport.
+//! - **`transform-box`, `transform-style`, and the independent `rotate`/`scale`/`translate`
+//!   properties** are absent from the `ae-style` property registry, so the cascade drops such a
+//!   declaration before paint sees it. `filter` and `backdrop-filter` are registered;
+//!   `mix-blend-mode` is gated here for when the registry adds it.
+//! - **Group compositing** (an opacity group holding more than one item) is rejected later by
+//!   [`crate::lower_display_list`]; this module only builds the tree.
+//!
+//! Spec: Aux Engine SPEC §13 (`PaintNG` property trees).
+
+use ae_css::parser::ComponentValue;
+use ae_css::tokenizer::Token;
+use ae_css::values::{LengthPercentage, LengthUnit, parse_angle};
+use ae_layout::PhysicalRect;
+use ae_raster::{AffineTransform, Rect};
+use ae_style::{ComputedStyle, PropertyValue};
+
+use crate::display::PaintPropertyTrees;
+use crate::properties::{
+    ClipNodeId, ClipShape, EffectNodeId, FilterEffect, ScrollNodeId, TransformNodeId,
+};
+
+/// Border-radius longhands, in the order CSS Backgrounds 3 §5.1 lists the corners.
+const RADIUS_CORNERS: [&str; 4] = [
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+];
+
+/// Border longhands paired as `(style, width)` for the four sides.
+const BORDER_SIDES: [(&str, &str); 4] = [
+    ("border-top-style", "border-top-width"),
+    ("border-right-style", "border-right-width"),
+    ("border-bottom-style", "border-bottom-width"),
+    ("border-left-style", "border-left-width"),
+];
+
+/// Property-tree ids one fragment inherits from its ancestors.
+///
+/// The ids are plain node indices: a child shares its parent's node exactly when its own style
+/// is identity with respect to that tree, which is what makes identity elision observable from
+/// the emitted [`DisplayItem`](crate::DisplayItem) values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PropertyContext {
+    /// Transform node every item of this fragment lives in.
+    pub(crate) transform: TransformNodeId,
+    /// Effect group every item of this fragment belongs to.
+    pub(crate) effect: EffectNodeId,
+    /// Innermost clip applied to this fragment's content.
+    pub(crate) clip: Option<ClipNodeId>,
+    /// Scroll node holding this fragment's scroll offset.
+    pub(crate) scroll: ScrollNodeId,
+}
+
+impl PropertyContext {
+    /// Root context: identity transform, opaque group, no clip, no scroll offset.
+    pub(crate) const fn root() -> Self {
+        Self {
+            transform: TransformNodeId::ROOT,
+            effect: EffectNodeId::ROOT,
+            clip: None,
+            scroll: ScrollNodeId::ROOT,
+        }
+    }
+}
+
+/// Why paint input could not be represented exactly, and what was built instead.
+///
+/// Every counter is a fragment count, not a pixel count: one fragment with an unsupported value
+/// increments its counter once. The display-list builder never fails, so a nonzero counter is
+/// how a caller distinguishes "nothing to paint" from "paint input this phase cannot honor".
+///
+/// This is separate from [`BuildDiagnostics`](super::BuildDiagnostics), which counts background
+/// paint geometry, so existing background coverage counters stay stable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PropertyDiagnostics {
+    /// Transform property nodes created.
+    pub transform_nodes: usize,
+    /// Effect property nodes created (opacity, filter, or both).
+    pub effect_nodes: usize,
+    /// Clip property nodes created.
+    pub clip_nodes: usize,
+    /// Boxes whose computed `transform` was not a representable 2D transform list.
+    pub unsupported_transforms: usize,
+    /// Boxes whose computed `transform-origin` was not a representable 2D origin.
+    pub unsupported_transform_origins: usize,
+    /// Boxes whose computed `opacity` was neither a number nor a percentage.
+    pub unsupported_opacities: usize,
+    /// Boxes whose computed `filter` was neither `none` nor a single `blur()`.
+    pub unsupported_filters: usize,
+    /// Boxes with a `backdrop-filter` other than `none`.
+    pub unsupported_backdrop_filters: usize,
+    /// Boxes with a `mix-blend-mode` other than `normal`.
+    pub unsupported_blend_modes: usize,
+    /// Overflow clips that could not be resolved to an exact padding box.
+    pub unsupported_overflow_clips: usize,
+    /// Clips whose corner radii are not one uniform circle.
+    pub unsupported_border_radii: usize,
+    /// Box backgrounds skipped because a `border-radius` rounds their corners.
+    pub rounded_backgrounds: usize,
+    /// Box backgrounds skipped because an ancestor (or the box itself) carries unsupported paint.
+    pub suppressed_backgrounds: usize,
+    /// Property-tree insertions rejected by node-capacity validation.
+    pub property_node_failures: usize,
+}
+
+/// Resolved transform input for one box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TransformPlan {
+    /// No transform, or a transform list that composes to the identity matrix.
+    Identity,
+    /// Local document-space matrix, origin already applied.
+    Local(AffineTransform),
+    /// A value this phase cannot represent; paint under it is suppressed.
+    Unsupported,
+}
+
+/// Resolved group-effect input for one box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EffectPlan {
+    /// Opaque and unfiltered: no effect node.
+    Identity,
+    /// A group with the given opacity and filter.
+    Group {
+        /// Group opacity in `[0, 1]`.
+        opacity: f32,
+        /// Filter applied when the group is composited.
+        filter: FilterEffect,
+    },
+    /// A value this phase cannot represent; paint under it is suppressed.
+    Unsupported,
+}
+
+/// Resolved overflow clip for one box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClipPlan {
+    /// No clipping; `overflow` is `visible` on both axes.
+    None,
+    /// Axis-aligned padding box.
+    Rect(Rect),
+    /// Padding box with one uniform corner radius.
+    Rounded {
+        /// Padding box.
+        rect: Rect,
+        /// Uniform corner radius in CSS pixels.
+        radius: f32,
+    },
+    /// A value this phase cannot represent; descendant paint is suppressed.
+    Unsupported,
+}
+
+/// Resolved `border-radius` of the border box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RadiusPlan {
+    /// Every corner has zero radii.
+    Zero,
+    /// All four corners share one non-zero circular radius.
+    Uniform(f32),
+    /// Per-side, elliptical, or otherwise non-uniform radii.
+    Complex,
+}
+
+/// Everything one box contributes to the property trees.
+///
+/// Resolved once per styled box so a value is never parsed twice and never counted twice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FragmentProperties {
+    transform: TransformPlan,
+    effect: EffectPlan,
+    clip: ClipPlan,
+    radius: RadiusPlan,
+    backdrop_unsupported: bool,
+    blend_unsupported: bool,
+}
+
+impl FragmentProperties {
+    /// Whether this box's own items must be dropped.
+    fn suppresses_own(&self) -> bool {
+        matches!(self.transform, TransformPlan::Unsupported)
+            || matches!(self.effect, EffectPlan::Unsupported)
+            || self.backdrop_unsupported
+            || self.blend_unsupported
+    }
+
+    /// Whether every painted descendant must be dropped.
+    fn suppresses_children(&self) -> bool {
+        self.suppresses_own() || matches!(self.clip, ClipPlan::Unsupported)
+    }
+
+    /// Whether a `border-radius` changes the shape of this box's background.
+    ///
+    /// The solid-rect item can only fill a rectangle, so a rounded background is counted by the
+    /// caller instead of being painted square.
+    pub(crate) fn background_is_rounded(&self) -> bool {
+        !matches!(self.radius, RadiusPlan::Zero)
+    }
+}
+
+/// Property contexts after installing one box's nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Installed {
+    /// Context for this box's own display items: own transform and group, inherited clip.
+    pub(crate) own: PropertyContext,
+    /// Context handed to descendants: `own` plus this box's overflow clip.
+    pub(crate) children: PropertyContext,
+    /// Whether this box's own background must be dropped.
+    pub(crate) suppress_own: bool,
+    /// Whether every painted descendant must be dropped.
+    pub(crate) suppress_children: bool,
+}
+
+/// Resolves one box's computed style into paint-property input.
+///
+/// Counters are incremented here, exactly once per unsupported value. The caller decides what to
+/// suppress; [`install`] turns the plan into tree nodes.
+pub(crate) fn resolve(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    diagnostics: &mut PropertyDiagnostics,
+) -> FragmentProperties {
+    let transform = transform_plan(style, fragment_rect, diagnostics);
+    let effect = effect_plan(style, diagnostics);
+
+    let backdrop_unsupported = backdrop_filter_unsupported(style);
+    if backdrop_unsupported {
+        diagnostics.unsupported_backdrop_filters += 1;
+    }
+    let blend_unsupported = blend_mode_unsupported(style);
+    if blend_unsupported {
+        diagnostics.unsupported_blend_modes += 1;
+    }
+
+    let radius = radius_plan(style, fragment_rect);
+    let clip = clip_plan(style, fragment_rect, radius, diagnostics);
+
+    FragmentProperties {
+        transform,
+        effect,
+        clip,
+        radius,
+        backdrop_unsupported,
+        blend_unsupported,
+    }
+}
+
+/// Inserts the property nodes this box introduces and reports the resulting contexts.
+///
+/// Node insertion follows the caller's fragment pre-order, so ids are dense and stable for a
+/// given tree. An insertion rejected by capacity validation suppresses paint instead of
+/// returning an error, because the display-list entry point cannot fail. A box inside an
+/// already-suppressed subtree installs nothing: no item of that subtree can reference a node,
+/// so creating one would only leave dead tree entries.
+pub(crate) fn install(
+    plan: &FragmentProperties,
+    parent: PropertyContext,
+    suppressed: bool,
+    trees: &mut PaintPropertyTrees,
+    diagnostics: &mut PropertyDiagnostics,
+) -> Installed {
+    let mut installed = Installed {
+        own: parent,
+        children: parent,
+        suppress_own: plan.suppresses_own(),
+        suppress_children: plan.suppresses_children(),
+    };
+    if suppressed {
+        installed.suppress_own = true;
+        installed.suppress_children = true;
+        return installed;
+    }
+    if installed.suppress_own {
+        return installed;
+    }
+
+    if let TransformPlan::Local(local) = plan.transform {
+        let Ok(id) = trees.transforms.insert(parent.transform, local) else {
+            diagnostics.property_node_failures += 1;
+            installed.suppress_own = true;
+            installed.suppress_children = true;
+            return installed;
+        };
+        installed.own.transform = id;
+        diagnostics.transform_nodes += 1;
+    }
+
+    if let EffectPlan::Group { opacity, filter } = plan.effect {
+        let Ok(id) = trees.effects.insert(parent.effect, opacity, filter) else {
+            diagnostics.property_node_failures += 1;
+            installed.suppress_own = true;
+            installed.suppress_children = true;
+            installed.own = parent;
+            installed.children = parent;
+            return installed;
+        };
+        installed.own.effect = id;
+        diagnostics.effect_nodes += 1;
+    }
+
+    installed.children = installed.own;
+    let shape = match plan.clip {
+        ClipPlan::None | ClipPlan::Unsupported => return installed,
+        ClipPlan::Rect(rect) => ClipShape::Rect(rect),
+        ClipPlan::Rounded { rect, radius } => ClipShape::RoundedRect { rect, radius },
+    };
+    // The clip lives in the box's own paint space, so it is transformed by the box's own
+    // transform node exactly like the box's descendants. Spec: CSS Transforms 1 §5 (a
+    // transformed element establishes a containing block and transforms its own clip).
+    if let Ok(id) = trees
+        .clips
+        .insert(parent.clip, installed.children.transform, shape)
+    {
+        installed.children.clip = Some(id);
+        diagnostics.clip_nodes += 1;
+    } else {
+        diagnostics.property_node_failures += 1;
+        installed.suppress_children = true;
+    }
+    installed
+}
+
+// ---------------------------------------------------------------------------
+// transform
+// ---------------------------------------------------------------------------
+
+/// Resolves `transform` and `transform-origin`.
+///
+/// Spec: CSS Transforms 1 §5 (`transform`) and §5.1 (`transform-origin`).
+fn transform_plan(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    diagnostics: &mut PropertyDiagnostics,
+) -> TransformPlan {
+    let Some(declared) = style.get("transform") else {
+        return TransformPlan::Identity;
+    };
+    let matrix = match declared {
+        PropertyValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("none") => {
+            return TransformPlan::Identity;
+        }
+        PropertyValue::Tokens(values) => {
+            let Some(matrix) = transform_matrix(values, fragment_rect) else {
+                diagnostics.unsupported_transforms += 1;
+                return TransformPlan::Unsupported;
+            };
+            matrix
+        }
+        _ => {
+            diagnostics.unsupported_transforms += 1;
+            return TransformPlan::Unsupported;
+        }
+    };
+    if is_identity(matrix) {
+        return TransformPlan::Identity;
+    }
+    let Some((origin_x, origin_y)) = transform_origin(style, fragment_rect) else {
+        diagnostics.unsupported_transform_origins += 1;
+        return TransformPlan::Unsupported;
+    };
+    let local = AffineTransform::translation(origin_x, origin_y)
+        .multiply(matrix)
+        .multiply(AffineTransform::translation(-origin_x, -origin_y));
+    TransformPlan::Local(local)
+}
+
+/// Composes a `<transform-list>` left to right into one matrix.
+///
+/// Spec: CSS Transforms 1 §5 — the list is post-multiplied, so the rightmost function is the
+/// first applied to a point.
+fn transform_matrix(
+    values: &[ComponentValue],
+    fragment_rect: PhysicalRect,
+) -> Option<AffineTransform> {
+    let width = finite(fragment_rect.width)?;
+    let height = finite(fragment_rect.height)?;
+    let mut matrix = AffineTransform::IDENTITY;
+    for value in values {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::Function { name, value } => {
+                matrix = matrix.multiply(transform_function(name, value, width, height)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(matrix)
+}
+
+/// Builds the matrix of one `<transform-function>`.
+///
+/// Spec: CSS Transforms 1 §6 (`matrix()`, `translate()`, `scale()`, `rotate()`). CSS Transforms 2
+/// §6 allows space-separated arguments and percentage `translate()`/`scale()` values, which
+/// [`argument_values`] and [`length`] accept.
+#[allow(clippy::many_single_char_names)]
+fn transform_function(
+    name: &str,
+    values: &[ComponentValue],
+    width: f32,
+    height: f32,
+) -> Option<AffineTransform> {
+    let arguments = argument_values(values)?;
+    match name.to_ascii_lowercase().as_str() {
+        "matrix" => {
+            let [a, b, c, d, e, f] = arguments[..] else {
+                return None;
+            };
+            AffineTransform::new(
+                number(a)?,
+                number(b)?,
+                number(c)?,
+                number(d)?,
+                number(e)?,
+                number(f)?,
+            )
+            .ok()
+        }
+        "translate" => match arguments[..] {
+            [x] => Some(AffineTransform::translation(length(x, width)?, 0.0)),
+            [x, y] => Some(AffineTransform::translation(
+                length(x, width)?,
+                length(y, height)?,
+            )),
+            _ => None,
+        },
+        "translatex" => {
+            let [x] = arguments[..] else {
+                return None;
+            };
+            Some(AffineTransform::translation(length(x, width)?, 0.0))
+        }
+        "translatey" => {
+            let [y] = arguments[..] else {
+                return None;
+            };
+            Some(AffineTransform::translation(0.0, length(y, height)?))
+        }
+        "scale" => match arguments[..] {
+            [x] => {
+                let factor = scale_factor(x)?;
+                Some(AffineTransform::scale(factor, factor))
+            }
+            [x, y] => Some(AffineTransform::scale(scale_factor(x)?, scale_factor(y)?)),
+            _ => None,
+        },
+        "scalex" => {
+            let [x] = arguments[..] else {
+                return None;
+            };
+            Some(AffineTransform::scale(scale_factor(x)?, 1.0))
+        }
+        "scaley" => {
+            let [y] = arguments[..] else {
+                return None;
+            };
+            Some(AffineTransform::scale(1.0, scale_factor(y)?))
+        }
+        "rotate" => {
+            let [angle] = arguments[..] else {
+                return None;
+            };
+            let radians = angle_radians(angle)?;
+            let (sin, cos) = radians.sin_cos();
+            AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Flattens a function's argument component values.
+///
+/// Whitespace and commas are separators in both the legacy comma-separated and the current
+/// space-separated syntax; an empty argument list or an empty comma-separated group is invalid.
+fn argument_values(values: &[ComponentValue]) -> Option<Vec<&ComponentValue>> {
+    let mut arguments = Vec::new();
+    let mut group_is_empty = true;
+    for value in values {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Comma) => {
+                if group_is_empty {
+                    return None;
+                }
+                group_is_empty = true;
+            }
+            other => {
+                arguments.push(other);
+                group_is_empty = false;
+            }
+        }
+    }
+    (!arguments.is_empty() && !group_is_empty).then_some(arguments)
+}
+
+/// Border-box dimensions and offset used to resolve `transform-origin`.
+#[derive(Debug, Clone, Copy)]
+struct OriginBox {
+    /// Border-box width.
+    width: f32,
+    /// Border-box height.
+    height: f32,
+    /// Border-box left edge in document space.
+    left: f32,
+    /// Border-box top edge in document space.
+    top: f32,
+}
+
+/// Resolves `transform-origin` to a document-space point.
+///
+/// The initial value is `50% 50%` (CSS Transforms 1 §5.1). Percentages resolve against the border
+/// box, keywords fill their own axis, and a third (z) value must be zero because the property
+/// tree is 2D.
+fn transform_origin(style: &ComputedStyle, fragment_rect: PhysicalRect) -> Option<(f32, f32)> {
+    let origin_box = OriginBox {
+        width: finite(fragment_rect.width)?,
+        height: finite(fragment_rect.height)?,
+        left: finite(fragment_rect.x)?,
+        top: finite(fragment_rect.y)?,
+    };
+    let tokens = origin_tokens(style.get("transform-origin"))?;
+    let mut x: Option<f32> = None;
+    let mut y: Option<f32> = None;
+    for token in &tokens {
+        match token {
+            OriginToken::Keyword(keyword) => {
+                assign_origin_keyword(keyword, &mut x, &mut y, origin_box)?;
+            }
+            OriginToken::Value(value) => {
+                if x.is_none() {
+                    set_once(&mut x, origin_length(value, origin_box.width)?)?;
+                } else if y.is_none() {
+                    set_once(&mut y, origin_length(value, origin_box.height)?)?;
+                } else if !origin_is_zero(value) {
+                    return None;
+                }
+            }
+        }
+    }
+    let origin_x = origin_box.left + x.unwrap_or(origin_box.width * 0.5);
+    let origin_y = origin_box.top + y.unwrap_or(origin_box.height * 0.5);
+    Some((origin_x, origin_y))
+}
+
+/// One component of a computed `transform-origin`.
+#[derive(Debug, Clone, Copy)]
+enum OriginToken<'a> {
+    /// A bare keyword (`left`, `center`, `top`, …).
+    Keyword(&'a str),
+    /// A length, percentage, or function value.
+    Value(OriginValue<'a>),
+}
+
+/// One typed `transform-origin` value.
+#[derive(Debug, Clone, Copy)]
+enum OriginValue<'a> {
+    /// A token inside a computed token stream.
+    Component(&'a ComponentValue),
+    /// A computed percentage, which [`ae_style`] types instead of leaving it as a token.
+    Percentage(f32),
+    /// A computed unitless zero, which is a valid zero length.
+    Zero,
+}
+
+/// Splits a computed `transform-origin` into keyword and value tokens.
+///
+/// Returns `None` when the computed value is neither absent (initial `50% 50%`), a single
+/// keyword, nor a token stream.
+fn origin_tokens(value: Option<&PropertyValue>) -> Option<Vec<OriginToken<'_>>> {
+    match value {
+        None => Some(Vec::new()),
+        Some(PropertyValue::Keyword(keyword)) => Some(vec![OriginToken::Keyword(keyword)]),
+        Some(PropertyValue::Tokens(values)) => Some(
+            values
+                .iter()
+                .filter_map(|value| match value {
+                    ComponentValue::PreservedToken(Token::Whitespace) => None,
+                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                        Some(OriginToken::Keyword(ident))
+                    }
+                    other => Some(OriginToken::Value(OriginValue::Component(other))),
+                })
+                .collect(),
+        ),
+        // A single typed percentage or zero computes to a typed value rather than a token
+        // stream (see `ae_style::computed::compute_value`).
+        Some(PropertyValue::Percentage(percent)) => Some(vec![OriginToken::Value(
+            OriginValue::Percentage(finite(*percent)?),
+        )]),
+        Some(PropertyValue::Number(value)) if *value == 0.0 => {
+            Some(vec![OriginToken::Value(OriginValue::Zero)])
+        }
+        Some(_) => None,
+    }
+}
+
+/// Resolves one `transform-origin` value against `reference`.
+fn origin_length(value: &OriginValue<'_>, reference: f32) -> Option<f32> {
+    match value {
+        OriginValue::Component(component) => length(component, reference),
+        OriginValue::Percentage(percent) => {
+            let resolved = reference * percent / 100.0;
+            resolved.is_finite().then_some(resolved)
+        }
+        OriginValue::Zero => Some(0.0),
+    }
+}
+
+/// Whether one `transform-origin` value is an exactly-zero length.
+#[allow(clippy::float_cmp)]
+fn origin_is_zero(value: &OriginValue<'_>) -> bool {
+    match value {
+        OriginValue::Component(component) => is_zero_length(component),
+        OriginValue::Percentage(percent) => *percent == 0.0,
+        OriginValue::Zero => true,
+    }
+}
+
+/// Applies one `transform-origin` keyword to the free axis.
+fn assign_origin_keyword(
+    keyword: &str,
+    x: &mut Option<f32>,
+    y: &mut Option<f32>,
+    origin_box: OriginBox,
+) -> Option<()> {
+    if keyword.eq_ignore_ascii_case("left") {
+        set_once(x, 0.0)
+    } else if keyword.eq_ignore_ascii_case("right") {
+        set_once(x, origin_box.width)
+    } else if keyword.eq_ignore_ascii_case("top") {
+        set_once(y, 0.0)
+    } else if keyword.eq_ignore_ascii_case("bottom") {
+        set_once(y, origin_box.height)
+    } else if keyword.eq_ignore_ascii_case("center") {
+        // `center` is ambiguous, so it fills the first free axis in x-then-y order. That is the
+        // `<position>` grammar's keyword pairing. Spec: CSS Values 4 §9.1.
+        if x.is_none() {
+            set_once(x, origin_box.width * 0.5)
+        } else if y.is_none() {
+            set_once(y, origin_box.height * 0.5)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Stores `value` in a free axis slot.
+fn set_once(slot: &mut Option<f32>, value: f32) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
+}
+
+// ---------------------------------------------------------------------------
+// opacity and filters
+// ---------------------------------------------------------------------------
+
+/// Resolves `opacity` and `filter` into one group plan.
+///
+/// Spec: CSS Color 3 §3.2 (`opacity`, clamped to `[0, 1]`), Compositing and Blending 1 §5
+/// (element opacity applies to the group), CSS Filter Effects 1 §8 (`blur()`).
+#[allow(clippy::float_cmp)]
+fn effect_plan(style: &ComputedStyle, diagnostics: &mut PropertyDiagnostics) -> EffectPlan {
+    let Some(opacity) = opacity_value(style) else {
+        diagnostics.unsupported_opacities += 1;
+        return EffectPlan::Unsupported;
+    };
+    let Some(filter) = filter_value(style) else {
+        diagnostics.unsupported_filters += 1;
+        return EffectPlan::Unsupported;
+    };
+    if opacity == 1.0 && filter == FilterEffect::None {
+        EffectPlan::Identity
+    } else {
+        EffectPlan::Group { opacity, filter }
+    }
+}
+
+/// Resolves the computed `opacity` multiplier.
+fn opacity_value(style: &ComputedStyle) -> Option<f32> {
+    match style.get("opacity") {
+        None => Some(1.0),
+        Some(PropertyValue::Number(value)) => {
+            let opacity = finite(*value)?;
+            Some(opacity.clamp(0.0, 1.0))
+        }
+        Some(PropertyValue::Percentage(value)) => {
+            let opacity = finite(*value / 100.0)?;
+            Some(opacity.clamp(0.0, 1.0))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Resolves the computed `filter` into the effect tree's single filter slot.
+///
+/// `Some(FilterEffect::None)` means "no filter"; `None` means the value is not representable.
+fn filter_value(style: &ComputedStyle) -> Option<FilterEffect> {
+    match style.get("filter") {
+        None => Some(FilterEffect::None),
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("none") => {
+            Some(FilterEffect::None)
+        }
+        Some(PropertyValue::Tokens(values)) => {
+            let functions: Vec<&ComponentValue> = values
+                .iter()
+                .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+                .collect();
+            let [ComponentValue::Function { name, value }] = functions[..] else {
+                return None;
+            };
+            if !name.eq_ignore_ascii_case("blur") {
+                return None;
+            }
+            let arguments = argument_values(value)?;
+            let [radius] = arguments[..] else {
+                return None;
+            };
+            let radius = absolute_length(radius)?;
+            (radius >= 0.0).then_some(FilterEffect::Blur { radius })
+        }
+        Some(_) => None,
+    }
+}
+
+/// Whether a non-`none` `backdrop-filter` is present.
+///
+/// The effect tree has no backdrop slot, so such a box cannot be painted correctly.
+fn backdrop_filter_unsupported(style: &ComputedStyle) -> bool {
+    match style.get("backdrop-filter") {
+        None => false,
+        Some(PropertyValue::Keyword(keyword)) => !keyword.eq_ignore_ascii_case("none"),
+        Some(_) => true,
+    }
+}
+
+/// Whether a non-`normal` `mix-blend-mode` is present.
+///
+/// The effect tree has no blend slot. `ae-style` does not register the property yet, so a
+/// declaration is currently dropped by the cascade and never reaches paint; this gate keeps the
+/// builder honest for the day the registry accepts it.
+fn blend_mode_unsupported(style: &ComputedStyle) -> bool {
+    match style.get("mix-blend-mode") {
+        None => false,
+        Some(PropertyValue::Keyword(keyword)) => !keyword.eq_ignore_ascii_case("normal"),
+        Some(_) => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// overflow clips and border-radius
+// ---------------------------------------------------------------------------
+
+/// Resolves the overflow clip of one box.
+///
+/// A box clips its content when either `overflow` axis is not `visible` (CSS Overflow 3 §3.1:
+/// the other axis computes to `auto` and still clips). The clip region is the padding box
+/// (CSS 2.2 §11.1.1), which is the border box inset by used border widths. `ae-layout` exposes
+/// no border geometry on a fragment, so the clip is only exact when every border is provably
+/// zero; otherwise it is counted instead of clipping to the wrong (outer) rectangle.
+fn clip_plan(
+    style: &ComputedStyle,
+    fragment_rect: PhysicalRect,
+    radius: RadiusPlan,
+    diagnostics: &mut PropertyDiagnostics,
+) -> ClipPlan {
+    match overflow_clipping(style) {
+        OverflowClipping::Visible => return ClipPlan::None,
+        OverflowClipping::Clips => {}
+        OverflowClipping::Unknown => {
+            diagnostics.unsupported_overflow_clips += 1;
+            return ClipPlan::Unsupported;
+        }
+    }
+    if !borders_are_zero(style) {
+        diagnostics.unsupported_overflow_clips += 1;
+        return ClipPlan::Unsupported;
+    }
+    let Some(rect) = super::paint_rect(fragment_rect) else {
+        diagnostics.unsupported_overflow_clips += 1;
+        return ClipPlan::Unsupported;
+    };
+    match radius {
+        RadiusPlan::Zero => ClipPlan::Rect(rect),
+        RadiusPlan::Uniform(radius) => ClipPlan::Rounded { rect, radius },
+        RadiusPlan::Complex => {
+            diagnostics.unsupported_border_radii += 1;
+            ClipPlan::Unsupported
+        }
+    }
+}
+
+/// Whether a box clips its overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowClipping {
+    /// Both axes are `visible`.
+    Visible,
+    /// At least one axis clips.
+    Clips,
+    /// A computed value is not a keyword this phase understands.
+    Unknown,
+}
+
+/// Classifies `overflow-x`/`overflow-y`.
+fn overflow_clipping(style: &ComputedStyle) -> OverflowClipping {
+    let mut clipping = OverflowClipping::Visible;
+    for axis in ["overflow-x", "overflow-y"] {
+        match style.get(axis) {
+            None => {}
+            Some(PropertyValue::Keyword(keyword)) => {
+                if keyword.eq_ignore_ascii_case("visible") {
+                    continue;
+                }
+                if keyword.eq_ignore_ascii_case("hidden")
+                    || keyword.eq_ignore_ascii_case("scroll")
+                    || keyword.eq_ignore_ascii_case("auto")
+                    || keyword.eq_ignore_ascii_case("clip")
+                {
+                    clipping = OverflowClipping::Clips;
+                } else {
+                    return OverflowClipping::Unknown;
+                }
+            }
+            Some(_) => return OverflowClipping::Unknown,
+        }
+    }
+    clipping
+}
+
+/// Whether every used border width is provably zero.
+///
+/// A border whose style is `none` or `hidden` has a used width of zero regardless of the
+/// declared width (CSS Backgrounds 3 §4.3). Any other style must carry an explicit zero width,
+/// because the initial `medium` used width is 3 CSS pixels and no layout border geometry is
+/// exposed to paint.
+fn borders_are_zero(style: &ComputedStyle) -> bool {
+    BORDER_SIDES.iter().all(|(style_property, width_property)| {
+        let border_style = match style.get(style_property) {
+            None => "none",
+            Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
+            Some(_) => return false,
+        };
+        if border_style.eq_ignore_ascii_case("none") || border_style.eq_ignore_ascii_case("hidden")
+        {
+            return true;
+        }
+        matches!(
+            style.get(width_property),
+            Some(PropertyValue::LengthPercentage(LengthPercentage::Length(amount, _)))
+                if *amount == 0.0
+        )
+    })
+}
+
+/// Resolves the four `border-radius` longhands into one uniform circular radius.
+///
+/// Spec: CSS Backgrounds 3 §5.1 — overlapping corner curves are reduced proportionally, which
+/// keeps a uniform radius uniform.
+#[allow(clippy::float_cmp)]
+fn radius_plan(style: &ComputedStyle, fragment_rect: PhysicalRect) -> RadiusPlan {
+    let (Some(width), Some(height)) = (finite(fragment_rect.width), finite(fragment_rect.height))
+    else {
+        return RadiusPlan::Complex;
+    };
+    let mut uniform: Option<f32> = None;
+    for corner in RADIUS_CORNERS {
+        let Some((horizontal, vertical)) = corner_radius(style, corner, width, height) else {
+            return RadiusPlan::Complex;
+        };
+        if horizontal == 0.0 && vertical == 0.0 {
+            continue;
+        }
+        // One circle needs both radii equal and every corner to agree. Radii are compared
+        // exactly because they come from the same resolution path: a one-ULP difference still
+        // means the corners are not one circle, and the clip model cannot express that.
+        if horizontal != vertical {
+            return RadiusPlan::Complex;
+        }
+        match uniform {
+            None => uniform = Some(horizontal),
+            Some(existing) if existing == horizontal => {}
+            Some(_) => return RadiusPlan::Complex,
+        }
+    }
+    let Some(radius) = uniform else {
+        return RadiusPlan::Zero;
+    };
+    let limit = (width / 2.0).min(height / 2.0);
+    let reduced = if radius > limit { limit } else { radius };
+    if reduced > 0.0 {
+        RadiusPlan::Uniform(reduced)
+    } else {
+        RadiusPlan::Zero
+    }
+}
+
+/// Resolves one corner longhand to `(horizontal, vertical)` CSS-pixel radii.
+///
+/// The longhand accepts one or two `<length-percentage>` values. A percentage resolves against
+/// the border-box width for the horizontal radius and its height for the vertical radius
+/// (CSS Backgrounds 3 §5.1).
+fn corner_radius(
+    style: &ComputedStyle,
+    corner: &str,
+    width: f32,
+    height: f32,
+) -> Option<(f32, f32)> {
+    let Some(declared) = style.get(corner) else {
+        return Some((0.0, 0.0));
+    };
+    let values: Vec<&ComponentValue> = match declared {
+        PropertyValue::Number(value) if *value == 0.0 => return Some((0.0, 0.0)),
+        PropertyValue::Percentage(percent) => {
+            let percent = finite(*percent)?;
+            let horizontal = width * percent / 100.0;
+            let vertical = height * percent / 100.0;
+            return Some((horizontal, vertical));
+        }
+        PropertyValue::LengthPercentage(length_percentage) => {
+            return Some((
+                length_percentage_px(length_percentage, width)?,
+                length_percentage_px(length_percentage, height)?,
+            ));
+        }
+        PropertyValue::Tokens(values) => values
+            .iter()
+            .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+            .collect(),
+        _ => return None,
+    };
+    match values[..] {
+        [single] => Some((length(single, width)?, length(single, height)?)),
+        [horizontal, vertical] => Some((length(horizontal, width)?, length(vertical, height)?)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// value helpers
+// ---------------------------------------------------------------------------
+
+/// Narrows a computed number to `f32`, rejecting overflow to infinity.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn finite(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+/// Resolves a length, percentage, or unitless zero against `reference`.
+fn length(value: &ComponentValue, reference: f32) -> Option<f32> {
+    let parsed = LengthPercentage::parse(std::slice::from_ref(value)).ok()?;
+    length_percentage_px(&parsed, reference)
+}
+
+/// Resolves an absolute `<length>` (no percentages), for properties where they are invalid.
+fn absolute_length(value: &ComponentValue) -> Option<f32> {
+    match LengthPercentage::parse(std::slice::from_ref(value)).ok()? {
+        LengthPercentage::Length(amount, unit) => length_unit_px(unit, amount),
+        LengthPercentage::Percentage(_) | LengthPercentage::Calc(_) => None,
+    }
+}
+
+/// Resolves a parsed `<length-percentage>` against `reference`.
+fn length_percentage_px(value: &LengthPercentage, reference: f32) -> Option<f32> {
+    match value {
+        LengthPercentage::Length(amount, unit) => length_unit_px(*unit, *amount),
+        LengthPercentage::Percentage(percent) => {
+            let resolved = reference * finite(*percent)? / 100.0;
+            resolved.is_finite().then_some(resolved)
+        }
+        // A `calc()` length needs a font/viewport context that paint does not own.
+        LengthPercentage::Calc(_) => None,
+    }
+}
+
+/// Converts an absolute length unit to CSS pixels.
+fn length_unit_px(unit: LengthUnit, amount: f64) -> Option<f32> {
+    finite(unit.to_px_absolute(amount)?)
+}
+
+/// Whether a component value is an exactly-zero `<length>`.
+fn is_zero_length(value: &ComponentValue) -> bool {
+    matches!(
+        LengthPercentage::parse(std::slice::from_ref(value)),
+        Ok(LengthPercentage::Length(amount, _)) if amount == 0.0
+    )
+}
+
+/// Resolves a unitless `<number>`.
+fn number(value: &ComponentValue) -> Option<f32> {
+    match value {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
+        _ => None,
+    }
+}
+
+/// Resolves a `<number>` or `<percentage>` scale factor (`50%` is `0.5`).
+fn scale_factor(value: &ComponentValue) -> Option<f32> {
+    match value {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => finite(*value),
+        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => finite(*value / 100.0),
+        _ => None,
+    }
+}
+
+/// Resolves an `<angle>` to radians.
+fn angle_radians(value: &ComponentValue) -> Option<f32> {
+    finite(parse_angle(std::slice::from_ref(value)).ok()?.to_radians())
+}
+
+/// Whether a matrix is the exact identity.
+#[allow(clippy::float_cmp)]
+fn is_identity(matrix: AffineTransform) -> bool {
+    matrix.a == 1.0
+        && matrix.b == 0.0
+        && matrix.c == 0.0
+        && matrix.d == 1.0
+        && matrix.e == 0.0
+        && matrix.f == 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use ae_css::parse_component_values_str;
+    use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentTree, Node, layout};
+    use ae_raster::{LinearColor, Point, Rect};
+    use ae_style::computed::{ComputedStyle, compute_value};
+    use ae_text::{FontSet, builtin_face};
+
+    use crate::PaintError;
+    use crate::builder::{DisplayListBuilder, StyleMap, fragment_slot};
+    use crate::lower::lower_display_list;
+    use crate::properties::{
+        ClipNodeId, ClipShape, EffectNodeId, FilterEffect, ScrollNodeId, TransformNodeId,
+    };
+
+    use super::PropertyDiagnostics;
+
+    type TestResult = Result<(), String>;
+
+    fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
+        let mut properties = HashMap::new();
+        for (name, value) in pairs {
+            properties.insert(
+                (*name).to_owned(),
+                compute_value(name, &parse_component_values_str(value)),
+            );
+        }
+        ComputedStyle {
+            properties,
+            custom_properties: HashMap::new(),
+            had_invalid_var: false,
+        }
+    }
+
+    fn fonts() -> Result<FontSet, String> {
+        Ok(FontSet::new(vec![
+            builtin_face().map_err(|err| err.to_string())?,
+        ]))
+    }
+
+    fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode<'a> {
+        ElementNode {
+            name: "",
+            style,
+            children,
+        }
+    }
+
+    fn layout_document<'a>(
+        root_style: &'a ComputedStyle,
+        children: Vec<Node<'a>>,
+    ) -> Result<FragmentTree, String> {
+        let root = ElementNode {
+            name: "html",
+            style: root_style,
+            children,
+        };
+        let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        Ok(laid.fragment_tree)
+    }
+
+    fn preorder<'a>(fragment: &'a Fragment, out: &mut Vec<&'a Fragment>) {
+        out.push(fragment);
+        for child in &fragment.children {
+            preorder(child, out);
+        }
+    }
+
+    fn fragments(tree: &FragmentTree) -> Vec<&Fragment> {
+        let mut out = Vec::new();
+        preorder(&tree.root, &mut out);
+        out
+    }
+
+    fn style_map(
+        fragments: &[&Fragment],
+        style_at: impl Fn(usize, &Fragment) -> Option<ComputedStyle>,
+    ) -> Result<StyleMap, String> {
+        let mut map = StyleMap::new();
+        for (index, fragment) in fragments.iter().enumerate() {
+            if let Some(style) = style_at(index, fragment) {
+                let index = u32::try_from(index).map_err(|err| err.to_string())?;
+                map.insert(fragment_slot(index), Arc::new(style));
+            }
+        }
+        Ok(map)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn fragment_rect(fragment: &Fragment) -> Result<Rect, String> {
+        Rect::from_xywh(
+            fragment.rect.x as f32,
+            fragment.rect.y as f32,
+            fragment.rect.width as f32,
+            fragment.rect.height as f32,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    fn paint<T>(result: Result<T, PaintError>) -> Result<T, String> {
+        result.map_err(|err| err.to_string())
+    }
+
+    fn assert_close(actual: f32, expected: f32, label: &str) -> Result<(), String> {
+        if (actual - expected).abs() > 1e-4 {
+            return Err(format!("{label}: expected {expected}, got {actual}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn identity_styles_reference_the_root_property_nodes() -> TestResult {
+        let root_style = styles(&[("padding", "0px")]);
+        let child_style = styles(&[("display", "block"), ("height", "10px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "none"),
+                ("opacity", "1"),
+                ("overflow-x", "visible"),
+                ("overflow-y", "visible"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 2, "root and child block");
+        for item in &list.items {
+            assert_eq!(item.transform, TransformNodeId::ROOT);
+            assert_eq!(item.effect, EffectNodeId::ROOT);
+            assert_eq!(item.scroll, ScrollNodeId::ROOT);
+            assert!(item.clip.is_none());
+        }
+        let trees = builder.properties();
+        assert!(
+            trees.transforms.node(TransformNodeId(1)).is_err(),
+            "identity transform must not create a node"
+        );
+        assert!(
+            trees.effects.node(EffectNodeId(1)).is_err(),
+            "opacity 1 must not create a group node"
+        );
+        assert!(
+            trees.clips.node(ClipNodeId(0)).is_err(),
+            "visible overflow must not create a clip"
+        );
+        assert_eq!(
+            *builder.property_diagnostics(),
+            PropertyDiagnostics::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn computed_identity_transform_is_elided() -> TestResult {
+        let root_style = styles(&[
+            ("height", "20px"),
+            ("transform", "scale(1) translate(0px, 0px)"),
+            ("transform-origin", "0px 0px"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "scale(1) translate(0px, 0px)"),
+                ("transform-origin", "0px 0px"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].transform, TransformNodeId::ROOT);
+        assert_eq!(builder.property_diagnostics().transform_nodes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn opacity_creates_groups_and_elides_opaque_siblings() -> TestResult {
+        let root_style = styles(&[("padding", "0px")]);
+        let half_style = styles(&[("display", "block"), ("height", "10px"), ("opacity", "0.5")]);
+        let opaque_style = styles(&[("display", "block"), ("height", "10px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![
+                Node::Element(element(&half_style, Vec::new())),
+                Node::Element(element(&opaque_style, Vec::new())),
+            ],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| match index {
+            0 | 2 => Some(styles(&[("background-color", "rgb(1, 2, 3)")])),
+            1 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("opacity", "0.5"),
+            ])),
+            _ => None,
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 3);
+        assert_eq!(list.items[0].effect, EffectNodeId::ROOT);
+        assert_eq!(list.items[2].effect, EffectNodeId::ROOT, "opaque sibling");
+        let group = list.items[1].effect;
+        assert_ne!(group, EffectNodeId::ROOT);
+        let trees = builder.properties();
+        assert_eq!(
+            paint(trees.effects.node(group))?.parent,
+            Some(EffectNodeId::ROOT)
+        );
+        assert_eq!(paint(trees.effects.opacity_to_root(group))?, 0.5);
+        assert_eq!(builder.property_diagnostics().effect_nodes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_opacity_groups_compose_multiplicatively() -> TestResult {
+        let root_style = styles(&[("padding", "0px")]);
+        let half_style = styles(&[("display", "block"), ("height", "10px"), ("opacity", "0.5")]);
+        let leaf_style = styles(&[("display", "block"), ("height", "5px"), ("opacity", "0.5")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(
+                &half_style,
+                vec![Node::Element(element(&leaf_style, Vec::new()))],
+            ))],
+        )?;
+        let all = fragments(&tree);
+        assert_eq!(all.len(), 3, "root, child, grandchild");
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[("background-color", "rgb(1, 2, 3)")])),
+            _ => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("opacity", "0.5"),
+            ])),
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 3);
+        let outer = list.items[1].effect;
+        let inner = list.items[2].effect;
+        assert_ne!(outer, EffectNodeId::ROOT);
+        assert_ne!(inner, outer);
+        let trees = builder.properties();
+        assert_eq!(paint(trees.effects.node(inner))?.parent, Some(outer));
+        assert_eq!(paint(trees.effects.opacity_to_root(inner))?, 0.25);
+        assert_eq!(
+            paint(trees.effects.chain_ids_to_root(inner))?.len(),
+            3,
+            "root, outer group, inner group"
+        );
+        assert_eq!(builder.property_diagnostics().effect_nodes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn transform_list_composes_rightmost_first_about_the_origin() -> TestResult {
+        let root_style = styles(&[
+            ("height", "40px"),
+            ("transform", "translate(10px, 0px) rotate(90deg)"),
+            ("transform-origin", "0px 0px"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "translate(10px, 0px) rotate(90deg)"),
+                ("transform-origin", "0px 0px"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 1);
+        let node = list.items[0].transform;
+        assert_ne!(node, TransformNodeId::ROOT);
+        let world = paint(builder.properties().transforms.to_root(node))?;
+        let rotated = world.transform_point(Point { x: 1.0, y: 0.0 });
+        // rotate(90deg) first: (1, 0) -> (0, 1); translate(10px, 0) after: (10, 1).
+        assert_close(rotated.x, 10.0, "x")?;
+        assert_close(rotated.y, 1.0, "y")?;
+        assert_close(world.a, 0.0, "a")?;
+        assert_close(world.d, 0.0, "d")?;
+        Ok(())
+    }
+
+    #[test]
+    fn transform_origin_is_the_default_border_box_center() -> TestResult {
+        let root_style = styles(&[("height", "40px"), ("transform", "scale(2)")]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "scale(2)"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        let world = paint(
+            builder
+                .properties()
+                .transforms
+                .to_root(list.items[0].transform),
+        )?;
+        let rect = fragment_rect(&tree.root)?;
+        let (center_x, center_y) = (
+            rect.x0 + (rect.width() / 2.0),
+            rect.y0 + (rect.height() / 2.0),
+        );
+        let center = world.transform_point(Point {
+            x: center_x,
+            y: center_y,
+        });
+        assert_close(center.x, center_x, "center x")?;
+        assert_close(center.y, center_y, "center y")?;
+        let corner = world.transform_point(Point {
+            x: rect.x0,
+            y: rect.y0,
+        });
+        assert_close(corner.x, center_x - (center_x - rect.x0) * 2.0, "corner x")?;
+        assert_close(corner.y, center_y - (center_y - rect.y0) * 2.0, "corner y")?;
+        Ok(())
+    }
+
+    #[test]
+    fn child_transform_nodes_nest_under_the_parent_node() -> TestResult {
+        let root_style = styles(&[("padding", "0px"), ("transform", "translate(5px, 7px)")]);
+        let child_style = styles(&[
+            ("display", "block"),
+            ("height", "20px"),
+            ("width", "50px"),
+            ("transform", "scale(2)"),
+        ]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "translate(5px, 7px)"),
+            ])),
+            1 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "scale(2)"),
+            ])),
+            _ => None,
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 2);
+        let root_node = list.items[0].transform;
+        let child_node = list.items[1].transform;
+        assert_ne!(root_node, TransformNodeId::ROOT);
+        assert_ne!(child_node, root_node);
+
+        let trees = builder.properties();
+        let root_local = paint(trees.transforms.node(root_node))?;
+        let child_local = paint(trees.transforms.node(child_node))?;
+        assert_eq!(child_local.parent, Some(root_node));
+        assert_eq!(
+            paint(trees.transforms.to_root(child_node))?,
+            root_local.local.multiply(child_local.local)
+        );
+
+        // The child's center is a fixed point of its own scale and is translated by the parent.
+        let rect = fragment_rect(all[1])?;
+        let center = Point {
+            x: rect.x0 + (rect.width() / 2.0),
+            y: rect.y0 + (rect.height() / 2.0),
+        };
+        let moved = paint(trees.transforms.to_root(child_node))?.transform_point(center);
+        assert_close(moved.x, center.x + 5.0, "child center x")?;
+        assert_close(moved.y, center.y + 7.0, "child center y")?;
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_hidden_clips_descendants_to_the_padding_box() -> TestResult {
+        let root_style = styles(&[("padding", "0px"), ("overflow-x", "hidden")]);
+        let child_style = styles(&[
+            ("display", "block"),
+            ("height", "20px"),
+            ("overflow-y", "hidden"),
+        ]);
+        let leaf_style = styles(&[("display", "block"), ("height", "10px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(
+                &child_style,
+                vec![Node::Element(element(&leaf_style, Vec::new()))],
+            ))],
+        )?;
+        let all = fragments(&tree);
+        assert_eq!(all.len(), 3, "root, child, grandchild");
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("overflow-x", "hidden"),
+            ])),
+            1 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("overflow-y", "hidden"),
+            ])),
+            _ => Some(styles(&[("background-color", "rgb(1, 2, 3)")])),
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 3);
+        assert!(
+            list.items[0].clip.is_none(),
+            "a box's own background is not clipped by its own overflow"
+        );
+        let outer = list.items[1].clip.ok_or("child must be clipped")?;
+        let inner = list.items[2].clip.ok_or("grandchild must be clipped")?;
+        assert_ne!(outer, inner);
+
+        let trees = builder.properties();
+        let outer_node = paint(trees.clips.node(outer))?;
+        assert_eq!(outer_node.parent, None);
+        assert_eq!(outer_node.transform, TransformNodeId::ROOT);
+        assert_eq!(outer_node.shape, ClipShape::Rect(fragment_rect(all[1])?));
+        let inner_node = paint(trees.clips.node(inner))?;
+        assert_eq!(inner_node.parent, Some(outer));
+        assert_eq!(
+            paint(trees.clips.chain(inner))?.len(),
+            2,
+            "outer clip then inner clip"
+        );
+        assert_eq!(builder.property_diagnostics().clip_nodes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_clip_with_a_border_is_counted_and_suppresses_descendants() -> TestResult {
+        let root_style = styles(&[
+            ("padding", "0px"),
+            ("overflow-x", "hidden"),
+            ("border-top-style", "solid"),
+            ("border-top-width", "1px"),
+        ]);
+        let child_style = styles(&[("display", "block"), ("height", "10px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("overflow-x", "hidden"),
+                ("border-top-style", "solid"),
+                ("border-top-width", "1px"),
+            ])),
+            _ => Some(styles(&[("background-color", "rgb(1, 2, 3)")])),
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 1, "only the root background survives");
+        assert_eq!(list.items[0].node, fragment_slot(0));
+        assert!(list.items[0].clip.is_none());
+        let diagnostics = builder.property_diagnostics();
+        assert_eq!(diagnostics.unsupported_overflow_clips, 1);
+        assert_eq!(diagnostics.clip_nodes, 0);
+        assert_eq!(diagnostics.suppressed_backgrounds, 1);
+        assert_eq!(builder.diagnostics().background_items, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_border_radius_rounds_the_clip_and_lowering_reports_it() -> TestResult {
+        let radius = [
+            ("border-top-left-radius", "4px"),
+            ("border-top-right-radius", "4px"),
+            ("border-bottom-right-radius", "4px"),
+            ("border-bottom-left-radius", "4px"),
+        ];
+        let mut root_pairs = vec![("padding", "0px"), ("overflow-x", "hidden")];
+        root_pairs.extend_from_slice(&radius);
+        let root_style = styles(&root_pairs);
+        let child_style = styles(&[("display", "block"), ("height", "10px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| {
+            let mut pairs = vec![("background-color", "rgb(1, 2, 3)")];
+            if index == 0 {
+                pairs.push(("overflow-x", "hidden"));
+                pairs.extend_from_slice(&radius);
+            }
+            Some(styles(&pairs))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(builder.property_diagnostics().rounded_backgrounds, 1);
+        assert_eq!(builder.diagnostics().background_items, 1, "child only");
+        let clip = list.items[0].clip.ok_or("child must be clipped")?;
+        let node = paint(builder.properties().clips.node(clip))?;
+        assert_eq!(
+            node.shape,
+            ClipShape::RoundedRect {
+                rect: fragment_rect(&tree.root)?,
+                radius: 4.0,
+            }
+        );
+        let error = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties());
+        assert!(matches!(error, Err(PaintError::Unsupported(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn rounded_background_is_counted_not_painted_square() -> TestResult {
+        let root_style = styles(&[
+            ("height", "20px"),
+            ("border-top-left-radius", "5px"),
+            ("border-top-right-radius", "5px"),
+            ("border-bottom-right-radius", "5px"),
+            ("border-bottom-left-radius", "5px"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("border-top-left-radius", "5px"),
+                ("border-top-right-radius", "5px"),
+                ("border-bottom-right-radius", "5px"),
+                ("border-bottom-left-radius", "5px"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(builder.diagnostics().background_items, 0);
+        assert_eq!(builder.property_diagnostics().rounded_backgrounds, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_transform_units_are_counted_and_suppress_paint() -> TestResult {
+        let root_style = styles(&[("padding", "0px"), ("transform", "translateX(1em)")]);
+        let child_style = styles(&[
+            ("display", "block"),
+            ("height", "10px"),
+            ("transform", "translateY(2px)"),
+        ]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| {
+            Some(if index == 0 {
+                styles(&[
+                    ("background-color", "rgb(1, 2, 3)"),
+                    ("transform", "translateX(1em)"),
+                ])
+            } else {
+                styles(&[
+                    ("background-color", "rgb(1, 2, 3)"),
+                    ("transform", "translateY(2px)"),
+                ])
+            })
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        let diagnostics = builder.property_diagnostics();
+        assert_eq!(diagnostics.unsupported_transforms, 1);
+        assert_eq!(diagnostics.suppressed_backgrounds, 2);
+        assert_eq!(
+            diagnostics.transform_nodes, 0,
+            "a suppressed subtree must not create property nodes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blur_filter_shares_the_opacity_group_node() -> TestResult {
+        let root_style = styles(&[("padding", "0px")]);
+        let child_style = styles(&[
+            ("display", "block"),
+            ("height", "10px"),
+            ("opacity", "0.5"),
+            ("filter", "blur(2px)"),
+        ]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[("background-color", "rgb(1, 2, 3)")])),
+            _ => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("opacity", "0.5"),
+                ("filter", "blur(2px)"),
+            ])),
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 2);
+        let group = list.items[1].effect;
+        let node = paint(builder.properties().effects.node(group))?;
+        assert_eq!(node.opacity, 0.5);
+        assert_eq!(node.filter, FilterEffect::Blur { radius: 2.0 });
+        assert_eq!(builder.property_diagnostics().effect_nodes, 1);
+        let error = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties());
+        assert!(matches!(error, Err(PaintError::Unsupported(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn emitted_items_lower_through_the_builders_own_trees() -> TestResult {
+        let root_style = styles(&[("padding", "0px")]);
+        let child_style = styles(&[
+            ("display", "block"),
+            ("height", "10px"),
+            ("width", "40px"),
+            ("transform", "translate(3px, 4px)"),
+        ]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[("background-color", "rgb(1, 2, 3)")])),
+            _ => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "translate(3px, 4px)"),
+            ])),
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let scene = paint(lower_display_list(
+            200,
+            100,
+            LinearColor::BLACK,
+            &list,
+            builder.properties(),
+        ))?;
+
+        assert_eq!(scene.commands.len(), 2);
+        let child_rect = fragment_rect(all[1])?;
+        let lowered = match &scene.commands[1] {
+            ae_raster::DisplayCommand::SolidRect { rect, .. } => *rect,
+            other => return Err(format!("expected a solid rect command, got {other:?}")),
+        };
+        assert_close(lowered.x0, child_rect.x0 + 3.0, "lowered x0")?;
+        assert_close(lowered.y0, child_rect.y0 + 4.0, "lowered y0")?;
+        Ok(())
+    }
+
+    #[test]
+    fn transform_origin_falls_back_to_the_center_for_a_single_value() -> TestResult {
+        let root_style = styles(&[
+            ("height", "40px"),
+            ("transform", "scale(2)"),
+            ("transform-origin", "10px"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "scale(2)"),
+                ("transform-origin", "10px"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let world = paint(
+            builder
+                .properties()
+                .transforms
+                .to_root(list.items[0].transform),
+        )?;
+        let rect = fragment_rect(&tree.root)?;
+        // x = 10px, y = 50% of the border box.
+        let origin = Point {
+            x: rect.x0 + 10.0,
+            y: rect.y0 + (rect.height() / 2.0),
+        };
+        let fixed = world.transform_point(origin);
+        assert_close(fixed.x, origin.x, "origin x")?;
+        assert_close(fixed.y, origin.y, "origin y")?;
+        let corner = world.transform_point(Point {
+            x: rect.x0,
+            y: rect.y0,
+        });
+        assert_close(corner.x, origin.x + (rect.x0 - origin.x) * 2.0, "corner x")?;
+        assert_close(corner.y, origin.y + (rect.y0 - origin.y) * 2.0, "corner y")?;
+        Ok(())
+    }
+
+    #[test]
+    fn typed_percentage_origin_resolves_against_the_border_box() -> TestResult {
+        let root_style = styles(&[
+            ("width", "20px"),
+            ("height", "20px"),
+            ("transform", "scale(2)"),
+            ("transform-origin", "25%"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "scale(2)"),
+                ("transform-origin", "25%"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let world = paint(
+            builder
+                .properties()
+                .transforms
+                .to_root(list.items[0].transform),
+        )?;
+
+        // x = 25% of 20px, y = the initial 50% of 20px.
+        let origin = Point { x: 5.0, y: 10.0 };
+        let fixed = world.transform_point(origin);
+        assert_close(fixed.x, origin.x, "origin x")?;
+        assert_close(fixed.y, origin.y, "origin y")?;
+        let corner = world.transform_point(Point { x: 0.0, y: 0.0 });
+        assert_close(corner.x, -5.0, "corner x")?;
+        assert_close(corner.y, -10.0, "corner y")?;
+        Ok(())
+    }
+
+    #[test]
+    fn percentage_border_radius_is_a_circle_on_a_square_box() -> TestResult {
+        let radius = [
+            ("border-top-left-radius", "50%"),
+            ("border-top-right-radius", "50%"),
+            ("border-bottom-right-radius", "50%"),
+            ("border-bottom-left-radius", "50%"),
+        ];
+        let mut root_pairs = vec![
+            ("width", "20px"),
+            ("height", "20px"),
+            ("padding", "0px"),
+            ("overflow-x", "hidden"),
+        ];
+        root_pairs.extend_from_slice(&radius);
+        let root_style = styles(&root_pairs);
+        let child_style = styles(&[("display", "block"), ("height", "10px")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| {
+            let mut pairs = vec![("background-color", "rgb(1, 2, 3)")];
+            if index == 0 {
+                pairs.push(("overflow-x", "hidden"));
+                pairs.extend_from_slice(&radius);
+            }
+            Some(styles(&pairs))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        let clip = list.items[0].clip.ok_or("child must be clipped")?;
+        let node = paint(builder.properties().clips.node(clip))?;
+        // A 50% radius on a 20x20 border box reduces to a 10px circle.
+        assert_eq!(
+            node.shape,
+            ClipShape::RoundedRect {
+                rect: fragment_rect(&tree.root)?,
+                radius: 10.0,
+            }
+        );
+        assert_eq!(builder.property_diagnostics().clip_nodes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_transform_origin_is_counted() -> TestResult {
+        let root_style = styles(&[
+            ("height", "40px"),
+            ("transform", "scale(2)"),
+            ("transform-origin", "left top bottom"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("transform", "scale(2)"),
+                ("transform-origin", "left top bottom"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(
+            builder.property_diagnostics().unsupported_transform_origins,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn percentage_opacity_is_grouped_and_clamped_opacity_is_elided() -> TestResult {
+        let root_style = styles(&[("padding", "0px"), ("opacity", "25%")]);
+        let child_style = styles(&[("display", "block"), ("height", "10px"), ("opacity", "1.5")]);
+        let tree = layout_document(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        )?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |index, _| match index {
+            0 => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("opacity", "25%"),
+            ])),
+            _ => Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("opacity", "1.5"),
+            ])),
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 2);
+        let group = list.items[0].effect;
+        assert_eq!(
+            paint(builder.properties().effects.opacity_to_root(group))?,
+            0.25
+        );
+        assert_eq!(
+            list.items[1].effect, group,
+            "an opacity above 1 clamps to 1 and adds no group"
+        );
+        assert_eq!(builder.property_diagnostics().effect_nodes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unrepresented_blend_and_backdrop_effects_are_counted() -> TestResult {
+        let root_style = styles(&[
+            ("height", "20px"),
+            ("mix-blend-mode", "multiply"),
+            ("backdrop-filter", "blur(2px)"),
+        ]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("mix-blend-mode", "multiply"),
+                ("backdrop-filter", "blur(2px)"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        let diagnostics = builder.property_diagnostics();
+        assert_eq!(diagnostics.unsupported_blend_modes, 1);
+        assert_eq!(diagnostics.unsupported_backdrop_filters, 1);
+        assert_eq!(diagnostics.suppressed_backgrounds, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_filter_functions_are_counted() -> TestResult {
+        let root_style = styles(&[("height", "20px"), ("filter", "grayscale(50%)")]);
+        let tree = layout_document(&root_style, Vec::new())?;
+        let all = fragments(&tree);
+        let map = style_map(&all, |_, _| {
+            Some(styles(&[
+                ("background-color", "rgb(1, 2, 3)"),
+                ("filter", "grayscale(50%)"),
+            ]))
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+
+        assert_eq!(list.items.len(), 0);
+        assert_eq!(builder.property_diagnostics().unsupported_filters, 1);
+        assert_eq!(builder.property_diagnostics().suppressed_backgrounds, 1);
+        Ok(())
+    }
+}

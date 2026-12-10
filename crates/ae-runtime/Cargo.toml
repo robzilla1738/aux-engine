@@ -17,5 +17,8 @@ ae-style = { workspace = true }
 ae-url = { workspace = true }
 ae-xml = { workspace = true }
 
+[dev-dependencies]
+ae-render-tree = { workspace = true }
+
 [lints]
 workspace = true

@@ -582,9 +582,8 @@ impl<'a> Lowering<'a> {
                 }
                 self.drop_reference(*dst);
                 self.shape.plus(*dst, *op, *src)
-                    || self.shape.negate_const(*dst, *op, *src)
-                    || self.shape.negate_computed(*dst, *op, *src)
-                    || self.shape.bit_not_computed(*dst, *op, *src)
+                    || self.shape.negate(*dst, *op, *src)
+                    || self.shape.bit_not(*dst, *op, *src)
             }
             Op::Bin {
                 dst,

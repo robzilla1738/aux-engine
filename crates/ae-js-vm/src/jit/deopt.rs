@@ -14,9 +14,14 @@
 //!
 //! # Deopt contract
 //!
-//! 1. A guard reads either a live frame register or a function argument and
-//!    checks that the value is an exact signed 32-bit integer (the leaf's
-//!    argument domain), or that an object's own data property is one.
+//! 1. A guard reads a live frame register, a function argument, or a binding of
+//!    the current frame's own environment chain, and checks that the value is
+//!    an exact signed 32-bit integer (the leaf's argument domain), that it is a
+//!    specific script function, or that an object's own data property is one.
+//!    A name is only read when the binding is a frame-local declarative one: a
+//!    `with` object, an uninitialized binding, a module alias, and every outer
+//!    scope are left to Tier 0, so a guard never runs script and never throws
+//!    where the interpreter would not have.
 //! 2. Guard failure produces a [`Bailout`] carrying the protected `pc` and a
 //!    typed [`BailoutReason`]; the safepoint's [`SnapshotSlot`]s describe the
 //!    register file the interrupted region would have produced.
@@ -40,7 +45,7 @@ use ae_gc::Gc;
 use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
-use crate::cell::{JsCell, Key};
+use crate::cell::{BIND_IMPORT, JsCell, KIND_FUNCTION, Key};
 use crate::exec::exec_run::fail_gc;
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
@@ -56,6 +61,23 @@ pub enum ValueSource {
     Register(u32),
     /// The function argument at this index.
     Argument(u32),
+    /// The constant-pool string naming a binding of the current frame's own
+    /// environment chain. Only a local declarative binding is read; every other
+    /// resolution is a typed bailout, so the read never runs script.
+    Name(u32),
+}
+
+impl ValueSource {
+    /// Rebases a program-local constant-pool index into a linked program.
+    fn rebase(self, constant_base: u32) -> Result<Self, VmError> {
+        match self {
+            Self::Register(_) | Self::Argument(_) => Ok(self),
+            Self::Name(name) => name
+                .checked_add(constant_base)
+                .map(Self::Name)
+                .ok_or_else(|| VmError::Host("tier-1 name index overflows".to_owned())),
+        }
+    }
 }
 
 /// A check the runtime performs before entering a compiled region.
@@ -84,6 +106,17 @@ pub enum Guard {
         key: String,
         /// Leaf argument position fed by this guard.
         arg: u32,
+    },
+    /// `source` must be a plain script function whose linked bytecode function
+    /// index is `function`: an ordinary closure, never a builtin
+    /// (`native_id == 0`), a bound function, a proxy, or another body. The
+    /// guard feeds no leaf argument; it proves that the callee a call region
+    /// lowered is the value the interpreter is about to call.
+    Function {
+        /// The value the guard inspects.
+        source: ValueSource,
+        /// Program-local bytecode function index, rebased with the region.
+        function: u32,
     },
 }
 
@@ -134,9 +167,14 @@ pub struct GuardSite {
 ///
 /// `function`, `start_pc`, and `return_pc` index the bytecode function the
 /// region was planned for. `start_pc` is the first bytecode `pc` the region
-/// replaces; `return_pc` is the `Return` the region ends with, so on success
-/// the interpreter writes [`Self::return_register`] and lets Tier 0 execute
-/// `Return` itself.
+/// replaces; `return_pc` is the `pc` the interpreter continues at when the
+/// region completes, and it writes [`Self::return_register`] first.
+///
+/// A straight-line suffix ends at its `Return`, so `return_pc` is that
+/// `Return` and Tier 0 executes it itself. A frame-elision region instead ends
+/// at a `Call` and sets `return_pc` to the instruction after it: the callee's
+/// frame is never pushed, the leaf computes the call's result, and the
+/// interpreter continues as if the call had returned.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tier1Region {
     /// Function index inside the compiled script that produced the plan.
@@ -194,6 +232,11 @@ pub enum BailoutReason {
         /// Argument index.
         index: u32,
     },
+    /// A named guard source was not an exact int32.
+    NameNotInt32 {
+        /// Identifier text.
+        name: String,
+    },
     /// An own-property guard's base was not an object.
     NotAnObject,
     /// The object had no own property with the guarded name.
@@ -211,6 +254,31 @@ pub enum BailoutReason {
     PropertyNotInt32 {
         /// Property name.
         key: String,
+    },
+    /// A callee identity guard did not see the expected script function.
+    CalleeMismatch {
+        /// The value source that held the wrong callee.
+        source: ValueSource,
+    },
+    /// A named guard source is not a binding of the current frame's own
+    /// environment chain. Tier 0 resolves it (a global object property, an
+    /// outer scope, a module binding) without the guard running any of it.
+    UnresolvedName {
+        /// Identifier text.
+        name: String,
+    },
+    /// A named guard source crossed a `with` object, whose `HasBinding` can run
+    /// script. Nothing ran, so Tier 0 resolves the name exactly once.
+    ObjectEnvironment {
+        /// Identifier text.
+        name: String,
+    },
+    /// A named guard source found a binding this tier cannot read without
+    /// observable effects: one before initialization (a TDZ read throws), or a
+    /// module alias. Tier 0 performs the real read.
+    BindingUnavailable {
+        /// Identifier text.
+        name: String,
     },
     /// A test forced the safepoint (see [`Tier1Options::force_deopt_at`]).
     Forced,
@@ -247,6 +315,13 @@ pub struct Tier1Execution {
     pub bailouts: Vec<Bailout>,
     /// Number of region entries that ran to completion.
     pub completed: u32,
+    /// Peak interpreter frame depth observed while the region was installed.
+    ///
+    /// This is the frame-growth observable: a frame-elision region replaces a
+    /// `Call` with a leaf call, so the depth stays at the caller's while elided
+    /// calls run, and rises by one when Tier 0 pushes the callee frame after a
+    /// bailout or for a call the region did not replace.
+    pub max_frames: u32,
 }
 
 /// Frame state captured at region entry and consumed by a bailout.
@@ -416,6 +491,7 @@ pub(crate) struct RegionState {
     /// Consecutive deopts at this site.
     attempts: u32,
     completed: u32,
+    max_frames: u32,
     bailouts: Vec<Bailout>,
     disabled: bool,
 }
@@ -425,6 +501,7 @@ pub(crate) struct RegionState {
 pub(crate) struct RegionReport {
     pub(crate) bailouts: Vec<Bailout>,
     pub(crate) completed: u32,
+    pub(crate) max_frames: u32,
 }
 
 impl JitState {
@@ -444,6 +521,7 @@ impl JitState {
             options,
             attempts: 0,
             completed: 0,
+            max_frames: 0,
             bailouts: Vec::new(),
             disabled: false,
         });
@@ -458,13 +536,14 @@ impl JitState {
         RegionReport {
             bailouts: region.bailouts,
             completed: region.completed,
+            max_frames: region.max_frames,
         }
     }
 }
 
 /// Outcome of one guarded-region entry attempt.
 enum RegionEntry {
-    /// The leaf ran; the frame now sits on its `Return`.
+    /// The leaf ran; the frame now sits on `return_pc`.
     Completed,
     /// Tier 0 was resumed at `pc` on a rebuilt frame.
     Bailed { pc: u32, reason: BailoutReason },
@@ -474,12 +553,14 @@ impl Realm {
     /// Evaluates `source`, entering `region` wherever its function is active.
     ///
     /// `region.function` indexes the compile of `source`; the driver rebases
-    /// it to the linked program. The plan is only meaningful for a compile of
-    /// the same source text: function indices and `pc`s are stable for one
-    /// compile, and the executor is the caller's promise that the machine code
-    /// matches the plan. A guard failure rebuilds that frame from the safepoint
-    /// snapshot and resumes Tier 0 at the protected `pc`, so the completion is
-    /// exactly what [`Realm::eval`] reports for the same source.
+    /// it, the callee index of every [`Guard::Function`], and the constant-pool
+    /// index of every [`ValueSource::Name`] to the linked program. The plan is
+    /// only meaningful for a compile of the same source text: function indices
+    /// and `pc`s are stable for one compile, and the executor is the caller's
+    /// promise that the machine code matches the plan. A guard failure rebuilds
+    /// that frame from the safepoint snapshot and resumes Tier 0 at the
+    /// protected `pc`, so the completion is exactly what [`Realm::eval`]
+    /// reports for the same source.
     ///
     /// The region is installed in the epoch's [`JitState`] and entered by the
     /// same [`Interp::jit_try_enter`] gate as loop OSR, so a loop may be
@@ -508,14 +589,15 @@ impl Realm {
             )));
         }
         let compiled_main = compiled.main;
+        let constant_base = u32::try_from(self.program.constants.len())
+            .map_err(|_| VmError::Host("constant pool length exceeds u32".to_owned()))?;
         let entry = link(&mut self.program, compiled)?;
         let base = entry
             .checked_sub(compiled_main)
             .ok_or_else(|| VmError::Host("linked function base underflow".to_owned()))?;
-        let function = base
-            .checked_add(region.function)
-            .ok_or_else(|| VmError::Host("linked function index overflows".to_owned()))?;
-        let plan = region.clone();
+        let mut plan = region.clone();
+        plan.rebase(base, constant_base)?;
+        let function = plan.function;
         self.with_interp(move |vm| {
             vm.jit.install_region(function, plan, executor, options);
             let outcome = vm.run(entry);
@@ -524,8 +606,37 @@ impl Realm {
                 outcome,
                 bailouts: report.bailouts,
                 completed: report.completed,
+                max_frames: report.max_frames,
             })
         })
+    }
+}
+
+impl Tier1Region {
+    /// Rebases the program-local indices this plan carries into the linked
+    /// program `eval_tier1` installs it in: the function index, the callee
+    /// index of every [`Guard::Function`], and the constant-pool index of every
+    /// [`ValueSource::Name`]. `pc` and register indices are function-local and
+    /// need no rebasing.
+    fn rebase(&mut self, function_base: u32, constant_base: u32) -> Result<(), VmError> {
+        self.function = self
+            .function
+            .checked_add(function_base)
+            .ok_or_else(|| VmError::Host("tier-1 function index overflows".to_owned()))?;
+        for site in &mut self.guards {
+            let source = match &mut site.guard {
+                Guard::Int32 { source, .. }
+                | Guard::OwnInt32Property { source, .. }
+                | Guard::Function { source, .. } => source,
+            };
+            *source = source.rebase(constant_base)?;
+            if let Guard::Function { function, .. } = &mut site.guard {
+                *function = function
+                    .checked_add(function_base)
+                    .ok_or_else(|| VmError::Host("tier-1 callee index overflows".to_owned()))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -538,6 +649,12 @@ impl<'gc> Interp<'gc> {
     /// leaf completed and the frame sits on its `Return`; `Ok(Some(false))`
     /// means the frame was rebuilt and Tier 0 resumes at the protected `pc`.
     pub(crate) fn jit_try_region(&mut self) -> Result<Option<bool>, Fail<'gc>> {
+        let depth = u32::try_from(self.frames.len()).unwrap_or(u32::MAX);
+        if let Some(region) = self.jit.region.as_mut() {
+            // Sampled before the region runs, on every step of the evaluation,
+            // so the peak depth is the frame growth the caller can observe.
+            region.max_frames = region.max_frames.max(depth);
+        }
         let (function, pc) = match self.frames.last() {
             Some(frame) => (frame.func, u32::try_from(frame.pc).unwrap_or(u32::MAX)),
             None => return Ok(None),
@@ -697,20 +814,29 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Result<(Val<'gc>, i64), BailoutReason>, Fail<'gc>> {
         match guard {
             Guard::Int32 { source, .. } => {
-                let Some(value) = self.source_value(*source) else {
-                    return Ok(Err(BailoutReason::SourceUnavailable));
+                let value = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let not_integer = match *source {
+                    ValueSource::Register(register) => BailoutReason::RegisterNotInt32 { register },
+                    ValueSource::Argument(index) => BailoutReason::ArgumentNotInt32 { index },
+                    ValueSource::Name(name) => BailoutReason::NameNotInt32 {
+                        name: self.const_str(name)?,
+                    },
                 };
                 let Some(number) = self.as_number(value) else {
-                    return Ok(Err(not_int32(*source)));
+                    return Ok(Err(not_integer));
                 };
                 let Some(integer) = exact_i32(number) else {
-                    return Ok(Err(not_int32(*source)));
+                    return Ok(Err(not_integer));
                 };
                 Ok(Ok((value, i64::from(integer))))
             }
             Guard::OwnInt32Property { source, key, .. } => {
-                let Some(object) = self.source_value(*source) else {
-                    return Ok(Err(BailoutReason::SourceUnavailable));
+                let object = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
                 };
                 let Some(cell) = object.cell else {
                     return Ok(Err(BailoutReason::NotAnObject));
@@ -759,17 +885,115 @@ impl<'gc> Interp<'gc> {
                 };
                 Ok(Ok((value, i64::from(integer))))
             }
+            Guard::Function { source, function } => {
+                let value = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let Some(cell) = value.cell else {
+                    return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
+                };
+                let view = self.scope.get(cell).map_err(fail_gc)?;
+                if view.kind != KIND_FUNCTION || view.native_id != 0 || view.func_id != *function {
+                    return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
+                }
+                Ok(Ok((value, 0)))
+            }
         }
     }
 
-    /// The live value a guard inspects, or `None` when the frame does not have
-    /// that slot (a script frame has no arguments, for example).
-    fn source_value(&self, source: ValueSource) -> Option<Val<'gc>> {
-        let frame = self.frames.last()?;
+    /// The live value a guard inspects. `Err` is a typed bailout: the source
+    /// did not hold a value this tier may read without running script.
+    fn guard_value(
+        &mut self,
+        source: ValueSource,
+    ) -> Result<Result<Val<'gc>, BailoutReason>, Fail<'gc>> {
+        let Some(frame) = self.frames.last() else {
+            return Ok(Err(BailoutReason::SourceUnavailable));
+        };
         match source {
-            ValueSource::Register(register) => frame.regs.get(register),
-            ValueSource::Argument(index) => frame.args.get(usize::try_from(index).ok()?).copied(),
+            ValueSource::Register(register) => Ok(match frame.regs.get(register) {
+                Some(value) => Ok(value),
+                None => Err(BailoutReason::SourceUnavailable),
+            }),
+            ValueSource::Argument(index) => {
+                let value = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| frame.args.get(index))
+                    .copied();
+                Ok(match value {
+                    Some(value) => Ok(value),
+                    None => Err(BailoutReason::SourceUnavailable),
+                })
+            }
+            ValueSource::Name(name) => self.guard_binding(name),
         }
+    }
+
+    /// One identifier read for a guard, without running script.
+    ///
+    /// Only a binding of the current frame's own environment chain is read:
+    /// that is exactly the chain Tier 0's identifier lookup enters before any
+    /// enclosing function or the global object, so the read cannot disagree
+    /// with it. A `with` object can answer `HasBinding` from script and an
+    /// uninitialized or aliased binding has effects this tier does not own, so
+    /// both are typed bailouts; a name that is not frame-local is left to
+    /// Tier 0, which resolves it exactly once after the resume.
+    fn guard_binding(&mut self, name: u32) -> Result<Result<Val<'gc>, BailoutReason>, Fail<'gc>> {
+        let text = self.const_str(name)?;
+        let Some(frame) = self.frames.last() else {
+            return Ok(Err(BailoutReason::SourceUnavailable));
+        };
+        let Some(envs) = self.envs.get(frame.env_base..) else {
+            return Ok(Err(BailoutReason::UnresolvedName { name: text }));
+        };
+        for env in envs.iter().rev().copied() {
+            let (with_object, binding) = {
+                let object = self.scope.get(env).map_err(fail_gc)?;
+                (
+                    object.with_obj,
+                    object
+                        .bindings
+                        .iter()
+                        .position(|binding| binding.name == text),
+                )
+            };
+            if with_object {
+                return Ok(Err(BailoutReason::ObjectEnvironment { name: text }));
+            }
+            let Some(index) = binding else {
+                continue;
+            };
+            let (initialized, kind, imm, raw) = {
+                let object = self.scope.get(env).map_err(fail_gc)?;
+                let Some(binding) = object.bindings.get(index) else {
+                    return Ok(Err(BailoutReason::UnresolvedName { name: text }));
+                };
+                (
+                    binding.initialized,
+                    binding.kind,
+                    binding.slot.imm,
+                    binding.slot.edge.raw().raw(),
+                )
+            };
+            if !initialized || kind == BIND_IMPORT {
+                return Ok(Err(BailoutReason::BindingUnavailable { name: text }));
+            }
+            let value = if raw == 0 {
+                Val::bits(imm)
+            } else {
+                let field = self
+                    .scope
+                    .read_field(env, |object| &object.bindings[index].slot.edge)
+                    .map_err(fail_gc)?;
+                match field {
+                    Some(cell) => Val::from_cell(cell),
+                    None => Val::bits(imm),
+                }
+            };
+            return Ok(Ok(value));
+        }
+        Ok(Err(BailoutReason::UnresolvedName { name: text }))
     }
 }
 
@@ -777,13 +1001,6 @@ impl<'gc> Interp<'gc> {
 const fn guard_arg(guard: &Guard) -> Option<u32> {
     match guard {
         Guard::Int32 { arg, .. } | Guard::OwnInt32Property { arg, .. } => Some(*arg),
-    }
-}
-
-/// Typed bailout for an int32 type guard that saw a different type or width.
-const fn not_int32(source: ValueSource) -> BailoutReason {
-    match source {
-        ValueSource::Register(register) => BailoutReason::RegisterNotInt32 { register },
-        ValueSource::Argument(index) => BailoutReason::ArgumentNotInt32 { index },
+        Guard::Function { .. } => None,
     }
 }

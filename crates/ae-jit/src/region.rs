@@ -88,6 +88,19 @@ pub enum UnsupportedReason {
         /// Bytecode `pc`.
         pc: u32,
     },
+    /// A `Call` whose candidate callee is the calling function itself.
+    /// Inlining it would not terminate, so the site stays in Tier 0.
+    RecursiveCall {
+        /// Bytecode `pc` of the `Call`.
+        pc: u32,
+    },
+    /// A `Call` outside the frame-elision subset: a method, construct, or eval
+    /// call, a callee that is not statically a small arrow leaf, or an argument
+    /// sequence or callee body that is not a straight-line int32 computation.
+    CallNotInlined {
+        /// Bytecode `pc` of the `Call`.
+        pc: u32,
+    },
 }
 
 impl fmt::Display for UnsupportedReason {
@@ -119,6 +132,8 @@ impl fmt::Display for UnsupportedReason {
             }
             Self::TooManyArguments => write!(formatter, "region needs too many arguments"),
             Self::Lowering { pc } => write!(formatter, "lowering refused the op at pc {pc}"),
+            Self::RecursiveCall { pc } => write!(formatter, "call at pc {pc} targets the caller"),
+            Self::CallNotInlined { pc } => write!(formatter, "call at pc {pc} is not inlinable"),
         }
     }
 }

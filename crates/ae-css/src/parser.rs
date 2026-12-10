@@ -144,6 +144,28 @@ impl AnPlusB {
         }
         diff / a >= 0
     }
+
+    /// Serializes this `An+B` value into the canonical microsyntax text.
+    ///
+    /// Spec: W3C CSS Syntax Module Level 3 §9.1 (Serializing `<a-n-plus-b>`).
+    #[must_use]
+    pub fn to_css(self) -> String {
+        if self.a == 0 {
+            return self.b.to_string();
+        }
+        let mut out = match self.a {
+            1 => "n".to_owned(),
+            -1 => "-n".to_owned(),
+            a => format!("{a}n"),
+        };
+        if self.b > 0 {
+            out.push('+');
+            out.push_str(&self.b.to_string());
+        } else if self.b < 0 {
+            out.push_str(&self.b.to_string());
+        }
+        out
+    }
 }
 
 /// Cursor over a slice of [`Token`]s implementing CSS Syntax Level 3 §5 algorithms.
@@ -253,6 +275,12 @@ impl<'a> TokenParser<'a> {
                 Token::Eof => return None,
                 Token::OpenCurly => {
                     let block = self.consume_simple_block_contents(BlockKind::Curly);
+                    // §5.5.3: a prelude whose first two non-whitespace values are a `--name`
+                    // ident followed by a colon is a custom property declaration that ended up
+                    // in rule position; the rule is dropped after its block is consumed.
+                    if starts_with_custom_property_declaration(&prelude) {
+                        return None;
+                    }
                     return Some(RawQualifiedRule {
                         prelude: trim_whitespace_values(&prelude),
                         block,
@@ -397,6 +425,24 @@ pub fn parse_component_values(tokens: &[Token]) -> Vec<ComponentValue> {
     out
 }
 
+/// Checks whether a qualified rule prelude starts a custom property declaration (`--name :`).
+///
+/// Spec: W3C CSS Syntax Module Level 3 §5.5.3 — such a prelude is not a valid rule prelude and the
+/// rule is discarded once its block has been consumed.
+fn starts_with_custom_property_declaration(values: &[ComponentValue]) -> bool {
+    let mut significant = values
+        .iter()
+        .filter(|value| !matches!(value, ComponentValue::PreservedToken(Token::Whitespace)));
+    let Some(ComponentValue::PreservedToken(Token::Ident(name))) = significant.next() else {
+        return false;
+    };
+    name.starts_with("--")
+        && matches!(
+            significant.next(),
+            Some(ComponentValue::PreservedToken(Token::Colon))
+        )
+}
+
 /// Parses a list of rules from a block's component values (e.g. inside `@media` or `@layer`).
 ///
 /// Spec: W3C CSS Syntax Module Level 3 §5.4.1.
@@ -456,7 +502,8 @@ pub fn parse_rules_from_values(values: &[ComponentValue]) -> Vec<RawRule> {
                     prelude.push(values[i].clone());
                     i += 1;
                 }
-                if let Some(block) = found_block {
+                let is_custom_property = starts_with_custom_property_declaration(&prelude);
+                if let (Some(block), false) = (found_block, is_custom_property) {
                     rules.push(RawRule::Qualified(RawQualifiedRule {
                         prelude: trim_whitespace_values(&prelude),
                         block,
@@ -470,15 +517,16 @@ pub fn parse_rules_from_values(values: &[ComponentValue]) -> Vec<RawRule> {
 
 /// Parses the contents of a style rule block into declarations and nested rules.
 ///
-/// Implements CSS Syntax Level 3 §5.4.6 + CSS Nesting Level 1 disambiguation:
+/// Implements CSS Syntax Level 3 §5.5.5 block contents + CSS Nesting Level 1 disambiguation:
 /// - `@...` starts a nested at-rule.
-/// - `--custom: ...` always parses as a custom property declaration until `;` or EOF (preserving
-///   any `{}` blocks inside the custom property value).
-/// - Standard declarations parse until `;` or EOF, UNLESS a top-level `{}` block appears before
-///   any `;`, in which case the sequence is parsed as a nested qualified rule (correctly handling
-///   selectors with colons like `a:hover { color: red; }` and `&:focus { ... }`).
+/// - Every other token sequence is first parsed as a declaration (to `;` or the end of the block),
+///   including custom properties whose values may contain `{}` blocks.
+/// - If the declaration is invalid, the position is restored and the sequence is parsed as a
+///   nested qualified rule, correctly handling selectors with colons like `a:hover { ... }`.
+/// - A `--name:` prelude that fails declaration parsing consumes the remnants of a bad declaration
+///   instead of restarting as a rule (§5.5.3).
 ///
-/// Spec: W3C CSS Syntax Module Level 3 §5.4.6 & CSS Nesting Module Level 1 §3.
+/// Spec: W3C CSS Syntax Module Level 3 §5.5.3, §5.5.5, and §5.5.6.
 #[must_use]
 pub fn parse_style_block_contents(values: &[ComponentValue]) -> Vec<StyleBlockItem> {
     let mut items = Vec::new();
@@ -521,53 +569,43 @@ pub fn parse_style_block_contents(values: &[ComponentValue]) -> Vec<StyleBlockIt
                 })));
             }
             _ => {
-                // Check if this starts a custom property declaration (`--name: ...`).
-                if is_custom_property_start(values, i) {
-                    let end = find_next_semicolon(values, i);
-                    if let Some(decl) = parse_declaration_slice(&values[i..end]) {
-                        items.push(StyleBlockItem::Declaration(decl));
-                    }
+                // §5.5.5: try `consume a declaration` first. A failed attempt restores the
+                // position and re-parses the same tokens as a qualified rule, except that a
+                // `--name:` prelude consumes the remnants of a bad declaration instead.
+                let end = find_next_semicolon(values, i);
+                if let Some(decl) = parse_declaration_slice(&values[i..end]) {
+                    items.push(StyleBlockItem::Declaration(decl));
+                    i = (end + 1).min(values.len());
+                    continue;
+                }
+                if starts_with_custom_property_declaration(&values[i..]) {
                     i = (end + 1).min(values.len());
                     continue;
                 }
 
-                // Scan ahead to find whether a `;` or a `{}` block comes first.
+                // Consume a qualified rule: everything up to the first top-level `{}` block is the
+                // prelude. `;` is the nested stop token, so a rule without a block is dropped.
                 let mut scan = i;
-                let mut hit_curly = false;
-                while scan < values.len() {
-                    match &values[scan] {
-                        ComponentValue::PreservedToken(Token::Semicolon) => break,
-                        ComponentValue::SimpleBlock {
-                            kind: BlockKind::Curly,
-                            ..
-                        } => {
-                            hit_curly = true;
-                            break;
-                        }
-                        _ => scan += 1,
-                    }
-                }
-
-                if hit_curly {
-                    // Nested qualified rule: prelude is `values[i..scan]`, block is `values[scan]`.
-                    let prelude = trim_whitespace_values(&values[i..scan]);
+                let mut block = None;
+                while scan < end {
                     if let ComponentValue::SimpleBlock {
                         kind: BlockKind::Curly,
-                        value: block,
+                        value,
                     } = &values[scan]
                     {
-                        items.push(StyleBlockItem::Rule(RawRule::Qualified(RawQualifiedRule {
-                            prelude,
-                            block: block.clone(),
-                        })));
+                        block = Some(value.clone());
+                        break;
                     }
+                    scan += 1;
+                }
+                if let Some(block) = block {
+                    items.push(StyleBlockItem::Rule(RawRule::Qualified(RawQualifiedRule {
+                        prelude: trim_whitespace_values(&values[i..scan]),
+                        block,
+                    })));
                     i = scan + 1;
                 } else {
-                    // Declaration (or invalid syntax skipped cleanly up to `;`).
-                    if let Some(decl) = parse_declaration_slice(&values[i..scan]) {
-                        items.push(StyleBlockItem::Declaration(decl));
-                    }
-                    i = (scan + 1).min(values.len());
+                    i = (end + 1).min(values.len());
                 }
             }
         }
@@ -607,26 +645,6 @@ pub fn parse_declaration_list_from_values(values: &[ComponentValue]) -> Vec<RawD
         i = (end + 1).min(values.len());
     }
     decls
-}
-
-fn is_custom_property_start(values: &[ComponentValue], start: usize) -> bool {
-    let Some(ComponentValue::PreservedToken(Token::Ident(name))) = values.get(start) else {
-        return false;
-    };
-    if !name.starts_with("--") {
-        return false;
-    }
-    let mut j = start + 1;
-    while matches!(
-        values.get(j),
-        Some(ComponentValue::PreservedToken(Token::Whitespace))
-    ) {
-        j += 1;
-    }
-    matches!(
-        values.get(j),
-        Some(ComponentValue::PreservedToken(Token::Colon))
-    )
 }
 
 fn find_next_semicolon(values: &[ComponentValue], start: usize) -> usize {
@@ -675,23 +693,19 @@ pub fn parse_declaration_slice(slice: &[ComponentValue]) -> Option<RawDeclaratio
     let is_custom = name.starts_with("--");
     let important = strip_trailing_important(&mut value);
 
-    // Non-custom declarations trim leading/trailing whitespace; custom properties preserve
-    // internal tokens cleanly (trimming only outer whitespace when non-empty).
-    if is_custom {
-        // Spec CSS Custom Properties §2: strip trailing whitespace before `!important` already
-        // happened; strip leading whitespace right after `:`.
-        let first_non_ws = value
-            .iter()
-            .position(|cv| !matches!(cv, ComponentValue::PreservedToken(Token::Whitespace)));
-        if let Some(pos) = first_non_ws {
-            value.drain(0..pos);
-        }
-    } else {
-        value = trim_whitespace_values(&value);
+    // §5.5.6 step 7: trailing whitespace is removed from every declaration value, custom
+    // properties included. The leading whitespace after `:` is discarded by step 4.
+    value = trim_whitespace_values(&value);
+
+    // §7.2 `<declaration-value>`: bad strings/urls and unmatched closing tokens are never part of
+    // a valid declaration value, including custom properties (which have no other grammar).
+    if contains_bad_token(&value) {
+        return None;
     }
 
-    // Standard declarations must not contain bad-string or bad-url tokens at top level.
-    if !is_custom && contains_bad_token(&value) {
+    // §5.5.6 step 8: for a non-custom property a top-level `{}` block is only allowed as the
+    // entire value; mixing it with any other non-whitespace value makes the declaration invalid.
+    if !is_custom && has_top_level_block(&value) && has_value_outside_top_level_block(&value) {
         return None;
     }
 
@@ -704,11 +718,43 @@ pub fn parse_declaration_slice(slice: &[ComponentValue]) -> Option<RawDeclaratio
 
 fn contains_bad_token(values: &[ComponentValue]) -> bool {
     values.iter().any(|cv| match cv {
-        ComponentValue::PreservedToken(Token::BadString | Token::BadUrl) => true,
+        ComponentValue::PreservedToken(
+            Token::BadString
+            | Token::BadUrl
+            | Token::CloseSquare
+            | Token::CloseParen
+            | Token::CloseCurly,
+        ) => true,
         ComponentValue::SimpleBlock { value, .. } | ComponentValue::Function { value, .. } => {
             contains_bad_token(value)
         }
         ComponentValue::PreservedToken(_) => false,
+    })
+}
+
+/// Returns whether any component value is a top-level `{}` block.
+fn has_top_level_block(values: &[ComponentValue]) -> bool {
+    values.iter().any(|value| {
+        matches!(
+            value,
+            ComponentValue::SimpleBlock {
+                kind: BlockKind::Curly,
+                ..
+            }
+        )
+    })
+}
+
+/// Returns whether any non-whitespace component value sits outside a top-level `{}` block.
+fn has_value_outside_top_level_block(values: &[ComponentValue]) -> bool {
+    values.iter().any(|value| {
+        !matches!(
+            value,
+            ComponentValue::SimpleBlock {
+                kind: BlockKind::Curly,
+                ..
+            } | ComponentValue::PreservedToken(Token::Whitespace)
+        )
     })
 }
 
@@ -1063,5 +1109,89 @@ mod tests {
         assert!(first_three.matches(2));
         assert!(first_three.matches(3));
         assert!(!first_three.matches(4));
+    }
+
+    #[test]
+    fn serializes_an_plus_b_canonically() {
+        // §9.1: omit a zero A, drop the `1` coefficient, omit a zero B, keep the sign of B.
+        assert_eq!(AnPlusB::new(0, 0).to_css(), "0");
+        assert_eq!(AnPlusB::new(0, -7).to_css(), "-7");
+        assert_eq!(AnPlusB::new(1, 0).to_css(), "n");
+        assert_eq!(AnPlusB::new(-1, 0).to_css(), "-n");
+        assert_eq!(AnPlusB::new(1, 3).to_css(), "n+3");
+        assert_eq!(AnPlusB::new(-1, -3).to_css(), "-n-3");
+        assert_eq!(AnPlusB::new(2, 1).to_css(), "2n+1");
+        assert_eq!(AnPlusB::new(-2, -1).to_css(), "-2n-1");
+        for (input, expected) in [
+            ("odd", "2n+1"),
+            ("even", "2n"),
+            ("1n", "n"),
+            ("0n + 0", "0"),
+            ("5n- 5", "5n-5"),
+        ] {
+            assert_eq!(
+                parse_an_plus_b_str(input).map(AnPlusB::to_css).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_values_trim_whitespace_and_reject_a_mixed_top_level_block() {
+        // §5.5.6 step 7 applies to custom properties too.
+        let declarations = parse_declaration_list("--foo: bar  ;");
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(
+            serialize_component_values(&declarations[0].value),
+            "bar".to_owned()
+        );
+
+        // §5.5.6 step 8: a `{}` block may be the entire value, but nothing may accompany it.
+        let declarations =
+            parse_declaration_list("color: {var(--x)}; color: red { }; color: { } var(--x);");
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].name, "color");
+        assert_eq!(
+            serialize_component_values(&declarations[0].value),
+            "{var(--x)}".to_owned()
+        );
+
+        // §7.2 `<declaration-value>`: an unmatched `]` invalidates even a custom property.
+        let declarations = parse_declaration_list("--x: { ] }; --y: 1;");
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(declarations[0].name, "--y");
+    }
+
+    #[test]
+    fn custom_property_shaped_rule_preludes_are_dropped() {
+        // §5.5.3: `--x:hover {}` is not a rule; its block is consumed and the rule is discarded.
+        let rules = parse_stylesheet_rules(".a { } --x:hover { } .b { }");
+        assert_eq!(rules.len(), 2);
+        let selectors: Vec<String> = rules
+            .iter()
+            .filter_map(|rule| match rule {
+                RawRule::Qualified(rule) => Some(serialize_component_values(&rule.prelude)),
+                RawRule::At(_) => None,
+            })
+            .collect();
+        assert_eq!(selectors, [".a", ".b"]);
+
+        // Inside a block, the same prelude is a valid custom property declaration and consumes the
+        // rest of the block (§5.5.5), while an invalid one consumes only the remnants.
+        let rules = parse_stylesheet_rules("div { .a { } --x:hover { } }");
+        let items = match rules.first() {
+            Some(RawRule::Qualified(rule)) => parse_style_block_contents(&rule.block),
+            _ => Vec::new(),
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[1],
+            StyleBlockItem::Declaration(RawDeclaration {
+                name: "--x".to_owned(),
+                value: parse_component_values_str("hover { }"),
+                important: false,
+            })
+        );
     }
 }

@@ -306,6 +306,19 @@ impl UnicodeRange {
     pub const fn contains(self, code_point: u32) -> bool {
         self.start <= code_point && code_point <= self.end
     }
+
+    /// Serializes this interval as a `<urange>` value.
+    ///
+    /// Spec: CSS Fonts Level 4 §4.5 (`unicode-range` accepts a single code point, `U+416`, or an
+    /// inclusive interval, `U+400-4FF`; hexadecimal digits serialize in uppercase).
+    #[must_use]
+    pub fn to_css(self) -> String {
+        if self.start == self.end {
+            format!("U+{:X}", self.start)
+        } else {
+            format!("U+{:X}-{:X}", self.start, self.end)
+        }
+    }
 }
 
 /// A descriptor declaration that failed to parse.
@@ -838,6 +851,17 @@ fn stretch_percentage(keyword: &str) -> Option<f64> {
     }
 }
 
+/// Parses the `unicode-range` descriptor value from component values.
+///
+/// Returns `None` when the value is not a valid comma-separated list of `<urange>` values. The
+/// returned intervals are in source order and are not merged.
+///
+/// Spec: CSS Fonts Level 4 §4.5 and CSS Syntax Level 3 §8 (`<urange>` production).
+#[must_use]
+pub fn parse_unicode_range_values(values: &[ComponentValue]) -> Option<Vec<UnicodeRange>> {
+    parse_unicode_range_descriptor(values).ok()
+}
+
 /// Parses the `unicode-range` descriptor.
 ///
 /// Spec: CSS Fonts Level 4 §4.5 (`<unicode-range-token>#`).
@@ -871,27 +895,82 @@ fn parse_unicode_range_entry(values: &[ComponentValue]) -> Option<UnicodeRange> 
     if !ident_is(first, "u") {
         return None;
     }
+    // The grammar is `u '+' ...`, or `u <number-token>`/`u <dimension-token>` where the merged
+    // leading `+` is the number's sign character. A bare `u 0` (no plus) is not a `<urange>`.
+    let mut saw_plus = false;
+    if let Some(ComponentValue::PreservedToken(Token::Delim('+'))) = rest.first() {
+        saw_plus = true;
+    }
+    if !saw_plus {
+        let merged_plus = matches!(
+            rest.first(),
+            Some(ComponentValue::PreservedToken(
+                Token::Number { has_sign: true, .. } | Token::Dimension { has_sign: true, .. }
+            ))
+        );
+        if !merged_plus {
+            return None;
+        }
+    }
     let mut body = String::new();
     let mut remaining = rest;
-    let mut allow_unmerged_plus = true;
+    let mut allow_unmerged_plus = saw_plus;
+    let mut saw_separator = false;
+    let mut is_first = true;
     while let Some(component) = remaining.first() {
         match component {
             ComponentValue::PreservedToken(Token::Delim('+')) if allow_unmerged_plus => {}
             ComponentValue::PreservedToken(Token::Ident(text)) => body.push_str(text),
             ComponentValue::PreservedToken(Token::Delim(separator @ ('?' | '-'))) => {
+                if *separator == '-' {
+                    // At most one `-` separates the two endpoints.
+                    if saw_separator {
+                        return None;
+                    }
+                    saw_separator = true;
+                }
                 body.push(*separator);
             }
             _ => {
                 if has_merged_minus(component) {
+                    // A `-` merged into the number is the range separator.
+                    if saw_separator {
+                        return None;
+                    }
+                    saw_separator = true;
                     body.push('-');
+                } else if !is_first && has_merged_plus(component) {
+                    // A second `+` sign can only come from a later numeric token; the grammar
+                    // admits exactly one leading `+` after the `u`.
+                    return None;
                 }
                 body.push_str(&numeric_text(component)?);
             }
         }
         allow_unmerged_plus = false;
+        is_first = false;
         remaining = &remaining[1..];
     }
     parse_unicode_range(&format!("U+{body}"))
+}
+
+/// Returns whether a numeric token absorbed a leading `+`.
+fn has_merged_plus(value: &ComponentValue) -> bool {
+    match value {
+        ComponentValue::PreservedToken(
+            Token::Number {
+                value: number,
+                has_sign,
+                ..
+            }
+            | Token::Dimension {
+                value: number,
+                has_sign,
+                ..
+            },
+        ) => *has_sign && !number.is_sign_negative(),
+        _ => false,
+    }
 }
 
 /// Returns whether a numeric token absorbed a `-` that separates the two range endpoints.
@@ -1078,7 +1157,7 @@ fn angle_of(value: &ComponentValue) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse_declaration_list;
+    use crate::parser::{parse_component_values_str, parse_declaration_list};
     use crate::stylesheet::Stylesheet;
 
     fn parse(declarations: &str) -> FontFaceDescriptors {
@@ -1469,6 +1548,45 @@ mod tests {
         let parsed = parse("unicode-range: U+0-7F, U+110000");
         assert_eq!(parsed.unicode_ranges, vec![]);
         assert!(has_diagnostic(&parsed, "unicode-range"));
+    }
+
+    #[test]
+    fn unicode_range_values_require_the_plus_sign_and_serialize_canonically() {
+        let values = parse_component_values_str("u/**/+/**/a/**/?");
+        assert_eq!(
+            parse_unicode_range_values(&values),
+            Some(vec![UnicodeRange {
+                start: 0xA0,
+                end: 0xAF
+            }])
+        );
+        assert_eq!(
+            parse_unicode_range_values(&values).map(|ranges| ranges
+                .iter()
+                .map(|range| range.to_css())
+                .collect::<Vec<_>>()),
+            Some(vec!["U+A0-AF".to_owned()])
+        );
+
+        // `u 0` has no `+`, so it is not a `<urange>`.
+        for invalid in ["u/**/0", "u0", "u+0+1", "u+0-0-1"] {
+            let values = parse_component_values_str(invalid);
+            assert_eq!(
+                parse_unicode_range_values(&values),
+                None,
+                "expected invalid {invalid}"
+            );
+        }
+
+        assert_eq!(UnicodeRange { start: 0, end: 0 }.to_css(), "U+0".to_owned());
+        assert_eq!(
+            UnicodeRange {
+                start: 0x10_FFFF,
+                end: 0x10_FFFF
+            }
+            .to_css(),
+            "U+10FFFF".to_owned()
+        );
     }
 
     #[test]

@@ -1146,10 +1146,12 @@ mod tests {
         CounterSymbol::Ident(value.to_owned())
     }
 
+    // U+2680..U+2685 (die faces) are outside the CSS Syntax Level 3 §4.2 non-ASCII ident ranges,
+    // so a `<custom-ident>` spelling them must escape the code point.
     const COMPLETE: &str = r#"
         @counter-style dice {
           system: additive;
-          additive-symbols: 6 ⚅, 5 ⚄, 4 ⚃, 3 ⚂, 2 ⚁, 1 ⚀;
+          additive-symbols: 6 \2685, 5 \2684, 4 \2683, 3 \2682, 2 \2681, 1 \2680;
           negative: "(" ")";
           prefix: "(";
           suffix: ") ";

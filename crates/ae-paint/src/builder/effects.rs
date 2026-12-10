@@ -240,14 +240,6 @@ impl FragmentProperties {
     fn suppresses_children(&self) -> bool {
         self.suppresses_own() || matches!(self.clip, ClipPlan::Unsupported)
     }
-
-    /// Whether a `border-radius` changes the shape of this box's background.
-    ///
-    /// The solid-rect item can only fill a rectangle, so a rounded background is counted by the
-    /// caller instead of being painted square.
-    pub(crate) fn background_is_rounded(&self) -> bool {
-        !matches!(self.radius, RadiusPlan::Zero)
-    }
 }
 
 /// Property contexts after installing one box's nodes.

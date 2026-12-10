@@ -2596,6 +2596,15 @@ assert.sameValue(eval('1 + 2'), 3);
         let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &emitted);
         assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
         assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        // A prefix that ends at an `ArgMark` computes an argument value and
+        // lets the interpreter perform the harness call.
+        let prefix = case_with_id(
+            "language/tier2-prefix.js",
+            "/*---\ndescription: prefix region\n---*/\nfunction g(x) { return x > 0 ? 1 : 2; }\nfunction f() { return g(1 + 2); }\nf();\n",
+        )?;
+        let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &prefix);
+        assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
         // The entry body only calls; the planner scans linked functions and
         // enters the helper's guarded region when the call runs it.
         let helper = case_with_id(

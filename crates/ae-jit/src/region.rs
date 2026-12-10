@@ -259,7 +259,15 @@ pub(crate) fn plan(
     while start < func.ops.len() {
         match suffix(function, func, constants, start) {
             Ok(plan) => return Ok(plan),
-            Err(reason) => {
+            Err(suffix_reason) => {
+                // A prefix that ends at an `ArgMark` computes an argument
+                // value and lets the interpreter perform the call. It is the
+                // partial-region form: one register written, resume at the
+                // mark.
+                if let Ok(plan) = prefix(function, func, constants, start) {
+                    return Ok(plan);
+                }
+                let reason = suffix_reason;
                 // An unsupported opcode cannot belong to *any* region, so the
                 // next candidate starts after it. Every other refusal may be a
                 // droppable instruction, so try the next pc.
@@ -913,6 +921,165 @@ fn suffix_linear(
         stores,
     };
     Ok(RegionPlan { region, leaf })
+}
+
+/// Plans a straight-line prefix ending at an `ArgMark`.
+///
+/// The leaf computes the last register the prefix writes and the interpreter
+/// resumes at the mark, so the call's argument load and call itself stay in
+/// Tier 0. Only numeric arithmetic whose live-ins can be guarded at the region
+/// entry is planned: properties, stores, control flow, and calls are refused.
+fn prefix(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+    start: usize,
+) -> Result<RegionPlan, UnsupportedReason> {
+    let tail = func.ops.get(start..).ok_or(UnsupportedReason::NoRegion)?;
+    let Some(mark_offset) = tail.iter().position(|op| matches!(op, Op::ArgMark)) else {
+        return Err(UnsupportedReason::NoRegion);
+    };
+    // A Return or a Call before the mark means this candidate does not have a
+    // simple call prelude; the next start is tried.
+    if tail[..mark_offset].iter().any(|op| {
+        matches!(
+            op,
+            Op::Return { .. } | Op::Call { .. } | Op::CallName { .. }
+        )
+    }) {
+        return Err(UnsupportedReason::NoRegion);
+    }
+    let end = start + mark_offset;
+    let ops = func
+        .ops
+        .get(start..end)
+        .ok_or(UnsupportedReason::NoRegion)?;
+    if !ops
+        .iter()
+        .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. }))
+    {
+        return Err(UnsupportedReason::NoRegion);
+    }
+    let bound = func.ops.len();
+    let mut guards = Vec::new();
+    let mut cells = vec![None; bound];
+    let mut defined = vec![false; bound];
+    let mut next_arg = 0_u32;
+    for (offset, op) in ops.iter().enumerate() {
+        let pc = pc_of(start + offset);
+        for register in prefix_reads(op) {
+            let slot = usize::try_from(register).unwrap_or(usize::MAX);
+            if !in_bounds(register, bound) {
+                return Err(UnsupportedReason::RegisterOutOfRange { pc, register });
+            }
+            if defined[slot] {
+                continue;
+            }
+            let arg = u8::try_from(next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
+            next_arg = next_arg
+                .checked_add(1)
+                .ok_or(UnsupportedReason::TooManyArguments)?;
+            cells[slot] = Some(Sym::Arg(arg));
+            guards.push(GuardSite {
+                pc: pc_of(start),
+                guard: Guard::Int32 {
+                    source: ValueSource::Register(register),
+                    arg: u32::from(arg),
+                },
+                slots: Vec::new(),
+            });
+        }
+        // `LoadArg` is a guard source, not a register read.
+        if let Op::LoadArg { dst, index } = op {
+            let arg = u8::try_from(next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
+            next_arg = next_arg
+                .checked_add(1)
+                .ok_or(UnsupportedReason::TooManyArguments)?;
+            guards.push(GuardSite {
+                pc,
+                guard: Guard::Int32 {
+                    source: ValueSource::Argument(*index),
+                    arg: u32::from(arg),
+                },
+                slots: Vec::new(),
+            });
+            cells[usize::try_from(*dst).unwrap_or(usize::MAX)] = Some(Sym::Arg(arg));
+            defined[usize::try_from(*dst).unwrap_or(usize::MAX)] = true;
+            continue;
+        }
+        if let Some(dst) = prefix_write(op) {
+            defined[usize::try_from(dst).unwrap_or(usize::MAX)] = true;
+        }
+    }
+    let mut shape = Shape::region(bound, cells, Vec::new(), Vec::new());
+    let mut last = None;
+    for (offset, op) in ops.iter().enumerate() {
+        let pc = pc_of(start + offset);
+        if matches!(op, Op::LoadConst { .. } | Op::LoadArg { .. }) {
+            // `LoadArg` was seeded above; a numeric load is recorded normally.
+            if matches!(op, Op::LoadArg { .. }) {
+                continue;
+            }
+        }
+        if !shape.record_region(start + offset, op, constants) {
+            return Err(lowering_refusal(pc, op));
+        }
+        if let Some(dst) = prefix_write(op) {
+            last = Some(dst);
+        }
+    }
+    let Some(register) = last else {
+        return Err(UnsupportedReason::NoRegion);
+    };
+    let Some(symbol) = shape.read(register) else {
+        return Err(UnsupportedReason::Lowering {
+            pc: pc_of(end.saturating_sub(1)),
+        });
+    };
+    if shape.is_boolean(symbol) {
+        return Err(UnsupportedReason::BooleanResult {
+            pc: pc_of(end.saturating_sub(1)),
+        });
+    }
+    let Some(leaf) = shape.build(symbol) else {
+        return Err(UnsupportedReason::Lowering {
+            pc: pc_of(end.saturating_sub(1)),
+        });
+    };
+    let result = shape.result_kind(symbol);
+    Ok(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: pc_of(start),
+            return_pc: pc_of(end),
+            return_register: register,
+            result,
+            args: u32::from(leaf.func.arg_count()),
+            guards,
+            stores: Vec::new(),
+        },
+        leaf,
+    })
+}
+
+fn prefix_reads(op: &Op) -> Vec<u32> {
+    match op {
+        Op::Un { src, .. } => vec![*src],
+        Op::Bin { left, right, .. } => vec![*left, *right],
+        Op::Move { src, .. } => vec![*src],
+        Op::LoadConst { .. } | Op::LoadArg { .. } | Op::Nop | Op::ArgMark => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
+fn prefix_write(op: &Op) -> Option<u32> {
+    match op {
+        Op::Un { dst, .. }
+        | Op::Bin { dst, .. }
+        | Op::Move { dst, .. }
+        | Op::LoadConst { dst, .. } => Some(*dst),
+        _ => None,
+    }
 }
 
 fn index_of(target: u32, pc: usize) -> Result<usize, UnsupportedReason> {

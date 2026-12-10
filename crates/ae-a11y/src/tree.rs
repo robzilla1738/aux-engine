@@ -146,7 +146,11 @@ enum Kind {
 ///
 /// Elements hidden by the `hidden` attribute or `aria-hidden="true"` are
 /// excluded with their whole subtree (`AccName` §4.3.2 step 2.1 note:
-/// `aria-hidden="false"` does not unhide descendants). `section`, `form`,
+/// `aria-hidden="false"` does not unhide descendants), and so are the
+/// never-rendered metadata subtrees `head`, `script`, `style`, `template`, and
+/// `title`, whose character data is not page text. `html` maps to
+/// [`Role::Document`] (HTML-AAM `el-html`), which gives the flattened text of
+/// generic content an exposed ancestor. `section`, `form`,
 /// and `aside` elements scoped to sectioning content only keep their
 /// landmark role when they have an accessible name (HTML-AAM rows
 /// `el-section`, `el-form`, `el-aside`).
@@ -1384,6 +1388,53 @@ mod tests {
         assert_eq!(ids(&tree), vec![3, 4]);
         assert_eq!(tree[0].role, Role::List);
         assert_eq!(tree[0].children[0].role, Role::ListItem);
+    }
+
+    // --- The document object (HTML-AAM el-html) ---
+
+    #[test]
+    fn document_object_carries_generic_text_without_duplicating_child_text() {
+        let tree = tree_of(vec![
+            element(1, None, "html", &[]),
+            element(2, Some(1), "body", &[]),
+            element(3, Some(2), "p", &[]),
+            text(4, 3, "Loose text"),
+            element(5, Some(2), "h2", &[]),
+            text(6, 5, "Heading"),
+        ]);
+        assert_eq!(ids(&tree), vec![1, 5]);
+        assert_eq!(tree[0].role, Role::Document);
+        // The document role takes no name from the content it carries.
+        assert_eq!(tree[0].name, "");
+        assert_eq!(tree[0].text, "Loose text");
+        // The heading owns its text, so the document does not repeat it.
+        assert_eq!(tree[0].children[0].role, Role::Heading { level: 2 });
+        assert_eq!(tree[0].children[0].name, "Heading");
+        assert_eq!(tree[0].children[0].text, "Heading");
+    }
+
+    #[test]
+    fn unrendered_metadata_contributes_no_text_or_name() {
+        let tree = tree_of(vec![
+            element(1, None, "html", &[]),
+            element(2, Some(1), "head", &[]),
+            element(3, Some(2), "title", &[]),
+            text(4, 3, "Doc title"),
+            element(5, Some(2), "style", &[]),
+            text(6, 5, "h1 { color: red }"),
+            element(7, Some(1), "body", &[]),
+            element(8, Some(7), "h1", &[]),
+            text(9, 8, "Save"),
+            element(10, Some(8), "script", &[]),
+            text(11, 10, "steal()"),
+            element(12, Some(7), "template", &[]),
+            text(13, 12, "not rendered"),
+            text(14, 7, " Body"),
+        ]);
+        assert_eq!(ids(&tree), vec![1, 8]);
+        assert_eq!(tree[0].text, "Body");
+        assert_eq!(tree[0].children[0].name, "Save");
+        assert_eq!(tree[0].children[0].text, "Save");
     }
 
     // --- Children presentational (WAI-ARIA 1.2 §5.2.9 / §7.1) ---

@@ -14,12 +14,18 @@
 //! `table`/`caption`, `img`/`alt` terminal rule, input `value`, `title`,
 //! `placeholder`), `aria-describedby`/`aria-description` descriptions, and
 //! HTML-AAM roles for form controls, tables, lists, landmarks, and document
-//! structure. Each exposed node carries the WAI-ARIA 1.2 §6 states that
+//! structure. The `html` element is the `document` object (HTML-AAM `el-html`),
+//! so text that no other element exposes still reaches an accessible ancestor.
+//! Each exposed node carries the WAI-ARIA 1.2 §6 states that
 //! [`panel_json`] serializes for the devtools panel.
 //!
 //! Absent: CSS-generated content (`::before`/`::after`/`::marker`) and
-//! display-dependent whitespace because the snapshot carries no styles;
-//! shadow DOM slots; the localized default strings of valueless
+//! style-dependent exclusion, including `display`/`visibility` and the
+//! stylesheet-driven layouts of `datalist` and closed `details`, because the
+//! snapshot carries no styles. The never-rendered metadata subtrees (`head`,
+//! `script`, `style`, `template`, `title`) are still excluded without styles,
+//! so their source and metadata text never joins a name or the page text.
+//! Also absent: shadow DOM slots; the localized default strings of valueless
 //! `input type="submit"`/`reset`/`image`; the full HTML table header-cell
 //! inference (a `th` without `scope` is a column header); `grid`/`treegrid`
 //! and the presentational-conflict resolution. The owned macOS

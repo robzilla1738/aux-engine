@@ -6,5 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dev-dependencies]
+ae-base = { workspace = true }
+ae-css = { workspace = true }
+ae-dom = { workspace = true }
+ae-layout = { workspace = true }
+ae-paint = { workspace = true }
+ae-render-tree = { workspace = true }
+ae-runtime = { workspace = true }
+ae-text = { workspace = true }
+
 [lints]
 workspace = true

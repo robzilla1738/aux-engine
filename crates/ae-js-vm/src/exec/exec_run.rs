@@ -7,7 +7,7 @@ use ae_js_bytecode::{Constant, Op, Program};
 
 use super::{
     ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, Val, VariableEnv,
-    VmError, compiled_private_key, host, host_gc,
+    VmError, compiled_private_key, host, host_gc, jit,
 };
 
 pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
@@ -587,6 +587,7 @@ impl<'gc> Interp<'gc> {
             module_import_waiters: Vec::new(),
             fuel: u64::MAX,
             prefix_stop: None,
+            jit: jit::JitState::default(),
             module_this: false,
             module_graph: Vec::new(),
             module_envs: Vec::new(),
@@ -821,6 +822,9 @@ impl<'gc> Interp<'gc> {
                 return Err(host("instruction fuel exhausted"));
             }
             self.fuel -= 1;
+            if self.jit_try_enter()? {
+                continue;
+            }
             match self.step() {
                 Ok(()) => {}
                 Err(Fail::Throw(value)) => {

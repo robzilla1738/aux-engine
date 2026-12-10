@@ -94,6 +94,8 @@ pub use exec::{
     VmError,
 };
 
+pub use exec::jit;
+
 /// Resolves `spec` against the directory of `base` the same way module evaluation does.
 ///
 /// # Errors

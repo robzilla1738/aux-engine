@@ -85,6 +85,14 @@ pub struct RealmSnapshot {
     bytes: Vec<u8>,
 }
 
+/// Loop on-stack replacement (SPEC.md §14).
+///
+/// Declared as a descendant of `exec` so the OSR driver reads the frame and
+/// environment state through the interpreter's own privacy boundary instead
+/// of widening it.
+#[path = "jit/mod.rs"]
+pub mod jit;
+
 /// Reads the source of a resolved module id for `import()`.
 pub(crate) type ModuleSourceLoader = Box<dyn Fn(&str) -> Result<String, String> + Send>;
 
@@ -121,6 +129,9 @@ pub struct Realm {
     /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
     /// timing state.
     performance: perf_api::PerformanceClock,
+    /// Loop-OSR compiler, counters, and report (SPEC.md §14). Moved into the
+    /// interpreter for one epoch and back out, so the report outlives `eval`.
+    jit: jit::JitState,
 }
 
 impl fmt::Debug for Realm {
@@ -137,6 +148,47 @@ impl Realm {
     /// finite budget to bound runaway programs cooperatively.
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.instruction_fuel = fuel;
+    }
+
+    /// Installs the loop-OSR body compiler used by later evaluations.
+    ///
+    /// Spec: SPEC.md §14 (loop OSR, tier-up and deopt). Without a compiler the
+    /// interpreter never counts a backedge, so the default realm has no OSR
+    /// cost. A compiler is consulted exactly once per discovered loop; the
+    /// decision — compiled, or refused with a typed reason — is kept in
+    /// [`Realm::osr_report`].
+    pub fn set_loop_compiler(&mut self, compiler: Box<dyn jit::LoopCompiler>) {
+        self.jit.set_compiler(compiler);
+    }
+
+    /// Removes the loop-OSR compiler and every compiled loop.
+    pub fn clear_loop_compiler(&mut self) {
+        self.jit.clear_compiler();
+    }
+
+    /// Replaces the loop-OSR thresholds.
+    pub fn set_osr_config(&mut self, config: jit::OsrConfig) {
+        self.jit.set_config(config);
+    }
+
+    /// Current loop-OSR thresholds.
+    #[must_use]
+    pub fn osr_config(&self) -> jit::OsrConfig {
+        self.jit.config()
+    }
+
+    /// Everything the loop-OSR machinery observed so far.
+    ///
+    /// The report is not part of a [`RealmSnapshot`]: it describes one host's
+    /// tiering history, not script state.
+    #[must_use]
+    pub fn osr_report(&self) -> &jit::OsrReport {
+        self.jit.report()
+    }
+
+    /// Takes the loop-OSR report, leaving an empty one behind.
+    pub fn take_osr_report(&mut self) -> jit::OsrReport {
+        self.jit.take_report()
     }
 
     /// Production cage. The arm64 dispatch image is retained and snapshotted; it is not executed.
@@ -200,6 +252,7 @@ impl Realm {
             script_referrer: String::new(),
             instruction_fuel: u64::MAX,
             performance: perf_api::PerformanceClock::process(),
+            jit: jit::JitState::default(),
         })
     }
 
@@ -708,6 +761,7 @@ impl Realm {
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
         let performance = self.performance.clone();
+        let mut jit = Some(std::mem::take(&mut self.jit));
         let packed = self.heap.mutate(|scope| {
             let mut vm = Interp::boot(
                 scope,
@@ -728,6 +782,7 @@ impl Realm {
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
             vm.performance = performance;
+            vm.jit = jit.take().unwrap_or_default();
             let result = run(&mut vm);
             let program = std::mem::replace(
                 &mut vm.program,
@@ -750,6 +805,7 @@ impl Realm {
                 vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
+                vm.jit,
             ))
         });
         match packed {
@@ -766,6 +822,7 @@ impl Realm {
                 dom,
                 loader,
                 byte_loader,
+                jit,
             )) => {
                 self.program = program;
                 self.symbols = symbols;
@@ -778,6 +835,7 @@ impl Realm {
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
+                self.jit = jit;
                 result
             }
             Err(error) => {
@@ -786,6 +844,7 @@ impl Realm {
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
+                self.jit = jit.unwrap_or_default();
                 Err(error)
             }
         }
@@ -1780,6 +1839,8 @@ pub(crate) struct Interp<'gc> {
     /// Module instantiation runs the declaration prefix, then evaluation
     /// resumes at the same pc.
     pub(crate) prefix_stop: Option<u32>,
+    /// Loop-OSR counters, compiled loops, and report for this epoch.
+    pub(crate) jit: jit::JitState,
     /// Module code's `this` binding is `undefined` (ECMA-262 §10.4.1).
     pub(crate) module_this: bool,
     /// Prepared module graph for the active evaluation. Empty outside it.

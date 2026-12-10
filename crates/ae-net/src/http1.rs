@@ -465,8 +465,10 @@ where
         let value_bytes = raw
             .get(colon.saturating_add(1)..)
             .ok_or(Http1Error::InvalidHeaderLine)?;
-        let value_bytes = trim_ows(value_bytes);
         let name = HeaderName::new(name_text)?;
+        // `HeaderValue` normalizes leading and trailing HTTP whitespace
+        // (Fetch §2.2.2), which is also the RFC 9110 §5.5 field-value padding
+        // the wire grammar allows.
         let value = HeaderValue::from_bytes(value_bytes)?;
         headers.append(name, value);
         if headers.len() > max_fields {
@@ -474,24 +476,6 @@ where
         }
     }
     Ok(headers)
-}
-
-fn trim_ows(mut bytes: &[u8]) -> &[u8] {
-    while bytes
-        .first()
-        .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
-    {
-        bytes = bytes.get(1..).unwrap_or_default();
-    }
-    while bytes
-        .last()
-        .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
-    {
-        bytes = bytes
-            .get(..bytes.len().saturating_sub(1))
-            .unwrap_or_default();
-    }
-    bytes
 }
 
 /// Incremental chunked transfer-coding decoder.

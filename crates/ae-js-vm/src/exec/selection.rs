@@ -5,18 +5,19 @@
 //! The host owns the document selection (anchor, focus, and its single range);
 //! this module owns the object capability, receiver branding, argument
 //! conversion, and `DOMException` names. A document and its `window` share one
-//! `[SameObject]` `Selection`, and `getRangeAt(0)` returns one cached `Range`
+//! `[SameObject]` `Selection`, and `getRangeAt(0)` returns one live `Range`
 //! object, so repeated calls are strictly identical as §Selection requires.
-//! The cached `Range` snapshots the host boundaries it was read from.
+//! The live range is created through the `DomHost` range registry, which makes
+//! it the same kind of object `Document.createRange()` produces: every
+//! `Range` member works on it and tree mutation moves it (WHATWG DOM §5.6).
 //!
-//! Not installed: `extend`, `setBaseAndExtent`, `containsNode`, `modify`,
-//! `getComposedRanges`, and the `Range` constructor. `document.createRange()` is
-//! a later lane, so the only `Range` this realm produces is the selection's own.
+//! Not installed: `extend`, `setBaseAndExtent`, `containsNode`, `modify`, and
+//! `getComposedRanges`.
 
 use ae_gc::Gc;
 
 use super::exec_run::fail_gc;
-use super::{Fail, Interp, PKey, Val, host};
+use super::{Fail, Interp, PKey, Val};
 use crate::SelectionPoint;
 use crate::cell::{JsCell, KIND_DOM_SELECTION};
 use crate::native::DOM_CACHE_ROOT;
@@ -25,10 +26,11 @@ const NODE_TYPE_DOCUMENT: u16 = 9;
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 /// `primitive_id` of the `Selection` singleton.
 const BRAND_SELECTION: u32 = 0;
-/// `primitive_id` of the cached `Range` object.
-const BRAND_RANGE: u32 = 1;
 const CACHE_SELECTION: &str = "selection";
-const CACHE_RANGE: &str = "range";
+/// Cache key of the selection's live `Range` wrapper; the value is a
+/// [`KIND_DOM_RANGE`](crate::cell::KIND_DOM_RANGE) cell, so it carries the
+/// host handle just like a `Document.createRange()` wrapper.
+const CACHE_SELECTION_RANGE: &str = "selection.range";
 
 impl<'gc> Interp<'gc> {
     /// The `prototype` of a global interface object installed by `install_dom`.
@@ -73,31 +75,17 @@ impl<'gc> Interp<'gc> {
         self.dom_cached_selection_object(CACHE_SELECTION, "Selection", BRAND_SELECTION)
     }
 
-    /// The cached `Range` object returned by `getRangeAt(0)`.
-    fn dom_range_object(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_cached_selection_object(CACHE_RANGE, "Range", BRAND_RANGE)
-    }
-
     /// Brand-checks a `Selection` receiver (Web IDL §3.7.1).
     fn dom_selection_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
-        self.dom_selection_brand(this, BRAND_SELECTION)
+        self.dom_selection_brand(this)
     }
 
-    /// Brand-checks the cached `Range` receiver.
-    fn dom_range_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
-        self.dom_selection_brand(this, BRAND_RANGE)
-    }
-
-    fn dom_selection_brand(
-        &mut self,
-        this: Val<'gc>,
-        brand: u32,
-    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    fn dom_selection_brand(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_SELECTION
-            || self.scope.get(cell).map_err(fail_gc)?.primitive_id != brand
+            || self.scope.get(cell).map_err(fail_gc)?.primitive_id != BRAND_SELECTION
         {
             return Err(self.type_error("Illegal invocation"));
         }
@@ -249,11 +237,10 @@ impl<'gc> Interp<'gc> {
         let Some((start, end)) = self.dom_host_call(|host| host.selection_range())? else {
             return Err(self.dom_exception("IndexSizeError", "the selection is empty"));
         };
-        let range = self.dom_range_object()?;
-        let Some(cell) = range.cell else {
-            return Err(host("the Range wrapper is not an object"));
-        };
-        self.dom_set_range_points(cell, start, end)?;
+        let range = self.dom_selection_range_object()?;
+        let handle = self.dom_range_handle(range)?;
+        self.dom_host_call(|host| host.range_set_start(handle, start.node, start.offset))?;
+        self.dom_host_call(|host| host.range_set_end(handle, end.node, end.offset))?;
         Ok(range)
     }
 
@@ -425,28 +412,51 @@ impl<'gc> Interp<'gc> {
         self.new_string(&text)
     }
 
-    /// The four boundary fields of the cached `Range` snapshot.
+    /// The selection's live `Range` wrapper, created on first use.
+    ///
+    /// Spec: Selection API §Selection interface: `getRangeAt(0)` returns the
+    /// range associated with the selection, and repeated calls return the same
+    /// object. The range is a real host live range (WHATWG DOM §5.6), so tree
+    /// mutation and every `Range` member behave exactly as they do for
+    /// `document.createRange()`.
+    fn dom_selection_range_object(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let cached = self.get_str(Val::from_cell(cache), CACHE_SELECTION_RANGE)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        let handle = self.dom_host_call(|host| host.create_range(document))?;
+        let value = self.dom_wrap_range(handle)?;
+        self.def_val(
+            cache,
+            &PKey::Str(CACHE_SELECTION_RANGE.to_owned()),
+            value,
+            true,
+            false,
+            false,
+        )?;
+        Ok(value)
+    }
+
+    /// The host handle of a `Range` receiver, with the Web IDL brand check.
+    fn dom_range_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        self.dom_range_id(this)
+    }
+
+    /// The boundary points of a `Range` receiver, read back from the host.
     fn dom_range_points(
         &mut self,
         this: Val<'gc>,
     ) -> Result<(SelectionPoint, SelectionPoint), Fail<'gc>> {
-        let cell = self.dom_range_cell(this)?;
-        let keys = self.scope.get(cell).map_err(fail_gc)?.keys.clone();
-        if keys.len() < 4 {
-            return Err(host("the Range lost its boundary points"));
-        }
-        let start_node = keys[0]
-            .parse::<u64>()
-            .map_err(|_| host("the Range start node is corrupt"))?;
-        let start_offset = keys[1]
-            .parse::<u32>()
-            .map_err(|_| host("the Range start offset is corrupt"))?;
-        let end_node = keys[2]
-            .parse::<u64>()
-            .map_err(|_| host("the Range end node is corrupt"))?;
-        let end_offset = keys[3]
-            .parse::<u32>()
-            .map_err(|_| host("the Range end offset is corrupt"))?;
+        let handle = self.dom_range_handle(this)?;
+        let start_node = self.dom_host_call(|host| host.range_start_container(handle))?;
+        let start_offset = self.dom_host_call(|host| host.range_start_offset(handle))?;
+        let end_node = self.dom_host_call(|host| host.range_end_container(handle))?;
+        let end_offset = self.dom_host_call(|host| host.range_end_offset(handle))?;
         Ok((
             SelectionPoint {
                 node: start_node,
@@ -457,24 +467,6 @@ impl<'gc> Interp<'gc> {
                 offset: end_offset,
             },
         ))
-    }
-
-    /// Stores a boundary pair on the cached `Range` object.
-    fn dom_set_range_points(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-        start: SelectionPoint,
-        end: SelectionPoint,
-    ) -> Result<(), Fail<'gc>> {
-        self.scope
-            .mutate_cell(cell, |object, _| {
-                object.keys.clear();
-                object.keys.push(start.node.to_string());
-                object.keys.push(start.offset.to_string());
-                object.keys.push(end.node.to_string());
-                object.keys.push(end.offset.to_string());
-            })
-            .map_err(fail_gc)
     }
 
     /// Web IDL `unsigned long` conversion (WHATWG Web IDL §3.2.7).

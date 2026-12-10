@@ -8,7 +8,7 @@
 //! selection's stored points track insertion and removal.
 //! Offsets are UTF-16 code units. An offset that would split a supplementary
 //! scalar is [`crate::DomError::IndexSize`]. Character data replacement, text
-//! splitting, and `deleteContents` update live ranges. `normalize()`,
+//! splitting, `normalize()`, and `deleteContents` update live ranges.
 //! `moveBefore()`, `execCommand`, `designMode`, and `EditContext` are absent.
 
 mod clipboard;
@@ -17,6 +17,7 @@ mod drag;
 mod find;
 mod host;
 mod live;
+mod normalize;
 mod range;
 mod static_range;
 mod utf16;

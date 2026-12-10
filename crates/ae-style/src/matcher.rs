@@ -306,69 +306,57 @@ fn matches_attribute<E: Element>(
     }
 }
 
-/// Counts preceding (or following) sibling elements of `element`, optionally filtered by
-/// same-type or an `of S` selector list.
+/// Counts preceding (or following) sibling elements of `element` that match the `of S`
+/// filter, counting the subject itself.
+///
+/// Spec: Selectors 4 §13.3.1 — `An+B` indexes the sibling list after `of S` filters it.
 fn sibling_index<E: Element>(
     element: &E,
     forward_from_start: bool,
-    of_type: bool,
     of: Option<&SelectorList>,
     ctx: &MatchingContext<'_, E>,
 ) -> usize {
     let mut count = 0_usize;
-    if forward_from_start {
-        let mut sibling = element.prev_sibling_element();
-        while let Some(current) = sibling {
-            if sibling_counts(element, &current, of_type, of, ctx) {
-                count += 1;
-            }
-            sibling = current.prev_sibling_element();
-        }
-        count + 1
+    let mut sibling = if forward_from_start {
+        element.prev_sibling_element()
     } else {
-        let mut sibling = element.next_sibling_element();
-        while let Some(current) = sibling {
-            if sibling_counts(element, &current, of_type, of, ctx) {
-                count += 1;
-            }
-            sibling = current.next_sibling_element();
+        element.next_sibling_element()
+    };
+    while let Some(current) = sibling {
+        let counts = of.is_none_or(|list| matches_selector_list(list, &current, ctx));
+        if counts {
+            count += 1;
         }
-        count + 1
+        sibling = if forward_from_start {
+            current.prev_sibling_element()
+        } else {
+            current.next_sibling_element()
+        };
     }
+    count + 1
 }
 
-fn sibling_counts<E: Element>(
-    element: &E,
-    candidate: &E,
-    of_type: bool,
-    of: Option<&SelectorList>,
-    ctx: &MatchingContext<'_, E>,
-) -> bool {
-    if of_type && candidate.tag_name() != element.tag_name() {
-        return false;
-    }
-    if let Some(list) = of
-        && !matches_selector_list(list, candidate, ctx)
-    {
-        return false;
-    }
-    true
-}
-
+/// Counts preceding and following siblings of the same type.
+///
+/// Spec: Selectors 4 §13.4 — a type is a namespace plus a local name, so an HTML `a` and an
+/// SVG `a` are different types even though their local names match.
 fn count_of_type_siblings<E: Element>(element: &E) -> (usize, usize) {
     let mut before = 0_usize;
     let mut after = 0_usize;
     let tag = element.tag_name();
+    let namespace = element.namespace();
+    let same_type =
+        |candidate: &E| candidate.tag_name() == tag && candidate.namespace() == namespace;
     let mut sib = element.prev_sibling_element();
     while let Some(current) = sib {
-        if current.tag_name() == tag {
+        if same_type(&current) {
             before += 1;
         }
         sib = current.prev_sibling_element();
     }
     let mut sib = element.next_sibling_element();
     while let Some(current) = sib {
-        if current.tag_name() == tag {
+        if same_type(&current) {
             after += 1;
         }
         sib = current.next_sibling_element();
@@ -390,7 +378,7 @@ fn matches_nth<E: Element>(
         return false;
     }
     // An+B indexing applies within the filtered sibling list, counting the subject itself.
-    let index = sibling_index(element, !from_end, false, nth.of.as_ref(), ctx);
+    let index = sibling_index(element, !from_end, nth.of.as_ref(), ctx);
     nth.an_plus_b.matches(index)
 }
 
@@ -564,75 +552,47 @@ fn lang_matches(range: &str, lang: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
-/// Evaluates one `:has()` relative selector against descendants/siblings of the anchor.
+/// Evaluates one `:has()` relative selector against the anchor element.
 ///
 /// Spec: W3C Selectors Level 4 §4.5 — a relative selector is *absolutized* by prepending
-/// `:scope` with the leading combinator (implicitly descendant), then evaluated with the
-/// anchor as the scope element. Absolutization is what makes `div:has(.a .b)` false when the
-/// anchor itself is the only `.a`: the `.a` compound must match a *descendant* of the anchor,
-/// never the anchor, because the implicit leading combinator connects it to `:scope`.
+/// the anchor element with the leading combinator (implicitly descendant), then evaluated
+/// against the anchor's subtree (or its following siblings' subtrees). The anchor is a
+/// matching parameter, not `:scope`: `:scope` inside a `:has()` argument still denotes the
+/// query's scoping root, which is what makes `div:has(:scope)` false for a descendant
+/// query and `:scope .c:has(.d)` agree with `.c:has(.d)` in the same scope.
 fn matches_relative<E: Element>(
     relative: &RelativeSelector,
     anchor: &E,
     ctx: &MatchingContext<'_, E>,
 ) -> bool {
-    // Build the absolutized selector: `:scope <combinator> <relative-selector>`.
-    let absolutized = absolutize_relative(relative);
-    let Some(absolutized) = absolutized else {
-        return false;
-    };
-    // Do NOT pass `ctx.bloom` into `:has()` matching: `ctx.bloom` only contains ancestors of
-    // `anchor`, NOT descendants or siblings of `anchor`, so pruning against it causes false
-    // negatives on selectors like `div:has(.a .b)` or `div:has(+ .a .b)`.
+    // The `:has()` subtree never contains the anchor's ancestors, so the caller's bloom
+    // filter cannot prune here.
     let scoped_ctx = MatchingContext {
-        scope: Some(anchor),
+        scope: ctx.scope,
         pseudo: ctx.pseudo,
         namespaces: ctx.namespaces,
         bloom: None,
         host: ctx.host,
         default_namespace: ctx.default_namespace,
     };
-    let has_inner_combinators = !relative.selector.combinators.is_empty();
-    let has_inner_sibling = relative
-        .selector
-        .combinators
-        .iter()
-        .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
     match relative.combinator {
-        // For descendant and child leading combinators the subject of the absolutized
-        // selector can be any descendant of the anchor: `:scope > .a .b` still allows `.b`
-        // arbitrarily deep, so the full subtree must be searched either way.
+        // `:scope <desc> …` and `:scope > …` accept any subject below the anchor.
         Combinator::Descendant | Combinator::Child => {
-            matches_in_subtree(&absolutized, anchor, &scoped_ctx)
+            matches_relative_subtree(relative, anchor, anchor, &scoped_ctx)
         }
-        Combinator::NextSibling => {
-            if has_inner_sibling {
-                // e.g. `div:has(+ .a + .b)` or `div:has(+ .a ~ .b .c)`: subject can be any
-                // subsequent sibling of `anchor` or a descendant of one.
-                let mut sibling = anchor.next_sibling_element();
-                while let Some(current) = sibling {
-                    if matches_complex(&absolutized, &current, &scoped_ctx)
-                        || matches_in_subtree(&absolutized, &current, &scoped_ctx)
-                    {
-                        return true;
-                    }
-                    sibling = current.next_sibling_element();
-                }
-                false
-            } else {
-                anchor.next_sibling_element().is_some_and(|next| {
-                    matches_complex(&absolutized, &next, &scoped_ctx)
-                        || (has_inner_combinators
-                            && matches_in_subtree(&absolutized, &next, &scoped_ctx))
-                })
-            }
-        }
-        Combinator::SubsequentSibling => {
+        // `:has(+ .a …)` and `:has(~ .a …)`: the subject is the leading sibling or anything
+        // after it, including later siblings reached through inner sibling combinators.
+        // `leading_combinator_matches` narrows the first compound to the exact relationship.
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
             let mut sibling = anchor.next_sibling_element();
             while let Some(current) = sibling {
-                if matches_complex(&absolutized, &current, &scoped_ctx)
-                    || (has_inner_combinators
-                        && matches_in_subtree(&absolutized, &current, &scoped_ctx))
+                if matches_relative_at(
+                    relative,
+                    relative.selector.compounds.len() - 1,
+                    &current,
+                    anchor,
+                    &scoped_ctx,
+                ) || matches_relative_subtree(relative, &current, anchor, &scoped_ctx)
                 {
                     return true;
                 }
@@ -644,35 +604,107 @@ fn matches_relative<E: Element>(
     }
 }
 
-/// Prepends a `:scope` compound to a relative selector, producing the absolutized complex
-/// selector per Selectors 4 §4.5. Returns `None` if representation invariants are violated.
-fn absolutize_relative(relative: &RelativeSelector) -> Option<ComplexSelector> {
-    let scope_compound = CompoundSelector {
-        simples: vec![SimpleSelector::PseudoClass(PseudoClass::Scope)],
-    };
-    let mut compounds = Vec::with_capacity(relative.selector.compounds.len() + 1);
-    compounds.push(scope_compound);
-    compounds.extend(relative.selector.compounds.iter().cloned());
-    let mut combinators = Vec::with_capacity(relative.selector.combinators.len() + 1);
-    combinators.push(relative.combinator);
-    combinators.extend(relative.selector.combinators.iter().copied());
-    ComplexSelector::new(compounds, combinators)
-}
-
-/// Depth-first search for any descendant of `root` matching the absolutized selector.
-fn matches_in_subtree<E: Element>(
-    selector: &ComplexSelector,
+/// Depth-first search of `root`'s subtree for a subject matching the relative selector.
+fn matches_relative_subtree<E: Element>(
+    relative: &RelativeSelector,
     root: &E,
+    anchor: &E,
     ctx: &MatchingContext<'_, E>,
 ) -> bool {
     let mut child = root.first_child_element();
     while let Some(current) = child {
-        if matches_complex(selector, &current, ctx) || matches_in_subtree(selector, &current, ctx) {
+        if matches_relative_at(
+            relative,
+            relative.selector.compounds.len() - 1,
+            &current,
+            anchor,
+            ctx,
+        ) || matches_relative_subtree(relative, &current, anchor, ctx)
+        {
             return true;
         }
         child = current.next_sibling_element();
     }
     false
+}
+
+/// Right-to-left evaluation of a relative selector; `idx == 0` is the compound connected
+/// to the anchor by the leading combinator.
+fn matches_relative_at<E: Element>(
+    relative: &RelativeSelector,
+    idx: usize,
+    element: &E,
+    anchor: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> bool {
+    if !matches_compound(&relative.selector.compounds[idx], element, ctx) {
+        return false;
+    }
+    if idx == 0 {
+        return leading_combinator_matches(relative.combinator, anchor, element);
+    }
+    match relative.selector.combinators[idx - 1] {
+        Combinator::Child => element
+            .parent_element()
+            .is_some_and(|parent| matches_relative_at(relative, idx - 1, &parent, anchor, ctx)),
+        Combinator::Descendant => {
+            let mut ancestor = element.parent_element();
+            while let Some(current) = ancestor {
+                if matches_relative_at(relative, idx - 1, &current, anchor, ctx) {
+                    return true;
+                }
+                ancestor = current.parent_element();
+            }
+            false
+        }
+        Combinator::NextSibling => element
+            .prev_sibling_element()
+            .is_some_and(|sibling| matches_relative_at(relative, idx - 1, &sibling, anchor, ctx)),
+        Combinator::SubsequentSibling => {
+            let mut sibling = element.prev_sibling_element();
+            while let Some(current) = sibling {
+                if matches_relative_at(relative, idx - 1, &current, anchor, ctx) {
+                    return true;
+                }
+                sibling = current.prev_sibling_element();
+            }
+            false
+        }
+        Combinator::Column => false,
+    }
+}
+
+/// Whether `anchor` stands in the leading relative-selector relationship to `element`.
+fn leading_combinator_matches<E: Element>(combinator: Combinator, anchor: &E, element: &E) -> bool {
+    match combinator {
+        Combinator::Descendant => {
+            let mut ancestor = element.parent_element();
+            while let Some(current) = ancestor {
+                if *anchor == current {
+                    return true;
+                }
+                ancestor = current.parent_element();
+            }
+            false
+        }
+        Combinator::Child => element
+            .parent_element()
+            .is_some_and(|parent| *anchor == parent),
+        Combinator::NextSibling => element
+            .prev_sibling_element()
+            .is_some_and(|sibling| *anchor == sibling),
+        Combinator::SubsequentSibling => {
+            let mut sibling = element.prev_sibling_element();
+            while let Some(current) = sibling {
+                if *anchor == current {
+                    return true;
+                }
+                sibling = current.prev_sibling_element();
+            }
+            false
+        }
+        Combinator::Column => false,
+    }
 }
 
 /// Whether every feature used anywhere in the selector list is actually implemented by this
@@ -1163,6 +1195,45 @@ mod tests {
     }
 
     #[test]
+    fn nth_child_of_selector_counts_only_matching_siblings() {
+        // Spec: Selectors 4 §13.3.1 — `An+B` indexes the sibling list after the `of S`
+        // selector list filters it, and the subject must match `S` itself.
+        let (tree, ns) = setup();
+        let parent = tree.add("main", None);
+        let s1 = tree.add("div", Some(parent));
+        let m1 = tree.add("em", Some(parent));
+        let s2 = tree.add("div", Some(parent));
+        let m2 = tree.add("em", Some(parent));
+        tree.element(s1).add_class("x");
+        tree.element(s2).add_class("x");
+        let e1 = tree.element(s1);
+        let e2 = tree.element(s2);
+        let n1 = tree.element(m1);
+        let n2 = tree.element(m2);
+
+        assert!(matches("div:nth-child(1 of .x)", &e1, &ns));
+        assert!(!matches("div:nth-child(1 of .x)", &e2, &ns));
+        assert!(matches("div:nth-child(2 of .x)", &e2, &ns));
+        assert!(!matches("div:nth-child(3 of .x)", &e2, &ns));
+        // Unfiltered indices still see every sibling.
+        assert!(matches("div:nth-child(3)", &e2, &ns));
+        assert!(matches("div:nth-last-child(1 of .x)", &e2, &ns));
+        assert!(!matches("div:nth-last-child(1 of .x)", &e1, &ns));
+        assert!(matches("div:nth-child(-n+2 of .x)", &e1, &ns));
+        assert!(matches("div:nth-child(-n+2 of .x)", &e2, &ns));
+        assert!(matches("div:nth-child(odd of .x)", &e1, &ns));
+        assert!(matches("div:nth-child(even of .x)", &e2, &ns));
+        // The subject itself must match the filter.
+        assert!(!matches("em:nth-child(1 of .x)", &n1, &ns));
+        assert!(!matches("em:nth-last-child(1 of .x)", &n2, &ns));
+        // A selector list argument accepts several filters.
+        assert!(matches("div:nth-child(2 of .x, .y)", &e2, &ns));
+        // Out-of-range and zero steps never match.
+        assert!(!matches("div:nth-child(0 of .x)", &e1, &ns));
+        assert!(!matches("div:nth-child(0n+0 of .x)", &e1, &ns));
+    }
+
+    #[test]
     fn has_inside_functional_pseudo_classes_matches() {
         let (tree, ns) = setup();
         let root = tree.add("main", None);
@@ -1177,5 +1248,79 @@ mod tests {
         assert!(matches("div:not(:has(> .missing))", &el, &ns));
         assert!(matches("div:nth-child(1 of :has(> .b))", &el, &ns));
         assert!(!matches("div:nth-child(2 of :has(> .b))", &el, &ns));
+    }
+
+    #[test]
+    fn has_argument_scope_is_the_query_root_not_the_anchor() {
+        // Spec: Selectors 4 §4.5 and §8.4 — `:scope` inside a `:has()` argument still means
+        // the scoping root of the query, not the element being matched. WPT
+        // `has-argument-with-explicit-scope.html` measures exactly this.
+        let (tree, ns) = setup();
+        let main = tree.add("main", None);
+        let outer = tree.add("div", Some(main));
+        tree.element(outer).add_class("a");
+        let root = tree.add("div", Some(outer));
+        tree.element(root).add_class("b");
+        let c1 = tree.add("div", Some(root));
+        let c2 = tree.add("div", Some(root));
+        for idx in [c1, c2] {
+            tree.element(idx).add_class("c");
+        }
+        let root_el = tree.element(root);
+        let Ok(list) = parse_selector_list_str(".a:has(:scope) .c") else {
+            return;
+        };
+        let context = MatchingContext {
+            scope: Some(&root_el),
+            pseudo: None,
+            namespaces: &ns,
+            bloom: None,
+            host: None,
+            default_namespace: None,
+        };
+        assert!(matches_selector_list(&list, &tree.element(c1), &context));
+        assert!(matches_selector_list(&list, &tree.element(c2), &context));
+
+        // `:has(:scope)` can never match a descendant candidate: the scoping root is not
+        // below itself.
+        let direct = parse_selector_list_str(":has(:scope)");
+        if let Ok(direct) = direct {
+            assert!(!matches_selector_list(&direct, &tree.element(c1), &context));
+        }
+
+        // Without a scoping root, `:scope` is the document element, which is an ancestor of
+        // every other element, so no element can have it as a descendant.
+        let unscoped = MatchingContext::unscoped(&ns);
+        if let Ok(direct) = parse_selector_list_str(":has(:scope)") {
+            assert!(!matches_selector_list(
+                &direct,
+                &tree.element(outer),
+                &unscoped
+            ));
+        }
+    }
+
+    #[test]
+    fn has_sibling_chain_reaches_later_siblings() {
+        // Spec: Selectors 4 §4.5 — `:has(+ .a + .b)` and `:has(~ .a + .b > .c)` reach past
+        // the adjacent sibling, so candidate enumeration cannot stop at the first sibling.
+        let (tree, ns) = setup();
+        let root = tree.add("main", None);
+        let anchor = tree.add("div", Some(root));
+        let a = tree.add("section", Some(root));
+        let b = tree.add("span", Some(root));
+        let c = tree.add("em", Some(b));
+        tree.element(a).add_class("a");
+        tree.element(b).add_class("b");
+        tree.element(c).add_class("c");
+        let el = tree.element(anchor);
+        assert!(matches("div:has(+ .a + .b)", &el, &ns));
+        assert!(matches("div:has(~ .a + .b)", &el, &ns));
+        assert!(matches("div:has(~ .a + .b > .c)", &el, &ns));
+        assert!(matches("div:has(~ .a + .b .c)", &el, &ns));
+        assert!(!matches("div:has(~ .a .c)", &el, &ns));
+        assert!(!matches("div:has(+ .a + .missing)", &el, &ns));
+        // The leading combinator still requires the immediate sibling.
+        assert!(!matches("div:has(+ .b)", &el, &ns));
     }
 }

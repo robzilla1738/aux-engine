@@ -10,10 +10,10 @@
 //! bookkeeping, and listener-exception isolation are the same code path.
 //!
 //! A window dispatch has a one-element path, so the window's capture and bubble
-//! listeners both run at `AT_TARGET` (WHATWG DOM §2.9, dispatch). This tier
-//! keeps node dispatch on the host ancestor chain and does not append the
-//! window past the document; the `Window` target is reachable directly through
-//! `window.dispatchEvent`.
+//! listeners both run at `AT_TARGET` (WHATWG DOM §2.9, dispatch). A node
+//! dispatch builds its ancestor chain in `exec/dom_event.rs` and appends this
+//! window once the chain reaches the realm document, so the global participates
+//! in a node event's capture and bubble passes like any other ancestor.
 
 use super::exec_run::fail_gc;
 use super::{Fail, Interp, Val};
@@ -69,7 +69,7 @@ impl<'gc> Interp<'gc> {
             )));
         }
         self.window_receiver(this)?;
-        self.dom_add_listener_for(WINDOW_TARGET_KEY, type_arg, callback, options)
+        self.dom_add_listener_for(WINDOW_TARGET_KEY, true, type_arg, callback, options)
     }
 
     /// `Window.removeEventListener(type, callback, options)`.

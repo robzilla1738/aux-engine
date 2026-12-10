@@ -1,12 +1,11 @@
-//! `TreeWalker` and `NodeFilter` objects inside the interpreter.
+//! `TreeWalker` objects inside the interpreter.
 //!
-//! Spec: WHATWG DOM §6.3 (`NodeFilter`), §6.2 (`TreeWalker`), and §4.5
-//! (`Document.createTreeWalker`). The embedder-owned [`crate::DomHost`] owns the
-//! tree, so a walker reads only `node_type`, `parent`, `first_child`,
-//! `last_child`, `next_sibling`, and `previous_sibling`; the walker's own state
-//! (`root`, `current`, `whatToShow`, `filter`, and the `is active` reentrancy
-//! guard) lives on the JavaScript heap so it survives the per-evaluation
-//! interpreter epoch.
+//! Spec: WHATWG DOM §6.2 (`TreeWalker`) and §4.5 (`Document.createTreeWalker`).
+//! The embedder-owned [`crate::DomHost`] owns the tree, so a walker reads only
+//! `node_type`, `parent`, `first_child`, `last_child`, `next_sibling`, and
+//! `previous_sibling`; the walker's own state (`root`, `current`, `whatToShow`,
+//! `filter`, and the `is active` reentrancy guard) lives on the JavaScript heap
+//! so it survives the per-evaluation interpreter epoch.
 //!
 //! The four traversal algorithms are transcribed from the standard: they walk
 //! by node handles and filter every candidate through
@@ -16,43 +15,26 @@
 //! and every other result behaves like a rejection without pruning because the
 //! algorithms test only for `FILTER_ACCEPT` and `FILTER_SKIP`.
 //!
-//! `NodeFilter` is a callback interface: the VM accepts a function or an object
-//! with a callable `acceptNode`, and only the constant members are reachable
-//! through the interface object. Calling `acceptNode` while the same walker is
-//! already filtering is the spec's `InvalidStateError`.
+//! `NodeFilter` is a callback interface, so creation accepts any object and the
+//! `acceptNode` lookup happens on each filter invocation; see
+//! [`super::dom_traversal_filter`]. Calling `acceptNode` while the same walker
+//! is already filtering is the spec's `InvalidStateError`.
 
-use ae_gc::Gc;
-
+use super::dom_traversal_filter::{FILTER_ACCEPT, FILTER_REJECT, FILTER_SKIP, what_to_show_bit};
 use super::exec_run::{fail_gc, write_slot};
-use super::{CallMode, Fail, Interp, Val, host};
+use super::{Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_NODE, KIND_DOM_TREE_WALKER};
 use crate::native::DOM_TREE_WALKER_PROTO_ROOT;
 use crate::value;
 
-/// `NodeFilter.FILTER_ACCEPT`: the node is part of the traversal's result.
-const FILTER_ACCEPT: u16 = 1;
-/// `NodeFilter.FILTER_REJECT`: the node and its subtree are not visited.
-const FILTER_REJECT: u16 = 2;
-/// `NodeFilter.FILTER_SKIP`: the node is skipped but its children are visited.
-const FILTER_SKIP: u16 = 3;
-/// `NodeFilter.SHOW_ALL`, the `whatToShow` default.
+/// `NodeFilter.SHOW_ALL`, the `whatToShow` default (WHATWG DOM §6.3).
 const SHOW_ALL: u32 = 0xFFFF_FFFF;
 /// `Document` node type, WHATWG DOM §4.4.
 const NODE_TYPE_DOCUMENT: u16 = 9;
 
-/// The `whatToShow` bit for a node type (WHATWG DOM §6.1).
-///
-/// Spec: "Let n be node's nodeType attribute value − 1. If the nth bit … of
-/// traverser's whatToShow is not set, then return FILTER_SKIP." The DOM defines
-/// node types 1–12, so the shift stays inside a `u32`; a host that reported a
-/// larger type would take bit 31, which no defined `SHOW_*` constant names.
-fn what_to_show_bit(node_type: u16) -> u32 {
-    1u32 << u32::from(node_type).saturating_sub(1).min(31)
-}
-
 impl<'gc> Interp<'gc> {
     /// The receiver as a `TreeWalker` cell, with the Web IDL brand check.
-    fn walker_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    fn walker_cell(&mut self, this: Val<'gc>) -> Result<ae_gc::Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
@@ -92,14 +74,14 @@ impl<'gc> Interp<'gc> {
         Ok(value::to_uint32(number))
     }
 
-    fn walker_root(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+    fn walker_root(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
         let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
         text.parse::<u64>()
             .map_err(|_| host("TreeWalker holds a corrupt root handle"))
     }
 
     /// The walker's current node wrapper.
-    fn walker_current(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn walker_current(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         match self
             .scope
             .read_field(cell, |object| &object.target)
@@ -111,13 +93,13 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The handle of the walker's current node.
-    fn walker_current_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+    fn walker_current_handle(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
         let current = self.walker_current(cell)?;
         self.dom_wrapper_handle(current)
     }
 
     /// The walker's filter: `null` or the callback value given at creation.
-    fn walker_filter_value(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn walker_filter_value(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let imm = self.scope.get(cell).map_err(fail_gc)?.promise_result.imm;
         match self
             .scope
@@ -132,7 +114,7 @@ impl<'gc> Interp<'gc> {
     /// Sets the walker's current node and returns its wrapper.
     fn walker_set_current(
         &mut self,
-        cell: Gc<'gc, JsCell>,
+        cell: ae_gc::Gc<'gc, JsCell>,
         node: u64,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let wrapper = self.dom_wrap(node)?;
@@ -147,24 +129,28 @@ impl<'gc> Interp<'gc> {
         Ok(wrapper)
     }
 
-    /// The spec `is active` reentrancy flag (WHATWG DOM §6.1).
-    fn walker_active(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+    /// The spec `is active` reentrancy flag (WHATWG DOM §6).
+    fn walker_active(&mut self, cell: ae_gc::Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done)
     }
 
-    fn walker_set_active(&mut self, cell: Gc<'gc, JsCell>, on: bool) -> Result<(), Fail<'gc>> {
+    fn walker_set_active(
+        &mut self,
+        cell: ae_gc::Gc<'gc, JsCell>,
+        on: bool,
+    ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| object.iter_done = on)
             .map_err(fail_gc)
     }
 
-    /// "Filter node within traverser" (WHATWG DOM §6.1).
+    /// "Filter node within traverser" (WHATWG DOM §6).
     ///
     /// The `whatToShow` mask answers `FILTER_SKIP` without invoking the filter;
     /// a null filter answers `FILTER_ACCEPT`; otherwise the callback runs with
     /// the `is active` guard set and its return value converts to an
     /// `unsigned short`. A throwing filter clears the guard and rethrows.
-    fn walker_filter(&mut self, cell: Gc<'gc, JsCell>, node: u64) -> Result<u16, Fail<'gc>> {
+    fn walker_filter(&mut self, cell: ae_gc::Gc<'gc, JsCell>, node: u64) -> Result<u16, Fail<'gc>> {
         // Spec step 1: a reentrant filter call is an InvalidStateError, tested
         // before the `whatToShow` mask can answer `FILTER_SKIP`.
         if self.walker_active(cell)? {
@@ -185,16 +171,7 @@ impl<'gc> Interp<'gc> {
         }
         self.walker_set_active(cell, true)?;
         let argument = self.dom_wrap(node)?;
-        let called = if self.is_callable(filter)? {
-            self.call_value(filter, Val::undef(), &[argument], CallMode::Call)
-        } else {
-            let method = self.get_str(filter, "acceptNode")?;
-            if !self.is_callable(method)? {
-                Err(self.type_error("NodeFilter.acceptNode is not a function"))
-            } else {
-                self.call_value(method, filter, &[argument], CallMode::Call)
-            }
-        };
+        let called = self.dom_call_node_filter(filter, argument);
         self.walker_set_active(cell, false)?;
         let returned = called?;
         let number = self.to_number(returned)?;
@@ -227,10 +204,10 @@ impl<'gc> Interp<'gc> {
         } else {
             self.walker_unsigned_long(what_to_show)?
         };
-        let filter = if arg_count < 3 || self.is_nullish(filter) {
+        let filter = if arg_count < 3 {
             None
         } else {
-            self.walker_node_filter(filter)?
+            self.dom_node_filter_argument(filter, 3)?
         };
         let proto = self
             .scope
@@ -251,24 +228,6 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         Ok(Val::from_cell(cell))
-    }
-
-    /// Callback-interface conversion for `NodeFilter?` (WHATWG Web IDL §3.3).
-    ///
-    /// A function is directly callable; any other object must expose a callable
-    /// `acceptNode`. A primitive is a `TypeError` because the interface is a
-    /// callback interface rather than a callable type.
-    fn walker_node_filter(&mut self, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        if self.is_callable(value)? {
-            return Ok(Some(value));
-        }
-        if self.is_object(value)? {
-            let method = self.get_str(value, "acceptNode")?;
-            if self.is_callable(method)? {
-                return Ok(Some(value));
-            }
-        }
-        Err(self.type_error("parameter 3 is not of type 'NodeFilter'"))
     }
 
     /// `TreeWalker.root`, WHATWG DOM §6.2.
@@ -340,7 +299,7 @@ impl<'gc> Interp<'gc> {
     /// direction. Both are "traverse children" (WHATWG DOM §6.2).
     fn walker_traverse_children(
         &mut self,
-        cell: Gc<'gc, JsCell>,
+        cell: ae_gc::Gc<'gc, JsCell>,
         first: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let root = self.walker_root(cell)?;
@@ -420,7 +379,7 @@ impl<'gc> Interp<'gc> {
     /// (WHATWG DOM §6.2).
     fn walker_traverse_siblings(
         &mut self,
-        cell: Gc<'gc, JsCell>,
+        cell: ae_gc::Gc<'gc, JsCell>,
         next: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let root = self.walker_root(cell)?;
@@ -575,5 +534,162 @@ impl<'gc> Interp<'gc> {
                 return self.walker_set_current(cell, node);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dom_traversal_test_host::TraversalDom;
+    use crate::{Realm, VmError, test_config};
+
+    fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
+        Ok(realm.eval(source)?.value)
+    }
+
+    /// A DOM realm with `div > (span > (em, strong))`.
+    fn walker_realm() -> Result<Realm, VmError> {
+        let mut realm = Realm::with_config(test_config())?;
+        realm.install_dom(Box::new(TraversalDom::new()))?;
+        eval(
+            &mut realm,
+            "var testElement = document.createElement('div');
+             var span = document.createElement('span');
+             var em = document.createElement('em');
+             var strong = document.createElement('strong');
+             testElement.appendChild(span);
+             span.appendChild(em);
+             span.appendChild(strong);",
+        )?;
+        Ok(realm)
+    }
+
+    #[test]
+    fn create_tree_walker_defaults_and_brand() -> Result<(), VmError> {
+        // WHATWG DOM §4.5: `whatToShow` defaults to 0xFFFFFFFF, `filter` to null,
+        // and `currentNode` starts at the root. `document.createTreeWalker.length`
+        // is 1 because the remaining arguments are optional.
+        let mut realm = walker_realm()?;
+        for source in [
+            "document.createTreeWalker(testElement).whatToShow === 0xFFFFFFFF",
+            "document.createTreeWalker(testElement).filter === null",
+            "document.createTreeWalker(testElement).root === testElement",
+            "document.createTreeWalker(testElement).currentNode === testElement",
+            "document.createTreeWalker(testElement) instanceof TreeWalker",
+            "document.createTreeWalker.length === 1",
+            "TreeWalker.length === 0",
+            "Object.prototype.toString.call(document.createTreeWalker(testElement)) ===
+             '[object TreeWalker]'",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert!(eval(&mut realm, "new TreeWalker()").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn traversal_visits_skipped_children_and_rejects_subtrees() -> Result<(), VmError> {
+        // WHATWG DOM §6.2: FILTER_SKIP visits a node's children without
+        // accepting it, FILTER_REJECT prunes the subtree, and the mask is
+        // applied before the callback.
+        let mut realm = walker_realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var walker = document.createTreeWalker(testElement, 1,
+                   function(node) {
+                     if (node.nodeName === 'SPAN') return 3;
+                     return 1;
+                   });
+                 var names = [];
+                 for (var node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+                   names.push(node.nodeName);
+                 }
+                 names.join(',')"
+            )?,
+            "EM,STRONG"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var walker = document.createTreeWalker(testElement, 1,
+                   function(node) { return node.nodeName === 'SPAN' ? 2 : 1; });
+                 [walker.nextNode() === null, walker.currentNode === testElement].join(',')"
+            )?,
+            "true,true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_conversion_is_deferred_and_reads_accept_node_per_traverse() -> Result<(), VmError> {
+        // WHATWG Web IDL §3.2.16: any object converts at creation; §3.11.3: the
+        // `acceptNode` read and its callability check happen per invocation, and
+        // a throwing read propagates.
+        let mut realm = walker_realm()?;
+        for source in [
+            "var walker = document.createTreeWalker(testElement, 1, {});
+             var threw = false;
+             try { walker.firstChild(); } catch (e) { threw = e instanceof TypeError; }
+             threw && walker.currentNode === testElement",
+            "var walker = document.createTreeWalker(testElement, 1, { acceptNode: 'foo' });
+             var threw = false;
+             try { walker.nextNode(); } catch (e) { threw = e instanceof TypeError; }
+             threw && walker.currentNode === testElement",
+            "var error = { name: 'test' };
+             var filter = { get acceptNode() { throw error; } };
+             var walker = document.createTreeWalker(testElement, 1, filter);
+             var caught = null;
+             try { walker.firstChild(); } catch (e) { caught = e; }
+             caught === error",
+            "var threw = false;
+             try { document.createTreeWalker(testElement, 1, 5); }
+             catch (e) { threw = e instanceof TypeError; }
+             threw",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var calls = 0;
+                 var filter = { get acceptNode() { calls++; return function() { return 1; }; } };
+                 var walker = document.createTreeWalker(testElement, 1, filter);
+                 walker.nextNode(); walker.nextNode();
+                 String(calls)"
+            )?,
+            "2"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn function_filter_receives_the_global_this_and_object_filter_itself() -> Result<(), VmError> {
+        // WHATWG Web IDL §3.11.3: a callable filter is called with the callback
+        // this value (undefined, globalized for sloppy functions); a non-callable
+        // object supplies itself as the this value.
+        let mut realm = walker_realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var seen = null;
+                 var walker = document.createTreeWalker(testElement, 1,
+                   function(node) { seen = this; return 1; });
+                 walker.nextNode();
+                 seen === globalThis"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var seen = null;
+                 var filter = { acceptNode: function(node) { seen = this; return 1; } };
+                 var walker = document.createTreeWalker(testElement, 1, filter);
+                 walker.nextNode();
+                 seen === filter"
+            )?,
+            "true"
+        );
+        Ok(())
     }
 }

@@ -375,9 +375,16 @@ impl HttpClient {
         let deadline = self.timeouts.total.map(|total| Instant::now() + total);
         loop {
             let response = self.fetch_once(&current, deadline)?;
-            if is_redirect(response.status)
-                && let Some(location) = response.headers.get("location").and_then(|v| v.as_str())
-            {
+            if is_redirect(response.status) {
+                // Fetch §2.2.6 `location URL`: no `Location` field means the
+                // redirect response is returned to the caller unchanged.
+                let Some(location) = response
+                    .headers
+                    .get("location")
+                    .and_then(crate::headers::HeaderValue::as_str)
+                else {
+                    return Ok(response);
+                };
                 if redirects >= self.max_redirects {
                     return Err(ClientError::RedirectLimit);
                 }
@@ -385,8 +392,15 @@ impl HttpClient {
                     Url::parse(&current.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
                 let next = Url::parse_with_base(location, Some(&base))
                     .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
-                // Fetch §4.4 HTTP-redirect fetch: cross-origin redirects must strip
-                // sensitive credential headers and update same-site-for-cookies.
+                // Fetch §4.5: a non-HTTP(S) target can never be followed.
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(ClientError::InvalidUrl(format!(
+                        "unsupported redirect scheme {}",
+                        next.scheme()
+                    )));
+                }
+                // Fetch §4.5: cross-origin redirects must strip sensitive
+                // credential headers and update same-site-for-cookies.
                 if base.origin() != next.origin() {
                     if let Ok(name) = crate::headers::HeaderName::new("authorization") {
                         current.headers.remove(&name);
@@ -406,12 +420,31 @@ impl HttpClient {
                 }
                 redirects += 1;
                 current.url = next.serialize(true);
-                if response.status == 303
-                    || ((response.status == 301 || response.status == 302)
-                        && current.method == "POST")
-                {
+                // Fetch §4.5: only 301/302 on POST and 303 on anything except
+                // GET or HEAD rewrite the method. 303 on HEAD keeps HEAD.
+                let rewrite = (response.status == 303
+                    && !matches!(current.method.as_str(), "GET" | "HEAD"))
+                    || (matches!(response.status, 301 | 302) && current.method == "POST");
+                if rewrite {
                     "GET".clone_into(&mut current.method);
                     current.body = Vec::new();
+                    // Fetch §4.5: deleting the request-body-header names keeps
+                    // the redirected request consistent with its now-empty body.
+                    for name in [
+                        "content-encoding",
+                        "content-language",
+                        "content-location",
+                        "content-type",
+                    ] {
+                        if let Ok(name) = crate::headers::HeaderName::new(name) {
+                            current.headers.remove(&name);
+                        }
+                    }
+                    // A caller-supplied `Content-Length` would otherwise describe
+                    // bytes this request no longer carries (RFC 9112 §6.3).
+                    if let Ok(name) = crate::headers::HeaderName::new("content-length") {
+                        current.headers.remove(&name);
+                    }
                 }
                 continue;
             }
@@ -1162,7 +1195,10 @@ fn check_deadline(deadline: Option<Instant>) -> Result<(), ClientError> {
 
 /// Returns the budget for one stage: the configured value, capped by whatever
 /// remains of the total budget.
-fn stage_budget(base: Duration, deadline: Option<Instant>) -> Result<Duration, ClientError> {
+pub(crate) fn stage_budget(
+    base: Duration,
+    deadline: Option<Instant>,
+) -> Result<Duration, ClientError> {
     // `set_read_timeout(Some(ZERO))` is invalid on every supported platform, so
     // a zero configured value is clamped to the smallest usable deadline.
     let base = base.max(Duration::from_millis(1));

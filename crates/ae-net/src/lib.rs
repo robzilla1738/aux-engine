@@ -91,6 +91,8 @@ pub mod tls;
 mod tls_loopback_tests;
 pub mod ua;
 pub mod webtransport;
+#[cfg(test)]
+mod wpt_fetch_rows;
 
 pub use h2::{ExtensiblePriority, H2Connection, H2Error, H2Event, H2Frame, H2Role};
 pub use headers::{HeaderError, HeaderName, HeaderValue, Headers, is_tchar};

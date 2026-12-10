@@ -585,10 +585,37 @@ pub const fn is_whitespace(ch: char) -> bool {
     matches!(ch, '\n' | '\t' | ' ')
 }
 
+/// Spec: W3C CSS Syntax Module Level 3 §4.2 (non-ASCII ident code point).
+///
+/// The definition is an explicit list of inclusive ranges, not "every code point at or above
+/// U+0080": C1 controls, separators such as U+00A0, U+2000–U+200B, U+3000, and noncharacters such
+/// as U+FFFE are *not* ident code points and must be escaped to appear in an identifier.
+#[must_use]
+pub const fn is_non_ascii_ident_code_point(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00B7
+            | 0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x037D
+            | 0x037F..=0x1FFF
+            | 0x200C
+            | 0x200D
+            | 0x203F
+            | 0x2040
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x1_0000..=0x10_FFFF
+    )
+}
+
 /// Spec: W3C CSS Syntax Module Level 3 §4.2 (ident-start code point).
 #[must_use]
 pub const fn is_ident_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_' || (ch as u32) >= 0x80
+    ch.is_ascii_alphabetic() || ch == '_' || is_non_ascii_ident_code_point(ch)
 }
 
 /// Spec: W3C CSS Syntax Module Level 3 §4.2 (ident code point).
@@ -635,83 +662,180 @@ const fn would_start_number(c0: Option<char>, c1: Option<char>, c2: Option<char>
 
 /// Serializes a slice of CSS tokens back into CSS source text.
 ///
-/// Used when substituting `var()` custom properties or serializing preserved declarations.
+/// Consecutive tokens that would re-tokenize as a different sequence are separated by an empty
+/// comment, as required by the table in §9. Used when substituting `var()` custom properties or
+/// serializing preserved declarations.
+///
+/// Spec: W3C CSS Syntax Module Level 3 §9 (Serialization).
 #[must_use]
 pub fn serialize_tokens(tokens: &[Token]) -> String {
     let mut out = String::new();
+    let mut previous: Option<&Token> = None;
     for tok in tokens {
-        match tok {
-            Token::Ident(s) => out.push_str(s),
-            Token::Function(name) => {
-                out.push_str(name);
-                out.push('(');
-            }
-            Token::AtKeyword(name) => {
-                out.push('@');
-                out.push_str(name);
-            }
-            Token::Hash { value, .. } => {
-                out.push('#');
-                out.push_str(value);
-            }
-            Token::String(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\a "),
-                        other => out.push(other),
-                    }
-                }
-                out.push('"');
-            }
-            Token::Url(u) => {
-                out.push_str("url(");
-                out.push_str(u);
-                out.push(')');
-            }
-            Token::Delim(c) => out.push(*c),
-            Token::Number {
-                value, int_value, ..
-            } => {
-                if let Some(iv) = int_value {
-                    let _ = write!(out, "{iv}");
-                } else {
-                    let _ = write!(out, "{value}");
-                }
-            }
-            Token::Percentage { value, .. } => {
-                let _ = write!(out, "{value}%");
-            }
-            Token::Dimension {
-                value,
-                int_value,
-                unit,
-                ..
-            } => {
-                if let Some(iv) = int_value {
-                    let _ = write!(out, "{iv}{unit}");
-                } else {
-                    let _ = write!(out, "{value}{unit}");
-                }
-            }
-            Token::Whitespace => out.push(' '),
-            Token::Cdo => out.push_str("<!--"),
-            Token::Cdc => out.push_str("-->"),
-            Token::Colon => out.push(':'),
-            Token::Semicolon => out.push(';'),
-            Token::Comma => out.push(','),
-            Token::OpenSquare => out.push('['),
-            Token::CloseSquare => out.push(']'),
-            Token::OpenParen => out.push('('),
-            Token::CloseParen => out.push(')'),
-            Token::OpenCurly => out.push('{'),
-            Token::CloseCurly => out.push('}'),
-            Token::BadString | Token::BadUrl | Token::Eof => {}
+        if previous.is_some_and(|prev| needs_comment_between(prev, tok)) {
+            out.push_str("/**/");
+        }
+        if write_token(&mut out, tok) {
+            previous = Some(tok);
         }
     }
     out
+}
+
+/// Column of the §9 serialization table matched by `tok`, if any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenColumn {
+    Ident,
+    Function,
+    Url,
+    BadUrl,
+    Dash,
+    Number,
+    Percentage,
+    Dimension,
+    Cdc,
+    OpenParen,
+    Star,
+    Percent,
+}
+
+const fn column_of(tok: &Token) -> Option<TokenColumn> {
+    Some(match tok {
+        Token::Ident(_) => TokenColumn::Ident,
+        Token::Function(_) => TokenColumn::Function,
+        Token::Url(_) => TokenColumn::Url,
+        Token::BadUrl => TokenColumn::BadUrl,
+        Token::Delim('-') => TokenColumn::Dash,
+        Token::Number { .. } => TokenColumn::Number,
+        Token::Percentage { .. } => TokenColumn::Percentage,
+        Token::Dimension { .. } => TokenColumn::Dimension,
+        Token::Cdc => TokenColumn::Cdc,
+        Token::OpenParen => TokenColumn::OpenParen,
+        Token::Delim('*') => TokenColumn::Star,
+        Token::Delim('%') => TokenColumn::Percent,
+        _ => return None,
+    })
+}
+
+/// Returns whether the §9 table requires an empty comment between `first` and `second`.
+const fn needs_comment_between(first: &Token, second: &Token) -> bool {
+    let Some(column) = column_of(second) else {
+        return false;
+    };
+    match first {
+        Token::Ident(_) => !matches!(column, TokenColumn::Star | TokenColumn::Percent),
+        Token::AtKeyword(_)
+        | Token::Hash { .. }
+        | Token::Dimension { .. }
+        | Token::Delim('#' | '-') => !matches!(
+            column,
+            TokenColumn::OpenParen | TokenColumn::Star | TokenColumn::Percent
+        ),
+        Token::Number { .. } => !matches!(
+            column,
+            TokenColumn::Dash | TokenColumn::OpenParen | TokenColumn::Star
+        ),
+        Token::Delim('@') => matches!(
+            column,
+            TokenColumn::Ident
+                | TokenColumn::Function
+                | TokenColumn::Url
+                | TokenColumn::BadUrl
+                | TokenColumn::Dash
+                | TokenColumn::Cdc
+        ),
+        Token::Delim('.' | '+') => matches!(
+            column,
+            TokenColumn::Number | TokenColumn::Percentage | TokenColumn::Dimension
+        ),
+        Token::Delim('/') => matches!(column, TokenColumn::Star),
+        _ => false,
+    }
+}
+
+/// Appends the serialization of one token, reporting whether it produced any text.
+fn write_token(out: &mut String, tok: &Token) -> bool {
+    match tok {
+        Token::Ident(s) => out.push_str(s),
+        Token::Function(name) => {
+            out.push_str(name);
+            out.push('(');
+        }
+        Token::AtKeyword(name) => {
+            out.push('@');
+            out.push_str(name);
+        }
+        Token::Hash { value, .. } => {
+            out.push('#');
+            out.push_str(value);
+        }
+        Token::String(s) => {
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\a "),
+                    other => out.push(other),
+                }
+            }
+            out.push('"');
+        }
+        Token::Url(u) => {
+            out.push_str("url(");
+            // Escape code points that would otherwise end or invalidate the unquoted url token.
+            for ch in u.chars() {
+                if matches!(ch, ')' | '"' | '\'' | '(' | '\\' | '\n' | '\t' | ' ')
+                    || is_non_printable(ch)
+                {
+                    let _ = write!(out, "\\{:x} ", ch as u32);
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push(')');
+        }
+        Token::Delim('\\') => out.push_str("\\\n"),
+        Token::Delim(c) => out.push(*c),
+        Token::Number {
+            value, int_value, ..
+        } => {
+            if let Some(iv) = int_value {
+                let _ = write!(out, "{iv}");
+            } else {
+                let _ = write!(out, "{value}");
+            }
+        }
+        Token::Percentage { value, .. } => {
+            let _ = write!(out, "{value}%");
+        }
+        Token::Dimension {
+            value,
+            int_value,
+            unit,
+            ..
+        } => {
+            if let Some(iv) = int_value {
+                let _ = write!(out, "{iv}{unit}");
+            } else {
+                let _ = write!(out, "{value}{unit}");
+            }
+        }
+        Token::Whitespace => out.push(' '),
+        Token::Cdo => out.push_str("<!--"),
+        Token::Cdc => out.push_str("-->"),
+        Token::Colon => out.push(':'),
+        Token::Semicolon => out.push(';'),
+        Token::Comma => out.push(','),
+        Token::OpenSquare => out.push('['),
+        Token::CloseSquare => out.push(']'),
+        Token::OpenParen => out.push('('),
+        Token::CloseParen => out.push(')'),
+        Token::OpenCurly => out.push('{'),
+        Token::CloseCurly => out.push('}'),
+        Token::BadString | Token::BadUrl | Token::Eof => return false,
+    }
+    true
 }
 
 #[cfg(test)]
@@ -825,5 +949,84 @@ mod tests {
         assert_eq!(toks[4], Token::Function("url".to_owned()));
         assert_eq!(toks[5], Token::String("foo.png".to_owned()));
         assert_eq!(toks[6], Token::CloseParen);
+    }
+
+    #[test]
+    fn non_ascii_ident_code_points_are_an_explicit_range_list() {
+        // §4.2 lists the non-ASCII ident code points; the range boundaries are inclusive.
+        for ch in [
+            '\u{B7}',
+            '\u{C0}',
+            '\u{D6}',
+            '\u{D8}',
+            '\u{F6}',
+            '\u{F8}',
+            '\u{37D}',
+            '\u{37F}',
+            '\u{1FFF}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{203F}',
+            '\u{2040}',
+            '\u{2070}',
+            '\u{218F}',
+            '\u{2C00}',
+            '\u{2FEF}',
+            '\u{3001}',
+            '\u{D7FF}',
+            '\u{F900}',
+            '\u{FDCF}',
+            '\u{FDF0}',
+            '\u{FFFD}',
+            '\u{10000}',
+            '\u{10FFFF}',
+        ] {
+            assert!(is_non_ascii_ident_code_point(ch), "U+{:04X}", ch as u32);
+            assert!(is_ident_start(ch), "U+{:04X}", ch as u32);
+        }
+        for ch in [
+            '\u{80}', '\u{A0}', '\u{B6}', '\u{D7}', '\u{F7}', '\u{37E}', '\u{2000}', '\u{200B}',
+            '\u{2028}', '\u{2190}', '\u{2BFF}', '\u{2FF0}', '\u{3000}', '\u{F8FF}', '\u{FDD0}',
+            '\u{FFFE}',
+        ] {
+            assert!(
+                !is_non_ascii_ident_code_point(ch),
+                "U+{:04X} must not be an ident code point",
+                ch as u32
+            );
+        }
+        // Ident-start also covers ASCII letters and `_`; ident code points add digits and `-`.
+        assert!(is_ident_start('_'));
+        assert!(!is_ident_start('0'));
+        assert!(is_ident_char('0'));
+        assert!(is_ident_char('-'));
+    }
+
+    #[test]
+    fn serialization_inserts_comments_between_tokens_that_would_merge() {
+        fn join(first: &str, second: &str) -> String {
+            let mut tokens = tokenize(first);
+            tokens.pop();
+            let mut tail = tokenize(second);
+            tail.pop();
+            tokens.extend(tail);
+            serialize_tokens(&tokens)
+        }
+        assert_eq!(join("foo", "bar"), "foo/**/bar");
+        assert_eq!(join("foo", "bar()"), "foo/**/bar()");
+        assert_eq!(join("foo", "123"), "foo/**/123");
+        assert_eq!(join("foo", "-->"), "foo/**/-->");
+        assert_eq!(join("#", "123"), "#/**/123");
+        assert_eq!(join("-", "-"), "-/**/-");
+        assert_eq!(join("123", "%"), "123/**/%");
+        assert_eq!(join(".", "123"), "./**/123");
+        // The comment goes after the `/`, so the pair survives re-tokenization.
+        assert_eq!(join("/", "*"), "//**/*");
+        // Pairs with a blank cell in the §9 table stay adjacent.
+        assert_eq!(join("foo", "*"), "foo*");
+        assert_eq!(join("foo", "%"), "foo%");
+        assert_eq!(join("@", "123"), "@123");
+        // §9: a backslash delim must be followed by a newline.
+        assert_eq!(serialize_tokens(&[Token::Delim('\\')]), "\\\n");
     }
 }

@@ -107,9 +107,19 @@ pub struct HeaderValue(Vec<u8>);
 impl HeaderValue {
     /// Validates a byte-string field value.
     ///
+    /// Leading and trailing HTTP whitespace (tab, LF, CR, space) is removed
+    /// before validation, which is Fetch's `normalize potentialValue` step: a
+    /// header value is a byte sequence with no leading or trailing HTTP tab or
+    /// space bytes and no NUL or HTTP newline byte. Only those four bytes are
+    /// stripped, so obs-text such as U+00A0 survives untouched.
+    ///
+    /// Spec: Fetch §2.2.2 (`normalize potentialValue` and `header value`) and
+    /// RFC 9110 §5.5.
+    ///
     /// # Errors
     /// Returns [`HeaderError::InvalidValueByte`] when the value contains forbidden controls.
     pub fn from_bytes(value: &[u8]) -> Result<Self, HeaderError> {
+        let value = trim_http_whitespace(value);
         for &byte in value {
             if !is_field_value_byte(byte) {
                 return Err(HeaderError::InvalidValueByte(byte));
@@ -379,6 +389,29 @@ const fn is_field_value_byte(byte: u8) -> bool {
     byte == 0x09 || matches!(byte, 0x20..=0x7E | 0x80..=0xFF)
 }
 
+/// True for the HTTP whitespace bytes Fetch strips from a value's edges.
+///
+/// Spec: Fetch §2.2 (HTTP whitespace is LF, CR, tab, or space).
+const fn is_http_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | b'\r' | b' ')
+}
+
+/// Removes leading and trailing HTTP whitespace bytes.
+///
+/// The scan is byte-wise on purpose: a Unicode-aware `trim` would also remove
+/// U+00A0, which is legal obs-text and must survive.
+fn trim_http_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(|byte| is_http_whitespace(*byte)) {
+        bytes = bytes.get(1..).unwrap_or_default();
+    }
+    while bytes.last().is_some_and(|byte| is_http_whitespace(*byte)) {
+        bytes = bytes
+            .get(..bytes.len().saturating_sub(1))
+            .unwrap_or_default();
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +429,34 @@ mod tests {
         assert_eq!(
             HeaderValue::from_bytes(b"bad\0value"),
             Err(HeaderError::InvalidValueByte(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_leading_and_trailing_http_whitespace() -> Result<(), HeaderError> {
+        // Fetch §2.2.2: a header value has no leading or trailing HTTP tab or
+        // space bytes.
+        for (input, expected) in [
+            (&b" x "[..], &b"x"[..]),
+            (b"\tx\t", b"x"),
+            (b" ", b""),
+            (b"\t", b""),
+            (b" x  y ", b"x  y"),
+            (b"\r\n x \r\n", b"x"),
+        ] {
+            assert_eq!(
+                HeaderValue::from_bytes(input)?.as_bytes(),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+        // Only the four HTTP whitespace bytes are stripped: U+00A0 is obs-text
+        // and must survive byte-for-byte.
+        assert_eq!(
+            HeaderValue::from_bytes(b"x\xC2\xA0")?.as_bytes(),
+            b"x\xC2\xA0"
         );
         Ok(())
     }

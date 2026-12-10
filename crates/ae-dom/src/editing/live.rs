@@ -238,6 +238,41 @@ impl Document {
         Ok(())
     }
 
+    /// Moves the live range and selection points of a merged `Text` sibling into
+    /// the node that absorbs its data.
+    ///
+    /// Spec: WHATWG DOM §4.4, `normalize()` steps 6.1–6.4. `target` is the text
+    /// node being grown, `current` is the following sibling whose data is
+    /// appended, and `target_offset` is the offset at which that data begins in
+    /// `target`. A point inside `current` keeps its position inside the
+    /// concatenation; a point on the shared parent at `current`'s index is the
+    /// boundary immediately before `current`'s data.
+    ///
+    /// This runs before the sibling is removed, so the ordinary removal steps do
+    /// not see any point that still needs the merged position.
+    pub(crate) fn live_range_merge_text(
+        &mut self,
+        target: NodeSlot,
+        current: NodeSlot,
+        target_offset: u32,
+    ) -> Result<(), DomError> {
+        let index = self.must(current)?;
+        let parent = self.columns.parent[index];
+        let removal_index = match parent {
+            Some(parent) => Some(index_of_child(self, parent, current)?),
+            None => None,
+        };
+        for entry in &mut self.live_ranges.entries {
+            if let Some(range) = &mut entry.range {
+                merge_text_range(range, target, current, target_offset, parent, removal_index)?;
+            }
+        }
+        if let Some(range) = &mut self.selection.range {
+            merge_text_range(range, target, current, target_offset, parent, removal_index)?;
+        }
+        Ok(())
+    }
+
     /// The parent and child index of a split node, or `None` when it is detached.
     ///
     /// The index is read after the new node was linked, and insertion after `node`
@@ -355,6 +390,58 @@ fn split_range(
         {
             point.offset = point.offset.checked_add(1).ok_or(DomError::Capacity)?;
         }
+    }
+    Ok(())
+}
+
+fn merge_text_range(
+    range: &mut Range,
+    target: NodeSlot,
+    current: NodeSlot,
+    target_offset: u32,
+    parent: Option<NodeSlot>,
+    removal_index: Option<u32>,
+) -> Result<(), DomError> {
+    merge_text_point(
+        &mut range.start,
+        target,
+        current,
+        target_offset,
+        parent,
+        removal_index,
+    )?;
+    merge_text_point(
+        &mut range.end,
+        target,
+        current,
+        target_offset,
+        parent,
+        removal_index,
+    )?;
+    Ok(())
+}
+
+fn merge_text_point(
+    point: &mut BoundaryPoint,
+    target: NodeSlot,
+    current: NodeSlot,
+    target_offset: u32,
+    parent: Option<NodeSlot>,
+    removal_index: Option<u32>,
+) -> Result<(), DomError> {
+    if point.node == current {
+        point.node = target;
+        point.offset = target_offset
+            .checked_add(point.offset)
+            .ok_or(DomError::Capacity)?;
+        return Ok(());
+    }
+    if let (Some(parent), Some(index)) = (parent, removal_index)
+        && point.node == parent
+        && point.offset == index
+    {
+        point.node = target;
+        point.offset = target_offset;
     }
     Ok(())
 }

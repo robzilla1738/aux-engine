@@ -432,6 +432,11 @@ impl Realm {
                 &installed.html_unknown_proto,
             )
             .map_err(host_gc)?;
+        for (name, proto) in &installed.html_interfaces {
+            self.heap
+                .register_named_root(*name, proto)
+                .map_err(host_gc)?;
+        }
         self.heap
             .register_named_root(
                 native::DOM_CHARACTER_DATA_PROTO_ROOT,
@@ -577,12 +582,30 @@ impl Realm {
             )
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_STRING_MAP_PROTO_ROOT,
+                &installed.string_map_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)
             .map_err(host_gc)?;
         self.heap
             .register_named_root(
                 native::DOM_CUSTOM_EVENT_PROTO_ROOT,
                 &installed.custom_event_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_EVENT_TARGET_PROTO_ROOT,
+                &installed.event_target_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_EXCEPTION_PROTO_ROOT,
+                &installed.dom_exception_proto,
             )
             .map_err(host_gc)?;
         self.heap
@@ -1850,6 +1873,10 @@ pub(crate) struct Interp<'gc> {
     /// The embedder document for `document` and DOM wrappers. `None` means the
     /// globals are not installed.
     pub(crate) dom_host: Option<Box<dyn DomHost>>,
+    /// `NodeIterator`s whose filter callback is currently running, innermost
+    /// last. A DOM removal performed by that callback runs the spec's
+    /// `NodeIterator` pre-remove steps against every entry (WHATWG DOM §6.1).
+    pub(crate) dom_active_traversers: Vec<Gc<'gc, JsCell>>,
     pub(crate) module_loader: Option<ModuleSourceLoader>,
     pub(crate) module_byte_loader: Option<crate::module_rec::ModuleBytesLoader>,
     pub(crate) script_referrer: String,
@@ -1896,14 +1923,27 @@ mod console;
 mod custom_elements;
 mod dom;
 mod dom_attr;
+mod dom_collections;
 mod dom_event;
+mod dom_events_options;
+mod dom_events_target;
+mod dom_exception;
+mod dom_nodes_attr;
+mod dom_nodes_equality;
+pub(crate) mod dom_nodes_interfaces;
+mod dom_nodes_namespaces;
 mod dom_parser;
 mod dom_range;
+mod dom_range_data;
+mod dom_traversal_filter;
+mod dom_traversal_node_iterator;
+#[cfg(test)]
+mod dom_traversal_test_host;
+mod dom_traversal_tree_walker;
 mod exec_eval;
 mod exec_run;
 mod forms_api;
 mod mutation_observer;
-mod node_iterator;
 pub(crate) mod perf_api;
 mod promise;
 mod selection;
@@ -1911,7 +1951,6 @@ mod shadow;
 mod structured_clone;
 pub(crate) mod text_codec;
 mod timers;
-mod tree_walker;
 pub(crate) mod wasm_api;
 mod web_storage;
 pub(crate) mod web_url;

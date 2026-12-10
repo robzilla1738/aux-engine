@@ -13,6 +13,7 @@ use crate::cell::{
     KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
+use crate::exec::dom_nodes_interfaces::HTML_INTERFACES;
 use crate::exec::web_url::UrlPart;
 use crate::exec::{
     CallMode, CombinatorKind, ConsoleLevel, DomConstructor, Fail, Hint, Interp, PKey, Val, host,
@@ -388,6 +389,8 @@ pub(crate) const N_DOM_NEXT_SIBLING: u32 = 495;
 pub(crate) const N_DOM_DOCUMENT_ELEMENT: u32 = 496;
 /// `document.body` getter.
 pub(crate) const N_DOM_BODY: u32 = 497;
+/// `Document.head` getter.
+pub(crate) const N_DOM_HEAD: u32 = 891;
 /// `Document.createDocumentFragment`.
 pub(crate) const N_DOM_CREATE_FRAGMENT: u32 = 930;
 /// `Document.createComment`.
@@ -601,6 +604,42 @@ pub(crate) const N_DOM_OBSERVE: u32 = 2801;
 pub(crate) const N_DOM_DISCONNECT: u32 = 2802;
 /// `MutationObserver.takeRecords()`.
 pub(crate) const N_DOM_TAKE_RECORDS: u32 = 2803;
+/// `Attr.nodeType` (WHATWG DOM §4.9).
+pub(crate) const N_DOM_ATTR_NODE_TYPE: u32 = 2900;
+/// `Attr.nodeName`.
+pub(crate) const N_DOM_ATTR_NODE_NAME: u32 = 2901;
+/// `Attr.nodeValue` getter.
+pub(crate) const N_DOM_ATTR_NODE_VALUE: u32 = 2902;
+/// `Attr.nodeValue` setter.
+pub(crate) const N_DOM_ATTR_NODE_VALUE_SET: u32 = 2903;
+/// `Attr.textContent` getter.
+pub(crate) const N_DOM_ATTR_TEXT_CONTENT: u32 = 2904;
+/// `Attr.textContent` setter.
+pub(crate) const N_DOM_ATTR_TEXT_CONTENT_SET: u32 = 2905;
+/// `Attr.ownerDocument`.
+pub(crate) const N_DOM_ATTR_OWNER_DOCUMENT: u32 = 2906;
+/// `Attr.parentNode` and `Attr.parentElement`.
+pub(crate) const N_DOM_ATTR_NULL_PARENT: u32 = 2907;
+/// `Attr.previousSibling`, `nextSibling`, `firstChild`, and `lastChild`.
+pub(crate) const N_DOM_ATTR_NULL_SIBLING: u32 = 2908;
+/// `Attr.childNodes`.
+pub(crate) const N_DOM_ATTR_CHILD_NODES: u32 = 2909;
+/// `Attr.isConnected`.
+pub(crate) const N_DOM_ATTR_IS_CONNECTED: u32 = 2910;
+/// `Node.normalize()` (WHATWG DOM §4.4).
+pub(crate) const N_DOM_NORMALIZE: u32 = 2911;
+/// `Attr.cloneNode(deep)`.
+pub(crate) const N_DOM_ATTR_CLONE_NODE: u32 = 2912;
+/// `Node.isSameNode(other)`.
+pub(crate) const N_DOM_IS_SAME_NODE: u32 = 2913;
+/// `Node.isEqualNode(other)`.
+pub(crate) const N_DOM_IS_EQUAL_NODE: u32 = 2914;
+/// `Node.lookupNamespaceURI(prefix)`.
+pub(crate) const N_DOM_LOOKUP_NAMESPACE_URI: u32 = 2915;
+/// `Node.isDefaultNamespace(namespace)`.
+pub(crate) const N_DOM_IS_DEFAULT_NAMESPACE: u32 = 2916;
+/// `Text.splitText(offset)` (WHATWG DOM §4.11).
+pub(crate) const N_DOM_SPLIT_TEXT: u32 = 2917;
 /// `Document.createRange()`, WHATWG DOM §5.6.
 pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 /// `new Range()`, WHATWG DOM §5.6.
@@ -1005,6 +1044,10 @@ pub(crate) const N_DOM_ATTR_MAP_SET_NAMED_ITEM_NS: u32 = 2560;
 pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM: u32 = 2561;
 /// `NamedNodeMap.removeNamedItemNS(namespace, localName)`.
 pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS: u32 = 2562;
+/// `HTMLElement.dataset` (WHATWG HTML §3.2.6.5).
+pub(crate) const N_DOM_DATASET: u32 = 2563;
+/// `getElementsByTagNameNS`.
+pub(crate) const N_DOM_GET_BY_TAG_NAME_NS: u32 = 2564;
 /// `DOMParser` constructor (WHATWG DOM Parsing §3).
 pub(crate) const N_DOM_PARSER_CTOR: u32 = 2590;
 /// `DOMParser.parseFromString(str, type)`.
@@ -1065,6 +1108,22 @@ pub(crate) const N_WINDOW_ADD_LISTENER: u32 = 923;
 pub(crate) const N_WINDOW_REMOVE_LISTENER: u32 = 924;
 /// `Window.dispatchEvent`.
 pub(crate) const N_WINDOW_DISPATCH_EVENT: u32 = 925;
+/// `Document.createEvent(interface)` (WHATWG DOM §4.5, legacy).
+pub(crate) const N_DOM_CREATE_EVENT: u32 = 883;
+/// Legacy `Event.initEvent(type, bubbles, cancelable)`.
+pub(crate) const N_EVENT_INIT_EVENT: u32 = 884;
+/// Legacy `CustomEvent.initCustomEvent(type, bubbles, cancelable, detail)`.
+pub(crate) const N_EVENT_INIT_CUSTOM_EVENT: u32 = 885;
+/// Legacy `Event.srcElement` getter (alias of `target`).
+pub(crate) const N_EVENT_SRC_ELEMENT: u32 = 886;
+/// `EventTarget` constructor (WHATWG DOM §2.7).
+pub(crate) const N_EVENT_TARGET_CTOR: u32 = 887;
+/// `EventTarget.prototype.addEventListener`.
+pub(crate) const N_EVENT_TARGET_ADD_LISTENER: u32 = 888;
+/// `EventTarget.prototype.removeEventListener`.
+pub(crate) const N_EVENT_TARGET_REMOVE_LISTENER: u32 = 889;
+/// `EventTarget.prototype.dispatchEvent`.
+pub(crate) const N_EVENT_TARGET_DISPATCH_EVENT: u32 = 890;
 /// `AbortController` constructor (WHATWG DOM §3.2.1).
 pub(crate) const N_ABORT_CONTROLLER_CTOR: u32 = 850;
 /// `AbortController.prototype.signal` getter.
@@ -1093,6 +1152,20 @@ pub(crate) const N_ABORT_ADD_LISTENER: u32 = 873;
 pub(crate) const N_ABORT_REMOVE_LISTENER: u32 = 874;
 /// `AbortSignal.prototype.dispatchEvent`.
 pub(crate) const N_ABORT_DISPATCH_EVENT: u32 = 882;
+/// `AbortSignal.timeout(milliseconds)` (WHATWG DOM §3.3.5).
+pub(crate) const N_ABORT_SIGNAL_TIMEOUT: u32 = 2930;
+/// Internal timer callback for `AbortSignal.timeout`.
+pub(crate) const N_ABORT_TIMEOUT_FIRE: u32 = 2931;
+/// Internal `addEventListener` `signal`-option abort listener.
+pub(crate) const N_ABORT_SIGNAL_OPTION_FIRED: u32 = 2932;
+/// `DOMException` constructor (WHATWG Web IDL §4.4).
+pub(crate) const N_DOM_EXCEPTION: u32 = 2933;
+/// `DOMException.prototype.name`.
+pub(crate) const N_DOM_EXCEPTION_NAME: u32 = 2934;
+/// `DOMException.prototype.message`.
+pub(crate) const N_DOM_EXCEPTION_MESSAGE: u32 = 2935;
+/// `DOMException.prototype.code`.
+pub(crate) const N_DOM_EXCEPTION_CODE: u32 = 2936;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
@@ -1217,6 +1290,8 @@ pub(crate) const DOM_FORM_DATA_PROTO_ROOT: &str = "web.dom.formData.proto";
 pub(crate) const DOM_ATTR_PROTO_ROOT: &str = "web.dom.attr.proto";
 /// Hidden root of `NamedNodeMap.prototype` (WHATWG DOM §4.9).
 pub(crate) const DOM_NAMED_NODE_MAP_PROTO_ROOT: &str = "web.dom.namedNodeMap.proto";
+/// Hidden root of `DOMStringMap.prototype` (WHATWG HTML §3.2.6.5).
+pub(crate) const DOM_STRING_MAP_PROTO_ROOT: &str = "web.dom.stringMap.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 /// Hidden root of `Document.prototype`-shaped wrappers.
@@ -1257,6 +1332,68 @@ pub(crate) const DOM_PARSER_PROTO_ROOT: &str = "web.dom.parser.proto";
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
 pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto";
+/// Named root of `EventTarget.prototype` (WHATWG DOM §2.7).
+pub(crate) const DOM_EVENT_TARGET_PROTO_ROOT: &str = "web.dom.eventTarget.proto";
+/// Hidden root of the `DOMException.prototype` object (WHATWG Web IDL §4.4).
+pub(crate) const DOM_EXCEPTION_PROTO_ROOT: &str = "web.dom.exception.proto";
+/// Legacy `DOMException` names and codes (WHATWG Web IDL §4.4).
+///
+/// The `code` getter reads this table; a name that is not listed (including
+/// the names with no table entry such as `DOMStringSizeError`) answers `0`.
+pub(crate) const DOM_EXCEPTION_LEGACY_CODES: [(&str, u16); 22] = [
+    ("IndexSizeError", 1),
+    ("HierarchyRequestError", 3),
+    ("WrongDocumentError", 4),
+    ("InvalidCharacterError", 5),
+    ("NoModificationAllowedError", 7),
+    ("NotFoundError", 8),
+    ("NotSupportedError", 9),
+    ("InUseAttributeError", 10),
+    ("InvalidStateError", 11),
+    ("SyntaxError", 12),
+    ("InvalidModificationError", 13),
+    ("NamespaceError", 14),
+    ("InvalidAccessError", 15),
+    ("TypeMismatchError", 17),
+    ("SecurityError", 18),
+    ("NetworkError", 19),
+    ("AbortError", 20),
+    ("URLMismatchError", 21),
+    ("QuotaExceededError", 22),
+    ("TimeoutError", 23),
+    ("InvalidNodeTypeError", 24),
+    ("DataCloneError", 25),
+];
+
+/// The 25 legacy constants installed on both `DOMException` and
+/// `DOMException.prototype` (WHATWG Web IDL §4.4).
+pub(crate) const DOM_EXCEPTION_CONSTANTS: [(&str, u16); 25] = [
+    ("INDEX_SIZE_ERR", 1),
+    ("DOMSTRING_SIZE_ERR", 2),
+    ("HIERARCHY_REQUEST_ERR", 3),
+    ("WRONG_DOCUMENT_ERR", 4),
+    ("INVALID_CHARACTER_ERR", 5),
+    ("NO_DATA_ALLOWED_ERR", 6),
+    ("NO_MODIFICATION_ALLOWED_ERR", 7),
+    ("NOT_FOUND_ERR", 8),
+    ("NOT_SUPPORTED_ERR", 9),
+    ("INUSE_ATTRIBUTE_ERR", 10),
+    ("INVALID_STATE_ERR", 11),
+    ("SYNTAX_ERR", 12),
+    ("INVALID_MODIFICATION_ERR", 13),
+    ("NAMESPACE_ERR", 14),
+    ("INVALID_ACCESS_ERR", 15),
+    ("VALIDATION_ERR", 16),
+    ("TYPE_MISMATCH_ERR", 17),
+    ("SECURITY_ERR", 18),
+    ("NETWORK_ERR", 19),
+    ("ABORT_ERR", 20),
+    ("URL_MISMATCH_ERR", 21),
+    ("QUOTA_EXCEEDED_ERR", 22),
+    ("TIMEOUT_ERR", 23),
+    ("INVALID_NODE_TYPE_ERR", 24),
+    ("DATA_CLONE_ERR", 25),
+];
 /// Hidden root of `TreeWalker.prototype` (WHATWG DOM §6.2).
 pub(crate) const DOM_TREE_WALKER_PROTO_ROOT: &str = "web.dom.treeWalker.proto";
 /// Hidden root of the event listener registry (one record array per listener).
@@ -5443,6 +5580,7 @@ pub(crate) fn call<'gc>(
         N_DOM_MATCHES => vm.dom_matches(this, arg(0)),
         N_DOM_CLOSEST => vm.dom_closest(this, arg(0)),
         N_DOM_GET_BY_TAG_NAME => vm.dom_get_elements_by_tag_name(this, arg(0)),
+        N_DOM_GET_BY_TAG_NAME_NS => vm.dom_get_elements_by_tag_name_ns(this, arg(0), arg(1)),
         N_DOM_GET_BY_CLASS_NAME => vm.dom_get_elements_by_class_name(this, arg(0)),
         N_DOM_APPEND_CHILD => {
             let value = vm.dom_append_child(this, arg(0))?;
@@ -5541,6 +5679,22 @@ pub(crate) fn call<'gc>(
         N_DOM_ATTR_VALUE_SET => vm.dom_attr_set_value(this, arg(0)),
         N_DOM_ATTR_OWNER_ELEMENT => vm.dom_attr_owner_element(this),
         N_DOM_ATTR_SPECIFIED => vm.dom_attr_specified(this),
+        N_DOM_ATTR_NODE_TYPE => vm.dom_attr_node_type(this),
+        N_DOM_ATTR_NODE_NAME => vm.dom_attr_node_name(this),
+        N_DOM_ATTR_NODE_VALUE => vm.dom_attr_node_value(this),
+        N_DOM_ATTR_NODE_VALUE_SET => vm.dom_attr_set_node_value(this, arg(0)),
+        N_DOM_ATTR_TEXT_CONTENT => vm.dom_attr_text_content(this),
+        N_DOM_ATTR_TEXT_CONTENT_SET => vm.dom_attr_set_text_content(this, arg(0)),
+        N_DOM_ATTR_OWNER_DOCUMENT => vm.dom_attr_owner_document(this),
+        N_DOM_ATTR_NULL_PARENT => vm.dom_attr_null_parent(this),
+        N_DOM_ATTR_NULL_SIBLING => vm.dom_attr_null_sibling(this),
+        N_DOM_ATTR_CHILD_NODES => vm.dom_attr_child_nodes(this),
+        N_DOM_ATTR_IS_CONNECTED => vm.dom_attr_not_connected(this),
+        N_DOM_ATTR_CLONE_NODE => vm.dom_attr_clone_node(this, arg(0)),
+        N_DOM_IS_SAME_NODE => vm.dom_is_same_node(this, arg(0)),
+        N_DOM_IS_EQUAL_NODE => vm.dom_is_equal_node(this, arg(0)),
+        N_DOM_LOOKUP_NAMESPACE_URI => vm.dom_lookup_namespace_uri(this, arg(0)),
+        N_DOM_IS_DEFAULT_NAMESPACE => vm.dom_is_default_namespace(this, arg(0)),
         N_DOM_ATTR_MAP_LENGTH => vm.dom_attribute_map_length(this),
         N_DOM_ATTR_MAP_ITEM => vm.dom_attribute_map_item(this, arg(0)),
         N_DOM_ATTR_MAP_GET_NAMED_ITEM => vm.dom_attribute_map_get_named_item(this, arg(0)),
@@ -5582,6 +5736,7 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCTYPE_SYSTEM_ID => vm.dom_doctype_system_id(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
+        N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
         N_DOM_INNER_HTML_SET => {
             let value = vm.dom_set_inner_html(this, arg(0))?;
@@ -5596,6 +5751,7 @@ pub(crate) fn call<'gc>(
         N_DOM_CLASS_NAME => vm.dom_class_name(this),
         N_DOM_CLASS_NAME_SET => vm.dom_set_class_name_observed(this, arg(0)),
         N_DOM_ATTRIBUTES => vm.dom_attributes(this),
+        N_DOM_DATASET => vm.dom_element_dataset(this),
         N_DOM_HAS_ATTRIBUTE => vm.dom_has_attribute(this, arg(0)),
         N_DOM_REMOVE_ATTRIBUTE => vm.dom_remove_attribute_observed(this, arg(0)),
         N_DOM_GET_ATTRIBUTE_NAMES => vm.dom_get_attribute_names(this),
@@ -5651,6 +5807,8 @@ pub(crate) fn call<'gc>(
         N_DOM_DELETE_DATA => vm.dom_delete_data(this, arg(0), arg(1), args.len()),
         N_DOM_REPLACE_DATA => vm.dom_replace_data(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_SUBSTRING_DATA => vm.dom_substring_data(this, arg(0), arg(1), args.len()),
+        N_DOM_SPLIT_TEXT => vm.dom_split_text(this, arg(0), args.len()),
+        N_DOM_NORMALIZE => vm.dom_normalize(this),
         N_DOM_BEFORE => vm.dom_before(this, args),
         N_DOM_AFTER => vm.dom_after(this, args),
         N_DOM_REPLACE_WITH => vm.dom_replace_with(this, args),
@@ -5784,6 +5942,22 @@ pub(crate) fn call<'gc>(
         N_DOM_CUSTOM_EVENT => {
             vm.dom_event_constructor(arg(0), arg(1), new_target, construct, true, args.len())
         }
+        N_DOM_CREATE_EVENT => vm.dom_document_create_event(this, arg(0), args.len()),
+        N_EVENT_INIT_EVENT => vm.dom_event_init_event(this, arg(0), arg(1), arg(2), args.len()),
+        N_EVENT_INIT_CUSTOM_EVENT => {
+            vm.dom_event_init_custom_event(this, arg(0), arg(1), arg(2), arg(3), args.len())
+        }
+        N_EVENT_SRC_ELEMENT => vm.dom_event_target(this, false),
+        N_EVENT_TARGET_CTOR => vm.dom_event_target_constructor(new_target, construct),
+        N_EVENT_TARGET_ADD_LISTENER => {
+            vm.dom_event_target_add_listener(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_EVENT_TARGET_REMOVE_LISTENER => {
+            vm.dom_event_target_remove_listener(this, arg(0), arg(1), arg(2), args.len())
+        }
+        N_EVENT_TARGET_DISPATCH_EVENT => {
+            vm.dom_event_target_dispatch_event(this, arg(0), args.len())
+        }
         N_EVENT_PREVENT_DEFAULT => vm.dom_event_prevent_default(this),
         N_EVENT_STOP_PROPAGATION => vm.dom_event_stop_propagation(this),
         N_EVENT_STOP_IMMEDIATE => vm.dom_event_stop_immediate(this),
@@ -5813,6 +5987,15 @@ pub(crate) fn call<'gc>(
         N_ABORT_SIGNAL_ONABORT_SET => vm.abort_signal_set_onabort(this, arg(0)),
         N_ABORT_SIGNAL_ABORT_STATIC => vm.abort_signal_abort_static(callee, arg(0), args.len()),
         N_ABORT_SIGNAL_ANY => vm.abort_signal_any(callee, arg(0)),
+        N_ABORT_SIGNAL_TIMEOUT => vm.abort_signal_timeout(callee, arg(0), args.len()),
+        N_ABORT_TIMEOUT_FIRE => vm.abort_timeout_fire(callee),
+        N_ABORT_SIGNAL_OPTION_FIRED => vm.abort_signal_option_fired(callee),
+        N_DOM_EXCEPTION => {
+            vm.dom_exception_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_DOM_EXCEPTION_NAME => vm.dom_exception_name(this),
+        N_DOM_EXCEPTION_MESSAGE => vm.dom_exception_message(this),
+        N_DOM_EXCEPTION_CODE => vm.dom_exception_code(this),
         N_ABORT_ADD_LISTENER => vm.abort_add_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_ABORT_REMOVE_LISTENER => {
             vm.abort_remove_listener(this, arg(0), arg(1), arg(2), args.len())
@@ -13111,6 +13294,9 @@ pub(crate) struct InstalledDom {
     pub html_div_proto: Root<JsCell>,
     pub html_span_proto: Root<JsCell>,
     pub html_unknown_proto: Root<JsCell>,
+    /// The remaining HTML element interface prototypes, keyed by their
+    /// interface name; `dom_element_proto_root` looks them up by tag.
+    pub html_interfaces: Vec<(&'static str, Root<JsCell>)>,
     pub character_data_proto: Root<JsCell>,
     pub text_proto: Root<JsCell>,
     pub document_proto: Root<JsCell>,
@@ -13144,8 +13330,11 @@ pub(crate) struct InstalledDom {
     pub form_data_proto: Root<JsCell>,
     pub attr_proto: Root<JsCell>,
     pub named_node_map_proto: Root<JsCell>,
+    pub string_map_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
+    pub event_target_proto: Root<JsCell>,
+    pub dom_exception_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
     pub last_error: Root<JsCell>,
     pub click_in_progress: Root<JsCell>,
@@ -13220,6 +13409,7 @@ pub(crate) fn install_dom(
     let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
     let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
     let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let error_proto = scope.handle_from_named_root::<JsCell>("error.proto")?;
 
     let node_proto = ordinary(scope)?;
     set_proto(scope, node_proto, object_proto)?;
@@ -13294,6 +13484,26 @@ pub(crate) fn install_dom(
                 length: 0,
             },
             Method {
+                name: "isSameNode",
+                id: N_DOM_IS_SAME_NODE,
+                length: 1,
+            },
+            Method {
+                name: "isEqualNode",
+                id: N_DOM_IS_EQUAL_NODE,
+                length: 1,
+            },
+            Method {
+                name: "lookupNamespaceURI",
+                id: N_DOM_LOOKUP_NAMESPACE_URI,
+                length: 1,
+            },
+            Method {
+                name: "isDefaultNamespace",
+                id: N_DOM_IS_DEFAULT_NAMESPACE,
+                length: 1,
+            },
+            Method {
                 name: "remove",
                 id: N_DOM_REMOVE,
                 length: 0,
@@ -13327,6 +13537,13 @@ pub(crate) fn install_dom(
                 name: "dispatchEvent",
                 id: N_DOM_DISPATCH_EVENT,
                 length: 1,
+            },
+            // WHATWG DOM §4.4: `normalize()` merges contiguous `Text`
+            // descendants and drops the empty ones.
+            Method {
+                name: "normalize",
+                id: N_DOM_NORMALIZE,
+                length: 0,
             },
         ],
     )?;
@@ -13460,6 +13677,15 @@ pub(crate) fn install_dom(
     mutate(scope, html_element_ctor, |cell, _| {
         cell.native_id = N_DOM_HTML_ELEMENT_CTOR;
     })?;
+    // WHATWG HTML §3.2.6.5: `[SameObject] readonly attribute DOMStringMap
+    // dataset`, the live view of the element's `data-*` attributes.
+    def_accessor(
+        scope,
+        html_element_proto,
+        "dataset",
+        N_DOM_DATASET,
+        function_proto,
+    )?;
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
     let html_div_ctor = def_interface(
@@ -13487,6 +13713,43 @@ pub(crate) fn install_dom(
         function_proto,
         Some(html_element_ctor),
     )?;
+    // Every other HTML element interface (WHATWG HTML §4.4). Each is an
+    // interface object whose prototype chains through `HTMLElement.prototype`
+    // (or through its parent interface, `HTMLAudioElement` ->
+    // `HTMLMediaElement`), and the hidden proto is registered as a named root
+    // under the interface's own name so `dom_element_proto_root` can select it
+    // by tag.
+    let mut html_interface_protos = Vec::with_capacity(HTML_INTERFACES.len());
+    for _ in HTML_INTERFACES {
+        html_interface_protos.push(ordinary(scope)?);
+    }
+    for (index, interface) in HTML_INTERFACES.iter().enumerate() {
+        let parent = interface
+            .parent
+            .and_then(|name| HTML_INTERFACES.iter().position(|entry| entry.name == name))
+            .map_or(html_element_proto, |parent| html_interface_protos[parent]);
+        set_proto(scope, html_interface_protos[index], parent)?;
+    }
+    let mut html_interfaces: Vec<(&'static str, Root<JsCell>)> =
+        Vec::with_capacity(HTML_INTERFACES.len());
+    let mut html_interface_ctors = vec![None; HTML_INTERFACES.len()];
+    for (index, interface) in HTML_INTERFACES.iter().enumerate() {
+        let parent = interface
+            .parent
+            .and_then(|name| HTML_INTERFACES.iter().position(|entry| entry.name == name))
+            .and_then(|parent| html_interface_ctors[parent])
+            .unwrap_or(html_element_ctor);
+        let ctor = def_interface(
+            scope,
+            interface.name,
+            html_interface_protos[index],
+            function_proto,
+            Some(parent),
+        )?;
+        def_gc(scope, global, interface.name, ctor, true, false, true)?;
+        html_interface_ctors[index] = Some(ctor);
+        html_interfaces.push((interface.name, scope.root(html_interface_protos[index])?));
+    }
     install(
         scope,
         element_proto,
@@ -13539,6 +13802,11 @@ pub(crate) fn install_dom(
                 name: "getElementsByTagName",
                 id: N_DOM_GET_BY_TAG_NAME,
                 length: 1,
+            },
+            Method {
+                name: "getElementsByTagNameNS",
+                id: N_DOM_GET_BY_TAG_NAME_NS,
+                length: 2,
             },
             Method {
                 name: "getElementsByClassName",
@@ -13795,6 +14063,11 @@ pub(crate) fn install_dom(
                 length: 2,
             },
             Method {
+                name: "createEvent",
+                id: N_DOM_CREATE_EVENT,
+                length: 1,
+            },
+            Method {
                 name: "getElementById",
                 id: N_DOM_GET_BY_ID,
                 length: 1,
@@ -13814,6 +14087,11 @@ pub(crate) fn install_dom(
                 name: "getElementsByTagName",
                 id: N_DOM_GET_BY_TAG_NAME,
                 length: 1,
+            },
+            Method {
+                name: "getElementsByTagNameNS",
+                id: N_DOM_GET_BY_TAG_NAME_NS,
+                length: 2,
             },
             Method {
                 name: "getElementsByClassName",
@@ -14069,6 +14347,20 @@ pub(crate) fn install_dom(
     )?;
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
+    install(
+        scope,
+        text_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        // WHATWG DOM §4.11: `splitText(offset)` is declared by `Text`, not by
+        // `CharacterData`, so only a `Text` wrapper reaches it.
+        &[Method {
+            name: "splitText",
+            id: N_DOM_SPLIT_TEXT,
+            length: 1,
+        }],
+    )?;
     let text_ctor = def_constructible_interface(
         scope,
         "Text",
@@ -15326,9 +15618,65 @@ pub(crate) fn install_dom(
         ("namespaceURI", N_DOM_ATTR_NAMESPACE_URI),
         ("ownerElement", N_DOM_ATTR_OWNER_ELEMENT),
         ("specified", N_DOM_ATTR_SPECIFIED),
+        // WHATWG DOM §4.9: `Attr` is a `Node`, so the node-shaped surface is
+        // installed here rather than inherited from `Node.prototype`; those
+        // handlers brand-check a node handle, which an attribute does not have.
+        ("nodeType", N_DOM_ATTR_NODE_TYPE),
+        ("nodeName", N_DOM_ATTR_NODE_NAME),
+        ("ownerDocument", N_DOM_ATTR_OWNER_DOCUMENT),
+        ("parentNode", N_DOM_ATTR_NULL_PARENT),
+        ("parentElement", N_DOM_ATTR_NULL_PARENT),
+        ("previousSibling", N_DOM_ATTR_NULL_SIBLING),
+        ("nextSibling", N_DOM_ATTR_NULL_SIBLING),
+        ("firstChild", N_DOM_ATTR_NULL_SIBLING),
+        ("lastChild", N_DOM_ATTR_NULL_SIBLING),
+        ("childNodes", N_DOM_ATTR_CHILD_NODES),
+        ("isConnected", N_DOM_ATTR_IS_CONNECTED),
     ] {
         def_accessor(scope, attr_proto, key, id, function_proto)?;
     }
+    for (key, get_id, set_id) in [
+        (
+            "nodeValue",
+            N_DOM_ATTR_NODE_VALUE,
+            N_DOM_ATTR_NODE_VALUE_SET,
+        ),
+        (
+            "textContent",
+            N_DOM_ATTR_TEXT_CONTENT,
+            N_DOM_ATTR_TEXT_CONTENT_SET,
+        ),
+    ] {
+        let getter = make_fn(
+            scope,
+            &format!("get {key}"),
+            0,
+            get_id,
+            function_proto,
+            false,
+        )?;
+        let setter = make_fn(
+            scope,
+            &format!("set {key}"),
+            1,
+            set_id,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair(scope, attr_proto, key, Some(getter), Some(setter))?;
+    }
+    install(
+        scope,
+        attr_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "cloneNode",
+            id: N_DOM_ATTR_CLONE_NODE,
+            length: 0,
+        }],
+    )?;
     def_brand(scope, attr_proto, string_proto, "Attr")?;
     let attr_ctor = def_interface(scope, "Attr", attr_proto, function_proto, None)?;
 
@@ -15395,6 +15743,20 @@ pub(crate) fn install_dom(
         function_proto,
         None,
     )?;
+
+    // `DOMStringMap` (WHATWG HTML §3.2.6.5) has no interface members: every
+    // property is a `data-*` named getter/setter/deleter, which the interpreter
+    // serves from the associated element's live attribute list.
+    let string_map_proto = ordinary(scope)?;
+    set_proto(scope, string_map_proto, object_proto)?;
+    def_brand(scope, string_map_proto, string_proto, "DOMStringMap")?;
+    let string_map_ctor = def_interface(
+        scope,
+        "DOMStringMap",
+        string_map_proto,
+        function_proto,
+        None,
+    )?;
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
     let event_proto = ordinary(scope)?;
@@ -15402,12 +15764,12 @@ pub(crate) fn install_dom(
     for (key, id) in [
         ("type", N_EVENT_TYPE),
         ("target", N_EVENT_TARGET),
+        ("srcElement", N_EVENT_SRC_ELEMENT),
         ("currentTarget", N_EVENT_CURRENT_TARGET),
         ("eventPhase", N_EVENT_PHASE),
         ("bubbles", N_EVENT_BUBBLES),
         ("cancelable", N_EVENT_CANCELABLE),
         ("defaultPrevented", N_EVENT_DEFAULT_PREVENTED),
-        ("isTrusted", N_EVENT_IS_TRUSTED),
         ("timeStamp", N_EVENT_TIME_STAMP),
     ] {
         def_accessor(scope, event_proto, key, id, function_proto)?;
@@ -15459,6 +15821,11 @@ pub(crate) fn install_dom(
                 id: N_EVENT_COMPOSED_PATH,
                 length: 0,
             },
+            Method {
+                name: "initEvent",
+                id: N_EVENT_INIT_EVENT,
+                length: 1,
+            },
         ],
     )?;
     def_brand(scope, event_proto, string_proto, "Event")?;
@@ -15508,6 +15875,18 @@ pub(crate) fn install_dom(
         N_EVENT_DETAIL,
         function_proto,
     )?;
+    install(
+        scope,
+        custom_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "initCustomEvent",
+            id: N_EVENT_INIT_CUSTOM_EVENT,
+            length: 1,
+        }],
+    )?;
     def_brand(scope, custom_event_proto, string_proto, "CustomEvent")?;
     let custom_event_ctor = make_fn(
         scope,
@@ -15554,6 +15933,11 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    // `DOMException` is the error type of every DOM algorithm, and the default
+    // `AbortError`/`TimeoutError` reasons must satisfy `instanceof DOMException`
+    // (WHATWG Web IDL §4.4, WHATWG DOM §3.3.2).
+    let dom_exception_proto =
+        install_dom_exception(scope, global, error_proto, string_proto, function_proto)?;
     // `AbortSignal` is an `EventTarget` and its abort event is a real DOM
     // `Event`, so the abort interfaces are installed with the document's
     // platform objects (WHATWG DOM §3.2–§3.3).
@@ -15568,6 +15952,83 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
+    // `Event.prototype.isTrusted` is `[LegacyUnforgeable]` (WHATWG DOM §2.2),
+    // so every event carries its own accessor. One shared getter function keeps
+    // two events' descriptors identical, and the hidden cache owns it for the
+    // event allocators.
+    let is_trusted_getter = make_fn(
+        scope,
+        "get isTrusted",
+        0,
+        N_EVENT_IS_TRUSTED,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        event_proto,
+        "isTrusted",
+        Some(is_trusted_getter),
+        None,
+    )?;
+    def_gc(
+        scope,
+        cache,
+        "event.isTrusted.getter",
+        is_trusted_getter,
+        true,
+        false,
+        true,
+    )?;
+
+    // `EventTarget` (WHATWG DOM §2.7). An author-created target has no tree
+    // position, so it dispatches on a one-entry path; its listener records live
+    // in the same shared registry under the opaque key in its cell `text`.
+    let event_target_proto = ordinary(scope)?;
+    set_proto(scope, event_target_proto, object_proto)?;
+    def_brand(scope, event_target_proto, string_proto, "EventTarget")?;
+    let event_target_ctor = def_constructible_interface(
+        scope,
+        "EventTarget",
+        0,
+        N_EVENT_TARGET_CTOR,
+        event_target_proto,
+        function_proto,
+        None,
+    )?;
+    install(
+        scope,
+        event_target_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "addEventListener",
+                id: N_EVENT_TARGET_ADD_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "removeEventListener",
+                id: N_EVENT_TARGET_REMOVE_LISTENER,
+                length: 2,
+            },
+            Method {
+                name: "dispatchEvent",
+                id: N_EVENT_TARGET_DISPATCH_EVENT,
+                length: 1,
+            },
+        ],
+    )?;
+    def_gc(
+        scope,
+        global,
+        "EventTarget",
+        event_target_ctor,
+        true,
+        false,
+        true,
+    )?;
     // `document.implementation` is `[SameObject]` per Document (WHATWG DOM §4.7).
     // The wrapper cache keys it by document handle, exactly like node wrappers,
     // so a second Document gets its own instance.
@@ -15702,6 +16163,9 @@ pub(crate) fn install_dom(
     if body.is_some() {
         def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
     }
+    // `Document.head` answers from the receiver's own tree, so a second
+    // document (`DOMParser`, `createHTMLDocument`) reports its own head.
+    def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
     def_gc_key(
         scope,
         cache,
@@ -15806,6 +16270,7 @@ pub(crate) fn install_dom(
         ("FormData", form_data_ctor),
         ("Attr", attr_ctor),
         ("NamedNodeMap", named_node_map_ctor),
+        ("DOMStringMap", string_map_ctor),
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
@@ -15821,6 +16286,7 @@ pub(crate) fn install_dom(
         html_div_proto: scope.root(html_div_proto)?,
         html_span_proto: scope.root(html_span_proto)?,
         html_unknown_proto: scope.root(html_unknown_proto)?,
+        html_interfaces,
         character_data_proto: scope.root(character_data_proto)?,
         text_proto: scope.root(text_proto)?,
         document_proto: scope.root(document_proto)?,
@@ -15854,12 +16320,58 @@ pub(crate) fn install_dom(
         form_data_proto: scope.root(form_data_proto)?,
         attr_proto: scope.root(attr_proto)?,
         named_node_map_proto: scope.root(named_node_map_proto)?,
+        string_map_proto: scope.root(string_map_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
+        event_target_proto: scope.root(event_target_proto)?,
+        dom_exception_proto: scope.root(dom_exception_proto)?,
         listeners: scope.root(listeners)?,
         last_error: scope.root(last_error)?,
         click_in_progress: scope.root(click_in_progress)?,
     })
+}
+
+/// Installs `DOMException` (WHATWG Web IDL §4.4) and returns its prototype.
+///
+/// The prototype inherits `Error.prototype`, so `instanceof Error` and the
+/// inherited `stack` accessor keep working. Instances created by
+/// [`crate::exec::Interp::dom_exception_value`] and by the constructor are
+/// branded error cells whose `name`/`message` slots feed the three accessors;
+/// the 25 legacy codes are constants on both the interface object and the
+/// prototype.
+fn install_dom_exception<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    error_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, error_proto)?;
+    for (key, id) in [
+        ("name", N_DOM_EXCEPTION_NAME),
+        ("message", N_DOM_EXCEPTION_MESSAGE),
+        ("code", N_DOM_EXCEPTION_CODE),
+    ] {
+        def_accessor(scope, proto, key, id, function_proto)?;
+    }
+    def_brand(scope, proto, string_proto, "DOMException")?;
+    let ctor = def_constructible_interface(
+        scope,
+        "DOMException",
+        0,
+        N_DOM_EXCEPTION,
+        proto,
+        function_proto,
+        None,
+    )?;
+    for (name, code) in DOM_EXCEPTION_CONSTANTS {
+        let bits = value::float_bits(f64::from(code));
+        def_num(scope, ctor, name, bits, false, false, false)?;
+        def_num(scope, proto, name, bits, false, false, false)?;
+    }
+    def_gc(scope, global, "DOMException", ctor, true, false, true)?;
+    Ok(proto)
 }
 
 /// Installs `AbortController` / `AbortSignal` (WHATWG DOM §3.2–§3.3).
@@ -15979,6 +16491,7 @@ fn install_abort<'gc>(
     for (name, length, id) in [
         ("abort", 0, N_ABORT_SIGNAL_ABORT_STATIC),
         ("any", 1, N_ABORT_SIGNAL_ANY),
+        ("timeout", 1, N_ABORT_SIGNAL_TIMEOUT),
     ] {
         let function = make_fn(scope, name, length, id, function_proto, false)?;
         mutate(scope, function, |cell, token| {

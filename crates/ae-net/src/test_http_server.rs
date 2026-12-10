@@ -142,6 +142,21 @@ impl ScriptedServer {
     /// Returns bind errors, or the listener setup failure.
     pub(crate) fn start(responses: Vec<ScriptedResponse>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
+        Self::start_on(listener, responses)
+    }
+
+    /// Serves `responses` on an already-bound listener.
+    ///
+    /// Tests that must know a server's address before its script is written
+    /// (cross-origin redirect chains) bind the listeners first, then start the
+    /// servers so each `Location` can name the other.
+    ///
+    /// # Errors
+    /// Returns the listener setup failure.
+    pub(crate) fn start_on(
+        listener: TcpListener,
+        responses: Vec<ScriptedResponse>,
+    ) -> io::Result<Self> {
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));

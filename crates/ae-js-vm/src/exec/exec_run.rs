@@ -580,6 +580,7 @@ impl<'gc> Interp<'gc> {
             web_storage_host: None,
             console_host: None,
             dom_host: None,
+            dom_active_traversers: Vec::new(),
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),

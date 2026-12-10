@@ -53,8 +53,10 @@ use ae_storage::StorageError;
 /// Public so a host that installs the realm's `document` can keep the shared
 /// [`dom::DocumentRef`] for devtools and embedder inspection.
 pub mod dom;
+mod event_loop;
 mod storage;
 
+pub use event_loop::{PumpReport, PumpTurn};
 pub use storage::{
     StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,
     WebStorageError, WebStorageEvent, WebStorageRuntime,

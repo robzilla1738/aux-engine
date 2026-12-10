@@ -1,9 +1,9 @@
-//! Character data replacement, text splitting, and `Range.deleteContents`.
+//! Character data replacement and text splitting.
 //!
-//! Spec: WHATWG DOM replace data, split a `Text` node, and `deleteContents`.
-//! `characterData` records carry the previous data. Processing-instruction
-//! attribute updates and the children-changed extension point have no
-//! implementor here. `normalize()` is absent.
+//! Spec: WHATWG DOM replace data and split a `Text` node. `characterData`
+//! records carry the previous data. Processing-instruction attribute updates and
+//! the children-changed extension point have no implementor here. `normalize()`
+//! lives in [`super::normalize`] and `Range.deleteContents` in [`super::range`].
 
 use ae_base::NodeSlot;
 
@@ -76,12 +76,15 @@ impl Document {
     /// same data split; §4.11 exposes `splitText` only on `Text`, so the comment form
     /// is this model's character-data split used by Range extraction (§5.6).
     ///
+    /// A node with no parent still splits: §4.11 step 7 guards only the insertion
+    /// and the parent-offset live range steps, so the new node is returned
+    /// detached.
+    ///
     /// # Errors
     /// Returns [`DomError::TypeMismatch`] when `node` is neither text nor comment
-    /// (a document type is not splittable), [`DomError::InvalidState`] when `node`
-    /// has no parent, [`DomError::IndexSize`] when `offset` is past the data or
-    /// would split a scalar, and [`DomError::HierarchyRequest`] when a text node's
-    /// parent is the document.
+    /// (a document type is not splittable), [`DomError::IndexSize`] when `offset`
+    /// is past the data or would split a scalar, and
+    /// [`DomError::HierarchyRequest`] when a text node's parent is the document.
     pub fn split_text(&mut self, node: NodeSlot, offset: u32) -> Result<NodeSlot, DomError> {
         let data = self.character_data(node)?.to_owned();
         let length = unit_len(&data)?;
@@ -89,24 +92,28 @@ impl Document {
             return Err(DomError::IndexSize);
         }
         let start = byte_index(&data, offset)?;
-        let parent = self.parent(node)?.ok_or(DomError::InvalidState)?;
         let index = self.must(node)?;
         let is_comment = self.columns.kind[index] == NodeKind::Comment;
-        let parent_index = self.must(parent)?;
-        if !is_comment && self.columns.kind[parent_index] == NodeKind::Document {
-            return Err(DomError::HierarchyRequest);
+        let parent = self.parent(node)?;
+        if let Some(parent) = parent {
+            let parent_index = self.must(parent)?;
+            if !is_comment && self.columns.kind[parent_index] == NodeKind::Document {
+                return Err(DomError::HierarchyRequest);
+            }
         }
         let new_node = if is_comment {
             self.create_comment(&data[start..])?
         } else {
             self.create_text(&data[start..])?
         };
-        let next = self.next_sibling(node)?;
-        match next {
-            Some(reference) => self.insert_before(parent, new_node, reference)?,
-            None => self.append_child(parent, new_node)?,
-        };
-        self.live_range_split_text(node, new_node, offset)?;
+        if let Some(parent) = parent {
+            let next = self.next_sibling(node)?;
+            match next {
+                Some(reference) => self.insert_before(parent, new_node, reference)?,
+                None => self.append_child(parent, new_node)?,
+            };
+            self.live_range_split_text(node, new_node, offset)?;
+        }
         let count = length.checked_sub(offset).ok_or(DomError::IndexSize)?;
         self.replace_data(node, offset, count, "")?;
         Ok(new_node)
@@ -375,10 +382,10 @@ mod tests {
 
         assert_eq!(document.split_text(text, 4), Err(DomError::IndexSize));
         let detached = document.create_text("lonely")?;
-        assert_eq!(
-            document.split_text(detached, 1),
-            Err(DomError::InvalidState)
-        );
+        let detached_tail = document.split_text(detached, 2)?;
+        assert_eq!(document.text(detached)?, "lo");
+        assert_eq!(document.text(detached_tail)?, "nely");
+        assert_eq!(document.parent(detached_tail)?, None);
         Ok(())
     }
 

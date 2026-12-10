@@ -1901,8 +1901,8 @@ impl<'a> TreeBuilder<'a> {
 
     pub(super) fn check_body_end(&mut self) {
         const OK: &[&str] = &[
-            "dd", "dt", "li", "optgroup", "option", "p", "rp", "rt", "tbody", "td", "tfoot", "th",
-            "thead", "tr", "body", "html",
+            "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc", "tbody", "td",
+            "tfoot", "th", "thead", "tr", "body", "html",
         ];
         for &element in &self.open_elements {
             let ok = self

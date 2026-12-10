@@ -90,11 +90,10 @@ use crate::native::{
     DOM_CACHE_ROOT, DOM_CLICK_IN_PROGRESS_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT,
     DOM_DOCUMENT_PROTO_ROOT, DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT,
     DOM_HTML_BUTTON_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT, DOM_HTML_DIV_PROTO_ROOT,
-    DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT,
-    DOM_HTML_INPUT_PROTO_ROOT, DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT,
-    DOM_HTML_SPAN_PROTO_ROOT, DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT,
-    DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT,
-    DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT, DOM_HTML_INPUT_PROTO_ROOT,
+    DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
+    DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT, DOM_NODE_LIST_PROTO_ROOT,
+    DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -116,6 +115,10 @@ const COLLECTION_CHILDREN: u32 = 2;
 const COLLECTION_TAG_NAME: u32 = 3;
 /// A live `HTMLCollection` over the scope's `getElementsByClassName` matches.
 const COLLECTION_CLASS_NAME: u32 = 4;
+/// A live `HTMLCollection` over the scope's `getElementsByTagNameNS` matches.
+/// The namespace rides `name` (`""` is the null namespace, `"*"` any) and the
+/// local name rides `keys[0]`.
+const COLLECTION_TAG_NAME_NS: u32 = 5;
 
 /// The HTML namespace, WHATWG Infra §6.
 pub(crate) const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
@@ -193,11 +196,13 @@ impl<'gc> Interp<'gc> {
 
     /// The prototype root for an element wrapper.
     ///
-    /// Spec: WHATWG DOM §4.6 (`Element`) and WHATWG HTML §4.4 (`HTMLElement` and
-    /// its element-specific interfaces). An HTML-namespace element takes the
-    /// interface for its local name when this tier installs one and otherwise
-    /// falls back to `HTMLElement.prototype`; an element in any other namespace
-    /// (SVG, MathML, a null namespace) stays on the generic
+    /// Spec: WHATWG DOM §1.4 "create an element" and §4.6 (`Element`), and
+    /// WHATWG HTML §4.4 (`HTMLElement` and its element-specific interfaces). An
+    /// HTML-namespace element takes the interface for its local name when this
+    /// tier installs one, `HTMLUnknownElement.prototype` when the name has no
+    /// interface (an upper-case or otherwise unmapped name), and the generic
+    /// `HTMLElement.prototype` for a valid custom element name; an element in
+    /// any other namespace (SVG, MathML, a null namespace) stays on the generic
     /// `Element.prototype`.
     fn dom_element_proto_root(&mut self, handle: u64) -> Result<&'static str, Fail<'gc>> {
         let namespace = self.dom_host_call(|host| host.namespace_uri(handle))?;
@@ -215,7 +220,10 @@ impl<'gc> Interp<'gc> {
             "option" => DOM_HTML_OPTION_PROTO_ROOT,
             "button" => DOM_HTML_BUTTON_PROTO_ROOT,
             "fieldset" => DOM_HTML_FIELDSET_PROTO_ROOT,
-            _ => DOM_HTML_ELEMENT_PROTO_ROOT,
+            _ => match crate::exec::dom_nodes_interfaces::proto_root_for_tag(&local_name) {
+                Some(root) => root,
+                None => crate::native::DOM_HTML_UNKNOWN_PROTO_ROOT,
+            },
         })
     }
 
@@ -292,6 +300,9 @@ impl<'gc> Interp<'gc> {
         let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
             let node = self.dom_node_or_text(*value, document)?;
+            if self.dom_host_call(|host| host.parent(node))?.is_some() {
+                self.dom_pre_remove_node(node)?;
+            }
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -607,10 +618,18 @@ impl<'gc> Interp<'gc> {
     ///
     /// A live collection re-runs its `(scope, query)` host call on every read;
     /// a snapshot collection reads the wrappers captured at creation.
-    fn dom_collection_handles(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<u64>, Fail<'gc>> {
-        let (source, scope_text, argument) = {
+    pub(crate) fn dom_collection_handles(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Vec<u64>, Fail<'gc>> {
+        let (source, scope_text, argument, local_name) = {
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            (object.iter_index, object.text.clone(), object.name.clone())
+            (
+                object.iter_index,
+                object.text.clone(),
+                object.name.clone(),
+                object.keys.first().cloned().unwrap_or_default(),
+            )
         };
         if source == COLLECTION_SNAPSHOT {
             let items = match self
@@ -649,6 +668,16 @@ impl<'gc> Interp<'gc> {
             }
             COLLECTION_CLASS_NAME => {
                 self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
+            }
+            COLLECTION_TAG_NAME_NS => {
+                let namespace = if argument.is_empty() {
+                    None
+                } else {
+                    Some(argument.as_str())
+                };
+                self.dom_host_call(|host| {
+                    host.get_elements_by_tag_name_ns(scope, namespace, &local_name)
+                })
             }
             _ => Err(host("DOM collection has an unknown source")),
         }
@@ -866,6 +895,38 @@ impl<'gc> Interp<'gc> {
         )
     }
 
+    /// `getElementsByTagNameNS(namespace, localName)`, WHATWG DOM §4.2.6.
+    ///
+    /// `namespace` is nullable; the empty string is the null namespace (the
+    /// spec normalises it) and `"*"` is the wildcard. Both query strings live on
+    /// the collection cell: the namespace in `name` (`""` meaning null) and the
+    /// local name in `keys[0]`, so every later read still re-runs the host query.
+    pub(crate) fn dom_get_elements_by_tag_name_ns(
+        &mut self,
+        this: Val<'gc>,
+        namespace: Val<'gc>,
+        local_name: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let scope = self.dom_document_or_element_handle(this)?;
+        let namespace = self.dom_namespace_argument(namespace)?.unwrap_or_default();
+        let local_name = self.to_string(local_name)?;
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_HTML_COLLECTION_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
+            cell.proto = token.field(proto);
+            cell.text = scope.to_string();
+            namespace.clone_into(&mut cell.name);
+            cell.keys = vec![local_name];
+            cell.iter_index = COLLECTION_TAG_NAME_NS;
+            cell.primitive_id = 1;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
     pub(crate) fn dom_get_elements_by_class_name(
         &mut self,
         this: Val<'gc>,
@@ -926,6 +987,9 @@ impl<'gc> Interp<'gc> {
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(child)?;
         let child = self.dom_node_argument(child)?;
+        if self.dom_host_call(|host| host.parent(child))?.is_some() {
+            self.dom_pre_remove_node(child)?;
+        }
         self.dom_host_call(|host| host.append_child(parent, child))?;
         self.dom_wrap(child)
     }
@@ -937,6 +1001,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
         let child = self.dom_node_argument(child)?;
+        self.dom_pre_remove_child_of(parent, child)?;
         self.dom_host_call(|host| host.remove_child(parent, child))?;
         self.dom_wrap(child)
     }
@@ -951,6 +1016,9 @@ impl<'gc> Interp<'gc> {
         self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
         let child = self.dom_nullable_node_argument(child)?;
+        if self.dom_host_call(|host| host.parent(node))?.is_some() {
+            self.dom_pre_remove_node(node)?;
+        }
         let inserted = self.dom_host_call(|host| host.insert_before(parent, node, child))?;
         self.dom_wrap(inserted)
     }
@@ -965,6 +1033,10 @@ impl<'gc> Interp<'gc> {
         self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
         let child = self.dom_node_argument(child)?;
+        if self.dom_host_call(|host| host.parent(node))?.is_some() {
+            self.dom_pre_remove_node(node)?;
+        }
+        self.dom_pre_remove_child_of(parent, child)?;
         let replaced = self.dom_host_call(|host| host.replace_child(parent, node, child))?;
         self.dom_wrap(replaced)
     }
@@ -996,6 +1068,7 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn dom_remove(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if let Some(parent) = self.dom_host_call(|host| host.parent(handle))? {
+            self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.remove_child(parent, handle))?;
         }
         Ok(Val::undef())
@@ -1043,6 +1116,7 @@ impl<'gc> Interp<'gc> {
         let document = self.dom_document_of(parent)?;
         let fragment = self.dom_build_fragment(args, document)?;
         for child in self.dom_host_call(|host| host.child_nodes(parent))? {
+            self.dom_pre_remove_node(child)?;
             self.dom_host_call(|host| host.remove_child(parent, child))?;
         }
         self.dom_host_call(|host| host.append_child(parent, fragment))?;
@@ -1194,6 +1268,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         }
         let text = self.to_string(value)?;
+        self.dom_pre_remove_children(handle)?;
         self.dom_host_call(|host| host.set_text_content(handle, &text))?;
         Ok(Val::undef())
     }
@@ -1227,6 +1302,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
         let html = self.to_string(value)?;
+        self.dom_pre_remove_children(element)?;
         self.dom_host_call(|host| host.set_inner_html(element, &html))?;
         Ok(Val::undef())
     }
@@ -1564,6 +1640,19 @@ impl<'gc> Interp<'gc> {
             }
         }
         Ok(None)
+    }
+
+    /// `Document.head` (WHATWG HTML §4.2.4). The first HTML `head` child of the
+    /// document element, or `null` when the document has no head.
+    pub(crate) fn dom_document_head(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let Some(root) = self.dom_host_call(|host| host.document_element_of(document))? else {
+            return Ok(Val::null());
+        };
+        match self.dom_head_element(root)? {
+            Some(head) => self.dom_wrap(head),
+            None => Ok(Val::null()),
+        }
     }
 
     pub(crate) fn dom_node_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -2289,6 +2378,7 @@ impl<'gc> Interp<'gc> {
         let document = self.dom_document_of(parent)?;
         let node = self.dom_convert_nodes(args, document)?;
         if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
+            self.dom_pre_remove_node(handle)?;
             self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
         } else {
             self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
@@ -2821,6 +2911,9 @@ impl<'gc> Interp<'gc> {
         let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
             return Ok(Val::null());
         };
+        if self.dom_host_call(|host| host.parent(inserted))?.is_some() {
+            self.dom_pre_remove_node(inserted)?;
+        }
         self.dom_host_call(|host| host.insert_before(parent, inserted, reference))?;
         self.dom_wrap(inserted)
     }
@@ -2965,20 +3058,14 @@ impl<'gc> Interp<'gc> {
         self.dom_exception(name, &message)
     }
 
-    /// A `DOMException` with `name`, using the realm's `Error` prototype chain.
+    /// A `DOMException` with `name`.
     ///
-    /// Spec: WHATWG DOM §2.9 (`DOMException` names).
+    /// Spec: WHATWG DOM §2.9 (`DOMException` names) and WHATWG Web IDL §4.4.
+    /// The instance is minted with the realm's `DOMException` prototype, so
+    /// `error instanceof DOMException` and the inherited `Error` members hold.
     pub(crate) fn dom_exception(&mut self, name: &str, message: &str) -> Fail<'gc> {
-        match self.make_error(self.error_proto, name, message) {
-            Ok(value) => {
-                // DOMException names are not on the Error prototype chain, so
-                // `name` installs as an own data property (WHATWG DOM §2.9).
-                if let (Some(cell), Ok(text)) = (value.cell, self.new_string(name)) {
-                    let _ =
-                        self.def_val(cell, &PKey::Str("name".to_owned()), text, true, false, true);
-                }
-                Fail::Throw(value)
-            }
+        match self.dom_exception_value(name, message) {
+            Ok(value) => Fail::Throw(value),
             Err(fail) => fail,
         }
     }

@@ -569,6 +569,41 @@ pub trait DomHost {
         name: &str,
     ) -> Result<Vec<u64>, DomHostError>;
 
+    /// `getElementsByTagNameNS`, WHATWG DOM §4.2.6.
+    ///
+    /// `namespace` is the nullable namespace argument already converted by the
+    /// VM: `None` is the null namespace (the empty string is normalised to it),
+    /// `Some("*")` matches any namespace, and any other value must equal the
+    /// element's namespace URI. `local_name` uses `"*"` as its wildcard.
+    ///
+    /// The default filters the descendants the host already enumerates for
+    /// [`DomHost::get_elements_by_tag_name`], so a host with no namespace index
+    /// still answers exactly without another tree walk of its own.
+    fn get_elements_by_tag_name_ns(
+        &mut self,
+        scope: u64,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<Vec<u64>, DomHostError> {
+        let mut found = Vec::new();
+        for handle in self.get_elements_by_tag_name(scope, "*")? {
+            if let Some(namespace) = namespace
+                && namespace != "*"
+                && self.namespace_uri(handle)?.as_deref() != Some(namespace)
+            {
+                continue;
+            }
+            if namespace.is_none() && self.namespace_uri(handle)?.is_some() {
+                continue;
+            }
+            if local_name != "*" && self.local_name(handle)? != local_name {
+                continue;
+            }
+            found.push(handle);
+        }
+        Ok(found)
+    }
+
     /// `getElementsByClassName`, WHATWG DOM §4.2.6. Every ASCII-whitespace-separated token
     /// in `names` must be present on the element.
     fn get_elements_by_class_name(
@@ -878,6 +913,31 @@ pub trait DomHost {
     /// `Node.textContent` setter, WHATWG DOM §4.4. A document is a no-op and
     /// is handled by the VM before this method runs.
     fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError>;
+    /// `Text.splitText(offset)`, WHATWG DOM §4.11, split a `Text` node.
+    ///
+    /// `node` is a `Text` handle, branded by the VM. The host shortens it to the
+    /// first `offset` code units, creates the tail node, inserts it after `node`
+    /// when `node` has a parent, rewrites every live range and the selection
+    /// (including the parent-index point the insertion creates), and queues the
+    /// `characterData` record. Returns the new node's handle.
+    ///
+    /// A host that cannot maintain the live range registry reports
+    /// `NotSupportedError` instead of splitting without the §4.11 step 7 steps.
+    fn split_text(&mut self, _node: u64, _offset: u32) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "splitText is not implemented by this host".to_owned(),
+        ))
+    }
+    /// `Node.normalize()`, WHATWG DOM §4.4.
+    ///
+    /// The host removes empty `Text` descendants and merges each run of
+    /// contiguous `Text` siblings into the first node of the run, rewriting live
+    /// range and selection points exactly as §4.4 steps 5–6 require.
+    fn normalize(&mut self, _node: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "normalize is not implemented by this host".to_owned(),
+        ))
+    }
     /// `Node.removeChild(child)`, WHATWG DOM §4.2.3 pre-remove.
     fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
     /// `Node.nodeType`, WHATWG DOM §4.4.
@@ -8333,6 +8393,138 @@ mod dom_tests {
             Ok(created)
         }
 
+        /// The next sibling of `node`, read from its parent's child list.
+        fn sibling_after(&self, node: u64) -> Result<Option<u64>, DomHostError> {
+            let Some(parent) = self.parent_of(node)? else {
+                return Ok(None);
+            };
+            let index = self.child_index(parent, node)?;
+            let after = index.checked_add(1).ok_or_else(Self::too_large)?;
+            Ok(self
+                .child_list(parent)?
+                .get(usize::try_from(after).unwrap_or(usize::MAX))
+                .copied())
+        }
+
+        /// Spec: WHATWG DOM §4.11, split a `Text` node with the live range steps.
+        ///
+        /// A parentless node still splits: the tail node is returned detached and
+        /// only the character data changes. Points past the split inside `node`
+        /// move to the tail; when the node is linked, the parent point at the
+        /// insertion index advances by one (§4.11 step 7.4–7.5).
+        fn split_text_node(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
+            if self.node_kind(node)? != 3 {
+                return Err(DomHostError::TypeMismatch(
+                    "node is not a Text node".to_owned(),
+                ));
+            }
+            let length = self.node_len(node)?;
+            if offset > length {
+                return Err(DomHostError::IndexSize(
+                    "offset is past the node's length".to_owned(),
+                ));
+            }
+            let data = self.data(node)?;
+            let head = Self::utf16_slice(&data, 0, offset);
+            let tail = Self::utf16_slice(&data, offset, length);
+            let created = self.new_data(3, &tail);
+            self.set_data(node, &head)?;
+            let Some(parent) = self.parent_of(node)? else {
+                return Ok(created);
+            };
+            let index = self.child_index(parent, node)?;
+            let after = index.checked_add(1).ok_or_else(Self::too_large)?;
+            let next = self
+                .child_list(parent)?
+                .get(usize::try_from(after).unwrap_or(usize::MAX))
+                .copied();
+            self.insert_before(parent, created, next)?;
+            for slot in &mut self.ranges {
+                let Some(range) = &mut slot.range else {
+                    continue;
+                };
+                for point in [&mut range.start, &mut range.end] {
+                    if point.0 == node && point.1 > offset {
+                        point.0 = created;
+                        point.1 = point
+                            .1
+                            .checked_sub(offset)
+                            .ok_or_else(|| Self::too_large())?;
+                    }
+                    if point.0 == parent && point.1 == after {
+                        point.1 = point.1.checked_add(1).ok_or_else(|| Self::too_large())?;
+                    }
+                }
+            }
+            Ok(created)
+        }
+
+        /// Spec: WHATWG DOM §4.4, `normalize()`, with the §4.4 steps 5–6 range
+        /// rewrites.
+        fn normalize_node(&mut self, node: u64) -> Result<(), DomHostError> {
+            self.any(node)?;
+            let mut text_nodes = Vec::new();
+            for candidate in self.preorder(node)? {
+                if candidate != node && self.node_kind(candidate)? == 3 {
+                    text_nodes.push(candidate);
+                }
+            }
+            for text in text_nodes {
+                if self.parent_of(text)?.is_none() {
+                    continue;
+                }
+                let length = self.node_len(text)?;
+                if length == 0 {
+                    self.detach(text);
+                    continue;
+                }
+                let mut following = Vec::new();
+                let mut cursor = self.sibling_after(text)?;
+                while let Some(current) = cursor {
+                    if self.node_kind(current)? != 3 {
+                        break;
+                    }
+                    following.push(current);
+                    cursor = self.sibling_after(current)?;
+                }
+                let mut data = self.data(text)?;
+                for current in &following {
+                    data.push_str(&self.data(*current)?);
+                }
+                self.set_data(text, &data)?;
+                let parent = self.parent_of(text)?.ok_or_else(|| {
+                    DomHostError::Host("normalized text node has no parent".to_owned())
+                })?;
+                let mut offset = length;
+                for current in &following {
+                    let index = self.child_index(parent, *current)?;
+                    for slot in &mut self.ranges {
+                        let Some(range) = &mut slot.range else {
+                            continue;
+                        };
+                        for point in [&mut range.start, &mut range.end] {
+                            if point.0 == *current {
+                                point.0 = text;
+                                point.1 = offset
+                                    .checked_add(point.1)
+                                    .ok_or_else(|| Self::too_large())?;
+                            } else if point.0 == parent && point.1 == index {
+                                point.0 = text;
+                                point.1 = offset;
+                            }
+                        }
+                    }
+                    offset = offset
+                        .checked_add(self.node_len(*current)?)
+                        .ok_or_else(|| Self::too_large())?;
+                }
+                for current in following {
+                    self.detach(current);
+                }
+            }
+            Ok(())
+        }
+
         /// Spec: WHATWG DOM §5.6, the extract/clone steps.
         fn extract_range(
             &mut self,
@@ -9050,6 +9242,14 @@ mod dom_tests {
                     Ok(())
                 }
             }
+        }
+
+        fn split_text(&mut self, node: u64, offset: u32) -> Result<u64, DomHostError> {
+            self.split_text_node(node, offset)
+        }
+
+        fn normalize(&mut self, node: u64) -> Result<(), DomHostError> {
+            self.normalize_node(node)
         }
 
         fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
@@ -10229,7 +10429,7 @@ mod dom_tests {
             "plain.target === null",
             "plain.currentTarget === null",
             "plain.eventPhase === 0",
-            "plain.timeStamp === 0",
+            "plain.timeStamp > 0",
             "custom.detail.a === 1",
             "new CustomEvent('y').detail === null",
             "typeof plain.preventDefault === 'function'",
@@ -10244,8 +10444,9 @@ mod dom_tests {
             assert_eval(&mut realm, source, "true")?;
         }
 
-        // Constructors reject calls without `new`, empty types, and primitive
-        // init dictionaries. `preventDefault` needs `cancelable`.
+        // Constructors reject calls without `new` and primitive init
+        // dictionaries. An empty type is a valid DOMString (WHATWG DOM §2.2);
+        // `preventDefault` needs `cancelable`.
         eval(
             &mut realm,
             "var uncanceled = new Event('u');
@@ -10258,8 +10459,8 @@ mod dom_tests {
             "throwsType(function () { CustomEvent('x'); })",
             "throwsType(function () { new Event(); })",
             "throwsType(function () { new CustomEvent(); })",
-            "throwsType(function () { new Event(''); })",
-            "throwsType(function () { new CustomEvent(''); })",
+            "new Event('').type === ''",
+            "new CustomEvent('').type === ''",
             "throwsType(function () { new Event('x', 7); })",
             "uncanceled.defaultPrevented === false",
             "canceled.defaultPrevented === true",
@@ -10420,6 +10621,122 @@ mod dom_tests {
             "afterOneRemoval === 1",
             "stillCapture === 1",
             "afterCaptureRemoval === 1",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_events_legacy_create_event_and_listener_options() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function errorName(fn) { try { fn(); return 'none'; } catch (error) { return error.name; } }
+            var legacy = document.createEvent('Event');
+            var uninitialized = errorName(function () { document.body.dispatchEvent(legacy); });
+            legacy.initEvent('custom', true, true);
+            var log = [];
+            document.body.addEventListener('custom', function (event) {
+              log.push(event.currentTarget === document.body ? 'body' : 'other');
+              log.push(event.srcElement === document.body ? 'src' : 'nosrc');
+            });
+            var legacyResult = document.body.dispatchEvent(legacy);
+            var legacyState = legacy.type + ':' + legacy.bubbles + ':' + legacy.cancelable
+              + ':' + legacy.defaultPrevented + ':' + legacy.target.localName;
+
+            // A stopped event runs no listener; the dispatch end clears the
+            // stop flag so the next dispatch runs normally.
+            var stopped = document.createEvent('Event');
+            stopped.initEvent('stopped', true, false);
+            stopped.stopPropagation();
+            var stoppedCalls = 0;
+            document.body.addEventListener('stopped', function () { stoppedCalls++; });
+            document.body.dispatchEvent(stopped);
+            var afterStopCalls = stoppedCalls;
+            document.body.dispatchEvent(stopped);
+
+            // window joins a node event's path, capture first and bubble last.
+            var windowOrder = [];
+            window.addEventListener('window-path', function () { windowOrder.push('c'); }, true);
+            document.body.addEventListener('window-path', function () { windowOrder.push('t'); });
+            window.addEventListener('window-path', function () { windowOrder.push('b'); });
+            document.body.dispatchEvent(new Event('window-path', { bubbles: true }));
+
+            var trustedOwn = Object.getOwnPropertyDescriptor(new Event('x'), 'isTrusted');
+            ",
+        )?;
+        for source in [
+            "uninitialized === 'InvalidStateError'",
+            "log.join(',') === 'body,src'",
+            "legacyResult === true",
+            "legacyState === 'custom:true:true:false:body'",
+            "afterStopCalls === 0",
+            "stoppedCalls === 1",
+            "windowOrder.join(',') === 'c,t,b'",
+            "typeof trustedOwn.get === 'function'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        eval(
+            &mut realm,
+            r"
+            // `passive` suppresses cancellation, and a wheel listener on the
+            // body is passive by default; an explicit `passive: false` keeps
+            // `preventDefault` working.
+            function passiveProbe(event) { event.preventDefault(); }
+            var defaultEvent = new Event('wheel', { cancelable: true });
+            document.body.addEventListener('wheel', passiveProbe);
+            var defaultReturn = document.body.dispatchEvent(defaultEvent);
+            document.body.removeEventListener('wheel', passiveProbe);
+
+            var activeEvent = new Event('wheel', { cancelable: true });
+            document.body.addEventListener('wheel', passiveProbe, { passive: false });
+            var activeReturn = document.body.dispatchEvent(activeEvent);
+            document.body.removeEventListener('wheel', passiveProbe, { passive: false });
+
+            var passiveEvent = new Event('wheel', { cancelable: true });
+            document.body.addEventListener('wheel', passiveProbe, { passive: true });
+            var passiveReturn = document.body.dispatchEvent(passiveEvent);
+            document.body.removeEventListener('wheel', passiveProbe, { passive: true });
+
+            // An AbortSignal removes listeners on abort and never adds to an
+            // already-aborted one.
+            var controller = new AbortController();
+            var count = 0;
+            var target = new EventTarget();
+            var pathLengths = [];
+            target.addEventListener('go', function (event) {
+              count++;
+              pathLengths.push(event.composedPath().length);
+            }, { signal: controller.signal });
+            var goEvent = new Event('go');
+            target.dispatchEvent(goEvent);
+            controller.abort();
+            target.dispatchEvent(new Event('go'));
+            var abortedCount = count;
+            target.addEventListener('go', function () { count++; }, { signal: controller.signal });
+            target.dispatchEvent(new Event('go'));
+            var afterAbortedAdd = count;
+            ",
+        )?;
+        for source in [
+            "defaultReturn === true",
+            "defaultEvent.defaultPrevented === false",
+            "activeReturn === false",
+            "activeEvent.defaultPrevented === true",
+            "passiveReturn === true",
+            "passiveEvent.defaultPrevented === false",
+            "abortedCount === 1",
+            "afterAbortedAdd === 1",
+            "pathLengths.join(',') === '1'",
+            "goEvent.composedPath().length === 0",
+            "goEvent.target === target && goEvent.currentTarget === null",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }
@@ -11457,6 +11774,104 @@ mod dom_tests {
         Ok(())
     }
 
+    /// `Text.splitText()` and `Node.normalize()` over the bridge.
+    ///
+    /// Spec: WHATWG DOM §4.11 (split a `Text` node) and §4.4 (`normalize()`).
+    /// The test host mirrors `ae-dom`'s live range steps, so a registered range
+    /// must follow the split and the merge instead of staying a snapshot.
+    #[test]
+    fn dom_split_text_and_normalize() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var parent = document.createElement('div');
+            document.body.appendChild(parent);
+            function errorName(fn) {
+              try { fn(); return 'none'; } catch (error) { return error.name; }
+            }
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            ",
+        )?;
+
+        for source in [
+            // `splitText` is a `Text` member with Web IDL's required argument.
+            "typeof new Comment('x').splitText === 'undefined'",
+            "typeof Object.getOwnPropertyDescriptor(Text.prototype, 'splitText').value === 'function'",
+            "throwsType(function () { Text.prototype.splitText.call(new Comment('x'), 0); })",
+            "throwsType(function () { Text.prototype.splitText.call(document.createElement('div'), 0); })",
+            "throwsType(function () { new Text('abc').splitText(); })",
+            "errorName(function () { new Text('abc').splitText(4); }) === 'IndexSizeError'",
+            // The split keeps the head, returns the tail, and a detached node
+            // still splits (§4.11 step 7 guards only the insertion).
+            "(function () { var text = new Text('abcdef'); var tail = text.splitText(2);\
+               return text.data === 'ab' && tail.data === 'cdef' &&\
+                 tail.parentNode === null && tail instanceof Text; })()",
+            // A linked split inserts the tail after the original and moves a
+            // range point that sat past the split offset.
+            "(function () { var text = new Text('abcdef'); parent.appendChild(text);\
+               var range = document.createRange();\
+               range.setStart(text, 4); range.setEnd(text, 5);\
+               var tail = text.splitText(3);\
+               return text.data === 'abc' && tail.data === 'def' &&\
+                 text.nextSibling === tail && tail.previousSibling === text &&\
+                 range.startContainer === tail && range.startOffset === 1 &&\
+                 range.endContainer === tail && range.endOffset === 2; })()",
+            // A parent-index point at the insertion slot advances by one.
+            "(function () { parent.textContent = ''; var head = new Text('xy');\
+               parent.appendChild(head); var slot = document.createRange();\
+               slot.setStart(parent, 1); slot.setEnd(parent, 1);\
+               var tail = head.splitText(1);\
+               return slot.startContainer === parent && slot.startOffset === 2 &&\
+                 tail.parentNode === parent && parent.childNodes.length === 2; })()",
+            // normalize() drops the empty text and merges the rest.
+            "(function () { parent.textContent = ''; parent.appendChild(new Text(''));\
+               parent.appendChild(new Text('ab')); parent.appendChild(new Text('cd'));\
+               parent.normalize();\
+               return parent.childNodes.length === 1 && parent.firstChild.data === 'abcd'; })()",
+            // A live range that spans merged nodes keeps its position.
+            "(function () { parent.textContent = '';\
+               parent.appendChild(new Text('A')); parent.appendChild(new Text('BB'));\
+               parent.appendChild(new Text('CCC')); parent.appendChild(new Text('DDDD'));\
+               var span = document.createRange();\
+               span.setStart(parent.childNodes[0], 0);\
+               span.setEnd(parent.childNodes[3], 4);\
+               parent.normalize();\
+               return span.startContainer === parent.firstChild && span.startOffset === 0 &&\
+                 span.endContainer === parent.firstChild && span.endOffset === 10; })()",
+            // A parent-index point inside the run becomes an offset in the
+            // merged node (§4.4 step 6.3).
+            "(function () { parent.textContent = '';\
+               parent.appendChild(document.createElement('span'));\
+               parent.appendChild(new Text('A')); parent.appendChild(new Text('BB'));\
+               parent.appendChild(new Text('CCC')); parent.appendChild(new Text('DDDD'));\
+               parent.appendChild(document.createElement('span'));\
+               var indices = document.createRange();\
+               indices.setStart(parent, 3); indices.setEnd(parent, 4);\
+               parent.normalize();\
+               return indices.startContainer === parent.childNodes[1] &&\
+                 indices.startOffset === 3 && indices.endContainer === parent.childNodes[1] &&\
+                 indices.endOffset === 6; })()",
+            // normalize() is a Node member, so every wrapper has it.
+            "typeof document.normalize === 'function' && typeof new Comment('x').normalize === 'function'",
+            "document.normalize() === undefined && parent.normalize() === undefined",
+            // A comment breaks a text run and is never merged.
+            "(function () { parent.textContent = ''; parent.appendChild(new Text('a'));\
+               parent.appendChild(new Comment('-')); parent.appendChild(new Text('b'));\
+               parent.normalize();\
+               return parent.childNodes.length === 3 && parent.childNodes[0].data === 'a' &&\
+                 parent.childNodes[2].data === 'b'; })()",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
     /// `ChildNode.before`/`after`/`replaceWith` ordering, string conversion, and
     /// fragment movement.
     ///
@@ -12481,7 +12896,11 @@ mod dom_tests {
             "throwsName(function () { document.createTreeWalker(); }) === 'TypeError'",
             "throwsName(function () { document.createTreeWalker({}); }) === 'TypeError'",
             "throwsName(function () { document.createTreeWalker(body, 0, 5); }) === 'TypeError'",
-            "throwsName(function () { document.createTreeWalker(body, 0, { acceptNode: 1 }); }) === 'TypeError'",
+            // A callback interface accepts any object at conversion time; a
+            // non-callable `acceptNode` is only reported when a traversal
+            // actually filters a node (Web IDL §3.11.3, WHATWG DOM §6).
+            "var deferred = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT, { acceptNode: 1 });
+             throwsName(function () { deferred.nextNode(); }) === 'TypeError'",
             "throwsName(function () { document.createTreeWalker(body, 0xFFFFFFFF, function () { return Symbol(); }).nextNode(); }) === 'TypeError'",
         ] {
             assert_eval(&mut realm, source, "true")?;
@@ -12684,6 +13103,138 @@ mod dom_tests {
     }
 
     #[test]
+    fn abort_dependents_timeout_option_signal_and_dom_exception() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            // Dependent signals fire after the source in creation order, even
+            // when one of them is a flattened intermediate `any`.
+            var source = new AbortController();
+            var dependents = [
+              AbortSignal.any([source.signal]),
+              AbortSignal.any([source.signal]),
+              AbortSignal.any([source.signal]),
+            ];
+            dependents.push(AbortSignal.any([dependents[0]]));
+            var order = '';
+            [source.signal].concat(dependents).forEach(function (signal, index) {
+              signal.addEventListener('abort', function () { order += index; });
+            });
+            var observed = '';
+            source.signal.addEventListener('abort', function () {
+              observed = [source.signal.aborted, dependents[0].aborted,
+                dependents[1].aborted, dependents[2].aborted,
+                dependents[3].aborted].join(',');
+            });
+            source.abort('reason one');
+            var dependentsShareReason = dependents.every(function (signal) {
+              return signal.reason === 'reason one';
+            });
+
+            // `AbortSignal.timeout` schedules on the realm clock and defaults
+            // its reason to a fresh TimeoutError DOMException.
+            var timed = AbortSignal.timeout(5);
+            var timeoutBefore = timed.aborted;
+            var timeoutName = '';
+            var timeoutSame = false;
+            timed.onabort = function () {
+              timeoutName = timed.reason.name;
+              timeoutSame = timed.reason instanceof DOMException;
+            };
+
+            // The `signal` listener option removes a listener when the option
+            // signal aborts; an aborted option never installs it.
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            var option = new AbortController();
+            var watched = new AbortController();
+            var watchedCalls = 0;
+            watched.signal.addEventListener('abort', function () { watchedCalls++; },
+              { signal: option.signal });
+            option.abort();
+            watched.abort();
+            var alreadyAborted = new AbortController();
+            var lateCalls = 0;
+            alreadyAborted.signal.addEventListener('abort', function () { lateCalls++; },
+              { signal: AbortSignal.abort() });
+            alreadyAborted.abort();
+            var kept = new AbortController();
+            var keptSource = new AbortController();
+            var keptCalls = 0;
+            kept.signal.addEventListener('abort', function () { keptCalls++; },
+              { signal: keptSource.signal });
+            kept.abort();
+            // The abort algorithm runs before the event, so a listener that
+            // watches its own signal is removed before it could fire.
+            var selfWatch = new AbortController();
+            var selfCalls = 0;
+            selfWatch.signal.addEventListener('abort', function () { selfCalls++; },
+              { signal: selfWatch.signal });
+            selfWatch.abort();
+            var optionTypeError = throwsType(function () {
+              new AbortController().signal.addEventListener('abort', function () {}, { signal: 5 });
+            });
+
+            // The DOMException interface object, its prototype chain, slots,
+            // legacy code, and legacy constants.
+            var exception = new DOMException('boom', 'AbortError');
+            var defaults = new DOMException();
+            var exceptionShape = [
+              exception instanceof DOMException,
+              exception instanceof Error,
+              Object.getPrototypeOf(DOMException.prototype) === Error.prototype,
+              Object.prototype.toString.call(exception) === '[object DOMException]',
+              exception.constructor === DOMException,
+              exception.name,
+              exception.message,
+              exception.code,
+              defaults.name,
+              defaults.message,
+              defaults.code,
+              String(exception),
+              DOMException.ABORT_ERR,
+              DOMException.prototype.ABORT_ERR,
+              DOMException.DATA_CLONE_ERR,
+            ].join('|');
+            var exceptionBrand = throwsType(function () {
+              Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call({});
+            });
+            ",
+        )?;
+        assert_eval(&mut realm, "order", "01234")?;
+        assert_eval(&mut realm, "observed", "true,true,true,true,true")?;
+        assert_eval(&mut realm, "dependentsShareReason", "true")?;
+        assert_eval(&mut realm, "timeoutBefore", "false")?;
+        assert_eq!(realm.next_timer_deadline()?, Some(5));
+        assert_eq!(realm.run_due_timers(5)?.fired, 1);
+        assert_eval(&mut realm, "timed.aborted", "true")?;
+        assert_eval(&mut realm, "timeoutName", "TimeoutError")?;
+        assert_eval(&mut realm, "timeoutSame", "true")?;
+        assert_eval(&mut realm, "watchedCalls", "0")?;
+        assert_eval(&mut realm, "lateCalls", "0")?;
+        assert_eval(&mut realm, "keptCalls", "1")?;
+        assert_eval(&mut realm, "selfCalls", "0")?;
+        assert_eval(&mut realm, "optionTypeError", "true")?;
+        assert_eval(
+            &mut realm,
+            "exceptionShape",
+            "true|true|true|true|true|AbortError|boom|20|Error||0|AbortError: boom|20|20|25",
+        )?;
+        assert_eval(&mut realm, "exceptionBrand", "true")?;
+        assert_eval(
+            &mut realm,
+            "Object.getOwnPropertyDescriptor(DOMException.prototype, 'code').get.name",
+            "get code",
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn abort_signal_any_composes_sources() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();
@@ -12743,10 +13294,11 @@ mod dom_tests {
               Object.prototype.toString.call(new AbortController()) === '[object AbortController]',
               typeof AbortSignal.abort === 'function',
               typeof AbortSignal.any === 'function',
-              typeof AbortSignal.timeout === 'undefined',
+              typeof AbortSignal.timeout === 'function',
               AbortController.length === 0,
               AbortSignal.abort.length === 0,
               AbortSignal.any.length === 1,
+              AbortSignal.timeout.length === 1,
               signal.addEventListener.length === 2,
               signal.removeEventListener.length === 2,
               signal.dispatchEvent.length === 1,
@@ -12767,7 +13319,7 @@ mod dom_tests {
         assert_eval(
             &mut realm,
             "shapes + '|' + illegal + '|' + branded",
-            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true|true|true",
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true|true|true",
         )?;
         Ok(())
     }

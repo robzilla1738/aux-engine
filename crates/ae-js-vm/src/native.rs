@@ -1152,6 +1152,20 @@ pub(crate) const N_ABORT_ADD_LISTENER: u32 = 873;
 pub(crate) const N_ABORT_REMOVE_LISTENER: u32 = 874;
 /// `AbortSignal.prototype.dispatchEvent`.
 pub(crate) const N_ABORT_DISPATCH_EVENT: u32 = 882;
+/// `AbortSignal.timeout(milliseconds)` (WHATWG DOM §3.3.5).
+pub(crate) const N_ABORT_SIGNAL_TIMEOUT: u32 = 2930;
+/// Internal timer callback for `AbortSignal.timeout`.
+pub(crate) const N_ABORT_TIMEOUT_FIRE: u32 = 2931;
+/// Internal `addEventListener` `signal`-option abort listener.
+pub(crate) const N_ABORT_SIGNAL_OPTION_FIRED: u32 = 2932;
+/// `DOMException` constructor (WHATWG Web IDL §4.4).
+pub(crate) const N_DOM_EXCEPTION: u32 = 2933;
+/// `DOMException.prototype.name`.
+pub(crate) const N_DOM_EXCEPTION_NAME: u32 = 2934;
+/// `DOMException.prototype.message`.
+pub(crate) const N_DOM_EXCEPTION_MESSAGE: u32 = 2935;
+/// `DOMException.prototype.code`.
+pub(crate) const N_DOM_EXCEPTION_CODE: u32 = 2936;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
@@ -1320,6 +1334,66 @@ pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto";
 /// Named root of `EventTarget.prototype` (WHATWG DOM §2.7).
 pub(crate) const DOM_EVENT_TARGET_PROTO_ROOT: &str = "web.dom.eventTarget.proto";
+/// Hidden root of the `DOMException.prototype` object (WHATWG Web IDL §4.4).
+pub(crate) const DOM_EXCEPTION_PROTO_ROOT: &str = "web.dom.exception.proto";
+/// Legacy `DOMException` names and codes (WHATWG Web IDL §4.4).
+///
+/// The `code` getter reads this table; a name that is not listed (including
+/// the names with no table entry such as `DOMStringSizeError`) answers `0`.
+pub(crate) const DOM_EXCEPTION_LEGACY_CODES: [(&str, u16); 22] = [
+    ("IndexSizeError", 1),
+    ("HierarchyRequestError", 3),
+    ("WrongDocumentError", 4),
+    ("InvalidCharacterError", 5),
+    ("NoModificationAllowedError", 7),
+    ("NotFoundError", 8),
+    ("NotSupportedError", 9),
+    ("InUseAttributeError", 10),
+    ("InvalidStateError", 11),
+    ("SyntaxError", 12),
+    ("InvalidModificationError", 13),
+    ("NamespaceError", 14),
+    ("InvalidAccessError", 15),
+    ("TypeMismatchError", 17),
+    ("SecurityError", 18),
+    ("NetworkError", 19),
+    ("AbortError", 20),
+    ("URLMismatchError", 21),
+    ("QuotaExceededError", 22),
+    ("TimeoutError", 23),
+    ("InvalidNodeTypeError", 24),
+    ("DataCloneError", 25),
+];
+
+/// The 25 legacy constants installed on both `DOMException` and
+/// `DOMException.prototype` (WHATWG Web IDL §4.4).
+pub(crate) const DOM_EXCEPTION_CONSTANTS: [(&str, u16); 25] = [
+    ("INDEX_SIZE_ERR", 1),
+    ("DOMSTRING_SIZE_ERR", 2),
+    ("HIERARCHY_REQUEST_ERR", 3),
+    ("WRONG_DOCUMENT_ERR", 4),
+    ("INVALID_CHARACTER_ERR", 5),
+    ("NO_DATA_ALLOWED_ERR", 6),
+    ("NO_MODIFICATION_ALLOWED_ERR", 7),
+    ("NOT_FOUND_ERR", 8),
+    ("NOT_SUPPORTED_ERR", 9),
+    ("INUSE_ATTRIBUTE_ERR", 10),
+    ("INVALID_STATE_ERR", 11),
+    ("SYNTAX_ERR", 12),
+    ("INVALID_MODIFICATION_ERR", 13),
+    ("NAMESPACE_ERR", 14),
+    ("INVALID_ACCESS_ERR", 15),
+    ("VALIDATION_ERR", 16),
+    ("TYPE_MISMATCH_ERR", 17),
+    ("SECURITY_ERR", 18),
+    ("NETWORK_ERR", 19),
+    ("ABORT_ERR", 20),
+    ("URL_MISMATCH_ERR", 21),
+    ("QUOTA_EXCEEDED_ERR", 22),
+    ("TIMEOUT_ERR", 23),
+    ("INVALID_NODE_TYPE_ERR", 24),
+    ("DATA_CLONE_ERR", 25),
+];
 /// Hidden root of `TreeWalker.prototype` (WHATWG DOM §6.2).
 pub(crate) const DOM_TREE_WALKER_PROTO_ROOT: &str = "web.dom.treeWalker.proto";
 /// Hidden root of the event listener registry (one record array per listener).
@@ -5913,6 +5987,15 @@ pub(crate) fn call<'gc>(
         N_ABORT_SIGNAL_ONABORT_SET => vm.abort_signal_set_onabort(this, arg(0)),
         N_ABORT_SIGNAL_ABORT_STATIC => vm.abort_signal_abort_static(callee, arg(0), args.len()),
         N_ABORT_SIGNAL_ANY => vm.abort_signal_any(callee, arg(0)),
+        N_ABORT_SIGNAL_TIMEOUT => vm.abort_signal_timeout(callee, arg(0), args.len()),
+        N_ABORT_TIMEOUT_FIRE => vm.abort_timeout_fire(callee),
+        N_ABORT_SIGNAL_OPTION_FIRED => vm.abort_signal_option_fired(callee),
+        N_DOM_EXCEPTION => {
+            vm.dom_exception_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_DOM_EXCEPTION_NAME => vm.dom_exception_name(this),
+        N_DOM_EXCEPTION_MESSAGE => vm.dom_exception_message(this),
+        N_DOM_EXCEPTION_CODE => vm.dom_exception_code(this),
         N_ABORT_ADD_LISTENER => vm.abort_add_listener(this, arg(0), arg(1), arg(2), args.len()),
         N_ABORT_REMOVE_LISTENER => {
             vm.abort_remove_listener(this, arg(0), arg(1), arg(2), args.len())
@@ -13251,6 +13334,7 @@ pub(crate) struct InstalledDom {
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
     pub event_target_proto: Root<JsCell>,
+    pub dom_exception_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
     pub last_error: Root<JsCell>,
     pub click_in_progress: Root<JsCell>,
@@ -13325,6 +13409,7 @@ pub(crate) fn install_dom(
     let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
     let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
     let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let error_proto = scope.handle_from_named_root::<JsCell>("error.proto")?;
 
     let node_proto = ordinary(scope)?;
     set_proto(scope, node_proto, object_proto)?;
@@ -15848,6 +15933,11 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    // `DOMException` is the error type of every DOM algorithm, and the default
+    // `AbortError`/`TimeoutError` reasons must satisfy `instanceof DOMException`
+    // (WHATWG Web IDL §4.4, WHATWG DOM §3.3.2).
+    let dom_exception_proto =
+        install_dom_exception(scope, global, error_proto, string_proto, function_proto)?;
     // `AbortSignal` is an `EventTarget` and its abort event is a real DOM
     // `Event`, so the abort interfaces are installed with the document's
     // platform objects (WHATWG DOM §3.2–§3.3).
@@ -16234,10 +16324,54 @@ pub(crate) fn install_dom(
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
         event_target_proto: scope.root(event_target_proto)?,
+        dom_exception_proto: scope.root(dom_exception_proto)?,
         listeners: scope.root(listeners)?,
         last_error: scope.root(last_error)?,
         click_in_progress: scope.root(click_in_progress)?,
     })
+}
+
+/// Installs `DOMException` (WHATWG Web IDL §4.4) and returns its prototype.
+///
+/// The prototype inherits `Error.prototype`, so `instanceof Error` and the
+/// inherited `stack` accessor keep working. Instances created by
+/// [`crate::exec::Interp::dom_exception_value`] and by the constructor are
+/// branded error cells whose `name`/`message` slots feed the three accessors;
+/// the 25 legacy codes are constants on both the interface object and the
+/// prototype.
+fn install_dom_exception<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    error_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, error_proto)?;
+    for (key, id) in [
+        ("name", N_DOM_EXCEPTION_NAME),
+        ("message", N_DOM_EXCEPTION_MESSAGE),
+        ("code", N_DOM_EXCEPTION_CODE),
+    ] {
+        def_accessor(scope, proto, key, id, function_proto)?;
+    }
+    def_brand(scope, proto, string_proto, "DOMException")?;
+    let ctor = def_constructible_interface(
+        scope,
+        "DOMException",
+        0,
+        N_DOM_EXCEPTION,
+        proto,
+        function_proto,
+        None,
+    )?;
+    for (name, code) in DOM_EXCEPTION_CONSTANTS {
+        let bits = value::float_bits(f64::from(code));
+        def_num(scope, ctor, name, bits, false, false, false)?;
+        def_num(scope, proto, name, bits, false, false, false)?;
+    }
+    def_gc(scope, global, "DOMException", ctor, true, false, true)?;
+    Ok(proto)
 }
 
 /// Installs `AbortController` / `AbortSignal` (WHATWG DOM §3.2–§3.3).
@@ -16357,6 +16491,7 @@ fn install_abort<'gc>(
     for (name, length, id) in [
         ("abort", 0, N_ABORT_SIGNAL_ABORT_STATIC),
         ("any", 1, N_ABORT_SIGNAL_ANY),
+        ("timeout", 1, N_ABORT_SIGNAL_TIMEOUT),
     ] {
         let function = make_fn(scope, name, length, id, function_proto, false)?;
         mutate(scope, function, |cell, token| {

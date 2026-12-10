@@ -1,10 +1,12 @@
 //! `AbortController` and `AbortSignal` inside the interpreter.
 //!
 //! Spec: WHATWG DOM §3.2 (`AbortController`) and §3.3 (`AbortSignal`), with
-//! `AbortSignal.abort` (§3.3.4), `AbortSignal.any` (§3.3.5), and the
-//! `EventTarget` listener surface of §2.7. `abort()` synchronously dispatches a
-//! trusted `abort` event at the signal and then aborts every dependent signal
-//! created by `AbortSignal.any`, in that order.
+//! `AbortSignal.abort` (§3.3.4), `AbortSignal.timeout` (§3.3.5),
+//! `AbortSignal.any` (§3.3.6), and the `EventTarget` listener surface of §2.7.
+//! `abort()` marks the signal aborted, marks every direct dependent signal
+//! aborted with the same reason, then runs the abort steps (the trusted `abort`
+//! event) for the source and for each dependent in creation order — the exact
+//! order of "signal abort" in §3.3.2.
 //!
 //! Nothing here is host-backed, so the whole API lives on the GC heap:
 //!
@@ -13,7 +15,9 @@
 //!   receiver brand check the same way an object without the internal slots does.
 //! * `iter_done` is the aborted flag, `promise_result` the reason, `home` the
 //!   `Event` prototype the abort event is minted from, `target` the listener
-//!   record array, and `parent` the dependent signals of `AbortSignal.any`.
+//!   record array, `parent` the direct dependent signals, `env` the source
+//!   signals of a dependent signal, `captured_this` the abort algorithm list,
+//!   and `iter_index` the `dependent` flag.
 //! * A controller is an ordinary cell whose `target` edge is its single signal,
 //!   so `signal` is `[SameObject]` without a lookup.
 //!
@@ -33,29 +37,34 @@
 //! path to leave), `currentTarget` returns to `null`, and `composedPath()` keeps
 //! reporting the empty path because it reads only the handle channel.
 //!
+//! `AbortSignal.timeout` schedules its abort through the realm timer queue
+//! (`TimerOutcome`, HTML §8.6), so the host's virtual clock controls when it
+//! fires. The timer callback is a native function whose hidden `target` edge
+//! keeps the signal alive while the timer is pending.
+//!
 //! These interfaces are installed with the document's platform objects, because
 //! `AbortSignal` is an `EventTarget` whose event is a DOM `Event`; a realm
 //! without a DOM host exposes no `AbortController` either.
-//!
-//! `AbortSignal.timeout()` is not installed: it is defined by a timer that fires
-//! from the event loop, and this tier has no timer queue yet (the timers lane
-//! owns it). `abort`, `any`, the reason/abort-state members, and the listener
-//! surface are complete, and `timeout` is reported as a residual rather than
-//! stubbed.
 
 use ae_gc::cage::CompressedPtr;
 use ae_gc::{Gc, GcField};
 
 use super::exec_run::{fail_gc, write_slot};
 use super::{CallMode, Fail, Interp, PKey, Val, host};
-use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_ORDINARY};
-use crate::native::{DOM_LAST_ERROR_ROOT, apply_new_target};
+use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_FUNCTION, KIND_ORDINARY};
+use crate::native::{
+    DOM_LAST_ERROR_ROOT, N_ABORT_SIGNAL_OPTION_FIRED, N_ABORT_TIMEOUT_FIRE, apply_new_target,
+};
 use crate::value;
 
 /// `AbortSignal` brand stored in [`JsCell::primitive_id`].
 const ABORT_SIGNAL_BRAND: u32 = 0x00ab_5101;
 /// `AbortController` brand stored in [`JsCell::primitive_id`].
 const ABORT_CONTROLLER_BRAND: u32 = 0x00ab_5102;
+
+/// `iter_index` value marking a signal created by `AbortSignal.any` as a
+/// dependent signal (WHATWG DOM §3.3.6, "dependent").
+const SIGNAL_DEPENDENT: u32 = 1;
 
 /// Listener record flag: the callback runs in the capture pass.
 const LISTENER_CAPTURE: u32 = 1 << 0;
@@ -232,6 +241,17 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    /// `true` when `signal` was created by `AbortSignal.any` as a dependent.
+    fn abort_is_dependent(&mut self, signal: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(signal).map_err(fail_gc)?.iter_index == SIGNAL_DEPENDENT)
+    }
+
+    fn abort_set_dependent(&mut self, signal: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(signal, |cell, _| cell.iter_index = SIGNAL_DEPENDENT)
+            .map_err(fail_gc)
+    }
+
     fn abort_array_length(&mut self, array: Val<'gc>) -> Result<usize, Fail<'gc>> {
         let length = self.get_str(array, "length")?;
         let number = self.to_number(length)?;
@@ -380,8 +400,9 @@ impl<'gc> Interp<'gc> {
 
     /// `AbortSignal.abort(reason)`.
     ///
-    /// Spec: WHATWG DOM §3.3.4. The signal is created and aborted before the
-    /// call returns, so no listener can observe the abort event.
+    /// Spec: WHATWG DOM §3.3.4. The signal's abort reason is installed before
+    /// the call returns; the static method does not run the abort steps, so no
+    /// `abort` event is dispatched at the new signal.
     pub(crate) fn abort_signal_abort_static(
         &mut self,
         callee: Val<'gc>,
@@ -392,19 +413,98 @@ impl<'gc> Interp<'gc> {
         let event_proto = self.abort_event_proto(signal_proto)?;
         let signal = self.abort_new_signal(signal_proto, event_proto)?;
         let reason = if arg_count == 0 || self.is_undefined(reason) {
-            None
+            self.abort_error_reason()?
         } else {
-            Some(reason)
+            reason
         };
-        self.abort_signal_abort(signal, reason)?;
+        self.abort_set_reason(signal, reason)?;
         Ok(Val::from_cell(signal))
+    }
+
+    /// `AbortSignal.timeout(milliseconds)`.
+    ///
+    /// Spec: WHATWG DOM §3.3.5. The `[EnforceRange] unsigned long long` delay
+    /// is converted before the signal is returned, and the abort is queued on
+    /// the realm timer queue (WHATWG HTML §8.6.1): the host's clock decides
+    /// when the trusted `TimeoutError` abort runs.
+    pub(crate) fn abort_signal_timeout(
+        &mut self,
+        callee: Val<'gc>,
+        milliseconds: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let signal_proto = self.abort_interface_proto(callee, "AbortSignal")?;
+        let event_proto = self.abort_event_proto(signal_proto)?;
+        let signal = self.abort_new_signal(signal_proto, event_proto)?;
+        let delay = self.abort_timeout_delay(milliseconds)?;
+        let callback = self.abort_timeout_callback(signal)?;
+        self.timer_schedule(callback, Val::number(delay), &[], false, 1)?;
+        Ok(Val::from_cell(signal))
+    }
+
+    /// Web IDL `[EnforceRange] unsigned long long` conversion for the timeout
+    /// delay. `NaN`, the infinities, and values outside `0 … 2^64−1` are a
+    /// `TypeError`; `−0` is the valid zero (WHATWG Web IDL §3.2.5).
+    fn abort_timeout_delay(&mut self, value: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        let number = self.to_number(value)?;
+        if !number.is_finite() {
+            return Err(self.type_error("The provided value is not a finite number"));
+        }
+        let truncated = number.trunc();
+        // `2^64` as f64. The upper bound is not exactly representable, so any
+        // value at or above it is necessarily out of the unsigned long long
+        // range; every representable value below it truncates into range.
+        if truncated < 0.0 || truncated >= 18_446_744_073_709_551_616.0 {
+            return Err(
+                self.type_error("The provided value is outside the range of an unsigned long long")
+            );
+        }
+        Ok(truncated)
+    }
+
+    /// The timer callback for `signal`: a native function whose hidden `target`
+    /// edge keeps `signal` reachable until the timer fires or is dropped.
+    fn abort_timeout_callback(&mut self, signal: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let function_proto = self.function_proto;
+        let callback = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(function_proto);
+            cell.native_id = N_ABORT_TIMEOUT_FIRE;
+            cell.target = token.field(signal);
+            cell
+        })?;
+        Ok(Val::from_cell(callback))
+    }
+
+    /// Runs the queued `AbortSignal.timeout` abort.
+    ///
+    /// Spec: WHATWG DOM §3.3.5. The reason is a fresh `"TimeoutError"`
+    /// `DOMException`, and the signal is already marked aborted before the
+    /// timer callback returns.
+    pub(crate) fn abort_timeout_fire(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("AbortSignal.timeout lost its timer callback"));
+        };
+        let Some(signal) = self.abort_read_edge(function, |cell| &cell.target)? else {
+            return Err(host("AbortSignal.timeout lost its signal"));
+        };
+        let reason = self.dom_exception_value("TimeoutError", "signal timed out")?;
+        self.abort_signal_abort(signal, Some(reason))?;
+        Ok(Val::undef())
     }
 
     /// `AbortSignal.any(signals)`.
     ///
-    /// Spec: WHATWG DOM §3.3.5. The result aborts with the reason of the first
-    /// source that aborts; a source that is already aborted short-circuits the
-    /// loop, and an empty iterable yields a signal that never aborts.
+    /// Spec: WHATWG DOM §3.3.6, which creates a *dependent* abort signal: an
+    /// already-aborted source sets the result's reason immediately, and every
+    /// other source links the result into its direct dependent list. Dependent
+    /// sources are flattened to their own source signals, so an intermediate
+    /// `AbortSignal.any` never orders events ahead of the signal that created
+    /// it. The whole sequence is validated before the abort-state scan, because
+    /// Web IDL converts `sequence<AbortSignal>` before the method steps run.
     pub(crate) fn abort_signal_any(
         &mut self,
         callee: Val<'gc>,
@@ -412,9 +512,45 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let signal_proto = self.abort_interface_proto(callee, "AbortSignal")?;
         let event_proto = self.abort_event_proto(signal_proto)?;
+        let sources = self.abort_signal_sequence(signals)?;
         let result = self.abort_new_signal(signal_proto, event_proto)?;
+        for source in &sources {
+            if self.abort_state(*source)? {
+                let reason = self.abort_read_slot(*source, |cell| &cell.promise_result)?;
+                self.abort_set_reason(result, reason)?;
+                return Ok(Val::from_cell(result));
+            }
+        }
+        self.abort_set_dependent(result)?;
+        for source in sources {
+            if self.abort_is_dependent(source)? {
+                if let Some(originals) = self.abort_read_edge(source, |cell| &cell.env)? {
+                    let length = self.abort_array_length(Val::from_cell(originals))?;
+                    for index in 0..length {
+                        let original =
+                            self.get_str(Val::from_cell(originals), &index.to_string())?;
+                        if let Some(cell) = original.cell {
+                            if self.abort_is_signal(cell)? {
+                                self.abort_link_source(result, cell)?;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.abort_link_source(result, source)?;
+            }
+        }
+        Ok(Val::from_cell(result))
+    }
+
+    /// Converts the `sequence<AbortSignal>` argument of `AbortSignal.any`.
+    fn abort_signal_sequence(
+        &mut self,
+        signals: Val<'gc>,
+    ) -> Result<Vec<Gc<'gc, JsCell>>, Fail<'gc>> {
         let iterator = self.get_iterator(signals)?;
         let next = self.get_str(iterator, "next")?;
+        let mut sources = Vec::new();
         loop {
             let step = self.call_value(next, iterator, &[], CallMode::Call)?;
             let (done, element) = self.iterator_result_pair(step)?;
@@ -427,21 +563,30 @@ impl<'gc> Interp<'gc> {
             if !self.abort_is_signal(cell)? {
                 return Err(self.type_error("The provided value is not of type 'AbortSignal'"));
             }
-            if self.abort_state(cell)? {
-                let reason = self.abort_read_slot(cell, |cell| &cell.promise_result)?;
-                self.abort_signal_abort(result, Some(reason))?;
-                return Ok(Val::from_cell(result));
-            }
-            let dependents = self.abort_ensure_dependents(cell)?;
-            self.array_push_val(dependents, Val::from_cell(result))?;
+            sources.push(cell);
         }
-        Ok(Val::from_cell(result))
+        Ok(sources)
+    }
+
+    /// Appends `source` to the result's source signals and the result to the
+    /// source's direct dependent signals, preserving creation order.
+    fn abort_link_source(
+        &mut self,
+        result: Gc<'gc, JsCell>,
+        source: Gc<'gc, JsCell>,
+    ) -> Result<(), Fail<'gc>> {
+        let sources = self.abort_ensure_source_signals(result)?;
+        self.array_push_val(sources, Val::from_cell(source))?;
+        let dependents = self.abort_ensure_dependents(source)?;
+        self.array_push_val(dependents, Val::from_cell(result))
     }
 
     /// `AbortSignal.prototype.addEventListener(type, callback, options)`.
     ///
     /// Spec: WHATWG DOM §2.7. The duplicate rule compares type, callback, and
-    /// capture; a removed record does not block re-adding the listener.
+    /// capture; a removed record does not block re-adding the listener. The
+    /// `signal` option registers an internal listener that removes this record
+    /// when the option signal aborts.
     pub(crate) fn abort_add_listener(
         &mut self,
         this: Val<'gc>,
@@ -460,9 +605,10 @@ impl<'gc> Interp<'gc> {
         let Some(callback) = self.abort_listener_callback(callback)? else {
             return Ok(Val::undef());
         };
-        let (capture, once) = self.abort_listener_options(options)?;
+        let (capture, once, abort_option) = self.abort_add_options(options)?;
         let registry = self.abort_ensure_registry(signal)?;
         let length = self.abort_array_length(registry)?;
+        let mut existing = None;
         for index in 0..length {
             let record = self.get_str(registry, &index.to_string())?;
             if record.cell.is_none() {
@@ -479,8 +625,23 @@ impl<'gc> Interp<'gc> {
             }
             let registered = self.get_str(record, "1")?;
             if self.same_value(registered, callback)? {
+                existing = record.cell;
+                break;
+            }
+        }
+        // A listener registered through an aborted `signal` option is never
+        // added (WHATWG DOM §2.7, "add an event listener" step 2). A duplicate
+        // registration still links the existing record to the new option.
+        if let Some(option) = abort_option {
+            if self.abort_state(option)? {
                 return Ok(Val::undef());
             }
+            if let Some(record) = existing {
+                self.abort_watch_option_signal(option, record)?;
+                return Ok(Val::undef());
+            }
+        } else if existing.is_some() {
+            return Ok(Val::undef());
         }
         let mut flags = 0;
         if capture {
@@ -495,6 +656,53 @@ impl<'gc> Interp<'gc> {
         self.set_str(record, "1", callback, true)?;
         self.set_str(record, "2", Val::number(f64::from(flags)), true)?;
         self.array_push_val(registry, record)?;
+        if let Some(option) = abort_option {
+            let Some(record_cell) = record.cell else {
+                return Err(host("abort listener record is not an object"));
+            };
+            self.abort_watch_option_signal(option, record_cell)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// Registers the internal abort listener that clears a record when the
+    /// `addEventListener` `signal` option aborts. The callback is a native
+    /// function whose hidden `target` edge holds the record, so the option
+    /// signal's dependent graph is untouched and the record is only cleared.
+    fn abort_watch_option_signal(
+        &mut self,
+        option: Gc<'gc, JsCell>,
+        record: Gc<'gc, JsCell>,
+    ) -> Result<(), Fail<'gc>> {
+        let function_proto = self.function_proto;
+        let callback = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(function_proto);
+            cell.native_id = N_ABORT_SIGNAL_OPTION_FIRED;
+            cell.target = token.field(record);
+            cell
+        })?;
+        let algorithms = self.abort_ensure_algorithms(option)?;
+        self.array_push_val(algorithms, Val::from_cell(callback))
+    }
+
+    /// The internal `signal`-option abort algorithm: marks the watched record
+    /// removed. It runs before the option signal's `abort` event, as an abort
+    /// algorithm does (WHATWG DOM §2.7 and §3.3.2).
+    pub(crate) fn abort_signal_option_fired(
+        &mut self,
+        callee: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("abort listener option lost its callback"));
+        };
+        let Some(record) = self.abort_read_edge(function, |cell| &cell.target)? else {
+            return Err(host("abort listener option lost its record"));
+        };
+        let record = Val::from_cell(record);
+        let flags = self.abort_record_flags(record)?;
+        self.abort_set_record_flags(record, flags | LISTENER_REMOVED)?;
+        self.abort_write_edge(function, None, |cell| &mut cell.target)?;
         Ok(Val::undef())
     }
 
@@ -517,7 +725,7 @@ impl<'gc> Interp<'gc> {
         let Some(callback) = self.abort_listener_callback(callback)? else {
             return Ok(Val::undef());
         };
-        let (capture, _) = self.abort_listener_options(options)?;
+        let capture = self.abort_capture_option(options)?;
         let Some(registry) = self.abort_read_edge(signal, |cell| &cell.target)? else {
             return Ok(Val::undef());
         };
@@ -599,15 +807,61 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The DOMException an `abort()` without an explicit reason installs.
+    ///
+    /// Spec: WHATWG DOM §3.3.2 step 3 ("AbortError" `DOMException`).
     fn abort_error_reason(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
-        match self.dom_exception("AbortError", "signal is aborted without reason") {
-            Fail::Throw(value) => Ok(value),
-            fail => Err(fail),
-        }
+        self.dom_exception_value("AbortError", "signal is aborted without reason")
     }
 
-    /// Abort steps (WHATWG DOM §3.3.2): set the flag and reason, dispatch the
-    /// trusted `abort` event, then propagate to the dependent signals.
+    /// Sets the signal's abort reason and marks it aborted.
+    ///
+    /// Spec: WHATWG DOM §3.3.2 step 2. A signal is aborted exactly while its
+    /// abort reason is not undefined, so the flag and the reason move together;
+    /// the caller decides whether the abort steps run (they do not for
+    /// `AbortSignal.abort` and for dependents collected before a dispatch).
+    fn abort_set_reason(
+        &mut self,
+        signal: Gc<'gc, JsCell>,
+        reason: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(signal, |cell, _| cell.iter_done = true)
+            .map_err(fail_gc)?;
+        self.abort_write_slot(signal, reason, |cell| &mut cell.promise_result)
+    }
+
+    /// Runs the abort steps for `signal`: the registered abort algorithms run,
+    /// then the trusted `abort` event fires (WHATWG DOM §3.3.2, "run the abort
+    /// steps"). The algorithm list is emptied before the event, so a listener
+    /// cannot observe or repeat an algorithm.
+    fn abort_run_steps(&mut self, signal: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        if let Some(algorithms) = self.abort_read_edge(signal, |cell| &cell.captured_this)? {
+            let length = self.abort_array_length(Val::from_cell(algorithms))?;
+            for index in 0..length {
+                let algorithm = self.get_str(Val::from_cell(algorithms), &index.to_string())?;
+                match self.call_value(algorithm, Val::from_cell(signal), &[], CallMode::Call) {
+                    Ok(_) => {}
+                    Err(Fail::Throw(value)) => self.abort_record_error(value)?,
+                    Err(fail) => return Err(fail),
+                }
+            }
+            self.abort_write_edge(signal, None, |cell| &mut cell.captured_this)?;
+        }
+        self.abort_dispatch(signal, None)?;
+        // Spec: WHATWG DOM §3.3.2 abort steps: every listener added with this
+        // signal as `AddEventListenerOptions.signal` is removed once the abort
+        // event has fired.
+        self.dom_remove_listeners_for_signal(Val::from_cell(signal))?;
+        Ok(())
+    }
+
+    /// Signal abort (WHATWG DOM §3.3.2).
+    ///
+    /// The reason is installed, every direct dependent that is not yet aborted
+    /// receives the same reason *before* any event fires, then the abort steps
+    /// run for the source and for each dependent in creation order. That order
+    /// is what makes `AbortSignal.any` events fire `0,1,2,…` and what lets a
+    /// source listener observe dependents as already aborted.
     fn abort_signal_abort(
         &mut self,
         signal: Gc<'gc, JsCell>,
@@ -620,15 +874,8 @@ impl<'gc> Interp<'gc> {
             Some(value) => value,
             None => self.abort_error_reason()?,
         };
-        self.scope
-            .mutate_cell(signal, |cell, _| cell.iter_done = true)
-            .map_err(fail_gc)?;
-        self.abort_write_slot(signal, reason, |cell| &mut cell.promise_result)?;
-        self.abort_dispatch(signal, None)?;
-        // Spec: WHATWG DOM §3.3.2 abort steps: every listener added with this
-        // signal as `AddEventListenerOptions.signal` is removed once the abort
-        // event has fired.
-        self.dom_remove_listeners_for_signal(Val::from_cell(signal))?;
+        self.abort_set_reason(signal, reason)?;
+        let mut dependents_to_abort = Vec::new();
         if let Some(dependents) = self.abort_read_edge(signal, |cell| &cell.parent)? {
             let length = self.abort_array_length(Val::from_cell(dependents))?;
             for index in 0..length {
@@ -636,10 +883,16 @@ impl<'gc> Interp<'gc> {
                 let Some(cell) = dependent.cell else {
                     continue;
                 };
-                if self.abort_is_signal(cell)? {
-                    self.abort_signal_abort(cell, Some(reason))?;
+                if !self.abort_is_signal(cell)? || self.abort_state(cell)? {
+                    continue;
                 }
+                self.abort_set_reason(cell, reason)?;
+                dependents_to_abort.push(cell);
             }
+        }
+        self.abort_run_steps(signal)?;
+        for dependent in dependents_to_abort {
+            self.abort_run_steps(dependent)?;
         }
         Ok(())
     }
@@ -773,6 +1026,41 @@ impl<'gc> Interp<'gc> {
         Ok(dependents)
     }
 
+    /// The source signal array of a dependent signal. It stays empty on a
+    /// signal that no `AbortSignal.any` call made dependent.
+    fn abort_ensure_source_signals(
+        &mut self,
+        signal: Gc<'gc, JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(sources) = self.abort_read_edge(signal, |cell| &cell.env)? {
+            return Ok(Val::from_cell(sources));
+        }
+        let sources = self.new_array()?;
+        let Some(cell) = sources.cell else {
+            return Err(host("abort source list is not an object"));
+        };
+        self.abort_write_edge(signal, Some(cell), |cell| &mut cell.env)?;
+        Ok(sources)
+    }
+
+    /// The abort algorithms of a signal, created on first use.
+    ///
+    /// Spec: WHATWG DOM §3.3.2, "abort algorithms". They run before the signal's
+    /// `abort` event and are emptied once run. This tier's only producer is the
+    /// `addEventListener` `signal` option, whose algorithm clears the watched
+    /// listener record.
+    fn abort_ensure_algorithms(&mut self, signal: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(algorithms) = self.abort_read_edge(signal, |cell| &cell.captured_this)? {
+            return Ok(Val::from_cell(algorithms));
+        }
+        let algorithms = self.new_array()?;
+        let Some(cell) = algorithms.cell else {
+            return Err(host("abort algorithm list is not an object"));
+        };
+        self.abort_write_edge(signal, Some(cell), |cell| &mut cell.captured_this)?;
+        Ok(algorithms)
+    }
+
     /// Drops the previous `onabort` record so a replacement keeps its slot order
     /// from the new assignment and a cleared attribute stops invoking.
     fn abort_remove_handler_record(&mut self, registry: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -853,21 +1141,55 @@ impl<'gc> Interp<'gc> {
         let method = self.get_str(value, "handleEvent")?;
         self.is_callable(method)
     }
-    /// `(capture, once)` from a boolean or `AddEventListenerOptions` dictionary.
-    fn abort_listener_options(&mut self, options: Val<'gc>) -> Result<(bool, bool), Fail<'gc>> {
+    /// `(capture, once, signal)` from a boolean or `AddEventListenerOptions`
+    /// dictionary. `removeEventListener` takes `EventListenerOptions` instead,
+    /// so it reads only `capture` through [`Self::abort_capture_option`].
+    ///
+    /// Spec: WHATWG DOM §2.7.
+    fn abort_add_options(
+        &mut self,
+        options: Val<'gc>,
+    ) -> Result<(bool, bool, Option<Gc<'gc, JsCell>>), Fail<'gc>> {
         if self.is_nullish(options) {
-            return Ok((false, false));
+            return Ok((false, false, None));
         }
         if let Some(capture) = self.as_bool(options) {
-            return Ok((capture, false));
+            return Ok((capture, false, None));
         }
         if self.is_object(options)? {
             let capture = self.get_str(options, "capture")?;
             let capture = self.to_boolean(capture)?;
             let once = self.get_str(options, "once")?;
             let once = self.to_boolean(once)?;
-            return Ok((capture, once));
+            let signal = self.get_str(options, "signal")?;
+            let signal = if self.is_nullish(signal) {
+                None
+            } else {
+                let Some(cell) = signal.cell else {
+                    return Err(self.type_error("member signal is not of type 'AbortSignal'"));
+                };
+                if !self.abort_is_signal(cell)? {
+                    return Err(self.type_error("member signal is not of type 'AbortSignal'"));
+                }
+                Some(cell)
+            };
+            return Ok((capture, once, signal));
         }
-        Ok((self.to_boolean(options)?, false))
+        Ok((self.to_boolean(options)?, false, None))
+    }
+
+    /// `capture` from `EventListenerOptions`.
+    fn abort_capture_option(&mut self, options: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if self.is_nullish(options) {
+            return Ok(false);
+        }
+        if let Some(capture) = self.as_bool(options) {
+            return Ok(capture);
+        }
+        if self.is_object(options)? {
+            let capture = self.get_str(options, "capture")?;
+            return self.to_boolean(capture);
+        }
+        self.to_boolean(options)
     }
 }

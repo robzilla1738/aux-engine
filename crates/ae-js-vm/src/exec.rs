@@ -455,6 +455,12 @@ impl Realm {
         self.heap
             .register_named_root(native::DOM_LAST_ERROR_ROOT, &installed.last_error)
             .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_CLICK_IN_PROGRESS_ROOT,
+                &installed.click_in_progress,
+            )
+            .map_err(host_gc)?;
         self.dom_host = Some(host);
         Ok(())
     }

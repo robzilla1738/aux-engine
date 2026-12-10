@@ -7,12 +7,19 @@
 //!
 //! Selector queries are answered by the [`selectors`] adapter, which projects the tree onto
 //! `ae-style`'s `Element` trait and matches with `ae-css` selector lists.
+//!
+//! Focus lives here: [`RuntimeDomHost`] owns the document's focused element
+//! (WHATWG HTML §6.6.2), which backs `document.activeElement` and the
+//! `focus`/`blur` event sequence the VM runs. A node leaving the tree clears
+//! that focus on the next read, per the focus fixup rule. `ae_dom` keeps a
+//! separate focus slot for modal dialogs, so a dialog focus set outside the DOM
+//! bridge is not reported by `document.activeElement` in this tier.
 
 use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
-use ae_dom::{CollapseTo, CompareHow, Document, DomError, LiveRangeId, Range};
+use ae_dom::{CollapseTo, CompareHow, Document, DomError, LiveRangeId, Namespace, Range};
 use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError};
 
 mod selectors;
@@ -24,6 +31,12 @@ mod selectors;
 #[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
     document: Rc<RefCell<Document>>,
+    /// The document's focused element, `None` while focus rests on the viewport.
+    ///
+    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". This is the
+    /// storage behind `document.activeElement` and the `focus`/`blur` event
+    /// sequence.
+    focused: Option<NodeSlot>,
 }
 
 /// The embedder-visible half of an installed document.
@@ -53,6 +66,7 @@ impl RuntimeDomHost {
         Ok((
             Self {
                 document: Rc::clone(&document),
+                focused: None,
             },
             document,
         ))
@@ -188,6 +202,42 @@ fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlo
         child = document.next_sibling(node)?;
     }
     Ok(None)
+}
+
+/// Whether `slot` is a focusable area (WHATWG HTML §6.6.2).
+///
+/// This tier has no layout, so "being rendered" and "not inert" reduce to
+/// connectivity: an element can take focus only while it is in the document. The
+/// remaining clauses are the click-focusable element set, any element carrying a
+/// `tabindex` attribute, and the disabled/`input type=hidden` exclusions. A stale
+/// slot is not focusable; focus is a no-op rather than an error.
+fn is_focusable(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
+    let Ok(node_type) = document.node_type(slot) else {
+        return Ok(false);
+    };
+    if node_type != 1 || !document.contains(document.root(), slot)? {
+        return Ok(false);
+    }
+    if document.element_namespace(slot)? != Namespace::Html
+        || document.attribute(slot, "disabled")?.is_some()
+    {
+        return Ok(false);
+    }
+    let name = document.element_local_name(slot)?;
+    if name == "input"
+        && document
+            .attribute(slot, "type")?
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
+    {
+        return Ok(false);
+    }
+    if matches!(name, "button" | "input" | "select" | "textarea" | "summary") {
+        return Ok(true);
+    }
+    if matches!(name, "a" | "area") && document.attribute(slot, "href")?.is_some() {
+        return Ok(true);
+    }
+    Ok(document.attribute(slot, "tabindex")?.is_some())
 }
 
 impl DomHost for RuntimeDomHost {
@@ -528,6 +578,32 @@ impl DomHost for RuntimeDomHost {
             Ok(None)
         })
         .map(|found| found.map(pack))
+    }
+
+    fn focused_element(&mut self) -> Result<Option<u64>, DomHostError> {
+        let Some(slot) = self.focused else {
+            return Ok(None);
+        };
+        // Focus never survives the focused node leaving the tree (WHATWG HTML
+        // §6.6.4, focus fixup), so a slot that no longer names a connected node
+        // is a cleared focus rather than a stale `activeElement`.
+        let connected = self.read(|document| {
+            Ok(document.node_type(slot).is_ok() && document.contains(document.root(), slot)?)
+        })?;
+        if connected {
+            return Ok(Some(pack(slot)));
+        }
+        self.focused = None;
+        Ok(None)
+    }
+
+    fn is_focusable(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        self.read(|document| is_focusable(document, unpack(handle)))
+    }
+
+    fn set_focused_element(&mut self, handle: Option<u64>) -> Result<(), DomHostError> {
+        self.focused = handle.map(unpack);
+        Ok(())
     }
 
     fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {

@@ -569,6 +569,41 @@ pub trait DomHost {
         Ok(None)
     }
 
+    /// The element that currently holds focus; `None` while focus rests on the
+    /// viewport.
+    ///
+    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". The VM reads it
+    /// to build the `blur`, `focusout`, `focus`, `focusin` sequence of
+    /// `HTMLElement.focus()` and `HTMLElement.blur()` and to answer
+    /// `Document.activeElement`.
+    ///
+    /// [`DomHost::set_focused_element`] only runs after
+    /// [`DomHost::is_focusable`] accepts the target, so an implementation must
+    /// treat a slot whose node was removed as cleared focus rather than report a
+    /// stale handle.
+    fn focused_element(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Whether `handle` is a focusable area, WHATWG HTML §6.6.2.
+    ///
+    /// `focus()` is a no-op for a non-focusable element: no event fires and the
+    /// focused element does not change.
+    fn is_focusable(&mut self, _handle: u64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
+    /// Designates `handle` as the document's focused element, or clears focus
+    /// (back to the viewport) when it is `None`.
+    ///
+    /// The VM runs the focusability check ([`DomHost::is_focusable`]) and fires
+    /// the `blur`/`focusout` events before this method, then `focus`/`focusin`
+    /// after it, so a host stores the destination and drops the previous one.
+    /// Spec: WHATWG HTML §6.6.4, focus update steps.
+    fn set_focused_element(&mut self, _handle: Option<u64>) -> Result<(), DomHostError> {
+        Ok(())
+    }
+
     /// `Node.parentNode`; `None` is the legitimately disconnected root.
     fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
     /// `Node.childNodes` in tree order. The VM snapshots this per access; the

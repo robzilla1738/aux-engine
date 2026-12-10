@@ -8,11 +8,14 @@ Run from the repository root:
 The fixtures under `tools/testing/fixtures/evidence/` are byte-shape samples of
 the artifacts the conformance runs produce for `wast_runner`,
 `html5lib_runner`, `wpt_dom_runner`, the `corpus_smoke wpt` ratchet outcome, and
-`test262_runner`, so schema drift in those producers shows up here.
+`test262_runner`, so schema drift in those producers shows up here. The render
+reftest receipt (`aux-engine-wpt-reftest/1`) is built in a temporary repository
+because its artifact files must live beside the receipt.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import subprocess
@@ -27,6 +30,10 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "tools" / "testing" / "fixtures" / "evidence"
 TOOL = Path(__file__).resolve().with_name("bundle.py")
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 class FixtureTest(unittest.TestCase):
@@ -400,7 +407,7 @@ class BundleTest(TempRepoTest):
         self.assertEqual(summary["inputs"], 5)
         self.assertEqual(
             summary["suites"],
-            {"wast": 1, "html5lib": 1, "wpt": 2, "test262": 1},
+            {"wast": 1, "html5lib": 1, "wpt": 2, "test262": 1, "reftest": 0},
         )
 
     def test_ratchet_row_is_a_separate_wpt_provenance_row(self) -> None:
@@ -530,6 +537,427 @@ class BundleTest(TempRepoTest):
         self.assertIn("duplicate --input path", str(raised.exception))
 
 
+class RefTestTest(TempRepoTest):
+    """The render reftest receipt is a separate suite with hash receipts."""
+
+    PASS_ACTUAL = b"pass-actual-pixels"
+    PASS_EXPECTED = b"pass-expected-pixels"
+
+    def artifact_files(self) -> dict[str, bytes]:
+        return {
+            "artifacts/pass-actual.png": self.PASS_ACTUAL,
+            "artifacts/pass-expected.png": self.PASS_EXPECTED,
+        }
+
+    def rows(self) -> list[dict[str, object]]:
+        return [
+            {
+                "name": "css/text/pass.html",
+                "status": "pass",
+                "threshold": 1,
+                "max_channel_delta": 0,
+                "artifact_hashes": {
+                    "actual": sha(self.PASS_ACTUAL),
+                    "expected": sha(self.PASS_EXPECTED),
+                },
+                "artifacts": {
+                    "actual": {"path": "artifacts/pass-actual.png"},
+                    "expected": {"path": "artifacts/pass-expected.png"},
+                },
+            },
+            {
+                "name": "css/text/fail.html",
+                "status": "fail",
+                "threshold": 0,
+                "max_channel_delta": 2,
+                "artifact_hashes": {
+                    "actual": sha(b"fail-actual-pixels"),
+                    "expected": sha(b"fail-expected-pixels"),
+                    "diff": sha(b"fail-diff-pixels"),
+                },
+            },
+            {"name": "css/text/skip.html", "status": "skip", "threshold": 0},
+            {
+                "name": "css/text/error.html",
+                "status": "error",
+                "threshold": 0,
+                "artifact_hashes": {"log": sha(b"error-log")},
+            },
+        ]
+
+    def document(self) -> dict[str, object]:
+        return {"schema": bundle.REFTEST_SCHEMA, "tests": self.rows()}
+
+    def write_reftest(self, name: str, document: dict[str, object]) -> Path:
+        path = self.write_json(name, document)
+        for relative, raw in self.artifact_files().items():
+            target = path.parent / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+        return path
+
+    def test_reftest_normalizes_statuses(self) -> None:
+        path = self.write_reftest("evidence/wpt-reftest.json", self.document())
+        metrics = bundle.load_metrics(path)
+        self.assertEqual(metrics.suite, "reftest")
+        self.assertEqual(metrics.format, "wpt-reftest")
+        self.assertEqual((metrics.passed, metrics.total), (1, 3))
+        self.assertEqual(metrics.harness_errors, 1)
+        self.assertEqual(
+            metrics.detail,
+            {
+                "artifacts": 6,
+                "errors": 1,
+                "failed": 1,
+                "max_channel_delta": 2,
+                "skipped": 1,
+                "tests": 4,
+                "threshold_violations": 1,
+            },
+        )
+
+    def test_reftest_records_artifact_receipts(self) -> None:
+        path = self.write_reftest("evidence/wpt-reftest.json", self.document())
+        metrics = bundle.load_metrics(path)
+        receipts = {(ref.test, ref.role): ref for ref in metrics.artifacts}
+        self.assertEqual(len(receipts), 6)
+        actual = receipts[("css/text/pass.html", "actual")]
+        self.assertEqual(actual.sha256, sha(self.PASS_ACTUAL))
+        self.assertEqual(actual.path, "artifacts/pass-actual.png")
+        self.assertIsNone(receipts[("css/text/fail.html", "actual")].path)
+
+    def test_reftest_accepts_digest_objects_and_list_entries(self) -> None:
+        document = self.document()
+        document["tests"][1]["artifact_hashes"]["actual"] = {
+            "sha256": sha(b"fail-actual-pixels"),
+            "path": "artifacts/fail-actual.png",
+        }
+        document["tests"][1]["artifacts"] = [
+            {
+                "role": "expected",
+                "sha256": sha(b"fail-expected-pixels"),
+                "path": "artifacts/fail-expected.png",
+            }
+        ]
+        path = self.write_json("evidence/wpt-reftest.json", document)
+        metrics = bundle.load_metrics(path)
+        receipts = {(ref.test, ref.role): ref for ref in metrics.artifacts}
+        self.assertEqual(
+            receipts[("css/text/fail.html", "actual")].path,
+            "artifacts/fail-actual.png",
+        )
+        self.assertEqual(
+            receipts[("css/text/fail.html", "expected")].path,
+            "artifacts/fail-expected.png",
+        )
+
+    def test_reftest_contradictions_are_rejected(self) -> None:
+        def mutate(change) -> dict[str, object]:
+            document = self.document()
+            change(document)
+            return document
+
+        def set_item(document: dict[str, object], key: str, value: object) -> None:
+            document[key] = value
+
+        cases: list[tuple[str, dict[str, object], str]] = []
+
+        document = mutate(lambda doc: doc["tests"][0].update({"max_channel_delta": 2}))
+        cases.append(("pass-over-threshold", document, "contradicts max_channel_delta"))
+
+        document = mutate(lambda doc: doc["tests"].append(copy.deepcopy(doc["tests"][2])))
+        cases.append(("duplicate-name", document, "duplicate test name"))
+
+        document = mutate(lambda doc: doc["tests"][0].update({"status": "flaky"}))
+        cases.append(("unknown-status", document, "expected one of"))
+
+        def drop_receipts(document: dict[str, object]) -> None:
+            document["tests"][0].pop("artifact_hashes")
+            document["tests"][0].pop("artifacts")
+
+        cases.append(
+            ("missing-receipt", mutate(drop_receipts), "requires at least one artifact hash")
+        )
+
+        document = mutate(
+            lambda doc: doc["tests"][0]["artifact_hashes"].update({"actual": "ABC"})
+        )
+        cases.append(("bad-digest", document, "expected a lowercase SHA-256"))
+
+        cases.append(
+            ("passed-claim", mutate(lambda doc: set_item(doc, "passed", 2)), "claims 2 rows")
+        )
+        cases.append(
+            ("total-claim", mutate(lambda doc: set_item(doc, "total", 3)), "claims 3 tests")
+        )
+        cases.append(
+            (
+                "negative-threshold",
+                mutate(lambda doc: doc["tests"][0].update({"threshold": -1})),
+                "non-negative integer",
+            )
+        )
+        cases.append(
+            (
+                "traversal-path",
+                mutate(
+                    lambda doc: doc["tests"][0]["artifacts"]["actual"].update(
+                        {"path": "../pass.png"}
+                    )
+                ),
+                "may not contain",
+            )
+        )
+        cases.append(
+            (
+                "bad-role",
+                mutate(
+                    lambda doc: doc["tests"][0]["artifact_hashes"].update(
+                        {"bad role": sha(b"x")}
+                    )
+                ),
+                "artifact role must match",
+            )
+        )
+        cases.append(
+            (
+                "conflicting-digest",
+                mutate(
+                    lambda doc: doc["tests"][0]["artifacts"]["actual"].update(
+                        {"sha256": sha(b"other")}
+                    )
+                ),
+                "two different hashes",
+            )
+        )
+        cases.append(
+            (
+                "unsupported-version",
+                mutate(lambda doc: set_item(doc, "schema", "aux-engine-wpt-reftest/2")),
+                "unsupported reftest schema",
+            )
+        )
+
+        for name, document, message in cases:
+            with self.subTest(case=name):
+                path = self.write_json(f"{name}.json", document)
+                with self.assertRaises(bundle.BundleError) as raised:
+                    bundle.load_metrics(path)
+                self.assertIn(message, str(raised.exception))
+
+    def test_reftest_status_spellings_are_normalized(self) -> None:
+        document = self.document()
+        for row, status in zip(
+            document["tests"], ("PASS", "Failed", "SKIPPED", "ERROR"), strict=True
+        ):
+            row["status"] = status
+        path = self.write_reftest("evidence/spellings.json", document)
+        metrics = bundle.load_metrics(path)
+        self.assertEqual((metrics.passed, metrics.total), (1, 3))
+        self.assertEqual(metrics.harness_errors, 1)
+
+    def test_reftest_keeps_explicit_counters_honest(self) -> None:
+        document = self.document()
+        document.update({"passed": 1, "failed": 1, "errors": 1, "skipped": 1, "total": 4})
+        path = self.write_reftest("evidence/wpt-reftest.json", document)
+        metrics = bundle.load_metrics(path)
+        self.assertEqual((metrics.passed, metrics.total), (1, 3))
+
+    def test_reftest_threshold_is_required_only_for_rendered_rows(self) -> None:
+        document = self.document()
+        for index in (2, 3):
+            document["tests"][index].pop("threshold")
+        path = self.write_json("evidence/relaxed.json", document)
+        metrics = bundle.load_metrics(path)
+        self.assertEqual((metrics.passed, metrics.total), (1, 3))
+        document = self.document()
+        document["tests"][0].pop("threshold")
+        path = self.write_json("evidence/no-threshold.json", document)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.load_metrics(path)
+        self.assertIn("missing required field 'threshold'", str(raised.exception))
+
+    def test_reftest_artifact_file_must_match_receipt(self) -> None:
+        path = self.write_reftest("evidence/wpt-reftest.json", self.document())
+        (path.parent / "artifacts" / "pass-actual.png").write_bytes(b"tampered-pixels")
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.build_bundle(
+                self.repo, COMMIT, [bundle.InputSpec(id="reftest", path=path)]
+            )
+        self.assertIn("receipt declares", str(raised.exception))
+
+    def test_reftest_artifact_must_exist(self) -> None:
+        path = self.write_json("evidence/wpt-reftest.json", self.document())
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.build_bundle(
+                self.repo, COMMIT, [bundle.InputSpec(id="reftest", path=path)]
+            )
+        self.assertIn("does not exist or is not a file", str(raised.exception))
+
+    def test_reftest_artifact_path_may_be_repository_relative(self) -> None:
+        document = self.document()
+        document["tests"][0]["artifacts"]["actual"] = {
+            "path": "evidence/artifacts/pass-actual.png"
+        }
+        path = self.write_reftest("evidence/wpt-reftest.json", document)
+        collection = bundle.collect_evidence(
+            self.repo, COMMIT, [bundle.InputSpec(id="reftest", path=path)]
+        )
+        actual = next(
+            record
+            for record in collection.artifacts
+            if record.test == "css/text/pass.html" and record.role == "actual"
+        )
+        self.assertEqual(actual.path, "evidence/artifacts/pass-actual.png")
+
+    def test_reftest_artifact_symlink_escape_is_rejected(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        outside = Path(directory.name) / "outside.png"
+        outside.write_bytes(b"outside-pixels")
+        document = self.document()
+        document["tests"][0]["artifacts"]["actual"] = {
+            "path": "artifacts/link.png",
+            "sha256": sha(b"outside-pixels"),
+        }
+        document["tests"][0]["artifact_hashes"]["actual"] = sha(b"outside-pixels")
+        path = self.write_json("evidence/wpt-reftest.json", document)
+        link = path.parent / "artifacts" / "link.png"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside)
+        with self.assertRaises(bundle.BundleError) as raised:
+            bundle.build_bundle(
+                self.repo, COMMIT, [bundle.InputSpec(id="reftest", path=path)]
+            )
+        self.assertIn("escapes the repository root", str(raised.exception))
+
+    def test_reftest_row_is_never_summed_with_dom_rows(self) -> None:
+        wpt = self.copy_fixture("wpt-dom.json", "evidence/wpt-dom.json")
+        reftest = self.write_reftest("evidence/wpt-reftest.json", self.document())
+        built = bundle.build_bundle(
+            self.repo,
+            COMMIT,
+            [
+                bundle.InputSpec(id="wpt-dom", path=wpt),
+                bundle.InputSpec(id="reftest", path=reftest),
+            ],
+        )
+        roadmap = built["roadmap"]
+        assert isinstance(roadmap, list)
+        self.assertEqual([row["id"] for row in roadmap], ["wpt-dom", "reftest"])
+        rows = {str(row["id"]): row for row in roadmap}
+        self.assertEqual((rows["wpt-dom"]["passed"], rows["wpt-dom"]["total"]), (7, 10))
+        self.assertEqual((rows["reftest"]["passed"], rows["reftest"]["total"]), (1, 3))
+        self.assertEqual(rows["reftest"]["suite"], "reftest")
+        self.assertEqual(rows["reftest"]["format"], "wpt-reftest")
+        summary = built["summary"]
+        assert isinstance(summary, dict)
+        self.assertEqual(summary["reftests"], 1)
+        self.assertEqual(summary["artifacts"], 6)
+        self.assertEqual(
+            summary["suites"],
+            {"wast": 0, "html5lib": 0, "wpt": 1, "test262": 0, "reftest": 1},
+        )
+
+    def test_reftest_receipts_enter_the_artifact_digest(self) -> None:
+        first = self.write_reftest("evidence/wpt-reftest.json", self.document())
+        built = bundle.build_bundle(
+            self.repo, COMMIT, [bundle.InputSpec(id="reftest", path=first)]
+        )
+        digest = built["artifacts_sha256"]
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        collection = bundle.collect_evidence(
+            self.repo, COMMIT, [bundle.InputSpec(id="reftest", path=first)]
+        )
+        rows = [
+            {
+                "path": record.path,
+                "role": record.role,
+                "sha256": record.sha256,
+                "test": record.test,
+            }
+            for record in collection.artifacts
+        ]
+        self.assertEqual(digest, sha(bundle.canonical_bytes(rows)))
+
+
+class ManifestTest(TempRepoTest):
+    """The sidecar manifest hashes the bundle file and every source."""
+
+    def specs(self) -> list[bundle.InputSpec]:
+        names = (
+            "wast-summary.json",
+            "html5lib-tree.json",
+            "wpt-dom.json",
+            "wpt-ratchet.json",
+            "test262-number.json",
+        )
+        return [
+            bundle.InputSpec(
+                id=Path(name).stem,
+                path=self.copy_fixture(name, f"evidence/{name}"),
+            )
+            for name in names
+        ]
+
+    def test_inputs_digest_is_rederivable(self) -> None:
+        built = bundle.build_bundle(self.repo, COMMIT, self.specs())
+        rows = built["inputs"]
+        assert isinstance(rows, list)
+        self.assertEqual(built["inputs_sha256"], sha(bundle.canonical_bytes(rows)))
+        self.assertEqual(
+            built["artifacts_sha256"], sha(bundle.canonical_bytes([]))
+        )
+
+    def test_manifest_hashes_bundle_and_every_input(self) -> None:
+        collection = bundle.collect_evidence(self.repo, COMMIT, self.specs())
+        rendered = bundle.render_bundle(collection.bundle)
+        raw = rendered.encode("utf-8")
+        manifest = bundle.build_manifest(
+            collection, "bundle.json", raw, copies=True
+        )
+        self.assertEqual(manifest["bundle"]["sha256"], sha(raw))
+        self.assertEqual(manifest["bundle"]["bytes"], len(raw))
+        self.assertEqual(manifest["bundle"]["path"], "bundle.json")
+        for row, record in zip(
+            manifest["inputs"], collection.inputs, strict=True
+        ):
+            self.assertEqual(row["sha256"], record.sha256)
+            self.assertEqual(row["copy"], f"inputs/{record.id}")
+        body = {
+            key: value
+            for key, value in manifest.items()
+            if key != bundle.MANIFEST_DIGEST_FIELD
+        }
+        self.assertEqual(
+            manifest[bundle.MANIFEST_DIGEST_FIELD],
+            sha(bundle.canonical_bytes(body)),
+        )
+
+    def test_manifest_does_not_depend_on_input_order(self) -> None:
+        forward = bundle.collect_evidence(self.repo, COMMIT, self.specs())
+        backward = bundle.collect_evidence(
+            self.repo, COMMIT, list(reversed(self.specs()))
+        )
+        first = bundle.render_manifest(
+            bundle.build_manifest(forward, "bundle.json", b"body", copies=True)
+        )
+        second = bundle.render_manifest(
+            bundle.build_manifest(backward, "bundle.json", b"body", copies=True)
+        )
+        self.assertEqual(first, second)
+
+    def test_manifest_without_copies_hashes_the_out_file(self) -> None:
+        collection = bundle.collect_evidence(self.repo, COMMIT, self.specs())
+        raw = bundle.render_bundle(collection.bundle).encode("utf-8")
+        manifest = bundle.build_manifest(
+            collection, "roadmap-bundle.json", raw, copies=False
+        )
+        self.assertEqual(manifest["bundle"]["sha256"], sha(raw))
+        for row in manifest["inputs"]:
+            self.assertNotIn("copy", row)
+
+
 class CountingTest(unittest.TestCase):
     def test_coverage_permille_floors(self) -> None:
         self.assertEqual(bundle.coverage_permille(1, 3), 333)
@@ -586,10 +1014,14 @@ class CommandLineTest(TempRepoTest):
         self.assertIn("bundle_sha256", written.stdout)
         self.assertIn("5 inputs", written.stdout)
         self.assertTrue(out.is_file())
+        sidecar = out.with_suffix(".manifest.json")
+        self.assertTrue(sidecar.is_file())
         document = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(len(document["inputs"]), 5)
-        self.assertEqual(document["generator_version"], 2)
+        self.assertEqual(document["generator_version"], 3)
         self.assertTrue(out.read_text(encoding="utf-8").endswith("\n"))
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["bundle"]["sha256"], sha(out.read_bytes()))
 
         checked = self.run_tool(*args, "--check", str(out))
         self.assertEqual(checked.returncode, 0, checked.stderr)
@@ -624,6 +1056,229 @@ class CommandLineTest(TempRepoTest):
         checked = self.run_tool(*args, "--check", str(out))
         self.assertEqual(checked.returncode, 1)
         self.assertIn("bundle differs", checked.stderr)
+
+    def write_reftest(self) -> Path:
+        actual = b"cli-pass-actual"
+        expected = b"cli-pass-expected"
+        log = b'{"failure":"pixel mismatch"}'
+        document = {
+            "schema": bundle.REFTEST_SCHEMA,
+            "tests": [
+                {
+                    "name": "css/text/cli-pass.html",
+                    "status": "pass",
+                    "threshold": 1,
+                    "max_channel_delta": 0,
+                    "artifact_hashes": {"actual": sha(actual), "expected": sha(expected)},
+                    "artifacts": {
+                        "actual": {"path": "artifacts/pass-actual.png"},
+                        "expected": {"path": "artifacts/pass-expected.png"},
+                    },
+                },
+                {
+                    "name": "css/text/cli-fail.html",
+                    "status": "fail",
+                    "threshold": 0,
+                    "max_channel_delta": 3,
+                    "artifact_hashes": {
+                        "actual": sha(b"cli-fail-actual"),
+                        "expected": sha(b"cli-fail-expected"),
+                        "log": sha(log),
+                    },
+                    "artifacts": {"log": {"path": "artifacts/fail-log.json"}},
+                },
+            ],
+        }
+        path = self.write_json("evidence/wpt-reftest.json", document)
+        for relative, raw in (
+            ("artifacts/pass-actual.png", actual),
+            ("artifacts/pass-expected.png", expected),
+            ("artifacts/fail-log.json", log),
+        ):
+            target = path.parent / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+        return path
+
+    def bundle_args(self) -> list[str]:
+        return [*self.full_args(), "--input", "reftest=evidence/wpt-reftest.json"]
+
+    def tree(self, root: Path) -> dict[str, bytes]:
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        }
+
+    def test_bundle_dir_writes_byte_identical_receipts(self) -> None:
+        self.write_inputs()
+        self.write_reftest()
+        directory = self.repo / "bundle"
+        args = self.bundle_args()
+        written = self.run_tool(*args, "--bundle-dir", str(directory))
+        self.assertEqual(written.returncode, 0, written.stderr)
+        bundle_path = directory / "bundle.json"
+        manifest_path = directory / "manifest.json"
+        self.assertTrue(bundle_path.is_file())
+        self.assertTrue(manifest_path.is_file())
+        document = json.loads(bundle_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(document["generator_version"], 3)
+        self.assertEqual(manifest["bundle"]["sha256"], sha(bundle_path.read_bytes()))
+        self.assertEqual(manifest["bundle"]["bytes"], len(bundle_path.read_bytes()))
+        self.assertEqual(manifest["summary"]["artifact_files"], 3)
+        for row in manifest["inputs"]:
+            copy = directory / row["copy"]
+            self.assertTrue(copy.is_file(), row)
+            self.assertEqual(sha(copy.read_bytes()), row["sha256"])
+        for row in manifest["artifacts"]:
+            if row["copy"] is None:
+                continue
+            copy = directory / row["copy"]
+            self.assertTrue(copy.is_file(), row)
+            self.assertEqual(sha(copy.read_bytes()), row["sha256"])
+        first = self.tree(directory)
+        again = self.run_tool(*args, "--bundle-dir", str(directory))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.tree(directory), first)
+        checked = self.run_tool(*args, "--check", str(directory))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("up to date", checked.stdout)
+
+    def test_check_directory_detects_tampered_copies(self) -> None:
+        self.write_inputs()
+        self.write_reftest()
+        directory = self.repo / "bundle"
+        args = self.bundle_args()
+        self.assertEqual(
+            self.run_tool(*args, "--bundle-dir", str(directory)).returncode, 0
+        )
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        artifact = next(row for row in manifest["artifacts"] if row["copy"] is not None)
+        target = directory / artifact["copy"]
+        target.write_bytes(b"x" * target.stat().st_size)
+        checked = self.run_tool(*args, "--check", str(directory))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("copied sha256", checked.stderr)
+
+        self.assertEqual(
+            self.run_tool(*args, "--bundle-dir", str(directory)).returncode, 0
+        )
+        (directory / "artifacts" / "stale.bin").write_bytes(b"stale")
+        checked = self.run_tool(*args, "--check", str(directory))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("unmanaged copied files", checked.stderr)
+
+        self.assertEqual(
+            self.run_tool(*args, "--bundle-dir", str(directory)).returncode, 0
+        )
+        (directory / "manifest.json").unlink()
+        checked = self.run_tool(*args, "--check", str(directory))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("cannot read manifest", checked.stderr)
+
+    def test_bundle_dir_clears_stale_managed_files(self) -> None:
+        self.write_inputs()
+        self.write_reftest()
+        directory = self.repo / "bundle"
+        args = self.bundle_args()
+        self.assertEqual(
+            self.run_tool(*args, "--bundle-dir", str(directory)).returncode, 0
+        )
+        stale = directory / "inputs" / "stale.json"
+        stale.write_bytes(b"{}")
+        self.assertEqual(
+            self.run_tool(*args, "--bundle-dir", str(directory)).returncode, 0
+        )
+        self.assertFalse(stale.exists())
+        checked = self.run_tool(*args, "--check", str(directory))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_bundle_dir_refuses_unmanaged_entries(self) -> None:
+        self.write_inputs()
+        directory = self.repo / "bundle"
+        directory.mkdir()
+        (directory / "notes.txt").write_text("keep me", encoding="utf-8")
+        written = self.run_tool(
+            *self.full_args(), "--bundle-dir", str(directory)
+        )
+        self.assertEqual(written.returncode, 1)
+        self.assertIn("unmanaged entries", written.stderr)
+        self.assertTrue((directory / "notes.txt").is_file())
+
+    def test_check_names_the_drifted_input(self) -> None:
+        self.write_inputs()
+        out = self.repo / "evidence/roadmap-bundle.json"
+        args = self.full_args()
+        self.assertEqual(self.run_tool(*args, "--out", str(out)).returncode, 0)
+        ratchet = self.repo / "evidence/wpt-ratchet.json"
+        document = json.loads(ratchet.read_text(encoding="utf-8"))
+        document["current"]["directories"]["dom"]["passed"] = 1975
+        ratchet.write_text(json.dumps(document), encoding="utf-8")
+        checked = self.run_tool(*args, "--check", str(out))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("bundle differs", checked.stderr)
+        self.assertIn("input 'wpt-ratchet' drifted", checked.stderr)
+
+    def test_check_verifies_the_default_sidecar_manifest(self) -> None:
+        self.write_inputs()
+        out = self.repo / "evidence/roadmap-bundle.json"
+        args = self.full_args()
+        self.assertEqual(self.run_tool(*args, "--out", str(out)).returncode, 0)
+        sidecar = out.with_suffix(".manifest.json")
+        self.assertTrue(sidecar.is_file())
+        checked = self.run_tool(*args, "--check", str(out))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        sidecar.write_text(
+            sidecar.read_text(encoding="utf-8") + "\n", encoding="utf-8"
+        )
+        checked = self.run_tool(*args, "--check", str(out))
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("manifest differs", checked.stderr)
+
+    def test_out_manifest_hashes_the_generated_file(self) -> None:
+        self.write_inputs()
+        out = self.repo / "evidence/roadmap-bundle.json"
+        manifest_path = self.repo / "evidence/roadmap-bundle.manifest.json"
+        args = self.full_args()
+        written = self.run_tool(
+            *args, "--out", str(out), "--manifest", str(manifest_path)
+        )
+        self.assertEqual(written.returncode, 0, written.stderr)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["bundle"]["sha256"], sha(out.read_bytes()))
+        self.assertEqual(manifest["bundle"]["path"], out.name)
+        checked = self.run_tool(
+            *args,
+            "--check",
+            str(out),
+            "--manifest",
+            str(manifest_path),
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        manifest_path.write_text(
+            manifest_path.read_text(encoding="utf-8") + "\n", encoding="utf-8"
+        )
+        checked = self.run_tool(
+            *args,
+            "--check",
+            str(out),
+            "--manifest",
+            str(manifest_path),
+        )
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("manifest differs", checked.stderr)
+
+    def test_manifest_with_bundle_dir_is_a_usage_error(self) -> None:
+        self.write_inputs()
+        completed = self.run_tool(
+            *self.full_args(),
+            "--bundle-dir",
+            str(self.repo / "bundle"),
+            "--manifest",
+            str(self.repo / "manifest.json"),
+        )
+        self.assertEqual(completed.returncode, 2)
 
     def test_check_reports_drift(self) -> None:
         self.write_inputs()

@@ -1078,6 +1078,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         (native::CONSOLE_COUNTERS_ROOT, &boot.console_counters),
         (native::CONSOLE_TIMERS_ROOT, &boot.console_timers),
         (native::TIMER_REGISTRY_ROOT, &boot.timers),
+        (native::ANIMATION_FRAME_ROOT, &boot.animation_frames),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1787,6 +1788,7 @@ pub(crate) struct Interp<'gc> {
 }
 
 mod abort;
+mod animation_frame;
 mod console;
 mod custom_elements;
 mod dom;
@@ -1811,6 +1813,7 @@ mod web_storage;
 pub(crate) mod web_url;
 mod window_event;
 
+pub(crate) use animation_frame::install as install_animation_frames;
 pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;

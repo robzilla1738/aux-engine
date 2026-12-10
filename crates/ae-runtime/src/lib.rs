@@ -25,18 +25,27 @@
 //! queue. Jobs enqueued during the checkpoint run in that same checkpoint.
 //!
 //! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no HTML parser,
-//! and no "update the rendering" step. Rejected-promise notification and
-//! mutation-observer delivery are empty because no environment is registered.
+//! and update the rendering runs only its animation-frame step:
+//! [`WindowProxy::pump_animation_frames`] advances a virtual clock and invokes
+//! the `requestAnimationFrame` callbacks that step 1 of the rendering update
+//! would take. Rejected-promise notification and mutation-observer delivery are
+//! empty because no environment is registered.
 //! DOM `EventTarget` dispatch is real for script-dispatched events, but storage
 //! events are still delivered as standards-shaped records: the task source has
-//! no `StorageEvent` constructor or event target hook yet.
+//! no `StorageEvent` constructor or event target hook yet. `console` output is
+//! captured per window ([`WindowProxy::console_records`]) on a virtual clock;
+//! the runtime never writes to a standard stream.
 
-use std::cell::Ref;
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ae_dom::Document;
 use ae_gc::GcConfig;
-use ae_js_vm::{EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError, WebStorageType};
+use ae_js_vm::{
+    ConsoleHost, ConsoleRecord, EvalOutcome, Realm, TimerOutcome, VmError, WebStorageHost,
+    WebStorageHostError, WebStorageType,
+};
 use ae_storage::StorageError;
 
 /// Embedder DOM host over one [`ae_dom::Document`].
@@ -77,7 +86,44 @@ pub struct WindowProxy {
     /// The document shared with the realm's DOM host. `None` until
     /// [`WindowProxy::install_dom`] runs, and no `document` global exists then.
     dom: Option<dom::DocumentRef>,
+    /// Capture buffer behind this window's `console` output.
+    console: ConsoleBuffer,
+    /// The virtual rendering clock in milliseconds since the time origin.
+    ///
+    /// Spec: WHATWG HTML, "Animation frames". The host owns the clock, so a
+    /// frame pump is deterministic: no wall-clock reading, no sleep, and the
+    /// same pump sequence produces the same timestamps.
+    animation_clock_ms: f64,
 }
+
+/// Captured `console` output for one [`WindowProxy`].
+///
+/// Spec: Console Standard §2.1 `Logger`. The runtime never prints: records are
+/// stored here in call order and read back through
+/// [`WindowProxy::console_records`]. The clock behind `console.time` is virtual
+/// and settable, so timing records are reproducible.
+#[derive(Debug, Clone, Default)]
+struct ConsoleBuffer {
+    records: Rc<RefCell<Vec<ConsoleRecord>>>,
+    clock_ms: Rc<Cell<f64>>,
+}
+
+impl ConsoleHost for ConsoleBuffer {
+    fn write(&mut self, record: ConsoleRecord) {
+        self.records.borrow_mut().push(record);
+    }
+
+    fn now_ms(&mut self) -> f64 {
+        self.clock_ms.get()
+    }
+}
+
+/// Nominal interval between two rendering opportunities at 60 Hz.
+///
+/// Spec: WHATWG HTML, "update the rendering". The specification leaves the
+/// frame rate to the user agent; this host advances the virtual clock by one
+/// 60 Hz interval per [`WindowProxy::pump_animation_frames`] call.
+pub const ANIMATION_FRAME_INTERVAL_MS: f64 = 1000.0 / 60.0;
 
 /// Task source used to pick a queue.
 ///
@@ -167,10 +213,67 @@ impl WindowProxy {
     /// # Errors
     /// Returns [`RuntimeError`] when the realm cannot be constructed.
     pub fn with_config(config: GcConfig) -> Result<Self, RuntimeError> {
-        Ok(Self {
-            realm: Realm::with_config(config).map_err(RuntimeError::Realm)?,
+        let realm = Realm::with_config(config).map_err(RuntimeError::Realm)?;
+        let console = ConsoleBuffer::default();
+        let mut window = Self {
+            realm,
             dom: None,
-        })
+            console,
+            animation_clock_ms: 0.0,
+        };
+        // Every window captures its own console output; nothing is printed.
+        window
+            .realm
+            .install_console(Box::new(window.console.clone()));
+        Ok(window)
+    }
+
+    /// `console` records delivered so far, oldest first.
+    ///
+    /// Spec: Console Standard §2.1 `Logger`. The returned vector is a snapshot;
+    /// later output does not change it.
+    #[must_use]
+    pub fn console_records(&self) -> Vec<ConsoleRecord> {
+        self.console.records.borrow().clone()
+    }
+
+    /// Sets the clock `console.time`/`timeLog`/`timeEnd` read, in milliseconds.
+    ///
+    /// Spec: Console Standard §2.7 leaves the timer implementation defined. The
+    /// virtual clock makes durations deterministic: set the value before
+    /// `console.time`, advance it, then read the formatted record.
+    pub fn set_console_time_ms(&self, ms: f64) {
+        self.console.clock_ms.set(ms);
+    }
+
+    /// The virtual animation-frame clock, in milliseconds since the time origin.
+    ///
+    /// Spec: WHATWG HTML, "Animation frames". This is the value the next
+    /// frame pump passes to every callback as its `DOMHighResTimeStamp`.
+    #[must_use]
+    pub fn animation_frame_time(&self) -> f64 {
+        self.animation_clock_ms
+    }
+
+    /// Advances the virtual clock by one frame and runs the queued
+    /// `requestAnimationFrame` callbacks.
+    ///
+    /// Spec: WHATWG HTML, "update the rendering", step 1, "run the animation
+    /// frame callbacks". The clock advances whether or not a callback is
+    /// queued, so a timestamp measures rendering opportunities rather than
+    /// wall time; every callback of one pump receives the same timestamp and
+    /// its `this` value is `undefined`. Update the rendering precedes timer
+    /// tasks, so an embedder that also runs timers pumps frames first.
+    ///
+    /// Returns the number of callbacks invoked.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when the interpreter cannot run.
+    pub fn pump_animation_frames(&mut self) -> Result<usize, RuntimeError> {
+        self.animation_clock_ms += ANIMATION_FRAME_INTERVAL_MS;
+        self.realm
+            .run_animation_frames(self.animation_clock_ms)
+            .map_err(RuntimeError::Realm)
     }
 
     /// Evaluates `source` in this realm.
@@ -179,6 +282,33 @@ impl WindowProxy {
     /// Returns the VM error for a syntax error, exception, or host failure.
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
         self.realm.eval(source)
+    }
+
+    /// Runs every `setTimeout`/`setInterval` callback due at or before
+    /// `now_ms`.
+    ///
+    /// Spec: WHATWG HTML §8.6.1 and §8.4. The clock belongs to the embedder:
+    /// the realm never reads the wall clock, so an event loop or conformance
+    /// harness that pumps fixed instants is reproducible. `now_ms` is
+    /// monotonic for timer purposes; a value behind the last pump is clamped
+    /// forward. Callback exceptions are reported in [`TimerOutcome::errors`]
+    /// and do not stop the pump.
+    ///
+    /// # Errors
+    /// Returns the VM error for a host failure while the interpreter runs.
+    pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
+        self.realm.run_due_timers(now_ms)
+    }
+
+    /// The earliest pending timer deadline, or `None` when no timer is queued.
+    ///
+    /// A deterministic pump advances its clock to this instant and calls
+    /// [`WindowProxy::run_due_timers`]; nothing has to sleep.
+    ///
+    /// # Errors
+    /// Returns the VM error for a host failure while the queue is read.
+    pub fn next_timer_deadline(&mut self) -> Result<Option<i64>, VmError> {
+        self.realm.next_timer_deadline()
     }
 
     /// Installs the real `localStorage`/`sessionStorage` objects for `context`.
@@ -260,6 +390,19 @@ impl WindowProxy {
     /// runaway test becomes a host error instead of a hung process.
     pub fn set_instruction_fuel(&mut self, fuel: u64) {
         self.realm.set_instruction_fuel(fuel);
+    }
+
+    /// Sets the document base URL relative `new URL(input)` / `URL.parse`
+    /// calls resolve against (WHATWG URL §6.1.1).
+    ///
+    /// The runtime has no navigation layer yet, so the embedder supplies the
+    /// base explicitly; an empty string clears it.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when `base` is not an absolute URL or
+    /// the realm cannot store it.
+    pub fn set_url_base(&mut self, base: &str) -> Result<(), RuntimeError> {
+        self.realm.set_url_base(base).map_err(RuntimeError::Realm)
     }
 }
 
@@ -411,6 +554,21 @@ impl EventLoop {
         self.last_exception.as_deref()
     }
 
+    /// Runs the update-the-rendering animation-frame step for this loop's window.
+    ///
+    /// Spec: WHATWG HTML, "update the rendering" step 1, "run the animation
+    /// frame callbacks". The rendering update precedes the dequeue of a timer
+    /// task, so a caller that owns both pumps frames before it calls
+    /// [`EventLoop::run_one`]; this loop does not interleave the two itself.
+    ///
+    /// Returns the number of callbacks invoked.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when the interpreter cannot run.
+    pub fn pump_animation_frames(&mut self) -> Result<usize, RuntimeError> {
+        self.window.pump_animation_frames()
+    }
+
     /// Runs one task, or only the checkpoint when every queue is empty.
     ///
     /// Spec: WHATWG HTML, event loop processing model, steps that dequeue a task and
@@ -509,7 +667,8 @@ mod tests {
     use ae_storage::{StorageError, WebStorageKind, WebStorageSet};
 
     use super::{
-        EventLoop, RuntimeError, Task, TaskSource, Turn, WebStorageError, WebStorageRuntime,
+        ANIMATION_FRAME_INTERVAL_MS, EventLoop, RuntimeError, Task, TaskSource, Turn,
+        WebStorageError, WebStorageRuntime, WindowProxy,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -898,6 +1057,33 @@ mod tests {
     }
 
     #[test]
+    fn url_base_feeds_relative_url_resolution() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        let window = event_loop.window();
+        assert_eq!(window.eval("typeof URL")?.value, "function");
+        assert_eq!(window.eval("URL.canParse('/relative')")?.value, "false");
+        window.set_url_base("https://example.com/dir/page?q=1")?;
+        assert_eq!(
+            window.eval("new URL('child').href")?.value,
+            "https://example.com/dir/child"
+        );
+        assert_eq!(
+            window.eval("new URL('/root').origin")?.value,
+            "https://example.com"
+        );
+        assert_eq!(
+            window
+                .eval("new URLSearchParams(new URL('?a=1').search).get('a')")?
+                .value,
+            "1"
+        );
+        window.set_url_base("")?;
+        assert_eq!(window.eval("URL.canParse('/relative')")?.value, "false");
+        assert!(window.set_url_base("::::").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn javascript_storage_objects_methods_properties_and_unicode_are_real() -> TestResult {
         let runtime = runtime();
         let context = runtime.create_top_level_context("https://example.com/")?;
@@ -983,6 +1169,165 @@ mod tests {
             result,
             Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "SecurityError"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn console_output_is_captured_not_printed() -> TestResult {
+        let mut window = super::WindowProxy::new()?;
+        window.eval("console.log('boot %d', 7); console.warn('careful')")?;
+        let records = window.console_records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].level, ae_js_vm::ConsoleLevel::Log);
+        assert_eq!(records[0].text, "boot 7");
+        assert_eq!(records[1].level, ae_js_vm::ConsoleLevel::Warn);
+        assert_eq!(records[1].text, "careful");
+        // A second read returns the same snapshot, so callers can poll.
+        assert_eq!(window.console_records().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn console_timers_read_the_virtual_clock() -> TestResult {
+        let mut window = super::WindowProxy::new()?;
+        window.set_console_time_ms(10.0);
+        window.eval("console.time('work')")?;
+        window.set_console_time_ms(14.5);
+        window.eval("console.timeEnd('work')")?;
+        let records = window.console_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].level, ae_js_vm::ConsoleLevel::TimeEnd);
+        assert_eq!(records[0].text, "work: 4.5 ms");
+        Ok(())
+    }
+
+    #[test]
+    fn console_previews_a_live_dom_node() -> TestResult {
+        let mut window = super::WindowProxy::new()?;
+        window.install_dom()?;
+        window.eval(
+            "var host = document.createElement('div');
+             host.id = 'app';
+             document.body.appendChild(host);
+             console.log(document.body, host, document);",
+        )?;
+        let texts: Vec<String> = window
+            .console_records()
+            .into_iter()
+            .map(|record| record.text)
+            .collect();
+        assert_eq!(texts, vec!["<body> <div> #document"]);
+        Ok(())
+    }
+
+    #[test]
+    fn window_timers_run_on_the_embedder_clock_and_see_the_document() -> TestResult {
+        let mut window = WindowProxy::with_config(ae_gc::GcConfig::default())?;
+        window.install_dom()?;
+        window.eval(
+            "var seen = null;
+             document.body.setAttribute('data-timer', 'pending');
+             setTimeout(function () {
+               seen = document.body.getAttribute('data-timer');
+               document.body.setAttribute('data-timer', 'done');
+             }, 10);",
+        )?;
+        // The callback waits for the embedder's clock; nothing runs during eval.
+        assert_eq!(window.eval("seen === null")?.value, "true");
+        assert_eq!(window.next_timer_deadline()?, Some(10));
+        let outcome = window.run_due_timers(10)?;
+        assert_eq!(outcome.fired, 1);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(window.eval("seen")?.value, "pending");
+        assert_eq!(
+            window
+                .eval("document.body.getAttribute('data-timer')")?
+                .value,
+            "done"
+        );
+        assert_eq!(window.next_timer_deadline()?, None);
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "Animation frames". `requestAnimationFrame` is a
+    /// `Window` member, so it exists before any document is installed, and the
+    /// timestamp is the host's virtual clock rather than wall time.
+    #[test]
+    fn animation_frames_run_on_the_host_virtual_clock() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        assert_eq!(
+            window.eval("typeof requestAnimationFrame")?.value,
+            "function"
+        );
+        assert_eq!(
+            window.eval("typeof cancelAnimationFrame")?.value,
+            "function"
+        );
+        window.eval(
+            "var stamp = -1;
+             requestAnimationFrame(function (now) { stamp = now; });",
+        )?;
+        assert_eq!(window.animation_frame_time(), 0.0);
+        assert_eq!(window.pump_animation_frames()?, 1);
+        assert_eq!(window.animation_frame_time(), ANIMATION_FRAME_INTERVAL_MS);
+        assert_eq!(
+            window.eval("stamp")?.value,
+            ANIMATION_FRAME_INTERVAL_MS.to_string()
+        );
+        // The queue drained; the clock still advances by exactly one frame.
+        assert_eq!(window.pump_animation_frames()?, 0);
+        assert_eq!(
+            window.animation_frame_time(),
+            2.0 * ANIMATION_FRAME_INTERVAL_MS
+        );
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "Animation frames". `cancelAnimationFrame` marks the
+    /// queued callback, so it never runs, and a later frame is unaffected.
+    #[test]
+    fn cancelled_animation_frames_never_run() -> TestResult {
+        let mut window = WindowProxy::new()?;
+        window.eval(
+            "var ran = 0;
+             var first = requestAnimationFrame(function () { ran += 1; });
+             cancelAnimationFrame(first);
+             requestAnimationFrame(function () { ran += 10; });",
+        )?;
+        assert_eq!(window.pump_animation_frames()?, 1);
+        assert_eq!(window.eval("ran")?.value, "10");
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML, "update the rendering" step 1. Update the rendering
+    /// precedes the dequeue of a timer task, so the frame pump is what makes a
+    /// callback visible to the next timer task.
+    #[test]
+    fn animation_frames_pump_before_the_next_timer_task() -> TestResult {
+        let mut event_loop = EventLoop::new()?;
+        event_loop.queue_task(
+            TaskSource::Timer,
+            Task {
+                script: "var order = [];
+                         requestAnimationFrame(function () { order.push('frame'); });"
+                    .to_owned(),
+                microtasks: Vec::new(),
+            },
+        );
+        assert!(matches!(event_loop.run_one(), Turn::Completed(_)));
+        event_loop.queue_task(
+            TaskSource::Timer,
+            Task {
+                script: "order.push('timer'); order.join(',')".to_owned(),
+                microtasks: Vec::new(),
+            },
+        );
+        assert_eq!(event_loop.pump_animation_frames()?, 1);
+        let turn = event_loop.run_one();
+        assert!(
+            matches!(turn, Turn::Completed(ref outcome) if outcome.value == "frame,timer"),
+            "timer task must observe the frame callback first: {turn:?}"
+        );
         Ok(())
     }
 }

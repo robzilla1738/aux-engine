@@ -1,36 +1,110 @@
-//! Embedder DOM host backed by one [`ae_dom::Document`].
+//! Embedder DOM host backed by an ordered set of [`ae_dom::Document`]s.
 //!
-//! Spec: WHATWG DOM §4 and WHATWG HTML §7.3. The runtime owns the document and
-//! its HTML skeleton (`html`/`body`); the JavaScript realm receives only opaque
-//! `u64` handles. Handles pack a node's index and generation, so a stale slot
-//! is rejected by `ae-dom` instead of aliasing a reused row.
+//! Spec: WHATWG DOM §4 and WHATWG HTML §7.3. The runtime owns the documents and
+//! the primary document's HTML skeleton (`html`/`body`); the JavaScript realm
+//! receives only opaque `u64` handles.
+//!
+//! # Handle layout
+//!
+//! A handle packs a document index and a node slot:
+//!
+//! ```text
+//! 63        48 47        32 31                0
+//! +-----------+-------------+------------------+
+//! | document  | generation  | index            |
+//! +-----------+-------------+------------------+
+//! ```
+//!
+//! `index` and `generation` are [`ae_base::NodeSlot`], so `ae-dom` still rejects
+//! a stale slot instead of aliasing a reused row. The generation is truncated to
+//! 16 bits: `ae-dom` compares the full 32-bit generation, so a truncated handle
+//! can only answer `InvalidNode` once its slot has been recycled more than 65,535
+//! times — it can never name a different live node.
+//!
+//! # Documents
+//!
+//! Document 0 is the realm document ([`RuntimeDomHost::new`]); `DOMParser` and
+//! `document.implementation.createHTMLDocument` append further documents. A
+//! create/query call routes by the document handle the VM passes (or by the
+//! handle's own document, for node-scoped calls). Moving a node *between*
+//! documents is document adoption, which `ae-dom` does not express; the host
+//! reports `NotSupportedError` rather than corrupting either tree.
 //!
 //! Selector queries are answered by the [`selectors`] adapter, which projects the tree onto
 //! `ae-style`'s `Element` trait and matches with `ae-css` selector lists.
+//!
+//! Focus lives here: [`RuntimeDomHost`] owns the document's focused element
+//! (WHATWG HTML §6.6.2), which backs `document.activeElement` and the
+//! `focus`/`blur` event sequence the VM runs. A node leaving the tree clears
+//! that focus on the next read, per the focus fixup rule. `ae_dom` keeps a
+//! separate focus slot for modal dialogs, so a dialog focus set outside the DOM
+//! bridge is not reported by `document.activeElement` in this tier.
 
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
-use ae_dom::{CollapseTo, CompareHow, Document, DomError, LiveRangeId, Range};
-use ae_js_vm::{AttributeName, AttributeValue, DomHost, DomHostError};
+use ae_dom::{
+    CollapseTo, CompareHow, Document, DomError, LiveRangeId, Namespace, Range, ShadowOptions,
+    ShadowRootMode, SlotAssignmentMode,
+};
+use ae_js_vm::{
+    AttributeName, AttributeValue, DomHost, DomHostError, SelectionPoint, ShadowRootInfo,
+};
+use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 mod selectors;
 
-/// One runtime document shared between the realm host and the embedder.
+/// Bit position of the document index in a packed handle.
+const DOCUMENT_SHIFT: u32 = 48;
+/// Bit position of the slot generation in a packed handle.
+const GENERATION_SHIFT: u32 = 32;
+/// Mask of one 16-bit document/generation field.
+const FIELD_MASK: u64 = 0xFFFF;
+/// Highest number of documents one realm's host can hold. The 16-bit document
+/// field is the hard limit; a script that parses more documents than this gets a
+/// host error instead of a wrapped handle.
+const MAX_DOCUMENTS: usize = 0x1_0000;
+/// The XMLNS namespace, XML Names §3, used to recreate `xmlns` attributes.
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
+/// Namespace of the `parsererror` root (WHATWG DOM Parsing §3).
+const PARSERERROR_NAMESPACE: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+
+/// The runtime documents shared between the realm host and the embedder.
 ///
-/// Cloning shares the same document: an embedder can install one handle in a
-/// realm and keep another for devtools bridges.
+/// Cloning shares the same documents: an embedder can install one handle in a
+/// realm and keep another for devtools bridges. Document 0 is the realm's
+/// primary document; `DOMParser` and `createHTMLDocument` append more.
 #[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
-    document: Rc<RefCell<Document>>,
+    documents: Vec<Rc<RefCell<Document>>>,
+    /// The primary document's focused element, `None` while focus rests on the
+    /// viewport.
+    ///
+    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". This is the
+    /// storage behind `document.activeElement` and the `focus`/`blur` event
+    /// sequence.
+    focused: Option<NodeSlot>,
+    /// Shadow-root handle to host handle, for the roots this host attached.
+    ///
+    /// Spec: WHATWG DOM §4.8. `ae-dom` reports `parentNode = null` for a shadow
+    /// root and does not expose the reverse `host` edge, so the bridge records
+    /// the pair when it attaches a root. A stale handle reports `None` because
+    /// the document rejects the generation, exactly like a stale node handle.
+    shadow_hosts: HashMap<u64, u64>,
+    /// `true` when the selection's focus precedes its anchor (Selection API
+    /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
+    /// the direction lives beside it.
+    selection_backwards: bool,
 }
 
-/// The embedder-visible half of an installed document.
+/// The embedder-visible half of one installed document.
 pub type DocumentRef = Rc<RefCell<Document>>;
 
 impl RuntimeDomHost {
-    /// Creates a document with an `<html><body>` skeleton and its realm host.
+    /// Creates the primary document with an `<html><body>` skeleton and its realm
+    /// host.
     ///
     /// A fresh document has only a document node. The runtime supplies the
     /// element child and body that `document.documentElement` and
@@ -52,61 +126,143 @@ impl RuntimeDomHost {
         let document = Rc::new(RefCell::new(document));
         Ok((
             Self {
-                document: Rc::clone(&document),
+                documents: vec![Rc::clone(&document)],
+                focused: None,
+                shadow_hosts: HashMap::new(),
+                selection_backwards: false,
             },
             document,
         ))
     }
 
-    fn with<T>(
+    /// Appends `document` and returns its document-node handle.
+    fn push(&mut self, document: Document) -> Result<u64, DomHostError> {
+        if self.documents.len() >= MAX_DOCUMENTS {
+            return Err(DomHostError::Host(
+                "this realm already owns the maximum number of documents".to_owned(),
+            ));
+        }
+        let index = self.documents.len();
+        let root = document.root();
+        self.documents.push(Rc::new(RefCell::new(document)));
+        Ok(pack_in(index, root))
+    }
+
+    /// The document at `index`, or `NotFoundError` for a forged handle.
+    fn document_at(&self, index: usize) -> Result<&DocumentRef, DomHostError> {
+        self.documents.get(index).ok_or_else(|| {
+            DomHostError::NotFound("node handle names an unknown document".to_owned())
+        })
+    }
+
+    fn with_at<T>(
         &self,
+        index: usize,
         call: impl FnOnce(&mut Document) -> Result<T, DomError>,
     ) -> Result<T, DomHostError> {
+        let document = self.document_at(index)?;
         // Reentrancy is an embedder bug, not a script error: report it instead
         // of panicking the way `borrow_mut` would.
-        let mut document = self
-            .document
+        let mut document = document
             .try_borrow_mut()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         call(&mut document).map_err(dom_host_error)
     }
 
-    fn read<T>(
+    fn read_at<T>(
         &self,
+        index: usize,
         call: impl FnOnce(&Document) -> Result<T, DomError>,
     ) -> Result<T, DomHostError> {
-        let document = self
-            .document
+        let document = self.document_at(index)?;
+        let document = document
             .try_borrow()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         call(&document).map_err(dom_host_error)
     }
 
     /// Read-only borrow for calls that already report [`DomHostError`].
-    fn read_host<T>(
+    fn read_host_at<T>(
         &self,
+        index: usize,
         call: impl FnOnce(&Document) -> Result<T, DomHostError>,
     ) -> Result<T, DomHostError> {
-        let document = self
-            .document
+        let document = self.document_at(index)?;
+        let document = document
             .try_borrow()
             .map_err(|_| DomHostError::Host("document is busy".to_owned()))?;
         call(&document)
     }
+
+    /// The primary document, for the operations that are not routed.
+    fn with<T>(
+        &self,
+        call: impl FnOnce(&mut Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        self.with_at(0, call)
+    }
+
+    fn read<T>(
+        &self,
+        call: impl FnOnce(&Document) -> Result<T, DomError>,
+    ) -> Result<T, DomHostError> {
+        self.read_at(0, call)
+    }
+
+    /// Parses a complete HTML document into a fresh `Document`.
+    fn html_document(text: &str) -> Result<Document, DomHostError> {
+        let mut document = Document::new().map_err(dom_host_error)?;
+        document.set_document_html(text).map_err(dom_host_error)?;
+        Ok(document)
+    }
+
+    /// Parses XML into a fresh `Document`, or a `parsererror` document.
+    ///
+    /// Spec: WHATWG DOM Parsing §3. XML well-formedness failures are reported as
+    /// a document whose root is a `parsererror` element, never as an exception.
+    fn xml_document(text: &str) -> Result<Document, DomHostError> {
+        let mut parser = XmlParser::new(text);
+        let mut events = Vec::new();
+        loop {
+            match parser.next_event() {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => break,
+                Err(error) => return parser_error_document(&error.to_string()),
+            }
+        }
+        let mut document = Document::new().map_err(dom_host_error)?;
+        import_xml(&mut document, &events, parser.document()).map_err(dom_host_error)?;
+        Ok(document)
+    }
+}
+
+/// Packs `slot` from document `index`.
+fn pack_in(index: usize, slot: NodeSlot) -> u64 {
+    let document = u64::try_from(index).unwrap_or_default() & FIELD_MASK;
+    let generation = u64::from(slot.generation()) & FIELD_MASK;
+    (document << DOCUMENT_SHIFT) | (generation << GENERATION_SHIFT) | u64::from(slot.raw_index())
 }
 
 /// Packs a node slot into the opaque handle the realm stores.
 fn pack(slot: NodeSlot) -> u64 {
-    (u64::from(slot.generation()) << 32) | u64::from(slot.raw_index())
+    pack_in(0, slot)
 }
 
-/// Unpacks a handle. A forged handle cannot name another live node because
-/// `ae-dom` compares both index and generation.
-fn unpack(handle: u64) -> NodeSlot {
-    NodeSlot::new(
-        u32::try_from(handle & u64::from(u32::MAX)).unwrap_or_default(),
-        u32::try_from(handle >> 32).unwrap_or_default(),
-    )
+/// The slot of `handle` in its own document.
+fn slot_of(handle: u64) -> NodeSlot {
+    unpack(handle).1
+}
+
+/// Unpacks a handle into its document index and node slot.
+///
+/// A forged document index cannot name another live document: the index is
+/// bounds-checked by [`RuntimeDomHost::document_at`]. A forged slot cannot name
+/// another live node because `ae-dom` compares both index and generation.
+fn unpack(handle: u64) -> (usize, NodeSlot) {
+    let document = usize::try_from((handle >> DOCUMENT_SHIFT) & FIELD_MASK).unwrap_or_default();
+    let generation = u32::try_from((handle >> GENERATION_SHIFT) & FIELD_MASK).unwrap_or_default();
+    let index = u32::try_from(handle & u64::from(u32::MAX)).unwrap_or_default();
+    (document, NodeSlot::new(index, generation))
 }
 
 /// Packs a node slot into the opaque handle the realm stores.
@@ -125,7 +281,7 @@ pub fn node_handle(slot: NodeSlot) -> u64 {
 /// `ae-dom` when it is dereferenced.
 #[must_use]
 pub fn node_slot(handle: u64) -> NodeSlot {
-    unpack(handle)
+    slot_of(handle)
 }
 
 /// Selector failures carry their own DOM exception name: the selector string is script
@@ -178,6 +334,52 @@ pub fn dom_host_error(error: DomError) -> DomHostError {
     }
 }
 
+/// The HTML namespace, WHATWG Infra §6.
+const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+
+/// HTML's listed form-associated element local names, WHATWG HTML §4.10.18.1.
+const LISTED_FORM_ASSOCIATED: [&str; 7] = [
+    "input", "textarea", "button", "select", "fieldset", "object", "output",
+];
+
+/// Collects `root`'s descendants in tree order, excluding `root` itself.
+fn collect_preorder(
+    document: &Document,
+    root: NodeSlot,
+    found: &mut Vec<NodeSlot>,
+) -> Result<(), DomError> {
+    let mut child = document.first_child(root)?;
+    while let Some(node) = child {
+        found.push(node);
+        collect_preorder(document, node, found)?;
+        child = document.next_sibling(node)?;
+    }
+    Ok(())
+}
+
+/// Whether `node` is an HTML element named `name`, WHATWG HTML §4.4.
+fn is_html_element(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomError> {
+    Ok(document.node_type(node)? == 1
+        && document.element_local_name(node)? == name
+        && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE_URI))
+}
+
+/// Whether `node` is a listed form-associated element (HTML §4.10.18.1).
+fn is_listed_form_associated(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
+    if document.node_type(node)? != 1 {
+        return Ok(false);
+    }
+    Ok(LISTED_FORM_ASSOCIATED.contains(&document.element_local_name(node)?))
+}
+
+/// Host report for a tree move that would need document adoption.
+///
+/// Spec: WHATWG DOM §4.2.3 "adopt". `ae-dom` rows belong to one heap, so this
+/// host cannot move a node to another document's tree.
+fn cross_document() -> DomHostError {
+    DomHostError::NotSupported("moving a node between documents is not implemented".to_owned())
+}
+
 /// First element child of `parent`, skipping doctypes and comments.
 fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
     let mut child = document.first_child(parent)?;
@@ -190,10 +392,189 @@ fn element_child(document: &Document, parent: NodeSlot) -> Result<Option<NodeSlo
     Ok(None)
 }
 
+/// Whether `slot` is a focusable area (WHATWG HTML §6.6.2).
+///
+/// This tier has no layout, so "being rendered" and "not inert" reduce to
+/// connectivity: an element can take focus only while it is in the document. The
+/// remaining clauses are the click-focusable element set, any element carrying a
+/// `tabindex` attribute, and the disabled/`input type=hidden` exclusions. A stale
+/// slot is not focusable; focus is a no-op rather than an error.
+fn is_focusable(document: &Document, slot: NodeSlot) -> Result<bool, DomError> {
+    let Ok(node_type) = document.node_type(slot) else {
+        return Ok(false);
+    };
+    if node_type != 1 || !document.contains(document.root(), slot)? {
+        return Ok(false);
+    }
+    if document.element_namespace(slot)? != Namespace::Html
+        || document.attribute(slot, "disabled")?.is_some()
+    {
+        return Ok(false);
+    }
+    let name = document.element_local_name(slot)?;
+    if name == "input"
+        && document
+            .attribute(slot, "type")?
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
+    {
+        return Ok(false);
+    }
+    if matches!(name, "button" | "input" | "select" | "textarea" | "summary") {
+        return Ok(true);
+    }
+    if matches!(name, "a" | "area") && document.attribute(slot, "href")?.is_some() {
+        return Ok(true);
+    }
+    Ok(document.attribute(slot, "tabindex")?.is_some())
+}
+
+/// Rebuilds the document with a `parsererror` root for malformed XML.
+///
+/// Spec: WHATWG DOM Parsing §3: a parser error yields a document whose root
+/// element is `parsererror` in
+/// `http://www.mozilla.org/newlayout/xml/parsererror.xml`, carrying the error
+/// message as text.
+fn parser_error_document(message: &str) -> Result<Document, DomHostError> {
+    let mut document = Document::new().map_err(dom_host_error)?;
+    let root = document.root();
+    let element = document
+        .create_element_ns_uri(Some(PARSERERROR_NAMESPACE), "parsererror")
+        .map_err(dom_host_error)?;
+    let text = document.create_text(message).map_err(dom_host_error)?;
+    document
+        .append_child(element, text)
+        .map_err(dom_host_error)?;
+    document
+        .append_child(root, element)
+        .map_err(dom_host_error)?;
+    Ok(document)
+}
+
+/// Serializes an XML name back to its qualified form.
+fn qualified_name(name: &XmlName) -> String {
+    match &name.prefix {
+        Some(prefix) => format!("{prefix}:{}", name.local),
+        None => name.local.clone(),
+    }
+}
+
+/// Appends character data, merging with a preceding text node.
+///
+/// Spec: WHATWG DOM §4.10. An XML parser may report one run of character data as
+/// several events; a DOM tree has no adjacent text nodes, so they coalesce.
+fn append_text(document: &mut Document, parent: NodeSlot, data: &str) -> Result<(), DomError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if let Some(last) = document.last_child(parent)?
+        && document.node_type(last)? == 3
+    {
+        let mut merged = document.text_content(last)?;
+        merged.push_str(data);
+        document.set_text_content(last, &merged)?;
+        return Ok(());
+    }
+    let text = document.create_text(data)?;
+    document.append_child(parent, text)?;
+    Ok(())
+}
+
+/// Imports one parsed XML document into `document`.
+///
+/// The event stream supplies the node sequence, doctype, and character data; the
+/// parser's tree supplies the namespace declarations the event shape does not
+/// carry, so `xmlns` attributes survive in the DOM. Processing instructions have
+/// no `ae-dom` node kind and are skipped; see the crate documentation.
+fn import_xml(
+    document: &mut Document,
+    events: &[XmlEvent],
+    tree: &XmlDocument,
+) -> Result<(), DomError> {
+    let root = document.root();
+    let mut parents = vec![root];
+    // Element nodes are created in start-tag order, so walking them in index
+    // order pairs each `StartElement` event with its source row.
+    let mut elements =
+        (0..tree.node_count()).filter(|node| tree.node_kind(*node) == Some(XmlNodeKind::Element));
+    for event in events {
+        match event {
+            XmlEvent::StartElement { .. } => {
+                let source = elements
+                    .next()
+                    .and_then(|node| tree.element(node))
+                    .ok_or(DomError::InvalidState)?;
+                let element = document.create_element_ns_uri(
+                    source.name.namespace.as_deref(),
+                    &qualified_name(&source.name),
+                )?;
+                for attribute in &source.attributes {
+                    document.set_attribute_ns(
+                        element,
+                        attribute.name.namespace.as_deref(),
+                        &qualified_name(&attribute.name),
+                        &attribute.value,
+                    )?;
+                }
+                for (prefix, namespace) in &source.namespace_declarations {
+                    let name = match prefix {
+                        Some(prefix) => format!("xmlns:{prefix}"),
+                        None => "xmlns".to_owned(),
+                    };
+                    document.set_attribute_ns(
+                        element,
+                        Some(XMLNS_NAMESPACE),
+                        &name,
+                        namespace.as_deref().unwrap_or(""),
+                    )?;
+                }
+                let parent = *parents.last().ok_or(DomError::InvalidState)?;
+                document.append_child(parent, element)?;
+                parents.push(element);
+            }
+            XmlEvent::EndElement { .. } => {
+                parents.pop();
+            }
+            XmlEvent::Text(data) | XmlEvent::Cdata(data) => {
+                let parent = parents.last().copied().ok_or(DomError::InvalidState)?;
+                append_text(document, parent, data)?;
+            }
+            XmlEvent::Comment(data) => {
+                let comment = document.create_comment(data)?;
+                let parent = parents.last().copied().ok_or(DomError::InvalidState)?;
+                document.append_child(parent, comment)?;
+            }
+            XmlEvent::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => {
+                let doctype = document.create_document_type(
+                    name,
+                    public_id.as_deref().unwrap_or(""),
+                    system_id.as_deref().unwrap_or(""),
+                )?;
+                document.append_child(root, doctype)?;
+            }
+            // `ae-dom` has no processing-instruction node kind; the XML prolog's
+            // `xml-stylesheet` and friends keep their parsed text nowhere.
+            XmlEvent::ProcessingInstruction { .. }
+            | XmlEvent::StartDocument
+            | XmlEvent::EndDocument => {}
+        }
+    }
+    Ok(())
+}
+
 impl DomHost for RuntimeDomHost {
     fn create_element(&mut self, name: &str) -> Result<u64, DomHostError> {
         self.with(|document| document.create_element(name))
             .map(pack)
+    }
+
+    fn create_element_in(&mut self, document: u64, name: &str) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |target| target.create_element(name))
+            .map(|slot| pack_in(index, slot))
     }
 
     fn create_element_ns(
@@ -205,17 +586,48 @@ impl DomHost for RuntimeDomHost {
             .map(pack)
     }
 
+    fn create_element_ns_in(
+        &mut self,
+        document_handle: u64,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document_handle);
+        self.with_at(index, |document| {
+            document.create_element_ns_uri(namespace, qualified_name)
+        })
+        .map(|slot| pack_in(index, slot))
+    }
+
     fn create_text(&mut self, data: &str) -> Result<u64, DomHostError> {
         self.with(|document| document.create_text(data)).map(pack)
+    }
+
+    fn create_text_in(&mut self, document: u64, data: &str) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |target| target.create_text(data))
+            .map(|slot| pack_in(index, slot))
     }
 
     fn create_document_fragment(&mut self) -> Result<u64, DomHostError> {
         self.with(Document::create_document_fragment).map(pack)
     }
 
+    fn create_document_fragment_in(&mut self, document: u64) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, Document::create_document_fragment)
+            .map(|slot| pack_in(index, slot))
+    }
+
     fn create_comment(&mut self, data: &str) -> Result<u64, DomHostError> {
         self.with(|document| document.create_comment(data))
             .map(pack)
+    }
+
+    fn create_comment_in(&mut self, document: u64, data: &str) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |target| target.create_comment(data))
+            .map(|slot| pack_in(index, slot))
     }
 
     fn create_document_type(
@@ -228,11 +640,66 @@ impl DomHost for RuntimeDomHost {
             .map(pack)
     }
 
-    fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
-        self.with(|document| {
+    fn create_document_type_in(
+        &mut self,
+        document: u64,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |target| {
+            target.create_document_type(name, public_id, system_id)
+        })
+        .map(|slot| pack_in(index, slot))
+    }
+
+    fn parse_html_document(&mut self, text: &str) -> Result<u64, DomHostError> {
+        let document = Self::html_document(text)?;
+        self.push(document)
+    }
+
+    fn parse_xml_document(&mut self, text: &str) -> Result<u64, DomHostError> {
+        let document = Self::xml_document(text)?;
+        self.push(document)
+    }
+
+    fn create_html_document(&mut self, title: Option<&str>) -> Result<u64, DomHostError> {
+        let mut document = Document::new().map_err(dom_host_error)?;
+        let root = document.root();
+        let doctype = document
+            .create_document_type("html", "", "")
+            .map_err(dom_host_error)?;
+        document
+            .append_child(root, doctype)
+            .map_err(dom_host_error)?;
+        let html = document.create_element("html").map_err(dom_host_error)?;
+        document.append_child(root, html).map_err(dom_host_error)?;
+        let head = document.create_element("head").map_err(dom_host_error)?;
+        document.append_child(html, head).map_err(dom_host_error)?;
+        let body = document.create_element("body").map_err(dom_host_error)?;
+        document.append_child(html, body).map_err(dom_host_error)?;
+        if let Some(title) = title {
+            let element = document.create_element("title").map_err(dom_host_error)?;
+            let text = document.create_text(title).map_err(dom_host_error)?;
             document
-                .append_child(unpack(parent), unpack(child))
-                .map(|_| ())
+                .append_child(element, text)
+                .map_err(dom_host_error)?;
+            document
+                .append_child(head, element)
+                .map_err(dom_host_error)?;
+        }
+        self.push(document)
+    }
+
+    fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
+        let (index, parent_slot) = unpack(parent);
+        let (child_document, child_slot) = unpack(child);
+        if child_document != index {
+            return Err(cross_document());
+        }
+        self.with_at(index, |document| {
+            document.append_child(parent_slot, child_slot).map(|_| ())
         })
     }
 
@@ -242,47 +709,77 @@ impl DomHost for RuntimeDomHost {
         node: u64,
         child: Option<u64>,
     ) -> Result<u64, DomHostError> {
-        self.with(|document| match child {
-            Some(child) => document.insert_before(unpack(parent), unpack(node), unpack(child)),
-            None => document.append_child(unpack(parent), unpack(node)),
+        let (index, parent_slot) = unpack(parent);
+        let (node_document, node_slot) = unpack(node);
+        if node_document != index {
+            return Err(cross_document());
+        }
+        let child_slot = match child {
+            Some(child) => {
+                let (child_document, slot) = unpack(child);
+                if child_document != index {
+                    return Err(cross_document());
+                }
+                Some(slot)
+            }
+            None => None,
+        };
+        self.with_at(index, |document| match child_slot {
+            Some(child) => document.insert_before(parent_slot, node_slot, child),
+            None => document.append_child(parent_slot, node_slot),
         })
-        .map(pack)
+        .map(|slot| pack_in(index, slot))
     }
 
     fn replace_child(&mut self, parent: u64, node: u64, child: u64) -> Result<u64, DomHostError> {
-        self.with(|document| {
-            document
-                .replace_child(unpack(parent), unpack(node), unpack(child))
-                .map(pack)
+        let (index, parent_slot) = unpack(parent);
+        let (node_document, node_slot) = unpack(node);
+        let (child_document, child_slot) = unpack(child);
+        if node_document != index || child_document != index {
+            return Err(cross_document());
+        }
+        self.with_at(index, |document| {
+            document.replace_child(parent_slot, node_slot, child_slot)
         })
+        .map(|slot| pack_in(index, slot))
     }
 
     fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError> {
-        self.with(|document| document.clone_node(unpack(handle), deep))
-            .map(pack)
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| document.clone_node(slot, deep))
+            .map(|slot| pack_in(index, slot))
     }
 
     fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
         self.read(Document::doctype).map(|found| found.map(pack))
     }
 
+    fn doctype_of(&mut self, document: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, _) = unpack(document);
+        self.read_at(index, Document::doctype)
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
     fn contains(&mut self, ancestor: u64, node: u64) -> Result<bool, DomHostError> {
-        self.read(|document| document.contains(unpack(ancestor), unpack(node)))
+        let (index, ancestor) = unpack(ancestor);
+        let (node_document, node) = unpack(node);
+        if node_document != index {
+            return Ok(false);
+        }
+        self.read_at(index, |document| document.contains(ancestor, node))
     }
 
     fn doctype_public_id(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| {
-            document
-                .doctype_public_id(unpack(handle))
-                .map(str::to_owned)
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
+            document.doctype_public_id(slot).map(str::to_owned)
         })
     }
 
     fn doctype_system_id(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| {
-            document
-                .doctype_system_id(unpack(handle))
-                .map(str::to_owned)
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
+            document.doctype_system_id(slot).map(str::to_owned)
         })
     }
 
@@ -292,41 +789,42 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn get_element_by_id_in(&mut self, scope: u64, id: &str) -> Result<Option<u64>, DomHostError> {
-        self.read_host(|document| {
-            selectors::get_element_by_id_in(document, unpack(scope), id)
-                .map_err(selector_host_error)
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            selectors::get_element_by_id_in(document, scope, id).map_err(selector_host_error)
         })
-        .map(|found| found.map(pack))
+        .map(|found| found.map(|slot| pack_in(index, slot)))
     }
 
     fn query_selector(&mut self, scope: u64, selector: &str) -> Result<Option<u64>, DomHostError> {
-        self.read_host(|document| {
-            selectors::query_selector(document, unpack(scope), selector)
-                .map_err(selector_host_error)
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            selectors::query_selector(document, scope, selector).map_err(selector_host_error)
         })
-        .map(|found| found.map(pack))
+        .map(|found| found.map(|slot| pack_in(index, slot)))
     }
 
     fn query_selector_all(&mut self, scope: u64, selector: &str) -> Result<Vec<u64>, DomHostError> {
-        self.read_host(|document| {
-            selectors::query_selector_all(document, unpack(scope), selector)
-                .map_err(selector_host_error)
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            selectors::query_selector_all(document, scope, selector).map_err(selector_host_error)
         })
-        .map(|found| found.into_iter().map(pack).collect())
+        .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
 
     fn matches_selector(&mut self, element: u64, selector: &str) -> Result<bool, DomHostError> {
-        self.read_host(|document| {
-            selectors::matches_selector(document, unpack(element), selector)
-                .map_err(selector_host_error)
+        let (index, element) = unpack(element);
+        self.read_host_at(index, |document| {
+            selectors::matches_selector(document, element, selector).map_err(selector_host_error)
         })
     }
 
     fn closest(&mut self, element: u64, selector: &str) -> Result<Option<u64>, DomHostError> {
-        self.read_host(|document| {
-            selectors::closest(document, unpack(element), selector).map_err(selector_host_error)
+        let (index, element) = unpack(element);
+        self.read_host_at(index, |document| {
+            selectors::closest(document, element, selector).map_err(selector_host_error)
         })
-        .map(|found| found.map(pack))
+        .map(|found| found.map(|slot| pack_in(index, slot)))
     }
 
     fn get_elements_by_tag_name(
@@ -334,11 +832,11 @@ impl DomHost for RuntimeDomHost {
         scope: u64,
         name: &str,
     ) -> Result<Vec<u64>, DomHostError> {
-        self.read_host(|document| {
-            selectors::get_elements_by_tag_name(document, unpack(scope), name)
-                .map_err(selector_host_error)
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            selectors::get_elements_by_tag_name(document, scope, name).map_err(selector_host_error)
         })
-        .map(|found| found.into_iter().map(pack).collect())
+        .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
 
     fn get_elements_by_class_name(
@@ -346,15 +844,17 @@ impl DomHost for RuntimeDomHost {
         scope: u64,
         names: &str,
     ) -> Result<Vec<u64>, DomHostError> {
-        self.read_host(|document| {
-            selectors::get_elements_by_class_name(document, unpack(scope), names)
+        let (index, scope) = unpack(scope);
+        self.read_host_at(index, |document| {
+            selectors::get_elements_by_class_name(document, scope, names)
                 .map_err(selector_host_error)
         })
-        .map(|found| found.into_iter().map(pack).collect())
+        .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
 
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError> {
-        self.with(|document| document.set_attribute(unpack(handle), name, value))
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| document.set_attribute(slot, name, value))
     }
 
     fn set_attribute_ns(
@@ -364,8 +864,9 @@ impl DomHost for RuntimeDomHost {
         qualified_name: &str,
         value: &str,
     ) -> Result<(), DomHostError> {
-        self.with(|document| {
-            document.set_attribute_ns(unpack(handle), namespace, qualified_name, value)
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| {
+            document.set_attribute_ns(slot, namespace, qualified_name, value)
         })
     }
 
@@ -389,9 +890,10 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
-        self.with(|document| {
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| {
             document
-                .attribute(unpack(handle), name)
+                .attribute(slot, name)
                 .map(|value| value.map(str::to_owned))
         })
     }
@@ -402,9 +904,10 @@ impl DomHost for RuntimeDomHost {
         namespace: Option<&str>,
         local_name: &str,
     ) -> Result<Option<String>, DomHostError> {
-        self.read(|document| {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
             document
-                .get_attribute_ns(unpack(handle), namespace, local_name)
+                .get_attribute_ns(slot, namespace, local_name)
                 .map(|value| value.map(str::to_owned))
         })
     }
@@ -415,97 +918,119 @@ impl DomHost for RuntimeDomHost {
         namespace: Option<&str>,
         local_name: &str,
     ) -> Result<(), DomHostError> {
-        self.with(|document| document.remove_attribute_ns(unpack(handle), namespace, local_name))
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| {
+            document.remove_attribute_ns(slot, namespace, local_name)
+        })
     }
 
     fn remove_attribute(&mut self, handle: u64, name: &str) -> Result<(), DomHostError> {
-        self.with(|document| document.remove_attribute(unpack(handle), name))
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| document.remove_attribute(slot, name))
     }
 
     fn attribute_names(&mut self, handle: u64) -> Result<Vec<String>, DomHostError> {
-        self.read(|document| document.attribute_names(unpack(handle)))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.attribute_names(slot))
     }
 
     fn attribute_names_ns(&mut self, handle: u64) -> Result<Vec<AttributeName>, DomHostError> {
-        self.read(|document| {
-            document
-                .attribute_pairs_ns(unpack(handle))
-                .map(|attributes| {
-                    attributes
-                        .into_iter()
-                        .map(|attribute| AttributeName {
-                            name: attribute.name,
-                            local_name: attribute.local_name,
-                            prefix: attribute.prefix,
-                            namespace: attribute.namespace,
-                        })
-                        .collect()
-                })
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
+            document.attribute_pairs_ns(slot).map(|attributes| {
+                attributes
+                    .into_iter()
+                    .map(|attribute| AttributeName {
+                        name: attribute.name,
+                        local_name: attribute.local_name,
+                        prefix: attribute.prefix,
+                        namespace: attribute.namespace,
+                    })
+                    .collect()
+            })
         })
     }
 
     fn local_name(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| {
-            document
-                .element_local_name(unpack(handle))
-                .map(str::to_owned)
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
+            document.element_local_name(slot).map(str::to_owned)
         })
     }
 
     fn namespace_uri(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
-        self.read(|document| {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
             document
-                .element_namespace_uri(unpack(handle))
+                .element_namespace_uri(slot)
                 .map(|namespace| namespace.map(str::to_owned))
         })
     }
 
     fn prefix(&mut self, handle: u64) -> Result<Option<String>, DomHostError> {
-        self.read(|document| {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| {
             document
-                .element_prefix(unpack(handle))
+                .element_prefix(slot)
                 .map(|prefix| prefix.map(str::to_owned))
         })
     }
 
+    fn owner_document(&mut self, handle: u64) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(handle);
+        self.read_at(index, |document| Ok(document.root()))
+            .map(|root| pack_in(index, root))
+    }
+
     fn inner_html(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| document.inner_html(unpack(handle)))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.inner_html(slot))
     }
 
     fn set_inner_html(&mut self, handle: u64, html: &str) -> Result<(), DomHostError> {
-        self.with(|document| document.set_inner_html(unpack(handle), html))
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| document.set_inner_html(slot, html))
     }
 
     fn outer_html(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| document.outer_html(unpack(handle)))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.outer_html(slot))
     }
 
     fn text_content(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| document.text_content(unpack(handle)))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.text_content(slot))
     }
 
     fn set_text_content(&mut self, handle: u64, text: &str) -> Result<(), DomHostError> {
-        self.with(|document| document.set_text_content(unpack(handle), text))
+        let (index, slot) = unpack(handle);
+        self.with_at(index, |document| document.set_text_content(slot, text))
     }
 
     fn remove_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
-        self.with(|document| {
-            document
-                .remove_child(unpack(parent), unpack(child))
-                .map(|_| ())
+        let (index, parent_slot) = unpack(parent);
+        let (child_document, child_slot) = unpack(child);
+        if child_document != index {
+            return Err(cross_document());
+        }
+        self.with_at(index, |document| {
+            document.remove_child(parent_slot, child_slot).map(|_| ())
         })
     }
 
     fn node_type(&mut self, handle: u64) -> Result<u16, DomHostError> {
-        self.read(|document| document.node_type(unpack(handle)))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.node_type(slot))
     }
 
     fn node_name(&mut self, handle: u64) -> Result<String, DomHostError> {
-        self.read(|document| document.node_name(unpack(handle)))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.node_name(slot))
     }
 
     fn handle_of_document(&mut self) -> u64 {
-        pack(self.document.borrow().root())
+        let root = self.documents[0].borrow().root();
+        pack(root)
     }
 
     fn document_element(&mut self) -> Result<Option<u64>, DomHostError> {
@@ -514,48 +1039,232 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn body(&mut self) -> Result<Option<u64>, DomHostError> {
-        self.read(|document| {
-            let Some(html) = element_child(document, document.root())? else {
-                return Ok(None);
-            };
-            let mut child = document.first_child(html)?;
-            while let Some(node) = child {
-                if document.node_type(node)? == 1 && document.node_name(node)? == "BODY" {
-                    return Ok(Some(node));
-                }
-                child = document.next_sibling(node)?;
-            }
-            Ok(None)
-        })
-        .map(|found| found.map(pack))
+        self.read(body_of).map(|found| found.map(pack))
+    }
+
+    fn document_element_of(&mut self, document: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, _) = unpack(document);
+        self.read_at(index, |document| element_child(document, document.root()))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
+    fn body_of(&mut self, document: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, _) = unpack(document);
+        self.read_at(index, body_of)
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
+    fn focused_element(&mut self) -> Result<Option<u64>, DomHostError> {
+        let Some(slot) = self.focused else {
+            return Ok(None);
+        };
+        // Focus never survives the focused node leaving the tree (WHATWG HTML
+        // §6.6.4, focus fixup), so a slot that no longer names a connected node
+        // is a cleared focus rather than a stale `activeElement`.
+        let connected = self.read(|document| {
+            Ok(document.node_type(slot).is_ok() && document.contains(document.root(), slot)?)
+        })?;
+        if connected {
+            return Ok(Some(pack(slot)));
+        }
+        self.focused = None;
+        Ok(None)
+    }
+
+    fn is_focusable(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        let index = unpack(handle).0;
+        self.read_at(index, |document| is_focusable(document, slot_of(handle)))
+    }
+
+    fn set_focused_element(&mut self, handle: Option<u64>) -> Result<(), DomHostError> {
+        self.focused = handle.map(slot_of);
+        Ok(())
     }
 
     fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
-        self.read(|document| document.parent(unpack(handle)))
-            .map(|found| found.map(pack))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.parent(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
     }
 
     fn child_nodes(&mut self, handle: u64) -> Result<Vec<u64>, DomHostError> {
-        self.read(|document| {
-            let parent = unpack(handle);
+        let (index, parent) = unpack(handle);
+        self.read_at(index, |document| {
             let mut children = Vec::new();
             let mut child = document.first_child(parent)?;
             while let Some(node) = child {
-                children.push(pack(node));
+                children.push(node);
                 child = document.next_sibling(node)?;
             }
             Ok(children)
         })
+        .map(|children| {
+            children
+                .into_iter()
+                .map(|slot| pack_in(index, slot))
+                .collect()
+        })
+    }
+
+    fn forms(&mut self) -> Result<Vec<u64>, DomHostError> {
+        self.read(|document| {
+            let mut nodes = Vec::new();
+            collect_preorder(document, document.root(), &mut nodes)?;
+            let mut forms = Vec::new();
+            for node in nodes {
+                if is_html_element(document, node, "form")? {
+                    forms.push(node);
+                }
+            }
+            Ok(forms)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
+    }
+
+    fn form_controls(&mut self, form: u64) -> Result<Vec<u64>, DomHostError> {
+        let index = unpack(form).0;
+        self.with_at(index, |document| {
+            let form = slot_of(form);
+            // A detached form still owns its descendants, so scan the tree root
+            // that contains the form rather than the document.
+            let mut root = form;
+            while let Some(parent) = document.parent(root)? {
+                root = parent;
+            }
+            let mut nodes = Vec::new();
+            collect_preorder(document, root, &mut nodes)?;
+            let mut controls = Vec::new();
+            for node in nodes {
+                if !is_listed_form_associated(document, node)? {
+                    continue;
+                }
+                if document.form_owner(node)? == Some(form) {
+                    controls.push(node);
+                }
+            }
+            Ok(controls)
+        })
+        .map(|found| found.into_iter().map(pack).collect())
+    }
+
+    fn form_owner(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at(index, |document| document.form_owner(slot_of(handle)))
+            .map(|found| found.map(pack))
+    }
+
+    fn control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at(index, |document| document.control_value(slot_of(handle)))
+    }
+
+    fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at(index, |document| {
+            document.set_control_value(slot_of(handle), value)
+        })
+    }
+
+    fn control_checked(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        let index = unpack(handle).0;
+        // `checked` exists only on checkable inputs; a text input reports false
+        // rather than a host type error (WHATWG HTML §4.10.5.1.1).
+        self.with_at(index, |document| {
+            match document.is_checked(slot_of(handle)) {
+                Ok(checked) => Ok(checked),
+                Err(DomError::TypeMismatch) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn set_control_checked(&mut self, handle: u64, checked: bool) -> Result<(), DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at(index, |document| {
+            match document.set_checked(slot_of(handle), checked) {
+                Ok(()) | Err(DomError::TypeMismatch) => Ok(()),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn control_disabled(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        let index = unpack(handle).0;
+        self.read_at(index, |document| {
+            document
+                .attribute(slot_of(handle), "disabled")
+                .map(|v| v.is_some())
+        })
+    }
+
+    fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
+        let index = unpack(handle).0;
+        self.with_at(index, |document| {
+            let node = slot_of(handle);
+            if disabled {
+                document.set_attribute(node, "disabled", "")?;
+            } else {
+                document.remove_attribute(node, "disabled")?;
+            }
+            // Keep the host's stored disabled flag in step with the attribute
+            // so the entry list and reset behavior see the same state.
+            let local_name = document.element_local_name(node)?.to_owned();
+            if matches!(
+                local_name.as_str(),
+                "input" | "textarea" | "button" | "select"
+            ) {
+                document.set_disabled(node, disabled)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn submit_form(
+        &mut self,
+        form: u64,
+        submitter: Option<u64>,
+    ) -> Result<Vec<(String, String)>, DomHostError> {
+        let index = unpack(form).0;
+        self.with_at(index, |document| {
+            document.submit_form(slot_of(form), submitter.map(slot_of))
+        })
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.value))
+                .collect()
+        })
+    }
+
+    fn reset_form(&mut self, form: u64) -> Result<(), DomHostError> {
+        let index = unpack(form).0;
+        self.with_at(index, |document| document.reset_form(slot_of(form)))
+    }
+
+    fn check_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
+        let index = unpack(node).0;
+        self.with_at(index, |document| document.check_validity(slot_of(node)))
+    }
+
+    fn report_validity(&mut self, node: u64) -> Result<bool, DomHostError> {
+        let index = unpack(node).0;
+        self.with_at(index, |document| {
+            document
+                .report_validity(slot_of(node))
+                .map(|report| report.valid)
+        })
     }
 
     fn first_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
-        self.read(|document| document.first_child(unpack(handle)))
-            .map(|found| found.map(pack))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.first_child(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
     }
 
     fn next_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
-        self.read(|document| document.next_sibling(unpack(handle)))
-            .map(|found| found.map(pack))
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.next_sibling(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
     }
 
     // `Range` (WHATWG DOM §5.6). The live-range registry and every algorithm
@@ -564,8 +1273,9 @@ impl DomHost for RuntimeDomHost {
     // spec's -1/0/1.
 
     fn create_range(&mut self, document: u64) -> Result<u64, DomHostError> {
-        let root = unpack(document);
-        self.with(|tree| tree.create_range(root, 0, root, 0))
+        let index = unpack(document).0;
+        let root = slot_of(document);
+        self.with_at(index, |tree| tree.create_range(root, 0, root, 0))
             .map(LiveRangeId::packed)
     }
 
@@ -608,27 +1318,27 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn range_set_start(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_start(range_id(range), unpack(node), offset))
+        self.with(|tree| tree.range_set_start(range_id(range), slot_of(node), offset))
     }
 
     fn range_set_end(&mut self, range: u64, node: u64, offset: u32) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_end(range_id(range), unpack(node), offset))
+        self.with(|tree| tree.range_set_end(range_id(range), slot_of(node), offset))
     }
 
     fn range_set_start_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_start_before(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_set_start_before(range_id(range), slot_of(node)))
     }
 
     fn range_set_start_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_start_after(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_set_start_after(range_id(range), slot_of(node)))
     }
 
     fn range_set_end_before(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_end_before(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_set_end_before(range_id(range), slot_of(node)))
     }
 
     fn range_set_end_after(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_set_end_after(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_set_end_after(range_id(range), slot_of(node)))
     }
 
     fn range_collapse(&mut self, range: u64, to_start: bool) -> Result<(), DomHostError> {
@@ -641,11 +1351,11 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn range_select_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_select_node(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_select_node(range_id(range), slot_of(node)))
     }
 
     fn range_select_node_contents(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_select_node_contents(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_select_node_contents(range_id(range), slot_of(node)))
     }
 
     fn range_compare_point(
@@ -654,7 +1364,7 @@ impl DomHost for RuntimeDomHost {
         node: u64,
         offset: u32,
     ) -> Result<i8, DomHostError> {
-        self.read(|tree| tree.range_compare_point(range_id(range), unpack(node), offset))
+        self.read(|tree| tree.range_compare_point(range_id(range), slot_of(node), offset))
             .map(ordering_code)
     }
 
@@ -687,11 +1397,11 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn range_insert_node(&mut self, range: u64, node: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_insert_node(range_id(range), unpack(node)))
+        self.with(|tree| tree.range_insert_node(range_id(range), slot_of(node)))
     }
 
     fn range_surround_contents(&mut self, range: u64, new_parent: u64) -> Result<(), DomHostError> {
-        self.with(|tree| tree.range_surround_contents(range_id(range), unpack(new_parent)))
+        self.with(|tree| tree.range_surround_contents(range_id(range), slot_of(new_parent)))
     }
 
     fn range_to_string(&mut self, range: u64) -> Result<String, DomHostError> {
@@ -704,11 +1414,11 @@ impl DomHost for RuntimeDomHost {
         node: u64,
         offset: u32,
     ) -> Result<bool, DomHostError> {
-        self.read(|tree| tree.range_is_point_in_range(range_id(range), unpack(node), offset))
+        self.read(|tree| tree.range_is_point_in_range(range_id(range), slot_of(node), offset))
     }
 
     fn range_intersects_node(&mut self, range: u64, node: u64) -> Result<bool, DomHostError> {
-        self.read(|tree| tree.range_intersects_node(range_id(range), unpack(node)))
+        self.read(|tree| tree.range_intersects_node(range_id(range), slot_of(node)))
     }
 
     fn range_clone(&mut self, range: u64) -> Result<u64, DomHostError> {
@@ -718,6 +1428,287 @@ impl DomHost for RuntimeDomHost {
 
     fn range_detach(&mut self, range: u64) -> Result<(), DomHostError> {
         self.read(|tree| tree.range_detach(range_id(range)))
+    }
+    fn attach_shadow(
+        &mut self,
+        host: u64,
+        mode: &str,
+        delegates_focus: bool,
+        slot_assignment: &str,
+    ) -> Result<u64, DomHostError> {
+        let index = unpack(host).0;
+        // Spec: WHATWG DOM §4.8. The VM has already rejected an unknown enum
+        // value with a `TypeError`, so these conversions only re-check the
+        // contract between the two halves.
+        let mode = match mode {
+            "open" => ShadowRootMode::Open,
+            "closed" => ShadowRootMode::Closed,
+            other => {
+                return Err(DomHostError::TypeMismatch(format!(
+                    "unknown shadow root mode '{other}'"
+                )));
+            }
+        };
+        let slot_assignment = match slot_assignment {
+            "named" => SlotAssignmentMode::Named,
+            "manual" => SlotAssignmentMode::Manual,
+            other => {
+                return Err(DomHostError::TypeMismatch(format!(
+                    "unknown slot assignment mode '{other}'"
+                )));
+            }
+        };
+        let options = ShadowOptions {
+            mode,
+            delegates_focus,
+            slot_assignment,
+            clonable: false,
+            serializable: false,
+        };
+        let root = self.with_at(index, |document| {
+            document.attach_shadow(slot_of(host), options)
+        })?;
+        self.shadow_hosts.insert(pack_in(index, root), host);
+        Ok(pack_in(index, root))
+    }
+
+    fn shadow_root(&mut self, host: u64) -> Result<Option<u64>, DomHostError> {
+        let index = unpack(host).0;
+        self.read_at(index, |document| document.shadow_root(slot_of(host)))
+            .map(|found| found.map(pack))
+    }
+
+    fn shadow_root_info(&mut self, root: u64) -> Result<Option<ShadowRootInfo>, DomHostError> {
+        let index = unpack(root).0;
+        let Some(host) = self.shadow_hosts.get(&root).copied() else {
+            return Ok(None);
+        };
+        self.read_host_at(index, |document| {
+            // A stale handle fails the generation check, and a root whose host
+            // slot was reused is no longer a shadow root.
+            let options = match document.shadow_options(slot_of(root)) {
+                Ok(options) => options,
+                Err(DomError::TypeMismatch | DomError::InvalidNode) => return Ok(None),
+                Err(error) => return Err(dom_host_error(error)),
+            };
+            Ok(Some(ShadowRootInfo {
+                host,
+                mode: shadow_mode_name(options.mode).to_owned(),
+                slot_assignment: slot_assignment_name(options.slot_assignment).to_owned(),
+            }))
+        })
+    }
+
+    fn shadow_inner_html(&mut self, root: u64) -> Result<String, DomHostError> {
+        let index = unpack(root).0;
+        if !self.shadow_hosts.contains_key(&root) {
+            return Err(DomHostError::NotSupported(
+                "the node is not a shadow root".to_owned(),
+            ));
+        }
+        // `ae-dom`'s `inner_html` is an element service; the shadow root's
+        // children serialize exactly like a fragment's, which `outer_html`
+        // implements (WHATWG HTML §13.3).
+        self.read_at(index, |document| document.outer_html(slot_of(root)))
+    }
+
+    fn set_shadow_inner_html(&mut self, root: u64, html: &str) -> Result<(), DomHostError> {
+        let index = unpack(root).0;
+        let Some(host) = self.shadow_hosts.get(&root).copied() else {
+            return Err(DomHostError::NotSupported(
+                "the node is not a shadow root".to_owned(),
+            ));
+        };
+        self.with_at(index, |document| {
+            let root = slot_of(root);
+            // Spec: WHATWG HTML §13.2.6, fragment parsing. The shadow root is
+            // not an element, so parse into a context element named after the
+            // host and move the parsed children into the root.
+            let context_name = document.element_local_name(slot_of(host))?.to_owned();
+            let context = document.create_element(&context_name)?;
+            document.set_inner_html(context, html)?;
+            while let Some(child) = document.first_child(root)? {
+                document.remove_child(root, child)?;
+            }
+            while let Some(child) = document.first_child(context)? {
+                document.append_child(root, child)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn selection_anchor(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        let backwards = self.selection_backwards;
+        self.read(|document| {
+            Ok(document.selection().range().map(|range| {
+                let point = if backwards {
+                    range.end()
+                } else {
+                    range.start()
+                };
+                SelectionPoint {
+                    node: pack(point.node),
+                    offset: point.offset,
+                }
+            }))
+        })
+    }
+
+    fn selection_focus(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        let backwards = self.selection_backwards;
+        self.read(|document| {
+            Ok(document.selection().range().map(|range| {
+                let point = if backwards {
+                    range.start()
+                } else {
+                    range.end()
+                };
+                SelectionPoint {
+                    node: pack(point.node),
+                    offset: point.offset,
+                }
+            }))
+        })
+    }
+
+    fn selection_range(
+        &mut self,
+    ) -> Result<Option<(SelectionPoint, SelectionPoint)>, DomHostError> {
+        self.read(|document| {
+            Ok(document.selection().range().map(|range| {
+                (
+                    SelectionPoint {
+                        node: pack(range.start().node),
+                        offset: range.start().offset,
+                    },
+                    SelectionPoint {
+                        node: pack(range.end().node),
+                        offset: range.end().offset,
+                    },
+                )
+            }))
+        })
+    }
+
+    fn selection_is_backwards(&mut self) -> Result<bool, DomHostError> {
+        Ok(self.selection_backwards)
+    }
+
+    fn set_selection(
+        &mut self,
+        anchor: SelectionPoint,
+        focus: SelectionPoint,
+    ) -> Result<(), DomHostError> {
+        let anchor_node = slot_of(anchor.node);
+        let focus_node = slot_of(focus.node);
+        let ordered = self.with(|document| {
+            document.set_selection(anchor_node, anchor.offset, focus_node, focus.offset)?;
+            Ok(document.selection().range())
+        })?;
+        // Selection API §Definition: the anchor is the range's end only when the
+        // focus precedes it. A collapsed selection is directionless, which this
+        // model reports as forward.
+        self.selection_backwards = ordered.is_some_and(|range| {
+            !(range.start().node == anchor_node && range.start().offset == anchor.offset)
+        });
+        Ok(())
+    }
+
+    fn clear_selection(&mut self) -> Result<(), DomHostError> {
+        self.with(|document| {
+            document.clear_selection();
+            Ok(())
+        })?;
+        self.selection_backwards = false;
+        Ok(())
+    }
+
+    fn collapse_selection(&mut self, to_start: bool) -> Result<(), DomHostError> {
+        let to = if to_start {
+            CollapseTo::Start
+        } else {
+            CollapseTo::End
+        };
+        self.with(|document| document.collapse_selection(to))?;
+        self.selection_backwards = false;
+        Ok(())
+    }
+
+    fn select_all_children(&mut self, node: u64) -> Result<(), DomHostError> {
+        let index = unpack(node).0;
+        let slot = slot_of(node);
+        self.with_at(index, |document| {
+            // Selection API §Selection interface: a `CharacterData` node selects
+            // its data, every other node selects its child count.
+            let length = match document.node_type(slot)? {
+                3 | 8 => u32::try_from(document.text_content(slot)?.encode_utf16().count())
+                    .map_err(|_| DomError::Capacity)?,
+                _ => {
+                    let mut length = 0u32;
+                    let mut child = document.first_child(slot)?;
+                    while let Some(node) = child {
+                        length = length.checked_add(1).ok_or(DomError::Capacity)?;
+                        child = document.next_sibling(node)?;
+                    }
+                    length
+                }
+            };
+            document.set_selection(slot, 0, slot, length)
+        })?;
+        self.selection_backwards = false;
+        Ok(())
+    }
+
+    fn delete_selection_contents(&mut self) -> Result<(), DomHostError> {
+        self.with(Document::delete_selection_contents)
+    }
+
+    fn selection_string(&mut self) -> Result<String, DomHostError> {
+        self.read(Document::extract_selection)
+    }
+
+    fn range_string(
+        &mut self,
+        start: SelectionPoint,
+        end: SelectionPoint,
+    ) -> Result<String, DomHostError> {
+        self.read(|document| {
+            let range = Range::set(
+                document,
+                slot_of(start.node),
+                start.offset,
+                slot_of(end.node),
+                end.offset,
+            )?;
+            range.extract(document)
+        })
+    }
+    fn last_child(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.last_child(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+
+    fn previous_sibling(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.previous_sibling(slot))
+            .map(|found| found.map(|slot| pack_in(index, slot)))
+    }
+}
+
+/// The VM-facing `ShadowRootMode` string.
+fn shadow_mode_name(mode: ShadowRootMode) -> &'static str {
+    match mode {
+        ShadowRootMode::Open => "open",
+        ShadowRootMode::Closed => "closed",
+    }
+}
+
+/// The VM-facing `SlotAssignmentMode` string.
+fn slot_assignment_name(mode: SlotAssignmentMode) -> &'static str {
+    match mode {
+        SlotAssignmentMode::Named => "named",
+        SlotAssignmentMode::Manual => "manual",
     }
 }
 
@@ -735,10 +1726,764 @@ fn ordering_code(ordering: std::cmp::Ordering) -> i8 {
     }
 }
 
+/// The first `body` element child of the document element, skipping other nodes.
+fn body_of(document: &Document) -> Result<Option<NodeSlot>, DomError> {
+    let Some(html) = element_child(document, document.root())? else {
+        return Ok(None);
+    };
+    let mut child = document.first_child(html)?;
+    while let Some(node) = child {
+        if document.node_type(node)? == 1 && document.node_name(node)? == "BODY" {
+            return Ok(Some(node));
+        }
+        child = document.next_sibling(node)?;
+    }
+    Ok(None)
+}
+
 /// A borrowed runtime document for embedder assertions.
 ///
 /// Held only while the borrower reads the tree; no script runs during that
 /// borrow.
 pub(crate) fn borrow(document: &DocumentRef) -> Ref<'_, Document> {
     document.borrow()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::WindowProxy;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn window() -> TestResult<WindowProxy> {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        Ok(window)
+    }
+
+    /// Spec: WHATWG DOM §4.8, attach a shadow root and the `ShadowRoot` members.
+    #[test]
+    fn attach_shadow_builds_a_real_shadow_root() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             host.setAttribute('id', 'host');
+             document.body.appendChild(host);
+             var root = host.attachShadow({ mode: 'open' });",
+        )?;
+        for (source, expected) in [
+            ("root.nodeType", "11"),
+            ("root.parentNode", "null"),
+            ("root.host === host", "true"),
+            ("root.mode", "open"),
+            ("root.slotAssignment", "named"),
+            ("host.shadowRoot === root", "true"),
+            (
+                "Object.getPrototypeOf(root) === ShadowRoot.prototype",
+                "true",
+            ),
+            ("root instanceof DocumentFragment", "true"),
+            (
+                "Object.getPrototypeOf(ShadowRoot.prototype) === DocumentFragment.prototype",
+                "true",
+            ),
+            ("typeof ShadowRoot", "function"),
+            ("root.getRootNode() === root", "true"),
+            ("root.getRootNode({ composed: true }) === document", "true"),
+            ("host.getRootNode() === document", "true"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+
+        // The embedder sees the same root through the shared document.
+        let document = window.document().ok_or("no document")?;
+        let host = document
+            .get_element_by_id("host")?
+            .ok_or("host is not in the document")?;
+        let root = document.shadow_root(host)?.ok_or("no open shadow root")?;
+        assert_eq!(document.node_type(root)?, 11);
+        assert_eq!(document.parent(root)?, None);
+        let options = document.shadow_options(root)?;
+        assert_eq!(options.mode, ae_dom::ShadowRootMode::Open);
+        assert!(!options.delegates_focus);
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8, closed roots. `attachShadow` returns the root, but
+    /// `Element.shadowRoot` keeps it hidden.
+    #[test]
+    fn closed_shadow_root_stays_hidden() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var closedHost = document.createElement('div');
+             var closedRoot = closedHost.attachShadow({ mode: 'closed' });
+             var other = document.createElement('span');
+             var sphere = other.attachShadow({ mode: 'open', delegatesFocus: true, slotAssignment: 'manual' });",
+        )?;
+        for (source, expected) in [
+            ("closedRoot.mode", "closed"),
+            ("closedHost.shadowRoot", "null"),
+            ("closedRoot.host === closedHost", "true"),
+            ("sphere.mode", "open"),
+            ("sphere.slotAssignment", "manual"),
+            ("other.shadowRoot === sphere", "true"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8, attach a shadow root: the host must be a valid
+    /// shadow host and may only have one root.
+    #[test]
+    fn attach_shadow_rejects_invalid_hosts_and_double_attach() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var plain = document.createElement('b');
+             var plainError = null;
+             try { plain.attachShadow({ mode: 'open' }); } catch (e) { plainError = e; }
+             var host = document.createElement('div');
+             host.attachShadow({ mode: 'open' });
+             var againError = null;
+             try { host.attachShadow({ mode: 'open' }); } catch (e) { againError = e; }",
+        )?;
+        for (source, expected) in [
+            ("plainError.name", "NotSupportedError"),
+            ("typeof plainError.message", "string"),
+            ("againError.name", "NotSupportedError"),
+            // A `b` element can never host a tree, so the failure is host-side.
+            ("plain.shadowRoot", "null"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG Web IDL §3.2.4 and §3.2.16, the `ShadowRootInit` dictionary.
+    #[test]
+    fn attach_shadow_validates_the_init_dictionary() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var element = document.createElement('div');
+             function name(fn) { try { fn(); return 'no throw'; } catch (e) { return e.name; } }
+             var missing = name(function () { element.attachShadow(); });
+             var empty = name(function () { element.attachShadow({}); });
+             var wrong = name(function () { element.attachShadow({ mode: 'OPEN' }); });
+             var badSlot = name(function () { element.attachShadow({ mode: 'open', slotAssignment: 'auto' }); });
+             var notObject = name(function () { element.attachShadow('open'); });",
+        )?;
+        for (source, expected) in [
+            ("missing", "TypeError"),
+            ("empty", "TypeError"),
+            ("wrong", "TypeError"),
+            ("badSlot", "TypeError"),
+            ("notObject", "TypeError"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.3, `ShadowRoot.innerHTML`.
+    #[test]
+    fn shadow_root_inner_html_reads_and_writes_the_root_only() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             document.body.appendChild(host);
+             var root = host.attachShadow({ mode: 'open' });
+             root.innerHTML = '<span class=\"inside\">hi</span><!--note-->';
+             var span = root.querySelector('.inside');
+             var text = span.textContent;",
+        )?;
+        for (source, expected) in [
+            ("root.childNodes.length", "2"),
+            ("root.firstChild.nodeName", "SPAN"),
+            ("text", "hi"),
+            (
+                "root.innerHTML",
+                "<span class=\"inside\">hi</span><!--note-->",
+            ),
+            // The light tree is untouched.
+            ("host.innerHTML", ""),
+            ("host.childNodes.length", "0"),
+            // Scoped queries stay inside the shadow tree.
+            ("document.querySelector('.inside')", "null"),
+            ("root.querySelectorAll('span').length", "1"),
+            // Replacing the markup drops the previous children.
+            (
+                "root.innerHTML = '<b>second</b>'; root.querySelector('b').textContent",
+                "second",
+            ),
+            ("root.innerHTML", "<b>second</b>"),
+            ("root.textContent", "second"),
+            ("span.parentNode", "null"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG DOM §4.8 and §4.4: children live in the shadow tree, and
+    /// `getRootNode` reports the shadow root or, composed, the document.
+    #[test]
+    fn shadow_children_have_the_root_as_their_root_node() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             host.setAttribute('id', 'host');
+             document.body.appendChild(host);
+             var root = host.attachShadow({ mode: 'open' });
+             var child = document.createElement('p');
+             child.textContent = 'inside';
+             root.appendChild(child);",
+        )?;
+        for (source, expected) in [
+            ("child.parentNode === root", "true"),
+            ("child.getRootNode() === root", "true"),
+            ("child.getRootNode({ composed: true }) === document", "true"),
+            ("root.getRootNode() === root", "true"),
+            ("root.getRootNode({ composed: true }) === document", "true"),
+            ("document.getElementById('host') === host", "true"),
+            ("document.querySelector('p')", "null"),
+            ("root.querySelector('p') === child", "true"),
+            ("root.getElementById('host')", "null"),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §4.4, `Element.slot`. The light child's `slot`
+    /// attribute names the shadow `slot` it is distributed into, so the IDL
+    /// attribute reflects the content attribute in both directions.
+    #[test]
+    fn element_slot_reflects_the_content_attribute() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var host = document.createElement('div');
+             var child = document.createElement('span');
+             host.appendChild(child);
+             child.slot = 'title';",
+        )?;
+        for (source, expected) in [
+            ("child.getAttribute('slot')", "title"),
+            ("child.slot", "title"),
+            ("host.slot", ""),
+            ("child.slot = ''; child.hasAttribute('slot')", "false"),
+            ("child.slot", ""),
+            (
+                "child.slot = 'body'; child.outerHTML",
+                "<span slot=\"body\"></span>",
+            ),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// Spec: WHATWG Web IDL §3.7.3, interface brand checks. A `ShadowRoot`
+    /// member on any other node is `Illegal invocation`, and the interface
+    /// object has no constructor.
+    #[test]
+    fn shadow_root_members_brand_their_receiver() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var fragment = document.createDocumentFragment();
+             var descriptor = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host');
+             function name(fn) { try { fn(); return 'no throw'; } catch (e) { return e.name; } }
+             var onFragment = name(function () { descriptor.get.call(fragment); });
+             var constructed = name(function () { new ShadowRoot(); });
+             var childNodes = name(function () { descriptor.get.call(document.createElement('div')); });",
+        )?;
+        for (source, expected) in [
+            ("onFragment", "TypeError"),
+            ("childNodes", "TypeError"),
+            ("constructed", "TypeError"),
+            (
+                "Object.getOwnPropertyDescriptor(ShadowRoot, 'prototype').writable",
+                "false",
+            ),
+            (
+                "Object.getPrototypeOf(ShadowRoot) === DocumentFragment",
+                "true",
+            ),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod forms_tests {
+    use crate::WindowProxy;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn window() -> TestResult<WindowProxy> {
+        let mut window = WindowProxy::new()?;
+        window.install_dom()?;
+        Ok(window)
+    }
+
+    fn check(window: &mut WindowProxy, source: &str) -> TestResult<String> {
+        let outcome = window.eval(source)?;
+        Ok(outcome.value)
+    }
+
+    #[test]
+    fn html_form_interfaces_are_installed() -> TestResult {
+        let mut window = window()?;
+        for (tag, interface) in [
+            ("form", "HTMLFormElement"),
+            ("input", "HTMLInputElement"),
+            ("textarea", "HTMLTextAreaElement"),
+            ("select", "HTMLSelectElement"),
+            ("option", "HTMLOptionElement"),
+            ("button", "HTMLButtonElement"),
+            ("fieldset", "HTMLFieldSetElement"),
+        ] {
+            let source = format!(
+                "Object.getPrototypeOf(document.createElement('{tag}')) === {interface}.prototype"
+            );
+            assert_eq!(check(&mut window, &source)?, "true", "{tag}");
+            let ctor = format!(
+                "Object.getPrototypeOf(document.createElement('{tag}')).constructor === {interface}"
+            );
+            assert_eq!(check(&mut window, &ctor)?, "true", "{tag}");
+        }
+        assert_eq!(
+            check(
+                &mut window,
+                "Object.getPrototypeOf(HTMLFormElement.prototype) === HTMLElement.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            check(
+                &mut window,
+                "Object.getPrototypeOf(HTMLFormControlsCollection.prototype) === \
+                 HTMLCollection.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(check(&mut window, "typeof FormData")?, "function");
+        assert_eq!(
+            check(&mut window, "document.forms instanceof HTMLCollection")?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn document_forms_and_named_control_access() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             form.id = 'f';
+             var user = document.createElement('input');
+             user.name = 'user';
+             var pick = document.createElement('select');
+             pick.name = 'pick';
+             form.appendChild(user);
+             form.appendChild(pick);
+             document.body.appendChild(form);
+             var beforeRead = form.user;",
+        )?;
+        // The named getter is live: the control was appended after the form
+        // wrapper was created.
+        assert_eq!(
+            check(&mut window, "beforeRead === user")?,
+            "true",
+            "form named getter reads the current control set"
+        );
+        for source in [
+            "document.forms.length === 1",
+            "document.forms.item(0) === form",
+            "document.forms[0] === form",
+            "form.elements.length === 2",
+            "form.elements[0] === user",
+            "form.elements[1] === pick",
+            "form[elementsKey = 'pick'] === pick",
+            "form.elements['user'] === user",
+            "form.elements.namedItem('pick') === pick",
+            "form.length === 2",
+            "user.form === form",
+            "pick.form === form",
+        ] {
+            assert_eq!(
+                check(&mut window, source).unwrap_or_default(),
+                "true",
+                "{source}"
+            );
+        }
+        check(&mut window, "user.id = 'u2';")?;
+        assert_eq!(
+            check(&mut window, "form.elements.namedItem('u2') === user")?,
+            "true"
+        );
+        assert_eq!(
+            check(
+                &mut window,
+                "var other = document.createElement('form');
+                 other.id = 'other';
+                 var extra = document.createElement('input');
+                 extra.name = 'extra';
+                 other.appendChild(extra);
+                 form.elements.namedItem('extra') === null"
+            )?,
+            "true",
+            "an input owned by another form is not in this form's elements"
+        );
+        // `elements` is a fresh snapshot per read, and `document.forms` reads
+        // the live tree, so both observe a later insertion and removal.
+        check(
+            &mut window,
+            "var later = document.createElement('input');
+             later.name = 'later';
+             form.appendChild(later);",
+        )?;
+        for source in [
+            "form.elements.length === 3",
+            "form.elements.namedItem('later') === later",
+            "form.later === later",
+            "document.forms.length === 1",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(&mut window, "form.remove();")?;
+        for source in ["document.forms.length === 0", "form.elements.length === 3"] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_state_is_live_and_distinct_from_attributes() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'q';
+             input.setAttribute('value', 'default');
+             var box = document.createElement('input');
+             box.type = 'checkbox';
+             box.name = 'agree';
+             box.setAttribute('checked', '');
+             var notes = document.createElement('textarea');
+             notes.name = 'notes';
+             notes.textContent = 'hello';
+             var select = document.createElement('select');
+             select.name = 'size';
+             var small = document.createElement('option');
+             small.value = 's';
+             small.textContent = 'Small';
+             var large = document.createElement('option');
+             large.value = 'l';
+             large.textContent = 'Large';
+             select.appendChild(small);
+             select.appendChild(large);
+             form.appendChild(input);
+             form.appendChild(box);
+             form.appendChild(notes);
+             form.appendChild(select);
+             document.body.appendChild(form);",
+        )?;
+        for source in [
+            "input.value === 'default'",
+            "box.checked === true",
+            "box.type === 'checkbox'",
+            "notes.value === 'hello'",
+            "notes.type === 'textarea'",
+            "select.type === 'select-one'",
+            "select.options.length === 2",
+            "select.length === 2",
+            "small.index === 0 && large.index === 1",
+            "small.value === 's' && small.text === 'Small'",
+            "small.selected === true && large.selected === false",
+            "select.selectedIndex === 0",
+            "select.value === 's'",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(
+            &mut window,
+            "input.value = 'typed';
+             box.checked = false;
+             select.selectedIndex = 1;",
+        )?;
+        for source in [
+            "input.value === 'typed'",
+            "input.getAttribute('value') === 'default'",
+            "box.checked === false",
+            "box.getAttribute('checked') !== null",
+            "select.selectedIndex === 1",
+            "select.value === 'l'",
+            "large.selected === true",
+            "small.selected === false",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(
+            &mut window,
+            "small.selected = true;
+             select.selectedIndex = -1;",
+        )?;
+        for source in [
+            "select.selectedIndex === -1",
+            "select.value === ''",
+            "small.selected === false && large.selected === false",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn form_data_reflects_the_entry_list() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             function control(tag, name, value) {
+               var control = document.createElement(tag);
+               if (name !== null) { control.name = name; }
+               if (value !== null) { control.setAttribute('value', value); }
+               form.appendChild(control);
+               return control;
+             }
+             control('input', 'a', '1');
+             control('input', 'b', null).setAttribute('type', 'checkbox');
+             var agree = control('input', 'b2', null);
+             agree.setAttribute('type', 'checkbox');
+             agree.setAttribute('checked', '');
+             control('input', 'c', null).setAttribute('type', 'checkbox');
+             control('input', 'd', 'off').setAttribute('disabled', '');
+             var select = control('select', 'e', null);
+             var first = document.createElement('option');
+             first.value = 'x';
+             var second = document.createElement('option');
+             second.value = 'y';
+             select.appendChild(first);
+             select.appendChild(second);
+             select.selectedIndex = 1;
+             var notes = control('textarea', 't', null);
+             notes.textContent = 'hello';
+             control('button', 'btn', 'go');
+             document.body.appendChild(form);
+             var data = new FormData(form);",
+        )?;
+        for source in [
+            "data.get('a') === '1'",
+            "data.get('b2') === 'on'",
+            "data.has('c') === false",
+            "data.has('d') === false",
+            "data.get('e') === 'y'",
+            "data.get('t') === 'hello'",
+            "data.has('btn') === false",
+            "JSON.stringify([...data.keys()]) === JSON.stringify(['a', 'b2', 'e', 't'])",
+            "JSON.stringify([...data.values()]) === JSON.stringify(['1', 'on', 'y', 'hello'])",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        assert!(check(&mut window, "new FormData(document.createElement('div'))").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn form_data_methods_follow_from_the_entry_state() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var data = new FormData();
+             data.append('k', '1');
+             data.append('k', '2');
+             data.append('other', 'x');
+             var seen = [];
+             data.forEach(function (value, name) { seen.push(name + '=' + value); });",
+        )?;
+        for source in [
+            "data.getAll('k').join(',') === '1,2'",
+            "data.get('missing') === null",
+            "data.has('other') === true",
+            "seen.join('|') === 'k=1|k=2|other=x'",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(&mut window, "data.set('k', '3');")?;
+        assert_eq!(
+            check(
+                &mut window,
+                "JSON.stringify([...data.entries()]) === JSON.stringify([['k', '3'], ['other', 'x']])"
+            )?,
+            "true"
+        );
+        check(&mut window, "data.delete('k');")?;
+        assert_eq!(
+            check(
+                &mut window,
+                "data.has('k') === false && data.get('other') === 'x'"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            check(
+                &mut window,
+                "typeof data[Symbol.iterator] === 'function' && \
+                 [...new FormData()].length === 0"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_can_be_canceled() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'q';
+             input.setAttribute('value', 'default');
+             var box = document.createElement('input');
+             box.type = 'checkbox';
+             box.setAttribute('checked', '');
+             var select = document.createElement('select');
+             var first = document.createElement('option');
+             first.value = 'a';
+             var second = document.createElement('option');
+             second.value = 'b';
+             select.appendChild(first);
+             select.appendChild(second);
+             form.appendChild(input);
+             form.appendChild(box);
+             form.appendChild(select);
+             document.body.appendChild(form);
+             input.value = 'changed';
+             box.checked = false;
+             select.selectedIndex = 1;
+             var resets = 0;
+             form.addEventListener('reset', function () { resets += 1; });
+             form.reset();",
+        )?;
+        for source in [
+            "resets === 1",
+            "input.value === 'default'",
+            "box.checked === true",
+            "select.selectedIndex === 0",
+            "select.value === 'a'",
+            "form.getAttribute('novalidate') === null",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        check(
+            &mut window,
+            "input.value = 'kept';
+             form.addEventListener('reset', function (event) { event.preventDefault(); });
+             form.reset();",
+        )?;
+        for source in ["resets === 2", "input.value === 'kept'"] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn constraint_validation_is_reported_for_the_form() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'required-field';
+             input.setAttribute('required', '');
+             form.appendChild(input);
+             document.body.appendChild(form);
+             var emptyValid = form.checkValidity();
+             var emptyReported = form.reportValidity();
+             input.value = 'filled';
+             var filledValid = form.checkValidity();",
+        )?;
+        for source in [
+            "emptyValid === false",
+            "emptyReported === false",
+            "filledValid === true",
+            "form.reportValidity() === true",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn form_data_includes_every_selected_multiple_option() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var select = document.createElement('select');
+             select.name = 'tags';
+             select.setAttribute('multiple', '');
+             ['a', 'b', 'c'].forEach(function (value, index) {
+               var option = document.createElement('option');
+               option.value = value;
+               if (index !== 1) { option.setAttribute('selected', ''); }
+               select.appendChild(option);
+             });
+             form.appendChild(select);
+             document.body.appendChild(form);
+             var data = new FormData(form);",
+        )?;
+        for source in [
+            "select.type === 'select-multiple'",
+            "data.getAll('tags').join(',') === 'a,c'",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn request_submit_dispatches_a_cancelable_submit_event() -> TestResult {
+        let mut window = window()?;
+        check(
+            &mut window,
+            "var form = document.createElement('form');
+             var input = document.createElement('input');
+             input.name = 'a';
+             input.value = '1';
+             form.appendChild(input);
+             document.body.appendChild(form);
+             var fired = 0;
+             var wasCancelable = false;
+             var prevented = false;
+             form.addEventListener('submit', function (event) {
+               fired += 1;
+               wasCancelable = event.cancelable;
+               event.preventDefault();
+               prevented = event.defaultPrevented;
+             });
+             form.requestSubmit();
+             var afterRequest = fired;
+             form.submit();
+             var afterSubmit = fired;
+             var badSubmitter = false;
+             try { form.requestSubmit(document.createElement('div')); }
+             catch (error) { badSubmitter = error instanceof TypeError; }",
+        )?;
+        for source in [
+            "afterRequest === 1",
+            "fired === afterRequest",
+            "wasCancelable === true",
+            "prevented === true",
+            "badSubmitter === true",
+        ] {
+            assert_eq!(check(&mut window, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
 }

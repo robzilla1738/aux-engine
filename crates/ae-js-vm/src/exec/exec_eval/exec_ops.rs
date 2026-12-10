@@ -256,6 +256,18 @@ impl<'gc> Interp<'gc> {
         {
             return Ok(value);
         }
+        // WHATWG DOM §4.8/§4.9 and Web IDL §3.9.2: `NodeList`/`HTMLCollection`
+        // have a live indexed property getter, so an in-range index re-reads the
+        // host and an out-of-range index falls through to `undefined`. An own
+        // property (a snapshot's stored index or a script's shadow) wins.
+        if self.kind(cell)? == crate::cell::KIND_DOM_COLLECTION
+            && self.dom_collection_is_live(cell)?
+            && let Some(index) = Self::key_index(&key)
+            && self.prop_at(cell, &key)?.is_none()
+            && let Some(value) = self.dom_collection_index(cell, index)?
+        {
+            return Ok(value);
+        }
         // Legacy live-caller magic: reading `caller` on a function object
         // bypasses the inherited %ThrowTypeError% poison and resolves the
         // receiver's active invocation instead, unless an own property
@@ -266,7 +278,18 @@ impl<'gc> Interp<'gc> {
         {
             return self.function_caller_get(obj);
         }
-        self.walk_get(Some(cell), &key, receiver)
+        let resolved = self.walk_get(Some(cell), &key, receiver)?;
+        // WHATWG HTML §4.10.4: `HTMLFormElement`'s named getter is
+        // `[LegacyOverrideBuiltIns]`. A name that no property (own or
+        // inherited) defines falls through to the form's controls.
+        if self.kind(cell)? == crate::cell::KIND_DOM_NODE
+            && let PKey::Str(name) = &key
+            && self.is_undefined(resolved)
+            && let Some(value) = self.form_named_get(cell, name)?
+        {
+            return Ok(value);
+        }
+        Ok(resolved)
     }
 
     pub(crate) fn get_str(&mut self, obj: Val<'gc>, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1340,6 +1363,34 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_PROXY {
             return self.proxy_own_keys(cell);
         }
+        // WHATWG Web IDL §3.9.7: a live `NodeList`/`HTMLCollection` exposes its
+        // supported property indices as own properties, followed by any own
+        // string properties and symbols.
+        if kind == crate::cell::KIND_DOM_COLLECTION && self.dom_collection_is_live(cell)? {
+            let count = self.dom_collection_member_count(cell)?;
+            let mut indexed: Vec<u32> = (0..count).collect();
+            let mut named = Vec::new();
+            for text in self.string_keys(cell, false)? {
+                if let PKey::Index(index) = parse_key(&text) {
+                    if index >= count {
+                        indexed.push(index);
+                    }
+                } else {
+                    named.push(text);
+                }
+            }
+            indexed.sort_unstable();
+            indexed.dedup();
+            let mut keys: Vec<PKey> = indexed.into_iter().map(PKey::Index).collect();
+            keys.extend(named.into_iter().map(PKey::Str));
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            for prop in &object.props {
+                if let Key::Sym(id) = prop.key {
+                    keys.push(PKey::Sym(id));
+                }
+            }
+            return Ok(keys);
+        }
         let strings = self.string_keys(cell, false)?;
         let mut indexed = Vec::new();
         let mut named = Vec::new();
@@ -1423,6 +1474,26 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_PROXY && !private_keyed(key) {
             return self.proxy_get_own_property(cell, key);
+        }
+        // WHATWG Web IDL §3.9.4: every supported property index of a live
+        // `NodeList`/`HTMLCollection` is a non-writable, enumerable,
+        // configurable own data property whose value is the live member. An own
+        // property (script shadow) takes precedence.
+        if kind == crate::cell::KIND_DOM_COLLECTION
+            && self.dom_collection_is_live(cell)?
+            && self.prop_at(cell, key)?.is_none()
+            && let Some(index) = Self::key_index(key)
+            && let Some(value) = self.dom_collection_index(cell, index)?
+        {
+            return Ok(Some(OwnProperty {
+                value,
+                getter: None,
+                setter: None,
+                writable: false,
+                enumerable: true,
+                configurable: true,
+                accessor: false,
+            }));
         }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
@@ -10630,6 +10701,16 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_ARRAY && is_length(key) {
             return Ok(true);
+        }
+        // WHATWG Web IDL §3.9.4: a supported property index of a live
+        // `NodeList`/`HTMLCollection` is an own property for `in` and
+        // `hasOwnProperty` as long as no own property shadows it.
+        if kind == crate::cell::KIND_DOM_COLLECTION
+            && self.dom_collection_is_live(cell)?
+            && self.prop_at(cell, key)?.is_none()
+            && let Some(index) = Self::key_index(key)
+        {
+            return self.dom_collection_has_index(cell, index);
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") {
             return Ok(true);

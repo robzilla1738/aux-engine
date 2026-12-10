@@ -730,7 +730,11 @@ fn inner_html_and_element_reflection_reach_the_real_tree() -> TestResult {
           && p.attributes.length === 1
           && p.attributes[0].name === 'data-k'
           && p.attributes[0].value === 'v'
-          && Array.isArray(p.attributes);
+          // WHATWG DOM §4.9: `Element.attributes` is a live `NamedNodeMap`, not
+          // an array; the indexed properties are the map's own entries.
+          && p.attributes instanceof NamedNodeMap
+          && typeof p.attributes.item === 'function'
+          && Array.isArray(p.attributes) === false;
         var attributeMethodsOk = p.hasAttribute('data-k') === true
           && p.hasAttribute('missing') === false
           && p.getAttributeNames().length === 1;
@@ -1064,7 +1068,21 @@ fn javascript_dom_nodes_breadth_over_a_seeded_document() -> TestResult {
              && doctype.systemId === 'sys' && doctype.ownerDocument === document;
          })()",
         "errorName(function () { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); }) === 'NotSupportedError'",
-        "errorName(function () { document.implementation.createHTMLDocument('x'); }) === 'NotSupportedError'",
+        "(function () {
+           var second = document.implementation.createHTMLDocument('x');
+           return second !== document
+             && second.nodeType === 9
+             && second.title === 'x'
+             && second.documentElement.localName === 'html'
+             && second.body !== null
+             && second.body.ownerDocument === second
+             && second.implementation !== document.implementation;
+         })()",
+        "(function () {
+           var untitled = document.implementation.createHTMLDocument();
+           return untitled.documentElement.firstChild.localName === 'head'
+             && untitled.documentElement.firstChild.firstChild === null;
+         })()",
         "throwsType(function () { new DOMImplementation(); })",
         // hasAttributes.
         "host.hasAttributes() === true",
@@ -1211,5 +1229,402 @@ fn namespaced_elements_and_attributes_reach_the_real_tree() -> TestResult {
         Some("p")
     );
     assert_eq!(document.attribute_names(element)?, ["plain"]);
+    Ok(())
+}
+
+/// Selection API §Selection interface over the runtime document: the
+/// `[SameObject]` selection, anchor/focus, `getRangeAt(0)` identity, and
+/// `collapse` reach the real tree. Detached nodes and doctypes follow the
+/// specified abort/error split.
+#[test]
+fn selection_singleton_and_boundary_accessors_reach_the_runtime_document() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        var hello = document.createTextNode('Hello ');
+        host.appendChild(hello);
+        var bold = document.createElement('b');
+        bold.textContent = 'world';
+        host.appendChild(bold);
+        document.body.appendChild(host);
+
+        function throwsName(fn) {
+          try { fn(); return 'no throw'; } catch (e) { return e.name; }
+        }
+
+        var selection = document.getSelection();
+        var shared = window.getSelection() === selection && getSelection() === selection;
+        var initial = selection.rangeCount === 0
+          && selection.type === 'None'
+          && selection.direction === 'none'
+          && selection.isCollapsed === true
+          && selection.anchorNode === null
+          && selection.focusNode === null
+          && selection.anchorOffset === 0
+          && selection.focusOffset === 0
+          && selection.toString() === '';
+
+        selection.selectAllChildren(host);
+        var selected = selection.rangeCount === 1
+          && selection.type === 'Range'
+          && selection.direction === 'forward'
+          && selection.isCollapsed === false
+          && selection.anchorNode === host
+          && selection.anchorOffset === 0
+          && selection.focusNode === host
+          && selection.focusOffset === 2
+          && selection.toString() === 'Hello world';
+
+        var range = selection.getRangeAt(0);
+        var rangeOk = range === selection.getRangeAt(0)
+          && range.startContainer === host
+          && range.startOffset === 0
+          && range.endContainer === host
+          && range.endOffset === 2
+          && range.collapsed === false
+          && range.toString() === 'Hello world';
+        var rangeTooHigh = throwsName(function () { selection.getRangeAt(1); });
+
+        selection.collapse(bold.firstChild, 3);
+        var caret = selection.type === 'Caret'
+          && selection.isCollapsed === true
+          && selection.anchorNode === bold.firstChild
+          && selection.anchorOffset === 3
+          && selection.focusOffset === 3
+          && selection.toString() === '';
+
+        var detached = document.createElement('p');
+        detached.textContent = 'x';
+        selection.collapse(detached.firstChild, 1);
+        var detachedCollapseAborts = selection.anchorNode === bold.firstChild
+          && selection.anchorOffset === 3;
+
+        selection.collapse(null);
+        var clearedByNull = selection.rangeCount === 0 && selection.type === 'None';
+
+        var doctype = document.implementation.createDocumentType('x', '', '');
+        var doctypeError = throwsName(function () { selection.collapse(doctype, 0); });
+        var offsetError = throwsName(function () { selection.collapse(bold.firstChild, 99); });
+        ",
+    )?;
+
+    for source in [
+        "shared",
+        "initial",
+        "selected",
+        "rangeOk",
+        "caret",
+        "detachedCollapseAborts",
+        "clearedByNull",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    assert_eq!(window.eval("rangeTooHigh")?.value, "IndexSizeError");
+    assert_eq!(window.eval("doctypeError")?.value, "InvalidNodeTypeError");
+    assert_eq!(window.eval("offsetError")?.value, "IndexSizeError");
+
+    let document = window.document().ok_or_else(|| missing("no document"))?;
+    assert!(document.selection().range().is_none());
+    Ok(())
+}
+
+/// Selection API §Selection interface: `removeAllRanges`, `addRange`,
+/// `removeRange`, and `deleteFromDocument` update the real tree and report the
+/// specified empty-selection errors.
+#[test]
+fn selection_range_add_remove_and_delete_mutate_the_tree() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        r"
+        var host = document.createElement('div');
+        var hello = document.createTextNode('Hello ');
+        host.appendChild(hello);
+        var bold = document.createElement('b');
+        bold.textContent = 'world';
+        host.appendChild(bold);
+        document.body.appendChild(host);
+
+        function throwsName(fn) {
+          try { fn(); return 'no throw'; } catch (e) { return e.name; }
+        }
+
+        var selection = document.getSelection();
+        selection.selectAllChildren(host);
+        var saved = selection.getRangeAt(0);
+        selection.removeAllRanges();
+        var removedAll = selection.rangeCount === 0
+          && selection.type === 'None'
+          && selection.toString() === '';
+        var emptyRangeError = throwsName(function () { selection.getRangeAt(0); });
+        var emptyStateError = throwsName(function () { selection.collapseToStart(); });
+        selection.addRange(saved);
+        var restored = selection.rangeCount === 1 && selection.toString() === 'Hello world';
+        selection.removeRange(saved);
+        var removedOne = selection.rangeCount === 0;
+
+        var beforeAnchor = selection.anchorNode;
+        var detachedHost = document.createElement('div');
+        detachedHost.textContent = 'zz';
+        selection.selectAllChildren(detachedHost);
+        var selectDetachedAborts = selection.anchorNode === beforeAnchor;
+
+        selection.selectAllChildren(bold.firstChild);
+        var textSelected = selection.toString() === 'world';
+        selection.deleteFromDocument();
+        var deleted = bold.textContent === ''
+          && selection.type === 'Caret'
+          && selection.isCollapsed === true
+          && selection.anchorNode === bold.firstChild
+          && selection.anchorOffset === 0;
+        ",
+    )?;
+
+    for source in [
+        "removedAll",
+        "restored",
+        "removedOne",
+        "selectDetachedAborts",
+        "textSelected",
+        "deleted",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+    assert_eq!(window.eval("emptyRangeError")?.value, "IndexSizeError");
+    assert_eq!(window.eval("emptyStateError")?.value, "InvalidStateError");
+
+    // The host selection is the one the script left: the deleted `world` text
+    // node is collapsed at offset 0 and its data is empty.
+    let document = window.document().ok_or_else(|| missing("no document"))?;
+    let body = document
+        .first_child(
+            document
+                .first_child(document.root())?
+                .ok_or_else(|| missing("no document element"))?,
+        )?
+        .ok_or_else(|| missing("no body"))?;
+    let host = document
+        .first_child(body)?
+        .ok_or_else(|| missing("no seeded host"))?;
+    let bold = document
+        .first_child(host)?
+        .and_then(|text| document.next_sibling(text).ok().flatten())
+        .ok_or_else(|| missing("host has no bold child"))?;
+    let text = document
+        .first_child(bold)?
+        .ok_or_else(|| missing("bold has no text child"))?;
+    assert_eq!(document.text_content(text)?, "");
+    let range = document
+        .selection()
+        .range()
+        .ok_or_else(|| missing("selection is empty"))?;
+    assert_eq!(range.start().node, text);
+    assert_eq!(range.start().offset, 0);
+    assert_eq!(range.end().node, text);
+    assert_eq!(range.end().offset, 0);
+    Ok(())
+}
+
+/// One parsed document is a second tree, not a view of the primary document.
+///
+/// Spec: WHATWG DOM Parsing and Serialization §3, `DOMParser.parseFromString`
+/// for `text/html`.
+#[test]
+fn dom_parser_returns_a_second_html_document() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+
+    window.eval(
+        "function errorName(fn) {
+           try { fn(); return 'none'; } catch (error) { return error.name; }
+         }
+         function throwsType(fn) {
+           try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+         }",
+    )?;
+
+    assert_eq!(
+        window
+            .eval("Object.getPrototypeOf(new DOMParser()) === DOMParser.prototype")?
+            .value,
+        "true"
+    );
+    assert_eq!(
+        window
+            .eval("throwsType(function () { DOMParser(); })")?
+            .value,
+        "true"
+    );
+    assert_eq!(
+        window
+            .eval("errorName(function () { new DOMParser().parseFromString('<p></p>'); })")?
+            .value,
+        "TypeError"
+    );
+    assert_eq!(
+        window
+            .eval(
+                "errorName(function () { new DOMParser().parseFromString('<p></p>', 'text/plain'); })"
+            )?
+            .value,
+        "TypeError"
+    );
+
+    window.eval(
+        "var parsed = new DOMParser().parseFromString(
+           '<!DOCTYPE html><html><head><title>Parsed</title></head>' +
+           '<body><div id=\"inside\">deep <b>text</b></div></body></html>',
+           'text/html');
+         var inside = parsed.getElementById('inside');",
+    )?;
+
+    for source in [
+        "parsed !== document",
+        "parsed.nodeType === 9",
+        "parsed.ownerDocument === null",
+        "parsed.documentElement.localName === 'html'",
+        "parsed.documentElement.namespaceURI === 'http://www.w3.org/1999/xhtml'",
+        "parsed.documentElement.ownerDocument === parsed",
+        "parsed.title === 'Parsed'",
+        "parsed.body !== document.body",
+        "parsed.body.textContent.indexOf('deep text') >= 0",
+        "inside.localName === 'div'",
+        "inside.isConnected === true",
+        "document.getElementById('inside') === null",
+        "parsed.implementation !== document.implementation",
+        "parsed.doctype.name === 'html'",
+        "Object.getPrototypeOf(parsed) === Document.prototype",
+        "Object.getPrototypeOf(inside) === HTMLDivElement.prototype",
+        "parsed.querySelector('#inside') === inside",
+        "parsed.querySelectorAll('b').length === 1",
+        "parsed.getElementsByTagName('b')[0].localName === 'b'",
+        "inside.matches('div#inside') === true",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    // Creation members of the parsed document build nodes in that document.
+    assert_eq!(
+        window
+            .eval(
+                "var made = parsed.createElement('span');
+                 made.textContent = 'made';
+                 parsed.body.appendChild(made);
+                 var detached = parsed.createElement('i');
+                 made.ownerDocument === parsed \
+                   && made.parentNode === parsed.body \
+                   && document.querySelector('span') === null \
+                   && detached.isConnected === false"
+            )?
+            .value,
+        "true"
+    );
+
+    // The primary document's skeleton is untouched: no parser output leaked in.
+    let document = window
+        .document()
+        .ok_or_else(|| missing("window has no document"))?;
+    let body = document
+        .first_child(
+            document
+                .first_child(document.root())?
+                .ok_or_else(|| missing("no document element"))?,
+        )?
+        .ok_or_else(|| missing("no body"))?;
+    assert!(document.first_child(body)?.is_none());
+    Ok(())
+}
+
+/// `application/xml` keeps namespaces, prefixes, attributes, and the doctype.
+///
+/// Spec: WHATWG DOM Parsing §3 (`text/xml`, `application/xml`,
+/// `application/xhtml+xml`, `image/svg+xml`).
+#[test]
+fn dom_parser_builds_a_namespace_aware_xml_document() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+
+    window.eval(
+        "function errorName(fn) {
+           try { fn(); return 'none'; } catch (error) { return error.name; }
+         }
+         var xml = new DOMParser().parseFromString(
+           '<!DOCTYPE root><root xmlns=\"urn:x\" xmlns:p=\"urn:p\">' +
+           '<p:child p:attr=\"v\">text</p:child></root>',
+           'application/xml');
+         var rootElement = xml.documentElement;
+         var child = rootElement.firstChild;",
+    )?;
+
+    for source in [
+        "xml.nodeType === 9",
+        "xml.doctype.name === 'root'",
+        "rootElement.localName === 'root'",
+        "rootElement.prefix === null",
+        "rootElement.namespaceURI === 'urn:x'",
+        "rootElement.getAttribute('xmlns') === 'urn:x'",
+        "rootElement.getAttributeNS('http://www.w3.org/2000/xmlns/', 'p') === 'urn:p'",
+        "child.localName === 'child'",
+        "child.prefix === 'p'",
+        "child.namespaceURI === 'urn:p'",
+        "child.nodeName === 'p:child'",
+        "child.getAttributeNS('urn:p', 'attr') === 'v'",
+        "child.textContent === 'text'",
+    ] {
+        assert_eq!(window.eval(source)?.value, "true", "{source}");
+    }
+
+    // `text/xml`, `application/xhtml+xml`, and `image/svg+xml` use the same parser.
+    assert_eq!(
+        window
+            .eval(
+                "new DOMParser().parseFromString('<a/>', 'text/xml').documentElement.localName === 'a' \
+                 && new DOMParser().parseFromString('<b/>', 'application/xhtml+xml').documentElement.localName === 'b' \
+                 && new DOMParser().parseFromString('<svg/>', 'image/svg+xml').documentElement.localName === 'svg'"
+            )?
+            .value,
+        "true"
+    );
+
+    // Character data and CDATA coalesce into one text node, as a DOM tree
+    // cannot hold adjacent text siblings (WHATWG DOM §4.10).
+    assert_eq!(
+        window
+            .eval(
+                "var mixed = new DOMParser().parseFromString('<a>x<![CDATA[y]]>z</a>', 'application/xml').documentElement;
+                 mixed.childNodes.length === 1 && mixed.textContent === 'xyz'"
+            )?
+            .value,
+        "true"
+    );
+
+    // Malformed XML yields a parsererror document instead of an exception.
+    assert_eq!(
+        window
+            .eval(
+                "var broken = new DOMParser().parseFromString('<a><b></a>', 'application/xml');
+                 broken.documentElement.localName === 'parsererror' \
+                   && broken.documentElement.namespaceURI === 'http://www.mozilla.org/newlayout/xml/parsererror.xml' \
+                   && broken.documentElement.textContent.length > 0"
+            )?
+            .value,
+        "true"
+    );
+
+    // A node cannot move between two documents: adoption is not modeled, and the
+    // host reports it instead of silently corrupting either tree.
+    assert_eq!(
+        window
+            .eval(
+                "var html = new DOMParser().parseFromString('<html></html>', 'text/html');
+                 errorName(function () {
+                   html.documentElement.appendChild(xml.documentElement);
+                 })"
+            )?
+            .value,
+        "NotSupportedError"
+    );
     Ok(())
 }

@@ -102,6 +102,10 @@ pub struct Realm {
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
     web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder sink for `console` records. `None` drops them: the
+    /// namespace object exists in every realm, but nothing captures output
+    /// until [`Realm::install_console`] attaches a host.
+    console_host: Option<Box<dyn ConsoleHost>>,
     /// The embedder document behind the `document` platform object. `None`
     /// means no DOM globals are exposed in this realm.
     dom_host: Option<Box<dyn DomHost>>,
@@ -113,6 +117,10 @@ pub struct Realm {
     /// Path `import()` resolves against when the running code is a script.
     script_referrer: String,
     instruction_fuel: u64,
+    /// Host clock behind `performance.now()`/`performance.timeOrigin`
+    /// (WHATWG HTML §8.6). It never enters the heap, so a snapshot carries no
+    /// timing state.
+    performance: perf_api::PerformanceClock,
 }
 
 impl fmt::Debug for Realm {
@@ -185,11 +193,13 @@ impl Realm {
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
             web_storage_host: None,
+            console_host: None,
             dom_host: None,
             module_loader: None,
             module_byte_loader: None,
             script_referrer: String::new(),
             instruction_fuel: u64::MAX,
+            performance: perf_api::PerformanceClock::process(),
         })
     }
 
@@ -214,6 +224,46 @@ impl Realm {
     /// Sets the script path `import()` resolves relative specifiers against.
     pub fn set_script_referrer(&mut self, referrer: impl Into<String>) {
         self.script_referrer = referrer.into();
+    }
+
+    /// Sets the embedder base URL that relative `new URL(input)` resolves
+    /// against (WHATWG URL §6.1.1, "base URL"). An empty string clears it, and
+    /// every `URL` and `URLSearchParams` object later created observes it.
+    ///
+    /// # Errors
+    /// Returns [`VmError::Host`] when `base` does not parse as an absolute URL
+    /// or the hidden base slot cannot be written.
+    pub fn set_url_base(&mut self, base: &str) -> Result<(), VmError> {
+        let href = if base.is_empty() {
+            String::new()
+        } else {
+            ae_url::Url::parse(base)
+                .map_err(|error| VmError::Host(format!("invalid base URL: {error}")))?
+                .href()
+        };
+        self.heap
+            .mutate(|mut scope| {
+                let cell = scope.handle_from_named_root::<JsCell>(native::URL_BASE_ROOT)?;
+                scope.mutate_cell(cell, |cell, _| href.clone_into(&mut cell.text))
+            })
+            .map_err(host_gc)
+    }
+
+    /// Replaces the clock behind `performance.now()` and
+    /// `performance.timeOrigin`.
+    ///
+    /// Spec: WHATWG HTML §8.6. `time_origin_ms` is the wall-clock Unix epoch
+    /// millisecond instant the browsing context started; `now_ms` must return
+    /// monotonic milliseconds elapsed since that instant. The default reads the
+    /// host process clock (see [`Realm::new`]); a conformance harness installs a
+    /// virtual source here so `DOMHighResTimeStamp` readings are reproducible.
+    pub fn set_performance_clock(
+        &mut self,
+        time_origin_ms: f64,
+        now_ms: impl Fn() -> f64 + Send + Sync + 'static,
+    ) {
+        self.performance =
+            perf_api::PerformanceClock::host(time_origin_ms, std::sync::Arc::new(now_ms));
     }
 
     /// Installs `localStorage`, `sessionStorage`, and `Storage` in this realm.
@@ -342,6 +392,12 @@ impl Realm {
             .register_named_root(native::DOM_FRAGMENT_PROTO_ROOT, &installed.fragment_proto)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_SHADOW_ROOT_PROTO_ROOT,
+                &installed.shadow_root_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_COMMENT_PROTO_ROOT, &installed.comment_proto)
             .map_err(host_gc)?;
         self.heap
@@ -369,10 +425,19 @@ impl Realm {
             .register_named_root(native::DOM_IMPLEMENTATION_ROOT, &installed.implementation)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(native::DOM_PARSER_PROTO_ROOT, &installed.parser_proto)
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_RANGE_PROTO_ROOT, &installed.range_proto)
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_RANGE_CACHE_ROOT, &installed.range_cache)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_NODE_ITERATOR_PROTO_ROOT,
+                &installed.node_iterator_proto,
+            )
             .map_err(host_gc)?;
         self.heap
             .register_named_root(
@@ -389,10 +454,55 @@ impl Realm {
                 &installed.html_collection_proto,
             )
             .map_err(host_gc)?;
+        for (root, proto) in [
+            (native::DOM_HTML_FORM_PROTO_ROOT, &installed.html_form_proto),
+            (
+                native::DOM_HTML_FORM_CONTROLS_PROTO_ROOT,
+                &installed.html_form_controls_proto,
+            ),
+            (
+                native::DOM_HTML_INPUT_PROTO_ROOT,
+                &installed.html_input_proto,
+            ),
+            (
+                native::DOM_HTML_TEXTAREA_PROTO_ROOT,
+                &installed.html_textarea_proto,
+            ),
+            (
+                native::DOM_HTML_SELECT_PROTO_ROOT,
+                &installed.html_select_proto,
+            ),
+            (
+                native::DOM_HTML_OPTION_PROTO_ROOT,
+                &installed.html_option_proto,
+            ),
+            (
+                native::DOM_HTML_BUTTON_PROTO_ROOT,
+                &installed.html_button_proto,
+            ),
+            (
+                native::DOM_HTML_FIELDSET_PROTO_ROOT,
+                &installed.html_fieldset_proto,
+            ),
+            (native::DOM_FORM_DATA_PROTO_ROOT, &installed.form_data_proto),
+        ] {
+            self.heap
+                .register_named_root(root, proto)
+                .map_err(host_gc)?;
+        }
         self.heap
             .register_named_root(
                 native::DOM_TREE_WALKER_PROTO_ROOT,
                 &installed.tree_walker_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_ATTR_PROTO_ROOT, &installed.attr_proto)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_NAMED_NODE_MAP_PROTO_ROOT,
+                &installed.named_node_map_proto,
             )
             .map_err(host_gc)?;
         self.heap
@@ -409,6 +519,12 @@ impl Realm {
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_LAST_ERROR_ROOT, &installed.last_error)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_CLICK_IN_PROGRESS_ROOT,
+                &installed.click_in_progress,
+            )
             .map_err(host_gc)?;
         self.dom_host = Some(host);
         Ok(())
@@ -455,9 +571,9 @@ impl Realm {
                 parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
             compile_module(&entry_script).map_err(|err| VmError::Compile(err.to_string()))?;
         }
+        // The byte loader is borrowed only for graph construction; dynamic
+        // `import()` needs it again from inside the interpreter.
         let prepared = {
-            // The byte loader is borrowed only for graph construction; dynamic
-            // `import()` needs it again from inside the interpreter.
             let byte_loader = self.module_byte_loader.take();
             let graph = crate::module_rec::prepare_graph(modules, entry, byte_loader.as_ref());
             self.module_byte_loader = byte_loader;
@@ -491,19 +607,92 @@ impl Realm {
             mains.push(main);
             eval_pcs.push(compiled.eval_pc);
         }
+        self.with_interp(move |vm| {
+            vm.module_graph = prepared;
+            vm.module_mains = mains;
+            vm.module_eval_pcs = eval_pcs;
+            let ran = (|| {
+                vm.install_module_envs()?;
+                vm.instantiate_modules()?;
+                vm.evaluate_module(entry_index)?;
+                vm.drain_microtasks()?;
+                Ok(())
+            })();
+            match ran {
+                Ok(()) => vm.module_outcome(),
+                Err(fail) => Err(vm.fail_to_vm(fail)),
+            }
+        })
+    }
+
+    fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
+        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
+        let main = link(&mut self.program, compiled)?;
+        self.with_interp(move |vm| vm.run(main))
+    }
+
+    /// Runs every timer due at or before `now_ms`.
+    ///
+    /// Spec: WHATWG HTML §8.6.1 and §8.4. The embedder owns the clock: this is
+    /// the only way a `setTimeout`/`setInterval` callback runs, so a harness
+    /// that pumps fixed instants is reproducible. `now_ms` is monotonic for
+    /// timer purposes; a value behind the last pump is clamped forward.
+    ///
+    /// Callbacks run with the realm's global object as `this`, in
+    /// `(deadline, id)` order, and each one is followed by a microtask
+    /// checkpoint. An uncaught callback exception is reported in
+    /// [`TimerOutcome::errors`] and does not stop the pump; a host failure
+    /// aborts it.
+    ///
+    /// # Errors
+    /// The interpreter could not be set up or the heap failed.
+    pub fn run_due_timers(&mut self, now_ms: i64) -> Result<TimerOutcome, VmError> {
+        self.with_interp(|vm| match vm.timer_pump(now_ms) {
+            Ok(outcome) => Ok(outcome),
+            Err(fail) => Err(vm.fail_to_vm(fail)),
+        })
+    }
+
+    /// The earliest pending timer deadline, or `None` when the queue is empty.
+    ///
+    /// A deterministic event-loop pump advances its clock to this instant and
+    /// calls [`Realm::run_due_timers`], so no wall-clock sleeping is needed.
+    ///
+    /// # Errors
+    /// The interpreter could not be set up or the heap failed.
+    pub fn next_timer_deadline(&mut self) -> Result<Option<i64>, VmError> {
+        self.with_interp(|vm| match vm.timers_next_deadline() {
+            Ok(deadline) => Ok(deadline),
+            Err(fail) => Err(vm.fail_to_vm(fail)),
+        })
+    }
+
+    /// Runs `run` with one live interpreter over this realm's heap.
+    ///
+    /// The realm's side state moves into the interpreter and every host object
+    /// moves back out, so a nested host call during the epoch (a timer, a DOM
+    /// listener, `import()`) sees the same realm. Script, module, and timer
+    /// evaluation differ only in the closure; a setup failure restores the
+    /// host objects exactly as a successful epoch would.
+    fn with_interp<T>(
+        &mut self,
+        run: impl for<'gc> FnOnce(&mut Interp<'gc>) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        let program = self.program.clone();
         let symbols = std::mem::take(&mut self.symbols);
         let symbol_registry = std::mem::take(&mut self.symbol_registry);
         let bigints = std::mem::take(&mut self.bigints);
         let regexp_statics = std::mem::take(&mut self.regexp_statics);
         let prng = self.prng;
         let buffer_registry = self.buffer_registry;
-        let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let mut console_host = self.console_host.take();
         let mut dom_host = self.dom_host.take();
         let mut module_loader = self.module_loader.take();
         let mut module_byte_loader = self.module_byte_loader.take();
         let script_referrer = self.script_referrer.clone();
         let instruction_fuel = self.instruction_fuel;
+        let performance = self.performance.clone();
         let packed = self.heap.mutate(|scope| {
             let mut vm = Interp::boot(
                 scope,
@@ -516,26 +705,15 @@ impl Realm {
                 buffer_registry,
             )?;
             vm.web_storage_host = web_storage_host.take();
+            vm.console_host = console_host.take();
             vm.dom_host = dom_host.take();
             vm.module_loader = module_loader.take();
             vm.module_byte_loader = module_byte_loader.take();
             vm.script_referrer = script_referrer;
             vm.module_parent = Some(vm.lexical);
             vm.fuel = instruction_fuel;
-            vm.module_graph = prepared;
-            vm.module_mains = mains;
-            vm.module_eval_pcs = eval_pcs;
-            let ran = (|| {
-                vm.install_module_envs()?;
-                vm.instantiate_modules()?;
-                vm.evaluate_module(entry_index)?;
-                vm.drain_microtasks()?;
-                Ok(())
-            })();
-            let result = match ran {
-                Ok(()) => vm.module_outcome(),
-                Err(fail) => Err(vm.fail_to_vm(fail)),
-            };
+            vm.performance = performance;
+            let result = run(&mut vm);
             let program = std::mem::replace(
                 &mut vm.program,
                 Program {
@@ -553,6 +731,7 @@ impl Realm {
                 vm.regexp_statics,
                 vm.prng,
                 vm.web_storage_host.take(),
+                vm.console_host.take(),
                 vm.dom_host.take(),
                 vm.module_loader.take(),
                 vm.module_byte_loader.take(),
@@ -568,6 +747,7 @@ impl Realm {
                 regexp_statics,
                 prng,
                 host,
+                console,
                 dom,
                 loader,
                 byte_loader,
@@ -579,6 +759,7 @@ impl Realm {
                 self.regexp_statics = regexp_statics;
                 self.prng = prng;
                 self.web_storage_host = host.or(web_storage_host);
+                self.console_host = console.or(console_host);
                 self.dom_host = dom.or(dom_host);
                 self.module_loader = loader.or(module_loader);
                 self.module_byte_loader = byte_loader.or(module_byte_loader);
@@ -586,102 +767,7 @@ impl Realm {
             }
             Err(error) => {
                 self.web_storage_host = web_storage_host;
-                self.dom_host = dom_host;
-                self.module_loader = module_loader;
-                self.module_byte_loader = module_byte_loader;
-                Err(error)
-            }
-        }
-    }
-
-    fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
-        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
-        let main = link(&mut self.program, compiled)?;
-        let symbols = std::mem::take(&mut self.symbols);
-        let symbol_registry = std::mem::take(&mut self.symbol_registry);
-        let bigints = std::mem::take(&mut self.bigints);
-        let regexp_statics = std::mem::take(&mut self.regexp_statics);
-        let prng = self.prng;
-        let buffer_registry = self.buffer_registry;
-        let program = self.program.clone();
-        let mut web_storage_host = self.web_storage_host.take();
-        let mut dom_host = self.dom_host.take();
-        let mut module_loader = self.module_loader.take();
-        let mut module_byte_loader = self.module_byte_loader.take();
-        let script_referrer = self.script_referrer.clone();
-        let instruction_fuel = self.instruction_fuel;
-        let packed = self.heap.mutate(|scope| {
-            let mut vm = match Interp::boot(
-                scope,
-                program,
-                symbols,
-                symbol_registry,
-                bigints,
-                regexp_statics,
-                prng,
-                buffer_registry,
-            ) {
-                Ok(vm) => vm,
-                Err(err) => return Err(err),
-            };
-            vm.web_storage_host = web_storage_host.take();
-            vm.dom_host = dom_host.take();
-            vm.module_loader = module_loader.take();
-            vm.module_byte_loader = module_byte_loader.take();
-            vm.script_referrer = script_referrer;
-            vm.module_parent = Some(vm.lexical);
-            vm.fuel = instruction_fuel;
-            let result = vm.run(main);
-            let program = std::mem::replace(
-                &mut vm.program,
-                Program {
-                    constants: Vec::new(),
-                    functions: Vec::new(),
-                    main: 0,
-                },
-            );
-            Ok((
-                result,
-                program,
-                vm.symbols,
-                vm.symbol_registry,
-                vm.bigints,
-                vm.regexp_statics,
-                vm.prng,
-                vm.web_storage_host.take(),
-                vm.dom_host.take(),
-                vm.module_loader.take(),
-                vm.module_byte_loader.take(),
-            ))
-        });
-        match packed {
-            Ok((
-                result,
-                program,
-                symbols,
-                symbol_registry,
-                bigints,
-                regexp_statics,
-                prng,
-                host,
-                dom,
-                loader,
-                byte_loader,
-            )) => {
-                self.program = program;
-                self.symbols = symbols;
-                self.symbol_registry = symbol_registry;
-                self.bigints = bigints;
-                self.regexp_statics = regexp_statics;
-                self.prng = prng;
-                self.web_storage_host = host.or(web_storage_host);
-                self.dom_host = dom.or(dom_host);
-                self.module_loader = loader.or(module_loader);
-                self.module_byte_loader = byte_loader.or(module_byte_loader);
-                result
-            }
-            Err(error) => {
-                self.web_storage_host = web_storage_host;
+                self.console_host = console_host;
                 self.dom_host = dom_host;
                 self.module_loader = module_loader;
                 self.module_byte_loader = module_byte_loader;
@@ -981,6 +1067,18 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
+        (native::URL_PROTO_ROOT, &boot.url_proto),
+        (
+            native::URL_SEARCH_PARAMS_PROTO_ROOT,
+            &boot.url_search_params_proto,
+        ),
+        (native::URL_BASE_ROOT, &boot.url_base),
+        (native::PERF_OBJECT_ROOT, &boot.performance),
+        (native::PERF_LAST_ERROR_ROOT, &boot.performance_last_error),
+        (native::CONSOLE_COUNTERS_ROOT, &boot.console_counters),
+        (native::CONSOLE_TIMERS_ROOT, &boot.console_timers),
+        (native::TIMER_REGISTRY_ROOT, &boot.timers),
+        (native::ANIMATION_FRAME_ROOT, &boot.animation_frames),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -1552,6 +1650,12 @@ pub(crate) enum Microtask<'gc> {
         /// Module type selected by the request's `type` attribute.
         kind: crate::module_rec::ModuleType,
     },
+    /// A `queueMicrotask` callback awaiting the next checkpoint (WHATWG HTML
+    /// §8.1.5.3). It joins the same FIFO as the ECMA-262 §27.2 promise jobs.
+    Callback {
+        /// The callback to invoke with no arguments.
+        callback: Val<'gc>,
+    },
 }
 
 /// Mutable interpreter state for one mutation epoch.
@@ -1636,7 +1740,12 @@ pub(crate) struct Interp<'gc> {
     closed_iters: Vec<u32>,
     debugger_hits: u32,
     microtasks: VecDeque<Microtask<'gc>>,
+    /// The realm's clock for `performance.now()`/`timeOrigin`. Rebuilt from
+    /// the owning [`Realm`] on every eval; the source is shared, not restarted.
+    pub(crate) performance: perf_api::PerformanceClock,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// The embedder console sink for the active evaluation.
+    pub(crate) console_host: Option<Box<dyn ConsoleHost>>,
     /// The embedder document for `document` and DOM wrappers. `None` means the
     /// globals are not installed.
     pub(crate) dom_host: Option<Box<dyn DomHost>>,
@@ -1678,16 +1787,35 @@ pub(crate) struct Interp<'gc> {
     pub(crate) fuel: u64,
 }
 
+mod abort;
+mod animation_frame;
+mod console;
+mod custom_elements;
 mod dom;
+mod dom_attr;
 mod dom_event;
+mod dom_parser;
 mod dom_range;
 mod exec_eval;
 mod exec_run;
+mod forms_api;
+mod node_iterator;
+pub(crate) mod perf_api;
 mod promise;
+mod selection;
+mod shadow;
+mod structured_clone;
+pub(crate) mod text_codec;
+mod timers;
 mod tree_walker;
+pub(crate) mod wasm_api;
 mod web_storage;
+pub(crate) mod web_url;
 mod window_event;
 
+pub(crate) use animation_frame::install as install_animation_frames;
+pub use console::{ConsoleHost, ConsoleLevel, ConsoleRecord};
 pub(crate) use dom::DomConstructor;
 pub(crate) use exec_run::fail_gc;
 pub(crate) use promise::CombinatorKind;
+pub use timers::TimerOutcome;

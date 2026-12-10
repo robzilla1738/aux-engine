@@ -53,7 +53,7 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG DOM §5.6: `Range` is an interface platform object. Identity
     /// is per live range, so two `createRange()` calls stay distinct while the
     /// same handle always answers the same object.
-    fn dom_wrap_range(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn dom_wrap_range(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
         let cache = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_RANGE_CACHE_ROOT)
@@ -79,7 +79,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// The live-range handle of a `Range` receiver, with the Web IDL brand check.
-    fn dom_range_id(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_range_id(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };

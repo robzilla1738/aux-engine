@@ -45,7 +45,7 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
     assert_eq!(totals.files_executed, 9, "files with evaluated scripts");
     assert_eq!(totals.skipped_by_extension, 0);
     assert!(totals.subtests > 0, "the run must execute subtests");
-    assert_eq!(totals.subtests, 21, "curated subtest rows");
+    assert_eq!(totals.subtests, 22, "curated subtest rows");
     assert!(totals.pass > 0, "the harness must be able to record passes");
     assert!(totals.fail > 0, "assertion failures must be recorded");
     assert!(
@@ -70,11 +70,14 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
     // Failures are real failures, not silently missing rows.
     let failures = file(&report, "reported-failures.html")?;
     assert_eq!(failures.count(SubtestStatus::Fail), 3);
-    assert_eq!(failures.count(SubtestStatus::Unsupported), 1);
+    assert_eq!(failures.count(SubtestStatus::Unsupported), 0);
 
     // Unsupported rows name the globals the bridge does not expose.
     let unsupported = file(&report, "unsupported-globals.html")?;
+    // `DOMParser` is a real interface (it creates a second document), so only
+    // the still-absent surfaces report as unsupported.
     assert_eq!(unsupported.count(SubtestStatus::Unsupported), 3);
+    assert_eq!(unsupported.count(SubtestStatus::Pass), 1);
     let names: Vec<&str> = report
         .missing_apis
         .iter()
@@ -83,6 +86,10 @@ fn executes_the_curated_subset_deterministically() -> TestResult {
     for expected in ["FileReader", "Worker", "WebSocket"] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
+    assert!(
+        !names.contains(&"DOMParser"),
+        "DOMParser is installed: {names:?}"
+    );
 
     // Single-test files and any.js files are executed, not skipped.
     assert_eq!(

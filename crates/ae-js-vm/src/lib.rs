@@ -89,7 +89,10 @@ mod regex_cache;
 mod temporal;
 mod value;
 
-pub use exec::{EvalOutcome, Realm, RealmSnapshot, VmError};
+pub use exec::{
+    ConsoleHost, ConsoleLevel, ConsoleRecord, EvalOutcome, Realm, RealmSnapshot, TimerOutcome,
+    VmError,
+};
 
 /// Resolves `spec` against the directory of `base` the same way module evaluation does.
 ///
@@ -190,15 +193,16 @@ pub enum DomHostError {
     /// The operation is not supported for this node
     /// (`NotSupportedError`, WHATWG DOM §4.2.2 and §4.4).
     NotSupported(String),
+    /// An offset is past the node's length or splits a Unicode scalar
+    /// (`IndexSizeError`, WHATWG DOM §5.2, §5.6, §4.10, and Selection API
+    /// §Selection interface).
+    IndexSize(String),
     /// A selector argument failed to parse
     /// (`SyntaxError`, WHATWG DOM §4.2.6 and §4.6).
     Syntax(String),
     /// A boundary-point container is a node kind the operation forbids
     /// (`InvalidNodeTypeError`, WHATWG DOM §5.6).
     InvalidNodeType(String),
-    /// An offset is past the node or splits a Unicode scalar
-    /// (`IndexSizeError`, WHATWG DOM §5.6 and §4.10).
-    IndexSize(String),
     /// The operation needs both boundary points in one tree
     /// (`WrongDocumentError`, WHATWG DOM §5.6).
     WrongDocument(String),
@@ -218,9 +222,9 @@ impl std::fmt::Display for DomHostError {
             | Self::InvalidCharacter(message)
             | Self::Namespace(message)
             | Self::NotSupported(message)
+            | Self::IndexSize(message)
             | Self::Syntax(message)
             | Self::InvalidNodeType(message)
-            | Self::IndexSize(message)
             | Self::WrongDocument(message)
             | Self::InvalidState(message)
             | Self::Host(message) => formatter.write_str(message),
@@ -234,8 +238,7 @@ impl std::error::Error for DomHostError {}
 ///
 /// Spec: WHATWG DOM §4.9 (`Attr.name`, `Attr.localName`, `Attr.prefix`,
 /// `Attr.namespaceURI`). [`DomHost::attribute_names_ns`] returns these so the VM
-/// can expose qualified names and `Attr`-shaped snapshots without an `Attr`
-/// wrapper.
+/// can expose qualified names and the `Attr` wrapper's identity parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributeName {
     /// Qualified name: `prefix:local` when the attribute has a prefix.
@@ -251,9 +254,9 @@ pub struct AttributeName {
 /// A validated namespaced attribute value that is not attached to an element.
 ///
 /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract. The
-/// VM does not install `createAttributeNS` (an `Attr` is not a node in this
-/// host), so [`DomHost::create_attribute_ns`] exposes the validated data to
-/// embedders instead.
+/// host has no attribute nodes, so [`DomHost::create_attribute_ns`] returns the
+/// validated name parts; the VM keeps them in a detached `Attr` wrapper until
+/// `setAttributeNode` attaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributeValue {
     /// Qualified name: `prefix:local` when the attribute has a prefix.
@@ -266,6 +269,34 @@ pub struct AttributeValue {
     pub namespace: Option<String>,
     /// Attribute value.
     pub value: String,
+}
+
+/// One shadow root's identity as the VM exposes it.
+///
+/// Spec: WHATWG DOM §4.8 (`ShadowRoot.host`, `ShadowRoot.mode`,
+/// `ShadowRoot.slotAssignment`). A host that has no shadow trees reports
+/// `None` from [`DomHost::shadow_root_info`], so the VM never invents a root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowRootInfo {
+    /// The host element the root is attached to.
+    pub host: u64,
+    /// `"open"` or `"closed"`.
+    pub mode: String,
+    /// `"named"` or `"manual"`.
+    pub slot_assignment: String,
+}
+
+/// One selection boundary point: a node handle and a UTF-16 code-unit offset.
+///
+/// Spec: Selection API §Definition ("anchor", "focus", and boundary points).
+/// For a `Text` or `Comment` node the offset counts UTF-16 code units; for any
+/// other node it is a child index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionPoint {
+    /// Node handle from this host.
+    pub node: u64,
+    /// UTF-16 offset in character data, or a child index for other nodes.
+    pub offset: u32,
 }
 
 /// Host owning the document behind the JavaScript `document` platform object.
@@ -314,6 +345,98 @@ pub trait DomHost {
         public_id: &str,
         system_id: &str,
     ) -> Result<u64, DomHostError>;
+
+    /// `Document.createElement(name)` on `document`, a document node handle.
+    ///
+    /// Spec: WHATWG DOM §4.5. A realm's platform script can hold more than one
+    /// `Document` (`DOMParser`, `createHTMLDocument`), and a creation member runs
+    /// against its receiver's document, not an implicit primary one. The default
+    /// ignores the routing handle and calls [`DomHost::create_element`], which is
+    /// exact for a host that owns a single document.
+    fn create_element_in(&mut self, _document: u64, name: &str) -> Result<u64, DomHostError> {
+        self.create_element(name)
+    }
+
+    /// `Document.createElementNS(namespace, qualifiedName)` on `document`.
+    ///
+    /// Spec: WHATWG DOM §4.5 and §1.4. Routed like
+    /// [`DomHost::create_element_in`].
+    fn create_element_ns_in(
+        &mut self,
+        _document: u64,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<u64, DomHostError> {
+        self.create_element_ns(namespace, qualified_name)
+    }
+
+    /// `Document.createTextNode(data)` on `document`, WHATWG DOM §4.5.
+    fn create_text_in(&mut self, _document: u64, data: &str) -> Result<u64, DomHostError> {
+        self.create_text(data)
+    }
+
+    /// `Document.createDocumentFragment()` on `document`, WHATWG DOM §4.12.
+    fn create_document_fragment_in(&mut self, _document: u64) -> Result<u64, DomHostError> {
+        self.create_document_fragment()
+    }
+
+    /// `Document.createComment(data)` on `document`, WHATWG DOM §4.14.
+    fn create_comment_in(&mut self, _document: u64, data: &str) -> Result<u64, DomHostError> {
+        self.create_comment(data)
+    }
+
+    /// `Document.createDocumentType(name, publicId, systemId)` on `document`,
+    /// WHATWG DOM §4.13.
+    fn create_document_type_in(
+        &mut self,
+        _document: u64,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> Result<u64, DomHostError> {
+        self.create_document_type(name, public_id, system_id)
+    }
+
+    /// Parses `text` as a complete `text/html` document and returns the new
+    /// document node's handle.
+    ///
+    /// Spec: WHATWG DOM Parsing and Serialization §3, `DOMParser.parseFromString`.
+    /// The result is a fresh document with its own tree, not the primary one. The
+    /// default reports `NotSupportedError` because a single-document host has no
+    /// second tree to own.
+    fn parse_html_document(&mut self, _text: &str) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create a second document".to_owned(),
+        ))
+    }
+
+    /// Parses `text` as an XML document and returns the new document node's
+    /// handle.
+    ///
+    /// Spec: WHATWG DOM Parsing and Serialization §3, `DOMParser.parseFromString`
+    /// for `text/xml`, `application/xml`, `application/xhtml+xml`, and
+    /// `image/svg+xml`. XML well-formedness failures produce a document whose
+    /// root is a `parsererror` element rather than an exception. The default
+    /// reports `NotSupportedError` for the same reason as
+    /// [`DomHost::parse_html_document`].
+    fn parse_xml_document(&mut self, _text: &str) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create a second document".to_owned(),
+        ))
+    }
+
+    /// `document.implementation.createHTMLDocument(title)`; returns the new
+    /// document node's handle.
+    ///
+    /// Spec: WHATWG DOM §4.7. `title` is `None` when the argument was omitted, so
+    /// the new document's `head` holds no `title` element. A host that owns only
+    /// its primary document reports `NotSupportedError`.
+    fn create_html_document(&mut self, _title: Option<&str>) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create a second document".to_owned(),
+        ))
+    }
+
     /// `Node.appendChild(child)`, WHATWG DOM §4.2.3 pre-insert.
     fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
     /// `Node.insertBefore(node, child)`, WHATWG DOM §4.2.3 pre-insert with a
@@ -402,10 +525,10 @@ pub trait DomHost {
     ) -> Result<(), DomHostError>;
     /// Validates a namespaced attribute without attaching it.
     ///
-    /// Spec: WHATWG DOM §4.9 `createAttributeNS` and §1.4 validate and extract.
-    /// The VM does not install `createAttributeNS` because an `Attr` is not a
-    /// node in this host; this method gives embedders the same validation and
-    /// the reflected name parts.
+    /// Spec: WHATWG DOM §4.9 `createAttribute`/`createAttributeNS` and §1.4
+    /// validate and extract. The host has no attribute nodes, so the VM builds a
+    /// detached `Attr` wrapper from these validated name parts and only writes
+    /// the value when the wrapper is attached.
     fn create_attribute_ns(
         &mut self,
         namespace: Option<&str>,
@@ -496,11 +619,111 @@ pub trait DomHost {
         Ok(None)
     }
 
-    /// `Node.ownerDocument`, WHATWG DOM §4.4: the node's document. Every node
-    /// this host creates belongs to its single document, so the default is that
-    /// handle. The VM answers `null` for a document receiver before calling.
+    /// `Node.ownerDocument`, WHATWG DOM §4.4: the node's document. The default
+    /// is the primary document, which is exact for a host that owns only one;
+    /// a multi-document host overrides it to answer from the node's own tree.
+    /// The VM answers `null` for a document receiver before calling.
     fn owner_document(&mut self, _handle: u64) -> Result<u64, DomHostError> {
         Ok(self.handle_of_document())
+    }
+
+    /// `Document.forms`, WHATWG HTML §4.10.4: every `form` element in tree order.
+    ///
+    /// The default answers no forms, which is right for a host without an HTML
+    /// form model.
+    fn forms(&mut self) -> Result<Vec<u64>, DomHostError> {
+        Ok(Vec::new())
+    }
+
+    /// The listed elements whose form owner is `form`, in tree order.
+    ///
+    /// Spec: WHATWG HTML §4.10.18.3 (`form.elements` and form ownership). The
+    /// default answers none.
+    fn form_controls(&mut self, _form: u64) -> Result<Vec<u64>, DomHostError> {
+        Ok(Vec::new())
+    }
+
+    /// The element's form owner, WHATWG HTML §4.10.18.3; `None` is no owner.
+    fn form_owner(&mut self, _handle: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// A form control's IDL `value`, WHATWG HTML §4.10.18.5.
+    ///
+    /// The default reflects the `value` content attribute, which is the state a
+    /// host without a form model can represent.
+    fn control_value(&mut self, handle: u64) -> Result<String, DomHostError> {
+        Ok(self.get_attribute(handle, "value")?.unwrap_or_default())
+    }
+
+    /// Sets a form control's IDL `value`. See [`DomHost::control_value`].
+    fn set_control_value(&mut self, handle: u64, value: &str) -> Result<(), DomHostError> {
+        self.set_attribute(handle, "value", value)
+    }
+
+    /// A checkbox or radio's checkedness, WHATWG HTML §4.10.18.5.
+    fn control_checked(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        Ok(self.get_attribute(handle, "checked")?.is_some())
+    }
+
+    /// Sets checkedness without touching the `checked` content attribute.
+    /// See [`DomHost::control_checked`].
+    fn set_control_checked(&mut self, handle: u64, checked: bool) -> Result<(), DomHostError> {
+        if checked {
+            self.set_attribute(handle, "checked", "")
+        } else {
+            self.remove_attribute(handle, "checked")
+        }
+    }
+
+    /// Whether a form control's own `disabled` attribute is set, WHATWG HTML
+    /// §4.10.18.5. Fieldset inheritance stays with the host entry list.
+    fn control_disabled(&mut self, handle: u64) -> Result<bool, DomHostError> {
+        Ok(self.get_attribute(handle, "disabled")?.is_some())
+    }
+
+    /// Sets a control's own disabled state. The default reflects the attribute.
+    fn set_control_disabled(&mut self, handle: u64, disabled: bool) -> Result<(), DomHostError> {
+        if disabled {
+            self.set_attribute(handle, "disabled", "")
+        } else {
+            self.remove_attribute(handle, "disabled")
+        }
+    }
+
+    /// Builds a form's entry list for submission or `FormData`.
+    ///
+    /// Spec: WHATWG HTML §4.10.22, "constructing the entry list"; `submitter` is
+    /// the button whose name/value pair is added, or `None`.
+    fn submit_form(
+        &mut self,
+        _form: u64,
+        _submitter: Option<u64>,
+    ) -> Result<Vec<(String, String)>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no form submission model".to_owned(),
+        ))
+    }
+
+    /// Runs HTML's reset algorithm on `form`, WHATWG HTML §4.10.23.
+    fn reset_form(&mut self, _form: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no form reset model".to_owned(),
+        ))
+    }
+
+    /// `form.checkValidity()` / `control.checkValidity()`, WHATWG HTML §4.10.21.3.
+    fn check_validity(&mut self, _node: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no constraint validation".to_owned(),
+        ))
+    }
+
+    /// `form.reportValidity()` / `control.reportValidity()`, WHATWG HTML §4.10.21.3.
+    fn report_validity(&mut self, _node: u64) -> Result<bool, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no constraint validation".to_owned(),
+        ))
     }
 
     /// `Element.innerHTML` getter, WHATWG DOM §4.6, as serialized by WHATWG HTML
@@ -569,6 +792,56 @@ pub trait DomHost {
         Ok(None)
     }
 
+    /// The element that currently holds focus; `None` while focus rests on the
+    /// viewport.
+    ///
+    /// Spec: WHATWG HTML §6.6.2, "focused area of the document". The VM reads it
+    /// to build the `blur`, `focusout`, `focus`, `focusin` sequence of
+    /// `HTMLElement.focus()` and `HTMLElement.blur()` and to answer
+    /// `Document.activeElement`.
+    ///
+    /// [`DomHost::set_focused_element`] only runs after
+    /// [`DomHost::is_focusable`] accepts the target, so an implementation must
+    /// treat a slot whose node was removed as cleared focus rather than report a
+    /// stale handle.
+    fn focused_element(&mut self) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Whether `handle` is a focusable area, WHATWG HTML §6.6.2.
+    ///
+    /// `focus()` is a no-op for a non-focusable element: no event fires and the
+    /// focused element does not change.
+    fn is_focusable(&mut self, _handle: u64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
+    /// Designates `handle` as the document's focused element, or clears focus
+    /// (back to the viewport) when it is `None`.
+    ///
+    /// The VM runs the focusability check ([`DomHost::is_focusable`]) and fires
+    /// the `blur`/`focusout` events before this method, then `focus`/`focusin`
+    /// after it, so a host stores the destination and drops the previous one.
+    /// Spec: WHATWG HTML §6.6.4, focus update steps.
+    fn set_focused_element(&mut self, _handle: Option<u64>) -> Result<(), DomHostError> {
+        Ok(())
+    }
+
+    /// `document.documentElement` for the `document` node handle.
+    ///
+    /// Spec: WHATWG DOM §4.5. The default ignores the routing handle and calls
+    /// [`DomHost::document_element`], which is exact for a single-document host.
+    fn document_element_of(&mut self, _document: u64) -> Result<Option<u64>, DomHostError> {
+        self.document_element()
+    }
+
+    /// `document.body` for the `document` node handle, WHATWG HTML `Document.body`.
+    ///
+    /// Routed like [`DomHost::document_element_of`].
+    fn body_of(&mut self, _document: u64) -> Result<Option<u64>, DomHostError> {
+        self.body()
+    }
+
     /// `Node.parentNode`; `None` is the legitimately disconnected root.
     fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
     /// `Node.childNodes` in tree order. The VM snapshots this per access; the
@@ -583,6 +856,13 @@ pub trait DomHost {
     /// one document-type child.
     fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
         Ok(None)
+    }
+
+    /// `document.doctype` for the `document` node handle, WHATWG DOM §4.5.
+    ///
+    /// Routed like [`DomHost::document_element_of`].
+    fn doctype_of(&mut self, _document: u64) -> Result<Option<u64>, DomHostError> {
+        self.doctype()
     }
 
     /// `Node.contains(other)`, WHATWG DOM §4.4: `other` is `ancestor`, or a
@@ -805,6 +1085,172 @@ pub trait DomHost {
 
     /// `Range.detach()`, §5.6: a compatibility no-op that keeps the handle live.
     fn range_detach(&mut self, range: u64) -> Result<(), DomHostError>;
+    /// `Element.attachShadow(init)`: attach a shadow root to `host` and return
+    /// its handle.
+    ///
+    /// Spec: WHATWG DOM §4.8, attach a shadow root. `mode` is already converted
+    /// to `"open"`/`"closed"` and `slot_assignment` to `"named"`/`"manual"`. The
+    /// host reports [`DomHostError::NotSupported`] for an element that cannot
+    /// host a root or already has one. The default reports every host as
+    /// unsupported, and the VM then throws `NotSupportedError`.
+    fn attach_shadow(
+        &mut self,
+        _host: u64,
+        _mode: &str,
+        _delegates_focus: bool,
+        _slot_assignment: &str,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "the element does not support shadow trees".to_owned(),
+        ))
+    }
+
+    /// `Element.shadowRoot`: the host's open shadow root, or `None`.
+    ///
+    /// Spec: WHATWG DOM §4.8. A closed root stays hidden, so the default is the
+    /// whole getter for a host without shadow trees.
+    fn shadow_root(&mut self, _host: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// A shadow root's host, mode, and slot assignment; `None` when `root` is
+    /// not a shadow root.
+    ///
+    /// Spec: WHATWG DOM §4.8. [`DomHost::parent`] reports `None` for a shadow
+    /// root, so this is how the VM crosses from a shadow tree to its host for
+    /// `Node.getRootNode({composed: true})` and `ShadowRoot.host`.
+    fn shadow_root_info(&mut self, _root: u64) -> Result<Option<ShadowRootInfo>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `ShadowRoot.innerHTML` getter: the root's children serialized as HTML.
+    ///
+    /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.3.
+    fn shadow_inner_html(&mut self, _root: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "the node is not a shadow root".to_owned(),
+        ))
+    }
+
+    /// `ShadowRoot.innerHTML` setter: replace the root's children with a parse
+    /// of `html`.
+    ///
+    /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.2.6.
+    fn set_shadow_inner_html(&mut self, _root: u64, _html: &str) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "the node is not a shadow root".to_owned(),
+        ))
+    }
+
+    /// The document selection's anchor, or `None` when the selection is empty.
+    ///
+    /// Spec: Selection API §Selection interface (`anchorNode`, `anchorOffset`)
+    /// and §Definition ("anchor"). The default reports an empty selection.
+    fn selection_anchor(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        Ok(None)
+    }
+
+    /// The document selection's focus, or `None` when the selection is empty.
+    ///
+    /// Spec: Selection API §Selection interface (`focusNode`, `focusOffset`).
+    fn selection_focus(&mut self) -> Result<Option<SelectionPoint>, DomHostError> {
+        Ok(None)
+    }
+
+    /// The document selection's single range as ordered start and end points.
+    ///
+    /// Spec: Selection API §Definition: a selection is associated with at most
+    /// one range, and `getRangeAt(0)` returns it.
+    fn selection_range(
+        &mut self,
+    ) -> Result<Option<(SelectionPoint, SelectionPoint)>, DomHostError> {
+        Ok(None)
+    }
+
+    /// Whether the selection's focus precedes its anchor ("backward").
+    ///
+    /// Spec: Selection API §Definition (direction) and §Selection interface
+    /// (`direction`).
+    fn selection_is_backwards(&mut self) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
+
+    /// Replaces the selection with the single range `anchor`..`focus`.
+    ///
+    /// Spec: Selection API §Selection interface (`setBaseAndExtent`, `collapse`,
+    /// `selectAllChildren`). The host validates both points and stores the range
+    /// in tree order while remembering the anchor-to-focus direction.
+    fn set_selection(
+        &mut self,
+        anchor: SelectionPoint,
+        focus: SelectionPoint,
+    ) -> Result<(), DomHostError> {
+        let _ = (anchor, focus);
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// Dissociates the selection from its range.
+    ///
+    /// Spec: Selection API §Selection interface (`removeAllRanges`, `empty`).
+    fn clear_selection(&mut self) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// Collapses the selection to its start (`true`) or end (`false`).
+    ///
+    /// Spec: Selection API §Selection interface (`collapseToStart`,
+    /// `collapseToEnd`).
+    fn collapse_selection(&mut self, to_start: bool) -> Result<(), DomHostError> {
+        let _ = to_start;
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// `Selection.selectAllChildren(node)`: selects the node's contents.
+    ///
+    /// Spec: Selection API §Selection interface (`selectAllChildren`).
+    fn select_all_children(&mut self, node: u64) -> Result<(), DomHostError> {
+        let _ = node;
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// `Selection.deleteFromDocument()`: deletes the selected contents.
+    ///
+    /// Spec: Selection API §Selection interface (`deleteFromDocument`) and
+    /// WHATWG DOM §5.6 (`deleteContents`).
+    fn delete_selection_contents(&mut self) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host has no document selection".to_owned(),
+        ))
+    }
+
+    /// The selection's stringified range, or `""` when it is empty.
+    ///
+    /// Spec: Selection API §Selection interface (stringifier).
+    fn selection_string(&mut self) -> Result<String, DomHostError> {
+        Ok(String::new())
+    }
+
+    /// Stringifies an arbitrary ordered range.
+    ///
+    /// Spec: WHATWG DOM §5.6 (the `Range` stringifier).
+    fn range_string(
+        &mut self,
+        start: SelectionPoint,
+        end: SelectionPoint,
+    ) -> Result<String, DomHostError> {
+        let _ = (start, end);
+        Err(DomHostError::NotSupported(
+            "this host cannot stringify a range".to_owned(),
+        ))
+    }
 }
 
 /// Small cage for tests. Two nursery chunks hold the expanded intrinsic surface;
@@ -812,7 +1258,7 @@ pub trait DomHost {
 #[cfg(test)]
 fn test_config() -> ae_gc::GcConfig {
     ae_gc::GcConfig {
-        reserved_bytes: 32 * ae_gc::cage::CAGE_CHUNK_SIZE,
+        reserved_bytes: 64 * ae_gc::cage::CAGE_CHUNK_SIZE,
         nursery_semi_space_bytes: 2 * ae_gc::cage::CAGE_CHUNK_SIZE,
         tenure_age: 2,
     }
@@ -5707,6 +6153,10 @@ mod language_edge_tests {
         Realm::with_config(test_config())
     }
 
+    fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
+        Ok(realm.eval(source)?.value)
+    }
+
     /// A roomier cage for the cross-realm tests: `$262.createRealm` bootstraps
     /// a complete second intrinsic graph, which the narrow shared test cage
     /// cannot hold.
@@ -6303,6 +6753,162 @@ mod language_edge_tests {
             )?
             .value;
         assert_eq!(value, "true,true,true,true");
+        Ok(())
+    }
+
+    #[test]
+    fn timers_wait_for_the_host_pump_and_keep_order() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var order = [];
+             setTimeout(function (tag) { order.push(tag); }, 30, 'third');
+             setTimeout(function (tag) { order.push(tag); }, 5, 'first');
+             setTimeout(function (tag) { order.push(tag); }, 5, 'second');",
+        )?;
+        // Nothing runs until the host pumps the clock (WHATWG HTML §8.6.1).
+        assert_eq!(eval(&mut realm, "order.length")?, "0");
+        assert_eq!(realm.next_timer_deadline()?, Some(5));
+        let first = realm.run_due_timers(5)?;
+        assert_eq!(first.fired, 2);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(eval(&mut realm, "order.join(',')")?, "first,second");
+        assert_eq!(realm.next_timer_deadline()?, Some(30));
+        let second = realm.run_due_timers(30)?;
+        assert_eq!(second.fired, 1);
+        assert_eq!(eval(&mut realm, "order.join(',')")?, "first,second,third");
+        assert_eq!(realm.next_timer_deadline()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn timer_callbacks_get_window_this_and_extra_arguments() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var seen = [];
+             setTimeout(function (a, b) {
+               seen.push(this === globalThis, a, b, arguments.length);
+             }, 0, 7, 'x');",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 1);
+        assert_eq!(eval(&mut realm, "seen.join(',')")?, "true,7,x,2");
+        Ok(())
+    }
+
+    #[test]
+    fn clear_timeout_and_clear_interval_stop_pending_timers() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var hits = 0;
+             var cancelled = setTimeout(function () { hits += 100; }, 1);
+             clearTimeout(cancelled);
+             var ticks = setInterval(function () { hits += 1; }, 2);
+             var stopAfter = setTimeout(function () { clearInterval(ticks); }, 7);",
+        )?;
+        // The cancelled one-shot never runs. The interval repeats at 2, 4, and
+        // 6; the 7 ms one-shot then clears it, so nothing fires at 8 or later.
+        assert_eq!(realm.run_due_timers(2)?.fired, 1);
+        assert_eq!(realm.run_due_timers(4)?.fired, 1);
+        assert_eq!(realm.run_due_timers(6)?.fired, 1);
+        assert_eq!(eval(&mut realm, "hits")?, "3");
+        let stop = realm.run_due_timers(7)?;
+        assert_eq!(stop.fired, 1);
+        assert_eq!(realm.next_timer_deadline()?, None);
+        let after = realm.run_due_timers(100)?;
+        assert_eq!(after.fired, 0);
+        assert_eq!(eval(&mut realm, "hits")?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn timers_scheduled_by_a_callback_run_in_the_same_pump() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var chain = [];
+             setTimeout(function () {
+               chain.push(1);
+               setTimeout(function () { chain.push(2); }, 0);
+             }, 0);",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 2);
+        assert_eq!(eval(&mut realm, "chain.join(',')")?, "1,2");
+        Ok(())
+    }
+
+    #[test]
+    fn timer_callback_exceptions_are_data_and_do_not_stop_the_pump() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var after = false;
+             setTimeout(function () { throw new TypeError('boom'); }, 0);
+             setTimeout(function () { after = true; }, 0);",
+        )?;
+        let outcome = realm.run_due_timers(0)?;
+        assert_eq!(outcome.fired, 2);
+        assert_eq!(outcome.errors, vec!["TypeError: boom".to_owned()]);
+        assert_eq!(eval(&mut realm, "after")?, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn the_clock_is_monotonic_for_timer_pumps() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var clock = [];
+             var id = setInterval(function () { clock.push(1); }, 5);",
+        )?;
+        assert_eq!(realm.run_due_timers(5)?.fired, 1);
+        // A pump behind the last instant is clamped forward, so the interval
+        // does not replay the tick it already ran.
+        assert_eq!(realm.run_due_timers(0)?.fired, 0);
+        assert_eq!(eval(&mut realm, "clock.length")?, "1");
+        assert_eq!(eval(&mut realm, "clearInterval(id), clock.length")?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_timers_survive_a_realm_snapshot() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var fired = 0; setTimeout(function () { fired = 1; }, 5);",
+        )?;
+        let saved = realm.snapshot()?;
+        realm.restore(&saved)?;
+        assert_eq!(realm.next_timer_deadline()?, Some(5));
+        assert_eq!(realm.run_due_timers(5)?.fired, 1);
+        assert_eq!(eval(&mut realm, "fired")?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn timer_arguments_are_validated_before_any_record_is_stored() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let Err(missing) = realm.eval("setTimeout()") else {
+            return Err(VmError::Host("setTimeout() accepted no handler".to_owned()));
+        };
+        assert!(
+            missing.to_string().contains("1 argument required"),
+            "unexpected error: {missing}"
+        );
+        let Err(not_callable) = realm.eval("setTimeout('alert(1)', 0)") else {
+            return Err(VmError::Host("a string handler was accepted".to_owned()));
+        };
+        assert!(
+            not_callable.to_string().contains("not of type 'Function'"),
+            "unexpected error: {not_callable}"
+        );
+        assert_eq!(realm.next_timer_deadline()?, None);
+        assert_eq!(eval(&mut realm, "typeof setTimeout")?, "function");
+        assert_eq!(eval(&mut realm, "setTimeout.length")?, "1");
+        assert_eq!(eval(&mut realm, "setInterval.length")?, "1");
         Ok(())
     }
 }
@@ -8785,6 +9391,54 @@ mod dom_tests {
     }
 
     #[test]
+    fn dom_parser_reports_the_host_capability_and_web_idl_errors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        for source in [
+            "typeof DOMParser === 'function'",
+            "Object.getPrototypeOf(new DOMParser()) === DOMParser.prototype",
+            "DOMParser.prototype[Symbol.toStringTag] === 'DOMParser'",
+            "typeof new DOMParser().parseFromString === 'function'",
+            "DOMParser.length === 0",
+            "new DOMParser().parseFromString.length === 2",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        // A host that owns one document cannot mint a second one, so the parser
+        // reports its capability through `NotSupportedError`; the VM still owns
+        // the Web IDL checks in front of the host call.
+        for source in [
+            "(function () {
+               try { DOMParser(); return false; } catch (error) { return error instanceof TypeError; }
+             })()",
+            "(function () {
+               try { new DOMParser().parseFromString('<p></p>'); return false; }
+               catch (error) { return error instanceof TypeError; }
+             })()",
+            "(function () {
+               try { new DOMParser().parseFromString('<p></p>', 'text/plain'); return false; }
+               catch (error) { return error instanceof TypeError; }
+             })()",
+            "(function () {
+               try { new DOMParser().parseFromString('<p></p>', 'text/html'); return false; }
+               catch (error) { return error.name === 'NotSupportedError'; }
+             })()",
+            "(function () {
+               try {
+                 DOMParser.prototype.parseFromString.call(document, '<p></p>', 'text/html');
+                 return false;
+               } catch (error) { return error instanceof TypeError; }
+             })()",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dom_document_and_wrappers_expose_real_tree_behavior() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();
@@ -9003,7 +9657,7 @@ mod dom_tests {
     }
 
     #[test]
-    fn dom_attributes_snapshot_and_attribute_methods() -> Result<(), VmError> {
+    fn dom_named_node_map_and_attribute_methods() -> Result<(), VmError> {
         let mut realm = realm()?;
         let mut dom = TestDom::new();
         dom.add_skeleton();
@@ -9015,26 +9669,36 @@ mod dom_tests {
              el.setAttribute('id', 'x');
              el.setAttribute('data-k', 'v');
              el.className = 'one two';
-             var snapshot = el.attributes;",
+             var attrs = el.attributes;",
         )?;
 
         for source in [
-            "Array.isArray(snapshot)",
-            "snapshot.length === 3",
-            "snapshot[0].name === 'id' && snapshot[0].value === 'x'",
-            "snapshot[1].name === 'data-k' && snapshot[1].value === 'v'",
-            "snapshot[2].name === 'class' && snapshot[2].value === 'one two'",
+            "attrs instanceof NamedNodeMap",
+            "el.attributes === attrs",
+            "attrs.length === 3",
+            "attrs[0] instanceof Attr",
+            "attrs[0].name === 'id' && attrs[0].value === 'x'",
+            "attrs[1].name === 'data-k' && attrs[1].value === 'v'",
+            "attrs[2].name === 'class' && attrs[2].value === 'one two'",
+            "attrs.item(0) === attrs[0]",
+            "attrs.getNamedItem('id') === attrs[0]",
+            // The qualified-name lookup follows the HTML lowercase rule.
+            "attrs.getNamedItem('ID') === attrs[0]",
+            "attrs.getNamedItem('missing') === null",
+            "Object.getPrototypeOf(attrs[0]) === Attr.prototype",
+            "'Attr' in window && 'NamedNodeMap' in window",
             "el.className === 'one two'",
             "el.getAttribute('class') === 'one two'",
             "document.createElement('p').className === ''",
             "el.hasAttribute('id') === true",
             "el.hasAttribute('nope') === false",
             "el.getAttributeNames().join(',') === 'id,data-k,class'",
-            // A snapshot is not live: later mutation does not appear in it.
-            "(el.setAttribute('extra', ''), snapshot.length === 3 && el.attributes.length === 4)",
+            // The map is live: a later setAttribute shows through the same object.
+            "(el.setAttribute('extra', ''), attrs.length === 4 && attrs[3].name === 'extra')",
             "el.removeAttribute('data-k') === undefined",
             "el.hasAttribute('data-k') === false",
             "el.getAttributeNames().join(',') === 'id,class,extra'",
+            "attrs.length === 3 && attrs[2].name === 'extra'",
             // Missing attributes are a no-op, not an error.
             "el.removeAttribute('missing') === undefined",
             // toggleAttribute (WHATWG DOM §4.6), absent force.
@@ -9059,6 +9723,219 @@ mod dom_tests {
             "(() => { try { el.toggleAttribute('bad name', false); return 'none'; } \
               catch (e) { return e.name; } })()",
             "InvalidCharacterError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_attr_nodes_are_live_and_detach_on_removal() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        // `createAttribute` lowercases, validates, and returns a detached Attr.
+        eval(
+            &mut realm,
+            "var el = document.createElement('p');
+             document.body.appendChild(el);
+             var made = document.createAttribute('DATA-X');
+             var madeAgain = document.createAttribute('DATA-X');",
+        )?;
+        for source in [
+            "made instanceof Attr",
+            "made.name === 'data-x'",
+            "made.localName === 'data-x'",
+            "made.prefix === null",
+            "made.namespaceURI === null",
+            "made.value === ''",
+            "made.ownerElement === null",
+            "made.specified === true",
+            // Every createAttribute call makes a distinct object.
+            "made !== madeAgain",
+            "(made.value = 'v', made.value === 'v')",
+            "made.ownerElement === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Attaching a detached attribute publishes it through the element.
+        eval(&mut realm, "var replaced = el.setAttributeNode(made);")?;
+        for source in [
+            "replaced === null",
+            "made.ownerElement === el",
+            "el.getAttribute('data-x') === 'v'",
+            "el.getAttributeNode('data-x') === made",
+            "el.attributes.getNamedItem('data-x') === made",
+            "el.attributes.item(0) === made",
+            // Writing through the wrapper writes through the element.
+            "(made.value = 'w', el.getAttribute('data-x') === 'w')",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // A replacement detaches the old Attr at its last value.
+        eval(
+            &mut realm,
+            "var replacement = document.createAttribute('data-x');
+             replacement.value = 'r';
+             var displaced = el.setAttributeNode(replacement);",
+        )?;
+        for source in [
+            "displaced === made",
+            "made.ownerElement === null",
+            "made.value === 'w'",
+            "made.name === 'data-x'",
+            "replacement.ownerElement === el",
+            "el.getAttribute('data-x') === 'r'",
+            "el.getAttributeNode('data-x') === replacement",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `removeAttributeNode` returns the node and detaches it.
+        eval(
+            &mut realm,
+            "var taken = el.removeAttributeNode(replacement);",
+        )?;
+        for source in [
+            "taken === replacement",
+            "replacement.ownerElement === null",
+            "replacement.value === 'r'",
+            "el.hasAttribute('data-x') === false",
+            "el.getAttributeNode('data-x') === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `removeAttribute` also detaches any wrapper that was handed out.
+        eval(
+            &mut realm,
+            "el.setAttribute('id', 'node');
+             var idAttr = el.getAttributeNode('id');
+             el.removeAttribute('id');",
+        )?;
+        for source in [
+            "idAttr.ownerElement === null",
+            "idAttr.value === 'node'",
+            "idAttr.name === 'id'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // `NamedNodeMap.removeNamedItem` returns the node and detaches it.
+        eval(
+            &mut realm,
+            "el.setAttribute('data-k', 'v');
+             var mapRemoved = el.attributes.removeNamedItem('data-k');",
+        )?;
+        for source in [
+            "mapRemoved.name === 'data-k'",
+            "mapRemoved.value === 'v'",
+            "mapRemoved.ownerElement === null",
+            "el.hasAttribute('data-k') === false",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        assert_eval(
+            &mut realm,
+            "(() => { try { el.attributes.removeNamedItem('data-k'); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "NotFoundError",
+        )?;
+
+        // Namespaced attributes keep their identity parts and are live.
+        eval(
+            &mut realm,
+            "var nsAttr = document.createAttributeNS('urn:x', 'p:q');
+             var nsReplaced = el.setAttributeNodeNS(nsAttr);",
+        )?;
+        for source in [
+            "nsReplaced === null",
+            "nsAttr.name === 'p:q'",
+            "nsAttr.localName === 'q'",
+            "nsAttr.prefix === 'p'",
+            "nsAttr.namespaceURI === 'urn:x'",
+            "nsAttr.ownerElement === el",
+            "el.getAttributeNS('urn:x', 'q') === ''",
+            "el.attributes.getNamedItemNS('urn:x', 'q') === nsAttr",
+            "el.getAttributeNodeNS('urn:x', 'q') === nsAttr",
+            "(nsAttr.value = 'nv', el.getAttributeNS('urn:x', 'q') === 'nv')",
+            // A namespaced attribute is invisible to the unqualified lookup.
+            "el.attributes.getNamedItem('p:q') === null",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        eval(
+            &mut realm,
+            "var nsRemoved = el.attributes.removeNamedItemNS('urn:x', 'q');",
+        )?;
+        for source in [
+            "nsRemoved === nsAttr",
+            "nsAttr.ownerElement === null",
+            "nsAttr.value === 'nv'",
+            "el.hasAttributeNS('urn:x', 'q') === false",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // An attribute already owned by another element is InUseAttributeError.
+        eval(
+            &mut realm,
+            "el.setAttribute('id', 'shared');
+             var shared = el.getAttributeNode('id');
+             var other = document.createElement('div');",
+        )?;
+        for source in [
+            "shared.ownerElement === el",
+            "shared !== idAttr",
+            "shared.localName === 'id'",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        assert_eval(
+            &mut realm,
+            "(() => { try { other.setAttributeNode(shared); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "InUseAttributeError",
+        )?;
+
+        // Outside the HTML namespace a qualified-name lookup is case-sensitive.
+        eval(
+            &mut realm,
+            "var xml = document.createElementNS(null, 'x');
+             xml.setAttributeNS(null, 'ID', '1');
+             var xmlAttr = xml.getAttributeNode('ID');",
+        )?;
+        for source in [
+            "xmlAttr !== null",
+            "xmlAttr.name === 'ID'",
+            "xmlAttr.value === '1'",
+            "xml.getAttributeNode('id') === null",
+            "xml.attributes.getNamedItem('id') === null",
+            "xml.attributes.getNamedItem('ID') === xmlAttr",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+
+        // Wrong receivers and non-Attr arguments are TypeErrors.
+        assert_eval(
+            &mut realm,
+            "(() => { try { Element.prototype.setAttributeNode.call(document, shared); \
+              return 'none'; } catch (e) { return e.name; } })()",
+            "TypeError",
+        )?;
+        assert_eval(
+            &mut realm,
+            "(() => { try { el.setAttributeNode({}); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "TypeError",
+        )?;
+        assert_eval(
+            &mut realm,
+            "(() => { try { Attr.prototype.value.call(el); return 'none'; } \
+              catch (e) { return e.name; } })()",
+            "TypeError",
         )?;
         Ok(())
     }
@@ -10072,8 +10949,8 @@ mod dom_tests {
         Ok(())
     }
 
-    /// Web IDL interface objects and the static `NodeList`/`HTMLCollection`
-    /// shapes the bridge hands to script.
+    /// Web IDL interface objects and the `NodeList`/`HTMLCollection` shapes the
+    /// bridge hands to script.
     ///
     /// Spec: WHATWG Web IDL §3.7.1 (interface objects, illegal constructors),
     /// WHATWG DOM §4.4 (`Node`), §4.5 (`Document`), §4.6 (`Element`), §4.8
@@ -10245,7 +11122,7 @@ mod dom_tests {
             "elems.item(1) === span.nextSibling",
             "document.body.children instanceof HTMLCollection",
             "document.children instanceof HTMLCollection",
-            // `childNodes` is a NodeList snapshot.
+            // `childNodes` is a live NodeList.
             "kids instanceof NodeList",
             "Array.isArray(kids) === false",
             "kids.length === 2",
@@ -10263,6 +11140,115 @@ mod dom_tests {
                var length = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
                length.call({});
              })",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        Ok(())
+    }
+
+    /// Live `childNodes`/`children`/`getElementsBy*`: the collection re-reads
+    /// the host on `length`, `item`, indexed reads, named lookup, and iteration,
+    /// while `querySelectorAll` stays a static snapshot.
+    ///
+    /// Spec: WHATWG DOM §4.2.6 (`ParentNode` queries), §4.4
+    /// (`Node.childNodes`), §4.8 (`NodeList`), §4.9 (`HTMLCollection`), and
+    /// WHATWG Web IDL §3.7.4–§3.7.5 (iterable declarations).
+    #[test]
+    fn dom_collections_are_live() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var host = document.body;
+            var a = document.createElement('p');
+            a.setAttribute('id', 'a');
+            a.setAttribute('class', 'x');
+            host.appendChild(a);
+            var b = document.createElement('p');
+            b.setAttribute('name', 'bee');
+            b.setAttribute('class', 'x');
+            var kids = host.childNodes;
+            var elems = host.children;
+            var tags = document.getElementsByTagName('p');
+            var classes = document.getElementsByClassName('x');
+            var snapshot = document.querySelectorAll('p');
+            var sameChildNodes = host.childNodes === kids;
+            var sameChildren = host.children === elems;
+            host.appendChild(b);
+            host.appendChild(document.createTextNode('t'));
+            var afterGrow = [kids.length, elems.length, tags.length, classes.length, snapshot.length].join(',');
+            var secondKid = kids[1];
+            var secondItem = kids.item(1);
+            var secondTag = tags[1];
+            var byId = elems.namedItem('a');
+            var byName = elems.namedItem('bee');
+            var noName = elems.namedItem('nope');
+            var emptyName = elems.namedItem('');
+            a.setAttribute('class', 'y');
+            var afterReclass = [classes.length, document.getElementsByClassName('y').length].join(',');
+            host.removeChild(b);
+            host.removeChild(host.lastChild);
+            var afterShrink = [kids.length, elems.length, tags.length, classes.length, snapshot.length].join(',');
+            var missingItem = kids.item(1) === null;
+            var missingIndex = kids[2] === undefined;
+            var missingTag = tags[1] === undefined;
+            var liveOwnKeys = Object.keys(kids).join(',');
+            var liveHasZero = kids.hasOwnProperty(0);
+            var liveHasTwo = kids.hasOwnProperty(2);
+            var liveInZero = 0 in kids;
+            var liveInTwo = 2 in kids;
+            var liveIndexDesc = Object.getOwnPropertyDescriptor(kids, 0);
+            var freshSnapshot = document.querySelectorAll('p').length;
+            var iterated = [];
+            kids.forEach(function (node, index, list) {
+              iterated.push(index + ':' + (node === list[index]) + ':' + (list === kids));
+            });
+            var spread = [...elems];
+            var c = document.createElement('p');
+            host.appendChild(c);
+            var afterGrowAgain = [tags.length, kids.length, elems.length].join(',');
+            var d = document.createElement('p');
+            d.setAttribute('name', 'a');
+            host.insertBefore(d, a);
+            var idBeatsName = elems.namedItem('a');
+            ",
+        )?;
+        for source in [
+            // `childNodes` and `children` are `[SameObject]`.
+            "sameChildNodes && sameChildren",
+            "kids !== elems",
+            // Every live collection saw the appends; the `querySelectorAll`
+            // snapshot did not.
+            "afterGrow === '3,2,2,2,1'",
+            "secondKid === b && secondItem === b && secondTag === b",
+            // Named lookup: ID first, then the `name` attribute, never "".
+            "byId === a && byName === b",
+            "noName === null && emptyName === null",
+            // A class mutation is reflected without re-querying.
+            "afterReclass === '1,1'",
+            // Removals shrink every live collection.
+            "afterShrink === '1,1,1,0,1'",
+            "missingItem && missingIndex && missingTag",
+            // Web IDL own-property view of the supported indices.
+            "liveOwnKeys === '0'",
+            "liveHasZero && !liveHasTwo",
+            "liveInZero && !liveInTwo",
+            "liveIndexDesc.value === a",
+            "liveIndexDesc.writable === false && liveIndexDesc.enumerable === true",
+            // Iteration reads the current members, and the indexed getter backs
+            // the callback's `list[index]` read.
+            "iterated.join(',') === '0:true:true'",
+            "spread.length === 1 && spread[0] === a",
+            // The static `querySelectorAll` snapshot is unchanged by mutation.
+            "snapshot.length === 1 && snapshot[0] === a",
+            "freshSnapshot === 1",
+            // Growth after a shrink is still live.
+            "afterGrowAgain === '2,2,2'",
+            // An earlier `name` match does not outrank a later ID match.
+            "idBeatsName === a",
         ] {
             assert_eval(&mut realm, source, "true")?;
         }
@@ -11390,6 +12376,319 @@ mod dom_tests {
         ] {
             assert_eval(&mut realm, source, "true")?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn abort_controller_signal_lifecycle_and_event_shape() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var controller = new AbortController();
+            var signal = controller.signal;
+            var initial = [signal.aborted, signal.reason === undefined,
+              controller.signal === signal, signal.onabort === null].join(',');
+            var seen = [];
+            signal.addEventListener('abort', function (event) {
+              seen.push([
+                this === signal,
+                event.type,
+                event.target === signal,
+                event.currentTarget === signal,
+                event.eventPhase,
+                event.isTrusted,
+                signal.aborted,
+                signal.reason === reason,
+                event instanceof Event,
+                event instanceof CustomEvent,
+              ].join(','));
+            });
+            var reason = { code: 'stop' };
+            // A script-dispatched `abort` event runs listeners but does not set
+            // the aborted flag: only the abort steps do.
+            var manual = 0;
+            signal.addEventListener('abort', function () { manual++; });
+            signal.dispatchEvent(new Event('abort'));
+            var manualState = [manual, signal.aborted].join(',');
+            controller.abort(reason);
+            var after = [signal.aborted, signal.reason === reason, seen.length].join(',');
+            // A second abort keeps the first reason and does not dispatch again.
+            controller.abort({ code: 'ignored' });
+            var repeated = [signal.reason === reason, seen.length].join(',');
+            var manualAfter = [manual, signal.aborted].join(',');
+            ",
+        )?;
+        assert_eval(&mut realm, "initial", "false,true,true,true")?;
+        assert_eval(&mut realm, "manualState", "1,false")?;
+        // One record from the script dispatch, one from the real abort.
+        assert_eval(&mut realm, "after", "true,true,2")?;
+        assert_eval(
+            &mut realm,
+            "seen[0]",
+            "true,abort,true,true,2,false,false,false,true,false",
+        )?;
+        assert_eval(
+            &mut realm,
+            "seen[1]",
+            "true,abort,true,true,2,true,true,true,true,false",
+        )?;
+        assert_eval(&mut realm, "manualAfter", "2,true")?;
+        assert_eval(&mut realm, "repeated", "true,2")?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_default_reason_and_throw_if_aborted() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var controller = new AbortController();
+            var signal = controller.signal;
+            var before = 'passed';
+            try { signal.throwIfAborted(); } catch (error) { before = 'threw'; }
+            controller.abort();
+            var reason = signal.reason;
+            var name = reason.name;
+            var message = reason.message;
+            var thrown = false;
+            try { signal.throwIfAborted(); } catch (error) { thrown = error === reason; }
+            var explicit = AbortSignal.abort('explicit');
+            var defaulted = AbortSignal.abort();
+            [before, name, message, thrown, explicit.aborted, explicit.reason,
+              defaulted.reason.name].join('|')
+            ",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[before, name, message, thrown, explicit.aborted, explicit.reason, defaulted.reason.name].join('|')",
+            "passed|AbortError|signal is aborted without reason|true|true|explicit|AbortError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_onabort_once_removal_and_dispatch_event() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var controller = new AbortController();
+            var signal = controller.signal;
+            var log = [];
+            var handler = function () { log.push('handler'); };
+            var removed = function () { log.push('removed'); };
+            signal.onabort = handler;
+            var getterMatches = signal.onabort === handler;
+            signal.addEventListener('abort', removed);
+            signal.removeEventListener('abort', removed);
+            signal.addEventListener('abort', function () { log.push('kept'); });
+            signal.addEventListener('abort', function () { log.push('once'); }, { once: true });
+            var duplicateCount = 0;
+            var duplicate = function () { duplicateCount++; };
+            signal.addEventListener('abort', duplicate);
+            signal.addEventListener('abort', duplicate);
+            controller.abort();
+            controller.abort();
+
+            var cleared = new AbortController();
+            var clearedLog = [];
+            cleared.signal.onabort = function () { clearedLog.push('first'); };
+            cleared.signal.onabort = null;
+            cleared.abort();
+
+            // Assigning a non-callable clears the attribute instead of throwing.
+            var nonCallable = new AbortController();
+            var nonCallableLog = [];
+            nonCallable.signal.onabort = function () { nonCallableLog.push('kept'); };
+            nonCallable.signal.onabort = 5;
+            var clearedValue = nonCallable.signal.onabort === null;
+            nonCallable.abort();
+
+            // A handler object runs through `handleEvent`.
+            var handlerObject = new AbortController();
+            var objectLog = [];
+            handlerObject.signal.onabort = {
+              handleEvent: function (event) { objectLog.push(event.type); },
+            };
+            handlerObject.abort();
+
+            // `stopPropagation` does not suppress the remaining at-target
+            // listeners; `stopImmediatePropagation` does.
+            var stopLog = [];
+            signal.addEventListener('stop', function (event) {
+              stopLog.push('first');
+              event.stopPropagation();
+            });
+            signal.addEventListener('stop', function () { stopLog.push('second'); });
+            signal.dispatchEvent(new Event('stop'));
+            var stopPropagationResult = stopLog.join(',');
+
+            var immediateLog = [];
+            signal.addEventListener('immediate', function (event) {
+              immediateLog.push('first');
+              event.stopImmediatePropagation();
+            });
+            signal.addEventListener('immediate', function () { immediateLog.push('second'); });
+            signal.dispatchEvent(new Event('immediate'));
+            var immediateResult = immediateLog.join(',');
+
+            var custom = new Event('custom');
+            var customSeen = 0;
+            signal.addEventListener('custom', function () { customSeen++; });
+            var dispatched = signal.dispatchEvent(custom);
+
+            var reentrant = 'none';
+            var looping = new Event('loop');
+            signal.addEventListener('loop', function () {
+              try { signal.dispatchEvent(looping); } catch (error) { reentrant = error.name; }
+            });
+            signal.dispatchEvent(looping);
+            ",
+        )?;
+        assert_eval(&mut realm, "getterMatches", "true")?;
+        assert_eval(&mut realm, "log.join(',')", "handler,kept,once")?;
+        assert_eval(&mut realm, "duplicateCount", "1")?;
+        assert_eval(&mut realm, "clearedLog.length", "0")?;
+        assert_eval(&mut realm, "clearedValue", "true")?;
+        assert_eval(&mut realm, "nonCallableLog.length", "0")?;
+        assert_eval(&mut realm, "objectLog.join(',')", "abort")?;
+        assert_eval(&mut realm, "stopPropagationResult", "first,second")?;
+        assert_eval(&mut realm, "immediateResult", "first")?;
+        assert_eval(&mut realm, "customSeen", "1")?;
+        assert_eval(&mut realm, "dispatched", "true")?;
+        assert_eval(&mut realm, "custom.target === signal", "true")?;
+        assert_eval(&mut realm, "custom.currentTarget === null", "true")?;
+        assert_eval(&mut realm, "reentrant", "InvalidStateError")?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_signal_any_composes_sources() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            var first = new AbortController();
+            var second = new AbortController();
+            var any = AbortSignal.any([first.signal, second.signal]);
+            var log = [];
+            any.addEventListener('abort', function (event) {
+              log.push(event.target === any);
+              log.push(any.reason);
+            });
+            first.abort('primary');
+            var composed = [any.aborted, any.reason === 'primary', log.join(':')].join('|');
+            // The composed signal is already aborted, so a later source is inert.
+            second.abort('late');
+            var stable = [any.reason === 'primary', log.length === 2].join(',');
+
+            var empty = AbortSignal.any([]);
+            var pre = AbortSignal.abort('pre');
+            var derived = AbortSignal.any([pre]);
+            var shortCircuit = [derived.aborted, derived.reason].join(',');
+            var rejected = false;
+            try { AbortSignal.any([{}]); } catch (error) { rejected = error instanceof TypeError; }
+            [composed, stable, empty.aborted, shortCircuit, rejected].join('#')
+            ",
+        )?;
+        assert_eval(
+            &mut realm,
+            "[composed, stable, empty.aborted, shortCircuit, rejected].join('#')",
+            "true|true|true:primary#true,true#false#true,pre#true",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_signal_shape_brand_and_interface_objects() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            r"
+            function throwsType(fn) {
+              try { fn(); return false; } catch (error) { return error instanceof TypeError; }
+            }
+            var signal = new AbortController().signal;
+            var shapes = [
+              Object.getPrototypeOf(signal) === AbortSignal.prototype,
+              signal.constructor === AbortSignal,
+              Object.prototype.toString.call(signal) === '[object AbortSignal]',
+              Object.prototype.toString.call(new AbortController()) === '[object AbortController]',
+              typeof AbortSignal.abort === 'function',
+              typeof AbortSignal.any === 'function',
+              typeof AbortSignal.timeout === 'undefined',
+              AbortController.length === 0,
+              AbortSignal.abort.length === 0,
+              AbortSignal.any.length === 1,
+              signal.addEventListener.length === 2,
+              signal.removeEventListener.length === 2,
+              signal.dispatchEvent.length === 1,
+              signal.throwIfAborted.length === 0,
+              signal.aborted === false && signal.reason === undefined,
+            ].join(',');
+            var illegal = throwsType(function () { AbortSignal(); })
+              && throwsType(function () { new AbortSignal(); })
+              && throwsType(function () { AbortController(); });
+            var reasonGetter = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'reason').get;
+            var signalGetter = Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal').get;
+            var branded = throwsType(function () { reasonGetter.call({}); })
+              && throwsType(function () { signalGetter.call({}); })
+              && throwsType(function () { AbortController.prototype.abort.call(Object.create(AbortController.prototype)); });
+            shapes + '|' + illegal + '|' + branded
+            ",
+        )?;
+        assert_eval(
+            &mut realm,
+            "shapes + '|' + illegal + '|' + branded",
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true|true|true",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_listeners_and_reasons_survive_major_collection() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+        eval(
+            &mut realm,
+            "var controller = new AbortController();
+             var calls = 0;
+             var reasonObject = { tag: 'gc' };
+             controller.signal.addEventListener('abort', function () { calls++; });
+             controller.signal.onabort = function () { calls += 10; };",
+        )?;
+        realm.collect_major()?;
+        eval(&mut realm, "controller.abort(reasonObject);")?;
+        assert_eval(&mut realm, "calls", "11")?;
+        assert_eval(
+            &mut realm,
+            "controller.signal.reason === reasonObject",
+            "true",
+        )?;
+        assert_eval(
+            &mut realm,
+            "Object.getPrototypeOf(controller.signal) === AbortSignal.prototype",
+            "true",
+        )?;
         Ok(())
     }
 }

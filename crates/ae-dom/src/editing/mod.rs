@@ -192,6 +192,15 @@ impl Document {
         self.selection
     }
 
+    /// Dissociates the selection from its range.
+    ///
+    /// Spec: Selection API §Selection interface (`removeAllRanges` and its
+    /// `empty` alias). An empty selection has no anchor, no focus, and a
+    /// `rangeCount` of zero.
+    pub fn clear_selection(&mut self) {
+        self.selection.range = None;
+    }
+
     /// Collapses the selection. An empty selection is [`DomError::NotFound`].
     ///
     /// # Errors

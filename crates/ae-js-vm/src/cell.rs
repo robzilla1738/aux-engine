@@ -161,8 +161,9 @@ pub(crate) const KIND_DOM_EVENT: u8 = 43;
 /// element's host handle as decimal; the token set itself is read back from the
 /// element's `class` attribute on every call, so the object stays live.
 pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
-/// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
-/// instance and it holds no state, so the cell carries only its prototype.
+/// Host-backed `DOMImplementation` (WHATWG DOM §4.7). Every `Document` has one
+/// `[SameObject]` instance; `text` stores that document's node handle as
+/// decimal so `createDocumentType` can create the doctype in the right document.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
 /// Host-backed `Range` (WHATWG DOM §5.6). `text` stores the packed live-range
 /// handle as decimal; the host owns the live-range registry and the boundary
@@ -180,6 +181,42 @@ pub(crate) const KIND_DOM_STATIC_RANGE: u8 = 48;
 /// filter callback (a `null` slot when the filter is null), and `iter_done` is
 /// the spec's `is active` guard against a reentrant filter call.
 pub(crate) const KIND_DOM_TREE_WALKER: u8 = 60;
+/// `URL` platform object (WHATWG URL §6.1). `text` is the serialized URL, which
+/// is the only internal state the object needs; `target` roots the lazily
+/// created `URLSearchParams` returned by the `searchParams` getter.
+pub(crate) const KIND_URL: u8 = 61;
+/// `URLSearchParams` platform object (WHATWG URL §6.2). `text` is the
+/// `application/x-www-form-urlencoded` serialization of the entry list, and
+/// `target` is the associated `URL` object when the pair came from
+/// `URL.searchParams`, so mutations write back into the URL's query.
+pub(crate) const KIND_URL_SEARCH_PARAMS: u8 = 62;
+/// Host-backed document `Selection` (Selection API §Selection interface) or its
+/// `Range` handle (WHATWG DOM §5.6). `primitive_id` is 0 for the `Selection`
+/// singleton and 1 for the cached `Range`; a `Range` stores its four boundary
+/// fields in `keys` as decimal node handle, start offset, node handle, end offset.
+pub(crate) const KIND_DOM_SELECTION: u8 = 63;
+/// Host-backed `NodeIterator` (WHATWG DOM §6.1). `text` stores the root node
+/// handle as decimal, `keys[0]` the reference node handle, `iter_index` the
+/// `whatToShow` bitmask, `primitive_id` the pointer-before-reference and active
+/// flags, and `promise_result` owns the filter value. The iterator keeps no
+/// node list: every step re-reads the live host tree.
+pub(crate) const KIND_DOM_NODE_ITERATOR: u8 = 64;
+/// `Attr` wrapper (WHATWG DOM §4.9). `name` is the qualified name, `keys` holds
+/// the local name, prefix, and namespace URI (`""` is the null prefix or null
+/// namespace), and `primitive_id` selects the mode: attached (`1`) or detached
+/// (`0`). An attached wrapper stores its owner element's host handle as decimal
+/// in `text` and reads the value back from the host on every access, so the
+/// wrapper stays live; a detached wrapper owns its value in `text`.
+pub(crate) const KIND_DOM_ATTR: u8 = 65;
+/// Live `NamedNodeMap` (WHATWG DOM §4.9) over one element's attributes. `text`
+/// stores the element's host handle as decimal; `primitive_id` records how many
+/// own indexed properties the map currently defines, and every name/value read
+/// goes back to the host so the map stays live.
+pub(crate) const KIND_DOM_ATTR_MAP: u8 = 66;
+/// `DOMParser` (WHATWG DOM Parsing and Serialization §3). The interface has no
+/// internal state; the kind exists so `parseFromString` can brand its receiver
+/// like every other platform object.
+pub(crate) const KIND_DOM_PARSER: u8 = 67;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

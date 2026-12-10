@@ -8572,3 +8572,180 @@ fn decode_storage_value(slice: &[u8], storage: crate::types::StorageType) -> Res
         StorageType::Val(ValType::Ref(_)) => Err(Error::broken("data element")),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Host accessors for the WebAssembly JS API
+// ---------------------------------------------------------------------------
+
+impl SharedMemory {
+    /// Current size in pages.
+    #[must_use]
+    pub fn size_pages(&self) -> u64 {
+        self.0.borrow().pages()
+    }
+
+    /// Current size in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        let len = self.0.borrow().byte_len();
+        u64::try_from(len).unwrap_or(u64::MAX)
+    }
+
+    /// Copies the whole memory image.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        let borrowed = self.0.borrow();
+        let len = borrowed.byte_len();
+        borrowed.read_into(0, len).unwrap_or_default()
+    }
+
+    /// Replaces the memory image from byte zero. Returns `false` when the
+    /// source does not fit the current memory.
+    pub fn write_all(&self, bytes: &[u8]) -> bool {
+        self.0.borrow().write_from_slice(0, bytes)
+    }
+
+    /// Grows by `delta` pages, returning the previous size in pages.
+    ///
+    /// Spec: WebAssembly 3.0 §4.2.8 (`memory.grow`).
+    pub fn grow(&self, delta: u32) -> Option<u64> {
+        self.0.borrow().grow_pages(u64::from(delta))
+    }
+}
+
+impl SharedGlobal {
+    /// Current value.
+    #[must_use]
+    pub fn value(&self) -> Value {
+        self.get()
+    }
+
+    /// Writes the value without a mutability check.
+    pub fn set_value(&self, value: Value) {
+        self.set(value);
+    }
+}
+
+impl SharedTable {
+    /// Current number of slots.
+    #[must_use]
+    pub fn length(&self) -> u32 {
+        u32::try_from(self.borrow().len()).unwrap_or(u32::MAX)
+    }
+
+    /// Whether the table stores funcrefs.
+    #[must_use]
+    pub fn is_funcref(&self) -> bool {
+        matches!(self.borrow().slots, TableSlots::Func(_))
+    }
+
+    /// Reads one funcref slot. The outer `None` means "not a funcref table or
+    /// index out of bounds"; the inner `None` is a null slot.
+    #[must_use]
+    pub fn funcref_get(&self, index: u32) -> Option<Option<u32>> {
+        let table = self.borrow();
+        let TableSlots::Func(slots) = &table.slots else {
+            return None;
+        };
+        usize::try_from(index)
+            .ok()
+            .and_then(|at| slots.get(at).copied())
+    }
+
+    /// Writes one funcref slot, returning `false` when the index or kind does
+    /// not fit.
+    pub fn funcref_set(&self, index: u32, value: Option<u32>) -> bool {
+        let mut table = self.borrow_mut();
+        if !table.nullable && value.is_none() {
+            return false;
+        }
+        let TableSlots::Func(slots) = &mut table.slots else {
+            return false;
+        };
+        match usize::try_from(index).ok().and_then(|at| slots.get_mut(at)) {
+            Some(slot) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Grows a funcref table by `delta` slots filled with `init`, returning the
+    /// previous length in slots.
+    ///
+    /// Spec: WebAssembly 3.0 §4.4.6 (`table.grow`).
+    pub fn grow_funcref(&self, delta: u32, init: Option<u32>) -> Option<u32> {
+        let mut table = self.borrow_mut();
+        if !table.nullable && init.is_none() {
+            return None;
+        }
+        let old = u64::try_from(table.len()).ok()?;
+        let maximum = if table.table64 {
+            table.maximum
+        } else {
+            Some(
+                table
+                    .maximum
+                    .map_or(u64::from(u32::MAX), |max| max.min(u64::from(u32::MAX))),
+            )
+        };
+        let new = old.checked_add(u64::from(delta))?;
+        if new > maximum.unwrap_or(u64::MAX) {
+            return None;
+        }
+        let TableSlots::Func(slots) = &mut table.slots else {
+            return None;
+        };
+        let add = usize::try_from(delta).ok()?;
+        slots.try_reserve(add).ok()?;
+        slots.resize(usize::try_from(new).ok()?, init);
+        u32::try_from(old).ok()
+    }
+}
+
+impl Store {
+    /// Creates a shared global outside any module, for `WebAssembly.Global`.
+    #[must_use]
+    pub fn new_global(&self, value: Value) -> SharedGlobal {
+        SharedGlobal::new(value)
+    }
+}
+
+impl Instance {
+    /// Calls a store-wide function address. Table entries and `SharedFunc`
+    /// imports carry this identity.
+    ///
+    /// # Errors
+    /// The address is not a function of this store, the arguments do not match
+    /// its type, or the call traps.
+    pub fn invoke_addr(&mut self, address: u32, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let mut inner = self.store.borrow_mut();
+        inner.call(address, args.to_vec())
+    }
+}
+
+impl Module {
+    /// Type of an exported function as `(params, results)`.
+    #[must_use]
+    pub fn exported_func_type(&self, name: &str) -> Option<(Vec<ValType>, Vec<ValType>)> {
+        let export = self
+            .exports
+            .iter()
+            .find(|export| export.name == name && export.kind == ExportKind::Func)?;
+        let func_ty = self.func_type(export.index).ok()?;
+        Some((func_ty.params.clone(), func_ty.results.clone()))
+    }
+
+    /// Mutability and value type of an exported global.
+    #[must_use]
+    pub fn exported_global_type(&self, name: &str) -> Option<crate::types::GlobalType> {
+        let export = self
+            .exports
+            .iter()
+            .find(|export| export.name == name && export.kind == ExportKind::Global)?;
+        self.globals
+            .get(usize::try_from(export.index).ok()?)
+            .map(|global| global.ty)
+    }
+}

@@ -56,20 +56,29 @@
 //!   a script block with no active test, the prelude could not be evaluated, the
 //!   results were unreadable, or a queued step ran after its test settled.
 //! * `UNSUPPORTED` — the subtest could not execute because the bridge lacks an
-//!   API (`ReferenceError`/`TypeError` naming a missing global or callable), the
-//!   test declared an optional feature unsupported, or an `async_test` asked for a
-//!   real timer delay.
+//!   API (`ReferenceError`/`TypeError` naming a missing global or callable), or
+//!   the test declared an optional feature unsupported.
 //!
-//! `async_test` runs on a deterministic step queue: zero-delay `step_timeout`
-//! steps are microtasks, drained by `__wpt.pump()` after every script block and
-//! before `finish()`, so ordering never depends on wall-clock time. Positive
-//! delays are reported `UNSUPPORTED` and never run, because running them early
-//! would silently change their meaning. An async test that is still pending when
-//! the queue drains is `FAIL`, never `PASS`; a queued step whose test already
-//! settled becomes a visible harness `ERROR` row rather than being dropped. A
-//! `promise_test` that never settles is `FAIL`. Nothing is skipped silently: a
-//! file with no inline script still gets a file row with `executed_scripts: 0`
-//! and a note.
+//! `async_test` runs on a deterministic queue and clock: zero-delay
+//! `step_timeout` steps are microtasks, drained by `__wpt.pump()` after every
+//! script block and before `finish()`, so ordering never depends on wall-clock
+//! time. Positive delays go through the realm's `setTimeout` queue
+//! (WHATWG HTML §8.6), which this harness pumps by advancing a virtual clock to
+//! the earliest pending deadline; nothing sleeps, and timers fire in
+//! `(deadline, id)` order exactly as the VM's deterministic queue defines. An
+//! async test that is still pending when both queues drain is `FAIL`, never
+//! `PASS`; a queued step whose test already settled becomes a visible harness
+//! `ERROR` row rather than being dropped. A `promise_test` that never settles is
+//! `FAIL`. An uncaught exception from a timer callback is a harness `ERROR` row,
+//! matching the policy for an exception that escapes a script block. Nothing is
+//! skipped silently: a file with no inline script still gets a file row with
+//! `executed_scripts: 0` and a note.
+//!
+//! `requestAnimationFrame` runs on the runtime's virtual clock: after every
+//! script block, and again around the async step queue, the harness pumps one
+//! rendering opportunity so callbacks get a deterministic `DOMHighResTimeStamp`
+//! and a test awaiting a frame settles. Frames run before the async step queue,
+//! matching update the rendering's place ahead of timer tasks.
 //!
 //! `test_driver` (WPT `resources/testdriver.js`) is installed as a thin delegate
 //! to `window.test_driver_internal`, the same contract a WPT vendor build uses.
@@ -1308,7 +1317,11 @@ fn evaluate_steps(
                 )
             }
         };
-        let Err(error) = window.eval(source) else {
+        let evaluated = window.eval(source);
+        // Update the rendering precedes the task queues, so a frame requested by
+        // the block that just ran is delivered before any queued step.
+        pump_animation_frames(window, harness_rows);
+        let Err(error) = evaluated else {
             continue;
         };
         let (name, message) = vm_error_parts(&error);
@@ -1325,20 +1338,116 @@ fn evaluate_steps(
     }
 }
 
-/// Drains the prelude's zero-delay async step queue.
+/// Timer callbacks one file may run through the virtual clock before the pump
+/// stops. A `setTimeout` chain that keeps rescheduling is a test bug; the bound
+/// makes it one visible harness row instead of a hang.
+const TIMER_PUMP_LIMIT: usize = 10_000;
+
+/// Drains the frame pump, the prelude's zero-delay queue, and the realm's timer
+/// queue.
+///
+/// Spec ordering: WHATWG HTML "update the rendering" step 1 runs before the
+/// event loop dequeues a task, so one update-the-rendering frame pump runs
+/// before the step queue and again after it, and the timer pump runs last. A
+/// step that requests a frame (a `promise_test` awaiting
+/// `requestAnimationFrame`, for example) settles inside the same pump.
 ///
 /// The prelude also schedules a microtask drain, so this is not the only path;
 /// calling it between script blocks is what makes the order deterministic and
-/// independent of the realm's promise-job checkpoint. The prelude bounds the
-/// queue itself, so a runaway `step_timeout` chain is one harness row, not a
-/// hang. A failure to run the fixed pump source is a host failure, reported
-/// rather than swallowed.
+/// independent of the realm's promise-job checkpoint. Zero-delay steps run
+/// first, then every timer due at the earliest pending deadline, repeating
+/// until no test is pending or the timer queue is empty. The clock is virtual:
+/// `next_timer_deadline` names the instant to advance to, so a positive
+/// `step_timeout` delay is observed without sleeping (WHATWG HTML §8.6.1). A
+/// timer can only change a pending row, so once every row has settled the
+/// remaining timers are abandoned exactly as a closed test page abandons them.
+/// The prelude bounds its own queue and the timer count is bounded here, so a
+/// runaway chain is one harness row, not a hang. A failure to run the fixed
+/// pump source, the pending check, or the timer queue is a host failure,
+/// reported rather than swallowed.
 fn pump_async_steps(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
-    if let Err(message) = evaluate(window, "__wpt.pump()") {
+    pump_animation_frames(window, harness_rows);
+    let mut fired = 0usize;
+    loop {
+        if let Err(message) = evaluate(window, "__wpt.pump()") {
+            harness_rows.push(harness_row(
+                "<async queue>",
+                SubtestStatus::Error,
+                format!("the async step queue could not run: {message}"),
+            ));
+            return;
+        }
+        pump_animation_frames(window, harness_rows);
+        // A timer callback can only affect a test that has not settled. Once
+        // every row is settled the file is finished, so leftover timers are
+        // abandoned rather than run (and count against the fuel bound).
+        match evaluate(window, "__wpt.hasPending()") {
+            Ok(pending) if pending == "true" => {}
+            Ok(_) => return,
+            Err(message) => {
+                harness_rows.push(harness_row(
+                    "<timer queue>",
+                    SubtestStatus::Error,
+                    format!("the pending-test check could not run: {message}"),
+                ));
+                return;
+            }
+        }
+        let deadline = match window.next_timer_deadline() {
+            Ok(Some(deadline)) => deadline,
+            Ok(None) => return,
+            Err(error) => {
+                harness_rows.push(harness_row(
+                    "<timer queue>",
+                    SubtestStatus::Error,
+                    format!("the timer queue could not be read: {error}"),
+                ));
+                return;
+            }
+        };
+        let outcome = match window.run_due_timers(deadline) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                harness_rows.push(harness_row(
+                    "<timer queue>",
+                    SubtestStatus::Error,
+                    format!("the timer queue could not run: {error}"),
+                ));
+                return;
+            }
+        };
+        for error in outcome.errors {
+            harness_rows.push(harness_row("<timer callback>", SubtestStatus::Error, error));
+        }
+        fired = fired.saturating_add(outcome.fired);
+        if fired >= TIMER_PUMP_LIMIT {
+            harness_rows.push(harness_row(
+                "<timer queue>",
+                SubtestStatus::Error,
+                format!(
+                    "the timer queue exceeded {TIMER_PUMP_LIMIT} callbacks and the remaining timers were dropped"
+                ),
+            ));
+            return;
+        }
+        if outcome.fired == 0 {
+            // `next_timer_deadline` named a deadline but nothing was due at it;
+            // stopping keeps the pump from spinning if the queue ever changes
+            // shape between the two calls.
+            return;
+        }
+    }
+}
+
+/// Runs one update-the-rendering animation-frame step on the host's virtual clock.
+///
+/// A host failure is one harness row, never a silent frame drop.
+fn pump_animation_frames(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+    if let Err(error) = window.pump_animation_frames() {
         harness_rows.push(harness_row(
-            "<async queue>",
+            "<animation frames>",
             SubtestStatus::Error,
-            format!("the async step queue could not run: {message}"),
+            format!("the animation frame callbacks could not run: {error}"),
         ));
     }
 }
@@ -2659,30 +2768,102 @@ test(function () { assert_true(true); }, "upper case tag");
         Ok(())
     }
 
+    /// Spec: WHATWG HTML, "update the rendering" step 1. The harness pumps a
+    /// frame after the file's scripts and before the async step queue, so a
+    /// callback that schedules a zero-delay step is observed first and a
+    /// `promise_test` that awaits a frame settles.
     #[test]
-    fn async_tests_report_real_timer_delays_as_unsupported() -> Result<(), String> {
+    fn animation_frames_pump_before_the_async_step_queue() -> Result<(), String> {
         let rows = run_inline_harness(
             r#"
+            var order = [];
+            async_test(function (t) {
+              requestAnimationFrame(function (now) {
+                order.push("frame:" + (now > 0));
+                t.step_timeout(function () {
+                  order.push("step");
+                  assert_array_equals(order, ["frame:true", "step"]);
+                  t.done();
+                }, 0);
+              });
+            }, "frame callback runs before the queued step");
+            promise_test(function () {
+              return new Promise(function (resolve) {
+                requestAnimationFrame(function (now) { resolve(now); });
+              }).then(function (now) {
+                assert_true(now > 0, "the frame timestamp comes from the virtual clock");
+              });
+            }, "promise_test can await a frame");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "frame callback runs before the queued step");
+        assert_eq!(rows[0].status, SubtestStatus::Pass, "{}", rows[0].message);
+        assert_eq!(rows[1].name, "promise_test can await a frame");
+        assert_eq!(rows[1].status, SubtestStatus::Pass, "{}", rows[1].message);
+        Ok(())
+    }
+
+    #[test]
+    fn async_tests_run_positive_delays_on_the_virtual_clock() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            var order = [];
             async_test(function (t) {
               t.step_timeout(function () {
-                assert_unreached("a real-delay step must not run");
+                order.push("late");
+                assert_array_equals(order, ["early", "late"]);
                 t.done();
-              }, 10);
-            }, "async: real delay");
+              }, 20);
+              t.step_timeout(function () {
+                order.push("early");
+              }, 5);
+            }, "async: positive delays");
             "#,
         )?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, SubtestStatus::Unsupported);
-        assert!(
-            rows[0].message.contains("step_timeout(10)"),
-            "message must name the delay: {}",
-            rows[0].message
-        );
-        assert!(
-            rows[0].message.contains("real timer"),
-            "message must name the missing timer: {}",
-            rows[0].message
-        );
+        assert_eq!(rows[0].name, "async: positive delays");
+        assert_eq!(rows[0].status, SubtestStatus::Pass);
+        assert_eq!(rows[0].message, "");
+        Ok(())
+    }
+
+    #[test]
+    fn global_timers_run_with_arguments_and_window_this() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            async_test(function (t) {
+              setTimeout(function (a, b) {
+                assert_true(this === window);
+                assert_equals(a, 1);
+                assert_equals(b, "two");
+                t.done();
+              }, 1, 1, "two");
+            }, "setTimeout arguments");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, SubtestStatus::Pass);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_timeout_cancels_a_pending_callback() -> Result<(), String> {
+        let rows = run_inline_harness(
+            r#"
+            async_test(function (t) {
+              var cancelled = false;
+              var id = setTimeout(function () { cancelled = true; }, 1);
+              clearTimeout(id);
+              setTimeout(function () {
+                assert_false(cancelled);
+                t.done();
+              }, 2);
+            }, "clearTimeout");
+            "#,
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, SubtestStatus::Pass);
         Ok(())
     }
 
@@ -2782,10 +2963,13 @@ test(function () { assert_true(true); }, "upper case tag");
             failing[0].message
         );
 
+        // A positive delay reaches the realm's timer queue, which the pump
+        // advances; a clean step adds no row and the global step still runs.
         let delayed = run_inline_harness(r"step_timeout(function () {}, 5);")?;
-        assert_eq!(delayed.len(), 1);
-        assert_eq!(delayed[0].status, SubtestStatus::Unsupported);
-        assert!(delayed[0].message.contains("step_timeout(5)"));
+        assert!(
+            delayed.is_empty(),
+            "a clean delayed global step adds no row: {delayed:?}"
+        );
         Ok(())
     }
 

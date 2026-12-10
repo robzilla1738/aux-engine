@@ -14,13 +14,14 @@
 //! keeps one JavaScript identity for the life of the realm. The cache is a
 //! strong reference, so a wrapper outlives its node after removal.
 //!
-//! `childNodes` returns a fresh `NodeList` snapshot on every read. It is not live.
-//! `children`, `querySelectorAll`, `getElementsByTagName`, and
-//! `getElementsByClassName` return the matching static collection interface
-//! (`HTMLCollection` or `NodeList`) over the same kind of snapshot; live
-//! collections are a later lane. `attributes` is a snapshot of plain
-//! `{ name, value }` objects rather than a live `NamedNodeMap` of `Attr`
-//! wrappers (WHATWG DOM §4.9 is a later lane); `innerHTML`/`outerHTML` are host
+//! `childNodes` and `children` are `[SameObject]` live collections: one object
+//! per scope, re-reading the host on every `length`, `item`, indexed read,
+//! named lookup, and iteration (WHATWG DOM §4.2.6, §4.8, §4.9).
+//! `getElementsByTagName` and `getElementsByClassName` return a fresh live
+//! collection per call over the same `(scope, query)` pair, and
+//! `querySelectorAll` stays a static `NodeList` snapshot as its specification
+//! requires. `element.attributes` is the live `NamedNodeMap` of `Attr`
+//! wrappers from [`super::dom_attr`], and `innerHTML`/`outerHTML` are host
 //! parse/serialize services. Selector queries
 //! (`querySelector`, `querySelectorAll`, `getElementsBy*`, `matches`, `closest`) are host
 //! services: the VM checks the receiver and converts the selector, the host parses and
@@ -36,25 +37,46 @@
 //! that reads the `class` attribute on every call, and `document.implementation`
 //! is one `DOMImplementation` per document.
 //!
+//! `HTMLElement.prototype` carries the three interaction entry points
+//! `click()`, `focus()`, and `blur()` (WHATWG HTML §6.5 and §6.6.6), and
+//! `Document.activeElement` reads the host's focused element. The events they
+//! fire are plain `Event` instances — this tier has no `FocusEvent`, so
+//! `relatedTarget` is not modelled — with `composed` always set and `bubbles`
+//! set for `focusin`/`focusout` and the synthetic `click`.
+//!
 //! Namespaces are first-class: `createElementNS`, `setAttributeNS`,
 //! `getAttributeNS`, `removeAttributeNS`, and `hasAttributeNS` carry arbitrary
 //! namespace URIs, and an element or attribute created from a qualified name
 //! reports its `prefix`, `localName`, and `namespaceURI`. `createAttribute` and
-//! `createAttributeNS` are deliberately not installed: an `Attr` is not a node
-//! in this host, so `ae_dom::Document::create_attribute_ns` validates and
-//! returns data to embedders instead of minting a wrapper.
+//! `createAttributeNS` mint `Attr` wrappers, and `Element.attributes` is the live
+//! `NamedNodeMap` of those wrappers; [`super::dom_attr`] owns both, including
+//! `getAttributeNode`/`setAttributeNode`/`removeAttributeNode`.
 //!
 //! Every wrapper prototype is also a Web IDL interface object's `prototype`
 //! (WHATWG Web IDL §3.7.1). `Node`, `Element`, `HTMLElement`, the element-specific
 //! HTML interfaces, `CharacterData`, `Document`, `DocumentType`, `DOMTokenList`,
-//! `DOMImplementation`, `NodeList`, and `HTMLCollection` are globals whose call
+//! `DOMImplementation`, `NodeList`, `HTMLCollection`, `Attr`, and `NamedNodeMap`
+//! are globals whose call
 //! and construct operations throw `TypeError: Illegal constructor`; only the host
 //! creates an instance. `DocumentFragment`, `Text`, and `Comment` have Web IDL
 //! constructors and create detached nodes in the realm document.
 //!
-//! `Document` itself is not constructible: `new Document()` needs an origin, a
-//! URL, and (for `createHTMLDocument`) a second document tree, none of which this
-//! single-document realm models, so it keeps throwing `Illegal constructor`.
+//! `Document` itself is not constructible: `new Document()` needs an origin and
+//! a URL that this realm does not model, so it keeps throwing `Illegal
+//! constructor`. Further documents come from `DOMParser.parseFromString` and
+//! `document.implementation.createHTMLDocument`
+//! ([`super::dom_parser`] and [`Interp::dom_implementation_create_html_document`]);
+//! their wrappers are the same `KIND_DOM_NODE` cells, and every creation or query
+//! member routes through the receiving document's handle.
+//!
+//! HTML forms (WHATWG HTML §4.10) are host state: `Document.forms`,
+//! `HTMLFormElement`, `HTMLFormControlsCollection`, the form control interfaces
+//! (`HTMLInputElement`, `HTMLTextAreaElement`, `HTMLSelectElement`,
+//! `HTMLOptionElement`, `HTMLButtonElement`, `HTMLFieldSetElement`), and
+//! `FormData` are installed by [`super::forms_api`]. `form.elements` and
+//! `select.options` are snapshot collections like every other collection in
+//! this tier, while `value`, `checked`, `disabled`, `selectedIndex`, and
+//! `option.selected` read live host control state on every access.
 
 use ae_gc::Gc;
 
@@ -64,11 +86,14 @@ use crate::cell::{
     JsCell, KIND_DOM_COLLECTION, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_DOM_TOKEN_LIST,
 };
 use crate::native::{
-    DOM_CACHE_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT, DOM_DOCUMENT_PROTO_ROOT,
-    DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT,
-    DOM_HTML_DIV_PROTO_ROOT, DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
-    DOM_IMPLEMENTATION_ROOT, DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT,
-    DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_CACHE_ROOT, DOM_CLICK_IN_PROGRESS_ROOT, DOM_COMMENT_PROTO_ROOT, DOM_DOCTYPE_PROTO_ROOT,
+    DOM_DOCUMENT_PROTO_ROOT, DOM_ELEMENT_PROTO_ROOT, DOM_FRAGMENT_PROTO_ROOT,
+    DOM_HTML_BUTTON_PROTO_ROOT, DOM_HTML_COLLECTION_PROTO_ROOT, DOM_HTML_DIV_PROTO_ROOT,
+    DOM_HTML_ELEMENT_PROTO_ROOT, DOM_HTML_FIELDSET_PROTO_ROOT, DOM_HTML_FORM_PROTO_ROOT,
+    DOM_HTML_INPUT_PROTO_ROOT, DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT,
+    DOM_HTML_SPAN_PROTO_ROOT, DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT,
+    DOM_NODE_LIST_PROTO_ROOT, DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT,
+    DOM_TOKEN_LIST_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -79,8 +104,20 @@ const NODE_TYPE_DOCUMENT: u16 = 9;
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 const NODE_TYPE_FRAGMENT: u16 = 11;
 
+/// A `NodeList`/`HTMLCollection` over a fixed array captured at creation
+/// (`querySelectorAll`, WHATWG DOM §4.2.6).
+const COLLECTION_SNAPSHOT: u32 = 0;
+/// A live `NodeList` over the scope's `childNodes`.
+const COLLECTION_CHILD_NODES: u32 = 1;
+/// A live `HTMLCollection` over the scope's element children.
+const COLLECTION_CHILDREN: u32 = 2;
+/// A live `HTMLCollection` over the scope's `getElementsByTagName` matches.
+const COLLECTION_TAG_NAME: u32 = 3;
+/// A live `HTMLCollection` over the scope's `getElementsByClassName` matches.
+const COLLECTION_CLASS_NAME: u32 = 4;
+
 /// The HTML namespace, WHATWG Infra §6.
-const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+pub(crate) const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
 /// The SVG namespace, WHATWG Infra §6. `Document.title` has a special case for an
 /// SVG `svg` document element (WHATWG HTML, `Document.title`).
 const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
@@ -170,11 +207,18 @@ impl<'gc> Interp<'gc> {
         Ok(match local_name.as_str() {
             "div" => DOM_HTML_DIV_PROTO_ROOT,
             "span" => DOM_HTML_SPAN_PROTO_ROOT,
+            "form" => DOM_HTML_FORM_PROTO_ROOT,
+            "input" => DOM_HTML_INPUT_PROTO_ROOT,
+            "textarea" => DOM_HTML_TEXTAREA_PROTO_ROOT,
+            "select" => DOM_HTML_SELECT_PROTO_ROOT,
+            "option" => DOM_HTML_OPTION_PROTO_ROOT,
+            "button" => DOM_HTML_BUTTON_PROTO_ROOT,
+            "fieldset" => DOM_HTML_FIELDSET_PROTO_ROOT,
             _ => DOM_HTML_ELEMENT_PROTO_ROOT,
         })
     }
 
-    fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_cell_handle(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
         let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
         text.parse::<u64>()
             .map_err(|_| host("DOM wrapper holds a corrupt handle"))
@@ -212,18 +256,29 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Converts one `(Node or DOMString)` argument: a wrapper is its handle,
-    /// anything else is stringified into a new `Text` node.
+    /// anything else is stringified into a new `Text` node in `document`.
     ///
     /// Spec: WHATWG DOM §4.4, converting nodes into a node, and the
-    /// `ParentNode`/`ChildNode` union conversions in §4.2.3.
-    fn dom_node_or_text(&mut self, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    /// `ParentNode`/`ChildNode` union conversions in §4.2.3. The new `Text`
+    /// belongs to the receiver's document, which need not be the realm's primary
+    /// one once `DOMParser` hands script a second `Document`.
+    fn dom_node_or_text(&mut self, value: Val<'gc>, document: u64) -> Result<u64, Fail<'gc>> {
         if let Some(cell) = value.cell
             && self.kind(cell)? == KIND_DOM_NODE
         {
             return self.dom_cell_handle(cell);
         }
         let text = self.to_string(value)?;
-        self.dom_host_call(|host| host.create_text(&text))
+        self.dom_host_call(|host| host.create_text_in(document, &text))
+    }
+
+    /// The document that owns `handle` (WHATWG DOM §4.4, `Node.ownerDocument`).
+    ///
+    /// The VM uses it to create helper nodes — the temporary `DocumentFragment`
+    /// for the variadic insertion methods, or a new `Text` — in the same document
+    /// as the receiver instead of the realm's primary document.
+    fn dom_document_of(&mut self, handle: u64) -> Result<u64, Fail<'gc>> {
+        self.dom_host_call(|host| host.owner_document(handle))
     }
 
     /// Builds the throwaway `DocumentFragment` that `append`/`prepend`/
@@ -232,10 +287,10 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG DOM §4.4, converting nodes into a node. Moving the nodes
     /// into the fragment first also fixes the insertion point when one of the
     /// arguments is the current first child.
-    fn dom_build_fragment(&mut self, args: &[Val<'gc>]) -> Result<u64, Fail<'gc>> {
-        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+    fn dom_build_fragment(&mut self, args: &[Val<'gc>], document: u64) -> Result<u64, Fail<'gc>> {
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
-            let node = self.dom_node_or_text(*value)?;
+            let node = self.dom_node_or_text(*value, document)?;
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -255,7 +310,10 @@ impl<'gc> Interp<'gc> {
     /// Spec: WHATWG Web IDL (nullable types): `null` and `undefined` convert to
     /// the null value. The empty string is a namespace whose URI is empty, which
     /// WHATWG DOM §1.4 treats as the null namespace.
-    fn dom_namespace_argument(&mut self, value: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+    pub(crate) fn dom_namespace_argument(
+        &mut self,
+        value: Val<'gc>,
+    ) -> Result<Option<String>, Fail<'gc>> {
         if self.is_null(value) || self.is_undefined(value) {
             return Ok(None);
         }
@@ -277,9 +335,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let name = self.to_string(name)?;
-        let handle = self.dom_host_call(|host| host.create_element(&name))?;
+        let handle = self.dom_host_call(|host| host.create_element_in(document, &name))?;
         self.dom_wrap(handle)
     }
 
@@ -295,11 +353,12 @@ impl<'gc> Interp<'gc> {
         namespace: Val<'gc>,
         qualified_name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let namespace = self.dom_namespace_argument(namespace)?;
         let name = self.to_string(qualified_name)?;
-        let handle =
-            self.dom_host_call(|host| host.create_element_ns(namespace.as_deref(), &name))?;
+        let handle = self.dom_host_call(|host| {
+            host.create_element_ns_in(document, namespace.as_deref(), &name)
+        })?;
         self.dom_wrap(handle)
     }
 
@@ -308,9 +367,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         data: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let data = self.to_string(data)?;
-        let handle = self.dom_host_call(|host| host.create_text(&data))?;
+        let handle = self.dom_host_call(|host| host.create_text_in(document, &data))?;
         self.dom_wrap(handle)
     }
 
@@ -318,8 +377,8 @@ impl<'gc> Interp<'gc> {
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let handle = self.dom_host_call(|host| host.create_document_fragment())?;
+        let document = self.dom_document_handle(this)?;
+        let handle = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         self.dom_wrap(handle)
     }
 
@@ -328,9 +387,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         data: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let data = self.to_string(data)?;
-        let handle = self.dom_host_call(|host| host.create_comment(&data))?;
+        let handle = self.dom_host_call(|host| host.create_comment_in(document, &data))?;
         self.dom_wrap(handle)
     }
 
@@ -341,18 +400,19 @@ impl<'gc> Interp<'gc> {
         public_id: Val<'gc>,
         system_id: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let name = self.to_string(name)?;
         let public_id = self.dom_optional_string(public_id)?;
         let system_id = self.dom_optional_string(system_id)?;
-        let handle =
-            self.dom_host_call(|host| host.create_document_type(&name, &public_id, &system_id))?;
+        let handle = self.dom_host_call(|host| {
+            host.create_document_type_in(document, &name, &public_id, &system_id)
+        })?;
         self.dom_wrap(handle)
     }
 
     pub(crate) fn dom_doctype(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        match self.dom_host_call(|host| host.doctype())? {
+        let document = self.dom_document_handle(this)?;
+        match self.dom_host_call(|host| host.doctype_of(document))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
@@ -363,16 +423,16 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         id: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let id = self.to_string(id)?;
-        match self.dom_host_call(|host| host.get_element_by_id(&id))? {
+        match self.dom_host_call(|host| host.get_element_by_id_in(document, &id))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
     }
 
     /// The receiver's handle, requiring the element node brand.
-    fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_element_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
         if self.dom_host_call(|host| host.node_type(handle))? != NODE_TYPE_ELEMENT {
             return Err(self.type_error("Illegal invocation"));
@@ -408,15 +468,14 @@ impl<'gc> Interp<'gc> {
         Ok(handle)
     }
 
-    /// A static `NodeList` or `HTMLCollection` over `handles`.
+    /// A static `NodeList` snapshot over `handles`.
     ///
-    /// Spec: WHATWG DOM §4.8 (`NodeList`) and §4.9 (`HTMLCollection`). The
-    /// collection is a platform object with a hidden array of the wrapper values,
-    /// an own non-writable indexed property per entry, and a `length` accessor on
-    /// the prototype. Liveness is deliberately out of scope: every read is a
-    /// snapshot taken when the bridge API was called, which is why the wrappers
-    /// are copied into a fixed array here.
-    fn dom_collection(
+    /// Spec: WHATWG DOM §4.8 (`NodeList`) and §4.9 (`HTMLCollection`).
+    /// `querySelectorAll` is specified as a static collection: the wrappers are
+    /// copied into a fixed array, an own non-writable indexed property mirrors
+    /// every entry, and the `length` accessor reads the snapshot size. The
+    /// runtime's form controls reuse the same snapshot builder.
+    pub(crate) fn dom_collection(
         &mut self,
         handles: &[u64],
         proto_root: &str,
@@ -452,8 +511,70 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
-    /// The hidden items array of a collection receiver, with the Web IDL brand check.
-    fn dom_collection_items(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    /// A live `NodeList` or `HTMLCollection` over a host query.
+    ///
+    /// Spec: WHATWG DOM §4.2.6 (`getElementsBy*`), §4.8 (`NodeList`), §4.9
+    /// (`HTMLCollection`). The cell stores the scope handle in `text`, the query
+    /// kind in `iter_index`, and the query argument in `name`; every `length`,
+    /// `item`, indexed read, named lookup, and iteration re-runs the query
+    /// against the host, so tree mutations are visible through every path.
+    fn dom_live_collection(
+        &mut self,
+        scope: u64,
+        source: u32,
+        argument: &str,
+        proto_root: &str,
+        collection_kind: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(proto_root)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_COLLECTION);
+            cell.proto = token.field(proto);
+            cell.text = scope.to_string();
+            argument.clone_into(&mut cell.name);
+            cell.iter_index = source;
+            cell.primitive_id = collection_kind;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// One `[SameObject]` live collection per scope handle.
+    ///
+    /// Spec: WHATWG DOM §4.4 (`Node.childNodes`) and §4.2.6
+    /// (`ParentNode.children`) are `[SameObject]` readonly attributes, so
+    /// repeated reads return the same object while its contents stay live.
+    fn dom_cached_collection(
+        &mut self,
+        scope: u64,
+        key_prefix: char,
+        source: u32,
+        proto_root: &str,
+        collection_kind: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache_cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("{key_prefix}{scope}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let collection =
+            self.dom_live_collection(scope, source, "", proto_root, collection_kind)?;
+        self.def_val(cache_cell, &PKey::Str(key), collection, true, false, false)?;
+        Ok(collection)
+    }
+
+    /// The hidden items array of a snapshot collection, with the Web IDL brand check.
+    ///
+    /// Only the static `NodeList`/`HTMLCollection` builder above allocates that
+    /// array; live collections re-run their host query instead.
+    pub(crate) fn dom_collection_items(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
@@ -470,50 +591,173 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// `NodeList.prototype.length` / `HTMLCollection.prototype.length` getter,
-    /// WHATWG DOM §4.8/§4.9.
-    pub(crate) fn dom_collection_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    /// The brand-checked cell of a `NodeList`/`HTMLCollection` receiver.
+    fn dom_collection_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_COLLECTION {
             return Err(self.type_error("Illegal invocation"));
         }
-        let length = self.scope.get(cell).map_err(fail_gc)?.length;
-        Ok(Val::number(length))
+        Ok(cell)
+    }
+
+    /// The collection's members in tree order.
+    ///
+    /// A live collection re-runs its `(scope, query)` host call on every read;
+    /// a snapshot collection reads the wrappers captured at creation.
+    fn dom_collection_handles(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<u64>, Fail<'gc>> {
+        let (source, scope_text, argument) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.iter_index, object.text.clone(), object.name.clone())
+        };
+        if source == COLLECTION_SNAPSHOT {
+            let items = match self
+                .scope
+                .read_field(cell, |collection| &collection.target)
+                .map_err(fail_gc)?
+            {
+                Some(items) => Val::from_cell(items),
+                None => return Err(host("DOM collection lost its items")),
+            };
+            let length = self.length_of(items)?;
+            let length = if length.is_finite() && length > 0.0 {
+                length as usize
+            } else {
+                0
+            };
+            let mut handles = Vec::with_capacity(length);
+            for index in 0..length {
+                let index = u32::try_from(index).unwrap_or(u32::MAX);
+                let wrapper = self.get_index(items, index)?;
+                let Some(wrapper) = wrapper.cell else {
+                    return Err(host("DOM collection lost a wrapper"));
+                };
+                handles.push(self.dom_cell_handle(wrapper)?);
+            }
+            return Ok(handles);
+        }
+        let scope = scope_text
+            .parse::<u64>()
+            .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
+        match source {
+            COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
+            COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
+            COLLECTION_TAG_NAME => {
+                self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &argument))
+            }
+            COLLECTION_CLASS_NAME => {
+                self.dom_host_call(|host| host.get_elements_by_class_name(scope, &argument))
+            }
+            _ => Err(host("DOM collection has an unknown source")),
+        }
+    }
+
+    /// Whether a collection cell is host-backed (live) rather than a fixed
+    /// `querySelectorAll` snapshot.
+    pub(crate) fn dom_collection_is_live(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_index != COLLECTION_SNAPSHOT)
+    }
+
+    /// The number of members the collection currently has.
+    pub(crate) fn dom_collection_member_count(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<u32, Fail<'gc>> {
+        let length = self.dom_collection_handles(cell)?.len();
+        Ok(u32::try_from(length).unwrap_or(u32::MAX))
+    }
+
+    /// Whether `index` is a supported property index of the collection.
+    pub(crate) fn dom_collection_has_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<bool, Fail<'gc>> {
+        let handles = self.dom_collection_handles(cell)?;
+        Ok((index as usize) < handles.len())
+    }
+
+    /// `NodeList.prototype.length` / `HTMLCollection.prototype.length` getter,
+    /// WHATWG DOM §4.8/§4.9. Live collections re-read the host.
+    pub(crate) fn dom_collection_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.dom_collection_cell(this)?;
+        let length = self.dom_collection_member_count(cell)?;
+        Ok(Val::number(f64::from(length)))
+    }
+
+    /// The collection's value at `index`, for the indexed property getter and
+    /// `item` (WHATWG DOM §4.8/§4.9). An out-of-range index is `None` for the
+    /// getter — the ordinary lookup answers `undefined` — and `null` for `item`.
+    pub(crate) fn dom_collection_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let handles = self.dom_collection_handles(cell)?;
+        match handles.get(index as usize) {
+            Some(handle) => Ok(Some(self.dom_wrap(*handle)?)),
+            None => Ok(None),
+        }
     }
 
     /// `NodeList.prototype.item` / `HTMLCollection.prototype.item`, WHATWG DOM
-    /// §4.8/§4.9. `index` is an `unsigned long`; anything outside the snapshot
+    /// §4.8/§4.9. `index` is an `unsigned long`; anything outside the collection
     /// answers `null`.
     pub(crate) fn dom_collection_item(
         &mut self,
         this: Val<'gc>,
         index: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let items = self.dom_collection_items(this)?;
-        let integer = self.to_integer(index)?;
-        let length = self.dom_collection_length(this)?;
-        let Some(length) = self.as_number(length) else {
-            return Ok(Val::null());
-        };
-        if integer < 0.0 || integer >= length {
-            return Ok(Val::null());
+        let cell = self.dom_collection_cell(this)?;
+        let index = self.dom_unsigned_long(index)?;
+        match self.dom_collection_index(cell, index)? {
+            Some(value) => Ok(value),
+            None => Ok(Val::null()),
         }
-        let index = u32::try_from(integer as u64).unwrap_or(u32::MAX);
-        self.get(items, PKey::Index(index), items)
     }
 
-    /// `HTMLCollection.prototype.namedItem`. Named lookup is not part of this
-    /// static-snapshot tier, so every name answers `null`; the member exists so
-    /// feature detection and the `HTMLCollection` shape are correct.
+    /// `HTMLCollection.prototype.namedItem`, WHATWG DOM §4.9: the first member
+    /// whose ID is `name`, or, failing that, whose `name` attribute is `name`.
+    /// The empty string never matches.
     pub(crate) fn dom_collection_named_item(
         &mut self,
         this: Val<'gc>,
-        _name: Val<'gc>,
+        name: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_collection_items(this)?;
+        let cell = self.dom_collection_cell(this)?;
+        let name = self.to_string(name)?;
+        if name.is_empty() {
+            return Ok(Val::null());
+        }
+        let handles = self.dom_collection_handles(cell)?;
+        for handle in &handles {
+            let id = self.dom_host_call(|host| host.get_attribute(*handle, "id"))?;
+            if id.as_deref() == Some(name.as_str()) {
+                return self.dom_wrap(*handle);
+            }
+        }
+        for handle in &handles {
+            let attribute = self.dom_host_call(|host| host.get_attribute(*handle, "name"))?;
+            if attribute.as_deref() == Some(name.as_str()) {
+                return self.dom_wrap(*handle);
+            }
+        }
         Ok(Val::null())
+    }
+
+    /// The collection's current members as a fresh array of wrapper values.
+    ///
+    /// `forEach` and the iterators step this stable list, so a callback that
+    /// mutates the tree cannot shift the remaining elements mid-iteration.
+    fn dom_collection_value_array(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handles = self.dom_collection_handles(cell)?;
+        let items = self.new_array()?;
+        for (index, handle) in handles.iter().enumerate() {
+            let wrapper = self.dom_wrap(*handle)?;
+            self.set_str(items, &index.to_string(), wrapper, false)?;
+        }
+        Ok(items)
     }
 
     /// `NodeList.prototype.forEach`, WHATWG DOM §4.8 and Web IDL §3.7.4.
@@ -523,15 +767,15 @@ impl<'gc> Interp<'gc> {
         callback: Val<'gc>,
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let items = self.dom_collection_items(this)?;
+        let cell = self.dom_collection_cell(this)?;
         if !self.is_callable(callback)? {
             return Err(self.type_error("NodeList.forEach callback is not callable"));
         }
-        let length = self.dom_collection_length(this)?;
-        let length = self.as_number(length).unwrap_or(0.0);
+        let items = self.dom_collection_value_array(cell)?;
+        let length = self.length_of(items)?;
         let mut index = 0u32;
         while f64::from(index) < length {
-            let value = self.get(items, PKey::Index(index), items)?;
+            let value = self.get_index(items, index)?;
             self.call_value(
                 callback,
                 this_arg,
@@ -544,14 +788,15 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `NodeList.prototype.values`/`keys`/`entries` and `[Symbol.iterator]`,
-    /// WHATWG DOM §4.8. The hidden array supplies the iterator, so the result is
-    /// the ordinary array iterator over the snapshot.
+    /// WHATWG DOM §4.8. The iterator runs over the members the collection holds
+    /// when the iterator is created.
     pub(crate) fn dom_node_list_iterator(
         &mut self,
         this: Val<'gc>,
         method: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let items = self.dom_collection_items(this)?;
+        let cell = self.dom_collection_cell(this)?;
+        let items = self.dom_collection_value_array(cell)?;
         let next = self.get_str(items, method)?;
         self.call_value(next, items, &[], CallMode::Call)
     }
@@ -611,8 +856,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let scope = self.dom_document_or_element_handle(this)?;
         let name = self.to_string(name)?;
-        let found = self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &name))?;
-        self.dom_collection(&found, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_live_collection(
+            scope,
+            COLLECTION_TAG_NAME,
+            &name,
+            DOM_HTML_COLLECTION_PROTO_ROOT,
+            1,
+        )
     }
 
     pub(crate) fn dom_get_elements_by_class_name(
@@ -622,8 +872,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let scope = self.dom_document_or_element_handle(this)?;
         let names = self.to_string(names)?;
-        let found = self.dom_host_call(|host| host.get_elements_by_class_name(scope, &names))?;
-        self.dom_collection(&found, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_live_collection(
+            scope,
+            COLLECTION_CLASS_NAME,
+            &names,
+            DOM_HTML_COLLECTION_PROTO_ROOT,
+            1,
+        )
     }
 
     /// `getElementById` restricted to descendants of `scope`.
@@ -739,7 +994,8 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
-        let fragment = self.dom_build_fragment(args)?;
+        let document = self.dom_document_of(parent)?;
+        let fragment = self.dom_build_fragment(args, document)?;
         self.dom_host_call(|host| host.append_child(parent, fragment))?;
         Ok(Val::undef())
     }
@@ -750,7 +1006,8 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
-        let fragment = self.dom_build_fragment(args)?;
+        let document = self.dom_document_of(parent)?;
+        let fragment = self.dom_build_fragment(args, document)?;
         let first = self.dom_host_call(|host| host.first_child(parent))?;
         self.dom_host_call(|host| host.insert_before(parent, fragment, first))?;
         Ok(Val::undef())
@@ -762,7 +1019,8 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let parent = self.dom_handle(this)?;
-        let fragment = self.dom_build_fragment(args)?;
+        let document = self.dom_document_of(parent)?;
+        let fragment = self.dom_build_fragment(args, document)?;
         for child in self.dom_host_call(|host| host.child_nodes(parent))? {
             self.dom_host_call(|host| host.remove_child(parent, child))?;
         }
@@ -868,9 +1126,7 @@ impl<'gc> Interp<'gc> {
         let element = self.dom_element_handle(this)?;
         let namespace = self.dom_namespace_argument(namespace)?;
         let local_name = self.to_string(local_name)?;
-        self.dom_host_call(|host| {
-            host.remove_attribute_ns(element, namespace.as_deref(), &local_name)
-        })?;
+        self.dom_remove_attribute_ns_with_wrappers(element, namespace.as_deref(), &local_name)?;
         Ok(Val::undef())
     }
 
@@ -1045,49 +1301,15 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    /// `Element.attributes`, WHATWG DOM §4.6.
+    /// `Element.attributes`, WHATWG DOM §4.6 and §4.9.
     ///
-    /// This tier returns a fresh array snapshot of plain objects, not a live
-    /// `NamedNodeMap` of `Attr` nodes: `Attr` wrappers, `attributes.item(index)`,
-    /// and `setAttributeNode` are outside this lane. Each entry carries the
-    /// `name`, `value`, `localName`, `namespaceURI`, and `prefix` members of the
-    /// attribute it snapshots, so reflection tests can read the namespaced
-    /// identity. Every read reflects the tree at that moment, so `arr.length` and
-    /// the entries are a snapshot the way `childNodes` is (WHATWG DOM §4.4).
+    /// Returns the element's one `[SameObject]` `NamedNodeMap`. `length`, `item`,
+    /// and the named lookups read the host attribute list on every call, so the
+    /// map is live; the own numeric index properties are refreshed here so
+    /// `element.attributes[0]` observes the current list. The `Attr` objects in
+    /// it are the live wrappers from [`super::dom_attr`].
     pub(crate) fn dom_attributes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let element = self.dom_element_handle(this)?;
-        let names = self.dom_host_call(|host| host.attribute_names_ns(element))?;
-        let array = self.new_array()?;
-        for (index, attribute) in names.iter().enumerate() {
-            let value = self
-                .dom_host_call(|host| {
-                    host.get_attribute_ns(
-                        element,
-                        attribute.namespace.as_deref(),
-                        &attribute.local_name,
-                    )
-                })?
-                .unwrap_or_default();
-            let attr = self.new_object()?;
-            let name_value = self.new_string(&attribute.name)?;
-            let attr_value = self.new_string(&value)?;
-            let local_value = self.new_string(&attribute.local_name)?;
-            let namespace_value = match attribute.namespace.as_deref() {
-                Some(uri) => self.new_string(uri)?,
-                None => Val::null(),
-            };
-            let prefix_value = match attribute.prefix.as_deref() {
-                Some(prefix) => self.new_string(prefix)?,
-                None => Val::null(),
-            };
-            self.set_str(attr, "name", name_value, false)?;
-            self.set_str(attr, "value", attr_value, false)?;
-            self.set_str(attr, "localName", local_value, false)?;
-            self.set_str(attr, "namespaceURI", namespace_value, false)?;
-            self.set_str(attr, "prefix", prefix_value, false)?;
-            self.set_str(array, &index.to_string(), attr, false)?;
-        }
-        Ok(array)
+        self.dom_attributes_map(this)
     }
 
     /// `Element.hasAttribute(name)`, WHATWG DOM §4.6.
@@ -1104,7 +1326,9 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(present))
     }
 
-    /// `Element.removeAttribute(name)`, WHATWG DOM §4.6.
+    /// `Element.removeAttribute(name)`, WHATWG DOM §4.6. A missing attribute is
+    /// a no-op; an `Attr` wrapper that was handed out becomes detached at its
+    /// last value (§4.9).
     pub(crate) fn dom_remove_attribute(
         &mut self,
         this: Val<'gc>,
@@ -1112,7 +1336,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
         let name = self.to_string(name)?;
-        self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+        self.dom_remove_attribute_with_wrappers(element, &name)?;
         Ok(Val::undef())
     }
 
@@ -1161,12 +1385,12 @@ impl<'gc> Interp<'gc> {
                 true
             }
             Some(false) if present => {
-                self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+                self.dom_remove_attribute_with_wrappers(element, &name)?;
                 false
             }
             Some(false) => false,
             None if present => {
-                self.dom_host_call(|host| host.remove_attribute(element, &name))?;
+                self.dom_remove_attribute_with_wrappers(element, &name)?;
                 false
             }
             None => {
@@ -1216,8 +1440,8 @@ impl<'gc> Interp<'gc> {
     /// the two differ only when a `title` inside `body` precedes the head's, and
     /// this implementation takes the tree-order answer.
     pub(crate) fn dom_title(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let Some(root) = self.dom_host_call(|host| host.document_element())? else {
+        let document = self.dom_document_handle(this)?;
+        let Some(root) = self.dom_host_call(|host| host.document_element_of(document))? else {
             return self.new_string("");
         };
         let namespace = self.dom_host_call(|host| host.namespace_uri(root))?;
@@ -1251,9 +1475,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
+        let document = self.dom_document_handle(this)?;
         let text = self.to_string(value)?;
-        let Some(root) = self.dom_host_call(|host| host.document_element())? else {
+        let Some(root) = self.dom_host_call(|host| host.document_element_of(document))? else {
             return Ok(Val::undef());
         };
         let namespace = self.dom_host_call(|host| host.namespace_uri(root))?;
@@ -1273,12 +1497,12 @@ impl<'gc> Interp<'gc> {
         let head = match self.dom_head_element(root)? {
             Some(head) => head,
             None => {
-                let head = self.dom_host_call(|host| host.create_element("head"))?;
+                let head = self.dom_host_call(|host| host.create_element_in(document, "head"))?;
                 self.dom_host_call(|host| host.append_child(root, head))?;
                 head
             }
         };
-        let title = self.dom_host_call(|host| host.create_element("title"))?;
+        let title = self.dom_host_call(|host| host.create_element_in(document, "title"))?;
         self.dom_host_call(|host| host.append_child(head, title))?;
         self.dom_host_call(|host| host.set_text_content(title, &text))?;
         Ok(Val::undef())
@@ -1337,8 +1561,13 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_child_nodes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let children = self.dom_host_call(|host| host.child_nodes(handle))?;
-        self.dom_collection(&children, DOM_NODE_LIST_PROTO_ROOT, 0)
+        self.dom_cached_collection(
+            handle,
+            'k',
+            COLLECTION_CHILD_NODES,
+            DOM_NODE_LIST_PROTO_ROOT,
+            0,
+        )
     }
 
     pub(crate) fn dom_first_child(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1375,7 +1604,7 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_is_connected(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        let document = self.dom_document_of(handle)?;
         let connected = self.dom_host_call(|host| host.contains(document, handle))?;
         Ok(Val::bool(connected))
     }
@@ -1394,8 +1623,13 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn dom_children(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let handle = self.dom_handle(this)?;
-        let children = self.dom_host_call(|host| host.children(handle))?;
-        self.dom_collection(&children, DOM_HTML_COLLECTION_PROTO_ROOT, 1)
+        self.dom_cached_collection(
+            handle,
+            'h',
+            COLLECTION_CHILDREN,
+            DOM_HTML_COLLECTION_PROTO_ROOT,
+            1,
+        )
     }
 
     pub(crate) fn dom_child_element_count(
@@ -1469,19 +1703,160 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn dom_document_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        match self.dom_host_call(|host| host.document_element())? {
+        let document = self.dom_document_handle(this)?;
+        match self.dom_host_call(|host| host.document_element_of(document))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
     }
 
     pub(crate) fn dom_body(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        match self.dom_host_call(|host| host.body())? {
+        let document = self.dom_document_handle(this)?;
+        match self.dom_host_call(|host| host.body_of(document))? {
             Some(handle) => self.dom_wrap(handle),
             None => Ok(Val::null()),
         }
+    }
+
+    /// `HTMLElement.click()`.
+    ///
+    /// Spec: WHATWG HTML §6.5 ("the `click()` method"). An element carrying a
+    /// `disabled` attribute — this tier's reading of a disabled form control —
+    /// returns without firing, and a click listener that calls `click()` on the
+    /// same element does not re-enter: each element has a click-in-progress flag,
+    /// held here in a hidden handle-keyed object. The fired event is an untrusted
+    /// `Event("click")` with `bubbles`, `cancelable`, and `composed` set — the
+    /// closest shape this tier's event model has to the synthetic pointer event
+    /// the spec fires. `click()` does not focus the element: focusing is not part
+    /// of its activation behavior.
+    pub(crate) fn dom_click(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        let disabled = self
+            .dom_host_call(|host| host.get_attribute(handle, "disabled"))?
+            .is_some();
+        if disabled || self.dom_click_in_progress(handle)? {
+            return Ok(Val::undef());
+        }
+        self.dom_set_click_in_progress(handle, true)?;
+        let fired = self.dom_fire_synthetic(handle, "click", true, true);
+        self.dom_set_click_in_progress(handle, false)?;
+        fired?;
+        Ok(Val::undef())
+    }
+
+    /// `HTMLElement.focus()`.
+    ///
+    /// Spec: WHATWG HTML §6.6.4 (focusing steps) and §6.6.6. A non-focusable
+    /// element, or the element that already holds focus, is a no-op. Otherwise
+    /// the element that loses focus runs first — `blur` (no bubble) then
+    /// `focusout` (bubbles) — and the winning element runs `focus` then `focusin`
+    /// after the host designates it, which is the focus update steps' order: a
+    /// `focus` handler on the new element sees itself as
+    /// `document.activeElement`, while a `blur` handler still sees the element
+    /// that is losing focus.
+    pub(crate) fn dom_focus(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        if !self.dom_host_call(|host| host.is_focusable(handle))? {
+            return Ok(Val::undef());
+        }
+        let previous = self.dom_host_call(|host| host.focused_element())?;
+        if previous == Some(handle) {
+            return Ok(Val::undef());
+        }
+        if let Some(previous) = previous {
+            self.dom_fire_synthetic(previous, "blur", false, false)?;
+            self.dom_fire_synthetic(previous, "focusout", true, false)?;
+        }
+        self.dom_host_call(|host| host.set_focused_element(Some(handle)))?;
+        self.dom_fire_synthetic(handle, "focus", false, false)?;
+        self.dom_fire_synthetic(handle, "focusin", true, false)?;
+        Ok(Val::undef())
+    }
+
+    /// `HTMLElement.blur()`.
+    ///
+    /// Spec: WHATWG HTML §6.6.4 (unfocusing steps) and §6.6.6. An element that
+    /// does not hold focus is a no-op; otherwise it loses focus (`blur`, then
+    /// `focusout`) and the document's focused element returns to the viewport.
+    /// No `focus`/`focusin` pair fires because there is no new focus target.
+    pub(crate) fn dom_blur(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_element_handle(this)?;
+        if self.dom_host_call(|host| host.focused_element())? != Some(handle) {
+            return Ok(Val::undef());
+        }
+        self.dom_fire_synthetic(handle, "blur", false, false)?;
+        self.dom_fire_synthetic(handle, "focusout", true, false)?;
+        self.dom_host_call(|host| host.set_focused_element(None))?;
+        Ok(Val::undef())
+    }
+
+    /// `Document.activeElement`.
+    ///
+    /// Spec: WHATWG HTML §6.6.6. With no focused element the getter falls back
+    /// to the body element and then the document element; a document with
+    /// neither is `null`.
+    pub(crate) fn dom_active_element(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        let focused = self.dom_host_call(|host| host.focused_element())?;
+        let handle = match focused {
+            Some(handle) => Some(handle),
+            None => match self.dom_host_call(|host| host.body())? {
+                Some(body) => Some(body),
+                None => self.dom_host_call(|host| host.document_element())?,
+            },
+        };
+        match handle {
+            Some(handle) => self.dom_wrap(handle),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// Fires one synthetic, untrusted, composed event at `handle`.
+    ///
+    /// The event is built through the same `Event` constructor path as
+    /// `new Event(type, init)`, so it carries the realm's `Event.prototype` and
+    /// the regular `target`/`currentTarget`/`eventPhase` bookkeeping of
+    /// [`Interp::dom_dispatch_event`]. The dispatch return value is discarded:
+    /// `click()`/`focus()`/`blur()` are `undefined`.
+    fn dom_fire_synthetic(
+        &mut self,
+        handle: u64,
+        type_name: &str,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let target = self.dom_wrap(handle)?;
+        let name = self.new_string(type_name)?;
+        let init = self.new_object()?;
+        self.set_str(init, "bubbles", Val::bool(bubbles), true)?;
+        self.set_str(init, "cancelable", Val::bool(cancelable), true)?;
+        self.set_str(init, "composed", Val::bool(true), true)?;
+        let event = self.dom_event_constructor(name, init, Val::undef(), true, false, 1)?;
+        self.dom_dispatch_event(target, event, 1)?;
+        Ok(())
+    }
+
+    /// One element's click-in-progress flag, WHATWG HTML §6.5.
+    fn dom_click_in_progress(&mut self, handle: u64) -> Result<bool, Fail<'gc>> {
+        let guard = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CLICK_IN_PROGRESS_ROOT)
+            .map_err(fail_gc)?;
+        let value = self.get_str(Val::from_cell(guard), &format!("c{handle}"))?;
+        self.to_boolean(value)
+    }
+
+    fn dom_set_click_in_progress(&mut self, handle: u64, on: bool) -> Result<(), Fail<'gc>> {
+        let guard = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CLICK_IN_PROGRESS_ROOT)
+            .map_err(fail_gc)?;
+        self.set_str(
+            Val::from_cell(guard),
+            &format!("c{handle}"),
+            Val::bool(on),
+            true,
+        )
     }
 
     /// `new DocumentFragment()`, `new Text(data = "")`, `new Comment(data = "")`.
@@ -1790,13 +2165,13 @@ impl<'gc> Interp<'gc> {
     /// `DocumentFragment`, which also moves any that are already in the tree so
     /// the insertion point is measured after the move. An empty fragment
     /// pre-inserts nothing, which is the zero-argument no-op.
-    fn dom_convert_nodes(&mut self, args: &[Val<'gc>]) -> Result<u64, Fail<'gc>> {
+    fn dom_convert_nodes(&mut self, args: &[Val<'gc>], document: u64) -> Result<u64, Fail<'gc>> {
         if let [single] = args {
-            return self.dom_node_or_text(*single);
+            return self.dom_node_or_text(*single, document);
         }
-        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for value in args {
-            let node = self.dom_node_or_text(*value)?;
+            let node = self.dom_node_or_text(*value, document)?;
             self.dom_host_call(|host| host.append_child(fragment, node))?;
         }
         Ok(fragment)
@@ -1846,7 +2221,8 @@ impl<'gc> Interp<'gc> {
         };
         let excluded = self.dom_argument_node_handles(args)?;
         let viable = self.dom_viable_previous_sibling(handle, &excluded)?;
-        let node = self.dom_convert_nodes(args)?;
+        let document = self.dom_document_of(parent)?;
+        let node = self.dom_convert_nodes(args, document)?;
         let reference = match viable {
             Some(sibling) => self.dom_host_call(|host| host.next_sibling(sibling))?,
             None => self.dom_host_call(|host| host.first_child(parent))?,
@@ -1867,7 +2243,8 @@ impl<'gc> Interp<'gc> {
         };
         let excluded = self.dom_argument_node_handles(args)?;
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
-        let node = self.dom_convert_nodes(args)?;
+        let document = self.dom_document_of(parent)?;
+        let node = self.dom_convert_nodes(args, document)?;
         self.dom_host_call(|host| host.insert_before(parent, node, viable))?;
         Ok(Val::undef())
     }
@@ -1888,7 +2265,8 @@ impl<'gc> Interp<'gc> {
         };
         let excluded = self.dom_argument_node_handles(args)?;
         let viable = self.dom_viable_next_sibling(handle, &excluded)?;
-        let node = self.dom_convert_nodes(args)?;
+        let document = self.dom_document_of(parent)?;
+        let node = self.dom_convert_nodes(args, document)?;
         if self.dom_host_call(|host| host.parent(handle))? == Some(parent) {
             self.dom_host_call(|host| host.replace_child(parent, node, handle))?;
         } else {
@@ -2237,24 +2615,52 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Document.implementation`, `[SameObject]` (WHATWG DOM §4.7).
+    ///
+    /// Every `Document` has its own implementation object; the realm document's
+    /// install-time instance is cached under the document handle, and a document
+    /// that `DOMParser`/`createHTMLDocument` adds gets one on first access. Its
+    /// cell carries the document handle so `createDocumentType` can create the
+    /// doctype in the same document.
     pub(crate) fn dom_implementation(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        let cell = self
+        let document = self.dom_document_handle(this)?;
+        let cache_cell = self
             .scope
-            .handle_from_named_root::<JsCell>(DOM_IMPLEMENTATION_ROOT)
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
             .map_err(fail_gc)?;
-        Ok(Val::from_cell(cell))
+        let key = format!("i{document}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_IMPLEMENTATION_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut implementation = JsCell::blank(KIND_DOM_IMPLEMENTATION);
+            implementation.proto = token.field(proto);
+            implementation.text = document.to_string();
+            implementation
+        })?;
+        let value = Val::from_cell(cell);
+        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        Ok(value)
     }
 
-    /// The `DOMImplementation` brand check.
-    fn dom_implementation_cell(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+    /// The `DOMImplementation` brand check and its document handle.
+    ///
+    /// Spec: WHATWG DOM §4.7. The cell's text is the owning `Document`'s node
+    /// handle, so a doctype created through this interface lands in that document.
+    fn dom_implementation_cell(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
         if self.kind(cell)? != KIND_DOM_IMPLEMENTATION {
             return Err(self.type_error("Illegal invocation"));
         }
-        Ok(())
+        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        text.parse::<u64>()
+            .map_err(|_| host("DOMImplementation holds a corrupt document handle"))
     }
 
     /// `DOMImplementation.hasFeature(feature, version)`.
@@ -2275,25 +2681,26 @@ impl<'gc> Interp<'gc> {
         system_id: Val<'gc>,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_implementation_cell(this)?;
+        let document = self.dom_implementation_cell(this)?;
         if arg_count == 0 {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
         let name = self.to_string(name)?;
         let public_id = self.dom_optional_string(public_id)?;
         let system_id = self.dom_optional_string(system_id)?;
-        let handle =
-            self.dom_host_call(|host| host.create_document_type(&name, &public_id, &system_id))?;
+        let handle = self.dom_host_call(|host| {
+            host.create_document_type_in(document, &name, &public_id, &system_id)
+        })?;
         self.dom_wrap(handle)
     }
 
-    /// `DOMImplementation.createDocument(...)` and `createHTMLDocument(...)`.
+    /// `DOMImplementation.createDocument(...)`.
     ///
-    /// Spec: WHATWG DOM §4.7. Both create a second `Document` with its own
-    /// browsing context, which this single-document realm cannot represent, so
-    /// they throw `NotSupportedError` instead of fabricating a document. Web IDL
-    /// still checks required arguments first, so `createDocument()` is a
-    /// `TypeError` and not a `NotSupportedError`.
+    /// Spec: WHATWG DOM §4.7. The created document would need a content type, an
+    /// XML parser context, and a doctype moved across documents; this tier parses
+    /// XML through `DOMParser` instead, so the member reports
+    /// `NotSupportedError`. Web IDL still checks required arguments first, so
+    /// `createDocument()` is a `TypeError` and not a `NotSupportedError`.
     pub(crate) fn dom_implementation_multi_document(
         &mut self,
         this: Val<'gc>,
@@ -2309,8 +2716,30 @@ impl<'gc> Interp<'gc> {
         }
         Err(self.dom_exception(
             "NotSupportedError",
-            &format!("{method} needs multi-document support, which this realm does not provide"),
+            &format!("{method} is not implemented in this realm; DOMParser parses XML documents"),
         ))
+    }
+
+    /// `DOMImplementation.createHTMLDocument(title)`.
+    ///
+    /// Spec: WHATWG DOM §4.7. Returns a new `text/html` document with an
+    /// `html`/`head`/`body` skeleton and, when `title` was given (even as the
+    /// empty string), a `title` child of `head` carrying it. An omitted or
+    /// explicitly `undefined` title adds no element.
+    pub(crate) fn dom_implementation_create_html_document(
+        &mut self,
+        this: Val<'gc>,
+        title: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_implementation_cell(this)?;
+        let title = if arg_count == 0 || self.is_undefined(title) {
+            None
+        } else {
+            Some(self.to_string(title)?)
+        };
+        let handle = self.dom_host_call(|host| host.create_html_document(title.as_deref()))?;
+        self.dom_wrap(handle)
     }
 
     /// `Element.hasAttributes()` (WHATWG DOM §4.6).
@@ -2388,7 +2817,8 @@ impl<'gc> Interp<'gc> {
         let Some((parent, reference)) = self.dom_insert_adjacent_target(anchor, &position)? else {
             return Ok(Val::undef());
         };
-        let text = self.dom_host_call(|host| host.create_text(&data))?;
+        let document = self.dom_document_of(parent)?;
+        let text = self.dom_host_call(|host| host.create_text_in(document, &data))?;
         self.dom_host_call(|host| host.insert_before(parent, text, reference))?;
         Ok(Val::undef())
     }
@@ -2427,9 +2857,10 @@ impl<'gc> Interp<'gc> {
             parent
         };
         let context_name = self.dom_host_call(|host| host.local_name(context))?;
-        let scratch = self.dom_host_call(|host| host.create_element(&context_name))?;
+        let document = self.dom_document_of(context)?;
+        let scratch = self.dom_host_call(|host| host.create_element_in(document, &context_name))?;
         self.dom_host_call(|host| host.set_inner_html(scratch, &html))?;
-        let fragment = self.dom_host_call(|host| host.create_document_fragment())?;
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
         for child in self.dom_host_call(|host| host.child_nodes(scratch))? {
             self.dom_host_call(|host| host.append_child(fragment, child))?;
         }
@@ -2458,9 +2889,9 @@ impl<'gc> Interp<'gc> {
             DomHostError::InvalidCharacter(message) => ("InvalidCharacterError", message),
             DomHostError::Namespace(message) => ("NamespaceError", message),
             DomHostError::NotSupported(message) => ("NotSupportedError", message),
+            DomHostError::IndexSize(message) => ("IndexSizeError", message),
             DomHostError::Syntax(message) => ("SyntaxError", message),
             DomHostError::InvalidNodeType(message) => ("InvalidNodeTypeError", message),
-            DomHostError::IndexSize(message) => ("IndexSizeError", message),
             DomHostError::WrongDocument(message) => ("WrongDocumentError", message),
             DomHostError::InvalidState(message) => ("InvalidStateError", message),
             DomHostError::Host(message) => ("UnknownError", message),

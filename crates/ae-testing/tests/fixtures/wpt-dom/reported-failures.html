@@ -19,8 +19,8 @@ test(function () {
 
 async_test(function (t) {
   t.step_timeout(function () {
-    assert_unreached("a real-delay step must not run");
+    assert_true(true, "the delayed step ran");
     t.done();
   }, 10);
-}, "async_test with a real timer delay is reported unsupported");
+}, "async_test with a real timer delay runs");
 </script>

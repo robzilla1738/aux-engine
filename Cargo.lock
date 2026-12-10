@@ -169,11 +169,14 @@ dependencies = [
 name = "ae-js-vm"
 version = "0.1.0"
 dependencies = [
+ "ae-encoding",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
  "ae-js-syntax",
  "ae-regex",
+ "ae-url",
+ "ae-wasm",
  "fixed_decimal",
  "icu_calendar",
  "icu_casemap",
@@ -287,6 +290,7 @@ dependencies = [
  "ae-storage",
  "ae-style",
  "ae-url",
+ "ae-xml",
 ]
 
 [[package]]

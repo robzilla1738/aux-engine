@@ -638,6 +638,8 @@ pub(crate) const N_DOM_IS_EQUAL_NODE: u32 = 2914;
 pub(crate) const N_DOM_LOOKUP_NAMESPACE_URI: u32 = 2915;
 /// `Node.isDefaultNamespace(namespace)`.
 pub(crate) const N_DOM_IS_DEFAULT_NAMESPACE: u32 = 2916;
+/// `Text.splitText(offset)` (WHATWG DOM §4.11).
+pub(crate) const N_DOM_SPLIT_TEXT: u32 = 2917;
 /// `Document.createRange()`, WHATWG DOM §5.6.
 pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 /// `new Range()`, WHATWG DOM §5.6.
@@ -5608,7 +5610,6 @@ pub(crate) fn call<'gc>(
         N_DOM_ATTR_CHILD_NODES => vm.dom_attr_child_nodes(this),
         N_DOM_ATTR_IS_CONNECTED => vm.dom_attr_not_connected(this),
         N_DOM_ATTR_CLONE_NODE => vm.dom_attr_clone_node(this, arg(0)),
-        N_DOM_NORMALIZE => vm.dom_node_normalize(this),
         N_DOM_IS_SAME_NODE => vm.dom_is_same_node(this, arg(0)),
         N_DOM_IS_EQUAL_NODE => vm.dom_is_equal_node(this, arg(0)),
         N_DOM_LOOKUP_NAMESPACE_URI => vm.dom_lookup_namespace_uri(this, arg(0)),
@@ -5724,6 +5725,8 @@ pub(crate) fn call<'gc>(
         N_DOM_DELETE_DATA => vm.dom_delete_data(this, arg(0), arg(1), args.len()),
         N_DOM_REPLACE_DATA => vm.dom_replace_data(this, arg(0), arg(1), arg(2), args.len()),
         N_DOM_SUBSTRING_DATA => vm.dom_substring_data(this, arg(0), arg(1), args.len()),
+        N_DOM_SPLIT_TEXT => vm.dom_split_text(this, arg(0), args.len()),
+        N_DOM_NORMALIZE => vm.dom_normalize(this),
         N_DOM_BEFORE => vm.dom_before(this, args),
         N_DOM_AFTER => vm.dom_after(this, args),
         N_DOM_REPLACE_WITH => vm.dom_replace_with(this, args),
@@ -13387,11 +13390,6 @@ pub(crate) fn install_dom(
                 length: 0,
             },
             Method {
-                name: "normalize",
-                id: N_DOM_NORMALIZE,
-                length: 0,
-            },
-            Method {
                 name: "isSameNode",
                 id: N_DOM_IS_SAME_NODE,
                 length: 1,
@@ -13445,6 +13443,13 @@ pub(crate) fn install_dom(
                 name: "dispatchEvent",
                 id: N_DOM_DISPATCH_EVENT,
                 length: 1,
+            },
+            // WHATWG DOM §4.4: `normalize()` merges contiguous `Text`
+            // descendants and drops the empty ones.
+            Method {
+                name: "normalize",
+                id: N_DOM_NORMALIZE,
+                length: 0,
             },
         ],
     )?;
@@ -14229,6 +14234,20 @@ pub(crate) fn install_dom(
     )?;
     let text_proto = ordinary(scope)?;
     set_proto(scope, text_proto, character_data_proto)?;
+    install(
+        scope,
+        text_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        // WHATWG DOM §4.11: `splitText(offset)` is declared by `Text`, not by
+        // `CharacterData`, so only a `Text` wrapper reaches it.
+        &[Method {
+            name: "splitText",
+            id: N_DOM_SPLIT_TEXT,
+            length: 1,
+        }],
+    )?;
     let text_ctor = def_constructible_interface(
         scope,
         "Text",

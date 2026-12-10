@@ -42,10 +42,10 @@ use ae_js_syntax::parse_script;
 
 use crate::cell::{JsCell, Key};
 use crate::exec::exec_run::fail_gc;
-use crate::frame::{FrameError, Registers};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
 };
+use crate::frame::Registers;
 
 use super::JitState;
 
@@ -767,9 +767,7 @@ impl<'gc> Interp<'gc> {
     fn source_value(&self, source: ValueSource) -> Option<Val<'gc>> {
         let frame = self.frames.last()?;
         match source {
-            ValueSource::Register(register) => {
-                frame.regs.get(u32::try_from(register).ok()?)
-            }
+            ValueSource::Register(register) => frame.regs.get(register),
             ValueSource::Argument(index) => frame.args.get(usize::try_from(index).ok()?).copied(),
         }
     }

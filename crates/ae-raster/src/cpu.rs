@@ -10,7 +10,7 @@ use crate::RasterError;
 use crate::color::{LinearColor, PremulLinearColor};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment};
-use crate::scene::{DisplayCommand, DisplayScene, Image};
+use crate::scene::{DisplayCommand, DisplayScene, GlyphPlacement, Image};
 
 /// Anti-aliasing sample count per axis used by the canonical rasterizer.
 pub const REFERENCE_SAMPLES_PER_AXIS: u32 = 8;
@@ -94,6 +94,20 @@ impl CpuRasterizer {
                         scene.height,
                         &segments,
                         *fill_rule,
+                        *color,
+                        *clip,
+                    )?;
+                }
+                DisplayCommand::GlyphRun {
+                    glyphs,
+                    color,
+                    clip,
+                } => {
+                    rasterize_glyph_run(
+                        &mut framebuffer,
+                        scene.width,
+                        scene.height,
+                        glyphs,
                         *color,
                         *clip,
                     )?;
@@ -222,6 +236,83 @@ fn rasterize_path(
         }
     }
     Ok(())
+}
+
+/// Composites one placed glyph run over the framebuffer.
+///
+/// Each mask is sampled bilinearly at the destination pixel centers, so a
+/// fractional pen position keeps its subpixel phase instead of snapping to a whole
+/// pixel (see [`crate::glyph`]).
+fn rasterize_glyph_run(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    glyphs: &[GlyphPlacement],
+    color: LinearColor,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    let premultiplied = PremulLinearColor::from_straight(color);
+    for glyph in glyphs {
+        let mask = &glyph.mask;
+        if mask.is_empty() {
+            continue;
+        }
+        let origin_x = glyph.x + mask_offset(mask.left);
+        let origin_y = glyph.y + mask_offset(mask.top);
+        if !origin_x.is_finite() || !origin_y.is_finite() {
+            return Err(RasterError::Validation(
+                "glyph placement resolves to a non-finite origin".into(),
+            ));
+        }
+        let mut bounds = Rect {
+            x0: origin_x - 1.0,
+            y0: origin_y - 1.0,
+            x1: origin_x + exact_u32_to_f32(mask.width) + 1.0,
+            y1: origin_y + exact_u32_to_f32(mask.height) + 1.0,
+        };
+        if let Some(clip) = clip {
+            let Some(intersection) = bounds.intersection(clip) else {
+                continue;
+            };
+            bounds = intersection;
+        }
+        let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
+            continue;
+        };
+        for y in y0..y1 {
+            let center_y = exact_u32_to_f32(y) + 0.5;
+            if clip.is_some_and(|clip| center_y < clip.y0 || center_y >= clip.y1) {
+                continue;
+            }
+            for x in x0..x1 {
+                let center_x = exact_u32_to_f32(x) + 0.5;
+                if clip.is_some_and(|clip| center_x < clip.x0 || center_x >= clip.x1) {
+                    continue;
+                }
+                let coverage = mask.sample(center_x - origin_x, center_y - origin_y);
+                if coverage == 0.0 {
+                    continue;
+                }
+                blend_pixel(
+                    framebuffer,
+                    width,
+                    x,
+                    y,
+                    premultiplied.scaled_coverage(coverage),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Converts a mask offset to binary32. Mask edges are bounded by the atlas, so the
+/// integer is exactly representable.
+#[inline]
+fn mask_offset(value: i32) -> f32 {
+    #[allow(clippy::cast_precision_loss)] // bounded by the glyph atlas edge limit
+    let converted = value as f32;
+    converted
 }
 
 fn blend_pixel(
@@ -398,6 +489,62 @@ mod tests {
         let second = CpuRasterizer::new().rasterize(&scene)?;
         assert_eq!(first, second);
         assert!(first.pixels.iter().any(|v| *v != 0 && *v != 255));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_run_composites_its_mask_at_the_pen_origin() -> Result<(), RasterError> {
+        let mask = std::sync::Arc::new(crate::glyph::GlyphMask {
+            left: 1,
+            top: 1,
+            width: 2,
+            height: 2,
+            coverage: vec![255; 4],
+        });
+        let scene = DisplayScene::new(
+            8,
+            8,
+            LinearColor::WHITE,
+            vec![DisplayCommand::GlyphRun {
+                glyphs: vec![GlyphPlacement {
+                    mask,
+                    x: 2.0,
+                    y: 2.0,
+                }],
+                color: LinearColor::BLACK,
+                clip: None,
+            }],
+        )?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        // Origin (2,2) plus the mask's (1,1) offset puts ink on (3,3)..(4,4).
+        assert_eq!(image.pixel(3, 3), Some([0, 0, 0, 255]));
+        assert_eq!(image.pixel(4, 4), Some([0, 0, 0, 255]));
+        assert_eq!(image.pixel(2, 2), Some([255, 255, 255, 255]));
+        assert_eq!(image.pixel(5, 3), Some([255, 255, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_run_with_no_glyphs_paints_nothing() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            4,
+            4,
+            LinearColor::WHITE,
+            vec![DisplayCommand::GlyphRun {
+                glyphs: Vec::new(),
+                color: LinearColor::BLACK,
+                clip: None,
+            }],
+        )?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        assert!(
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [255, 255, 255, 255])
+        );
         Ok(())
     }
 }

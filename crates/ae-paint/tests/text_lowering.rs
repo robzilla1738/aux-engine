@@ -1,0 +1,474 @@
+//! Glyph-run and text-decoration lowering.
+//!
+//! These are engine tests: they pin how a paint display item becomes raster
+//! commands. Glyph masks are synthetic here so each assertion isolates lowering
+//! geometry; the real face-to-atlas path is covered end to end by
+//! `ae-shell-headless`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ae_base::SlotAllocator;
+use ae_paint::{
+    DecorationGeometry, DecorationMetric, DecorationMetrics, DisplayItem, DisplayItemKind,
+    DisplayList, FontFaceId, GlyphRun, PaintError, PaintPropertyTrees, ShapedGlyph, TextDecoration,
+    TextDecorationLine, TextDecorationStyle, TextProvider, lower_display_list,
+    lower_display_list_with_text,
+};
+use ae_raster::{Color, CpuRasterizer, DisplayCommand, GlyphMask, LinearColor, Rect};
+
+type TestResult = Result<(), String>;
+
+const BASELINE: f32 = 20.0;
+const RUN_X0: f32 = 0.0;
+const RUN_X1: f32 = 20.0;
+
+fn color(rgba: (u8, u8, u8, u8)) -> Result<LinearColor, String> {
+    Color::srgb(
+        f32::from(rgba.0) / 255.0,
+        f32::from(rgba.1) / 255.0,
+        f32::from(rgba.2) / 255.0,
+        f32::from(rgba.3) / 255.0,
+    )
+    .map(Color::to_linear_srgb)
+    .map_err(|err| err.to_string())
+}
+
+fn black() -> LinearColor {
+    LinearColor::BLACK
+}
+
+fn bounds() -> Result<Rect, String> {
+    Rect::new(RUN_X0, 0.0, RUN_X1, 24.0).map_err(|err| err.to_string())
+}
+
+fn face() -> FontFaceId {
+    FontFaceId {
+        families: vec!["Aux Mono".to_owned()],
+        weight: 400,
+        italic: false,
+        stretch: 100.0,
+        size_px: 16.0,
+    }
+}
+
+fn glyph(id: u32, x: f32, y: f32) -> ShapedGlyph {
+    ShapedGlyph {
+        glyph_id: id,
+        cluster: 0,
+        x,
+        y,
+        advance: 16.0,
+        missing: false,
+    }
+}
+
+fn missing_glyph(x: f32, y: f32) -> ShapedGlyph {
+    ShapedGlyph {
+        glyph_id: u32::MAX,
+        cluster: 0,
+        x,
+        y,
+        advance: 16.0,
+        missing: true,
+    }
+}
+
+fn run(glyphs: Vec<ShapedGlyph>, decorations: Vec<TextDecoration>) -> Result<GlyphRun, String> {
+    Ok(GlyphRun {
+        bounds: bounds()?,
+        face: face(),
+        color: black(),
+        baseline: BASELINE,
+        glyphs,
+        decorations,
+    })
+}
+
+fn decoration(
+    line: TextDecorationLine,
+    style: TextDecorationStyle,
+    thickness: DecorationMetric,
+    offset: DecorationMetric,
+) -> Result<TextDecoration, String> {
+    Ok(TextDecoration {
+        line,
+        style,
+        color: color((0, 128, 0, 255))?,
+        thickness,
+        offset,
+    })
+}
+
+fn display_list(run: GlyphRun) -> Result<DisplayList, String> {
+    let mut allocator = SlotAllocator::new();
+    let slot = allocator.allocate().map_err(|err| err.to_string())?;
+    Ok(DisplayList {
+        items: vec![DisplayItem {
+            node: slot,
+            kind: DisplayItemKind::GlyphRun(run),
+            transform: ae_paint::TransformNodeId::ROOT,
+            clip: None,
+            effect: ae_paint::EffectNodeId::ROOT,
+            scroll: ae_paint::ScrollNodeId::ROOT,
+        }],
+    })
+}
+
+fn square_mask() -> GlyphMask {
+    GlyphMask {
+        left: 1,
+        top: -8,
+        width: 6,
+        height: 8,
+        coverage: vec![255; 48],
+    }
+}
+
+/// Synthetic provider: one shared mask per glyph id, with recorded lookups.
+struct Provider {
+    metrics: DecorationMetrics,
+    masks: HashMap<u32, Arc<GlyphMask>>,
+    lookups: Vec<(u32, u32)>,
+    opaque: bool,
+    failure: Option<String>,
+}
+
+impl Provider {
+    fn new() -> Self {
+        Self {
+            metrics: DecorationMetrics {
+                underline: DecorationGeometry {
+                    offset_px: 3.0,
+                    thickness_px: 1.0,
+                },
+                overline: DecorationGeometry {
+                    offset_px: -12.0,
+                    thickness_px: 1.0,
+                },
+                line_through: DecorationGeometry {
+                    offset_px: -6.0,
+                    thickness_px: 1.0,
+                },
+            },
+            masks: HashMap::new(),
+            lookups: Vec::new(),
+            opaque: true,
+            failure: None,
+        }
+    }
+}
+
+impl TextProvider for Provider {
+    fn face_key(&mut self, _face: &FontFaceId) -> Option<u32> {
+        Some(0)
+    }
+
+    fn glyph_mask(
+        &mut self,
+        _face_key: u32,
+        glyph_id: u32,
+        _device_ppem: f32,
+    ) -> Result<Option<Arc<GlyphMask>>, PaintError> {
+        self.lookups.push((glyph_id, 0));
+        if let Some(reason) = self.failure.as_deref() {
+            return Err(PaintError::Unsupported(reason.to_owned()));
+        }
+        if !self.opaque {
+            return Ok(None);
+        }
+        let mask = self
+            .masks
+            .entry(glyph_id)
+            .or_insert_with(|| Arc::new(square_mask()));
+        Ok(Some(Arc::clone(mask)))
+    }
+
+    fn decoration_metrics(&mut self, _face_key: u32, _size_px: f32) -> Option<DecorationMetrics> {
+        Some(self.metrics)
+    }
+}
+
+fn lower_with(
+    list: &DisplayList,
+    provider: &mut Provider,
+) -> Result<ae_raster::DisplayScene, String> {
+    lower_display_list_with_text(
+        64,
+        64,
+        LinearColor::WHITE,
+        list,
+        &PaintPropertyTrees::new(),
+        provider,
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn glyph_commands(scene: &ae_raster::DisplayScene) -> Vec<&DisplayCommand> {
+    scene
+        .commands
+        .iter()
+        .filter(|command| matches!(command, DisplayCommand::GlyphRun { .. }))
+        .collect()
+}
+
+fn solid_rects(scene: &ae_raster::DisplayScene) -> Vec<Rect> {
+    scene
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            DisplayCommand::SolidRect { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn glyph_run_lowers_to_placed_masks() -> TestResult {
+    let list = display_list(run(
+        vec![glyph(3, 0.0, BASELINE), glyph(4, 16.0, BASELINE)],
+        Vec::new(),
+    )?)?;
+    let scene = lower_with(&list, &mut Provider::new())?;
+    let commands = glyph_commands(&scene);
+    assert_eq!(commands.len(), 1, "one run lowers to one glyph command");
+    let DisplayCommand::GlyphRun { glyphs, color, .. } = commands[0] else {
+        return Err("expected a glyph run command".to_owned());
+    };
+    assert_eq!(glyphs.len(), 2, "every drawable glyph is placed");
+    assert_eq!((glyphs[0].x, glyphs[0].y), (0.0, BASELINE));
+    assert_eq!((glyphs[1].x, glyphs[1].y), (16.0, BASELINE));
+    assert_eq!(*color, black());
+    assert!(!glyphs[0].mask.is_empty());
+    Ok(())
+}
+
+#[test]
+fn decorated_run_lowers_glyphs_then_rects_at_the_exact_offsets() -> TestResult {
+    let decorations = vec![
+        decoration(
+            TextDecorationLine::Underline,
+            TextDecorationStyle::Solid,
+            DecorationMetric::Px(2.0),
+            DecorationMetric::Px(3.0),
+        )?,
+        decoration(
+            TextDecorationLine::Overline,
+            TextDecorationStyle::Solid,
+            DecorationMetric::Auto,
+            DecorationMetric::Auto,
+        )?,
+        decoration(
+            TextDecorationLine::LineThrough,
+            TextDecorationStyle::Solid,
+            DecorationMetric::Auto,
+            DecorationMetric::Auto,
+        )?,
+    ];
+    let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
+    let scene = lower_with(&list, &mut Provider::new())?;
+
+    // Glyphs first, then each decoration line in payload order, so the lines paint
+    // over the ink exactly as CSS Text Decoration 4 §5.1 orders them.
+    let glyph_index = scene
+        .commands
+        .iter()
+        .position(|command| matches!(command, DisplayCommand::GlyphRun { .. }))
+        .ok_or("no glyph command")?;
+    let rects = solid_rects(&scene);
+    assert_eq!(rects.len(), 3, "one rect per decoration line");
+    assert!(glyph_index < 1, "glyphs paint first");
+    // Underline: computed 3 px offset, computed 2 px thickness, run width.
+    assert_eq!(
+        rects[0],
+        Rect::new(RUN_X0, 23.0, RUN_X1, 25.0).map_err(|e| e.to_string())?
+    );
+    // Overline: automatic offset from the face is 12 px above the baseline.
+    assert_eq!(
+        rects[1],
+        Rect::new(RUN_X0, 8.0, RUN_X1, 9.0).map_err(|e| e.to_string())?
+    );
+    // Line-through: automatic offset from the face is 6 px above the baseline.
+    assert_eq!(
+        rects[2],
+        Rect::new(RUN_X0, 14.0, RUN_X1, 15.0).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+#[test]
+fn decoration_colors_carry_the_run_alpha() -> TestResult {
+    let decorations = vec![decoration(
+        TextDecorationLine::Underline,
+        TextDecorationStyle::Solid,
+        DecorationMetric::Px(1.0),
+        DecorationMetric::Px(2.0),
+    )?];
+    let mut list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
+    let mut trees = PaintPropertyTrees::new();
+    let half = trees
+        .effects
+        .insert(
+            ae_paint::EffectNodeId::ROOT,
+            0.5,
+            ae_paint::FilterEffect::None,
+        )
+        .map_err(|err| err.to_string())?;
+    for item in &mut list.items {
+        item.effect = half;
+    }
+    let scene = lower_display_list_with_text(
+        64,
+        64,
+        LinearColor::WHITE,
+        &list,
+        &trees,
+        &mut Provider::new(),
+    )
+    .map_err(|err| err.to_string())?;
+    let expected = color((0, 128, 0, 255))?;
+    let found = scene
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            DisplayCommand::SolidRect { color, .. } => Some(*color),
+            _ => None,
+        })
+        .ok_or("no decoration rect")?;
+    assert!(
+        (found.a - expected.a * 0.5).abs() <= 1.0e-6,
+        "decoration alpha {} must be the run opacity times the color alpha {}",
+        found.a,
+        expected.a
+    );
+    assert!((found.r - expected.r).abs() <= 1.0e-6);
+    Ok(())
+}
+
+#[test]
+fn missing_glyphs_draw_nothing() -> TestResult {
+    let list = display_list(run(
+        vec![missing_glyph(0.0, BASELINE), missing_glyph(16.0, BASELINE)],
+        Vec::new(),
+    )?)?;
+    let mut provider = Provider::new();
+    let scene = lower_with(&list, &mut provider)?;
+    assert!(
+        glyph_commands(&scene).is_empty(),
+        "the missing sentinel must not reach the raster layer"
+    );
+    assert!(provider.lookups.is_empty(), "no mask is requested for it");
+    Ok(())
+}
+
+#[test]
+fn repeated_glyphs_share_one_mask() -> TestResult {
+    let list = display_list(run(
+        vec![glyph(7, 0.0, BASELINE), glyph(7, 16.0, BASELINE)],
+        Vec::new(),
+    )?)?;
+    let scene = lower_with(&list, &mut Provider::new())?;
+    let DisplayCommand::GlyphRun { glyphs, .. } = glyph_commands(&scene)[0] else {
+        return Err("expected a glyph run".to_owned());
+    };
+    assert_eq!(glyphs.len(), 2);
+    assert!(
+        Arc::ptr_eq(&glyphs[0].mask, &glyphs[1].mask),
+        "a repeated glyph reuses one cached mask"
+    );
+    Ok(())
+}
+
+#[test]
+fn font_free_lowering_reports_the_typed_gap() -> TestResult {
+    let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?)?;
+    let result = lower_display_list(
+        64,
+        64,
+        LinearColor::WHITE,
+        &list,
+        &PaintPropertyTrees::new(),
+    );
+    match result {
+        Err(PaintError::Unsupported(message)) => {
+            assert!(
+                message.contains("font set"),
+                "expected the missing-font-set gap, got {message}"
+            );
+            Ok(())
+        }
+        Err(other) => Err(format!("expected a typed unsupported error, got {other}")),
+        Ok(_) => Err("glyph runs must not lower without a text provider".to_owned()),
+    }
+}
+
+#[test]
+fn a_glyph_the_face_cannot_draw_is_reported_not_dropped() -> TestResult {
+    let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?)?;
+    let mut provider = Provider::new();
+    provider.opaque = false;
+    match lower_with(&list, &mut provider) {
+        Err(message) => {
+            assert!(
+                message.contains("no glyph outline"),
+                "expected the missing-outline gap, got {message}"
+            );
+            Ok(())
+        }
+        Ok(_) => Err("an unresolvable glyph must be a typed error".to_owned()),
+    }
+}
+
+#[test]
+fn provider_errors_propagate_instead_of_becoming_missing_glyphs() -> TestResult {
+    let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], Vec::new())?)?;
+    let mut provider = Provider::new();
+    provider.failure =
+        Some("variable-font outlines are not keyed by instance coordinates yet".to_owned());
+    match lower_with(&list, &mut provider) {
+        Err(message) => {
+            assert!(
+                message.contains("variable-font"),
+                "the provider's reason must survive lowering, got {message}"
+            );
+            Ok(())
+        }
+        Ok(_) => Err("a provider error must not degrade to a missing glyph".to_owned()),
+    }
+}
+
+#[test]
+fn non_solid_decorations_are_reported_not_approximated() -> TestResult {
+    let decorations = vec![decoration(
+        TextDecorationLine::Underline,
+        TextDecorationStyle::Dashed,
+        DecorationMetric::Auto,
+        DecorationMetric::Auto,
+    )?];
+    let list = display_list(run(vec![glyph(3, 0.0, BASELINE)], decorations)?)?;
+    match lower_with(&list, &mut Provider::new()) {
+        Err(message) => {
+            assert!(
+                message.contains("Dashed"),
+                "expected the dashed-decoration gap, got {message}"
+            );
+            Ok(())
+        }
+        Ok(_) => Err("dashed decorations must not lower to a solid rect".to_owned()),
+    }
+}
+
+#[test]
+fn lowered_text_ink_reaches_the_raster() -> TestResult {
+    let list = display_list(run(vec![glyph(3, 4.0, BASELINE)], Vec::new())?)?;
+    let scene = lower_with(&list, &mut Provider::new())?;
+    let image = CpuRasterizer::new()
+        .rasterize(&scene)
+        .map_err(|err| err.to_string())?;
+    // Mask: left 1, top -8, 6x8 at pen (4, 20) covers x 5..11, y 12..20.
+    let inside = image.pixel(8, 16).ok_or("inside pixel")?;
+    let outside = image.pixel(30, 30).ok_or("outside pixel")?;
+    assert_eq!(inside, [0, 0, 0, 255], "the mask must paint text ink");
+    assert_eq!(outside, [255, 255, 255, 255], "the margin stays white");
+    Ok(())
+}

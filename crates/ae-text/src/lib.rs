@@ -28,7 +28,8 @@ pub use discovery::{
 };
 pub use error::TextError;
 pub use face::{
-    Face, FontQuery, FontSet, GenericFamily, Variation, builtin_face, parse_variation_settings,
+    Face, FontQuery, FontSet, GenericFamily, GlyphOutline, OutlineCommand, OutlineSink, Variation,
+    builtin_face, parse_variation_settings,
 };
 pub use linebreak::{
     BreakPoint, LineBreakRule, WordBreak, WrapOptions, line_break_opportunities, line_breaks,

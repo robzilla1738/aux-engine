@@ -28,7 +28,10 @@ pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
     DisplayItem, DisplayItemKind, DisplayList, HitTestResult, PaintPropertyTrees, hit_test,
 };
-pub use lower::lower_display_list;
+pub use lower::{
+    DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
+    lower_display_list_with_text,
+};
 pub use properties::{
     ClipNode, ClipNodeId, ClipShape, ClipTree, EffectNode, EffectNodeId, EffectTree, FilterEffect,
     ScrollNode, ScrollNodeId, ScrollTree, TransformNode, TransformNodeId, TransformTree,

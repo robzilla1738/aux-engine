@@ -2,9 +2,12 @@
 //!
 //! Spec: Aux Engine SPEC §13 (`PaintNG` display lists and hybrid raster tiers).
 
+use std::sync::Arc;
+
 use crate::RasterError;
 use crate::color::LinearColor;
 use crate::geometry::Rect;
+use crate::glyph::GlyphMask;
 use crate::path::{FillRule, Path};
 
 /// Tightly packed non-premultiplied RGBA8 image in row-major top-to-bottom order.
@@ -118,6 +121,17 @@ impl LinearGradient {
     }
 }
 
+/// One placed glyph: a cached coverage mask at a device-space pen origin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphPlacement {
+    /// Coverage mask for this glyph at the run's device size.
+    pub mask: Arc<GlyphMask>,
+    /// Pen origin `x` in device pixels (the glyph origin on the baseline).
+    pub x: f32,
+    /// Pen origin `y` in device pixels.
+    pub y: f32,
+}
+
 /// One raster display command in exact paint order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
@@ -150,6 +164,17 @@ pub enum DisplayCommand {
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
+    /// Placed glyph masks filled with one run color.
+    ///
+    /// Spec: CSS Text 3 §4 (glyph positioning), CSS Color 4 §4 (text fill color).
+    GlyphRun {
+        /// Glyphs in paint order, each with its own cached mask.
+        glyphs: Vec<GlyphPlacement>,
+        /// Linear-light straight-alpha text color.
+        color: LinearColor,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
 }
 
 impl DisplayCommand {
@@ -159,7 +184,8 @@ impl DisplayCommand {
         match *self {
             Self::SolidRect { clip, .. }
             | Self::LinearGradientRect { clip, .. }
-            | Self::FillPath { clip, .. } => clip,
+            | Self::FillPath { clip, .. }
+            | Self::GlyphRun { clip, .. } => clip,
         }
     }
 }
@@ -227,6 +253,28 @@ impl DisplayScene {
                 DisplayCommand::FillPath { clip, .. } => {
                     if let Some(clip) = clip {
                         validate_rect(*clip, "path clip")?;
+                    }
+                }
+                DisplayCommand::GlyphRun { glyphs, clip, .. } => {
+                    if let Some(clip) = clip {
+                        validate_rect(*clip, "glyph run clip")?;
+                    }
+                    for glyph in glyphs {
+                        if !glyph.x.is_finite() || !glyph.y.is_finite() {
+                            return Err(RasterError::Validation(
+                                "glyph placement origins must be finite".into(),
+                            ));
+                        }
+                        let expected = usize::try_from(glyph.mask.width).ok().and_then(|width| {
+                            usize::try_from(glyph.mask.height)
+                                .ok()
+                                .and_then(|height| width.checked_mul(height))
+                        });
+                        if expected != Some(glyph.mask.coverage.len()) {
+                            return Err(RasterError::Validation(
+                                "glyph mask coverage length does not match its dimensions".into(),
+                            ));
+                        }
                     }
                 }
             }

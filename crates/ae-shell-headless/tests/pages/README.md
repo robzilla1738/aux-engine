@@ -38,6 +38,7 @@ Review the PNG diff before committing a regenerated golden.
 - Line breaking does not split between adjacent inline siblings at this revision, so each
   decorated run in `inline.html` is the only child of its paragraph and stays inside the
   canvas.
-- The builtin face draws every ASCII glyph as the same hollow box. Text ink is therefore
-  deterministic box ink; the fixtures still exercise shaping, wrapping, baselines,
-  decoration metrics, and the glyph atlas.
+- The builtin face draws printable ASCII as a hand-written 5x8 pixel font: every
+  glyph is a distinct outline, `.notdef` is a slashed box, and U+0020 is blank. Text
+  ink therefore differs per character while advances stay one em, so `inline.html`
+  exercises real letterforms rather than repeated box ink.

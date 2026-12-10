@@ -6,10 +6,15 @@
 //! 1..=95, every glyph advances 1000 units on a 1000-unit em, ascent is 800, and
 //! descent is -200. At 20px that is 20px per character, 16px ascent, and 4px descent.
 //!
-//! Every glyph except U+0020 draws the same hollow box (the `.notdef` shape), so a
-//! face used as a last resort paints visible text instead of silently rendering
-//! blank. The box advances identically to the empty outline it replaces, so layout
-//! geometry is unchanged; only the ink differs.
+//! Printable ASCII is a hand-written 5x8 pixel font. Each glyph is five columns of
+//! 140 font units and eight rows of 100 units: the first seven rows rise from the
+//! alphabetic baseline and the eighth row is the descender row. Each horizontal run
+//! of set pixels becomes a clockwise rectangle contour, and the non-zero winding
+//! rule fills the letterform, so a page of text draws distinct shapes instead of a
+//! wall of boxes.
+//! Glyph 0 is `.notdef`: a hollow box with a diagonal slash, reserved for scalars
+//! the cmap does not cover and deliberately unlike any letter. U+0020 keeps an
+//! empty outline. Advances and line metrics are unchanged from the original face.
 
 use crate::error::TextError;
 
@@ -20,48 +25,463 @@ const ADVANCE_I16: i16 = 1000;
 const ASCENT: i16 = 800;
 const DESCENT: i16 = -200;
 
-/// Outer ring of the `.notdef` box, in font units, `y` up, clockwise.
-const BOX_OUTER: [(i16, i16); 4] = [(150, 700), (850, 700), (850, -100), (150, -100)];
+/// Columns in one bitmap glyph.
+const BITMAP_COLUMNS: usize = 5;
 
-/// Counter (hole) of the `.notdef` box, counter-clockwise so the non-zero winding
-/// rule punches it out.
-const BOX_INNER: [(i16, i16); 4] = [(300, 550), (300, 50), (700, 50), (700, 550)];
+/// Rows in one bitmap glyph: seven above the baseline plus one descender row.
+const BITMAP_ROWS: usize = 8;
 
-/// Byte length of one simple `glyf` record: 10-byte header, two `u16` contour
-/// ends, zero instructions, eight on-curve flags, and eight 16-bit deltas per axis.
-const BOX_GLYPH_LEN: usize = 56;
+/// Font units per bitmap column. Five columns span 700 units, the same width as
+/// the `.notdef` box.
+const CELL_WIDTH: i16 = 140;
 
-/// [`BOX_GLYPH_LEN`] as an SFNT offset arithmetic operand.
-const BOX_GLYPH_LEN_U32: u32 = 56;
+/// Font units per bitmap row.
+const CELL_HEIGHT: i16 = 100;
 
-/// The `.notdef` box as a TrueType simple glyph record.
+/// Rows above the baseline. Row 7 is the descender row, so the last inked row of
+/// a capital sits on the baseline and row 7 hangs below it.
+const BASELINE_ROW: i16 = 7;
+
+/// Left edge of every glyph's pixel grid in font units. The grid spans 150..850,
+/// the same horizontal extent as the `.notdef` box.
+const GRID_LEFT: i16 = 150;
+
+/// One point loop in font units, `y` up. Bitmap pixels are emitted clockwise, and
+/// the `.notdef` counter travels counter-clockwise so it punches a hole.
+type Ring = [(i16, i16); 4];
+
+/// The `.notdef` glyph: a hollow box with a diagonal slash through the counter.
 ///
-/// Spec: OpenType `glyf` (simple glyph description).
-fn box_glyph() -> Vec<u8> {
-    let points: Vec<(i16, i16)> = BOX_OUTER.iter().chain(BOX_INNER.iter()).copied().collect();
-    let mut glyph = Vec::with_capacity(BOX_GLYPH_LEN);
-    push_i16(&mut glyph, 2);
-    push_i16(&mut glyph, 150);
-    push_i16(&mut glyph, -100);
-    push_i16(&mut glyph, 850);
-    push_i16(&mut glyph, 700);
-    push_u16(&mut glyph, 3);
-    push_u16(&mut glyph, 7);
+/// The outer ring and the slash wind clockwise; the inner ring winds
+/// counter-clockwise. The slash overlaps both rings, so the non-zero rule keeps
+/// it solid while the counter between the rings stays open.
+const NOTDEF_RINGS: [Ring; 3] = [
+    [(150, 700), (850, 700), (850, -100), (150, -100)],
+    [(300, 550), (300, 50), (700, 50), (700, 550)],
+    [(650, 650), (750, 650), (450, -50), (350, -50)],
+];
+
+/// Bitmaps for printable ASCII, indexed by `scalar - 0x20`.
+///
+/// Each entry is eight `/`-separated rows of five cells, top row first. `#` is
+/// ink and `.` is background. Every glyph has its own shape; U+0020 is the only
+/// blank entry. Row 7 is below the alphabetic baseline, which is what gives
+/// `g`, `j`, `p`, `q`, `y`, and the comma their descenders.
+const GLYPHS: [&str; 95] = [
+    // U+0020 SPACE
+    "...../...../...../...../...../...../...../.....",
+    // U+0021 !
+    "..#../..#../..#../..#../..#../...../..#../.....",
+    // U+0022 "
+    ".#.#./.#.#./.#.#./...../...../...../...../.....",
+    // U+0023 #
+    ".#.#./.#.#./#####/.#.#./#####/.#.#./.#.#./.....",
+    // U+0024 $
+    "..#../.####/#.#../.###./..#.#/####./..#../.....",
+    // U+0025 %
+    "##..#/##.#./...#./..#../.#.../.#.##/#..##/.....",
+    // U+0026 &
+    ".##../#..#./#.#../.#.../#.#.#/#..#./.##.#/.....",
+    // U+0027 '
+    "..#../..#../.#.../...../...../...../...../.....",
+    // U+0028 (
+    "...#./..#../.#.../.#.../.#.../..#../...#./.....",
+    // U+0029 )
+    ".#.../..#../...#./...#./...#./..#../.#.../.....",
+    // U+002A *
+    "...../..#../#.#.#/.###./#.#.#/..#../...../.....",
+    // U+002B +
+    "...../..#../..#../#####/..#../..#../...../.....",
+    // U+002C ,
+    "...../...../...../...../...../..#../..#../.#...",
+    // U+002D -
+    "...../...../...../#####/...../...../...../.....",
+    // U+002E .
+    "...../...../...../...../...../.##../.##../.....",
+    // U+002F /
+    "....#/...#./...#./..#../.#.../.#.../#..../.....",
+    // U+0030 0
+    ".###./#...#/#..##/#.#.#/##..#/#...#/.###./.....",
+    // U+0031 1
+    "..#../.##../..#../..#../..#../..#../.###./.....",
+    // U+0032 2
+    ".###./#...#/....#/...#./..#../.#.../#####/.....",
+    // U+0033 3
+    "#####/...#./..#../...#./....#/#...#/.###./.....",
+    // U+0034 4
+    "...#./..##./.#.#./#..#./#####/...#./...#./.....",
+    // U+0035 5
+    "#####/#..../####./....#/....#/#...#/.###./.....",
+    // U+0036 6
+    "..##./.#.../#..../####./#...#/#...#/.###./.....",
+    // U+0037 7
+    "#####/....#/...#./..#../.#.../.#.../.#.../.....",
+    // U+0038 8
+    ".###./#...#/#...#/.###./#...#/#...#/.###./.....",
+    // U+0039 9
+    ".###./#...#/#...#/.####/....#/...#./.##../.....",
+    // U+003A :
+    "...../...../.##../.##../...../.##../.##../.....",
+    // U+003B ;
+    "...../...../.##../.##../...../.##../..#../.#...",
+    // U+003C <
+    "...#./..#../.#.../#..../.#.../..#../...#./.....",
+    // U+003D =
+    "...../...../#####/...../#####/...../...../.....",
+    // U+003E >
+    ".#.../..#../...#./....#/...#./..#../.#.../.....",
+    // U+003F ?
+    ".###./#...#/....#/...#./..#../...../..#../.....",
+    // U+0040 @
+    ".###./#...#/#.###/#.#.#/#.###/#..../.###./.....",
+    // U+0041 A
+    "..#../.#.#./#...#/#...#/#####/#...#/#...#/.....",
+    // U+0042 B
+    "####./#...#/#...#/####./#...#/#...#/####./.....",
+    // U+0043 C
+    ".###./#...#/#..../#..../#..../#...#/.###./.....",
+    // U+0044 D
+    "####./#...#/#...#/#...#/#...#/#...#/####./.....",
+    // U+0045 E
+    "#####/#..../#..../####./#..../#..../#####/.....",
+    // U+0046 F
+    "#####/#..../#..../####./#..../#..../#..../.....",
+    // U+0047 G
+    ".###./#...#/#..../#.###/#...#/#...#/.####/.....",
+    // U+0048 H
+    "#...#/#...#/#...#/#####/#...#/#...#/#...#/.....",
+    // U+0049 I
+    ".###./..#../..#../..#../..#../..#../.###./.....",
+    // U+004A J
+    "..###/...#./...#./...#./...#./...#./.##../.....",
+    // U+004B K
+    "#...#/#..#./#.#../##.../#.#../#..#./#...#/.....",
+    // U+004C L
+    "#..../#..../#..../#..../#..../#..../#####/.....",
+    // U+004D M
+    "#...#/##.##/#.#.#/#.#.#/#...#/#...#/#...#/.....",
+    // U+004E N
+    "#...#/##..#/#.#.#/#.#.#/#..##/#...#/#...#/.....",
+    // U+004F O
+    ".###./#...#/#...#/#...#/#...#/#...#/.###./.....",
+    // U+0050 P
+    "####./#...#/#...#/####./#..../#..../#..../.....",
+    // U+0051 Q
+    ".###./#...#/#...#/#...#/#.#.#/#..#./.##.#/.....",
+    // U+0052 R
+    "####./#...#/#...#/####./#.#../#..#./#...#/.....",
+    // U+0053 S
+    ".####/#..../#..../.###./....#/....#/####./.....",
+    // U+0054 T
+    "#####/..#../..#../..#../..#../..#../..#../.....",
+    // U+0055 U
+    "#...#/#...#/#...#/#...#/#...#/#...#/.###./.....",
+    // U+0056 V
+    "#...#/#...#/#...#/#...#/#...#/.#.#./..#../.....",
+    // U+0057 W
+    "#...#/#...#/#...#/#.#.#/#.#.#/##.##/#...#/.....",
+    // U+0058 X
+    "#...#/#...#/.#.#./..#../.#.#./#...#/#...#/.....",
+    // U+0059 Y
+    "#...#/#...#/.#.#./..#../..#../..#../..#../.....",
+    // U+005A Z
+    "#####/....#/...#./..#../.#.../#..../#####/.....",
+    // U+005B [
+    ".###./.#.../.#.../.#.../.#.../.#.../.###./.....",
+    // U+005C \
+    "#..../.#.../.#.../..#../...#./...#./....#/.....",
+    // U+005D ]
+    ".###./...#./...#./...#./...#./...#./.###./.....",
+    // U+005E ^
+    "..#../.#.#./#...#/...../...../...../...../.....",
+    // U+005F _
+    "...../...../...../...../...../...../...../#####",
+    // U+0060 `
+    ".#.../..#../...#./...../...../...../...../.....",
+    // U+0061 a
+    "...../...../.###./....#/.####/#...#/.####/.....",
+    // U+0062 b
+    "#..../#..../####./#...#/#...#/#...#/####./.....",
+    // U+0063 c
+    "...../...../.###./#...#/#..../#...#/.###./.....",
+    // U+0064 d
+    "....#/....#/.####/#...#/#...#/#...#/.####/.....",
+    // U+0065 e
+    "...../...../.###./#...#/#####/#..../.###./.....",
+    // U+0066 f
+    "..##./.#.../.#.../####./.#.../.#.../.#.../.....",
+    // U+0067 g
+    "...../...../.###./#...#/#...#/.####/....#/.###.",
+    // U+0068 h
+    "#..../#..../####./#...#/#...#/#...#/#...#/.....",
+    // U+0069 i
+    "..#../...../..#../..#../..#../..#../..#../.....",
+    // U+006A j
+    "...#./...../...#./...#./...#./...#./...#./.##..",
+    // U+006B k
+    "#..../#..../#..#./#.#../##.../#.#../#..#./.....",
+    // U+006C l
+    ".##../..#../..#../..#../..#../..#../..##./.....",
+    // U+006D m
+    "...../...../##.#./#.#.#/#.#.#/#.#.#/#.#.#/.....",
+    // U+006E n
+    "...../...../####./#...#/#...#/#...#/#...#/.....",
+    // U+006F o
+    "...../...../.###./#...#/#...#/#...#/.###./.....",
+    // U+0070 p
+    "...../...../####./#...#/#...#/####./#..../#....",
+    // U+0071 q
+    "...../...../.####/#...#/#...#/.####/....#/....#",
+    // U+0072 r
+    "...../...../#.##./##..#/#..../#..../#..../.....",
+    // U+0073 s
+    "...../...../.####/#..../.###./....#/####./.....",
+    // U+0074 t
+    ".#.../.#.../####./.#.../.#.../.#..#/..##./.....",
+    // U+0075 u
+    "...../...../#...#/#...#/#...#/#..##/.##.#/.....",
+    // U+0076 v
+    "...../...../#...#/#...#/#...#/.#.#./..#../.....",
+    // U+0077 w
+    "...../...../#...#/#...#/#.#.#/#.#.#/.#.#./.....",
+    // U+0078 x
+    "...../...../#...#/.#.#./..#../.#.#./#...#/.....",
+    // U+0079 y
+    "...../...../#...#/#...#/#...#/.####/....#/.###.",
+    // U+007A z
+    "...../...../#####/...#./..#../.#.../#####/.....",
+    // U+007B {
+    "..##./.#.../.#.../#..../.#.../.#.../..##./.....",
+    // U+007C |
+    "..#../..#../..#../..#../..#../..#../..#../.....",
+    // U+007D }
+    ".##../...#./...#./....#/...#./...#./.##../.....",
+    // U+007E ~
+    "...../...../.#..#/#.##./...../...../...../.....",
+];
+
+/// One glyph's parsed ink, top row first.
+type Bitmap = [[bool; BITMAP_COLUMNS]; BITMAP_ROWS];
+
+/// Parses one [`GLYPHS`] entry into its pixel grid.
+///
+/// # Errors
+/// Returns [`TextError::FontData`] when the entry is not exactly eight rows of
+/// five `#`/`.` cells, which keeps a typo in the table from producing a
+/// silently wrong face.
+fn glyph_bitmap(index: usize) -> Result<Bitmap, TextError> {
+    let art = GLYPHS.get(index).ok_or(TextError::FontData)?;
+    let mut bitmap = [[false; BITMAP_COLUMNS]; BITMAP_ROWS];
+    let mut rows = art.split('/');
+    for row in &mut bitmap {
+        let art_row = rows.next().ok_or(TextError::FontData)?;
+        if art_row.len() != BITMAP_COLUMNS {
+            return Err(TextError::FontData);
+        }
+        for (cell, shape) in row.iter_mut().zip(art_row.bytes()) {
+            *cell = match shape {
+                b'#' => true,
+                b'.' => false,
+                _ => return Err(TextError::FontData),
+            };
+        }
+    }
+    if rows.next().is_some() {
+        return Err(TextError::FontData);
+    }
+    Ok(bitmap)
+}
+
+/// A clockwise rectangle ring from its top-left and bottom-right corners.
+fn rectangle(left: i16, top: i16, right: i16, bottom: i16) -> Ring {
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+}
+
+/// Joins each row's adjacent ink cells into one rectangle.
+///
+/// Horizontal runs keep the contour count low and every ring winds the same way,
+/// so touching and overlapping rectangles fill as one shape under the non-zero
+/// winding rule.
+///
+/// # Errors
+/// Returns [`TextError::FontData`] when a bitmap index or coordinate does not fit
+/// the font-unit encoding.
+fn bitmap_rings(bitmap: &Bitmap) -> Result<Vec<Ring>, TextError> {
+    let mut rings = Vec::new();
+    for (row, cells) in bitmap.iter().enumerate() {
+        let row = i16::try_from(row).map_err(|_| TextError::FontData)?;
+        let top = (BASELINE_ROW - row)
+            .checked_mul(CELL_HEIGHT)
+            .ok_or(TextError::FontData)?;
+        let bottom = top.checked_sub(CELL_HEIGHT).ok_or(TextError::FontData)?;
+        let mut column = 0;
+        while column < BITMAP_COLUMNS {
+            if !cells[column] {
+                column = column.saturating_add(1);
+                continue;
+            }
+            let start = column;
+            while column < BITMAP_COLUMNS && cells[column] {
+                column = column.saturating_add(1);
+            }
+            let left = GRID_LEFT
+                .checked_add(
+                    i16::try_from(start)
+                        .map_err(|_| TextError::FontData)?
+                        .checked_mul(CELL_WIDTH)
+                        .ok_or(TextError::FontData)?,
+                )
+                .ok_or(TextError::FontData)?;
+            let right = left
+                .checked_add(
+                    i16::try_from(column - start)
+                        .map_err(|_| TextError::FontData)?
+                        .checked_mul(CELL_WIDTH)
+                        .ok_or(TextError::FontData)?,
+                )
+                .ok_or(TextError::FontData)?;
+            rings.push(rectangle(left, top, right, bottom));
+        }
+    }
+    Ok(rings)
+}
+
+/// One encoded glyph and the horizontal origin its outline implies.
+struct EncodedGlyph {
+    /// The simple `glyf` record, or empty for a glyph with no ink.
+    record: Vec<u8>,
+    /// Minimum `x` of the outline in font units, or zero for an empty glyph.
+    ///
+    /// Skrifa normalizes a scaled outline so this point lands at the `hmtx` left
+    /// side bearing (`FreeType`'s phantom-point shift), so `hmtx` must record the
+    /// same value. A stale `150` would slide every glyph whose ink does not start
+    /// in column 0 to the left by the difference.
+    x_min: i16,
+}
+
+/// Encodes one simple `glyf` record: 10-byte header, contour end points, no
+/// instructions, one on-curve flag per point, then the 16-bit x and y deltas.
+///
+/// An empty ring list yields a zero-length record, which `loca` maps to an empty
+/// glyph.
+///
+/// # Errors
+/// Returns [`TextError::FontData`] when a contour or delta does not fit its
+/// 16-bit field.
+fn encode_glyph(rings: &[Ring]) -> Result<EncodedGlyph, TextError> {
+    if rings.is_empty() {
+        return Ok(EncodedGlyph {
+            record: Vec::new(),
+            x_min: 0,
+        });
+    }
+    let contours = i16::try_from(rings.len()).map_err(|_| TextError::FontData)?;
+    let points = rings.len().checked_mul(4).ok_or(TextError::FontData)?;
+    let first = rings.first().ok_or(TextError::FontData)?;
+    let mut x_min = first[0].0;
+    let mut y_min = first[0].1;
+    let mut x_max = x_min;
+    let mut y_max = y_min;
+    for ring in rings {
+        for &(x, y) in ring {
+            x_min = x_min.min(x);
+            x_max = x_max.max(x);
+            y_min = y_min.min(y);
+            y_max = y_max.max(y);
+        }
+    }
+
+    let mut glyph = Vec::with_capacity(10 + rings.len() * 2 + points * 5);
+    push_i16(&mut glyph, contours);
+    push_i16(&mut glyph, x_min);
+    push_i16(&mut glyph, y_min);
+    push_i16(&mut glyph, x_max);
+    push_i16(&mut glyph, y_max);
+    for index in 0..rings.len() {
+        let end = index.checked_mul(4).and_then(|at| at.checked_add(3));
+        push_u16(
+            &mut glyph,
+            u16::try_from(end.ok_or(TextError::FontData)?).map_err(|_| TextError::FontData)?,
+        );
+    }
     push_u16(&mut glyph, 0);
-    // Every point is on-curve with 16-bit (not short, not same) deltas.
-    glyph.extend(std::iter::repeat_n(0x01, points.len()));
-    let mut previous = (0i16, 0i16);
-    for (x, _) in &points {
-        push_i16(&mut glyph, x - previous.0);
-        previous.0 = *x;
+    glyph.extend(std::iter::repeat_n(0x01, points));
+
+    let mut previous = 0i16;
+    for ring in rings {
+        for &(x, _) in ring {
+            push_i16(
+                &mut glyph,
+                x.checked_sub(previous).ok_or(TextError::FontData)?,
+            );
+            previous = x;
+        }
     }
-    previous = (0, 0);
-    for (_, y) in &points {
-        push_i16(&mut glyph, y - previous.1);
-        previous.1 = *y;
+    previous = 0;
+    for ring in rings {
+        for &(_, y) in ring {
+            push_i16(
+                &mut glyph,
+                y.checked_sub(previous).ok_or(TextError::FontData)?,
+            );
+            previous = y;
+        }
     }
-    debug_assert_eq!(glyph.len(), BOX_GLYPH_LEN);
-    glyph
+    Ok(EncodedGlyph {
+        record: glyph,
+        x_min,
+    })
+}
+
+/// The assembled glyphs in glyph order, plus the `maxp` limits they need.
+struct GlyphTable {
+    glyphs: Vec<EncodedGlyph>,
+    max_points: u16,
+    max_contours: u16,
+}
+
+impl GlyphTable {
+    /// Builds `.notdef`, the blank space, and one record per printable scalar.
+    ///
+    /// # Errors
+    /// Returns [`TextError::FontData`] when a bitmap is malformed or a glyph does
+    /// not fit the TrueType encoding.
+    fn build() -> Result<Self, TextError> {
+        let mut glyphs = Vec::with_capacity(usize::from(GLYPH_COUNT));
+        glyphs.push(encode_glyph(&NOTDEF_RINGS)?);
+        glyphs.push(encode_glyph(&[])?);
+        let mut max_points =
+            u16::try_from(NOTDEF_RINGS.len() * 4).map_err(|_| TextError::FontData)?;
+        let mut max_contours =
+            u16::try_from(NOTDEF_RINGS.len()).map_err(|_| TextError::FontData)?;
+        for index in 1..GLYPHS.len() {
+            let bitmap = glyph_bitmap(index)?;
+            let rings = bitmap_rings(&bitmap)?;
+            let points =
+                u16::try_from(rings.len().saturating_mul(4)).map_err(|_| TextError::FontData)?;
+            let contours = u16::try_from(rings.len()).map_err(|_| TextError::FontData)?;
+            max_points = max_points.max(points);
+            max_contours = max_contours.max(contours);
+            glyphs.push(encode_glyph(&rings)?);
+        }
+        if glyphs.len() != usize::from(GLYPH_COUNT) {
+            return Err(TextError::FontData);
+        }
+        Ok(Self {
+            glyphs,
+            max_points,
+            max_contours,
+        })
+    }
+}
+
+/// The `glyf` table: every glyph record back to back in glyph order.
+fn glyf_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
+    let mut table = Vec::new();
+    for glyph in glyphs {
+        table.extend_from_slice(&glyph.record);
+    }
+    table
 }
 
 /// Builds the Aux Mono test face.
@@ -69,15 +489,16 @@ fn box_glyph() -> Vec<u8> {
 /// # Errors
 /// Returns [`TextError::FontData`] if a table offset does not fit in the SFNT directory.
 pub fn builtin_mono_font() -> Result<Vec<u8>, TextError> {
+    let glyphs = GlyphTable::build()?;
     let tables = [
         (*b"OS/2", os2_table()),
         (*b"cmap", cmap_table()),
-        (*b"glyf", glyf_table()),
+        (*b"glyf", glyf_table(&glyphs.glyphs)),
         (*b"head", head_table()),
         (*b"hhea", hhea_table()),
-        (*b"hmtx", hmtx_table()),
-        (*b"loca", loca_table()),
-        (*b"maxp", maxp_table()),
+        (*b"hmtx", hmtx_table(&glyphs.glyphs)),
+        (*b"loca", loca_table(&glyphs.glyphs)),
+        (*b"maxp", maxp_table(glyphs.max_points, glyphs.max_contours)),
         (*b"name", name_table()?),
         (*b"post", post_table()),
     ];
@@ -218,12 +639,12 @@ fn hhea_table() -> Vec<u8> {
     table
 }
 
-fn maxp_table() -> Vec<u8> {
+fn maxp_table(max_points: u16, max_contours: u16) -> Vec<u8> {
     let mut table = Vec::with_capacity(32);
     push_u32(&mut table, 0x0001_0000);
     push_u16(&mut table, GLYPH_COUNT);
-    push_u16(&mut table, 8);
-    push_u16(&mut table, 2);
+    push_u16(&mut table, max_points);
+    push_u16(&mut table, max_contours);
     push_u16(&mut table, 0);
     push_u16(&mut table, 0);
     push_u16(&mut table, 2);
@@ -238,43 +659,25 @@ fn maxp_table() -> Vec<u8> {
     table
 }
 
-/// Left side bearing in font units. It matches the box's `xMin`, so the scaler's
-/// left-side-bearing adjustment is zero and the outline draws where the glyph data
-/// places it.
-const LSB: i16 = 150;
-
-fn hmtx_table() -> Vec<u8> {
-    let mut table = Vec::with_capacity(usize::from(GLYPH_COUNT) * 4);
-    for _ in 0..GLYPH_COUNT {
+fn hmtx_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
+    let mut table = Vec::with_capacity(glyphs.len() * 4);
+    for glyph in glyphs {
         push_u16(&mut table, ADVANCE);
-        push_i16(&mut table, LSB);
+        push_i16(&mut table, glyph.x_min);
     }
     table
 }
 
-fn loca_table() -> Vec<u8> {
-    // `head.indexToLocFormat` is 1 (long offsets). Glyph 0 draws the box; glyph 1
-    // is U+0020 and stays empty, so glyphs 1 and 2 share their start offset.
-    let mut table = Vec::with_capacity((usize::from(GLYPH_COUNT) + 1) * 4);
-    for glyph in 0..=GLYPH_COUNT {
-        let offset = if glyph == 0 {
-            0
-        } else {
-            let records = u32::from(glyph).saturating_sub(1).max(1);
-            BOX_GLYPH_LEN_U32.saturating_mul(records)
-        };
+fn loca_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
+    // `head.indexToLocFormat` is 1 (long offsets). Glyph 0 draws `.notdef`; glyph
+    // 1 is U+0020 and stays empty, so its start offset equals glyph 2's start.
+    let mut table = Vec::with_capacity(glyphs.len().saturating_add(1) * 4);
+    let mut offset = 0u32;
+    push_u32(&mut table, offset);
+    for glyph in glyphs {
+        let length = u32::try_from(glyph.record.len()).unwrap_or(u32::MAX);
+        offset = offset.saturating_add(length);
         push_u32(&mut table, offset);
-    }
-    table
-}
-
-/// The `glyf` table: one box for `.notdef` and one for every mapped scalar except
-/// the space, in glyph order.
-fn glyf_table() -> Vec<u8> {
-    let drawn = 1 + (usize::from(GLYPH_COUNT) - 2);
-    let mut table = Vec::with_capacity(drawn * BOX_GLYPH_LEN);
-    for _ in 0..drawn {
-        table.extend_from_slice(&box_glyph());
     }
     table
 }
@@ -403,4 +806,209 @@ fn name_table() -> Result<Vec<u8>, TextError> {
         table.extend_from_slice(bytes);
     }
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ADVANCE, ASCENT, BITMAP_ROWS, Bitmap, DESCENT, GLYPH_COUNT, GLYPHS, TextError,
+        builtin_mono_font, encode_glyph, glyph_bitmap,
+    };
+
+    /// Finds one table in the assembled SFNT by tag.
+    fn table(font: &[u8], tag: [u8; 4]) -> Option<&[u8]> {
+        let count = u16::from_be_bytes([*font.get(4)?, *font.get(5)?]);
+        for index in 0..usize::from(count) {
+            let record = 12usize.checked_add(index.checked_mul(16)?)?;
+            if font.get(record..record.checked_add(4)?)? != tag {
+                continue;
+            }
+            let offset = read_u32(font, record.checked_add(8)?)?;
+            let length = read_u32(font, record.checked_add(12)?)?;
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(usize::try_from(length).ok()?)?;
+            return font.get(start..end);
+        }
+        None
+    }
+
+    fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_be_bytes([
+            *bytes.get(at)?,
+            *bytes.get(at.checked_add(1)?)?,
+        ]))
+    }
+
+    fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes([
+            *bytes.get(at)?,
+            *bytes.get(at.checked_add(1)?)?,
+            *bytes.get(at.checked_add(2)?)?,
+            *bytes.get(at.checked_add(3)?)?,
+        ]))
+    }
+
+    fn read_i16(bytes: &[u8], at: usize) -> Option<i16> {
+        read_u16(bytes, at).map(|value| i16::from_be_bytes(value.to_be_bytes()))
+    }
+
+    /// The `glyf` bytes of one glyph id, using the face's long `loca` offsets.
+    fn glyph_bytes(font: &[u8], glyph: usize) -> Option<&[u8]> {
+        let loca = table(font, *b"loca")?;
+        let glyf = table(font, *b"glyf")?;
+        let start = usize::try_from(read_u32(loca, glyph.checked_mul(4)?)?).ok()?;
+        let end = usize::try_from(read_u32(loca, glyph.checked_add(1)?.checked_mul(4)?)?).ok()?;
+        glyf.get(start..end)
+    }
+
+    /// The builtin face maps U+0020..=U+007E to glyphs 1..=95 (`scalar - 0x1F`).
+    fn glyph_index(ch: char) -> Result<usize, TextError> {
+        let glyph = u32::from(ch).checked_sub(0x1F).ok_or(TextError::FontData)?;
+        usize::try_from(glyph).map_err(|_| TextError::FontData)
+    }
+
+    #[test]
+    fn printable_ascii_bitmaps_are_inked_and_distinct() -> Result<(), TextError> {
+        let mut seen: Vec<Bitmap> = Vec::with_capacity(GLYPHS.len());
+        for index in 0..GLYPHS.len() {
+            let bitmap = glyph_bitmap(index)?;
+            let inked = bitmap.iter().flatten().any(|cell| *cell);
+            // Index 0 is U+0020 SPACE; every other printable scalar has ink.
+            assert_eq!(inked, index != 0, "U+{:04X} ink", 0x20 + index);
+            assert!(
+                !seen.contains(&bitmap),
+                "U+{:04X} repeats an earlier bitmap",
+                0x20 + index
+            );
+            seen.push(bitmap);
+        }
+        assert_eq!(seen.len(), 95, "printable ASCII is U+0020..=U+007E");
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_table_covers_every_glyph_and_letters_differ() -> Result<(), TextError> {
+        let font = builtin_mono_font()?;
+        let notdef = glyph_bytes(&font, 0).ok_or(TextError::FontData)?;
+        let space = glyph_bytes(&font, 1).ok_or(TextError::FontData)?;
+        assert!(!notdef.is_empty(), ".notdef draws a visible box");
+        assert!(space.is_empty(), "U+0020 has no outline");
+
+        let a = glyph_bytes(&font, 34).ok_or(TextError::FontData)?;
+        let b = glyph_bytes(&font, 35).ok_or(TextError::FontData)?;
+        assert!(!a.is_empty() && !b.is_empty());
+        assert_ne!(a, b, "A and B must not share an outline");
+        assert_ne!(a, notdef, "'A' must not be the .notdef box");
+
+        for scalar in 0x21u32..=0x7E {
+            let glyph = usize::try_from(scalar - 0x1F).map_err(|_| TextError::FontData)?;
+            assert!(
+                !glyph_bytes(&font, glyph)
+                    .ok_or(TextError::FontData)?
+                    .is_empty(),
+                "U+{scalar:04X} has no outline"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hello_letter_masks_differ_and_repeat_letter_matches() -> Result<(), TextError> {
+        let font = builtin_mono_font()?;
+        let signatures = ['H', 'e', 'l', 'l', 'o'].map(|ch| {
+            glyph_index(ch)
+                .and_then(|glyph| glyph_bytes(&font, glyph).ok_or(TextError::FontData))
+                .map(<[u8]>::to_vec)
+        });
+        let [h, e, l_one, l_two, o] = signatures;
+        let h = h?;
+        let e = e?;
+        let l_one = l_one?;
+        let l_two = l_two?;
+        let o = o?;
+        assert_eq!(l_one, l_two, "the same letter must encode identically");
+        for (left, right, label) in [
+            (&h, &e, "H/e"),
+            (&h, &l_one, "H/l"),
+            (&h, &o, "H/o"),
+            (&e, &l_one, "e/l"),
+            (&e, &o, "e/o"),
+            (&l_one, &o, "l/o"),
+        ] {
+            assert_ne!(left, right, "{label} outlines must differ");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_and_cmap_are_unchanged() -> Result<(), TextError> {
+        let font = builtin_mono_font()?;
+        let hhea = table(&font, *b"hhea").ok_or(TextError::FontData)?;
+        assert_eq!(read_i16(hhea, 4), Some(ASCENT), "ascent");
+        assert_eq!(read_i16(hhea, 6), Some(DESCENT), "descent");
+        assert_eq!(read_u16(hhea, 10), Some(ADVANCE), "hhea advance");
+
+        let hmtx = table(&font, *b"hmtx").ok_or(TextError::FontData)?;
+        for glyph in 0..usize::from(GLYPH_COUNT) {
+            let at = glyph.checked_mul(4).ok_or(TextError::FontData)?;
+            assert_eq!(
+                read_u16(hmtx, at),
+                Some(ADVANCE),
+                "advance of glyph {glyph}"
+            );
+            // Skrifa shifts a glyph so its bounding-box xMin lands on the hmtx
+            // left side bearing, so the two must agree for every glyph.
+            let expected = glyph_bytes(&font, glyph)
+                .filter(|record| !record.is_empty())
+                .and_then(|record| read_i16(record, 2))
+                .unwrap_or(0);
+            assert_eq!(
+                read_i16(hmtx, at.checked_add(2).ok_or(TextError::FontData)?),
+                Some(expected),
+                "lsb of glyph {glyph}"
+            );
+        }
+
+        let maxp = table(&font, *b"maxp").ok_or(TextError::FontData)?;
+        assert_eq!(read_u16(maxp, 4), Some(GLYPH_COUNT), "numGlyphs");
+
+        let cmap = table(&font, *b"cmap").ok_or(TextError::FontData)?;
+        let subtable = 12usize;
+        assert_eq!(read_u16(cmap, subtable), Some(4), "format 4 subtable");
+        assert_eq!(read_u16(cmap, subtable + 6), Some(4), "two segments");
+        assert_eq!(read_u16(cmap, subtable + 14), Some(0x7E), "end code");
+        assert_eq!(read_u16(cmap, subtable + 16), Some(0xFFFF), "sentinel end");
+        assert_eq!(read_u16(cmap, subtable + 20), Some(0x20), "start code");
+        assert_eq!(read_i16(cmap, subtable + 24), Some(-31), "id delta");
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_rows_match_the_declared_grid() {
+        for (index, art) in GLYPHS.iter().enumerate() {
+            let rows: Vec<&str> = art.split('/').collect();
+            assert_eq!(rows.len(), BITMAP_ROWS, "U+{:04X} rows", 0x20 + index);
+            for row in rows {
+                assert_eq!(
+                    row.len(),
+                    super::BITMAP_COLUMNS,
+                    "U+{:04X} row width",
+                    0x20 + index
+                );
+                assert!(
+                    row.bytes().all(|shape| shape == b'#' || shape == b'.'),
+                    "U+{:04X} uses only '#' and '.'",
+                    0x20 + index
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_ring_list_encodes_as_an_empty_record() -> Result<(), TextError> {
+        let glyph = encode_glyph(&[])?;
+        assert_eq!(glyph.record, Vec::new());
+        assert_eq!(glyph.x_min, 0);
+        Ok(())
+    }
 }

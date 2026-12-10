@@ -1459,7 +1459,7 @@ mod tests {
     // ----- glyph outlines -----
 
     #[test]
-    fn builtin_glyph_outline_draws_a_y_down_box() -> Result<(), String> {
+    fn builtin_glyph_outline_draws_the_letter_a() -> Result<(), String> {
         let face = crate::builtin_face().map_err(|err| err.to_string())?;
         let mut outline = GlyphOutline::default();
         assert!(
@@ -1467,20 +1467,79 @@ mod tests {
             "the mapped glyph has an outline"
         );
         let commands = outline.commands();
+        // 'A' merges each bitmap row's adjacent cells into one run, so the five
+        // inked columns and seven inked rows become twelve four-point rectangles.
         assert_eq!(
             commands.len(),
-            10,
-            "two rings of four points and a close each"
+            60,
+            "twelve rings of four points and a close each"
         );
         let Some(OutlineCommand::MoveTo { x, y }) = commands.first().copied() else {
             return Err("an outline must start with a move".to_owned());
         };
-        // Box outer ring: x 150..850, y -100..700 font units at a 1000-unit em.
-        // The `y`-up font frame becomes `y` down, so the top is negative. Skrifa
-        // scales through 26.6 fixed point, hence the 1/64 px tolerance.
-        assert!((x - 2.4).abs() <= 0.02, "outer left edge {x}");
-        assert!((y + 11.2).abs() <= 0.02, "outer top edge {y}");
+        // Top bar of 'A': columns 2..3 of the pixel grid, x 430..570 font units on
+        // the 1000-unit em, top row 700 units above the baseline. The `y`-up font
+        // frame becomes `y` down, so the top is negative. Skrifa scales through
+        // 26.6 fixed point, hence the 1/64 px tolerance.
+        assert!((x - 6.88).abs() <= 0.02, "top bar left edge {x}");
+        assert!((y + 11.2).abs() <= 0.02, "top bar top edge {y}");
+
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for command in commands {
+            let (OutlineCommand::MoveTo { x, y } | OutlineCommand::LineTo { x, y }) = *command
+            else {
+                continue;
+            };
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        // Grid extents: x 150..850 and y 0..700 font units, at 16 px on a 1000-unit em.
+        assert!((min_x - 2.4).abs() <= 0.02, "left edge {min_x}");
+        assert!((max_x - 13.6).abs() <= 0.02, "right edge {max_x}");
+        assert!((min_y + 11.2).abs() <= 0.02, "top edge {min_y}");
+        assert!(
+            max_y.abs() <= 0.02,
+            "the baseline row sits at y 0, got {max_y}"
+        );
         assert!(matches!(commands.last(), Some(OutlineCommand::Close)));
+
+        // A second letter must not reuse the same outline.
+        let mut other = GlyphOutline::default();
+        assert!(face.write_glyph_outline(35, 16.0, &[], &mut other));
+        assert_ne!(
+            outline.commands(),
+            other.commands(),
+            "'A' and 'B' must draw different outlines"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_glyph_outline_keeps_its_designed_left_edge() -> Result<(), String> {
+        let face = crate::builtin_face().map_err(|err| err.to_string())?;
+        // 'l' (U+006C, glyph 77) inks only columns 1..3, so its outline's xMin is
+        // 290 font units rather than the grid's 150. Skrifa shifts a scaled
+        // outline by (xMin - hmtx left side bearing), so the hmtx entry must
+        // record 290 or the glyph slides left by 140 units (2.24 px at 16 px).
+        let mut outline = GlyphOutline::default();
+        assert!(
+            face.write_glyph_outline(77, 16.0, &[], &mut outline),
+            "the mapped glyph has an outline"
+        );
+        let min_x = outline
+            .commands()
+            .iter()
+            .filter_map(|command| match *command {
+                OutlineCommand::MoveTo { x, .. } | OutlineCommand::LineTo { x, .. } => Some(x),
+                _ => None,
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!((min_x - 4.64).abs() <= 0.02, "left edge {min_x}");
         Ok(())
     }
 

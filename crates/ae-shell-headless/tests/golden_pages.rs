@@ -538,6 +538,67 @@ fn fixtures_match_their_goldens() -> TestResult {
     Ok(())
 }
 
+/// Width of one builtin-face advance at 20 px, in device pixels.
+const HELLO_ADVANCE: u32 = 20;
+
+/// A page of text must paint distinct letter shapes, not repeated box ink.
+///
+/// The builtin face used to draw every ASCII glyph as the same hollow box, which
+/// made every character cell carry an identical ink profile. This walks the real
+/// render path: each 20 px cell of "Hello" at 20 px gets its own column ink
+/// profile, and the repeated `l` reuses one atlas mask, so its two profiles match
+/// exactly.
+#[test]
+fn hello_letters_render_distinct_ink_columns() -> TestResult {
+    let html = "<!doctype html><html><head><style>\
+                html, body { margin: 0; width: 100px }\
+                p { margin: 0; font-size: 20px; line-height: 24px }\
+                </style></head><body><p>Hello</p></body></html>";
+    let page = render_html(html, RenderOptions::new(100.0))?;
+    assert_eq!(
+        page.diagnostics.glyph_masks, 4,
+        "'Hello' has four distinct glyphs"
+    );
+    assert_eq!(
+        page.diagnostics.glyph_atlas_hits, 1,
+        "the second 'l' must reuse the cached mask"
+    );
+
+    let image = Image::decode(&page.png)?;
+    assert_eq!((image.width, image.height), (100, 24));
+
+    let signatures: Vec<Vec<usize>> = (0..5)
+        .map(|cell| {
+            (0..HELLO_ADVANCE)
+                .map(|column| {
+                    let x = cell * HELLO_ADVANCE + column;
+                    (0..image.height)
+                        .filter(|&y| image.pixel(x, y).is_some_and(is_non_white))
+                        .count()
+                })
+                .collect()
+        })
+        .collect();
+
+    for (cell, signature) in signatures.iter().enumerate() {
+        assert!(
+            signature.iter().any(|&ink| ink > 0),
+            "cell {cell} of 'Hello' has no ink"
+        );
+    }
+    assert_eq!(
+        signatures[2], signatures[3],
+        "the repeated 'l' must share one mask"
+    );
+    for (left, right) in [(0, 1), (0, 2), (0, 4), (1, 2), (1, 4), (2, 4)] {
+        assert_ne!(
+            signatures[left], signatures[right],
+            "cells {left} and {right} of 'Hello' must draw different letters"
+        );
+    }
+    Ok(())
+}
+
 /// Rendering the same fixture twice in one process must produce identical PNG bytes.
 #[test]
 fn rendering_is_deterministic() -> TestResult {

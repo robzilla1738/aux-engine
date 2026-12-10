@@ -1757,6 +1757,7 @@ pub(crate) struct Interp<'gc> {
 }
 
 mod abort;
+mod custom_elements;
 mod dom;
 mod dom_event;
 mod dom_range;

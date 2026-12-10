@@ -62,6 +62,14 @@ pub fn lower_display_list(
                     clip,
                 });
             }
+            DisplayItemKind::GlyphRun(_) => {
+                // SPEC §13: glyph runs rasterize through the Tier A glyph atlas,
+                // which ae-raster does not implement yet. Returning text-shaped
+                // path approximations here would be a silent paint substitution.
+                return Err(PaintError::Unsupported(
+                    "glyph run rasterization requires the Tier A glyph atlas".into(),
+                ));
+            }
         }
     }
     DisplayScene::new(width, height, background, commands)

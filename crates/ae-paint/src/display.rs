@@ -8,6 +8,7 @@ use ae_raster::cpu::sample_is_filled;
 use ae_raster::{FillRule, LinearColor, LinearGradient, Path, Point, Rect};
 
 use crate::PaintError;
+use crate::builder::text::GlyphRun;
 use crate::properties::{
     ClipNodeId, ClipShape, ClipTree, EffectNodeId, EffectTree, ScrollNodeId, ScrollTree,
     TransformNodeId, TransformTree,
@@ -39,6 +40,11 @@ pub enum DisplayItemKind {
         /// Straight-alpha linear-light color.
         color: LinearColor,
     },
+    /// One style-uniform run of shaped glyphs in local paint space.
+    ///
+    /// Spec: CSS Text Decoration 4 §5.1 (underlines and overlines paint below the
+    /// glyphs, line-throughs above them).
+    GlyphRun(GlyphRun),
 }
 
 impl DisplayItemKind {
@@ -48,6 +54,7 @@ impl DisplayItemKind {
         match self {
             Self::SolidRect { rect, .. } | Self::LinearGradientRect { rect, .. } => Some(*rect),
             Self::FillPath { path, .. } => path.control_bounds(),
+            Self::GlyphRun(run) => Some(run.bounds),
         }
     }
 }
@@ -168,6 +175,10 @@ pub fn hit_test(
                     .map_err(|err| PaintError::Raster(err.to_string()))?;
                 sample_is_filled(local.x, local.y, &segments, *fill_rule)
             }
+            // Text-range and glyph-ink hit testing are not part of this phase: a
+            // run contributes no pickable area of its own, so box hit testing
+            // still resolves the inline or block box behind the text.
+            DisplayItemKind::GlyphRun(_) => false,
         };
         if hit {
             return Ok(Some(HitTestResult {

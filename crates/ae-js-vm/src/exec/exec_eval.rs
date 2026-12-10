@@ -2379,8 +2379,9 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn jump(&mut self, pc: u32) -> Result<(), Fail<'gc>> {
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        let from = frame.pc;
         frame.pc = usize::try_from(pc).unwrap_or(usize::MAX);
-        Ok(())
+        self.jit_after_jump(from, pc)
     }
 
     pub(super) fn try_info(&self, index: usize) -> Result<TryView, Fail<'gc>> {

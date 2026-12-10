@@ -30,8 +30,14 @@
 //! with a zero key and recompile once with a fresh key when codegen reports
 //! a wide immediate, including one produced by folding or reassociation.
 //!
-//! Not in this slice: DOMJIT, loop OSR, value guards, Tier 2,
-//! Tier 3 JS lowering, and deopt back into a live frame.
+//! Not in this slice: DOMJIT, value guards, Tier 2, Tier 3 JS lowering, and
+//! whole-loop machine code. Loop OSR lives in [`loop_osr`]: the interpreter
+//! counts backedges and enters a compiled loop body with the frame's current
+//! locals; the header branch stays in the interpreter.
+
+mod loop_osr;
+
+pub use loop_osr::NumericLoopCompiler;
 
 use std::fmt;
 

@@ -47,9 +47,59 @@
 //! range so an `i64` result can never wrap. [`compile`] keeps its documented
 //! raw-integer ABI for hosts that already hold safe values.
 //!
-//! Not in this slice: DOMJIT, Tier 2, Tier 3 JS lowering, and deopt of a frame
-//! that has no routine. Loop OSR and the guarded region share one interpreter
-//! entry gate (`jit_try_enter`), so both tiers are chosen by the same driver.
+//! # Tier 2 binary64 lowering in a guarded region
+//!
+//! A guarded region selects a representation per value. A live-in register is
+//! an exact int32 (that is the guard's contract), so a value used by an integer
+//! opcode stays an integer, and a value used by a binary64 opcode is widened
+//! bit-exactly: `2^52 + (n mod 2^32)` minus `2^52` or `2^52 + 2^32`, which is the
+//! identical real number for every int32 because both differences are exactly
+//! representable. The leaf has no `SCVTF`, and nothing is approximated: a
+//! runtime value whose range is not proven inside int32 is refused and the
+//! region deopts.
+//!
+//! On that representation this crate emits, exactly:
+//!
+//! * binary64 `+`, `-`, `*`, `/` over any mix of guarded int32 values, computed
+//!   values, and compile-time constants, including `Infinity`, `-0`, `NaN`, and
+//!   subnormals. Division is IEEE-754 binary64 division, which is also
+//!   ECMAScript division, for every operand pair.
+//! * binary64 `%` only when `ae-codegen` proves the `fdiv`/`frintz`/`fmul`/
+//!   `fsub` expansion reproduces the exact remainder of that constant pair. A
+//!   runtime pair is a typed [`UnsupportedReason::InexactRemainder`], counted,
+//!   and interpreted — never published as an approximation.
+//! * unary minus as an IEEE-754 sign-bit flip of the widened value, so `-(+0)`
+//!   is `-0` and `-(Infinity)` is `-Infinity`.
+//! * `<`, `<=`, `>`, `>=`, `===`, `!==` (and `==`/`!=`, which agree for two
+//!   numbers) between two exact int32 values, as `0`/`1` from integer sign
+//!   arithmetic. A comparison of two compile-time numbers folds with the exact
+//!   language result, so `NaN` compares false, `+0 === -0`, and the infinities
+//!   order normally.
+//! * `ToNumber` of a boolean, whose register copy already is `0`/`1`, and
+//!   `ToInt32` of an exact int32 (`~x` is `!x` there, because the value is the
+//!   sign extension of its low 32 bits).
+//!
+//! A *guarded product* is emitted in the binary64 domain when it can produce a
+//! signed zero (`0 * -3` is `-0`, and an `i64` zero is `+0`): the product of two
+//! exact int32 values is exact as binary64, so that is a representation choice,
+//! not an approximation. Everything else keeps the integer opcode.
+//!
+//! Refused, and therefore a typed deopt rather than a value: a relational or
+//! equality comparison that is not decidable in the int32 domain (`ae-codegen`
+//! has no scalar compare-and-select, and a straight-line leaf has no branch);
+//! `ToInt32` of a runtime binary64 (`FCVTZS` saturates, `ToInt32` wraps); a
+//! binary64 value completing as a boolean; and any widening of a runtime value
+//! that is not proven to be an exact int32.
+//!
+//! A `NaN` payload is not observable in ECMAScript, and this engine already
+//! canonicalizes it at the value boundary (`ae_js_vm::value`), so a folded
+//! constant may carry any quiet `NaN` payload. Every other bit — the sign of
+//! zero, both infinities, subnormals, and rounding — is preserved exactly; the
+//! `f64_differential` test compares compiled and interpreted results bit for bit.
+//!
+//! Not in this slice: DOMJIT, Tier 3 JS lowering, and deopt of a frame that has
+//! no routine. Loop OSR and the guarded region share one interpreter entry gate
+//! (`jit_try_enter`), so both tiers are chosen by the same driver.
 
 use std::fmt;
 
@@ -64,9 +114,9 @@ use ae_codegen::{
 };
 use ae_gc::GcConfig;
 use ae_js_bytecode::{
-    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_REM, BIN_SHL, BIN_SHR,
-    BIN_SUB, BIN_USHR, ByteFunc, Constant, Op, Program, UN_BITNOT, UN_MINUS, UN_PLUS,
-    compile_script,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LT,
+    BIN_LTE, BIN_MUL, BIN_NE, BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR,
+    ByteFunc, Constant, Op, Program, UN_BITNOT, UN_MINUS, UN_PLUS, compile_script,
 };
 use ae_js_syntax::parse_script;
 use ae_js_vm::jit::Tier1Executor;
@@ -152,13 +202,15 @@ pub enum Outcome {
 /// result. Remainder lowers to `frem` for the same inputs only when codegen
 /// proves the division expansion reproduces the exact remainder; an unproven
 /// or inexact pair is a counted deopt, not a value. Computed unary minus
-/// xors the sign bit of a known number. A finite constant minus stays folded.
-/// A runtime unary minus deopts. Unary plus of a known number reuses that
-/// number, and any other unary plus deopts. Computed bitwise not xors a known
-/// integer with all ones only when that 64-bit complement is the JavaScript
-/// `ToInt32` result; any other bitwise not deopts. `FCVTZS` is used only when the
-/// `f64` result is an exact `i64`. Arguments are the `ae-codegen` integer ABI
-/// and are not value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
+/// xors the sign bit of a known number. A constant minus stays folded, including
+/// `-0` and the infinities. A runtime unary minus deopts. Unary plus of a known
+/// number reuses that number, and any other unary plus deopts. Computed bitwise
+/// not xors a known integer with all ones only when that 64-bit complement is the
+/// JavaScript `ToInt32` result; any other bitwise not deopts. `FCVTZS` is used
+/// only when the `f64` result is an exact `i64`. Arguments are the `ae-codegen`
+/// integer ABI and are not value-guarded, so this entry point does not widen
+/// them to binary64: [`tier1`] is the guarded path that does, from an exact int32.
+/// Any other opcode refuses with [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a leaf cannot read a blinding
@@ -204,8 +256,9 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
 
 /// Publishes a lowered leaf for a guarded region.
 ///
-/// The region caller treats any error as a typed deopt; an inexact remainder
-/// is therefore returned as its `CodegenError`, never published as a value.
+/// The region caller treats an error as a typed deopt: [`region::compile`]
+/// converts an inexact remainder into [`UnsupportedReason::InexactRemainder`],
+/// so a value is never published for a pair the expansion cannot reproduce.
 pub(crate) fn publish(leaf: &Leaf) -> Result<ae_codegen::CompiledCode, BaselineError> {
     let options = if leaf.blinded {
         CompileOptions {
@@ -374,7 +427,10 @@ fn plan_function(
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
     };
-    let code = region::compile(&plan)?;
+    let code = match region::compile(&plan) {
+        Ok(code) => code,
+        Err(reason) => return Ok(Err(reason)),
+    };
     Ok(Ok(Tier1Program {
         plan: plan.region,
         code,
@@ -503,11 +559,12 @@ fn interpreter_cage() -> GcConfig {
 }
 
 /// A register holding a known number, an integer argument, or a compiled op.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sym {
     /// Exact integer. Not an `f64` bit pattern.
     Imm(i64),
-    /// Finite `f64` that is not an exact `i64`. The payload is IEEE-754 bits.
+    /// `f64` that is not an exact `i64`, including `Infinity`, `NaN`, and `-0`.
+    /// The payload is IEEE-754 bits, or a signed integer copy of them.
     Num(u64),
     Arg(u8),
     /// Index into [`Shape::nodes`].
@@ -520,8 +577,18 @@ enum Fact {
     Int(i64),
     /// IEEE-754 bits, including `Infinity` and `NaN`. Not an exact `i64`.
     Num(u64),
+    /// JavaScript boolean. `Some` when the value is known.
+    ///
+    /// The register copy is `0` or `1`, which is exactly the `ToNumber` result,
+    /// so a boolean feeds arithmetic without an extra conversion. It is never a
+    /// legal leaf *result*: `x0` would publish a number where the language
+    /// completes with a boolean.
+    Bool(Option<bool>),
     /// Argument, or an op that depends on one. Integer ABI, no value guard.
+    /// In a guarded region the argument is an exact int32 ([`Shape::guarded`]).
     Runtime,
+    /// Runtime binary64 whose bits are not known at compile time.
+    Float,
 }
 
 #[derive(Clone, Copy)]
@@ -532,6 +599,12 @@ enum Arith {
     Neg,
     /// Bitwise complement of a computed integer in `left`. `right` is not an operand.
     BitNot,
+    /// JavaScript relational or equality comparison of two integers in the exact
+    /// int32 domain. The result is `0` or `1` in an integer register.
+    Compare(CmpOp),
+    /// `ToNumber` of a boolean. The value already is `0` or `1`; this node only
+    /// turns the static type from boolean into number so it may be published.
+    ToNumber,
 }
 
 #[derive(Clone, Copy)]
@@ -541,6 +614,43 @@ enum FloatOp {
     Mul,
     Div,
     Rem,
+}
+
+/// A JavaScript comparison whose operands are both numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `===` (and `==`, which agrees for two numbers)
+    Eq,
+    /// `!==` (and `!=`, which agrees for two numbers)
+    Ne,
+}
+
+impl CmpOp {
+    /// Exact ECMAScript result for two number operands, as `ToBoolean` needs it.
+    ///
+    /// `NaN` compares false against everything, `+0` equals `-0`, and every
+    /// other binary64 value orders by its real value. Rust's `f64` comparisons
+    /// are IEEE-754, which is exactly the language rule here, so the strict
+    /// equality lint is deliberately allowed.
+    #[allow(clippy::float_cmp)]
+    fn apply(self, left: f64, right: f64) -> bool {
+        match self {
+            Self::Lt => left < right,
+            Self::Le => left <= right,
+            Self::Gt => left > right,
+            Self::Ge => left >= right,
+            Self::Eq => left == right,
+            Self::Ne => left != right,
+        }
+    }
 }
 
 struct Node {
@@ -662,10 +772,7 @@ impl Shape {
             Op::LoadArg { dst, index } => self.load_arg(dst, index),
             Op::Move { dst, src } => self.copy(dst, src),
             Op::Un { dst, op, src } => {
-                self.plus(dst, op, src)
-                    || self.negate_const(dst, op, src)
-                    || self.negate_computed(dst, op, src)
-                    || self.bit_not_computed(dst, op, src)
+                self.plus(dst, op, src) || self.negate(dst, op, src) || self.bit_not(dst, op, src)
             }
             Op::Bin {
                 dst,
@@ -687,13 +794,10 @@ impl Shape {
         let Some(Constant::Number(value)) = constants.get(index) else {
             return false;
         };
-        if let Some(integer) = exact_i64(*value) {
-            return self.write(dst, Sym::Imm(integer));
-        }
-        if value.is_finite() {
-            return self.write(dst, Sym::Num(value.to_bits()));
-        }
-        false
+        // Every binary64 constant materializes, including `Infinity`, `-0`, and
+        // `NaN`. The bits are the payload; a `NaN` payload is not observable in
+        // the language (see the crate docs).
+        self.write_number(dst, *value)
     }
 
     fn load_arg(&mut self, dst: u32, index: u32) -> bool {
@@ -711,7 +815,9 @@ impl Shape {
     }
 
     /// `ToNumber` of a value this shape already knows. The destination is that
-    /// symbol, not a new node. A runtime value, or any other opcode, returns false.
+    /// symbol, not a new node, except for a boolean: `ToNumber` maps it to the
+    /// number `0`/`1` it already holds. A runtime value, or any other opcode,
+    /// returns false.
     fn plus(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_PLUS {
             return false;
@@ -720,62 +826,98 @@ impl Shape {
             return false;
         };
         match self.known(sym) {
-            Some(Fact::Int(_) | Fact::Num(_)) => self.write(dst, sym),
-            Some(Fact::Runtime) | None => false,
+            // A number converts to itself; `Fact::Runtime` is already a number,
+            // either an int32 guard in a region or the raw-integer ABI.
+            Some(Fact::Int(_) | Fact::Num(_) | Fact::Float | Fact::Runtime) => self.write(dst, sym),
+            Some(Fact::Bool(Some(value))) => self.write(dst, Sym::Imm(i64::from(value))),
+            Some(Fact::Bool(None)) => self.push_node(
+                dst,
+                Node {
+                    op: Arith::ToNumber,
+                    left: sym,
+                    right: sym,
+                    fact: Fact::Runtime,
+                    range: Some((0, 1)),
+                },
+            ),
+            None => false,
         }
     }
 
-    /// Finite constant unary minus. `-1/0` is this minus, then division.
-    /// A non-constant source returns false.
-    fn negate_const(&mut self, dst: u32, op: u8, src: u32) -> bool {
+    /// Unary minus.
+    ///
+    /// A known constant folds (`-0` keeps its sign, `-(Infinity)` is
+    /// `-Infinity`). A computed or guarded value flips the IEEE-754 sign bit of
+    /// its binary64 form, because subtracting from zero is not negation:
+    /// `-(+0)` must be `-0`. A runtime value is only convertible when it is an
+    /// exact int32, which is the guarded region's argument contract.
+    fn negate(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_MINUS {
             return false;
         }
-        let Some(value) = self.read(src).and_then(const_f64) else {
+        let Some(sym) = self.read(src) else {
             return false;
         };
-        if !value.is_finite() {
+        let Some(fact) = self.known(sym) else {
             return false;
+        };
+        match sym {
+            Sym::Imm(_) | Sym::Num(_) => {
+                let Some(value) = const_f64(sym) else {
+                    return false;
+                };
+                self.write_number(dst, -value)
+            }
+            Sym::Arg(_) | Sym::Bin(_) => {
+                if matches!(fact, Fact::Runtime) && !self.int32_exact(sym) {
+                    return false;
+                }
+                let fact = negated_fact(fact);
+                self.push_node(
+                    dst,
+                    Node {
+                        op: Arith::Neg,
+                        left: sym,
+                        right: sym,
+                        fact,
+                        range: None,
+                    },
+                )
+            }
         }
-        self.write_number(dst, -value)
     }
 
-    /// Sign-bit flip of a computed number. `fsub` from zero is not negation:
-    /// `-(+0)` is `-0`. A runtime source deopts.
-    fn negate_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
-        if op != UN_MINUS {
-            return false;
-        }
-        let Some(sym @ Sym::Bin(_)) = self.read(src) else {
-            return false;
-        };
-        let Some(fact) = self.known(sym).and_then(negated_fact) else {
-            return false;
-        };
-        self.push_node(
-            dst,
-            Node {
-                op: Arith::Neg,
-                left: sym,
-                right: sym,
-                fact,
-                range: None,
-            },
-        )
-    }
-
-    /// Complement of a computed integer. JavaScript complements `ToInt32`,
-    /// so a wider integer deopts: `~(2 ** 31)` is not the 64-bit complement.
-    /// A runtime or float source deopts.
-    fn bit_not_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
+    /// Complement of a number. JavaScript complements `ToInt32`, so a wider
+    /// integer or a binary64 value deopts: `~(2 ** 31)` is not the 64-bit
+    /// complement. An exact int32 keeps the identity `!ToInt32(x) == !x`.
+    fn bit_not(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_BITNOT {
             return false;
         }
-        let Some(sym @ Sym::Bin(_)) = self.read(src) else {
+        let Some(sym) = self.read(src) else {
             return false;
         };
-        let Some(fact) = self.known(sym).and_then(bit_not_fact) else {
+        // A bare constant is not published: `~42` stays interpreted, and a
+        // binary64 complement is not `ToInt32`.
+        if matches!(sym, Sym::Imm(_) | Sym::Num(_)) {
             return false;
+        }
+        let Some(fact) = self.known(sym) else {
+            return false;
+        };
+        let (fact, range) = match fact {
+            Fact::Int(value) => {
+                let Some(fact) = bit_not_fact(Fact::Int(value)) else {
+                    return false;
+                };
+                (fact, None)
+            }
+            Fact::Bool(_) => (Fact::Runtime, Some((-2, -1))),
+            Fact::Runtime if self.int32_exact(sym) => (
+                Fact::Runtime,
+                Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            ),
+            Fact::Runtime | Fact::Num(_) | Fact::Float => return false,
         };
         self.push_node(
             dst,
@@ -784,7 +926,7 @@ impl Shape {
                 left: sym,
                 right: sym,
                 fact,
-                range: None,
+                range,
             },
         )
     }
@@ -793,10 +935,7 @@ impl Shape {
         if let Some(integer) = exact_i64(value) {
             return self.write(dst, Sym::Imm(integer));
         }
-        if value.is_finite() {
-            return self.write(dst, Sym::Num(value.to_bits()));
-        }
-        false
+        self.write(dst, Sym::Num(value.to_bits()))
     }
 
     fn binary(&mut self, dst: u32, op: u8, left: u32, right: u32) -> bool {
@@ -818,15 +957,29 @@ impl Shape {
             };
             return self.push_node(dst, node);
         }
+        // A guarded product that can sign a zero result must stay in the
+        // binary64 domain: `0 * -3` is `-0`, and an `i64` zero is `+0`. The
+        // product of two exact int32 values is exact there, so this is a
+        // representation choice, not an approximation.
+        if op == BIN_MUL && self.guarded && self.signed_zero_product(lhs, rhs) {
+            // The widening is part of the node's own materialization, so a
+            // runtime operand that cannot be widened refuses the whole region.
+            if !self.widenable(lhs, left_fact) || !self.widenable(rhs, right_fact) {
+                return false;
+            }
+            return self.push_node(
+                dst,
+                float_node(FloatOp::Mul, lhs, rhs, left_fact, right_fact),
+            );
+        }
         if let Some(opcode) = integer_opcode(op)
             && let Some(node) = self.integer_node(opcode, lhs, rhs, left_fact, right_fact)
         {
             return self.push_node(dst, node);
         }
-        // Two integer-domain values that miss the integer rule stay interpreted,
-        // except division and remainder, which stay on IEEE-754 even when both
-        // inputs are integers. Falling through would turn `9007199254740991+2`
-        // into a float add.
+        if let Some(comparison) = cmp_op(op) {
+            return self.comparison(dst, comparison, lhs, rhs, left_fact, right_fact);
+        }
         let floated = float_op(op);
         let integer_pair = matches!(left_fact, Fact::Int(_) | Fact::Runtime)
             && matches!(right_fact, Fact::Int(_) | Fact::Runtime);
@@ -836,10 +989,94 @@ impl Shape {
         let Some(float_op) = floated else {
             return false;
         };
-        let Some(node) = float_node(float_op, lhs, rhs, left_fact, right_fact) else {
+        if !self.widenable(lhs, left_fact) || !self.widenable(rhs, right_fact) {
             return false;
+        }
+        self.push_node(dst, float_node(float_op, lhs, rhs, left_fact, right_fact))
+    }
+
+    /// Whether an operand of a binary64 op can be materialized exactly.
+    ///
+    /// A known number is a constant, a known binary64 is already bits, and a
+    /// runtime value must be an exact int32 for the widening.
+    fn widenable(&self, sym: Sym, fact: Fact) -> bool {
+        match fact {
+            Fact::Int(_) | Fact::Num(_) | Fact::Float => true,
+            Fact::Bool(_) | Fact::Runtime => self.int32_exact(sym),
+        }
+    }
+
+    /// Whether a product of these two operands can be a *negative* zero.
+    ///
+    /// Only an exact zero operand paired with a strictly negative one signs a
+    /// zero result (`0 * -3`), and a signed zero is not representable as an
+    /// integer, so the integer opcode cannot publish it. The same symbol on both
+    /// sides cannot be zero and negative at once, so `a * a` stays integer.
+    fn signed_zero_product(&self, left: Sym, right: Sym) -> bool {
+        if left == right {
+            return false;
+        }
+        let (Some((left_min, left_max)), Some((right_min, right_max))) =
+            (self.symbol_range(left), self.symbol_range(right))
+        else {
+            return true;
         };
-        self.push_node(dst, node)
+        let left_zero = left_min <= 0 && left_max >= 0;
+        let right_zero = right_min <= 0 && right_max >= 0;
+        (left_zero && right_min < 0) || (right_zero && left_min < 0)
+    }
+
+    /// A relational or equality comparison. Both operands are numbers.
+    ///
+    /// A compile-time pair folds with the exact ECMAScript result, including
+    /// `NaN`, `+0 == -0`, and the infinities. A runtime pair is emitted only in
+    /// the exact int32 domain, where the sign-bit arithmetic in `build`
+    /// reproduces the language result; anything else deopts, because a
+    /// straight-line `ae-codegen` leaf has no scalar compare-and-select.
+    fn comparison(
+        &mut self,
+        dst: u32,
+        op: CmpOp,
+        lhs: Sym,
+        rhs: Sym,
+        left_fact: Fact,
+        right_fact: Fact,
+    ) -> bool {
+        let fact =
+            if let (Some(left), Some(right)) = (float_input(left_fact), float_input(right_fact)) {
+                Fact::Bool(Some(op.apply(left, right)))
+            } else {
+                // `==`/`===` between a boolean and a number is a *type* question,
+                // not a numeric one, so only a numeric pair is decidable.
+                // Relational operators apply `ToNumber` to both sides, which a
+                // boolean already satisfies.
+                if matches!(op, CmpOp::Eq | CmpOp::Ne)
+                    && (!numeric_fact(left_fact) || !numeric_fact(right_fact))
+                {
+                    return false;
+                }
+                if !self.guarded || !self.int32_exact(lhs) || !self.int32_exact(rhs) {
+                    return false;
+                }
+                Fact::Bool(None)
+            };
+        let range = match fact {
+            Fact::Bool(Some(value)) => {
+                let value = i64::from(value);
+                (value, value)
+            }
+            _ => (0, 1),
+        };
+        self.push_node(
+            dst,
+            Node {
+                op: Arith::Compare(op),
+                left: lhs,
+                right: rhs,
+                fact,
+                range: Some(range),
+            },
+        )
     }
 
     fn push_node(&mut self, dst: u32, node: Node) -> bool {
@@ -918,16 +1155,21 @@ impl Shape {
     /// How `build` encodes the leaf's `x0`: an exact-integer result is
     /// materialized as an integer, everything else as IEEE-754 bits.
     pub(crate) fn result_kind(&self, ret: Sym) -> ae_js_vm::jit::LeafResult {
-        match self.float_bits(ret) {
-            Some(bits) if exact_i64(f64::from_bits(bits)).is_some() => {
+        match self.known(ret) {
+            Some(Fact::Num(bits)) if exact_i64(f64::from_bits(bits)).is_some() => {
                 ae_js_vm::jit::LeafResult::Integer
             }
-            Some(_) => ae_js_vm::jit::LeafResult::Float,
-            None => ae_js_vm::jit::LeafResult::Integer,
+            Some(Fact::Num(_) | Fact::Float) => ae_js_vm::jit::LeafResult::Float,
+            _ => ae_js_vm::jit::LeafResult::Integer,
         }
     }
 
     pub(crate) fn build(&self, ret: Sym) -> Option<Leaf> {
+        // A boolean completion is not a number: publishing `0`/`1` in `x0`
+        // would change the observable type, so the whole leaf is refused.
+        if matches!(self.known(ret), Some(Fact::Bool(_))) {
+            return None;
+        }
         let (arg_count, live) = self.plan(ret)?;
         let mut func = Function::new(arg_count).ok()?;
         let mut values = vec![None; self.nodes.len()];
@@ -962,20 +1204,26 @@ impl Shape {
                     let ones = func.iconst(-1).ok()?;
                     func.binary(Opcode::Xor, source, ones).ok()?
                 }
+                Arith::Compare(op) => {
+                    let left = Self::materialize_int(&mut func, node.left, &values)?;
+                    let right = Self::materialize_int(&mut func, node.right, &values)?;
+                    compare_int32(&mut func, op, left, right).ok()?
+                }
+                Arith::ToNumber => Self::materialize_int(&mut func, node.left, &values)?,
             };
             *values.get_mut(index)? = Some(value);
         }
-        let mut value = if self.float_bits(ret).is_some() {
-            self.materialize_float(&mut func, ret, &values)?
-        } else {
-            Self::materialize_int(&mut func, ret, &values)?
+        let value = match self.result_kind(ret) {
+            ae_js_vm::jit::LeafResult::Float => self.materialize_float(&mut func, ret, &values)?,
+            ae_js_vm::jit::LeafResult::Integer => match self.known(ret) {
+                Some(Fact::Num(_)) => {
+                    let bits = self.materialize_float(&mut func, ret, &values)?;
+                    blinded = true;
+                    func.float_to_int(bits).ok()?
+                }
+                _ => Self::materialize_int(&mut func, ret, &values)?,
+            },
         };
-        if let Some(bits) = self.float_bits(ret)
-            && exact_i64(f64::from_bits(bits)).is_some()
-        {
-            value = func.float_to_int(value).ok()?;
-            blinded = true;
-        }
         func.set_return(value).ok()?;
         Some(Leaf { func, blinded })
     }
@@ -998,7 +1246,7 @@ impl Shape {
                     *live.get_mut(index)? = true;
                     let node = self.nodes.get(index)?;
                     match node.op {
-                        Arith::Int(_) => {
+                        Arith::Int(_) | Arith::Compare(_) => {
                             stack.push(node.left);
                             stack.push(node.right);
                         }
@@ -1015,7 +1263,7 @@ impl Shape {
                                 stack.push(node.left);
                             }
                         }
-                        Arith::BitNot => {
+                        Arith::ToNumber | Arith::BitNot => {
                             stack.push(node.left);
                         }
                     }
@@ -1043,17 +1291,24 @@ impl Shape {
         }
     }
 
-    fn float_bits(&self, sym: Sym) -> Option<u64> {
-        match sym {
-            Sym::Num(bits) => Some(bits),
-            Sym::Bin(index) => {
-                let index = usize::try_from(index).ok()?;
-                match self.nodes.get(index)?.fact {
-                    Fact::Num(bits) => Some(bits),
-                    Fact::Int(_) | Fact::Runtime => None,
-                }
+    /// Whether `sym` is an exact int32 in an integer register.
+    ///
+    /// That is the only runtime integer this crate can widen to binary64 without
+    /// an `SCVTF` opcode, and it is exactly the domain the region's `Int32`
+    /// guard admits. In the whole-entry path arguments are the documented raw
+    /// `i64` ABI, so nothing is known about their width and no widening is
+    /// emitted.
+    fn int32_exact(&self, sym: Sym) -> bool {
+        match self.known(sym) {
+            Some(Fact::Int(value)) => i32::try_from(value).is_ok(),
+            Some(Fact::Bool(_)) => true,
+            Some(Fact::Runtime) => {
+                self.guarded
+                    && self.symbol_range(sym).is_some_and(|(min, max)| {
+                        min >= i64::from(i32::MIN) && max <= i64::from(i32::MAX)
+                    })
             }
-            Sym::Imm(_) | Sym::Arg(_) => None,
+            Some(Fact::Num(_) | Fact::Float) | None => false,
         }
     }
 
@@ -1069,6 +1324,12 @@ impl Shape {
         }
     }
 
+    /// Materializes `sym` as a binary64 bit pattern in a vector register.
+    ///
+    /// A known number is a constant. An exact int32 in an integer register is
+    /// widened by [`int32_to_float`], bit for bit. Anything else — a wider
+    /// runtime integer, or a runtime binary64 in the whole-entry path — is
+    /// refused, never approximated.
     fn materialize_float(
         &self,
         func: &mut Function,
@@ -1078,16 +1339,94 @@ impl Shape {
         match sym {
             Sym::Imm(integer) => func.iconst(f64_bits(i64_to_f64(integer))).ok(),
             Sym::Num(bits) => func.iconst(bits.cast_signed()).ok(),
-            Sym::Arg(_) => None,
+            Sym::Arg(_) => {
+                if !self.int32_exact(sym) {
+                    return None;
+                }
+                let integer = func.arg(argument_index(sym)?).ok()?;
+                int32_to_float(func, integer).ok()
+            }
             Sym::Bin(index) => {
                 let index = usize::try_from(index).ok()?;
                 match self.nodes.get(index)?.fact {
-                    Fact::Num(_) => values.get(index).copied().flatten(),
+                    Fact::Num(_) | Fact::Float => values.get(index).copied().flatten(),
                     Fact::Int(integer) => func.iconst(f64_bits(i64_to_f64(integer))).ok(),
-                    Fact::Runtime => None,
+                    Fact::Bool(_) | Fact::Runtime => {
+                        if !self.int32_exact(sym) {
+                            return None;
+                        }
+                        let integer = values.get(index).copied().flatten()?;
+                        int32_to_float(func, integer).ok()
+                    }
                 }
             }
         }
+    }
+}
+
+/// Widens an exact int32 held in an integer register to binary64.
+///
+/// The leaf has no `SCVTF`, so the value is built from the IEEE-754 structure:
+/// `2^52 + (n mod 2^32)` is exact, and subtracting `2^52` (`n >= 0`) or
+/// `2^52 + 2^32` (`n < 0`) is the identical real number `n`. Both differences are
+/// exactly representable, so the result is bit-exact for every int32, including
+/// `0` (which is `+0`, as `ToNumber` of the integer `0` must be).
+fn int32_to_float(func: &mut Function, value: Value) -> Result<Value, CodegenError> {
+    let low_mask = func.iconst(0xFFFF_FFFF_u64.cast_signed())?;
+    let low = func.binary(Opcode::And, value, low_mask)?;
+    let scale = func.iconst(0x4330_0000_0000_0000_u64.cast_signed())?;
+    let biased = func.binary(Opcode::Or, low, scale)?;
+    let sixty_three = func.iconst(63)?;
+    let sign = func.binary(Opcode::Shr, value, sixty_three)?;
+    let thirty_two = func.iconst(32)?;
+    let offset = func.binary(Opcode::Shl, sign, thirty_two)?;
+    let offset = func.binary(Opcode::Or, offset, scale)?;
+    func.binary(Opcode::FSub, biased, offset)
+}
+
+/// `a < b` on two exact int32 values, as `0` or `1` in an integer register.
+///
+/// `d = b - a` cannot wrap (`|d| < 2^32`), `(d | -d) >> 63` is `1` exactly when
+/// `d != 0`, and `d >> 63` is `1` exactly when `d < 0`. Their xor is therefore
+/// `1` exactly when `d > 0`, which is `a < b`. The other five operators are the
+/// same comparison, swapped and/or inverted; all six are exact because the
+/// operands are integers with no `NaN` and no signed zero.
+fn compare_int32(
+    func: &mut Function,
+    op: CmpOp,
+    left: Value,
+    right: Value,
+) -> Result<Value, CodegenError> {
+    let (lower, higher) = match op {
+        CmpOp::Lt | CmpOp::Ge | CmpOp::Eq | CmpOp::Ne => (left, right),
+        CmpOp::Gt | CmpOp::Le => (right, left),
+    };
+    let difference = func.binary(Opcode::Sub, higher, lower)?;
+    let zero = func.iconst(0)?;
+    let negated = func.binary(Opcode::Sub, zero, difference)?;
+    let magnitude = func.binary(Opcode::Or, difference, negated)?;
+    let sixty_three = func.iconst(63)?;
+    let nonzero = func.binary(Opcode::Shr, magnitude, sixty_three)?;
+    let negative = func.binary(Opcode::Shr, difference, sixty_three)?;
+    let less = func.binary(Opcode::Xor, nonzero, negative)?;
+    match op {
+        CmpOp::Lt | CmpOp::Gt => Ok(less),
+        CmpOp::Ge | CmpOp::Le => {
+            let one = func.iconst(1)?;
+            func.binary(Opcode::Xor, less, one)
+        }
+        CmpOp::Eq => {
+            let one = func.iconst(1)?;
+            func.binary(Opcode::Xor, nonzero, one)
+        }
+        CmpOp::Ne => Ok(nonzero),
+    }
+}
+
+fn argument_index(sym: Sym) -> Option<u8> {
+    match sym {
+        Sym::Arg(index) => Some(index),
+        Sym::Imm(_) | Sym::Num(_) | Sym::Bin(_) => None,
     }
 }
 
@@ -1228,14 +1567,15 @@ fn unsigned_shift(left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
 }
 
 /// `Fact::Num` keeps a NaN payload and flips whatever bits the op produced.
-/// `Fact::Int(0)` becomes `-0`. A runtime value deopts.
-fn negated_fact(fact: Fact) -> Option<Fact> {
+/// `Fact::Int(0)` becomes `-0`. A runtime boolean or binary64 stays runtime.
+fn negated_fact(fact: Fact) -> Fact {
     let bits = match fact {
         Fact::Num(bits) => bits ^ i64::MIN.cast_unsigned(),
         Fact::Int(value) => (-i64_to_f64(value)).to_bits(),
-        Fact::Runtime => return None,
+        Fact::Bool(Some(value)) => (-f64::from(u8::from(value))).to_bits(),
+        Fact::Bool(None) | Fact::Float | Fact::Runtime => return Fact::Float,
     };
-    Some(Fact::Num(bits))
+    Fact::Num(bits)
 }
 
 /// JavaScript `~` of a known integer, when the 64-bit complement an `xor`
@@ -1253,31 +1593,51 @@ fn bit_not_fact(fact: Fact) -> Option<Fact> {
     }
 }
 
-fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
-    let left_value = float_input(lhs)?;
-    let right_value = float_input(rhs)?;
-    let bits = op.apply(left_value, right_value);
-    Some(Node {
+/// A binary64 or comparison node.
+///
+/// A pair of known numbers folds to its exact IEEE-754 result, including a
+/// `NaN`, an infinity, or a signed zero. A runtime operand keeps the node
+/// runtime: it must be an exact int32 for [`int32_to_float`], and binary64
+/// remainder stays a typed deopt because the division expansion cannot be
+/// proven per-call.
+fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Node {
+    let fact = match (float_input(lhs), float_input(rhs)) {
+        (Some(left_value), Some(right_value)) => Fact::Num(op.apply(left_value, right_value)),
+        _ => Fact::Float,
+    };
+    Node {
         op: Arith::Float(op),
         left,
         right,
-        fact: Fact::Num(bits),
+        fact,
         range: None,
-    })
+    }
 }
 
+/// Whether a fact is a JavaScript number (as opposed to a boolean).
+fn numeric_fact(fact: Fact) -> bool {
+    matches!(
+        fact,
+        Fact::Int(_) | Fact::Num(_) | Fact::Runtime | Fact::Float
+    )
+}
+
+/// Whether a fact may feed an integer opcode: an exact integer or a runtime
+/// integer. A boolean is `0`/`1` in the register, so `ToNumber` of it is already
+/// the operand an integer op reads.
 fn integer_domain(fact: Fact) -> bool {
-    matches!(fact, Fact::Int(_) | Fact::Runtime)
+    matches!(fact, Fact::Int(_) | Fact::Runtime | Fact::Bool(_))
 }
 
-/// Known number for a float op. A runtime value is not guarded, so it deopts.
+/// Known number for a float op. A runtime value has no compile-time value.
 /// Non-finite inputs stay on IEEE-754 for add, subtract, multiply, division,
 /// and remainder.
 fn float_input(fact: Fact) -> Option<f64> {
     match fact {
         Fact::Int(value) => Some(i64_to_f64(value)),
         Fact::Num(bits) => Some(f64::from_bits(bits)),
-        Fact::Runtime => None,
+        Fact::Bool(Some(value)) => Some(f64::from(u8::from(value))),
+        Fact::Bool(None) | Fact::Runtime | Fact::Float => None,
     }
 }
 
@@ -1311,6 +1671,22 @@ fn float_opcode(op: FloatOp) -> Opcode {
         FloatOp::Mul => Opcode::FMul,
         FloatOp::Div => Opcode::FDiv,
         FloatOp::Rem => Opcode::FRem,
+    }
+}
+
+/// Relational and numeric-equality operator, or `None` for every other opcode.
+///
+/// `==` and `!=` agree with `===` and `!==` when both operands are numbers, and
+/// a comparison of two numbers is the only form this shape emits.
+fn cmp_op(op: u8) -> Option<CmpOp> {
+    match op {
+        BIN_LT => Some(CmpOp::Lt),
+        BIN_LTE => Some(CmpOp::Le),
+        BIN_GT => Some(CmpOp::Gt),
+        BIN_GTE => Some(CmpOp::Ge),
+        BIN_SEQ | BIN_EQ => Some(CmpOp::Eq),
+        BIN_SNE | BIN_NE => Some(CmpOp::Ne),
+        _ => None,
     }
 }
 
@@ -1460,7 +1836,9 @@ fn i64_to_f64(value: i64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Baseline, BaselineError, Outcome, bytecode, compile, emit, entry, eval};
+    use super::{
+        Baseline, BaselineError, Leaf, Outcome, Tier1Options, bytecode, compile, emit, entry, eval,
+    };
     use ae_codegen::{CompileOptions, Function, Opcode};
     use ae_js_bytecode::{
         BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
@@ -2488,5 +2866,383 @@ mod tests {
             mapped_params: Vec::new(),
             non_simple_params: false,
         }
+    }
+
+    // ---- Tier 2 binary64 lowering -------------------------------------
+
+    /// Deterministic sweep of the int32 domain plus its edges.
+    fn int32_sweep() -> Vec<i32> {
+        let mut cases = vec![
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            3,
+            -3,
+            42,
+            -42,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX - 1,
+            i32::MIN + 1,
+            1 << 30,
+            -(1 << 30),
+            (1 << 20) + 7,
+            -((1 << 20) + 7),
+            0x1234_5678,
+            -0x1234_5678,
+            0x7FFF_FFFF,
+        ];
+        for value in -2048..=2048 {
+            cases.push(value);
+        }
+        let mut state = 0x243F_6A88_85A3_08D3_u64;
+        for _ in 0..2000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            cases.push(i32::from_ne_bytes(
+                u32::try_from(state & 0xFFFF_FFFF)
+                    .unwrap_or(0)
+                    .to_ne_bytes(),
+            ));
+        }
+        cases
+    }
+
+    #[test]
+    fn int32_to_binary64_is_exact_over_the_int32_domain() -> Result<(), BaselineError> {
+        // The leaf has no `SCVTF`, so the widening is built from integer ops and
+        // one `fsub`. It must reproduce `ToNumber` of the int32 for every value.
+        let mut func = Function::new(1)?;
+        let arg = func.arg(0)?;
+        let widened = super::int32_to_float(&mut func, arg)?;
+        func.set_return(widened)?;
+        let code = super::publish(&Leaf {
+            func,
+            blinded: true,
+        })?;
+        let mut checked = 0_usize;
+        for value in int32_sweep() {
+            let argument = i64::from(value).cast_unsigned();
+            let bits = ae_codegen::emulate(&code, &[argument])?;
+            assert_eq!(bits, f64::from(value).to_bits(), "int32 {value}");
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            assert_eq!(
+                ae_codegen::execute(&code, &[argument])?,
+                bits,
+                "int32 {value}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 4000, "sweep covered only {checked} values");
+        Ok(())
+    }
+
+    /// `run_function` must compile the region and agree with Tier 0.
+    fn assert_region_matches(source: &str, function: u32) -> Result<(), BaselineError> {
+        let expected = super::interpret(source)?;
+        let run = super::run_function(source, function, Tier1Options::default())?;
+        assert_eq!(run.outcome.value, expected, "{source}");
+        assert_eq!(run.path, super::Tier1Path::Compiled, "{source}: {run:?}");
+        assert_eq!(run.unsupported, None, "{source}");
+        assert!(run.bailouts.is_empty(), "{source}: {:?}", run.bailouts);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_binary64_arithmetic_matches_the_interpreter() -> Result<(), BaselineError> {
+        // Live-in registers reach the region as exact int32 guards, and the leaf
+        // widens them to binary64 before the IEEE-754 op. Every case must
+        // compile: a deopt would hide the arithmetic.
+        for source in [
+            "function f(a) { return a + 1.5 } f(3)",
+            "function f(a) { return a + 1.25 } f(-1)",
+            "function f(a) { return a - 0.25 } f(3)",
+            "function f(a) { return a - 0.25 } f(-2147483648)",
+            "function f(a) { return a * 0.5 } f(7)",
+            "function f(a) { return a * 0.5 } f(-7)",
+            "function f(a) { return -a * 0.5 } f(7)",
+            "function f(a) { return a / 4 } f(3)",
+            "function f(a) { return a / 8 } f(-1)",
+            "function f(a) { return -a } f(3)",
+            "function f(a) { return -a } f(0)",
+            "function f(a) { return -(a + 0.5) } f(3)",
+            "function f(a, b) { return a + b } f(1, 2)",
+        ] {
+            assert_region_matches(source, 1)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn division_and_comparison_edges_stay_exact() -> Result<(), BaselineError> {
+        for (source, expected) in [
+            ("function f(a) { return a / 0 } f(3)", "Infinity"),
+            ("function f(a) { return a / 0 } f(-3)", "-Infinity"),
+            ("function f(a) { return 0 / a } f(0)", "NaN"),
+            ("function f(a) { return a / 1e999 } f(3)", "0"),
+            ("function f(a) { return +(a < 22) } f(21)", "1"),
+            ("function f(a) { return +(a < 22) } f(22)", "0"),
+            ("function f(a) { return +(a <= 22) } f(22)", "1"),
+            ("function f(a) { return +(a > 22) } f(22)", "0"),
+            ("function f(a) { return +(a >= 22) } f(22)", "1"),
+            ("function f(a) { return +(a === 3) } f(3)", "1"),
+            ("function f(a) { return +(a === 3) } f(4)", "0"),
+            ("function f(a) { return +(a !== 3) } f(3)", "0"),
+            ("function f(a) { return (a < 22) + 1 } f(21)", "2"),
+            ("function f(a) { return (a > 22) * 2 } f(30)", "2"),
+            ("function f(a) { return ~a } f(5)", "-6"),
+            ("function f(a) { return ~a } f(-1)", "0"),
+            ("function f(a) { return ~a } f(-2147483648)", "2147483647"),
+        ] {
+            assert_eq!(super::interpret(source)?, expected, "{source}");
+            assert_region_matches(source, 1)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_zero_products_keep_their_sign() -> Result<(), BaselineError> {
+        // `0 * -3` is `-0`; an integer-encoded product would publish `+0`.
+        for source in [
+            "function f(a, b) { return a * b } 1 / f(0, -3)",
+            "function f(a, b) { return a * b } 1 / f(-3, 0)",
+            "function f(a, b) { return a * b } 1 / f(0, 3)",
+            "function f(a, b) { return a * b } 1 / f(0, 0)",
+            "function f(a) { return a * a } 1 / f(0)",
+            "function f(a, b) { return a * b } f(7, -3)",
+        ] {
+            let expected = super::interpret(source)?;
+            let run = super::run_function(source, 1, Tier1Options::default())?;
+            assert_eq!(run.outcome.value, expected, "{source}");
+            assert_eq!(run.path, super::Tier1Path::Compiled, "{source}: {run:?}");
+            assert!(run.bailouts.is_empty(), "{source}: {:?}", run.bailouts);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_constants_materialize() -> Result<(), BaselineError> {
+        // `1e999` is the `Infinity` constant and `-0` keeps its sign bit. Both
+        // were refused before the binary64 slice existed.
+        assert_eq!(published("1e999 + 1.5")?.0, f64::INFINITY.to_bits());
+        assert!(f64::from_bits(published("1e999 * 0")?.0).is_nan());
+        assert_eq!(published("0 - 1e999")?.0, f64::NEG_INFINITY.to_bits());
+        assert_eq!(published("0.0 + 0.0")?.0, 0.0_f64.to_bits());
+        // `+0 * -0` is the signed zero a constant pair *can* publish: the
+        // integer opcode refuses it (the JS result is not an exact `i64`) and
+        // the binary64 path carries the sign.
+        assert_eq!(published("0.0 * -0.0")?.0, (-0.0_f64).to_bits());
+        assert_region_matches("function f(a) { return a * 1e999 } f(0)", 1)?;
+        assert_region_matches("function f(a) { return a + 1e999 } f(3)", 1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn binary64_remainder_in_a_region_is_a_typed_deopt() -> Result<(), BaselineError> {
+        // Arm64 has no `frem`, and the division expansion is proven per constant
+        // pair only. A runtime pair is therefore a typed deopt, counted once,
+        // and never an error or a wrong value.
+        for source in [
+            "function f(a) { return a % 2 } f(5)",
+            "function f(a) { return a % 2.5 } f(5)",
+            "function f(a, b) { return a % b } f(5, 2)",
+        ] {
+            let Err(reason) = super::tier1_function(source, 1)? else {
+                return Err(BaselineError::Bytecode(format!("{source} was planned")));
+            };
+            assert!(
+                matches!(reason, super::UnsupportedReason::InexactRemainder { .. }),
+                "{source}: {reason:?}"
+            );
+            let run = super::run_function(source, 1, Tier1Options::default())?;
+            assert_eq!(run.outcome.value, super::interpret(source)?, "{source}");
+            assert_eq!(run.path, super::Tier1Path::Interpreted, "{source}");
+            assert_eq!(run.unsupported, Some(reason), "{source}");
+            assert!(run.bailouts.is_empty(), "{source}");
+        }
+        // A constant pair the expansion *can* reproduce stays published.
+        assert_region_matches("function f(a) { return a + 4 % 3 } f(1)", 1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_completions_are_refused_not_published_as_numbers() -> Result<(), BaselineError> {
+        // `a < 22` completes with a boolean. `x0` cannot carry that, so the
+        // region must deopt instead of publishing `0`/`1`.
+        for source in [
+            "function f(a) { return a < 22 } f(20)",
+            "function f(a) { return a === 3 } f(3)",
+        ] {
+            let run = super::run_function(source, 1, Tier1Options::default())?;
+            assert_eq!(run.outcome.value, super::interpret(source)?, "{source}");
+            assert_eq!(run.outcome.type_of, "boolean", "{source}");
+            assert_eq!(run.path, super::Tier1Path::Interpreted, "{source}");
+            assert!(run.unsupported.is_some(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn float_operands_without_an_int32_proof_deopt() -> Result<(), BaselineError> {
+        // A live-in wider than int32 has no exact widening, so the region must
+        // bail at its guard instead of approximating the value.
+        for source in [
+            "function f(a) { return a + 1.5 } f(2147483648)",
+            "function f(a) { return a * 0.5 } f(1e300)",
+            "function f(a) { return a / 4 } f(0.1)",
+        ] {
+            let run = super::run_function(source, 1, Tier1Options::default())?;
+            assert_eq!(run.outcome.value, super::interpret(source)?, "{source}");
+            assert_eq!(run.path, super::Tier1Path::Interpreted, "{source}");
+            assert!(!run.bailouts.is_empty(), "{source}: {run:?}");
+        }
+        Ok(())
+    }
+
+    /// `true` when two bit patterns are the same observable binary64 value.
+    fn same_observable(left: u64, right: u64) -> bool {
+        if f64::from_bits(left).is_nan() && f64::from_bits(right).is_nan() {
+            return true;
+        }
+        left == right
+    }
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn published_constant_pairs_match_ieee754_and_the_exact_remainder() -> Result<(), BaselineError>
+    {
+        // The straight-line path publishes only operand pairs it can reproduce.
+        // Each published leaf is executed and decoded, then compared with the
+        // exact binary64 result of the same operation: `%` uses
+        // `number_remainder`, the `fmod` semantics Tier 0 runs.
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        // (source literal, value). The non-integral and out-of-i64 entries are
+        // the ones whose remainder expansion is often inexact.
+        let mut pool: Vec<(&str, f64)> = vec![
+            ("0", 0.0),
+            ("1", 1.0),
+            ("2", 2.0),
+            ("3", 3.0),
+            ("5", 5.0),
+            ("7", 7.0),
+            ("255", 255.0),
+            ("1000", 1000.0),
+            ("16777216", 16_777_216.0),
+            ("16777217", 16_777_217.0),
+            ("2147483647", 2_147_483_647.0),
+            ("2147483646", 2_147_483_646.0),
+            ("3.5", 3.5),
+            ("0.1", 0.1),
+            ("1e308", 1e308),
+            ("1e21", 1e21),
+            ("1e-6", 1e-6),
+            ("5e-324", 5e-324),
+            ("9007199254740991", 9_007_199_254_740_991.0),
+        ];
+        for value in 1..=32_i32 {
+            pool.push((
+                Box::leak(value.to_string().into_boxed_str()),
+                f64::from(value),
+            ));
+        }
+        let mut published = [0_u32; 5];
+        let mut refused = 0_u32;
+        let mut guarded = 0_u32;
+        for index in 0..600_usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let (left_text, left_value) = pool[index % pool.len()];
+            let (right_text, right_value) =
+                pool[(index / 5 + usize::try_from(rng % 17).unwrap_or(0)) % pool.len()];
+            for (slot, operator) in ["+", "-", "*", "/", "%"].into_iter().enumerate() {
+                let source =
+                    format!("function f() {{ return {left_text} {operator} ({right_text}) }}");
+                let program = match super::tier1_function(&source, 1)? {
+                    Ok(program) => program,
+                    Err(super::UnsupportedReason::InexactRemainder { .. }) => {
+                        assert_eq!(operator, "%", "{source} was refused");
+                        refused += 1;
+                        continue;
+                    }
+                    Err(reason) => {
+                        return Err(BaselineError::Bytecode(format!(
+                            "{source} was refused: {reason}"
+                        )));
+                    }
+                };
+                if program.plan().args != 0 {
+                    // One operand fell outside the suffix and became an int32
+                    // guard, which the region differential measures. Only the
+                    // zero-argument leaves are constant-pair evidence here.
+                    guarded += 1;
+                    continue;
+                }
+                let bits = ae_codegen::emulate(program.code(), &[])
+                    .map_err(|error| BaselineError::Bytecode(format!("{source}: {error}")))?;
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                assert_eq!(ae_codegen::execute(program.code(), &[])?, bits, "{source}");
+                let actual = match program.plan().result {
+                    ae_js_vm::jit::LeafResult::Float => bits,
+                    #[allow(clippy::cast_precision_loss)]
+                    ae_js_vm::jit::LeafResult::Integer => (bits.cast_signed() as f64).to_bits(),
+                };
+                let expected = match operator {
+                    "+" => (left_value + right_value).to_bits(),
+                    "-" => (left_value - right_value).to_bits(),
+                    "*" => (left_value * right_value).to_bits(),
+                    "/" => (left_value / right_value).to_bits(),
+                    _ => super::number_remainder(left_value.to_bits(), right_value.to_bits()),
+                };
+                assert!(
+                    same_observable(actual, expected),
+                    "{source}: {actual:#018x} != {expected:#018x}"
+                );
+                published[slot] += 1;
+            }
+        }
+        assert!(
+            published.iter().all(|count| *count > 10),
+            "a published operator is missing: {published:?}"
+        );
+        assert!(refused > 0, "no remainder pair was refused as inexact");
+        assert!(
+            guarded > 0,
+            "no constant pair fell back to a guarded region"
+        );
+
+        // A negative constant operand is a `Un` before the region's guards, so
+        // the whole-entry path is the one that can publish it. The sign of a
+        // zero remainder is the point: `-4 % 2` is `-0`, not `+0`.
+        for (source, expected) in [
+            ("-4 % 2", (-0.0_f64).to_bits()),
+            ("4 % -2", 0.0_f64.to_bits()),
+            ("-5 % 2", (-1.0_f64).to_bits()),
+            ("5 % -2", 1.0_f64.to_bits()),
+            ("-0.0 + 0.0", 0.0_f64.to_bits()),
+            ("-0.0 + -0.0", (-0.0_f64).to_bits()),
+            ("0.0 - 0.0", 0.0_f64.to_bits()),
+            ("-0.0 - 0.0", (-0.0_f64).to_bits()),
+            ("-1e999 * 0", f64::NAN.to_bits()),
+        ] {
+            match eval(source)? {
+                Outcome::Emitted { value, .. } => {
+                    let integer =
+                        super::exact_i64(f64::from_bits(expected)).map(i64::cast_unsigned);
+                    assert!(
+                        value == expected || integer == Some(value),
+                        "{source}: {value:#018x} is neither {expected:#018x} nor its integer form"
+                    );
+                }
+                Outcome::Deoptimized { value } => {
+                    return Err(BaselineError::Bytecode(format!(
+                        "{source} interpreted {value}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }

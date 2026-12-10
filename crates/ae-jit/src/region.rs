@@ -19,6 +19,22 @@
 //! refused (`UnsupportedReason::Lowering`), so the emitted integer never
 //! disagrees with the double JavaScript would produce.
 //!
+//! # Tier 2 binary64 lowering
+//!
+//! A guarded int32 is also the only runtime value this region can widen to
+//! binary64 exactly, and it does: an arithmetic, division, or unary-minus
+//! operand that needs a binary64 representation is widened with integer ops plus
+//! one `fsub` (see `int32_to_float` in the crate root), and a runtime value whose
+//! range is not proven inside int32 is refused. Division is
+//! IEEE-754 and therefore exactly ECMAScript division for every pair, including
+//! a zero divisor, both infinities, `-0`, and subnormals. Remainder is published
+//! only when `ae-codegen` proves the division expansion reproduces the exact
+//! remainder of that constant pair; otherwise the plan is
+//! [`UnsupportedReason::InexactRemainder`] and Tier 0 runs, so `1e308 % 3` never
+//! becomes a wrong `2`. A comparison is emitted only in the exact int32 domain
+//! (integer sign arithmetic); a binary64 comparison, and a `ToInt32` of a
+//! runtime binary64, have no exact straight-line encoding and are typed deopts.
+//!
 //! Anything outside that shape is a typed [`UnsupportedReason`]; nothing is
 //! approximated silently. Dead pure instructions are dropped before lowering
 //! so a stale move (the bytecode keeps the base register alive for compound
@@ -82,6 +98,18 @@ pub enum UnsupportedReason {
     },
     /// The leaf needs more integer arguments than the baseline ABI provides.
     TooManyArguments,
+    /// Binary64 remainder whose operand pair the `fdiv`/`frintz`/`fmul`/`fsub`
+    /// expansion cannot reproduce exactly. The region stays interpreted; a
+    /// remainder is never published as an approximation.
+    InexactRemainder {
+        /// Bytecode `pc` of the region's terminating `Return`.
+        pc: u32,
+    },
+    /// `ae-codegen` refused the leaf for a reason the planner did not predict.
+    Codegen {
+        /// Codegen's message.
+        message: String,
+    },
     /// The lowering refuses this exact combination (for example a runtime
     /// operand feeding a float op, which has no value guard).
     Lowering {
@@ -118,6 +146,10 @@ impl fmt::Display for UnsupportedReason {
                 write!(formatter, "register {register} at pc {pc} is out of range")
             }
             Self::TooManyArguments => write!(formatter, "region needs too many arguments"),
+            Self::InexactRemainder { pc } => {
+                write!(formatter, "binary64 remainder at pc {pc} is not exact")
+            }
+            Self::Codegen { message } => write!(formatter, "codegen refused the leaf: {message}"),
             Self::Lowering { pc } => write!(formatter, "lowering refused the op at pc {pc}"),
         }
     }
@@ -641,10 +673,25 @@ fn mark_defined(defined: &mut [bool], register: u32) {
 
 /// Compiles a region plan into machine code.
 ///
+/// A refusal is a typed deopt, never an error and never an approximation: the
+/// caller interprets the function instead of publishing a leaf that disagrees
+/// with it.
+///
 /// # Errors
-/// Returns [`BaselineError::Codegen`] when the leaf cannot be published.
-pub(crate) fn compile(plan: &RegionPlan) -> Result<ae_codegen::CompiledCode, BaselineError> {
-    publish(&plan.leaf)
+/// Returns [`UnsupportedReason`] when the leaf cannot be published exactly,
+/// including an `frem` pair whose division expansion is not bit-exact.
+pub(crate) fn compile(plan: &RegionPlan) -> Result<ae_codegen::CompiledCode, UnsupportedReason> {
+    match publish(&plan.leaf) {
+        Ok(code) => Ok(code),
+        Err(BaselineError::Codegen(ae_codegen::CodegenError::InexactRemainder { .. })) => {
+            Err(UnsupportedReason::InexactRemainder {
+                pc: plan.region.return_pc,
+            })
+        }
+        Err(error) => Err(UnsupportedReason::Codegen {
+            message: error.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]

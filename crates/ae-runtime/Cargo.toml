@@ -15,6 +15,7 @@ ae-js-vm = { workspace = true }
 ae-storage = { workspace = true }
 ae-style = { workspace = true }
 ae-url = { workspace = true }
+ae-xml = { workspace = true }
 
 [lints]
 workspace = true

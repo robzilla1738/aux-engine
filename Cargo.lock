@@ -290,6 +290,7 @@ dependencies = [
  "ae-storage",
  "ae-style",
  "ae-url",
+ "ae-xml",
 ]
 
 [[package]]

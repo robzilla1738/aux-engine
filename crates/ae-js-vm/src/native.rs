@@ -569,7 +569,7 @@ pub(crate) const N_DOM_HAS_FEATURE: u32 = 1018;
 pub(crate) const N_DOM_IMPL_CREATE_DOCTYPE: u32 = 1019;
 /// `DOMImplementation.createDocument(...)`: throws `NotSupportedError`.
 pub(crate) const N_DOM_IMPL_CREATE_DOCUMENT: u32 = 1020;
-/// `DOMImplementation.createHTMLDocument(...)`: throws `NotSupportedError`.
+/// `DOMImplementation.createHTMLDocument(title)`.
 pub(crate) const N_DOM_IMPL_CREATE_HTML_DOCUMENT: u32 = 1021;
 /// `Element.hasAttributes()`.
 pub(crate) const N_DOM_HAS_ATTRIBUTES: u32 = 1022;
@@ -997,6 +997,10 @@ pub(crate) const N_DOM_ATTR_MAP_SET_NAMED_ITEM_NS: u32 = 2560;
 pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM: u32 = 2561;
 /// `NamedNodeMap.removeNamedItemNS(namespace, localName)`.
 pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS: u32 = 2562;
+/// `DOMParser` constructor (WHATWG DOM Parsing §3).
+pub(crate) const N_DOM_PARSER_CTOR: u32 = 2590;
+/// `DOMParser.parseFromString(str, type)`.
+pub(crate) const N_DOM_PARSER_PARSE: u32 = 2591;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -1229,6 +1233,8 @@ pub(crate) const DOM_RANGE_PROTO_ROOT: &str = "web.dom.range.proto";
 pub(crate) const DOM_RANGE_CACHE_ROOT: &str = "web.dom.range.cache";
 /// `StaticRange.prototype` (WHATWG DOM §5.7).
 pub(crate) const DOM_STATIC_RANGE_PROTO_ROOT: &str = "web.dom.staticRange.proto";
+/// Hidden root of `DOMParser.prototype` (WHATWG DOM Parsing §3).
+pub(crate) const DOM_PARSER_PROTO_ROOT: &str = "web.dom.parser.proto";
 /// Hidden root of the `Event.prototype` object.
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
@@ -5554,7 +5560,7 @@ pub(crate) fn call<'gc>(
             vm.dom_implementation_multi_document(this, "createDocument", 2, args.len())
         }
         N_DOM_IMPL_CREATE_HTML_DOCUMENT => {
-            vm.dom_implementation_multi_document(this, "createHTMLDocument", 0, args.len())
+            vm.dom_implementation_create_html_document(this, arg(0), args.len())
         }
         N_DOM_CREATE_RANGE => vm.dom_create_range(this),
         N_DOM_RANGE_CTOR => vm.dom_range_constructor(new_target, construct, "Range"),
@@ -5593,6 +5599,8 @@ pub(crate) fn call<'gc>(
         N_DOM_STATIC_RANGE_END_CONTAINER => vm.dom_static_range_end_container(this),
         N_DOM_STATIC_RANGE_END_OFFSET => vm.dom_static_range_end_offset(this),
         N_DOM_STATIC_RANGE_COLLAPSED => vm.dom_static_range_collapsed(this),
+        N_DOM_PARSER_CTOR => vm.dom_parser_constructor(new_target, construct),
+        N_DOM_PARSER_PARSE => vm.dom_parser_parse_from_string(this, arg(0), arg(1), args.len()),
         N_DOM_HAS_ATTRIBUTES => vm.dom_has_attributes(this),
         N_DOM_INSERT_ADJACENT_ELEMENT => {
             let value = vm.dom_insert_adjacent_element(this, arg(0), arg(1))?;
@@ -12978,6 +12986,7 @@ pub(crate) struct InstalledDom {
     pub range_cache: Root<JsCell>,
     pub static_range_proto: Root<JsCell>,
     pub node_iterator_proto: Root<JsCell>,
+    pub parser_proto: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub tree_walker_proto: Root<JsCell>,
@@ -14130,6 +14139,7 @@ pub(crate) fn install_dom(
     let implementation = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DOM_IMPLEMENTATION);
         cell.proto = token.field(implementation_proto);
+        cell.text = document_handle.to_string();
         cell
     })?;
 
@@ -14448,6 +14458,43 @@ pub(crate) fn install_dom(
         node_iterator_proto,
         function_proto,
         None,
+    )?;
+
+    // `DOMParser` (WHATWG DOM Parsing §3): a stateless, constructible interface
+    // whose only member is `parseFromString`. Unlike the host-created interfaces
+    // above it has a real constructor, so `new DOMParser()` builds the branded
+    // object and a plain call throws.
+    let parser_proto = ordinary(scope)?;
+    set_proto(scope, parser_proto, object_proto)?;
+    install(
+        scope,
+        parser_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "parseFromString",
+            id: N_DOM_PARSER_PARSE,
+            length: 2,
+        }],
+    )?;
+    def_brand(scope, parser_proto, string_proto, "DOMParser")?;
+    let parser_ctor = make_fn(
+        scope,
+        "DOMParser",
+        0,
+        N_DOM_PARSER_CTOR,
+        function_proto,
+        true,
+    )?;
+    def_gc(
+        scope,
+        parser_ctor,
+        "prototype",
+        parser_proto,
+        false,
+        false,
+        false,
     )?;
 
     // `NodeList` (WHATWG DOM §4.8) and `HTMLCollection` (§4.9) are static,
@@ -15308,6 +15355,18 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
+    // `document.implementation` is `[SameObject]` per Document (WHATWG DOM §4.7).
+    // The wrapper cache keys it by document handle, exactly like node wrappers,
+    // so a second Document gets its own instance.
+    def_gc_key(
+        scope,
+        cache,
+        Key::Str(format!("i{document_handle}")),
+        implementation,
+        true,
+        false,
+        false,
+    )?;
     let token_list_cache = ordinary(scope)?;
     set_proto(scope, token_list_cache, object_proto)?;
 
@@ -15415,17 +15474,20 @@ pub(crate) fn install_dom(
         cell.text = document_handle.to_string();
         cell
     })?;
+    // WHATWG HTML `Document.documentElement` and `Document.body` are prototype
+    // accessors, not own data on the realm's document object: a second Document
+    // (`DOMParser`, `createHTMLDocument`) answers from its own receiver handle.
     if document_element.is_some() {
         def_accessor(
             scope,
-            document,
+            document_proto,
             "documentElement",
             N_DOM_DOCUMENT_ELEMENT,
             function_proto,
         )?;
     }
     if body.is_some() {
-        def_accessor(scope, document, "body", N_DOM_BODY, function_proto)?;
+        def_accessor(scope, document_proto, "body", N_DOM_BODY, function_proto)?;
     }
     def_gc_key(
         scope,
@@ -15532,6 +15594,9 @@ pub(crate) fn install_dom(
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
+    // `DOMParser` is constructible, so it is registered separately from the
+    // host-created interfaces above.
+    def_gc(scope, global, "DOMParser", parser_ctor, true, false, true)?;
     Ok(InstalledDom {
         document: scope.root(document)?,
         cache: scope.root(cache)?,
@@ -15556,6 +15621,7 @@ pub(crate) fn install_dom(
         range_cache: scope.root(range_cache)?,
         static_range_proto: scope.root(static_range_proto)?,
         node_iterator_proto: scope.root(node_iterator_proto)?,
+        parser_proto: scope.root(parser_proto)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         tree_walker_proto: scope.root(tree_walker_proto)?,

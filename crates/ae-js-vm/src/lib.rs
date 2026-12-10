@@ -344,6 +344,98 @@ pub trait DomHost {
         public_id: &str,
         system_id: &str,
     ) -> Result<u64, DomHostError>;
+
+    /// `Document.createElement(name)` on `document`, a document node handle.
+    ///
+    /// Spec: WHATWG DOM §4.5. A realm's platform script can hold more than one
+    /// `Document` (`DOMParser`, `createHTMLDocument`), and a creation member runs
+    /// against its receiver's document, not an implicit primary one. The default
+    /// ignores the routing handle and calls [`DomHost::create_element`], which is
+    /// exact for a host that owns a single document.
+    fn create_element_in(&mut self, _document: u64, name: &str) -> Result<u64, DomHostError> {
+        self.create_element(name)
+    }
+
+    /// `Document.createElementNS(namespace, qualifiedName)` on `document`.
+    ///
+    /// Spec: WHATWG DOM §4.5 and §1.4. Routed like
+    /// [`DomHost::create_element_in`].
+    fn create_element_ns_in(
+        &mut self,
+        _document: u64,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<u64, DomHostError> {
+        self.create_element_ns(namespace, qualified_name)
+    }
+
+    /// `Document.createTextNode(data)` on `document`, WHATWG DOM §4.5.
+    fn create_text_in(&mut self, _document: u64, data: &str) -> Result<u64, DomHostError> {
+        self.create_text(data)
+    }
+
+    /// `Document.createDocumentFragment()` on `document`, WHATWG DOM §4.12.
+    fn create_document_fragment_in(&mut self, _document: u64) -> Result<u64, DomHostError> {
+        self.create_document_fragment()
+    }
+
+    /// `Document.createComment(data)` on `document`, WHATWG DOM §4.14.
+    fn create_comment_in(&mut self, _document: u64, data: &str) -> Result<u64, DomHostError> {
+        self.create_comment(data)
+    }
+
+    /// `Document.createDocumentType(name, publicId, systemId)` on `document`,
+    /// WHATWG DOM §4.13.
+    fn create_document_type_in(
+        &mut self,
+        _document: u64,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> Result<u64, DomHostError> {
+        self.create_document_type(name, public_id, system_id)
+    }
+
+    /// Parses `text` as a complete `text/html` document and returns the new
+    /// document node's handle.
+    ///
+    /// Spec: WHATWG DOM Parsing and Serialization §3, `DOMParser.parseFromString`.
+    /// The result is a fresh document with its own tree, not the primary one. The
+    /// default reports `NotSupportedError` because a single-document host has no
+    /// second tree to own.
+    fn parse_html_document(&mut self, _text: &str) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create a second document".to_owned(),
+        ))
+    }
+
+    /// Parses `text` as an XML document and returns the new document node's
+    /// handle.
+    ///
+    /// Spec: WHATWG DOM Parsing and Serialization §3, `DOMParser.parseFromString`
+    /// for `text/xml`, `application/xml`, `application/xhtml+xml`, and
+    /// `image/svg+xml`. XML well-formedness failures produce a document whose
+    /// root is a `parsererror` element rather than an exception. The default
+    /// reports `NotSupportedError` for the same reason as
+    /// [`DomHost::parse_html_document`].
+    fn parse_xml_document(&mut self, _text: &str) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create a second document".to_owned(),
+        ))
+    }
+
+    /// `document.implementation.createHTMLDocument(title)`; returns the new
+    /// document node's handle.
+    ///
+    /// Spec: WHATWG DOM §4.7. `title` is `None` when the argument was omitted, so
+    /// the new document's `head` holds no `title` element. A host that owns only
+    /// its primary document reports `NotSupportedError`.
+    fn create_html_document(&mut self, _title: Option<&str>) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host cannot create a second document".to_owned(),
+        ))
+    }
+
     /// `Node.appendChild(child)`, WHATWG DOM §4.2.3 pre-insert.
     fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError>;
     /// `Node.insertBefore(node, child)`, WHATWG DOM §4.2.3 pre-insert with a
@@ -526,9 +618,10 @@ pub trait DomHost {
         Ok(None)
     }
 
-    /// `Node.ownerDocument`, WHATWG DOM §4.4: the node's document. Every node
-    /// this host creates belongs to its single document, so the default is that
-    /// handle. The VM answers `null` for a document receiver before calling.
+    /// `Node.ownerDocument`, WHATWG DOM §4.4: the node's document. The default
+    /// is the primary document, which is exact for a host that owns only one;
+    /// a multi-document host overrides it to answer from the node's own tree.
+    /// The VM answers `null` for a document receiver before calling.
     fn owner_document(&mut self, _handle: u64) -> Result<u64, DomHostError> {
         Ok(self.handle_of_document())
     }
@@ -733,6 +826,21 @@ pub trait DomHost {
         Ok(())
     }
 
+    /// `document.documentElement` for the `document` node handle.
+    ///
+    /// Spec: WHATWG DOM §4.5. The default ignores the routing handle and calls
+    /// [`DomHost::document_element`], which is exact for a single-document host.
+    fn document_element_of(&mut self, _document: u64) -> Result<Option<u64>, DomHostError> {
+        self.document_element()
+    }
+
+    /// `document.body` for the `document` node handle, WHATWG HTML `Document.body`.
+    ///
+    /// Routed like [`DomHost::document_element_of`].
+    fn body_of(&mut self, _document: u64) -> Result<Option<u64>, DomHostError> {
+        self.body()
+    }
+
     /// `Node.parentNode`; `None` is the legitimately disconnected root.
     fn parent(&mut self, handle: u64) -> Result<Option<u64>, DomHostError>;
     /// `Node.childNodes` in tree order. The VM snapshots this per access; the
@@ -747,6 +855,13 @@ pub trait DomHost {
     /// one document-type child.
     fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
         Ok(None)
+    }
+
+    /// `document.doctype` for the `document` node handle, WHATWG DOM §4.5.
+    ///
+    /// Routed like [`DomHost::document_element_of`].
+    fn doctype_of(&mut self, _document: u64) -> Result<Option<u64>, DomHostError> {
+        self.doctype()
     }
 
     /// `Node.contains(other)`, WHATWG DOM §4.4: `other` is `ancestor`, or a
@@ -9111,6 +9226,54 @@ mod dom_tests {
         let mut realm = realm()?;
         assert_eval(&mut realm, "typeof document", "undefined")?;
         assert_eval(&mut realm, "typeof Node", "undefined")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dom_parser_reports_the_host_capability_and_web_idl_errors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let mut dom = TestDom::new();
+        let _body = dom.add_skeleton();
+        realm.install_dom(Box::new(dom))?;
+
+        for source in [
+            "typeof DOMParser === 'function'",
+            "Object.getPrototypeOf(new DOMParser()) === DOMParser.prototype",
+            "DOMParser.prototype[Symbol.toStringTag] === 'DOMParser'",
+            "typeof new DOMParser().parseFromString === 'function'",
+            "DOMParser.length === 0",
+            "new DOMParser().parseFromString.length === 2",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
+        // A host that owns one document cannot mint a second one, so the parser
+        // reports its capability through `NotSupportedError`; the VM still owns
+        // the Web IDL checks in front of the host call.
+        for source in [
+            "(function () {
+               try { DOMParser(); return false; } catch (error) { return error instanceof TypeError; }
+             })()",
+            "(function () {
+               try { new DOMParser().parseFromString('<p></p>'); return false; }
+               catch (error) { return error instanceof TypeError; }
+             })()",
+            "(function () {
+               try { new DOMParser().parseFromString('<p></p>', 'text/plain'); return false; }
+               catch (error) { return error instanceof TypeError; }
+             })()",
+            "(function () {
+               try { new DOMParser().parseFromString('<p></p>', 'text/html'); return false; }
+               catch (error) { return error.name === 'NotSupportedError'; }
+             })()",
+            "(function () {
+               try {
+                 DOMParser.prototype.parseFromString.call(document, '<p></p>', 'text/html');
+                 return false;
+               } catch (error) { return error instanceof TypeError; }
+             })()",
+        ] {
+            assert_eval(&mut realm, source, "true")?;
+        }
         Ok(())
     }
 

@@ -425,6 +425,9 @@ impl Realm {
             .register_named_root(native::DOM_IMPLEMENTATION_ROOT, &installed.implementation)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(native::DOM_PARSER_PROTO_ROOT, &installed.parser_proto)
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_RANGE_PROTO_ROOT, &installed.range_proto)
             .map_err(host_gc)?;
         self.heap
@@ -1834,6 +1837,7 @@ mod custom_elements;
 mod dom;
 mod dom_attr;
 mod dom_event;
+mod dom_parser;
 mod dom_range;
 mod exec_eval;
 mod exec_run;

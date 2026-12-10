@@ -71,7 +71,8 @@ fn laid(root: &ElementNode<'_>) -> Result<Vec<Fragment>, String> {
     Ok(all.into_iter().cloned().collect())
 }
 
-/// Every element box kind carries the slot; generated boxes never do.
+/// Every element box kind carries the slot; text runs name their owning element,
+/// and layout-generated boxes never claim one.
 #[test]
 fn element_boxes_carry_their_slot() -> Result<(), String> {
     let root_style = styles(&[("display", "block"), ("width", "400px")]);
@@ -116,10 +117,7 @@ fn element_boxes_carry_their_slot() -> Result<(), String> {
     for fragment in &all {
         if matches!(
             fragment.kind,
-            FragmentKind::AnonymousBlock
-                | FragmentKind::Line
-                | FragmentKind::Text
-                | FragmentKind::MathRule
+            FragmentKind::AnonymousBlock | FragmentKind::Line | FragmentKind::MathRule
         ) {
             assert!(
                 fragment.node.is_none(),
@@ -131,7 +129,7 @@ fn element_boxes_carry_their_slot() -> Result<(), String> {
 
     let nodes: Vec<Option<NodeSlot>> = all
         .iter()
-        .filter(|fragment| fragment.node.is_some())
+        .filter(|fragment| !matches!(fragment.kind, FragmentKind::Text) && fragment.node.is_some())
         .map(|fragment| fragment.node)
         .collect();
     // A float is appended after the in-flow boxes of its block, so the fragment pre-order
@@ -165,11 +163,16 @@ fn element_boxes_carry_their_slot() -> Result<(), String> {
         "the one unattributed element box stays anonymous"
     );
 
-    let text = all
+    let text_nodes: Vec<Option<NodeSlot>> = all
         .iter()
-        .find(|fragment| matches!(fragment.kind, FragmentKind::Text))
-        .ok_or("no text fragment")?;
-    assert_eq!(text.node, None, "text runs stay anonymous");
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .map(|fragment| fragment.node)
+        .collect();
+    assert_eq!(
+        text_nodes,
+        [Some(slot(2)), Some(slot(7))],
+        "text runs name the element that owns their character data"
+    );
     Ok(())
 }
 
@@ -202,7 +205,7 @@ fn synthetic_boxes_and_vertical_modes() -> Result<(), String> {
     let all = laid(&root)?;
     let identity: Vec<(FragmentKind, Option<NodeSlot>)> = all
         .iter()
-        .filter(|fragment| fragment.node.is_some())
+        .filter(|fragment| !matches!(fragment.kind, FragmentKind::Text) && fragment.node.is_some())
         .map(|fragment| (fragment.kind.clone(), fragment.node))
         .collect();
     assert_eq!(
@@ -214,12 +217,22 @@ fn synthetic_boxes_and_vertical_modes() -> Result<(), String> {
         ],
         "display: none generates no box; vertical writing mode keeps its slot"
     );
+    let text_nodes: Vec<Option<NodeSlot>> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .map(|fragment| fragment.node)
+        .collect();
+    assert_eq!(
+        text_nodes,
+        [Some(slot(3)), Some(slot(4))],
+        "the transposed text runs keep their owning element"
+    );
 
     // The vertical box is re-materialized from an owned copy of the element tree, so this
     // also proves the slot survives the transposition round trip.
     let vertical_block = all
         .iter()
-        .find(|fragment| fragment.node == Some(slot(3)))
+        .find(|fragment| fragment.kind == FragmentKind::Block && fragment.node == Some(slot(3)))
         .ok_or("missing vertical box")?;
     assert!(
         vertical_block

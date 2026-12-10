@@ -1,0 +1,4 @@
+# The root workspace lockfile is authoritative once this crate joins it; a
+# crate-local lockfile is only a standalone-build artifact.
+/Cargo.lock
+/target

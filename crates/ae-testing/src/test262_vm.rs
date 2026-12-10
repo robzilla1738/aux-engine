@@ -1211,14 +1211,21 @@ impl AeJsVmTest262Executor {
             Ok(program) => program,
             Err(reason) => return Ok(Err(reason.to_string())),
         };
-        let execution = program
-            .eval_in(&mut realm, source, Tier1Options::default())
-            .map_err(|err| {
-                execution_error(format!(
+        let execution = match program.eval_in(&mut realm, source, Tier1Options::default()) {
+            Ok(execution) => execution,
+            // A script exception is a Test262 completion, not a harness
+            // failure: the native region path surfaces it as a VM error.
+            Err(JitError::Interpreter(err)) => {
+                let completion = completion_from_vm(Err(err))?;
+                return Ok(Ok((completion, false)));
+            }
+            Err(err) => {
+                return Err(execution_error(format!(
                     "tier2 guarded-region run failed for {}: {err}",
                     case.test_id
-                ))
-            })?;
+                )));
+            }
+        };
         let compiled = execution.completed > 0;
         let completion = completion_from_vm(Ok(execution.outcome))?;
         Ok(Ok((completion, compiled)))
@@ -2600,7 +2607,7 @@ assert.sameValue(eval('1 + 2'), 3);
         // lets the interpreter perform the harness call.
         let prefix = case_with_id(
             "language/tier2-prefix.js",
-            "/*---\ndescription: prefix region\n---*/\nfunction g(x) { return x > 0 ? 1 : 2; }\nfunction f() { return g(1 + 2); }\nf();\n",
+            "/*---\ndescription: prefix region\n---*/\nfunction f(a, b) { var c = a + b; assert.sameValue(c, 3); }\nf(1, 2);\n",
         )?;
         let run = executor.execute_detailed(Test262Tier::Tier2FastOptimizingJit, &prefix);
         assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");

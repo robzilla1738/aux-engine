@@ -268,16 +268,11 @@ pub(crate) fn plan(
                     return Ok(plan);
                 }
                 let reason = suffix_reason;
-                // An unsupported opcode cannot belong to *any* region, so the
-                // next candidate starts after it. Every other refusal may be a
-                // droppable instruction, so try the next pc.
-                let jump = match &reason {
-                    UnsupportedReason::Opcode { pc, .. }
-                    | UnsupportedReason::ControlFlow { pc } => {
-                        usize::try_from(*pc).map_or(start + 1, |pc| pc.saturating_add(1))
-                    }
-                    _ => start + 1,
-                };
+                // The prefix attempt may start inside the span a suffix
+                // refusal would jump over, so every candidate advances by one
+                // pc. Function bodies are small and the planner runs once per
+                // function.
+                let jump = start + 1;
                 // Report the most specific refusal seen, not merely the first
                 // candidate's: a `GetName` prefix is a coarser reason than the
                 // arithmetic the trailing region itself refused.
@@ -937,12 +932,19 @@ fn prefix(
     start: usize,
 ) -> Result<RegionPlan, UnsupportedReason> {
     let tail = func.ops.get(start..).ok_or(UnsupportedReason::NoRegion)?;
-    let Some(mark_offset) = tail.iter().position(|op| matches!(op, Op::ArgMark)) else {
+    // The prefix ends where the interpreter must take over: an argument list
+    // (`ArgMark`) or a binding write that consumes the computed register. The
+    // interpreter performs the write/call, so the region never needs a
+    // binding-write completion contract.
+    let Some(boundary_offset) = tail.iter().position(|op| {
+        matches!(
+            op,
+            Op::ArgMark | Op::SetNameRef { .. } | Op::SetName { .. } | Op::InitName { .. }
+        )
+    }) else {
         return Err(UnsupportedReason::NoRegion);
     };
-    // A Return or a Call before the mark means this candidate does not have a
-    // simple call prelude; the next start is tried.
-    if tail[..mark_offset].iter().any(|op| {
+    if tail[..boundary_offset].iter().any(|op| {
         matches!(
             op,
             Op::Return { .. } | Op::Call { .. } | Op::CallName { .. }
@@ -950,7 +952,7 @@ fn prefix(
     }) {
         return Err(UnsupportedReason::NoRegion);
     }
-    let end = start + mark_offset;
+    let end = start + boundary_offset;
     let ops = func
         .ops
         .get(start..end)
@@ -1032,6 +1034,20 @@ fn prefix(
     let Some(register) = last else {
         return Err(UnsupportedReason::NoRegion);
     };
+    // A binding write must consume exactly the value this prefix computed;
+    // otherwise resuming there would store a register the region did not write.
+    if let Some(op) = func.ops.get(end) {
+        let source = match op {
+            Op::SetNameRef { src, .. } | Op::SetName { src, .. } | Op::InitName { src, .. } => {
+                Some(*src)
+            }
+            Op::ArgMark => None,
+            _ => return Err(UnsupportedReason::NoRegion),
+        };
+        if source.is_some_and(|src| src != register) {
+            return Err(UnsupportedReason::NoRegion);
+        }
+    }
     let Some(symbol) = shape.read(register) else {
         return Err(UnsupportedReason::Lowering {
             pc: pc_of(end.saturating_sub(1)),

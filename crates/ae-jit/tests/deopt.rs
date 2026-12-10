@@ -482,7 +482,7 @@ fn unsupported_shapes_return_a_typed_reason() -> Test {
         return Err("a call must not be planned as a region".into());
     };
     assert!(
-        matches!(unsupported, UnsupportedReason::Opcode { .. }),
+        matches!(unsupported, UnsupportedReason::CallNotInlined { .. }),
         "{unsupported:?}"
     );
     let text = unsupported.to_string();

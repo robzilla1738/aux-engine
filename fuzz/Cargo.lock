@@ -98,11 +98,14 @@ dependencies = [
 name = "ae-js-vm"
 version = "0.1.0"
 dependencies = [
+ "ae-encoding",
  "ae-gc",
  "ae-jit-masm",
  "ae-js-bytecode",
  "ae-js-syntax",
  "ae-regex",
+ "ae-url",
+ "ae-wasm",
  "fixed_decimal",
  "icu_calendar",
  "icu_casemap",
@@ -173,6 +176,7 @@ dependencies = [
  "ae-storage",
  "ae-style",
  "ae-url",
+ "ae-xml",
 ]
 
 [[package]]
@@ -251,6 +255,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-xml"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -266,8 +277,12 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "aux-engine-fuzz"
 version = "0.1.0"
 dependencies = [
+ "ae-css",
+ "ae-html",
  "ae-ipc-schema",
+ "ae-js-syntax",
  "ae-testing",
+ "ae-wasm",
  "libfuzzer-sys",
 ]
 

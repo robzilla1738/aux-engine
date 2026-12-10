@@ -1,0 +1,2 @@
+:where(.a, #b) .c:nth-child(2n+1 of .d)::first-line, ::part(x):state(open) { x: y }
+a:has(> img[alt=""]):dir(rtl):lang(en) { z: 1 } *|* { q: 2 }

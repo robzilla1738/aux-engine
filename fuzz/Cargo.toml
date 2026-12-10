@@ -8,11 +8,34 @@ publish = false
 
 [workspace]
 
+[package.metadata]
+cargo-fuzz = true
+
 [dependencies]
+ae-css = { path = "../crates/ae-css" }
+ae-html = { path = "../crates/ae-html" }
 ae-ipc-schema = { path = "../crates/ae-ipc-schema" }
+ae-js-syntax = { path = "../crates/ae-js-syntax" }
 ae-testing = { path = "../crates/ae-testing" }
+ae-wasm = { path = "../crates/ae-wasm" }
 libfuzzer-sys = "=0.4.10"
+
+[[bin]]
+name = "css_parse"
+path = "fuzz_targets/css_parse.rs"
+
+[[bin]]
+name = "html_parse"
+path = "fuzz_targets/html_parse.rs"
 
 [[bin]]
 name = "ipc_schema_decode"
 path = "fuzz_targets/ipc_schema_decode.rs"
+
+[[bin]]
+name = "js_parse"
+path = "fuzz_targets/js_parse.rs"
+
+[[bin]]
+name = "wasm_decode"
+path = "fuzz_targets/wasm_decode.rs"

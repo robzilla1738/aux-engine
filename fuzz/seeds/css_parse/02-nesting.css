@@ -1,0 +1,2 @@
+.card { color: red; & > .title { font: 12px/1.4 sans-serif } @media print { display: none }
+  & + & { margin: 0 } @supports (gap: 1px) { gap: 1px } }

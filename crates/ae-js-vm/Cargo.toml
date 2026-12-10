@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 ae-encoding = { workspace = true }
 ae-gc = { workspace = true }
+ae-wasm = { workspace = true }
 ae-js-bytecode = { workspace = true }
 ae-js-syntax = { workspace = true }
 ae-regex = { workspace = true }

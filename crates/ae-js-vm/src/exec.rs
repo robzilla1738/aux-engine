@@ -1824,6 +1824,7 @@ mod shadow;
 mod structured_clone;
 pub(crate) mod text_codec;
 mod tree_walker;
+pub(crate) mod wasm_api;
 mod web_storage;
 pub(crate) mod web_url;
 mod window_event;

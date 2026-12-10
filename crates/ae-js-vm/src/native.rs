@@ -3876,6 +3876,15 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // every global scope and need no host services.
     let (text_encoder_ctor, text_decoder_ctor) =
         install_text_codec(scope, object_proto, string_proto, function_proto)?;
+    // Spec: WebAssembly JS API §2 — the `WebAssembly` namespace over `ae-wasm`.
+    let wasm = crate::exec::wasm_api::install(
+        scope,
+        object_proto,
+        function_proto,
+        string_proto,
+        error_proto,
+        error_ctor,
+    )?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
         ("$262", host_262),
         ("Object", object_ctor),
@@ -3918,6 +3927,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Intl", intl),
         ("TextEncoder", text_encoder_ctor),
         ("TextDecoder", text_decoder_ctor),
+        ("WebAssembly", wasm),
         ("ShadowRealm", shadow_realm_ctor),
     ];
     for (name, cell) in globals {
@@ -4388,6 +4398,17 @@ pub(crate) fn call<'gc>(
         id if crate::exec::text_codec::owns(id) => {
             crate::exec::text_codec::call(vm, id, this, args, new_target, construct)
         }
+        id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
+            vm,
+            id,
+            &crate::exec::wasm_api::Call {
+                callee,
+                this,
+                args,
+                new_target,
+                construct,
+            },
+        ),
         id if (N_RE_STATIC_GET..N_RE_STATIC_GET + 14).contains(&id) => {
             vm.regexp_static_getter(this, (id - N_RE_STATIC_GET) as usize)
         }

@@ -297,8 +297,11 @@ dependencies = [
  "ae-dom",
  "ae-gc",
  "ae-js-vm",
+ "ae-layout",
+ "ae-render-tree",
  "ae-storage",
  "ae-style",
+ "ae-text",
  "ae-url",
  "ae-xml",
 ]

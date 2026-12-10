@@ -55,6 +55,7 @@ use ae_js_vm::{
 };
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
+pub mod layout_tree;
 mod selectors;
 
 /// Bit position of the document index in a packed handle.

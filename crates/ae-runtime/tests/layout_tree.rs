@@ -1,0 +1,381 @@
+//! DOM to box-tree projection over real `ae_dom` documents and real `ae_layout` runs.
+//!
+//! Every document here is parsed by the engine's HTML parser, styled by
+//! [`ae_render_tree::RenderTree`], projected by [`LayoutArena::build`], and laid out with
+//! [`ae_layout::layout`]. Nothing is a synthetic node struct.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use ae_base::NodeSlot;
+use ae_css::stylesheet::Stylesheet;
+use ae_dom::Document;
+use ae_layout::{ConstraintSpace, ElementNode, Fragment, FragmentKind, Node};
+use ae_render_tree::RenderTree;
+use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
+use ae_text::{FontSet, builtin_face};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn missing(what: &str) -> std::io::Error {
+    std::io::Error::other(what.to_owned())
+}
+
+/// One face is enough: the arena shares it across every box of the tree.
+fn fonts() -> Result<Arc<FontSet>, Box<dyn Error>> {
+    Ok(Arc::new(FontSet::new(vec![builtin_face()?])))
+}
+
+/// Parses `markup`, resolves the cascade (plus `css` as an author sheet), and projects it.
+fn built(markup: &str, css: &str) -> Result<(Document, LayoutArena), LayoutTreeError> {
+    let mut document = Document::new()?;
+    document.set_document_html(markup)?;
+    let styles = if css.is_empty() {
+        RenderTree::build(&document)
+    } else {
+        RenderTree::build_with_sheets(&document, &[Stylesheet::parse(css)])
+    };
+    let fonts = Arc::new(FontSet::new(vec![
+        builtin_face().map_err(|err| LayoutTreeError::Layout(err.into()))?,
+    ]));
+    let arena = LayoutArena::build(&document, &styles, fonts)?;
+    Ok((document, arena))
+}
+
+/// Parses `markup` with the user-agent cascade only.
+fn arena(markup: &str) -> Result<(Document, LayoutArena), LayoutTreeError> {
+    built(markup, "")
+}
+
+fn near(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() <= 0.01
+}
+
+/// Every fragment of the tree in pre-order.
+fn fragments<'a>(fragment: &'a Fragment, out: &mut Vec<&'a Fragment>) {
+    out.push(fragment);
+    for child in &fragment.children {
+        fragments(child, out);
+    }
+}
+
+/// Text runs of a borrowed layout view, in tree order.
+fn text_runs<'a>(element: &'a ElementNode<'a>, out: &mut Vec<&'a str>) {
+    for child in &element.children {
+        match child {
+            Node::Text(text) => out.push(text),
+            Node::Element(nested) => text_runs(nested, out),
+        }
+    }
+}
+
+/// Element names of a borrowed layout view, in pre-order.
+fn view_elements<'a>(element: &ElementNode<'a>, out: &mut Vec<&'a str>) {
+    out.push(element.name);
+    for child in &element.children {
+        if let Node::Element(nested) = child {
+            view_elements(nested, out);
+        }
+    }
+}
+
+/// Block flow: two `div`s with fixed heights are stacked and sized by the body's width.
+#[test]
+fn block_flow_sizes_and_stacks_blocks() -> TestResult {
+    let (_document, arena) = arena(
+        "<html><body><div id=a style=\"height: 20px\"></div>\
+         <div id=b style=\"height: 30px\"></div></body></html>",
+    )?;
+    // html, body, and the two divs. `<head>` generates no box (`display: none`).
+    assert_eq!(arena.element_count(), 4, "rendered elements");
+    assert_eq!(arena.text_count(), 0, "no text runs");
+    assert_eq!(arena.fonts().len(), 1, "one shared face set");
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let root = &result.fragment_tree.root;
+    assert!(
+        near(root.rect.width, 400.0),
+        "root width {}",
+        root.rect.width
+    );
+
+    let body = root.children.first().ok_or_else(|| missing("no body"))?;
+    assert!(
+        near(body.rect.width, 384.0),
+        "body width {}",
+        body.rect.width
+    );
+    assert!(
+        near(body.rect.height, 50.0),
+        "body height {}",
+        body.rect.height
+    );
+
+    let mut all = Vec::new();
+    fragments(root, &mut all);
+    let twenty = all
+        .iter()
+        .find(|fragment| near(fragment.rect.height, 20.0))
+        .ok_or_else(|| missing("no 20px block"))?;
+    let thirty = all
+        .iter()
+        .find(|fragment| near(fragment.rect.height, 30.0))
+        .ok_or_else(|| missing("no 30px block"))?;
+    assert!(matches!(twenty.kind, FragmentKind::Block));
+    assert!(matches!(thirty.kind, FragmentKind::Block));
+    assert!(near(twenty.rect.width, 384.0), "first block width");
+    assert!(near(thirty.rect.width, 384.0), "second block width");
+    assert!(
+        near(thirty.rect.y - twenty.rect.y, 20.0),
+        "blocks stack: {} then {}",
+        twenty.rect.y,
+        thirty.rect.y
+    );
+    Ok(())
+}
+
+/// Inline text: one text run shapes into glyphs on a line box.
+#[test]
+fn inline_text_shapes_on_a_line() -> TestResult {
+    let (_document, arena) = arena("<html><body><p>Hello world</p></body></html>")?;
+    assert_eq!(arena.text_count(), 1, "one coalesced text run");
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or_else(|| missing("no line box"))?;
+    assert!(line.rect.height > 0.0, "line height {}", line.rect.height);
+
+    let text: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .collect();
+    assert!(!text.is_empty(), "no text fragment");
+    let glyphs: usize = text.iter().map(|fragment| fragment.glyphs.len()).sum();
+    assert!(glyphs >= 10, "glyphs for \"Hello world\": {glyphs}");
+    assert!(
+        text.iter().any(|fragment| fragment.rect.width > 0.0),
+        "text run has no inline size"
+    );
+    Ok(())
+}
+
+/// Pre-order DOM slots of the nested fixture below, derived by walking the real tree.
+///
+/// Order: `html`, `body`, `div#outer`, its leading text, `p#para`, its leading text,
+/// `em#em`, the `em` text, `div#tail`, and `outer`'s trailing text.
+fn nested_fixture_slots(document: &Document) -> Result<[NodeSlot; 10], Box<dyn Error>> {
+    let outer = document
+        .get_element_by_id("outer")?
+        .ok_or_else(|| missing("no outer"))?;
+    let body = document.parent(outer)?.ok_or_else(|| missing("no body"))?;
+    let html = document.parent(body)?.ok_or_else(|| missing("no html"))?;
+    assert_eq!(document.parent(html)?, Some(document.root()));
+    let para = document
+        .get_element_by_id("para")?
+        .ok_or_else(|| missing("no para"))?;
+    assert_eq!(
+        document.parent(para)?,
+        Some(outer),
+        "para is an outer child"
+    );
+    let before = document
+        .first_child(outer)?
+        .ok_or_else(|| missing("no before"))?;
+    assert_eq!(document.node_type(before)?, 3, "outer starts with text");
+    let text = document
+        .first_child(para)?
+        .ok_or_else(|| missing("no text"))?;
+    assert_eq!(document.node_type(text)?, 3, "para starts with text");
+    let em = document
+        .next_sibling(text)?
+        .ok_or_else(|| missing("no em"))?;
+    let em_text = document
+        .first_child(em)?
+        .ok_or_else(|| missing("no em text"))?;
+    let tail = document
+        .get_element_by_id("tail")?
+        .ok_or_else(|| missing("no tail"))?;
+    assert_eq!(
+        document.next_sibling(para)?,
+        Some(tail),
+        "tail follows para"
+    );
+    let after = document
+        .next_sibling(tail)?
+        .ok_or_else(|| missing("no after"))?;
+    assert_eq!(document.node_type(after)?, 3, "outer ends with text");
+    Ok([
+        html, body, outer, before, para, text, em, em_text, tail, after,
+    ])
+}
+
+/// Nested block/inline content keeps its source order and its originating DOM slots.
+#[test]
+fn nested_tree_preserves_preorder_slots() -> TestResult {
+    let (document, arena) = arena(
+        "<html><body><div id=outer>before <p id=para>text <em id=em>em</em></p>\
+         <div id=tail></div>after </div></body></html>",
+    )?;
+    assert_eq!(
+        arena.element_count(),
+        6,
+        "html, body, outer, para, em, tail"
+    );
+    assert_eq!(
+        arena.text_count(),
+        4,
+        "two runs in outer, one each in p and em"
+    );
+
+    let expected = nested_fixture_slots(&document)?;
+    assert_eq!(arena.node_slots(), expected, "pre-order DOM slots");
+    for (index, slot) in expected.iter().enumerate() {
+        assert_eq!(arena.node_slot(index), Some(*slot), "slot at {index}");
+    }
+    assert_eq!(arena.node_slot(expected.len()), None, "past the end");
+
+    let view = arena.root();
+    let mut runs = Vec::new();
+    text_runs(&view, &mut runs);
+    assert_eq!(
+        runs,
+        ["before ", "text ", "em", "after "],
+        "text runs in tree order"
+    );
+
+    // The view's element pre-order names must be the DOM names of the slots recorded for
+    // those same pre-order positions: that pair is what a fragment-to-DOM mapping needs.
+    let mut names = Vec::new();
+    view_elements(&view, &mut names);
+    let mut dom_names = Vec::new();
+    for slot in expected {
+        if document.node_type(slot)? == 1 {
+            dom_names.push(document.element_local_name(slot)?);
+        }
+    }
+    assert_eq!(names, dom_names, "view pre-order matches source elements");
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    assert!(
+        all.iter()
+            .any(|fragment| matches!(fragment.kind, FragmentKind::AnonymousBlock)),
+        "layout wraps the inline run in an anonymous block"
+    );
+    assert!(
+        all.iter()
+            .any(|fragment| matches!(fragment.kind, FragmentKind::Text)
+                && !fragment.glyphs.is_empty()),
+        "nested inline text shaped"
+    );
+    assert!(
+        all.iter()
+            .any(|fragment| matches!(fragment.kind, FragmentKind::Block)
+                && near(fragment.rect.width, 384.0)
+                && fragment.rect.height == 0.0),
+        "empty tail block is laid out"
+    );
+    Ok(())
+}
+
+/// Adjacent DOM text nodes become one text run keyed by the first text node.
+#[test]
+fn adjacent_text_nodes_coalesce() -> TestResult {
+    let mut document = Document::new()?;
+    document.set_document_html("<html><body><p id=p>Hello </p></body></html>")?;
+    let p = document
+        .get_element_by_id("p")?
+        .ok_or_else(|| missing("no paragraph"))?;
+    let first = document.first_child(p)?.ok_or_else(|| missing("no text"))?;
+    let second = document.create_text("world")?;
+    document.append_child(p, second)?;
+    assert_eq!(document.next_sibling(first)?, Some(second), "adjacent text");
+
+    let styles = RenderTree::build(&document);
+    let arena = LayoutArena::build(&document, &styles, fonts()?)?;
+    assert_eq!(arena.text_count(), 1, "one run for two DOM text nodes");
+    let body = document.parent(p)?.ok_or_else(|| missing("no body"))?;
+    let html = document.parent(body)?.ok_or_else(|| missing("no html"))?;
+    assert_eq!(
+        arena.node_slots(),
+        [html, body, p, first],
+        "the run keeps the first text node's slot"
+    );
+
+    let view = arena.root();
+    let mut runs = Vec::new();
+    text_runs(&view, &mut runs);
+    assert_eq!(runs, ["Hello world"], "coalesced character data");
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let glyphs: usize = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .map(|fragment| fragment.glyphs.len())
+        .sum();
+    assert!(glyphs >= 10, "coalesced text shaped: {glyphs} glyphs");
+    Ok(())
+}
+
+/// Replaced elements, forced line breaks, and generated content are typed gaps.
+#[test]
+fn unsupported_boxes_are_reported() -> TestResult {
+    for (markup, expected) in [
+        ("<html><body><img src=x></body></html>", "img"),
+        ("<html><body><p>a<br>b</p></body></html>", "br"),
+    ] {
+        match arena(markup) {
+            Err(LayoutTreeError::Unsupported { property, value }) => {
+                assert_eq!(property, "element");
+                assert_eq!(value, expected);
+            }
+            other => {
+                return Err(
+                    missing(&format!("expected Unsupported for {expected}: {other:?}")).into(),
+                );
+            }
+        }
+    }
+
+    match built(
+        "<html><body><div>replaced</div></body></html>",
+        "div { content: \"y\" }",
+    ) {
+        Err(LayoutTreeError::Unsupported { property, value }) => {
+            assert_eq!(property, "content");
+            assert!(value.contains('y'), "serialized value {value}");
+        }
+        other => return Err(missing(&format!("expected Unsupported content: {other:?}")).into()),
+    }
+    Ok(())
+}
+
+/// `display: none` subtrees generate no boxes and their text is never copied.
+#[test]
+fn hidden_subtrees_are_pruned() -> TestResult {
+    let (_document, arena) = arena(
+        "<html><body><div id=hide style=\"display: none\"><p>hidden</p></div>\
+         <div id=show style=\"height: 5px\"></div></body></html>",
+    )?;
+    assert_eq!(arena.element_count(), 3, "html, body, and the visible div");
+    assert_eq!(arena.text_count(), 0, "hidden text is not copied");
+    assert_eq!(arena.node_slots().len(), 3);
+    assert!(arena.hidden_element_count() > 0, "pruning is counted");
+
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    assert!(
+        all.iter().any(|fragment| near(fragment.rect.height, 5.0)),
+        "visible block is laid out"
+    );
+    Ok(())
+}

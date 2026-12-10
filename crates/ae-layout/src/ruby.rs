@@ -941,11 +941,13 @@ mod tests {
         let ruby = ElementNode {
             name: "",
             style: &ruby_style,
+            node: None,
             children: vec![
                 Node::Text("AB"),
                 Node::Element(ElementNode {
                     name: "",
                     style: &text_style,
+                    node: None,
                     children: vec![Node::Text("CD")],
                 }),
             ],
@@ -953,6 +955,7 @@ mod tests {
         let root = ElementNode {
             name: "",
             style: &root_style,
+            node: None,
             children: vec![Node::Element(ruby)],
         };
 

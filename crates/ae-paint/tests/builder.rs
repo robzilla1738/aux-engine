@@ -47,6 +47,7 @@ fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode
     ElementNode {
         name: "",
         style,
+        node: None,
         children,
     }
 }
@@ -58,6 +59,7 @@ fn layout_document<'a>(
     let root = ElementNode {
         name: "html",
         style: root_style,
+        node: None,
         children,
     };
     let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))

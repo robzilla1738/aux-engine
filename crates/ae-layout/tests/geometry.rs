@@ -70,6 +70,7 @@ fn element<'a>(style: &'a ComputedStyle, children: Vec<Node<'a>>) -> ElementNode
     ElementNode {
         name: "",
         style,
+        node: None,
         children,
     }
 }
@@ -78,6 +79,7 @@ fn named<'a>(name: &'a str, style: &'a ComputedStyle, children: Vec<Node<'a>>) -
     ElementNode {
         name,
         style,
+        node: None,
         children,
     }
 }

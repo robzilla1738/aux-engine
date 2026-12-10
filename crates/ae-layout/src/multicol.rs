@@ -304,6 +304,7 @@ fn synthetic<'b>(
                     Node::Element(_) => Node::Element(ElementNode {
                         name: "",
                         style: hidden,
+                        node: None,
                         children: Vec::new(),
                     }),
                     Node::Text(_) => Node::Text(""),
@@ -314,6 +315,7 @@ fn synthetic<'b>(
     ElementNode {
         name: element.name,
         style: element.style,
+        node: element.node,
         children,
     }
 }

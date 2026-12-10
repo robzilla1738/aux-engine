@@ -4,6 +4,7 @@
 //!
 //! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
 
+use ae_base::NodeSlot;
 use ae_style::{ComputedStyle, ContainerBox};
 use ae_text::FontSet;
 
@@ -32,6 +33,11 @@ pub struct ElementNode<'a> {
     pub name: &'a str,
     /// Computed style. Layout does not invent a parallel property bag.
     pub style: &'a ComputedStyle,
+    /// Originating DOM element, or `None` for an anonymous box.
+    ///
+    /// Layout never reads the slot; it copies it onto the fragments the element
+    /// generates so a caller can map a fragment back to the style that governs it.
+    pub node: Option<NodeSlot>,
     /// Child nodes in source order.
     pub children: Vec<Node<'a>>,
 }

@@ -34,6 +34,12 @@
 //! [`ae_layout::Node`] tree, so a fragment pass can map a fragment back to the DOM node that
 //! generated it. See [`LayoutArena::node_slots`].
 //!
+//! Every element view also carries its slot in [`ae_layout::ElementNode::node`], which
+//! `ae_layout` copies onto the box the element generates ([`ae_layout::Fragment::node`]).
+//! A fragment pass reads the governing element directly; it does not have to index this
+//! list from a fragment position. Layout-generated boxes (anonymous blocks, line boxes,
+//! text runs, `MathML` rules) carry `None`.
+//!
 //! Adjacent text nodes are coalesced into one text run (a DOM tree may hold them after
 //! `splitText`), and the run keeps the slot of its first text node.
 //!
@@ -150,6 +156,8 @@ struct OwnedElement {
     name: String,
     /// Computed style shared with the render tree; never copied per box.
     style: Arc<ComputedStyle>,
+    /// DOM slot of the element that generated this box, copied onto its fragments.
+    node: NodeSlot,
     /// Children in source order.
     children: Vec<OwnedNode>,
 }
@@ -184,6 +192,7 @@ impl OwnedElement {
         ElementNode {
             name: &self.name,
             style: &self.style,
+            node: Some(self.node),
             children: self.children.iter().map(OwnedNode::view).collect(),
         }
     }
@@ -350,6 +359,7 @@ impl Builder<'_> {
         Ok(OwnedElement {
             name,
             style,
+            node: slot,
             children,
         })
     }

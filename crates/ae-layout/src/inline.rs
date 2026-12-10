@@ -920,6 +920,7 @@ fn build_line(
     let mut line = Fragment::new(
         FragmentKind::Line,
         PhysicalRect::new(frame.band.x, frame.y, frame.band.width, frame.height),
+        None,
     );
     line.children = painter.children;
     let spans = painter
@@ -1324,7 +1325,11 @@ fn text_fragment(
     height: f64,
     glyphs: Vec<PositionedGlyph>,
 ) -> Fragment {
-    let mut fragment = Fragment::new(FragmentKind::Text, PhysicalRect::new(x, y, width, height));
+    let mut fragment = Fragment::new(
+        FragmentKind::Text,
+        PhysicalRect::new(x, y, width, height),
+        None,
+    );
     fragment.glyphs = glyphs;
     fragment
 }
@@ -1454,8 +1459,10 @@ fn layout_atomic(
         let baseline = math.ascent();
         let below = math.descent();
         let margin_width = math.width();
+        let mut fragment = math.into_fragment(FragmentKind::Math);
+        fragment.node = element.node;
         return Ok(AtomicBox {
-            fragment: math.into_fragment(FragmentKind::Math),
+            fragment,
             margin_width,
             margin_left: 0.0,
             above: baseline,
@@ -1610,6 +1617,7 @@ fn layout_ruby(
     let mut fragment = Fragment::new(
         FragmentKind::InlineBlock,
         PhysicalRect::new(0.0, 0.0, width, height),
+        element.node,
     );
     for mut line in annotation.lines {
         translate(

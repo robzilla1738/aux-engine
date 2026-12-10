@@ -188,7 +188,8 @@ impl MathBox {
         for child in &mut self.children {
             translate(child, 0.0, self.ascent);
         }
-        let mut fragment = Fragment::new(kind, PhysicalRect::new(0.0, 0.0, self.width, height));
+        let mut fragment =
+            Fragment::new(kind, PhysicalRect::new(0.0, 0.0, self.width, height), None);
         fragment.children = self.children;
         fragment
     }
@@ -210,6 +211,7 @@ pub(crate) fn layout_block(
     let height = math.height();
     let x = env.style.border.left + env.metrics.padding.left;
     let mut fragment = math.into_fragment(FragmentKind::Math);
+    fragment.node = element.node;
     translate(&mut fragment, x, state.cursor);
     state.children.push(fragment);
     state.placed_in_flow = true;
@@ -517,6 +519,7 @@ fn layout_text(
     let mut fragment = Fragment::new(
         FragmentKind::Text,
         PhysicalRect::new(0.0, -ascent, pen, ascent + descent),
+        None,
     );
     fragment.glyphs = glyphs;
     Ok(MathBox {
@@ -906,6 +909,7 @@ fn layout_fraction(
     let mut children = vec![Fragment::new(
         FragmentKind::MathRule,
         PhysicalRect::new(0.0, bar_top, width, thickness),
+        None,
     )];
     let numerator_x = (width - numerator.width) / 2.0;
     for mut fragment in numerator.children {
@@ -935,6 +939,7 @@ fn radical(content: MathBox, size: f64) -> MathBox {
         Fragment::new(
             FragmentKind::MathRule,
             PhysicalRect::new(0.0, rule_y, prefix + content.width, thickness),
+            None,
         ),
         Fragment::new(
             FragmentKind::MathRule,
@@ -944,6 +949,7 @@ fn radical(content: MathBox, size: f64) -> MathBox {
                 thickness,
                 content.ascent + gap + thickness + content.descent,
             ),
+            None,
         ),
     ];
     for mut fragment in content.children {

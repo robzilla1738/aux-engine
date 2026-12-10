@@ -34,14 +34,14 @@ use ae_wasm::{
     SharedMemory, SharedTable, Store, ValType, Value as WasmValue,
 };
 
-use super::exec_run::fail_gc;
-use super::{Fail, Interp, Val, host};
+use super::exec_run::{fail_gc, parse_key};
+use super::{Fail, Interp, PropertyDesc, Val, host};
 use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ORDINARY, KIND_SHARED_ARRAY_BUFFER,
-    KIND_TYPED_ARRAY,
+    KIND_TYPED_ARRAY, Key, Prop,
 };
-use crate::native::{SYM_TO_STRING_TAG, def_accessor_pair, def_gc, def_gc_key, def_str, make_fn};
+use crate::native::{SYM_TO_STRING_TAG, def_gc, def_gc_key, def_str, make_fn};
 
 /// First native id owned by the `WebAssembly` namespace.
 pub(crate) const N_WASM_BASE: u32 = 30_000;
@@ -295,10 +295,10 @@ pub(crate) fn call<'gc>(
         N_INSTANTIATE => instantiate_static(vm, c.arg(0), c.arg(1)),
         N_VALIDATE => validate(vm, c.arg(0)),
         N_MODULE => module_ctor(vm, c.arg(0), c.construct, c.new_target),
-        N_INSTANCE => instance_ctor(vm, c.arg(0), c.arg(1), c.construct),
-        N_MEMORY => memory_ctor(vm, c.arg(0), c.construct),
-        N_TABLE => table_ctor(vm, c.arg(0), c.construct),
-        N_GLOBAL => global_ctor(vm, c.arg(0), c.arg(1), c.construct),
+        N_INSTANCE => instance_ctor(vm, c.arg(0), c.arg(1), c.construct, c.new_target),
+        N_MEMORY => memory_ctor(vm, c.arg(0), c.construct, c.new_target),
+        N_TABLE => table_ctor(vm, c.arg(0), c.arg(1), c.construct, c.new_target),
+        N_GLOBAL => global_ctor(vm, c.arg(0), c.arg(1), c.construct, c.new_target),
         N_COMPILE_ERROR => error_ctor(vm, "CompileError", c.arg(0)),
         N_LINK_ERROR => error_ctor(vm, "LinkError", c.arg(0)),
         N_RUNTIME_ERROR => error_ctor(vm, "RuntimeError", c.arg(0)),
@@ -310,7 +310,7 @@ pub(crate) fn call<'gc>(
         N_MEMORY_GROW => memory_grow(vm, c.this, c.arg(0)),
         N_TABLE_LENGTH => table_length(vm, c.this),
         N_TABLE_GET => table_get(vm, c.this, c.arg(0)),
-        N_TABLE_SET => table_set(vm, c.this, c.arg(0), c.arg(1)),
+        N_TABLE_SET => table_set(vm, c.this, c.arg(0), c.args.get(1).copied()),
         N_TABLE_GROW => table_grow(vm, c.this, c.arg(0), c.arg(1)),
         N_GLOBAL_VALUE => global_value(vm, c.this),
         N_GLOBAL_VALUE_SET => global_value_set(vm, c.this, c.arg(0)),
@@ -342,11 +342,11 @@ pub(crate) fn install<'gc>(
     let ns = ordinary(scope, object_proto)?;
     for (name, length, id) in [
         ("compile", 1, N_COMPILE),
-        ("instantiate", 2, N_INSTANTIATE),
+        ("instantiate", 1, N_INSTANTIATE),
         ("validate", 1, N_VALIDATE),
     ] {
         let func = make_fn(scope, name, length, id, function_proto, false)?;
-        def_gc(scope, ns, name, func, true, false, true)?;
+        def_gc(scope, ns, name, func, true, true, true)?;
     }
 
     // `WebAssembly.Module` (WebAssembly JS API §2.2). `Module()` and
@@ -377,7 +377,7 @@ pub(crate) fn install<'gc>(
         ("imports", 1, N_MODULE_IMPORTS),
     ] {
         let func = make_fn(scope, name, length, id, function_proto, false)?;
-        def_gc(scope, module_ctor, name, func, true, false, true)?;
+        def_gc(scope, module_ctor, name, func, true, true, true)?;
     }
     def_tag(scope, module_proto, string_proto, "WebAssembly.Module")?;
     def_gc(scope, ns, "Module", module_ctor, true, false, true)?;
@@ -412,7 +412,7 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_accessor_pair(scope, instance_proto, "exports", Some(exports_getter), None)?;
+    def_enum_accessor(scope, instance_proto, "exports", Some(exports_getter), None)?;
     def_tag(scope, instance_proto, string_proto, "WebAssembly.Instance")?;
     def_gc(scope, ns, "Instance", instance_ctor, true, false, true)?;
 
@@ -445,9 +445,9 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_accessor_pair(scope, memory_proto, "buffer", Some(buffer_getter), None)?;
+    def_enum_accessor(scope, memory_proto, "buffer", Some(buffer_getter), None)?;
     let grow = make_fn(scope, "grow", 1, N_MEMORY_GROW, function_proto, false)?;
-    def_gc(scope, memory_proto, "grow", grow, true, false, true)?;
+    def_gc(scope, memory_proto, "grow", grow, true, true, true)?;
     def_tag(scope, memory_proto, string_proto, "WebAssembly.Memory")?;
     def_gc(scope, ns, "Memory", memory_ctor, true, false, true)?;
 
@@ -480,14 +480,14 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_accessor_pair(scope, table_proto, "length", Some(length_getter), None)?;
+    def_enum_accessor(scope, table_proto, "length", Some(length_getter), None)?;
     for (name, length, id) in [
         ("get", 1, N_TABLE_GET),
         ("grow", 1, N_TABLE_GROW),
-        ("set", 2, N_TABLE_SET),
+        ("set", 1, N_TABLE_SET),
     ] {
         let func = make_fn(scope, name, length, id, function_proto, false)?;
-        def_gc(scope, table_proto, name, func, true, false, true)?;
+        def_gc(scope, table_proto, name, func, true, true, true)?;
     }
     def_tag(scope, table_proto, string_proto, "WebAssembly.Table")?;
     def_gc(scope, ns, "Table", table_ctor, true, false, true)?;
@@ -522,7 +522,7 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_accessor_pair(
+    def_enum_accessor(
         scope,
         global_proto,
         "value",
@@ -537,7 +537,7 @@ pub(crate) fn install<'gc>(
         function_proto,
         false,
     )?;
-    def_gc(scope, global_proto, "valueOf", value_of, true, false, true)?;
+    def_gc(scope, global_proto, "valueOf", value_of, true, true, true)?;
     def_tag(scope, global_proto, string_proto, "WebAssembly.Global")?;
     def_gc(scope, ns, "Global", global_ctor, true, false, true)?;
 
@@ -579,6 +579,101 @@ fn ordinary<'gc>(
     let cell = scope.alloc(JsCell::ordinary())?;
     scope.write_field(cell, |value| &value.proto, Some(proto))?;
     Ok(cell)
+}
+
+/// An ordinary object with a null prototype, the shape a `WebAssembly.Instance`
+/// exports object has (WebAssembly JS API §2.4.1: the exports object is created
+/// with `null` as its prototype and is non-extensible).
+fn null_object<'gc>(vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let cell = vm.alloc_with(|_| JsCell::blank(KIND_ORDINARY))?;
+    Ok(Val::from_cell(cell))
+}
+
+/// Defines one non-writable, enumerable, non-configurable export property, the
+/// attributes WebAssembly JS API §2.4.1 gives every export of the exports
+/// object.
+fn define_export<'gc>(
+    vm: &mut Interp<'gc>,
+    object: Val<'gc>,
+    name: &str,
+    value: Val<'gc>,
+) -> Result<(), Fail<'gc>> {
+    let defined = vm.define_own_property(
+        object,
+        &parse_key(name),
+        PropertyDesc {
+            value: Some(value),
+            writable: Some(false),
+            enumerable: Some(true),
+            configurable: Some(false),
+            getter: None,
+            setter: None,
+        },
+    )?;
+    if defined {
+        Ok(())
+    } else {
+        Err(host("an export property could not be defined"))
+    }
+}
+
+/// Adopts `new.target.prototype` as the wrapper prototype.
+///
+/// WebAssembly JS API §2.2.1 step 4 (and the corresponding steps for the other
+/// interfaces) uses `NewTarget.prototype` when it is an object, which is what
+/// makes `class M extends WebAssembly.Module {}` construct an `M`.
+fn adopt_new_target<'gc>(
+    vm: &mut Interp<'gc>,
+    wrapper: Val<'gc>,
+    new_target: Val<'gc>,
+) -> Result<(), Fail<'gc>> {
+    if vm.is_undefined(new_target) {
+        return Ok(());
+    }
+    let Some(wrapper_cell) = wrapper.cell() else {
+        return Ok(());
+    };
+    let prototype = vm.get_str(new_target, "prototype")?;
+    if !vm.is_object(prototype)? {
+        return Ok(());
+    }
+    let Some(prototype_cell) = prototype.cell() else {
+        return Ok(());
+    };
+    vm.scope
+        .mutate_cell(wrapper_cell, |object, token| {
+            object.proto = token.field(prototype_cell);
+        })
+        .map_err(fail_gc)
+}
+
+/// Defines one enumerable accessor pair.
+///
+/// Web IDL §3.7.6 gives interface attributes and operations
+/// `[[Enumerable]]: true`; `def_accessor_pair` deliberately installs the
+/// non-enumerable shape most native call sites want, so the namespace uses this
+/// variant.
+fn def_enum_accessor<'gc>(
+    scope: &mut GcScope<'gc>,
+    object: Gc<'gc, JsCell>,
+    name: &str,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+) -> Result<(), GcError> {
+    scope.mutate_cell(object, |cell, token| {
+        let mut prop = Prop::data(Key::Str(name.to_owned()), crate::value::undef());
+        prop.accessor = true;
+        prop.writable = false;
+        prop.enumerable = true;
+        prop.configurable = true;
+        if let Some(getter) = getter {
+            prop.getter = token.field(getter);
+        }
+        if let Some(setter) = setter {
+            prop.setter = token.field(setter);
+        }
+        cell.props.push(prop);
+    })
 }
 
 fn def_tag<'gc>(
@@ -656,12 +751,16 @@ fn wrap_func<'gc>(
     vm: &mut Interp<'gc>,
     instance: u64,
     export: &str,
+    index: u32,
     length: u32,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let function_proto = vm.function_proto;
+    // WebAssembly JS API §2.4.1: an exported function's `name` is the function
+    // index in the module's index space, not the export name.
+    let name = index.to_string();
     let cell = make_fn(
         &mut vm.scope,
-        export,
+        &name,
         length,
         N_CALL_EXPORT,
         function_proto,
@@ -858,16 +957,47 @@ fn to_offset(value: f64) -> usize {
     }
 }
 
-/// ToIndex (ECMA-262 §7.1.22) for a table or memory operand.
+/// `AddressValue` argument conversion (ECMA-262 §7.1.22 `ToIndex` shape).
+///
+/// WebAssembly JS API §2.3.1 converts every `AddressValue` operand with an
+/// integral-range check that throws `TypeError`, not the `RangeError` a raw
+/// `ToIndex` produces. A valid index that is outside a table stays a
+/// `RangeError` at the operation itself.
 fn to_index<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>, what: &str) -> Result<u32, Fail<'gc>> {
     let number = vm.to_number(value)?;
     if !number.is_finite() || number.fract() != 0.0 || number < 0.0 {
-        return Err(vm.range_error(&format!("invalid {what}")));
+        return Err(vm.type_error(&format!("invalid {what}")));
     }
     if number > f64::from(u32::MAX) {
-        return Err(vm.range_error(&format!("invalid {what}")));
+        return Err(vm.type_error(&format!("invalid {what}")));
     }
     Ok(number as u32)
+}
+
+/// Reads a descriptor's `initial` (or legacy `minimum`) member.
+///
+/// The current dictionary spells the required member `initial`; older call sites
+/// pass `minimum` instead. Supplying both is a `TypeError`, and one of them is
+/// required.
+fn descriptor_initial<'gc>(
+    vm: &mut Interp<'gc>,
+    descriptor: Val<'gc>,
+    what: &str,
+) -> Result<u32, Fail<'gc>> {
+    let initial = vm.get_str(descriptor, "initial")?;
+    let minimum = vm.get_str(descriptor, "minimum")?;
+    if vm.is_undefined(initial) {
+        if vm.is_undefined(minimum) {
+            return Err(vm.type_error(&format!("{what} requires 'initial'")));
+        }
+        return to_index(vm, minimum, "initial size");
+    }
+    if !vm.is_undefined(minimum) {
+        return Err(vm.type_error(&format!(
+            "{what} cannot supply both 'initial' and 'minimum'"
+        )));
+    }
+    to_index(vm, initial, "initial size")
 }
 
 /// ToUint32 for a WebAssembly `i32` argument (ECMA-262 §7.1.7).
@@ -911,7 +1041,7 @@ fn to_wasm_value<'gc>(
 /// A reference argument: null, an exported-function wrapper, or a table entry
 /// wrapper. A plain JavaScript function has no host-call bridge in this tier.
 fn reference_argument<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<WasmValue, Fail<'gc>> {
-    if vm.is_nullish(value) {
+    if vm.is_null(value) {
         return Ok(WasmValue::FuncRef(None));
     }
     match wrapper_of(vm, value)? {
@@ -1045,7 +1175,7 @@ fn compile<'gc>(vm: &mut Interp<'gc>, source: Val<'gc>) -> Result<Val<'gc>, Fail
 fn validate<'gc>(vm: &mut Interp<'gc>, source: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     match buffer_source(vm, source)? {
         Some(bytes) => Ok(Val::bool(Module::parse(&bytes).is_ok())),
-        None => Ok(Val::bool(false)),
+        None => Err(vm.type_error("WebAssembly.validate requires a BufferSource")),
     }
 }
 
@@ -1053,11 +1183,18 @@ fn validate<'gc>(vm: &mut Interp<'gc>, source: Val<'gc>) -> Result<Val<'gc>, Fai
 fn module_ctor<'gc>(
     vm: &mut Interp<'gc>,
     source: Val<'gc>,
-    _construct: bool,
-    _new_target: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("WebAssembly.Module requires 'new'"));
+    }
     match buffer_source(vm, source)? {
-        Some(bytes) => compile_bytes(vm, &bytes),
+        Some(bytes) => {
+            let wrapper = compile_bytes(vm, &bytes)?;
+            adopt_new_target(vm, wrapper, new_target)?;
+            Ok(wrapper)
+        }
         None => Err(vm.type_error("WebAssembly.Module requires a BufferSource")),
     }
 }
@@ -1081,35 +1218,30 @@ fn promise_of<'gc>(
 // ---------------------------------------------------------------------------
 
 /// `WebAssembly.instantiate(source, importObject)` (WebAssembly JS API §2.1.2).
+///
+/// A `Module` argument resolves to the new `Instance`; a `BufferSource`
+/// argument resolves to the `{module, instance}` record (§2.1.2 steps 6-8).
 fn instantiate_static<'gc>(
     vm: &mut Interp<'gc>,
     source: Val<'gc>,
     import_object: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if let Some(Wrapper::Module(id)) = wrapper_of(vm, source)? {
-        return promise_of(vm, move |vm| {
-            let instance = instantiate(vm, id, import_object)?;
-            let module = module_wrapper(vm, id)?;
-            let result = vm.new_object()?;
-            vm.create_data_str(result, "module", module)?;
-            vm.create_data_str(result, "instance", instance)?;
-            Ok(result)
-        });
+        return promise_of(vm, move |vm| instantiate(vm, id, import_object));
     }
     let bytes = buffer_source(vm, source)?;
     promise_of(vm, move |vm| match bytes {
         Some(bytes) => {
             let module = compile_bytes(vm, &bytes)?;
             let id = module_id_of(vm, module)?;
-            instantiate(vm, id, import_object)
+            let instance = instantiate(vm, id, import_object)?;
+            let result = vm.new_object()?;
+            vm.create_data_str(result, "module", module)?;
+            vm.create_data_str(result, "instance", instance)?;
+            Ok(result)
         }
         None => Err(vm.type_error("WebAssembly.instantiate requires a BufferSource or Module")),
     })
-}
-
-/// A `Module` wrapper for an existing entry.
-fn module_wrapper<'gc>(vm: &mut Interp<'gc>, id: u64) -> Result<Val<'gc>, Fail<'gc>> {
-    wrap(vm, "module", id, "Module")
 }
 
 fn module_id_of<'gc>(vm: &mut Interp<'gc>, module: Val<'gc>) -> Result<u64, Fail<'gc>> {
@@ -1125,12 +1257,15 @@ fn instance_ctor<'gc>(
     module: Val<'gc>,
     import_object: Val<'gc>,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if !construct {
         return Err(vm.type_error("WebAssembly.Instance requires 'new'"));
     }
     let id = module_id_of(vm, module)?;
-    instantiate(vm, id, import_object)
+    let wrapper = instantiate(vm, id, import_object)?;
+    adopt_new_target(vm, wrapper, new_target)?;
+    Ok(wrapper)
 }
 
 /// Instantiates module `id` with `import_object` and returns the wrapper.
@@ -1145,21 +1280,44 @@ fn instantiate<'gc>(
     }) else {
         return Err(vm.type_error("expected a WebAssembly.Module"));
     };
+    // Web IDL §3.2.21: `optional object importObject` accepts `undefined` but
+    // rejects every other non-object value (including null) with a TypeError
+    // before linking.
+    if !vm.is_undefined(import_object)
+        && (vm.is_nullish(import_object) || !vm.is_object(import_object)?)
+    {
+        return Err(vm.type_error("importObject must be an object"));
+    }
     let imports = module.import_entries().to_vec();
     let mut values = Vec::with_capacity(imports.len());
     let mut cells: BTreeMap<(u8, u32), Val<'gc>> = BTreeMap::new();
     for import in &imports {
-        let namespace = match import_namespace(vm, import_object, &import.module) {
-            Ok(namespace) => namespace,
-            Err(_) => {
-                return Err(link_fail(vm, "import namespace is missing"));
-            }
+        let Some(namespace) = import_namespace(vm, import_object, &import.module)? else {
+            return Err(vm.type_error("import namespace is missing"));
         };
         let value = vm.get_str(namespace, &import.name)?;
         if vm.is_undefined(value) {
             return Err(link_fail(vm, "import is missing"));
         }
-        values.push(import_value(vm, import, value)?);
+        let global_primitive =
+            import.kind == ImportKind::Global && wrapper_of(vm, value)?.is_none();
+        let imported = import_value(vm, &module, import, value)?;
+        if global_primitive {
+            // A primitive global import is materialised as a store global here;
+            // a re-export must observe a real `WebAssembly.Global`, not the
+            // primitive that crossed the boundary.
+            if let ImportValue::SharedGlobal(shared) = &imported {
+                let ty = module
+                    .imported_global_type(import)
+                    .map_or(ValType::I64, |declared| declared.ty);
+                let id = insert_entry(Entry::Global(shared.clone(), ty, false));
+                let wrapper = wrap(vm, "global", id, "Global")?;
+                cells.insert((import_kind_tag(import.kind), import.index), wrapper);
+            }
+            values.push(imported);
+            continue;
+        }
+        values.push(imported);
         cells.insert((import_kind_tag(import.kind), import.index), value);
     }
     let store = engine_store();
@@ -1168,14 +1326,23 @@ fn instantiate<'gc>(
         Err(error) => return Err(engine_fail(vm, &error)),
     };
     let instance_id = insert_entry(Entry::Instance(instance.clone(), module.clone()));
-    let exports = vm.new_object()?;
+    // WebAssembly JS API §2.4.1: a fresh exports object with a null prototype,
+    // one non-writable, enumerable, non-configurable property per export, then
+    // made non-extensible.
+    let exports = null_object(vm)?;
     for export in module.export_entries() {
         let value = match export.kind {
             ExportKind::Func => {
-                let length = module
-                    .exported_func_type(&export.name)
-                    .map_or(0, |(params, _)| u32::try_from(params.len()).unwrap_or(0));
-                wrap_func(vm, instance_id, &export.name, length)?
+                if let Some(existing) =
+                    cells.get(&(import_kind_tag(ImportKind::Func), export.index))
+                {
+                    *existing
+                } else {
+                    let length = module
+                        .exported_func_type(&export.name)
+                        .map_or(0, |(params, _)| u32::try_from(params.len()).unwrap_or(0));
+                    wrap_func(vm, instance_id, &export.name, export.index, length)?
+                }
             }
             ExportKind::Memory => {
                 export_memory(vm, &instance, &module, &export.name, &cells, export.index)?
@@ -1215,8 +1382,9 @@ fn instantiate<'gc>(
                 return Err(vm.type_error("tag exports are not supported"));
             }
         };
-        vm.create_data_str(exports, &export.name, value)?;
+        define_export(vm, exports, &export.name, value)?;
     }
+    vm.prevent_extensions(exports)?;
     let wrapper = wrap(vm, "instance", instance_id, "Instance")?;
     let Some(cell) = wrapper.cell() else {
         return Err(host("instance wrapper is not an object"));
@@ -1261,19 +1429,26 @@ fn export_memory<'gc>(
 }
 
 /// One import's namespace object from `importObject`.
+///
+/// `None` means the namespace is absent. WebAssembly JS API §2.3.2's import
+/// lookup treats a missing namespace (including a missing `importObject`) as a
+/// `TypeError`; a present but non-object namespace is the same type error.
 fn import_namespace<'gc>(
     vm: &mut Interp<'gc>,
     import_object: Val<'gc>,
     module: &str,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    if vm.is_nullish(import_object) {
-        return Err(vm.type_error("missing importObject"));
+) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+    if vm.is_undefined(import_object) {
+        return Ok(None);
     }
     let namespace = vm.get_str(import_object, module)?;
+    if vm.is_undefined(namespace) {
+        return Ok(None);
+    }
     if !vm.is_object(namespace)? {
         return Err(vm.type_error("import namespace is not an object"));
     }
-    Ok(namespace)
+    Ok(Some(namespace))
 }
 
 /// The spelling `WebAssembly.Module.exports` reports for an export kind.
@@ -1311,13 +1486,14 @@ fn import_kind_tag(kind: ImportKind) -> u8 {
 /// One `ImportValue` (WebAssembly JS API §2.3.2 `ToWebAssemblyImportValue`).
 fn import_value<'gc>(
     vm: &mut Interp<'gc>,
+    module: &Module,
     import: &ae_wasm::Import,
     value: Val<'gc>,
 ) -> Result<ImportValue, Fail<'gc>> {
     match import.kind {
         ImportKind::Memory => {
             let Some(Wrapper::Memory(id)) = wrapper_of(vm, value)? else {
-                return Err(vm.type_error("import is not a WebAssembly.Memory"));
+                return Err(link_fail(vm, "import is not a WebAssembly.Memory"));
             };
             let Some(Some(memory)) = instance_entry(id, |entry| match entry {
                 Entry::Memory(memory) => Some(memory.clone()),
@@ -1329,7 +1505,7 @@ fn import_value<'gc>(
         }
         ImportKind::Table => {
             let Some(Wrapper::Table(id)) = wrapper_of(vm, value)? else {
-                return Err(vm.type_error("import is not a WebAssembly.Table"));
+                return Err(link_fail(vm, "import is not a WebAssembly.Table"));
             };
             let Some(Some(table)) = instance_entry(id, |entry| match entry {
                 Entry::Table(table) => Some(table.clone()),
@@ -1340,16 +1516,50 @@ fn import_value<'gc>(
             Ok(ImportValue::SharedTable(table))
         }
         ImportKind::Global => {
-            let Some(Wrapper::Global(id)) = wrapper_of(vm, value)? else {
-                return Err(vm.type_error("import is not a WebAssembly.Global"));
+            if let Some(Wrapper::Global(id)) = wrapper_of(vm, value)? {
+                let Some(Some((global, _, mutable))) = instance_entry(id, |entry| match entry {
+                    Entry::Global(global, ty, mutable) => Some((global.clone(), *ty, *mutable)),
+                    _ => None,
+                }) else {
+                    return Err(host("global import has no engine global"));
+                };
+                if let Some(declared) = module.imported_global_type(import)
+                    && declared.mutable
+                    && !mutable
+                {
+                    return Err(link_fail(
+                        vm,
+                        "a mutable global import requires a mutable WebAssembly.Global",
+                    ));
+                }
+                return Ok(ImportValue::SharedGlobal(global));
+            }
+            // WebAssembly JS API §2.3.2: an immutable global import also
+            // accepts a Number (or BigInt for i64), converted with
+            // ToWebAssemblyValue into a fresh store global. A mutable import
+            // requires a `WebAssembly.Global` so writes stay observable.
+            let Some(global_type) = module.imported_global_type(import) else {
+                return Err(link_fail(vm, "global import has no declared type"));
             };
-            let Some(Some((global, _, _))) = instance_entry(id, |entry| match entry {
-                Entry::Global(global, ty, mutable) => Some((global.clone(), *ty, *mutable)),
-                _ => None,
-            }) else {
-                return Err(host("global import has no engine global"));
+            if global_type.mutable {
+                return Err(link_fail(
+                    vm,
+                    "a mutable global import requires a WebAssembly.Global",
+                ));
+            }
+            let primitive = match global_type.ty {
+                ValType::I64 => vm.bigint_id(value).is_some(),
+                _ => vm.as_number(value).is_some(),
             };
-            Ok(ImportValue::SharedGlobal(global))
+            if !primitive {
+                return Err(link_fail(
+                    vm,
+                    "a global import requires a WebAssembly.Global or a primitive value",
+                ));
+            }
+            let stored = to_wasm_value(vm, global_type.ty, value)?;
+            let store = engine_store();
+            Ok(ImportValue::SharedGlobal(store.new_global(stored)))
         }
         ImportKind::Func => match wrapper_of(vm, value)? {
             Some(Wrapper::Func { instance, export }) => {
@@ -1363,9 +1573,19 @@ fn import_value<'gc>(
                     None => Err(host("imported function has no store address")),
                 }
             }
-            _ => Err(
-                vm.type_error("JavaScript function imports have no host-call bridge in this tier")
-            ),
+            _ => {
+                // A JavaScript function is the right import kind but this tier
+                // has no host-call bridge into the interpreter, so say so
+                // instead of mislabelling it a type mismatch.
+                if let Some(cell) = value.cell()
+                    && vm.kind(cell)? == crate::cell::KIND_FUNCTION
+                {
+                    return Err(vm.type_error(
+                        "JavaScript function imports have no host-call bridge in this tier",
+                    ));
+                }
+                Err(link_fail(vm, "import is not a function"))
+            }
         },
         ImportKind::Tag => Err(vm.type_error("tag imports are not supported")),
     }
@@ -1431,6 +1651,9 @@ fn custom_sections<'gc>(
     module: Val<'gc>,
     name: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_undefined(name) {
+        return Err(vm.type_error("WebAssembly.Module.customSections requires a section name"));
+    }
     let id = module_id_of(vm, module)?;
     let Some(Some(bytes)) = instance_entry(id, |entry| match entry {
         Entry::Module(_, bytes) => Some(bytes.clone()),
@@ -1438,10 +1661,12 @@ fn custom_sections<'gc>(
     }) else {
         return Err(vm.type_error("expected a WebAssembly.Module"));
     };
-    let wanted = vm.to_string(name)?;
+    // Compare exact UTF-16 code units: a lone surrogate in `name` must not be
+    // folded to U+FFFD by a lossy display copy and match a different section.
+    let wanted = vm.string_units(name)?;
     let result = vm.new_array()?;
     for payload in scan_custom_sections(&bytes) {
-        if payload.0 == wanted {
+        if payload.0.encode_utf16().eq(wanted.iter().copied()) {
             let buffer = reset_free_buffer(vm, payload.1)?;
             vm.array_push_val(result, Val::from_cell(buffer))?;
         }
@@ -1547,6 +1772,7 @@ fn memory_ctor<'gc>(
     vm: &mut Interp<'gc>,
     descriptor: Val<'gc>,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if !construct {
         return Err(vm.type_error("WebAssembly.Memory requires 'new'"));
@@ -1554,11 +1780,7 @@ fn memory_ctor<'gc>(
     if !vm.is_object(descriptor)? {
         return Err(vm.type_error("WebAssembly.Memory descriptor must be an object"));
     }
-    let initial = vm.get_str(descriptor, "initial")?;
-    if vm.is_undefined(initial) {
-        return Err(vm.type_error("WebAssembly.Memory requires 'initial'"));
-    }
-    let initial = to_index(vm, initial, "memory size")?;
+    let initial = descriptor_initial(vm, descriptor, "WebAssembly.Memory")?;
     let maximum = vm.get_str(descriptor, "maximum")?;
     let maximum = if vm.is_undefined(maximum) {
         None
@@ -1566,7 +1788,7 @@ fn memory_ctor<'gc>(
         Some(to_index(vm, maximum, "memory maximum")?)
     };
     if maximum.is_some_and(|max| max < initial) {
-        return Err(vm.type_error("memory maximum is below the initial size"));
+        return Err(vm.range_error("memory maximum is below the initial size"));
     }
     let shared = vm.get_str(descriptor, "shared")?;
     if vm.to_boolean(shared)? {
@@ -1592,6 +1814,7 @@ fn memory_ctor<'gc>(
     };
     reset_shadow(vm, cell, bytes)?;
     register_memory(vm, wrapper)?;
+    adopt_new_target(vm, wrapper, new_target)?;
     Ok(wrapper)
 }
 
@@ -1745,7 +1968,9 @@ fn memory_wrappers<'gc>(vm: &mut Interp<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>
 fn table_ctor<'gc>(
     vm: &mut Interp<'gc>,
     descriptor: Val<'gc>,
+    value: Val<'gc>,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if !construct {
         return Err(vm.type_error("WebAssembly.Table requires 'new'"));
@@ -1758,11 +1983,7 @@ fn table_ctor<'gc>(
     if !matches!(element.as_str(), "anyfunc" | "funcref") {
         return Err(vm.type_error("unsupported table element type"));
     }
-    let initial = vm.get_str(descriptor, "initial")?;
-    if vm.is_undefined(initial) {
-        return Err(vm.type_error("WebAssembly.Table requires 'initial'"));
-    }
-    let initial = to_index(vm, initial, "table size")?;
+    let initial = descriptor_initial(vm, descriptor, "WebAssembly.Table")?;
     let maximum = vm.get_str(descriptor, "maximum")?;
     let maximum = if vm.is_undefined(maximum) {
         None
@@ -1770,7 +1991,7 @@ fn table_ctor<'gc>(
         Some(to_index(vm, maximum, "table maximum")?)
     };
     if maximum.is_some_and(|max| max < initial) {
-        return Err(vm.type_error("table maximum is below the initial size"));
+        return Err(vm.range_error("table maximum is below the initial size"));
     }
     let store = engine_store();
     let engine_max = maximum;
@@ -1779,7 +2000,32 @@ fn table_ctor<'gc>(
         Err(error) => return Err(engine_fail(vm, &error)),
     };
     let id = insert_entry(Entry::Table(table));
-    wrap(vm, "table", id, "Table")
+    if !vm.is_undefined(value) {
+        let fill = match reference_argument(vm, value)? {
+            WasmValue::FuncRef(address) => address,
+            _ => return Err(vm.type_error("table default value is not a function")),
+        };
+        if let Some(address) = fill {
+            let filled = arena(|arena| match arena.entries.get(&id) {
+                Some(Entry::Table(table)) => {
+                    for index in 0..initial {
+                        if !table.funcref_set(index, Some(address)) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            });
+            if !filled {
+                return Err(host("table default value could not be installed"));
+            }
+            remember_ref(vm, id, address, value)?;
+        }
+    }
+    let wrapper = wrap(vm, "table", id, "Table")?;
+    adopt_new_target(vm, wrapper, new_target)?;
+    Ok(wrapper)
 }
 
 /// `Table.prototype.length` (WebAssembly JS API §2.6.3).
@@ -1830,17 +2076,18 @@ fn table_set<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
     index: Val<'gc>,
-    value: Val<'gc>,
+    value: Option<Val<'gc>>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let id = receiver_id(vm, this, "Table")?;
     let index = to_index(vm, index, "table index")?;
-    let slot = if vm.is_nullish(value) {
-        None
-    } else {
-        match reference_argument(vm, value)? {
+    // An omitted second argument writes null; an explicit undefined is an
+    // invalid `anyfunc` value and `reference_argument` throws a TypeError.
+    let slot = match value {
+        None => None,
+        Some(value) => match reference_argument(vm, value)? {
             WasmValue::FuncRef(Some(address)) => Some(address),
             _ => None,
-        }
+        },
     };
     let stored = arena(|table| match table.entries.get(&id) {
         Some(Entry::Table(table)) => Some(table.funcref_set(index, slot)),
@@ -1848,7 +2095,7 @@ fn table_set<'gc>(
     });
     match stored {
         Some(true) => {
-            if let Some(address) = slot {
+            if let (Some(address), Some(value)) = (slot, value) {
                 remember_ref(vm, id, address, value)?;
             }
             Ok(Val::undef())
@@ -1944,7 +2191,12 @@ fn table_grow<'gc>(
         _ => None,
     });
     match grown {
-        Some(Some(previous)) => Ok(Val::number(f64::from(previous))),
+        Some(Some(previous)) => {
+            if let Some(address) = fill {
+                remember_ref(vm, id, address, value)?;
+            }
+            Ok(Val::number(f64::from(previous)))
+        }
         Some(None) => Err(vm.range_error("table grow exceeded the maximum")),
         None => Err(host("table entry is missing")),
     }
@@ -1971,6 +2223,7 @@ fn global_ctor<'gc>(
     descriptor: Val<'gc>,
     init: Val<'gc>,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if !construct {
         return Err(vm.type_error("WebAssembly.Global requires 'new'"));
@@ -1978,11 +2231,13 @@ fn global_ctor<'gc>(
     if !vm.is_object(descriptor)? {
         return Err(vm.type_error("WebAssembly.Global descriptor must be an object"));
     }
+    // Web IDL §3.2.14 converts dictionary members in lexicographic order, so a
+    // descriptor with side-effecting getters observes `mutable` before `value`.
+    let mutable = vm.get_str(descriptor, "mutable")?;
+    let mutable = vm.to_boolean(mutable)?;
     let value = vm.get_str(descriptor, "value")?;
     let value = vm.to_string(value)?;
     let ty = value_type(vm, &value)?;
-    let mutable = vm.get_str(descriptor, "mutable")?;
-    let mutable = vm.to_boolean(mutable)?;
     let initial = if vm.is_undefined(init) {
         match ty {
             ValType::I64 => vm.new_bigint(BigInt::zero()),
@@ -1995,7 +2250,9 @@ fn global_ctor<'gc>(
     let store = engine_store();
     let global = store.new_global(stored);
     let id = insert_entry(Entry::Global(global, ty, mutable));
-    wrap(vm, "global", id, "Global")
+    let wrapper = wrap(vm, "global", id, "Global")?;
+    adopt_new_target(vm, wrapper, new_target)?;
+    Ok(wrapper)
 }
 
 /// The engine value and declared type of a `Global` wrapper.
@@ -2607,9 +2864,9 @@ mod tests {
                  WebAssembly.compile(new Uint8Array([{bytes}])).then(function(m) {{
                    compiled = m instanceof WebAssembly.Module;
                    return WebAssembly.instantiate(m, {{}});
-                 }}).then(function(pair) {{
-                   shaped = pair.module instanceof WebAssembly.Module;
-                   instantiated = pair.instance.exports.add(1, 1);
+                 }}).then(function(instance) {{
+                   shaped = instance instanceof WebAssembly.Instance;
+                   instantiated = instance.exports.add(1, 1);
                  }});"
             ),
         )?;
@@ -2620,8 +2877,10 @@ mod tests {
             &mut realm,
             &format!(
                 "var direct = 0;
-                 WebAssembly.instantiate(new Uint8Array([{bytes}])).then(function(i) {{
-                   direct = i.exports.add(20, 22) + (i instanceof WebAssembly.Instance ? 0 : 1000);
+                 WebAssembly.instantiate(new Uint8Array([{bytes}])).then(function(pair) {{
+                   direct = pair.instance.exports.add(20, 22) +
+                     (pair.module instanceof WebAssembly.Module ? 0 : 1000) +
+                     (pair.instance instanceof WebAssembly.Instance ? 0 : 1000);
                  }});"
             ),
         )?;
@@ -2647,17 +2906,29 @@ mod tests {
         assert_eq!(value, "CompileError:true:true");
 
         let bytes = literal(&function_importer());
+        // WebAssembly JS API §2.3.2 splits the two failures: a missing namespace
+        // is a TypeError, while a missing field inside a present namespace is a
+        // LinkError.
         let value = eval(
             &mut realm,
             &format!(
                 "var module = new WebAssembly.Module(new Uint8Array([{bytes}]));
-                 var outcome = '';
+                 var missingNamespace = '';
                  try {{ new WebAssembly.Instance(module, {{}}); }}
-                 catch (error) {{ outcome = error.name + ':' + (error instanceof WebAssembly.LinkError); }}
-                 outcome"
+                 catch (error) {{
+                   missingNamespace = error.name + ':' +
+                     (error instanceof WebAssembly.LinkError);
+                 }}
+                 var missingField = '';
+                 try {{ new WebAssembly.Instance(module, {{env: {{}}}}); }}
+                 catch (error) {{
+                   missingField = error.name + ':' +
+                     (error instanceof WebAssembly.LinkError);
+                 }}
+                 [missingNamespace, missingField].join(',')"
             ),
         )?;
-        assert_eq!(value, "LinkError:true");
+        assert_eq!(value, "TypeError:false,LinkError:true");
         Ok(())
     }
 

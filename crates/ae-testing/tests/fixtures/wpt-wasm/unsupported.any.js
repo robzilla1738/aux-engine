@@ -1,0 +1,3 @@
+test(() => {
+  WebAssembly.compileStreaming();
+}, "streaming");

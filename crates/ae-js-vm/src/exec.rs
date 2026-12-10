@@ -376,6 +376,11 @@ impl Realm {
                 &installed.html_unknown_proto,
             )
             .map_err(host_gc)?;
+        for (name, proto) in &installed.html_interfaces {
+            self.heap
+                .register_named_root(*name, proto)
+                .map_err(host_gc)?;
+        }
         self.heap
             .register_named_root(
                 native::DOM_CHARACTER_DATA_PROTO_ROOT,
@@ -1813,6 +1818,11 @@ mod custom_elements;
 mod dom;
 mod dom_attr;
 mod dom_event;
+mod dom_nodes_attr;
+mod dom_nodes_equality;
+pub(crate) mod dom_nodes_interfaces;
+mod dom_nodes_namespaces;
+mod dom_nodes_normalize;
 mod dom_parser;
 mod dom_range;
 mod exec_eval;

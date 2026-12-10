@@ -13,6 +13,7 @@ use crate::cell::{
     KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
+use crate::exec::dom_nodes_interfaces::HTML_INTERFACES;
 use crate::exec::web_url::UrlPart;
 use crate::exec::{
     CallMode, CombinatorKind, ConsoleLevel, DomConstructor, Fail, Hint, Interp, PKey, Val, host,
@@ -601,6 +602,40 @@ pub(crate) const N_DOM_OBSERVE: u32 = 2801;
 pub(crate) const N_DOM_DISCONNECT: u32 = 2802;
 /// `MutationObserver.takeRecords()`.
 pub(crate) const N_DOM_TAKE_RECORDS: u32 = 2803;
+/// `Attr.nodeType` (WHATWG DOM §4.9).
+pub(crate) const N_DOM_ATTR_NODE_TYPE: u32 = 2810;
+/// `Attr.nodeName`.
+pub(crate) const N_DOM_ATTR_NODE_NAME: u32 = 2811;
+/// `Attr.nodeValue` getter.
+pub(crate) const N_DOM_ATTR_NODE_VALUE: u32 = 2812;
+/// `Attr.nodeValue` setter.
+pub(crate) const N_DOM_ATTR_NODE_VALUE_SET: u32 = 2813;
+/// `Attr.textContent` getter.
+pub(crate) const N_DOM_ATTR_TEXT_CONTENT: u32 = 2814;
+/// `Attr.textContent` setter.
+pub(crate) const N_DOM_ATTR_TEXT_CONTENT_SET: u32 = 2815;
+/// `Attr.ownerDocument`.
+pub(crate) const N_DOM_ATTR_OWNER_DOCUMENT: u32 = 2816;
+/// `Attr.parentNode` and `Attr.parentElement`.
+pub(crate) const N_DOM_ATTR_NULL_PARENT: u32 = 2817;
+/// `Attr.previousSibling`, `nextSibling`, `firstChild`, and `lastChild`.
+pub(crate) const N_DOM_ATTR_NULL_SIBLING: u32 = 2818;
+/// `Attr.childNodes`.
+pub(crate) const N_DOM_ATTR_CHILD_NODES: u32 = 2819;
+/// `Attr.isConnected`.
+pub(crate) const N_DOM_ATTR_IS_CONNECTED: u32 = 2820;
+/// `Node.normalize()` (WHATWG DOM §4.4).
+pub(crate) const N_DOM_NORMALIZE: u32 = 2821;
+/// `Attr.cloneNode(deep)`.
+pub(crate) const N_DOM_ATTR_CLONE_NODE: u32 = 2822;
+/// `Node.isSameNode(other)`.
+pub(crate) const N_DOM_IS_SAME_NODE: u32 = 2823;
+/// `Node.isEqualNode(other)`.
+pub(crate) const N_DOM_IS_EQUAL_NODE: u32 = 2824;
+/// `Node.lookupNamespaceURI(prefix)`.
+pub(crate) const N_DOM_LOOKUP_NAMESPACE_URI: u32 = 2825;
+/// `Node.isDefaultNamespace(namespace)`.
+pub(crate) const N_DOM_IS_DEFAULT_NAMESPACE: u32 = 2826;
 /// `Document.createRange()`, WHATWG DOM §5.6.
 pub(crate) const N_DOM_CREATE_RANGE: u32 = 1033;
 /// `new Range()`, WHATWG DOM §5.6.
@@ -5541,6 +5576,23 @@ pub(crate) fn call<'gc>(
         N_DOM_ATTR_VALUE_SET => vm.dom_attr_set_value(this, arg(0)),
         N_DOM_ATTR_OWNER_ELEMENT => vm.dom_attr_owner_element(this),
         N_DOM_ATTR_SPECIFIED => vm.dom_attr_specified(this),
+        N_DOM_ATTR_NODE_TYPE => vm.dom_attr_node_type(this),
+        N_DOM_ATTR_NODE_NAME => vm.dom_attr_node_name(this),
+        N_DOM_ATTR_NODE_VALUE => vm.dom_attr_node_value(this),
+        N_DOM_ATTR_NODE_VALUE_SET => vm.dom_attr_set_node_value(this, arg(0)),
+        N_DOM_ATTR_TEXT_CONTENT => vm.dom_attr_text_content(this),
+        N_DOM_ATTR_TEXT_CONTENT_SET => vm.dom_attr_set_text_content(this, arg(0)),
+        N_DOM_ATTR_OWNER_DOCUMENT => vm.dom_attr_owner_document(this),
+        N_DOM_ATTR_NULL_PARENT => vm.dom_attr_null_parent(this),
+        N_DOM_ATTR_NULL_SIBLING => vm.dom_attr_null_sibling(this),
+        N_DOM_ATTR_CHILD_NODES => vm.dom_attr_child_nodes(this),
+        N_DOM_ATTR_IS_CONNECTED => vm.dom_attr_not_connected(this),
+        N_DOM_ATTR_CLONE_NODE => vm.dom_attr_clone_node(this, arg(0)),
+        N_DOM_NORMALIZE => vm.dom_node_normalize(this),
+        N_DOM_IS_SAME_NODE => vm.dom_is_same_node(this, arg(0)),
+        N_DOM_IS_EQUAL_NODE => vm.dom_is_equal_node(this, arg(0)),
+        N_DOM_LOOKUP_NAMESPACE_URI => vm.dom_lookup_namespace_uri(this, arg(0)),
+        N_DOM_IS_DEFAULT_NAMESPACE => vm.dom_is_default_namespace(this, arg(0)),
         N_DOM_ATTR_MAP_LENGTH => vm.dom_attribute_map_length(this),
         N_DOM_ATTR_MAP_ITEM => vm.dom_attribute_map_item(this, arg(0)),
         N_DOM_ATTR_MAP_GET_NAMED_ITEM => vm.dom_attribute_map_get_named_item(this, arg(0)),
@@ -13111,6 +13163,9 @@ pub(crate) struct InstalledDom {
     pub html_div_proto: Root<JsCell>,
     pub html_span_proto: Root<JsCell>,
     pub html_unknown_proto: Root<JsCell>,
+    /// The remaining HTML element interface prototypes, keyed by their
+    /// interface name; `dom_element_proto_root` looks them up by tag.
+    pub html_interfaces: Vec<(&'static str, Root<JsCell>)>,
     pub character_data_proto: Root<JsCell>,
     pub text_proto: Root<JsCell>,
     pub document_proto: Root<JsCell>,
@@ -13292,6 +13347,31 @@ pub(crate) fn install_dom(
                 name: "hasChildNodes",
                 id: N_DOM_HAS_CHILD_NODES,
                 length: 0,
+            },
+            Method {
+                name: "normalize",
+                id: N_DOM_NORMALIZE,
+                length: 0,
+            },
+            Method {
+                name: "isSameNode",
+                id: N_DOM_IS_SAME_NODE,
+                length: 1,
+            },
+            Method {
+                name: "isEqualNode",
+                id: N_DOM_IS_EQUAL_NODE,
+                length: 1,
+            },
+            Method {
+                name: "lookupNamespaceURI",
+                id: N_DOM_LOOKUP_NAMESPACE_URI,
+                length: 1,
+            },
+            Method {
+                name: "isDefaultNamespace",
+                id: N_DOM_IS_DEFAULT_NAMESPACE,
+                length: 1,
             },
             Method {
                 name: "remove",
@@ -13487,6 +13567,43 @@ pub(crate) fn install_dom(
         function_proto,
         Some(html_element_ctor),
     )?;
+    // Every other HTML element interface (WHATWG HTML §4.4). Each is an
+    // interface object whose prototype chains through `HTMLElement.prototype`
+    // (or through its parent interface, `HTMLAudioElement` ->
+    // `HTMLMediaElement`), and the hidden proto is registered as a named root
+    // under the interface's own name so `dom_element_proto_root` can select it
+    // by tag.
+    let mut html_interface_protos = Vec::with_capacity(HTML_INTERFACES.len());
+    for _ in HTML_INTERFACES {
+        html_interface_protos.push(ordinary(scope)?);
+    }
+    for (index, interface) in HTML_INTERFACES.iter().enumerate() {
+        let parent = interface
+            .parent
+            .and_then(|name| HTML_INTERFACES.iter().position(|entry| entry.name == name))
+            .map_or(html_element_proto, |parent| html_interface_protos[parent]);
+        set_proto(scope, html_interface_protos[index], parent)?;
+    }
+    let mut html_interfaces: Vec<(&'static str, Root<JsCell>)> =
+        Vec::with_capacity(HTML_INTERFACES.len());
+    let mut html_interface_ctors = vec![None; HTML_INTERFACES.len()];
+    for (index, interface) in HTML_INTERFACES.iter().enumerate() {
+        let parent = interface
+            .parent
+            .and_then(|name| HTML_INTERFACES.iter().position(|entry| entry.name == name))
+            .and_then(|parent| html_interface_ctors[parent])
+            .unwrap_or(html_element_ctor);
+        let ctor = def_interface(
+            scope,
+            interface.name,
+            html_interface_protos[index],
+            function_proto,
+            Some(parent),
+        )?;
+        def_gc(scope, global, interface.name, ctor, true, false, true)?;
+        html_interface_ctors[index] = Some(ctor);
+        html_interfaces.push((interface.name, scope.root(html_interface_protos[index])?));
+    }
     install(
         scope,
         element_proto,
@@ -15326,9 +15443,65 @@ pub(crate) fn install_dom(
         ("namespaceURI", N_DOM_ATTR_NAMESPACE_URI),
         ("ownerElement", N_DOM_ATTR_OWNER_ELEMENT),
         ("specified", N_DOM_ATTR_SPECIFIED),
+        // WHATWG DOM §4.9: `Attr` is a `Node`, so the node-shaped surface is
+        // installed here rather than inherited from `Node.prototype`; those
+        // handlers brand-check a node handle, which an attribute does not have.
+        ("nodeType", N_DOM_ATTR_NODE_TYPE),
+        ("nodeName", N_DOM_ATTR_NODE_NAME),
+        ("ownerDocument", N_DOM_ATTR_OWNER_DOCUMENT),
+        ("parentNode", N_DOM_ATTR_NULL_PARENT),
+        ("parentElement", N_DOM_ATTR_NULL_PARENT),
+        ("previousSibling", N_DOM_ATTR_NULL_SIBLING),
+        ("nextSibling", N_DOM_ATTR_NULL_SIBLING),
+        ("firstChild", N_DOM_ATTR_NULL_SIBLING),
+        ("lastChild", N_DOM_ATTR_NULL_SIBLING),
+        ("childNodes", N_DOM_ATTR_CHILD_NODES),
+        ("isConnected", N_DOM_ATTR_IS_CONNECTED),
     ] {
         def_accessor(scope, attr_proto, key, id, function_proto)?;
     }
+    for (key, get_id, set_id) in [
+        (
+            "nodeValue",
+            N_DOM_ATTR_NODE_VALUE,
+            N_DOM_ATTR_NODE_VALUE_SET,
+        ),
+        (
+            "textContent",
+            N_DOM_ATTR_TEXT_CONTENT,
+            N_DOM_ATTR_TEXT_CONTENT_SET,
+        ),
+    ] {
+        let getter = make_fn(
+            scope,
+            &format!("get {key}"),
+            0,
+            get_id,
+            function_proto,
+            false,
+        )?;
+        let setter = make_fn(
+            scope,
+            &format!("set {key}"),
+            1,
+            set_id,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair(scope, attr_proto, key, Some(getter), Some(setter))?;
+    }
+    install(
+        scope,
+        attr_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "cloneNode",
+            id: N_DOM_ATTR_CLONE_NODE,
+            length: 0,
+        }],
+    )?;
     def_brand(scope, attr_proto, string_proto, "Attr")?;
     let attr_ctor = def_interface(scope, "Attr", attr_proto, function_proto, None)?;
 
@@ -15821,6 +15994,7 @@ pub(crate) fn install_dom(
         html_div_proto: scope.root(html_div_proto)?,
         html_span_proto: scope.root(html_span_proto)?,
         html_unknown_proto: scope.root(html_unknown_proto)?,
+        html_interfaces,
         character_data_proto: scope.root(character_data_proto)?,
         text_proto: scope.root(text_proto)?,
         document_proto: scope.root(document_proto)?,

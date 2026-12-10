@@ -1213,3 +1213,211 @@ fn namespaced_elements_and_attributes_reach_the_real_tree() -> TestResult {
     assert_eq!(document.attribute_names(element)?, ["plain"]);
     Ok(())
 }
+
+/// `MutationObserver` records over the runtime document.
+///
+/// Spec: WHATWG DOM §4.3.2 (`MutationObserverInit`), §4.3.3 (`MutationRecord`),
+/// and §4.3.5 (`takeRecords`). The synchronous `takeRecords` path proves the
+/// record objects carry the wrapped target, `NodeList` children, and old value
+/// before any notification runs.
+#[test]
+fn mutation_observer_take_records_reports_host_mutations() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var host = document.createElement('div');
+         document.body.appendChild(host);
+         var called = 0;
+         var mo = new MutationObserver(function () { called += 1; });
+         mo.observe(host, {
+           attributes: true,
+           attributeOldValue: true,
+           childList: true,
+         });
+         host.setAttribute('data-x', 'one');
+         host.setAttribute('data-x', 'two');
+         var child = document.createElement('span');
+         host.appendChild(child);
+         var records = mo.takeRecords();
+         var first = records[0];
+         var second = records[1];
+         var third = records[2];
+         var summary = [
+           first instanceof MutationRecord,
+           first.type,
+           first.attributeName,
+           first.oldValue === null,
+           first.target === host,
+           first.addedNodes.length,
+           first.removedNodes.length,
+           first.attributeNamespace === null,
+           first.previousSibling === null,
+           first.nextSibling === null,
+           third.type,
+           third.addedNodes.length,
+           third.addedNodes[0] === child,
+           third.removedNodes.length,
+           third.attributeName === null,
+           third.oldValue === null,
+           second.oldValue,
+           mo.takeRecords().length,
+         ].join(',');",
+    )?;
+    assert_eq!(
+        window.eval("summary")?.value,
+        "true,attributes,data-x,true,true,0,0,true,true,true,childList,1,true,0,true,true,one,0"
+    );
+    // Notification already consumed the queue; no callback runs at the checkpoint.
+    assert_eq!(window.eval("called")?.value, "0");
+    Ok(())
+}
+
+/// `MutationObserver` notification runs at the microtask checkpoint with the
+/// observer as `this` and two arguments, in creation order.
+///
+/// Spec: WHATWG DOM §4.3, notify mutation observers.
+#[test]
+fn mutation_observer_notifies_after_eval_in_creation_order() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var order = [];
+         var detail = [];
+         var firstTarget = document.createElement('div');
+         var secondTarget = document.createElement('div');
+         document.body.appendChild(firstTarget);
+         document.body.appendChild(secondTarget);
+         function record(label) {
+           return function (records, observer) {
+             order.push(label);
+             detail.push(records.length);
+             detail.push(this === observer);
+             detail.push(arguments.length);
+             detail.push(records[0] instanceof MutationRecord);
+             detail.push(records[0].type);
+           };
+         }
+         var first = new MutationObserver(record('first'));
+         var second = new MutationObserver(record('second'));
+         first.observe(firstTarget, { attributes: true });
+         second.observe(secondTarget, { attributes: true });
+         secondTarget.setAttribute('data-test', '');
+         firstTarget.setAttribute('data-test', '');",
+    )?;
+    // The record queues were created in the opposite order, but notification
+    // follows creation order and already ran at the end of the eval.
+    assert_eq!(window.eval("order.join(',')")?.value, "first,second");
+    assert_eq!(
+        window.eval("detail.join(',')")?.value,
+        "1,true,2,true,attributes,1,true,2,true,attributes"
+    );
+    Ok(())
+}
+
+/// `MutationObserver.disconnect` drops queued records, stops registration, and a
+/// later `observe` starts a fresh queue.
+///
+/// Spec: WHATWG DOM §4.3.4 and §4.3.2.
+#[test]
+fn mutation_observer_disconnect_clears_and_restarts_the_queue() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var host = document.createElement('div');
+         document.body.appendChild(host);
+         var seen = [];
+         var mo = new MutationObserver(function (records) {
+           seen.push(records.length + ':' + records[0].oldValue);
+         });
+         mo.observe(host, { attributes: true, attributeOldValue: true });
+         host.id = 'before';
+         mo.disconnect();
+         var afterDisconnect = mo.takeRecords().length;
+         host.id = 'while-disconnected';
+         mo.observe(host, { attributes: true, attributeOldValue: true });
+         host.id = 'after';",
+    )?;
+    assert_eq!(window.eval("afterDisconnect")?.value, "0");
+    assert_eq!(window.eval("seen.join(',')")?.value, "1:while-disconnected");
+    Ok(())
+}
+
+/// The Web IDL argument and `MutationObserverInit` `TypeError` cases.
+///
+/// Spec: WHATWG DOM §4.3.1, §4.3.2, and Web IDL §3.2.7.
+#[test]
+fn mutation_observer_rejects_invalid_arguments_and_options() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var host = document.createElement('div');
+         document.body.appendChild(host);
+         function throws(fn) {
+           try { fn(); return 'no throw'; } catch (e) { return e.name; }
+         }
+         var mo = new MutationObserver(function () {});
+         var cases = [
+           throws(function () { new MutationObserver(); }),
+           throws(function () { MutationObserver(function () {}); }),
+           throws(function () { new MutationObserver(1); }),
+           throws(function () { mo.observe(host, {}); }),
+           throws(function () {
+             mo.observe(host, { attributes: false, attributeOldValue: true });
+           }),
+           throws(function () {
+             mo.observe(host, { attributes: false, attributeFilter: ['x'] });
+           }),
+           throws(function () {
+             mo.observe(host, { characterData: false, characterDataOldValue: true });
+           }),
+           throws(function () { mo.observe({}, { childList: true }); }),
+         ];
+         // Present old-value members auto-enable their group when the group
+         // member is omitted, even when the old-value member is false.
+         mo.observe(document, { attributeOldValue: false });
+         mo.disconnect();
+         mo.observe(document, { characterDataOldValue: false });
+         mo.disconnect();",
+    )?;
+    assert_eq!(
+        window.eval("cases.join(',')")?.value,
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+    );
+    Ok(())
+}
+
+/// `subtree` and `attributeFilter` narrow the host registrations and records.
+///
+/// Spec: WHATWG DOM §4.3.2 (`subtree`, `attributeFilter`).
+#[test]
+fn mutation_observer_subtree_and_attribute_filter() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    window.eval(
+        "var host = document.createElement('div');
+         var kid = document.createElement('span');
+         host.appendChild(kid);
+         document.body.appendChild(host);
+         var seen = [];
+         var mo = new MutationObserver(function (records) {
+           seen.push(records.map(function (record) {
+             return record.type + ':' + record.attributeName + ':' + record.oldValue;
+           }).join('|'));
+         });
+         mo.observe(host, {
+           subtree: true,
+           attributes: true,
+           attributeOldValue: true,
+           attributeFilter: ['data-keep'],
+         });
+         kid.setAttribute('data-skip', '1');
+         kid.setAttribute('data-keep', '2');
+         kid.setAttribute('data-keep', '3');
+         host.setAttribute('data-skip', '4');",
+    )?;
+    assert_eq!(
+        window.eval("seen.join(',')")?.value,
+        "attributes:data-keep:null|attributes:data-keep:2"
+    );
+    Ok(())
+}

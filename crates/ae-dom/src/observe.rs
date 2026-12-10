@@ -84,6 +84,23 @@ impl Document {
         Ok(queue.drain(..).collect())
     }
 
+    /// Stops `observer` from receiving records and empties its queue.
+    ///
+    /// Spec: WHATWG DOM `MutationObserver.disconnect`: remove every transient
+    /// registered observer whose observer is this one, then empty the record
+    /// queue. The observer identifier itself stays valid so a later `observe`
+    /// call on the same observer reuses this queue slot.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for an unknown observer.
+    pub fn disconnect(&mut self, observer: ObserverId) -> Result<(), DomError> {
+        self.observer_queue_mut(observer)?.clear();
+        for registrations in &mut self.registrations {
+            registrations.retain(|registration| registration.observer != observer.0);
+        }
+        Ok(())
+    }
+
     pub(crate) fn queue_child_list(
         &mut self,
         target: NodeSlot,

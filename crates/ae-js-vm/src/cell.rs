@@ -164,6 +164,10 @@ pub(crate) const KIND_DOM_TOKEN_LIST: u8 = 45;
 /// Host-backed `DOMImplementation` (WHATWG DOM §4.7). The realm document has one
 /// instance and it holds no state, so the cell carries only its prototype.
 pub(crate) const KIND_DOM_IMPLEMENTATION: u8 = 46;
+/// Host-backed `MutationObserver` (WHATWG DOM §4.3). `text` stores the host
+/// observer handle as decimal and `target` holds the callback; the host owns the
+/// record queue, so the cell keeps no records.
+pub(crate) const KIND_DOM_OBSERVER: u8 = 47;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

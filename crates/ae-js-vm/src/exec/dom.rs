@@ -192,7 +192,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// A `Node` argument, with the Web IDL typed-argument message.
-    fn dom_node_argument(&mut self, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    pub(crate) fn dom_node_argument(&mut self, value: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = value.cell else {
             return Err(self.type_error("parameter is not of type 'Node'"));
         };
@@ -416,7 +416,7 @@ impl<'gc> Interp<'gc> {
     /// the prototype. Liveness is deliberately out of scope: every read is a
     /// snapshot taken when the bridge API was called, which is why the wrappers
     /// are copied into a fixed array here.
-    fn dom_collection(
+    pub(crate) fn dom_collection(
         &mut self,
         handles: &[u64],
         proto_root: &str,
@@ -2441,6 +2441,19 @@ impl<'gc> Interp<'gc> {
         &mut self,
         call: impl FnOnce(&mut dyn DomHost) -> Result<T, DomHostError>,
     ) -> Result<T, Fail<'gc>> {
+        let value = self.dom_host_call_raw(call)?;
+        self.dom_note_activity();
+        Ok(value)
+    }
+
+    /// [`Interp::dom_host_call`] without queueing the mutation observer microtask.
+    ///
+    /// Notification itself must not create work, or a `takeRecords` call inside
+    /// delivery would enqueue another delivery pass forever.
+    pub(crate) fn dom_host_call_raw<T>(
+        &mut self,
+        call: impl FnOnce(&mut dyn DomHost) -> Result<T, DomHostError>,
+    ) -> Result<T, Fail<'gc>> {
         let Some(dom) = self.dom_host.as_mut() else {
             return Err(host("DOM host is not installed"));
         };
@@ -2448,6 +2461,38 @@ impl<'gc> Interp<'gc> {
             Ok(value) => Ok(value),
             Err(error) => Err(self.dom_host_fail(error)),
         }
+    }
+
+    /// Queues the mutation observer microtask (WHATWG DOM §4.3, queue a mutation
+    /// observer microtask) when the realm has observers.
+    ///
+    /// A DOM operation is a superset of the mutations that can queue a record;
+    /// queuing on any operation is unobservable (a pass with no records invokes
+    /// nothing) and keeps the ordering promise jobs see exact: a record queued
+    /// during a script block or microtask is notified before a promise reaction
+    /// queued after that operation.
+    fn dom_note_activity(&mut self) {
+        let Ok(observers) = self
+            .scope
+            .handle_from_named_root::<JsCell>(crate::native::DOM_OBSERVERS_ROOT)
+        else {
+            return;
+        };
+        let has_observers = self
+            .scope
+            .get(observers)
+            .map(|cell| cell.length > 0.0)
+            .unwrap_or(false);
+        if !has_observers
+            || self
+                .microtasks
+                .iter()
+                .any(|job| matches!(job, super::Microtask::MutationObservers))
+        {
+            return;
+        }
+        self.microtasks
+            .push_back(super::Microtask::MutationObservers);
     }
 
     fn dom_host_fail(&mut self, error: DomHostError) -> Fail<'gc> {

@@ -369,6 +369,21 @@ impl Realm {
             .register_named_root(native::DOM_IMPLEMENTATION_ROOT, &installed.implementation)
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_MUTATION_OBSERVER_PROTO_ROOT,
+                &installed.mutation_observer_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_MUTATION_RECORD_PROTO_ROOT,
+                &installed.mutation_record_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_OBSERVERS_ROOT, &installed.observers)
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_NODE_LIST_PROTO_ROOT, &installed.node_list_proto)
             .map_err(host_gc)?;
         self.heap
@@ -1521,6 +1536,10 @@ pub(crate) enum Microtask<'gc> {
         thenable: Val<'gc>,
         then: Val<'gc>,
     },
+    /// Notify every `MutationObserver` with queued records (WHATWG DOM §4.3,
+    /// queue a mutation observer microtask). `Interp::dom_host_call` enqueues
+    /// one when a DOM operation runs and the realm has observers.
+    MutationObservers,
     /// Host load of a dynamic `import()` (ECMA-262 §13.3.10).
     DynamicImport {
         /// Promise returned to the caller.
@@ -1664,6 +1683,7 @@ mod dom;
 mod dom_event;
 mod exec_eval;
 mod exec_run;
+mod mutation_observer;
 mod promise;
 mod web_storage;
 

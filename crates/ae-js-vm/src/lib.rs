@@ -252,6 +252,70 @@ pub struct AttributeValue {
     pub value: String,
 }
 
+/// One `MutationObserver.observe` registration, already validated by the VM.
+///
+/// Spec: WHATWG DOM §4.3.2 `MutationObserverInit`. The VM applies the Web IDL
+/// dictionary defaults, the present-member rules that auto-enable `attributes`
+/// or `characterData`, and the `TypeError` conditions before calling
+/// [`DomHost::observe`], so a host only stores the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MutationObserverInit {
+    /// Observe descendants of the target.
+    pub subtree: bool,
+    /// Record child list mutations.
+    pub child_list: bool,
+    /// Record attribute mutations.
+    pub attributes: bool,
+    /// Include the previous attribute value.
+    pub attribute_old_value: bool,
+    /// Limit attribute records to these local names.
+    pub attribute_filter: Option<Vec<String>>,
+    /// Record character data mutations.
+    pub character_data: bool,
+    /// Include the previous character data.
+    pub character_data_old_value: bool,
+}
+
+/// One queued mutation record, in the shape `MutationObserver` exposes.
+///
+/// Spec: WHATWG DOM §4.3.3. `kind` selects `type`; `target`, the added and
+/// removed children, and the sibling fields are host node handles that the VM
+/// wraps. `attribute_namespace` stays `None` because this bridge records
+/// attributes by qualified name only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationRecord {
+    /// `childList`, `attributes`, or `characterData`.
+    pub kind: MutationRecordKind,
+    /// Node the record was queued on.
+    pub target: u64,
+    /// Added children for a child list record.
+    pub added: Vec<u64>,
+    /// Removed children for a child list record.
+    pub removed: Vec<u64>,
+    /// Previous sibling for a child list record.
+    pub previous_sibling: Option<u64>,
+    /// Next sibling for a child list record.
+    pub next_sibling: Option<u64>,
+    /// Attribute local name for an attribute record.
+    pub attribute_name: Option<String>,
+    /// Attribute namespace for an attribute record.
+    pub attribute_namespace: Option<String>,
+    /// Previous attribute value or character data, when requested.
+    pub old_value: Option<String>,
+}
+
+/// Mutation record type (WHATWG DOM §4.3.3, `MutationRecord.type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationRecordKind {
+    /// `childList`.
+    ChildList,
+    /// `attributes`.
+    Attributes,
+    /// `characterData`.
+    CharacterData,
+}
+
 /// Host owning the document behind the JavaScript `document` platform object.
 ///
 /// Spec: WHATWG DOM §4 (nodes), §4.4 (`Node`), §4.5 (`Document`), §4.6
@@ -370,6 +434,49 @@ pub trait DomHost {
         scope: u64,
         names: &str,
     ) -> Result<Vec<u64>, DomHostError>;
+
+    /// Allocates one host mutation observer and returns its opaque handle.
+    ///
+    /// Spec: WHATWG DOM §4.3.1 (`new MutationObserver`). The handle is the value
+    /// the VM stores on the platform object; a host that does not implement
+    /// mutation recording keeps the default error, and the VM's constructor then
+    /// reports a host failure instead of fabricating an observer.
+    fn create_observer(&mut self) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host does not record mutation records".to_owned(),
+        ))
+    }
+
+    /// `MutationObserver.observe(target, options)`, WHATWG DOM §4.3.2.
+    ///
+    /// `options` is already converted and validated by the VM. An unknown
+    /// observer or target is [`DomHostError::NotFound`].
+    fn observe(
+        &mut self,
+        _observer: u64,
+        _target: u64,
+        _options: MutationObserverInit,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host does not record mutation records".to_owned(),
+        ))
+    }
+
+    /// `MutationObserver.takeRecords()`, WHATWG DOM §4.3.5: remove and return
+    /// every record queued for `observer`.
+    fn take_records(&mut self, _observer: u64) -> Result<Vec<MutationRecord>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host does not record mutation records".to_owned(),
+        ))
+    }
+
+    /// `MutationObserver.disconnect()`, WHATWG DOM §4.3.4: remove every
+    /// registration for `observer` and empty its record queue.
+    fn disconnect_observer(&mut self, _observer: u64) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "this host does not record mutation records".to_owned(),
+        ))
+    }
 
     /// `Element.setAttribute(name, value)`, WHATWG DOM §4.6.
     fn set_attribute(&mut self, handle: u64, name: &str, value: &str) -> Result<(), DomHostError>;

@@ -56,6 +56,8 @@
 //!   break and is projected.
 //! - Non-`normal`/`none` `content` on an element returns `Unsupported`; CSS Content 3 §1
 //!   says such a value replaces the element's contents with generated boxes.
+//!   `::before` and `::after` with a string `content` (including `""`) are projected
+//!   as child boxes. `open-quote` and other non-string values are not.
 //! - An element with an open shadow root returns `Unsupported`. A closed shadow root is not
 //!   observable through [`ae_dom::Document::shadow_root`], so its light children are used;
 //!   the shadow milestone owns both cases.
@@ -448,12 +450,50 @@ impl Builder<'_> {
     /// Builds every rendered child of `parent`, coalescing adjacent text nodes.
     fn children(&mut self, parent: NodeSlot) -> Result<Vec<OwnedNode>, LayoutTreeError> {
         let mut children = Vec::new();
+        self.push_generated(parent, true, &mut children);
         let mut cursor = self.document.first_child(parent)?;
         while let Some(slot) = cursor {
             self.child(slot, &mut children)?;
             cursor = self.document.next_sibling(slot)?;
         }
+        self.push_generated(parent, false, &mut children);
         Ok(children)
+    }
+
+    /// Inserts a `::before` or `::after` box when its `content` is a string.
+    ///
+    /// Spec: CSS Generated Content 3 §1. The box inherits through the pseudo's
+    /// computed style and uses the originating element's slot. Non-string values
+    /// such as `open-quote` produce no box.
+    fn push_generated(&mut self, parent: NodeSlot, before: bool, children: &mut Vec<OwnedNode>) {
+        let style = if before {
+            self.styles.before(parent)
+        } else {
+            self.styles.after(parent)
+        };
+        let Some(style) = style else {
+            return;
+        };
+        let Some(text) = ae_style::computed::generated_string_content(style) else {
+            return;
+        };
+        self.slots.push(parent);
+        let mut generated_children = Vec::new();
+        if !text.is_empty() {
+            self.slots.push(parent);
+            self.texts = self.texts.saturating_add(1);
+            generated_children.push(OwnedNode::Text(OwnedText { data: text }));
+        }
+        children.push(OwnedNode::Element(OwnedElement {
+            name: if before {
+                "before".to_owned()
+            } else {
+                "after".to_owned()
+            },
+            style: Arc::clone(style),
+            node: parent,
+            children: generated_children,
+        }));
     }
 
     /// Appends `slot` to `children` when it generates a box, and skips it otherwise.

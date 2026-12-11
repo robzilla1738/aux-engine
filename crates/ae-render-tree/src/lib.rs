@@ -91,6 +91,10 @@ pub struct StyleMap {
     styles: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::first-line` styles whose cascade set at least one applicable property.
     first_lines: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// `::before` styles whose `content` is a string, including the empty string.
+    befores: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// `::after` styles whose `content` is a string, including the empty string.
+    afters: HashMap<NodeSlot, Arc<ComputedStyle>>,
     traversal_errors: usize,
     shadow_roots_skipped: usize,
 }
@@ -112,6 +116,30 @@ impl StyleMap {
     #[must_use]
     pub fn first_lines(&self) -> &HashMap<NodeSlot, Arc<ComputedStyle>> {
         &self.first_lines
+    }
+
+    /// `::before` style for `node`, when `content` is a string.
+    #[must_use]
+    pub fn before(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
+        self.befores.get(&node)
+    }
+
+    /// `::after` style for `node`, when `content` is a string.
+    #[must_use]
+    pub fn after(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
+        self.afters.get(&node)
+    }
+
+    /// Every resolved `::before` style, keyed by the originating element.
+    #[must_use]
+    pub fn befores(&self) -> &HashMap<NodeSlot, Arc<ComputedStyle>> {
+        &self.befores
+    }
+
+    /// Every resolved `::after` style, keyed by the originating element.
+    #[must_use]
+    pub fn afters(&self) -> &HashMap<NodeSlot, Arc<ComputedStyle>> {
+        &self.afters
     }
 
     /// All resolved element styles, keyed by element slot.
@@ -212,6 +240,8 @@ impl RenderTree {
         let mut resolver = StyleResolver::new(sheets, media);
         let mut styles = HashMap::new();
         let mut first_lines = HashMap::new();
+        let mut befores = HashMap::new();
+        let mut afters = HashMap::new();
         let mut shadow_roots_skipped = 0usize;
         let traversal_errors = visit_elements(document, |slot| {
             if document.shadow_root(slot).is_ok_and(|root| root.is_some()) {
@@ -223,11 +253,19 @@ impl RenderTree {
             if let Some(first) = resolver.resolve_first_line(&element, &style) {
                 first_lines.insert(slot, first);
             }
+            if let Some(before) = resolver.resolve_before(&element, &style) {
+                befores.insert(slot, before);
+            }
+            if let Some(after) = resolver.resolve_after(&element, &style) {
+                afters.insert(slot, after);
+            }
             styles.insert(slot, style);
         });
         StyleMap {
             styles,
             first_lines,
+            befores,
+            afters,
             traversal_errors,
             shadow_roots_skipped,
         }

@@ -1192,6 +1192,11 @@ fn parse_rule_selector_list(
         } else {
             complex
         };
+        // Selectors 4 §4.5: nesting can place a parent's `:has()` inside another
+        // `:has()`. That selector is invalid and drops the whole rule.
+        if flattened.contains_nested_has() {
+            return Err(());
+        }
         selectors.push(flattened);
     }
     if selectors.is_empty() {
@@ -1339,6 +1344,9 @@ fn parse_scope_selector(
                 }
             }
         };
+        if selector.contains_nested_has() {
+            return None;
+        }
         selectors.push(selector);
     }
     if selectors.is_empty() {
@@ -2516,6 +2524,28 @@ mod tests {
         ));
         assert_eq!(sheet.style_rules[1].conditions.len(), 1);
         assert_eq!(sheet.style_rules[1].declarations[0].name, "color");
+    }
+
+    #[test]
+    fn nesting_substitution_drops_has_nested_inside_has() {
+        // Selectors 4 §4.5. The source `:has(> &)` is legal on its own. Substituting
+        // the parent `li:has(strong)` puts a `:has()` inside that `:has()`, which is
+        // invalid. WPT css-nesting/has-nesting.html requires the nested rule to drop
+        // so the list stays green. A nested `:has()` that does not contain the parent
+        // `:has()` stays valid.
+        let sheet =
+            Stylesheet::parse("li:has(strong) { display: none; :has(> &) { background: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(sheet.style_rules[0].declarations[0].name, "display");
+        assert!(sheet.style_rules.iter().all(|rule| {
+            rule.declarations
+                .iter()
+                .all(|decl| decl.name != "background")
+        }));
+
+        let sheet = Stylesheet::parse("li:has(strong) { span { color: red; } }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_eq!(sheet.style_rules[0].declarations[0].name, "color");
     }
 
     #[test]

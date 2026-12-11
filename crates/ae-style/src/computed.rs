@@ -81,6 +81,32 @@ impl PropertyValue {
     }
 }
 
+/// Text of a `::before` or `::after` whose `content` is one or more strings.
+///
+/// CSS Generated Content 3 generates the box only when the computed value is not
+/// `none`. `normal` on these pseudos computes to `none`. Keywords such as
+/// `open-quote` and `attr()` stay unimplemented and return `None` so the caller
+/// does not invent a box. An empty string still generates a box.
+#[must_use]
+pub fn generated_string_content(style: &ComputedStyle) -> Option<String> {
+    let PropertyValue::Tokens(tokens) = style.get("content")? else {
+        return None;
+    };
+    let mut text = String::new();
+    let mut saw_string = false;
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::String(value)) => {
+                text.push_str(value);
+                saw_string = true;
+            }
+            _ => return None,
+        }
+    }
+    saw_string.then_some(text)
+}
+
 /// Resolves a parsed color to its computed value: colors that reference
 /// `currentcolor` stay dynamic so the resolver can supply the element's own
 /// computed `color` in Pass 4; every other color resolves immediately.

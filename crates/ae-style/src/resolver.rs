@@ -262,9 +262,15 @@ pub struct StyleResolver {
     property_registry: HashMap<String, RegisteredProperty>,
     /// An author, user, or UA sheet contains `::first-line`.
     has_first_line: bool,
+    /// An author, user, or UA sheet contains `::before`.
+    has_before: bool,
+    /// An author, user, or UA sheet contains `::after`.
+    has_after: bool,
 }
 
 const FIRST_LINE: PseudoElement = PseudoElement::FirstLine;
+const BEFORE: PseudoElement = PseudoElement::Before;
+const AFTER: PseudoElement = PseudoElement::After;
 
 /// Effective registration of a custom property per CSS Properties and Values API Level 1.
 /// `@property` registration governs inheritance behavior, syntax validation, and the
@@ -323,7 +329,13 @@ impl StyleResolver {
             );
         let has_first_line = indices
             .iter()
-            .any(|entry| sheet_selects_first_line(&entry.sheet));
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::FirstLine));
+        let has_before = indices
+            .iter()
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::Before));
+        let has_after = indices
+            .iter()
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::After));
         let mut resolver = Self {
             media,
             indices,
@@ -333,6 +345,8 @@ impl StyleResolver {
             invalidation,
             property_registry: HashMap::new(),
             has_first_line,
+            has_before,
+            has_after,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -356,8 +370,14 @@ impl StyleResolver {
                 namespaces.insert(key.clone(), value.clone());
             }
         }
-        if sheet_selects_first_line(&sheet) {
+        if sheet_selects_pseudo(&sheet, &PseudoElement::FirstLine) {
             self.has_first_line = true;
+        }
+        if sheet_selects_pseudo(&sheet, &PseudoElement::Before) {
+            self.has_before = true;
+        }
+        if sheet_selects_pseudo(&sheet, &PseudoElement::After) {
+            self.has_after = true;
         }
         self.indices.push(SheetIndex {
             sheet,
@@ -508,6 +528,44 @@ impl StyleResolver {
         }
     }
 
+    /// Computed style for `element`'s `::before`, when `content` is a string.
+    ///
+    /// The pseudo inherits from `originating`. `None` means no string `content`
+    /// won, so the caller must not invent a box. `open-quote` and other
+    /// non-string values stay unimplemented.
+    #[must_use]
+    pub fn resolve_before<E: Element>(
+        &mut self,
+        element: &E,
+        originating: &Arc<ComputedStyle>,
+    ) -> Option<Arc<ComputedStyle>> {
+        self.resolve_generated(element, originating, &BEFORE, self.has_before)
+    }
+
+    /// Computed style for `element`'s `::after`, when `content` is a string.
+    #[must_use]
+    pub fn resolve_after<E: Element>(
+        &mut self,
+        element: &E,
+        originating: &Arc<ComputedStyle>,
+    ) -> Option<Arc<ComputedStyle>> {
+        self.resolve_generated(element, originating, &AFTER, self.has_after)
+    }
+
+    fn resolve_generated<E: Element>(
+        &mut self,
+        element: &E,
+        originating: &Arc<ComputedStyle>,
+        pseudo: &PseudoElement,
+        present: bool,
+    ) -> Option<Arc<ComputedStyle>> {
+        if !present {
+            return None;
+        }
+        let style = self.resolve_inner(element, 0, Some(pseudo), Some(originating));
+        crate::computed::generated_string_content(&style).map(|_| style)
+    }
+
     /// FNV-1a hash of a byte string; used for share-key components.
     fn fnv(bytes: &[u8]) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -637,8 +695,8 @@ impl StyleResolver {
         };
         // The pseudo is a cascade input. An empty rule path must not share with
         // the originating element's own style.
-        if pseudo.is_some() {
-            inline_hash ^= 0xF125_71E0;
+        if let Some(pseudo) = pseudo {
+            inline_hash ^= pseudo_share_salt(pseudo);
         }
         let parent_id = parent_style
             .as_ref()
@@ -1106,19 +1164,26 @@ fn first_line_longhand(name: &str) -> bool {
         )
 }
 
-fn sheet_selects_first_line(sheet: &Stylesheet) -> bool {
+fn sheet_selects_pseudo(sheet: &Stylesheet, pseudo: &PseudoElement) -> bool {
     sheet.style_rules.iter().any(|rule| {
         rule.selectors.selectors.iter().any(|selector| {
             selector.compounds.iter().any(|compound| {
                 compound.simples.iter().any(|simple| {
-                    matches!(
-                        simple,
-                        SimpleSelector::PseudoElement(PseudoElement::FirstLine)
-                    )
+                    matches!(simple, SimpleSelector::PseudoElement(found) if found == pseudo)
                 })
             })
         })
     })
+}
+
+/// Share-cache salt so two pseudos with the same rule path do not alias.
+fn pseudo_share_salt(pseudo: &PseudoElement) -> u64 {
+    match pseudo {
+        PseudoElement::FirstLine => 0xF125_71E0,
+        PseudoElement::Before => 0xB4E0_0001,
+        PseudoElement::After => 0xB4E0_0002,
+        _ => 0xB4E0_0100,
+    }
 }
 
 /// Cascade metadata shared by every longhand expanded from one declaration.

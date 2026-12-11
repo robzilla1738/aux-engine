@@ -85,6 +85,20 @@ fn assert_projections_agree(
             raw.first_lines().len()
         ));
     }
+    if cached.befores() != raw.befores() {
+        problems.push(format!(
+            "before styles {} vs {}",
+            cached.befores().len(),
+            raw.befores().len()
+        ));
+    }
+    if cached.afters() != raw.afters() {
+        problems.push(format!(
+            "after styles {} vs {}",
+            cached.afters().len(),
+            raw.afters().len()
+        ));
+    }
     assert!(problems.is_empty(), "projections disagree: {problems:#?}");
 }
 

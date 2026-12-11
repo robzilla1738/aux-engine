@@ -108,6 +108,79 @@ fn view_elements<'a>(element: &ElementNode<'a>, out: &mut Vec<&'a str>) {
     }
 }
 
+/// A string `::before` is a child box. Nesting `&` inside the pseudo does not
+/// repaint it, because `&` cannot represent a pseudo-element.
+#[test]
+fn before_string_is_a_child_and_ignores_pseudo_parent_nesting() -> TestResult {
+    let (_document, arena) = built(
+        "<div class=box></div>",
+        ".box::before { content: \"\"; background-color: green; }
+         .box::before { & { background-color: red; } }",
+    )?;
+    let root = arena.root();
+    let body = root
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "body" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no body"))?;
+    let div = body
+        .children
+        .iter()
+        .find_map(|child| match child {
+            Node::Element(element) if element.name == "div" => Some(element),
+            _ => None,
+        })
+        .ok_or_else(|| missing("no div"))?;
+    assert_eq!(
+        div.children.len(),
+        1,
+        "the empty string still generates ::before"
+    );
+    let Node::Element(before) = &div.children[0] else {
+        return Err(missing("::before is not an element").into());
+    };
+    assert_eq!(before.name, "before");
+    let background = before
+        .style
+        .get("background-color")
+        .ok_or_else(|| missing("no background"))?;
+    assert_eq!(background.serialize(), "rgb(0, 128, 0)");
+
+    let (_document, arena) = built(
+        "<div class=box></div>",
+        ".box { display: grid; width: 30px; height: 30px; background-color: red; }
+         .box::before { content: \"\"; background-color: green; }
+         .box::before { & { background-color: red; } }",
+    )?;
+    let result = arena.layout(&ConstraintSpace::horizontal(800.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let summary: Vec<String> = all
+        .iter()
+        .map(|fragment| {
+            format!(
+                "{:?} {:.1}x{:.1} kids={}",
+                fragment.kind,
+                fragment.rect.width,
+                fragment.rect.height,
+                fragment.children.len()
+            )
+        })
+        .collect();
+    let filled = all
+        .iter()
+        .filter(|fragment| near(fragment.rect.width, 30.0) && near(fragment.rect.height, 30.0))
+        .count();
+    assert!(
+        filled >= 2,
+        "the grid and its ::before should both be 30x30: {summary:?}"
+    );
+    Ok(())
+}
+
 /// Block flow: two `div`s with fixed heights are stacked and sized by the body's width.
 #[test]
 fn block_flow_sizes_and_stacks_blocks() -> TestResult {

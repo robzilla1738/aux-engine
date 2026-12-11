@@ -1178,7 +1178,7 @@ fn paint_styles(
         keying: &mut keying,
         index: &mut index,
     };
-    key_fragment(&tree.root, None, None, &mut ctx);
+    key_fragment(&tree.root, None, None, None, &mut ctx);
     (styles, keying)
 }
 
@@ -1190,6 +1190,7 @@ fn key_fragment(
     fragment: &Fragment,
     inherited: Option<NodeSlot>,
     incoming: Option<FirstLine>,
+    generated: Option<&Arc<ComputedStyle>>,
     ctx: &mut KeyCtx<'_>,
 ) -> bool {
     let slot = ae_paint::fragment_slot(*ctx.index);
@@ -1198,7 +1199,13 @@ fn key_fragment(
     *ctx.index = ctx.index.saturating_add(1);
     ctx.keying.fragments = ctx.keying.fragments.saturating_add(1);
 
-    let governing = if let Some(node) = fragment.node {
+    let governing = if let Some(style) = generated {
+        // A `::before` or `::after` box reuses its originating element's slot.
+        // The element's own style would paint over the pseudo.
+        ctx.styles.insert(slot, Arc::clone(style));
+        ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
+        fragment.node
+    } else if let Some(node) = fragment.node {
         match ctx.cascade.style(node) {
             Some(style) => {
                 ctx.styles.insert(slot, Arc::clone(style));
@@ -1227,13 +1234,17 @@ fn key_fragment(
     recolor_first_line(fragment, inherited, incoming.as_ref(), slot, ctx);
 
     if element_box(&fragment.kind) {
-        let seeking = fragment.node.and_then(|node| {
-            ctx.cascade.first_line(node).map(|style| FirstLine {
-                style: Arc::clone(style),
-                originating: node,
-                active: false,
+        let seeking = if generated.is_some() {
+            None
+        } else {
+            fragment.node.and_then(|node| {
+                ctx.cascade.first_line(node).map(|style| FirstLine {
+                    style: Arc::clone(style),
+                    originating: node,
+                    active: false,
+                })
             })
-        });
+        };
         walk_first_line(fragment, governing, seeking, ctx);
         return false;
     }
@@ -1244,7 +1255,7 @@ fn key_fragment(
                 line
             });
             for child in &fragment.children {
-                key_fragment(child, governing, active.clone(), ctx);
+                key_fragment(child, governing, active.clone(), None, ctx);
             }
             false
         }
@@ -1253,18 +1264,43 @@ fn key_fragment(
         }
         FragmentKind::AnonymousBlock => {
             for child in &fragment.children {
-                key_fragment(child, governing, incoming.clone(), ctx);
+                key_fragment(child, governing, incoming.clone(), None, ctx);
             }
             false
         }
         _ => {
             let pass = incoming.filter(|line| line.active);
             for child in &fragment.children {
-                key_fragment(child, governing, pass.clone(), ctx);
+                key_fragment(child, governing, pass.clone(), None, ctx);
             }
             false
         }
     }
+}
+
+/// Style of a child box that is this element's `::before` or `::after`.
+///
+/// Those boxes reuse the originating slot, so the node alone cannot tell them
+/// from the element. The first same-slot element child is `::before` when that
+/// pseudo exists; a later one is `::after`.
+fn generated_box_style<'a>(
+    parent: &Fragment,
+    child: &Fragment,
+    cascade: &'a ae_render_tree::StyleMap,
+    seen_before: &mut bool,
+) -> Option<&'a Arc<ComputedStyle>> {
+    if !element_box(&child.kind) {
+        return None;
+    }
+    let node = child.node?;
+    if parent.node != Some(node) {
+        return None;
+    }
+    if !*seen_before && let Some(style) = cascade.before(node) {
+        *seen_before = true;
+        return Some(style);
+    }
+    cascade.after(node)
 }
 
 /// Walks children while `seeking` is still looking for the first line box.
@@ -1275,9 +1311,11 @@ fn walk_first_line(
     ctx: &mut KeyCtx<'_>,
 ) -> bool {
     let mut consumed = false;
+    let mut seen_before = false;
     for child in &fragment.children {
         let (incoming, took_line) = assign_first_line(&mut seeking, child);
-        let nested = key_fragment(child, governing, incoming, ctx);
+        let generated = generated_box_style(fragment, child, ctx.cascade, &mut seen_before);
+        let nested = key_fragment(child, governing, incoming, generated, ctx);
         if took_line || (matches!(child.kind, FragmentKind::AnonymousBlock) && nested) {
             seeking = None;
             consumed = true;

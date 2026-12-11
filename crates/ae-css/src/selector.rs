@@ -497,6 +497,18 @@ impl ComplexSelector {
             .any(CompoundSelector::contains_nesting_selector)
     }
 
+    /// Returns `true` when a `:has()` appears inside another `:has()`.
+    ///
+    /// Nesting substitution can introduce the inner `:has()` after the parser has
+    /// already accepted the outer one. Selectors 4 §4.5 makes that result invalid,
+    /// including through `:is()`, `:where()`, and `:not()`.
+    #[must_use]
+    pub fn contains_nested_has(&self) -> bool {
+        self.compounds
+            .iter()
+            .any(|compound| compound_contains_nested_has(compound, false))
+    }
+
     /// Returns `true` if any compound (or nested selector argument) contains `:scope`.
     ///
     /// Spec: W3C Selectors Level 4 §3.4 and §8.4.
@@ -2187,6 +2199,57 @@ fn simple_contains_nesting_selector(simple: &SimpleSelector) -> bool {
 /// Returns `true` when `simple` is `:scope` or contains `:scope` in a nested selector argument.
 ///
 /// Spec: W3C Selectors Level 4 §3.4 and §8.4.
+fn compound_contains_nested_has(compound: &CompoundSelector, inside_has: bool) -> bool {
+    compound
+        .simples
+        .iter()
+        .any(|simple| simple_contains_nested_has(simple, inside_has))
+}
+
+fn simple_contains_nested_has(simple: &SimpleSelector, inside_has: bool) -> bool {
+    match simple {
+        SimpleSelector::PseudoClass(pseudo) => pseudo_contains_nested_has(pseudo, inside_has),
+        SimpleSelector::PseudoElement(PseudoElement::Slotted(inner)) => {
+            compound_contains_nested_has(inner, inside_has)
+        }
+        _ => false,
+    }
+}
+
+fn list_contains_nested_has(list: &SelectorList, inside_has: bool) -> bool {
+    list.selectors.iter().any(|selector| {
+        selector
+            .compounds
+            .iter()
+            .any(|compound| compound_contains_nested_has(compound, inside_has))
+    })
+}
+
+fn pseudo_contains_nested_has(pseudo: &PseudoClass, inside_has: bool) -> bool {
+    match pseudo {
+        PseudoClass::Has(relatives) => {
+            inside_has
+                || relatives.iter().any(|relative| {
+                    relative
+                        .selector
+                        .compounds
+                        .iter()
+                        .any(|compound| compound_contains_nested_has(compound, true))
+                })
+        }
+        PseudoClass::Is(list)
+        | PseudoClass::Not(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::HostSelector(list)
+        | PseudoClass::HostContext(list) => list_contains_nested_has(list, inside_has),
+        PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => nth
+            .of
+            .as_ref()
+            .is_some_and(|of| list_contains_nested_has(of, inside_has)),
+        _ => false,
+    }
+}
+
 fn simple_contains_scope_pseudo(simple: &SimpleSelector) -> bool {
     match simple {
         SimpleSelector::PseudoClass(PseudoClass::Scope) => true,

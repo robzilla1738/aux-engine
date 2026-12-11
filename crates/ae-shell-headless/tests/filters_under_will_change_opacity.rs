@@ -12,11 +12,15 @@ use ae_shell_headless::render::{RenderOptions, render_html};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const SERVER_ROOT: &str = "/Users/robert/Code/aux-engine-transfer/corpora/wpt";
+/// WPT corpus next to the engine checkout, same relative root the font-face
+/// test in `render.rs` uses.
+fn corpus_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../corpora/wpt")
+}
 
 #[test]
 fn filtered_box_matches_the_reference_pixel() -> TestResult {
-    let server_root = PathBuf::from(SERVER_ROOT);
+    let server_root = corpus_root();
     let test_path = server_root.join("css/css-color/filters-under-will-change-opacity.html");
     let test_html = std::fs::read_to_string(&test_path)?;
     let href = match_href(&test_html)?;

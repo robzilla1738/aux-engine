@@ -2000,6 +2000,7 @@ pub(crate) struct Interp<'gc> {
 
 mod abort;
 mod animation_frame;
+pub(crate) mod canvas2d;
 mod console;
 pub(crate) mod css_style;
 mod custom_elements;

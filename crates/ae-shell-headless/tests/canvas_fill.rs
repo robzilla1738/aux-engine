@@ -1,0 +1,64 @@
+//! A canvas 2D fill is visible in the shipped headless renderer.
+//!
+//! The red square sits under the canvas. The script fills the bitmap with CSS
+//! named green, `rgb(0, 128, 0)`, and the painter scales that bitmap to the
+//! canvas border box.
+
+use ae_codec::{Image, decode_png};
+use ae_shell_headless::render::{RenderOptions, render_html};
+
+#[test]
+fn canvas_fill_paints_green_over_red() -> Result<(), Box<dyn std::error::Error>> {
+    let html = "<!doctype html>\
+        <style>html,body{margin:0;height:100px}</style>\
+        <div style=\"position:absolute;top:0;left:0;width:100px;height:100px;\
+            background:red\"></div>\
+        <canvas id=\"c\" width=\"100\" height=\"100\" \
+            style=\"position:absolute;top:0;left:0;width:100px;height:100px\"></canvas>\
+        <script>\
+        const c=document.getElementById('c');\
+        const g=c.getContext('2d');\
+        if (g !== c.getContext('2d')) throw new Error('identity');\
+        if (c.getContext('webgl') !== null) throw new Error('webgl');\
+        g.fillStyle='green';\
+        g.fillRect(0,0,c.width,c.height);\
+        </script>";
+    let page = render_html(html, &RenderOptions::new(100.0))?;
+    assert_eq!(page.diagnostics.scripts_executed, 1);
+    assert_eq!(page.diagnostics.script_errors, 0);
+    let image = decode_png(&page.png)?;
+    let x = image.width() / 2;
+    let y = image.height() / 2;
+    let pixel = rgba_at(&image, x, y)?;
+    assert_eq!(
+        pixel,
+        [0, 128, 0, 255],
+        "center ({x},{y}) of {}x{} was {pixel:?}",
+        image.width(),
+        image.height()
+    );
+    Ok(())
+}
+
+fn rgba_at(image: &Image, x: u32, y: u32) -> Result<[u8; 4], String> {
+    let width = usize::try_from(image.width()).map_err(|error| error.to_string())?;
+    let px = usize::try_from(x).map_err(|error| error.to_string())?;
+    let py = usize::try_from(y).map_err(|error| error.to_string())?;
+    if px >= width || y >= image.height() {
+        return Err(format!(
+            "pixel {x},{y} is outside {}x{}",
+            image.width(),
+            image.height()
+        ));
+    }
+    let index = py
+        .checked_mul(width)
+        .and_then(|row| row.checked_add(px))
+        .and_then(|pixel| pixel.checked_mul(4))
+        .ok_or_else(|| "pixel index overflow".to_owned())?;
+    let rgba = image.rgba();
+    let chunk = rgba
+        .get(index..index + 4)
+        .ok_or_else(|| "pixel bytes missing".to_owned())?;
+    Ok([chunk[0], chunk[1], chunk[2], chunk[3]])
+}

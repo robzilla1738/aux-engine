@@ -365,6 +365,29 @@ pub enum MutationRecordKind {
     CharacterData,
 }
 
+/// One `CanvasRenderingContext2D.fillRect` written into a canvas bitmap.
+///
+/// Spec: WHATWG HTML, the `canvas` element. `bitmap_width` and `bitmap_height`
+/// are the current bitmap dimensions. The rectangle is in bitmap pixels.
+/// `color` is straight sRGB RGBA8.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasFill {
+    /// Bitmap width in pixels.
+    pub bitmap_width: u32,
+    /// Bitmap height in pixels.
+    pub bitmap_height: u32,
+    /// Rectangle origin x.
+    pub x: f64,
+    /// Rectangle origin y.
+    pub y: f64,
+    /// Rectangle width. Negative values flip the rectangle.
+    pub width: f64,
+    /// Rectangle height. Negative values flip the rectangle.
+    pub height: f64,
+    /// Straight sRGB RGBA8 source color.
+    pub color: [u8; 4],
+}
+
 /// Host owning the document behind the JavaScript `document` platform object.
 ///
 /// Spec: WHATWG DOM §4 (nodes), §4.4 (`Node`), §4.5 (`Document`), §4.6
@@ -1451,6 +1474,28 @@ pub trait DomHost {
         let _ = (start, end);
         Err(DomHostError::NotSupported(
             "this host cannot stringify a range".to_owned(),
+        ))
+    }
+
+    /// Writes `fill` into the HTML canvas bitmap for `element`.
+    ///
+    /// Spec: WHATWG HTML, `CanvasRenderingContext2D.fillRect`. A host with no
+    /// bitmap reports [`DomHostError::NotSupported`].
+    fn canvas_fill_rect(&mut self, element: u64, fill: CanvasFill) -> Result<(), DomHostError> {
+        let _ = (element, fill);
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
+        ))
+    }
+
+    /// Drops the HTML canvas bitmap for `element`.
+    ///
+    /// Spec: WHATWG HTML, the `canvas` element. Setting `width` or `height`
+    /// clears the bitmap. The VM resets `fillStyle` itself.
+    fn canvas_clear(&mut self, element: u64) -> Result<(), DomHostError> {
+        let _ = element;
+        Err(DomHostError::NotSupported(
+            "this host has no canvas bitmap".to_owned(),
         ))
     }
 }
@@ -10496,6 +10541,37 @@ mod dom_tests {
         ] {
             assert_eval(&mut realm, source, "true")?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_2d_context_is_branded_and_same_object() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        realm.install_dom(Box::new(TestDom::new()))?;
+        assert_eval(
+            &mut realm,
+            "(() => {
+               const c = document.createElement('canvas');
+               const a = c.getContext('2d');
+               if (a !== c.getContext('2d')) return 'identity';
+               if (c.getContext('webgl') !== null) return 'webgl';
+               if (c.getContext('2D') !== null) return 'case';
+               if (c.width !== 300 || c.height !== 150) return 'default';
+               c.setAttribute('width', '40');
+               c.setAttribute('height', ' 10 ');
+               if (c.width !== 40 || c.height !== 10) return 'reflect';
+               c.setAttribute('width', 'nope');
+               if (c.width !== 300) return 'invalid';
+               if (a.fillStyle !== '#000000') return 'fill';
+               a.fillStyle = 'green';
+               a.fillStyle = 'not-a-color';
+               if (a.fillStyle !== 'green') return 'ignore';
+               if (Object.prototype.toString.call(a) !== '[object CanvasRenderingContext2D]') return 'brand';
+               if (document.createElement('div').getContext !== undefined) return 'div';
+               return 'ok';
+             })()",
+            "ok",
+        )?;
         Ok(())
     }
 

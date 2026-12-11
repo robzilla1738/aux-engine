@@ -1850,6 +1850,33 @@ impl DomHost for RuntimeDomHost {
         self.read(Document::extract_selection)
     }
 
+    fn canvas_fill_rect(
+        &mut self,
+        element: u64,
+        fill: ae_js_vm::CanvasFill,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.with_at(index, |document| {
+            document.fill_canvas_rect(
+                slot,
+                ae_dom::CanvasFill {
+                    bitmap_width: fill.bitmap_width,
+                    bitmap_height: fill.bitmap_height,
+                    x: fill.x,
+                    y: fill.y,
+                    width: fill.width,
+                    height: fill.height,
+                    color: fill.color,
+                },
+            )
+        })
+    }
+
+    fn canvas_clear(&mut self, element: u64) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.with_at(index, |document| document.clear_canvas(slot))
+    }
+
     fn range_string(
         &mut self,
         start: SelectionPoint,

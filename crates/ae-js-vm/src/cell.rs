@@ -235,6 +235,10 @@ pub(crate) const KIND_DOM_STRING_MAP: u8 = 70;
 /// host handle as decimal. Every read re-parses the attribute and every write
 /// replaces it, so the declaration the cascade sees is the one the script set.
 pub(crate) const KIND_DOM_STYLE: u8 = 71;
+/// `CanvasRenderingContext2D` (WHATWG HTML, the `canvas` element). `text` is
+/// the canvas element's host handle as decimal. `name` is the current
+/// `fillStyle` CSS color string. One canvas keeps one context object.
+pub(crate) const KIND_CANVAS_CONTEXT: u8 = 72;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

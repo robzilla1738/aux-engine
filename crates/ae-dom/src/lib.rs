@@ -19,6 +19,7 @@
 //! drop, find-in-page, and an edit session. `EditContext`, `execCommand`,
 //! `designMode`, and the `AppKit` `NSTextInputClient` binding are absent.
 
+mod canvas;
 mod custom;
 mod details;
 mod dialog;
@@ -35,6 +36,7 @@ mod observe;
 mod popover;
 mod types;
 
+pub use canvas::{CanvasBitmap, CanvasFill};
 pub use dialog::dialog_command_valid;
 pub use document::{AttributeValue, Document};
 pub use editing::{

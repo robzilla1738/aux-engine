@@ -278,6 +278,8 @@ pub struct Document {
     pub(crate) find_matches: Vec<crate::editing::Range>,
     pub(crate) find_active: Option<u32>,
     pub(crate) find_tasks: Vec<NodeSlot>,
+    /// Canvas 2D bitmaps keyed by the element that owns them.
+    pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -345,6 +347,7 @@ impl Document {
             find_matches: Vec::new(),
             find_active: None,
             find_tasks: Vec::new(),
+            canvas_bitmaps: std::collections::HashMap::new(),
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };

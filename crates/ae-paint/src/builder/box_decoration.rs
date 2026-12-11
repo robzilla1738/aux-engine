@@ -144,6 +144,7 @@ pub(super) fn emit_box(
     emit_background(rect, corners, computed, slot, diagnostics, items);
     emit_background_image(rect, computed, slot, images, diagnostics, items);
     emit_element_image(rect, computed, slot, images, diagnostics, items);
+    emit_canvas_bitmap(fragment, rect, slot, images, diagnostics, items);
     if !rect.is_empty() {
         emit_borders(
             &fragment.kind,
@@ -1102,6 +1103,50 @@ fn emit_element_image(
     };
     if image.width == 0 || image.height == 0 {
         diagnostics.unresolved_images += 1;
+        return;
+    }
+    let Some(area) = rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::Image(crate::display::ImageTile {
+            rect: area,
+            image: std::sync::Arc::clone(image),
+        }),
+        transform: crate::properties::TransformNodeId::ROOT,
+        clip: None,
+        effect: crate::properties::EffectNodeId::ROOT,
+        scroll: crate::properties::ScrollNodeId::ROOT,
+    });
+}
+
+/// Emits an HTML `canvas` bitmap over its border box.
+///
+/// Spec: WHATWG HTML, the `canvas` element, and CSS Images 3 §5. The bitmap
+/// scales to the CSS border box. A canvas with no bitmap paints nothing here,
+/// which is the transparent-black initial contents. The caller assigns the
+/// box's effect node afterwards, so element opacity composites the bitmap.
+fn emit_canvas_bitmap(
+    fragment: &Fragment,
+    rect: BoxRect,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(store) = images else {
+        return;
+    };
+    let Some(node) = fragment.node else {
+        return;
+    };
+    let Some(image) = store.canvas.get(&node) else {
+        return;
+    };
+    if image.width == 0 || image.height == 0 || rect.is_empty() {
         return;
     }
     let Some(area) = rect.raster() else {

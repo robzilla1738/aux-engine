@@ -95,6 +95,12 @@ pub struct ImagePaintStore {
     pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
     /// Resolves a raw `url()` reference to a `by_url` key, or `None`.
     pub resolve_url: Option<UrlResolver>,
+    /// Canvas 2D bitmaps keyed by the element's DOM slot.
+    ///
+    /// Spec: WHATWG HTML, the `canvas` element. Paint scales the bitmap to the
+    /// canvas border box. An element with no entry paints no replaced content.
+    pub canvas:
+        std::collections::HashMap<ae_base::NodeSlot, std::sync::Arc<ae_raster::scene::Image>>,
 }
 
 impl std::fmt::Debug for ImagePaintStore {
@@ -103,6 +109,7 @@ impl std::fmt::Debug for ImagePaintStore {
             .field("by_url", &self.by_url.keys().collect::<Vec<_>>())
             .field("by_slot", &self.by_slot)
             .field("resolve_url", &self.resolve_url.is_some())
+            .field("canvas", &self.canvas.keys().collect::<Vec<_>>())
             .finish()
     }
 }

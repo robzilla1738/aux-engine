@@ -418,8 +418,27 @@ fn load_page_images(
                     .resolve(href)
                     .map(|path| path.to_string_lossy().into_owned())
             })),
+            canvas: collect_canvas_bitmaps(document),
         },
     }
+}
+
+/// Copies canvas 2D bitmaps onto the paint store, keyed by DOM slot.
+fn collect_canvas_bitmaps(
+    document: &Document,
+) -> std::collections::HashMap<NodeSlot, std::sync::Arc<ae_raster::Image>> {
+    let mut canvas = std::collections::HashMap::new();
+    for (slot, bitmap) in document.canvas_bitmaps() {
+        if bitmap.width == 0 || bitmap.height == 0 {
+            continue;
+        }
+        let Ok(image) = ae_raster::Image::new(bitmap.width, bitmap.height, bitmap.rgba.clone())
+        else {
+            continue;
+        };
+        canvas.insert(*slot, std::sync::Arc::new(image));
+    }
+    canvas
 }
 
 /// Decodes PNG bytes to straight RGBA8, applying an embedded ICC profile.

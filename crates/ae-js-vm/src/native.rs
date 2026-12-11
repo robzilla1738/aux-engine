@@ -422,6 +422,22 @@ pub(crate) const N_DOM_DIALOG_OPEN_SET: u32 = 3175;
 /// `HTMLIFrameElement.src` getter/setter (WHATWG HTML §4.8).
 pub(crate) const N_DOM_IFRAME_SRC: u32 = 3176;
 pub(crate) const N_DOM_IFRAME_SRC_SET: u32 = 3177;
+/// `HTMLCanvasElement.getContext` (WHATWG HTML, the `canvas` element).
+pub(crate) const N_CANVAS_GET_CONTEXT: u32 = 3080;
+/// `HTMLCanvasElement.width` getter.
+pub(crate) const N_CANVAS_WIDTH: u32 = 3081;
+/// `HTMLCanvasElement.width` setter.
+pub(crate) const N_CANVAS_WIDTH_SET: u32 = 3082;
+/// `HTMLCanvasElement.height` getter.
+pub(crate) const N_CANVAS_HEIGHT: u32 = 3083;
+/// `HTMLCanvasElement.height` setter.
+pub(crate) const N_CANVAS_HEIGHT_SET: u32 = 3084;
+/// `CanvasRenderingContext2D.fillStyle` getter.
+pub(crate) const N_CANVAS_FILL_STYLE: u32 = 3085;
+/// `CanvasRenderingContext2D.fillStyle` setter.
+pub(crate) const N_CANVAS_FILL_STYLE_SET: u32 = 3086;
+/// `CanvasRenderingContext2D.fillRect`.
+pub(crate) const N_CANVAS_FILL_RECT: u32 = 3087;
 /// Window-linked `on*` getters/setters for body/frameset/window (WHATWG HTML
 /// §7.4.1), in [`BODY_HANDLER_ATTRS`] order: `onblur`, `onerror`,
 /// `onfocus`, `onload`, `onscroll`, `onresize` getters then setters.
@@ -4919,6 +4935,7 @@ pub(crate) fn call<'gc>(
         id if crate::exec::web_animation::owns(id) => {
             crate::exec::web_animation::call(vm, id, this, args)
         }
+        id if crate::exec::canvas2d::owns(id) => crate::exec::canvas2d::call(vm, id, this, args),
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
             id,
@@ -13773,6 +13790,60 @@ fn def_constructible_interface<'gc>(
     Ok(ctor)
 }
 
+/// Installs `CanvasRenderingContext2D` (WHATWG HTML, the `canvas` element).
+///
+/// The interface object is not constructible. `getContext("2d")` is the only
+/// constructor. The returned prototype is stashed on the DOM cache so each
+/// context object can share it.
+fn install_canvas_context<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    def_dom_accessor(
+        scope,
+        proto,
+        "fillStyle",
+        N_CANVAS_FILL_STYLE,
+        Some(N_CANVAS_FILL_STYLE_SET),
+        function_proto,
+    )?;
+    install(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "fillRect",
+            id: N_CANVAS_FILL_RECT,
+            length: 4,
+        }],
+    )?;
+    def_brand(scope, proto, string_proto, "CanvasRenderingContext2D")?;
+    let ctor = def_interface(
+        scope,
+        "CanvasRenderingContext2D",
+        proto,
+        function_proto,
+        None,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "CanvasRenderingContext2D",
+        ctor,
+        true,
+        false,
+        true,
+    )?;
+    Ok(proto)
+}
+
 /// Installs `CSSStyleDeclaration` (CSSOM §2.1).
 ///
 /// The interface object is not constructible. Named CSS properties are not
@@ -14489,13 +14560,47 @@ pub(crate) fn install_dom(
     ] {
         def_accessor(scope, element_proto, key, id, function_proto)?;
     }
-    // `HTMLDialogElement.open` (boolean reflection) and
-    // `HTMLIFrameElement.src` live on their own interface prototypes: only
-    // `dialog` and `iframe` answer them, and the getters read the
-    // null-namespace content attribute, so namespaced lookalikes never leak
-    // through.
+    // `HTMLCanvasElement` (`getContext`, `width`, `height`),
+    // `HTMLDialogElement.open`, and `HTMLIFrameElement.src` live on their own
+    // interface prototypes. The getters read the null-namespace content
+    // attribute, so namespaced lookalikes never leak through.
+    let mut canvas_context_proto = None;
     for (index, interface) in HTML_INTERFACES.iter().enumerate() {
         let proto = html_interface_protos[index];
+        if interface.name == "HTMLCanvasElement" {
+            let get_context = make_fn(
+                scope,
+                "getContext",
+                1,
+                N_CANVAS_GET_CONTEXT,
+                function_proto,
+                false,
+            )?;
+            def_gc(scope, proto, "getContext", get_context, true, false, true)?;
+            def_dom_accessor(
+                scope,
+                proto,
+                "width",
+                N_CANVAS_WIDTH,
+                Some(N_CANVAS_WIDTH_SET),
+                function_proto,
+            )?;
+            def_dom_accessor(
+                scope,
+                proto,
+                "height",
+                N_CANVAS_HEIGHT,
+                Some(N_CANVAS_HEIGHT_SET),
+                function_proto,
+            )?;
+            canvas_context_proto = Some(install_canvas_context(
+                scope,
+                global,
+                object_proto,
+                string_proto,
+                function_proto,
+            )?);
+        }
         if interface.name == "HTMLDialogElement" {
             let getter = make_fn(
                 scope,
@@ -16939,6 +17044,17 @@ pub(crate) fn install_dom(
 
     let cache = ordinary(scope)?;
     set_proto(scope, cache, object_proto)?;
+    if let Some(proto) = canvas_context_proto {
+        def_gc(
+            scope,
+            cache,
+            crate::exec::canvas2d::CONTEXT_PROTO_KEY,
+            proto,
+            false,
+            false,
+            false,
+        )?;
+    }
     // `Event.prototype.isTrusted` is `[LegacyUnforgeable]` (WHATWG DOM §2.2),
     // so every event carries its own accessor. One shared getter function keeps
     // two events' descriptors identical, and the hidden cache owns it for the

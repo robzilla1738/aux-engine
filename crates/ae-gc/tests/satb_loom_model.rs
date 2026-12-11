@@ -34,7 +34,14 @@ use std::sync::Arc;
 use loom::sync::Mutex;
 use loom::thread;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+/// Recover a poisoned model mutex. A panicking thread is reported by
+/// `join` before these reads; the guard still has the protocol state.
+fn lock<T>(mutex: &Mutex<T>) -> loom::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 /// Mirrors the lock-ordered shared state of `SatbShared` (`satb.rs`):
 /// buffer → gray → mutator-gray → control leaf-last.
@@ -53,28 +60,28 @@ impl ModelShared {
     /// Mutator pre-write barrier: capture the overwritten edge in the SATB
     /// buffer. Takes only the buffer lock (leaf), exactly as `record_pre_write`.
     fn record_pre_write(&self, ptr: u32) {
-        self.satb_buffer.lock().expect("model mutex").push(ptr);
+        lock(&self.satb_buffer).push(ptr);
     }
 
     /// Worker drain step. Locks in the global order buffer → gray →
     /// mutator-gray, then reports idle only on a full drain — mirroring
     /// `promote_satb_buffer_to_gray` + `mark_worker_idle`.
     fn worker_step(&self) {
-        let mut buffer = self.satb_buffer.lock().expect("model mutex");
-        let mut gray = self.gray_queue.lock().expect("model mutex");
-        let mut mgray = self.mutator_gray.lock().expect("model mutex");
+        let mut buffer = lock(&self.satb_buffer);
+        let mut gray = lock(&self.gray_queue);
+        let mut mgray = lock(&self.mutator_gray);
         for ptr in buffer.drain(..) {
             gray.push_back(ptr);
         }
-        let mut scanned = self.scanned.lock().expect("model mutex");
+        let mut scanned = lock(&self.scanned);
         while let Some(ptr) = gray.pop_front().or_else(|| mgray.pop_front()) {
             scanned.push(ptr);
         }
         if gray.is_empty() && mgray.is_empty() && buffer.is_empty() {
-            let active = *self.active.lock().expect("model mutex");
+            let active = *lock(&self.active);
             if active {
-                *self.active.lock().expect("model mutex") = false;
-                *self.idle_reports.lock().expect("model mutex") += 1;
+                *lock(&self.active) = false;
+                *lock(&self.idle_reports) += 1;
             }
         }
     }
@@ -82,16 +89,13 @@ impl ModelShared {
     /// Starts a cycle with initial gray roots. Mirrors `start_cycle`: epoch
     /// bump, seed gray, mark running.
     fn start_cycle(&self, epoch: u32, initial: &[u32]) {
-        *self.epoch.lock().expect("model mutex") = epoch;
-        self.gray_queue
-            .lock()
-            .expect("model mutex")
-            .extend(initial.iter().copied());
-        *self.active.lock().expect("model mutex") = true;
+        *lock(&self.epoch) = epoch;
+        lock(&self.gray_queue).extend(initial.iter().copied());
+        *lock(&self.active) = true;
     }
 }
 
-fn run_model(mutator_payloads: &[&[u32]], worker_steps: usize, initial: &[u32]) -> TestResult {
+fn run_model(mutator_payloads: &[&[u32]], worker_steps: usize, initial: &[u32]) {
     let initial_vec: Vec<u32> = initial.to_vec();
     let payloads: Vec<Vec<u32>> = mutator_payloads
         .iter()
@@ -120,7 +124,7 @@ fn run_model(mutator_payloads: &[&[u32]], worker_steps: usize, initial: &[u32]) 
         }));
 
         for handle in handles {
-            handle.join().expect("model thread joins");
+            assert!(handle.join().is_ok(), "model thread joins");
         }
 
         // Drain any remainder deterministically on the main thread so the
@@ -129,7 +133,7 @@ fn run_model(mutator_payloads: &[&[u32]], worker_steps: usize, initial: &[u32]) 
             shared.worker_step();
         }
 
-        let scanned = shared.scanned.lock().expect("model mutex");
+        let scanned = lock(&shared.scanned);
         assert_eq!(
             scanned.len(),
             expected_total,
@@ -146,27 +150,26 @@ fn run_model(mutator_payloads: &[&[u32]], worker_steps: usize, initial: &[u32]) 
         expected.dedup();
         assert_eq!(seen, expected, "no pointer lost or duplicated");
         assert_eq!(
-            *shared.idle_reports.lock().expect("model mutex"),
+            *lock(&shared.idle_reports),
             1,
             "idle reported exactly once after full drain"
         );
         assert!(
-            shared.satb_buffer.lock().expect("model mutex").is_empty(),
+            lock(&shared.satb_buffer).is_empty(),
             "buffer fully drained"
         );
     });
-    Ok(())
 }
 
 /// Two mutators race the worker: no schedule loses, duplicates, or hangs.
 #[test]
-fn satb_protocol_two_mutators_scanned_exactly_once() -> TestResult {
-    run_model(&[&[11, 13], &[17]], 6, &[7])
+fn satb_protocol_two_mutators_scanned_exactly_once() {
+    run_model(&[&[11, 13], &[17]], 6, &[7]);
 }
 
 /// Buffer-only pressure with no initial roots: promotion path alone must
 /// still scan everything exactly once.
 #[test]
-fn satb_protocol_buffer_promotion_is_lossless() -> TestResult {
-    run_model(&[&[101, 103, 107]], 6, &[])
+fn satb_protocol_buffer_promotion_is_lossless() {
+    run_model(&[&[101, 103, 107]], 6, &[]);
 }

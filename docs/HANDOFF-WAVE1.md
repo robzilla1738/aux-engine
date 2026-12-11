@@ -491,3 +491,126 @@ Inspect commit 7722f0b2 and the compile failure first. Fix moved WeakRef test co
 - A checkpoint merge is not node completion.
 - Do not weaken lints, scanner semantics, CSP/cache/cookie/security behavior, or feature capability to make tests pass.
 - Do not delete/reset `7722f0b2` or any other local commit without user approval.
+
+## 15. N21 perfection swarm — handoff pause (2026-12-10)
+
+Swarm `aux-engine N21 perfection` is paused for host remediation. No merges.
+All dynamic gates (full `cargo xtask verify` reruns, Test262/WPT/perf
+reruns) are blocked on the macOS `syspolicyd` evaluation backlog wedging
+fresh build outputs host-wide (bt-7 inner xtask wedged 4.5 min in
+`_dyld_start`, SIGKILLed at 15 min; second stuck copy at
+`/tmp/tier2work/bins/xtask-verify`). Coordinator order #129: PAUSE all
+builds, code/docs only. Static reviews are the only unblocked lane.
+
+Base: `transfer-snapshot` `333a4f967`. `gc-tuner` `73e5a9392` is the
+rebase base for all lanes that touch the tree after the SATB fix.
+
+Verifier state at pause (board #50–#133):
+
+- `gc-tuner` `73e5a9392` — PASS #50. Full `cargo xtask verify` EXIT 0
+  (p50 ~12 us, p99 166 us, max 376 us vs 500 us budget). Diff is exactly
+  `aux-engine/crates/ae-gc/src/{heap,satb,trusted_space}.rs` (+246/−46).
+  Frozen, no further edits.
+- `tier0-closer` `e6af67e` — static PASS #77, full verify QUEUED. 6 files,
+  clean tree, no markers. Contents: in-eval minor-GC safepoint
+  (`heap.rs` +127 on gc-tuner opts, new `safepoint.rs` +527 + exec wiring),
+  `collator.rs` German-search→phonebk (CLDR-cited, narrowly scoped), and
+  `test262_vm.rs` fuel 100M→1B×3 (legitimate: A2.5_T1 needs ~100M+ insns;
+  exhaustion still counts as failure). A2.5_T1 5/5 + usage-de reruns are
+  the queued proof.
+- `decor-init` `374df4122` — UNPROVEN (bt-5/bt-6). Static (a)(b) PASS #73:
+  diff vs `73e5a93` is exactly the 4 claimed files (+1406/−112), no
+  test/budget/API/Cargo/ledger edits, zero added unsafe/todo/unwrap/expect/
+  ignore, no Tier2/3/JIT/WPT paths. Dynamic (c) UNPROVEN: bt-1 void
+  (tail-masked exit, inner never printed), bt-3 SIGKILLed, bt-5 Jetsam 137
+  (host 64 MB free, concurrent jobs), bt-6 alive past kill window then
+  blocked by syspolicyd. Staging 7/7 + decorator 20/20 + elements 1585/1585
+  reruns queued behind it.
+- `tier3-builder` `3c39fef14` — UNPROVEN. Worker corrected tail-pipe EXIT 0
+  to void; narrowed claim is fmt/clippy/affected-tests green + Tier3
+  Test262 cell 4337/52341 in committed evidence. Full verify + count rerun
+  queued after shell-linux.
+- `proof-secure` `57abbe29f` (on `e42081f22`) — static PASS #86, final
+  withheld. Scope exactly 31 claimed files (gc/url conformance, kani,
+  arm64 test-only, manifests/locks, proofs, tools/proofs, docs/security,
+  evidence). No added unsafe/todo/unwrap/expect; kani `#![cfg(kani)]`,
+  arm64 `#[cfg(test)]`; one ignored 32 GiB sweep documented. Final PASS
+  requires real verify EXIT 0 + re-exec of 2 rebuilt binaries
+  (`ae-codegen` imm, loom); equivalence notes are reasoning, not execution
+  evidence.
+- `shell-linux` `ff52a79cd` — published, queued after proof-secure.
+  Checks when reached: Linux/sandbox/embed/bindings/shell scope only, no
+  JS/WPT, ledger 0, smokes + full verify rerun.
+- `perf-lab` `3b6d1eefc` (rebased on `73e5a93`) — published, queued after
+  Tier3. `cargo xtask perf --enforce` EXIT 0 on rebased tree (evidence
+  refreshed in-commit). Spare gate measures pre-warmed acquire
+  (107.8 us vs 5 ms); spawn+verify 40.7 ms in same file, ungated
+  (pre-warm makes spawn off-critical-path). RSS/energy stay `pending_lab`.
+  Full verify + (a)–(e) rerun queued.
+- `css-render` `85d7ef790` (rebased on `73e5a93`, was `1294927fa`) —
+  static PASS #124/#127, dynamic QUEUED after perf-lab. 39 files,
+  render-pipeline only (css/style/layout/paint/raster/render-tree/
+  runtime-dom/shell-headless/codec + tests + 3 goldens + runner
+  resource-dir capability, no threshold/policy edits); ban scan PASS.
+  Evidence `evidence/render/reftest-css-color-a02d72f.json` committed
+  (255/267, 4 fail + 8 error = 12 documented out-of-scope: JS execution,
+  canvas-2D, filter effects, webfonts, XML parsing, 1 upstream WPT
+  inconsistency). Receipt is worker-generated; independent reproduction
+  queued.
+- `tier2-expand` `720d27c87` (was `333a4f967` at pause start; worker
+  landed mid-function value regions for inline-computed call arguments
+  during sync) — queued per serialize order, no verifier static yet.
+- `wpt-dom` `2133fb8ef`, `html5lib-final` `0bb3fdb52` — published heads,
+  queued (wpt-dom successor `f1b3577` line still expected per #113).
+
+Queue order for verifier reruns once host clears:
+`decor-init` → `tier0-closer` (#41) → `proof-secure` → `shell-linux` →
+`Tier3` → `perf-lab` → `css-render`.
+
+Host remediation (needs human): reboot or `syspolicyd` recycle to drain
+the policy-evaluation backlog. Every new binary deepens it. Workers hold
+zero builds until verifier confirms drain.
+
+GH sync (docs-sync 2026-12-10): all 11 `aux/*` branches pushed to
+`origin` (verified via `ls-remote`, local == remote). `worktrees/*.bundle`
+NOT committed: `perf-lab.bundle` (179 MB) and `tier3-builder.bundle`
+(179 MB) exceed GitHub's 100 MB hard file limit; `worktrees/*/` linked
+checkout dirs are verifier-published read paths, not committable content.
+Published verifier paths (transfer repo):
+`worktrees/{gc-tuner,decor-init,tier0-closer,tier3-builder,perf-lab,
+proof-secure,css-render}` + bundles `gc-tuner-p99.bundle` (8 KB),
+`decor-init.bundle` (16 KB), `proof-secure.bundle` (36 KB),
+`shell-linux-n21.bundle` (48 KB), `css-render.bundle` (120 KB);
+large bundles retained on disk + via pushed branches.
+
+No implementation changes in this commit. Docs + pushes only.
+
+## 16. Harness-switch pause (2026-12-10 night)
+
+Local trees for the work that was in flight are committed and clean.
+Nothing from this pause was pushed. `cargo xtask verify` was not run.
+
+- Decorator `addInitializer` is on aux-engine `main` at `d6b4b8fd9e`
+  (parent `859810d415`). `cargo fmt -p ae-js-bytecode -p ae-js-vm -- --check`
+  exit 0. `cargo clippy -p ae-js-bytecode -p ae-js-vm --all-targets -- -D warnings`
+  exit 0. `tests::decorator_add_initializer_timing` passed.
+  Test262 was not re-run.
+- Layout text children: `aux/flex-and-grid-text-children-PjUydN` at
+  `8d5fc1648`, worktree
+  `.git/aux-worktrees/PjUydNWDKfEbfk71`, clean. `cargo fmt`, clippy
+  `-D warnings`, and `cargo test` for `ae-layout` and `ae-text` passed
+  (ae-layout lib 71, geometry 390, identity 5, ae-text lib 114, shaping 7,
+  ae-text doctest 1). Not merged.
+- WebCrypto: `aux/webcrypto-primitive-algorithms-2Xv0sC` at `688eaf249`,
+  worktree `.git/aux-worktrees/2Xv0sCyjnQZV7SNZ`, clean. AES-CBC, AES-CTR,
+  AES-KW, ECDSA P-256, and RSA-OAEP are in `ae-storage`. Not merged.
+- Integration: `aux/integrate-frozen-n21-lanes-piO4kq` at `15e17d117`
+  (note on `b3ac25f23`), worktree
+  `.git/aux-worktrees/piO4kqxS81skMH5C`, clean. Eleven frozen lanes are
+  merged there. Focused tests stopped on three unfixed `ae-jit` failures:
+  `monomorphic_load_hits_after_the_first_access`,
+  `monomorphic_store_hits_and_commits_the_write`,
+  `refuses_a_harness_call_without_a_fake_pass`.
+
+`worktrees/` and the `*.bundle` files stay untracked. The campaign ledger
+for the transfer checkout is `baseline-data/continuation-state.md`.

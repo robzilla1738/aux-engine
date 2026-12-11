@@ -3,7 +3,9 @@
 //! `SubtleCrypto.digest` hashes a `BufferSource` with SHA-1, SHA-256, SHA-384,
 //! or SHA-512 via [`ae_storage::crypto::digest_bytes`]. HMAC `importKey`,
 //! `sign`, and `verify` call [`ae_storage::crypto::hmac_sign`] and
-//! [`ae_storage::crypto::hmac_verify`]. `getRandomValues` and `randomUUID`
+//! [`ae_storage::crypto::hmac_verify`]. AES-GCM `importKey`, `encrypt`, and
+//! `decrypt` call [`ae_storage::crypto::aes_gcm_encrypt`] and
+//! [`ae_storage::crypto::aes_gcm_decrypt`]. `getRandomValues` and `randomUUID`
 //! draw from the operating-system random source.
 //!
 //! `Crypto`, `SubtleCrypto`, and `CryptoKey` are ordinary objects branded
@@ -21,7 +23,8 @@ use std::io::Read;
 use ae_gc::external_table::ExternalTypeTag;
 use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_storage::crypto::{
-    DigestAlgorithm, SecureHashAlgorithm, digest_bytes, hmac_sign, hmac_verify,
+    AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm, SecureHashAlgorithm,
+    aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, hmac_sign, hmac_verify,
 };
 
 use super::exec_run::fail_gc;
@@ -45,6 +48,10 @@ pub(crate) const N_SUBTLE_IMPORT_KEY: u32 = 3183;
 pub(crate) const N_SUBTLE_SIGN: u32 = 3184;
 /// `SubtleCrypto.verify`.
 pub(crate) const N_SUBTLE_VERIFY: u32 = 3185;
+/// `SubtleCrypto.encrypt`.
+pub(crate) const N_SUBTLE_ENCRYPT: u32 = 3186;
+/// `SubtleCrypto.decrypt`.
+pub(crate) const N_SUBTLE_DECRYPT: u32 = 3187;
 
 /// `primitive_id` brand of the realm's `crypto` object.
 const CRYPTO_BRAND: u32 = 0x4352_5950;
@@ -58,6 +65,8 @@ const HASH_SHA_384: u32 = 2;
 const HASH_SHA_512: u32 = 3;
 const USE_SIGN: u32 = 1;
 const USE_VERIFY: u32 = 2;
+const USE_ENCRYPT: u32 = 4;
+const USE_DECRYPT: u32 = 8;
 
 /// `getRandomValues` refuses views larger than this many bytes.
 ///
@@ -66,7 +75,7 @@ const RANDOM_QUOTA: usize = 65_536;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
-    (N_SUBTLE_DIGEST..=N_SUBTLE_VERIFY).contains(&id)
+    (N_SUBTLE_DIGEST..=N_SUBTLE_DECRYPT).contains(&id)
 }
 
 /// Dispatches `Crypto` and `SubtleCrypto` natives.
@@ -87,6 +96,8 @@ pub(crate) fn call<'gc>(
         }
         N_SUBTLE_SIGN => sign(vm, this, arg(0), arg(1), arg(2), construct),
         N_SUBTLE_VERIFY => verify(vm, this, arg(0), arg(1), arg(2), arg(3), construct),
+        N_SUBTLE_ENCRYPT => encrypt(vm, this, arg(0), arg(1), arg(2), construct),
+        N_SUBTLE_DECRYPT => decrypt(vm, this, arg(0), arg(1), arg(2), construct),
         _ => Err(host("unknown subtle crypto native")),
     }
 }
@@ -121,6 +132,10 @@ pub(crate) fn install<'gc>(
     def_gc(scope, subtle, "sign", sign, true, true, true)?;
     let verify = make_fn(scope, "verify", 4, N_SUBTLE_VERIFY, function_proto, false)?;
     def_gc(scope, subtle, "verify", verify, true, true, true)?;
+    let encrypt = make_fn(scope, "encrypt", 3, N_SUBTLE_ENCRYPT, function_proto, false)?;
+    def_gc(scope, subtle, "encrypt", encrypt, true, true, true)?;
+    let decrypt = make_fn(scope, "decrypt", 3, N_SUBTLE_DECRYPT, function_proto, false)?;
+    def_gc(scope, subtle, "decrypt", decrypt, true, true, true)?;
 
     let random_values = make_fn(
         scope,
@@ -263,6 +278,9 @@ fn import_key<'gc>(
     }
     promise_of(vm, |vm| {
         let name = algorithm_name(vm, algorithm)?;
+        if name.eq_ignore_ascii_case("AES-GCM") {
+            return import_aes_gcm(vm, format, key_data, algorithm, extractable, usages);
+        }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
         }
@@ -723,6 +741,384 @@ fn load_hmac_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedHmac,
     })
 }
 
+/// `SubtleCrypto.encrypt` for AES-GCM.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.2 and §29.4.1. The brand check
+/// throws. Parameter and cryptographic failures reject the returned promise.
+fn encrypt<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.encrypt is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| aes_gcm_operation(vm, algorithm, key, data, true))
+}
+
+/// `SubtleCrypto.decrypt` for AES-GCM.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.3 and §29.4.2. Authentication
+/// failure rejects with `OperationError` and returns no plaintext.
+fn decrypt<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.decrypt is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| aes_gcm_operation(vm, algorithm, key, data, false))
+}
+
+fn aes_gcm_operation<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    encrypting: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let name = algorithm_name(vm, algorithm)?;
+    if !name.eq_ignore_ascii_case("AES-GCM") {
+        return reject_named(vm, "NotSupportedError", "Unrecognized cipher algorithm");
+    }
+    let loaded = load_aes_key(vm, key)?;
+    if encrypting && !loaded.encrypt {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include encrypt",
+        );
+    }
+    if !encrypting && !loaded.decrypt {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include decrypt",
+        );
+    }
+    let params = aes_gcm_parameters(vm, algorithm)?;
+    let verb = if encrypting { "encrypt" } else { "decrypt" };
+    let Some(bytes) = buffer_source(vm, data, verb)? else {
+        return Err(vm.type_error("SubtleCrypto cipher data must be a BufferSource"));
+    };
+    let parameters = AesGcmParameters::new(&params.iv, &params.additional_data, params.tag_length);
+    let output = if encrypting {
+        aes_gcm_encrypt(&loaded.bytes, parameters, &bytes)
+    } else {
+        aes_gcm_decrypt(&loaded.bytes, parameters, &bytes)
+    };
+    let output = output.map_err(|error| aes_failure(vm, error))?;
+    let buffer = new_array_buffer(vm, output)?;
+    Ok(Val::from_cell(buffer))
+}
+
+struct AesGcmCall {
+    iv: Vec<u8>,
+    additional_data: Vec<u8>,
+    tag_length: AesGcmTagLength,
+}
+
+fn aes_gcm_parameters<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<AesGcmCall, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error("AES-GCM parameters require an iv"));
+    }
+    let iv_value = vm.get_str(algorithm, "iv")?;
+    if vm.is_undefined(iv_value) {
+        return Err(vm.type_error("AES-GCM parameters require an iv"));
+    }
+    let Some(iv) = buffer_source(vm, iv_value, "AES-GCM")? else {
+        return Err(vm.type_error("AES-GCM iv must be a BufferSource"));
+    };
+    let additional_data = optional_buffer(vm, algorithm, "additionalData")?;
+    let tag_bits = optional_tag_length(vm, algorithm)?;
+    let tag_length = AesGcmTagLength::try_from(tag_bits).map_err(|error| aes_failure(vm, error))?;
+    Ok(AesGcmCall {
+        iv,
+        additional_data,
+        tag_length,
+    })
+}
+
+fn optional_buffer<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    name: &str,
+) -> Result<Vec<u8>, Fail<'gc>> {
+    let value = vm.get_str(algorithm, name)?;
+    if vm.is_undefined(value) {
+        return Ok(Vec::new());
+    }
+    buffer_source(vm, value, "AES-GCM")?
+        .ok_or_else(|| vm.type_error(&format!("AES-GCM {name} must be a BufferSource")))
+}
+
+fn optional_tag_length<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<u32, Fail<'gc>> {
+    let value = vm.get_str(algorithm, "tagLength")?;
+    if vm.is_undefined(value) {
+        return Ok(AesGcmTagLength::Bits128.bits());
+    }
+    let number = vm.to_number(value)?;
+    if !number.is_finite() || number.fract() != 0.0 || !(0.0..=255.0).contains(&number) {
+        return Err(vm.type_error("AES-GCM tagLength is out of range"));
+    }
+    Ok(number as u32)
+}
+
+fn aes_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
+    let name = match error {
+        CryptoError::InvalidAesKeyLength { .. } => "DataError",
+        _ => "OperationError",
+    };
+    match vm.dom_exception_value(name, &error.to_string()) {
+        Ok(value) => Fail::Throw(value),
+        Err(fail) => fail,
+    }
+}
+
+/// Raw AES-GCM `importKey`.
+///
+/// Spec: Web Cryptography API Level 2 §29.4.4. The key is 128, 192, or 256
+/// bits. A dictionary `length` must match those bits. Usages are `encrypt`
+/// and `decrypt`.
+fn import_aes_gcm<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+    key_data: Val<'gc>,
+    algorithm: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let format = key_format(vm, format)?;
+    if format != KeyFormat::Raw {
+        return reject_named(
+            vm,
+            "NotSupportedError",
+            "AES-GCM import only supports raw keys",
+        );
+    }
+    let Some(data) = buffer_source(vm, key_data, "import")? else {
+        return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
+    };
+    let (bytes, bits) = aes_key_material(vm, &data)?;
+    if vm.is_object(algorithm)? {
+        let length_value = vm.get_str(algorithm, "length")?;
+        if !vm.is_undefined(length_value) {
+            let number = vm.to_number(length_value)?;
+            if number != f64::from(bits) {
+                return reject_named(vm, "DataError", "AES-GCM length does not match the key");
+            }
+        }
+    }
+    let uses = aes_usages(vm, usages)?;
+    let extractable = vm.to_boolean(extractable)?;
+    new_aes_key(vm, &bytes, bits, extractable, &uses)
+}
+
+fn aes_key_material<'gc>(vm: &mut Interp<'gc>, data: &[u8]) -> Result<(Vec<u8>, u32), Fail<'gc>> {
+    let bits = match data.len() {
+        16 => 128,
+        24 => 192,
+        32 => 256,
+        _ => {
+            return reject_named(
+                vm,
+                "DataError",
+                "AES-GCM key length is not 128, 192, or 256 bits",
+            );
+        }
+    };
+    Ok((data.to_vec(), bits))
+}
+
+struct AesUsages {
+    encrypt: bool,
+    decrypt: bool,
+    names: Vec<&'static str>,
+}
+
+struct LoadedAes {
+    bytes: Vec<u8>,
+    encrypt: bool,
+    decrypt: bool,
+}
+
+fn aes_usages<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<AesUsages, Fail<'gc>> {
+    if !vm.is_object(usages)? {
+        return Err(vm.type_error("keyUsages must be a sequence"));
+    }
+    let length_value = vm.get_str(usages, "length")?;
+    let length = vm.to_number(length_value)?;
+    let count = crate::value::to_uint32(length);
+    let mut parsed = AesUsages {
+        encrypt: false,
+        decrypt: false,
+        names: Vec::new(),
+    };
+    for index in 0..count {
+        let item = vm.get_index(usages, index)?;
+        let usage = vm.to_string(item)?;
+        match usage.as_str() {
+            "encrypt" if parsed.encrypt => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "encrypt" => {
+                parsed.encrypt = true;
+                parsed.names.push("encrypt");
+            }
+            "decrypt" if parsed.decrypt => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "decrypt" => {
+                parsed.decrypt = true;
+                parsed.names.push("decrypt");
+            }
+            "wrapKey" | "unwrapKey" => {
+                return reject_named(
+                    vm,
+                    "NotSupportedError",
+                    "AES-GCM wrapKey is not implemented",
+                );
+            }
+            "sign" | "verify" | "deriveKey" | "deriveBits" => {
+                return reject_named(
+                    vm,
+                    "SyntaxError",
+                    "AES-GCM key usage must be encrypt or decrypt",
+                );
+            }
+            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
+        }
+    }
+    if !parsed.encrypt && !parsed.decrypt {
+        return reject_named(vm, "SyntaxError", "AES-GCM key usages must not be empty");
+    }
+    Ok(parsed)
+}
+
+fn new_aes_key<'gc>(
+    vm: &mut Interp<'gc>,
+    bytes: &[u8],
+    bits: u32,
+    extractable: bool,
+    usages: &AesUsages,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let object = vm.new_object()?;
+    let Some(cell) = object.cell() else {
+        return Err(host("CryptoKey allocation returned no cell"));
+    };
+    let encoded = encode_hex(bytes);
+    let mut usage_bits = 0_u32;
+    if usages.encrypt {
+        usage_bits |= USE_ENCRYPT;
+    }
+    if usages.decrypt {
+        usage_bits |= USE_DECRYPT;
+    }
+    vm.scope
+        .mutate_cell(cell, |object, _| {
+            object.primitive_id = KEY_BRAND;
+            object.iter_index = usage_bits;
+            "AES-GCM".clone_into(&mut object.name);
+            object.text = encoded;
+        })
+        .map_err(fail_gc)?;
+    let type_name = vm.new_string("secret")?;
+    vm.def_val(
+        cell,
+        &PKey::Str("type".to_owned()),
+        type_name,
+        false,
+        true,
+        true,
+    )?;
+    vm.def_val(
+        cell,
+        &PKey::Str("extractable".to_owned()),
+        Val::bool(extractable),
+        false,
+        true,
+        true,
+    )?;
+    let algorithm = vm.new_object()?;
+    let aes_name = vm.new_string("AES-GCM")?;
+    vm.create_data_str(algorithm, "name", aes_name)?;
+    vm.create_data_str(algorithm, "length", Val::number(f64::from(bits)))?;
+    vm.def_val(
+        cell,
+        &PKey::Str("algorithm".to_owned()),
+        algorithm,
+        false,
+        true,
+        true,
+    )?;
+    let list = vm.new_array()?;
+    for (index, name) in usages.names.iter().enumerate() {
+        let index = u32::try_from(index).map_err(|_| host("too many key usages"))?;
+        let usage_name = vm.new_string(name)?;
+        vm.create_data_index(list, index, usage_name)?;
+    }
+    vm.def_val(
+        cell,
+        &PKey::Str("usages".to_owned()),
+        list,
+        false,
+        true,
+        true,
+    )?;
+    let tag = vm.new_string("CryptoKey")?;
+    vm.def_val(cell, &PKey::Sym(SYM_TO_STRING_TAG), tag, false, false, true)?;
+    Ok(object)
+}
+
+fn load_aes_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedAes, Fail<'gc>> {
+    let Some(cell) = key.cell() else {
+        return Err(vm.type_error("CryptoKey is required"));
+    };
+    if vm.kind(cell)? != KIND_ORDINARY {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    let (brand, name, usages, text) = {
+        let object = vm.scope.get(cell).map_err(fail_gc)?;
+        (
+            object.primitive_id,
+            object.name.clone(),
+            object.iter_index,
+            object.text.clone(),
+        )
+    };
+    if brand != KEY_BRAND {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    if name != "AES-GCM" {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey algorithm is not AES-GCM",
+        );
+    }
+    Ok(LoadedAes {
+        bytes: decode_hex(&text).map_err(host)?,
+        encrypt: usages & USE_ENCRYPT != 0,
+        decrypt: usages & USE_DECRYPT != 0,
+    })
+}
+
 fn reject_named<'gc, T>(vm: &mut Interp<'gc>, name: &str, message: &str) -> Result<T, Fail<'gc>> {
     Err(Fail::Throw(vm.dom_exception_value(name, message)?))
 }
@@ -1058,7 +1454,9 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use ae_storage::crypto::{SecureHashAlgorithm, hmac_sign};
+    use ae_storage::crypto::{
+        AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_gcm_encrypt, hmac_sign,
+    };
 
     use crate::{Realm, VmError};
 
@@ -1327,5 +1725,132 @@ mod tests {
             "5,3,4"
         );
         Ok(())
+    }
+
+    #[test]
+    fn aes_gcm_round_trip_matches_storage_nist_vector() -> Result<(), VmError> {
+        let key = hex_bytes("10171e252c333a41484f565d646b7279")?;
+        let iv = hex_bytes("0c17222d38434e59646f7a85")?;
+        let aad = hex_bytes("03101d2a3744515e6b7885929facb9c6d3e0ed")?;
+        let plaintext =
+            hex_bytes("05162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f20314253647")?;
+        let sealed = aes_gcm_encrypt(
+            &key,
+            AesGcmParameters::new(&iv, &aad, AesGcmTagLength::Bits128),
+            &plaintext,
+        )
+        .map_err(|error| VmError::Host(error.to_string()))?;
+        let sealed_hex = super::encode_hex(&sealed);
+        assert_eq!(
+            sealed_hex,
+            concat!(
+                "3c77cd92140440359e5cf3c870ffc363a8bf36265e89dccdc0e16d43eece86ad36dcaf",
+                "d309df5e95c8f1e5a199b0994b09ce40"
+            )
+        );
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var shape = 'pending';
+            var sealed = 'pending';
+            var opened = 'pending';
+            var tampered = 'pending';
+            var shortKey = 'pending';
+            var badTag = 'pending';
+            var noEncrypt = 'pending';
+            var key = {key};
+            var iv = {iv};
+            var aad = {aad};
+            var plaintext = {plaintext};
+            crypto.subtle.importKey('raw', key, {{ name: 'AES-GCM', length: 128 }}, false, ['encrypt', 'decrypt']).then(
+              function (cryptoKey) {{
+                shape = String(cryptoKey.type === 'secret' && cryptoKey.algorithm.name === 'AES-GCM' && cryptoKey.algorithm.length === 128 && cryptoKey.usages[0] === 'encrypt' && cryptoKey.usages[1] === 'decrypt');
+                return crypto.subtle.encrypt({{ name: 'AES-GCM', iv: iv, additionalData: aad, tagLength: 128 }}, cryptoKey, plaintext).then(
+                  function (buffer) {{
+                    sealed = hex(buffer);
+                    return crypto.subtle.decrypt({{ name: 'AES-GCM', iv: iv, additionalData: aad }}, cryptoKey, buffer).then(
+                      function (plain) {{
+                        opened = hex(plain);
+                        var copy = new Uint8Array(buffer.byteLength);
+                        copy.set(new Uint8Array(buffer));
+                        copy[copy.length - 1] ^= 1;
+                        return crypto.subtle.decrypt({{ name: 'AES-GCM', iv: iv, additionalData: aad }}, cryptoKey, copy).then(
+                          function () {{ tampered = 'ok'; }},
+                          function (error) {{ tampered = error.name; }}
+                        );
+                      }}
+                    );
+                  }}
+                );
+              }},
+              function (error) {{ shape = 'err:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', new Uint8Array(15), 'AES-GCM', false, ['encrypt']).then(
+              function () {{ shortKey = 'ok'; }},
+              function (error) {{ shortKey = error.name; }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt({{ name: 'AES-GCM', iv: iv, tagLength: 24 }}, cryptoKey, plaintext).then(
+                  function () {{ badTag = 'ok'; }},
+                  function (error) {{ badTag = error.name; }}
+                );
+              }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['decrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt({{ name: 'AES-GCM', iv: iv }}, cryptoKey, plaintext).then(
+                  function () {{ noEncrypt = 'ok'; }},
+                  function (error) {{ noEncrypt = error.name; }}
+                );
+              }}
+            );
+            ",
+            key = js_bytes(&key),
+            iv = js_bytes(&iv),
+            aad = js_bytes(&aad),
+            plaintext = js_bytes(&plaintext),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "shape")?, "true");
+        assert_eq!(eval(&mut realm, "sealed")?, sealed_hex);
+        assert_eq!(eval(&mut realm, "opened")?, super::encode_hex(&plaintext));
+        assert_eq!(eval(&mut realm, "tampered")?, "OperationError");
+        assert_eq!(eval(&mut realm, "shortKey")?, "DataError");
+        assert_eq!(eval(&mut realm, "badTag")?, "OperationError");
+        assert_eq!(eval(&mut realm, "noEncrypt")?, "InvalidAccessError");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.subtle.encrypt.call({}, { name: 'AES-GCM', iv: new Uint8Array(12) }, {}, new Uint8Array(0)); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "[crypto.subtle.encrypt.length, crypto.subtle.decrypt.length].join(',')"
+            )?,
+            "3,3"
+        );
+        Ok(())
+    }
+
+    fn js_bytes(bytes: &[u8]) -> String {
+        let parts: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        format!("new Uint8Array([{}])", parts.join(","))
+    }
+
+    fn hex_bytes(text: &str) -> Result<Vec<u8>, VmError> {
+        super::decode_hex(text).map_err(|error| VmError::Host(error.to_owned()))
     }
 }

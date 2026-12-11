@@ -4,8 +4,9 @@
 //! or SHA-512 via [`ae_storage::crypto::digest_bytes`]. HMAC `importKey`,
 //! `sign`, and `verify` call [`ae_storage::crypto::hmac_sign`] and
 //! [`ae_storage::crypto::hmac_verify`]. AES-GCM, AES-CBC, and AES-CTR
-//! `importKey`, `generateKey`, `encrypt`, and `decrypt` call the matching
-//! `ae_storage::crypto` primitives.
+//! `importKey`, `generateKey`, `exportKey`, `encrypt`, and `decrypt` call the
+//! matching `ae_storage::crypto` primitives. `exportKey` returns raw bytes
+//! only, and only when the key is extractable.
 //! `getRandomValues` and `randomUUID`
 //! draw from the operating-system random source.
 //!
@@ -56,6 +57,8 @@ pub(crate) const N_SUBTLE_ENCRYPT: u32 = 3186;
 pub(crate) const N_SUBTLE_DECRYPT: u32 = 3187;
 /// `SubtleCrypto.generateKey`.
 pub(crate) const N_SUBTLE_GENERATE_KEY: u32 = 3188;
+/// `SubtleCrypto.exportKey`.
+pub(crate) const N_SUBTLE_EXPORT_KEY: u32 = 3189;
 
 /// `primitive_id` brand of the realm's `crypto` object.
 const CRYPTO_BRAND: u32 = 0x4352_5950;
@@ -79,7 +82,7 @@ const RANDOM_QUOTA: usize = 65_536;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
-    (N_SUBTLE_DIGEST..=N_SUBTLE_GENERATE_KEY).contains(&id)
+    (N_SUBTLE_DIGEST..=N_SUBTLE_EXPORT_KEY).contains(&id)
 }
 
 /// Dispatches `Crypto` and `SubtleCrypto` natives.
@@ -103,6 +106,7 @@ pub(crate) fn call<'gc>(
         N_SUBTLE_ENCRYPT => encrypt(vm, this, arg(0), arg(1), arg(2), construct),
         N_SUBTLE_DECRYPT => decrypt(vm, this, arg(0), arg(1), arg(2), construct),
         N_SUBTLE_GENERATE_KEY => generate_key(vm, this, arg(0), arg(1), arg(2), construct),
+        N_SUBTLE_EXPORT_KEY => export_key(vm, this, arg(0), arg(1), construct),
         _ => Err(host("unknown subtle crypto native")),
     }
 }
@@ -150,6 +154,15 @@ pub(crate) fn install<'gc>(
         false,
     )?;
     def_gc(scope, subtle, "generateKey", generate_key, true, true, true)?;
+    let export_key = make_fn(
+        scope,
+        "exportKey",
+        2,
+        N_SUBTLE_EXPORT_KEY,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, subtle, "exportKey", export_key, true, true, true)?;
 
     let random_values = make_fn(
         scope,
@@ -837,6 +850,89 @@ fn aes_algorithm(name: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// `SubtleCrypto.exportKey(format, key)`.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.9. HMAC and AES secret keys export
+/// their raw bytes when `extractable` is true. `pkcs8`, `spki`, and `jwk` are
+/// recognized and rejected. Any other format is a `TypeError`.
+fn export_key<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    format: Val<'gc>,
+    key: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.exportKey is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| export_key_bytes(vm, format, key))
+}
+
+fn export_key_bytes<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let format = key_format(vm, format)?;
+    let loaded = load_secret_key(vm, key)?;
+    if !loaded.extractable {
+        return reject_named(vm, "InvalidAccessError", "CryptoKey is not extractable");
+    }
+    match format {
+        KeyFormat::Raw => {
+            let buffer = new_array_buffer(vm, loaded.bytes)?;
+            Ok(Val::from_cell(buffer))
+        }
+        KeyFormat::Other => reject_named(
+            vm,
+            "NotSupportedError",
+            "Key export format is not supported",
+        ),
+    }
+}
+
+struct SecretKeyBytes {
+    bytes: Vec<u8>,
+    extractable: bool,
+}
+
+/// Raw bytes of an HMAC or AES `CryptoKey`, plus its `extractable` flag.
+fn load_secret_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<SecretKeyBytes, Fail<'gc>> {
+    let Some(cell) = key.cell() else {
+        return Err(vm.type_error("CryptoKey is required"));
+    };
+    if vm.kind(cell)? != KIND_ORDINARY {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    let (brand, name, text) = {
+        let object = vm.scope.get(cell).map_err(fail_gc)?;
+        (
+            object.primitive_id,
+            object.name.clone(),
+            object.text.clone(),
+        )
+    };
+    if brand != KEY_BRAND {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    if name != "HMAC" && aes_algorithm(&name).is_none() {
+        return reject_named(
+            vm,
+            "NotSupportedError",
+            "CryptoKey algorithm cannot be exported",
+        );
+    }
+    let extractable_value = vm.get_str(key, "extractable")?;
+    let extractable = vm.to_boolean(extractable_value)?;
+    Ok(SecretKeyBytes {
+        bytes: decode_hex(&text).map_err(host)?,
+        extractable,
+    })
 }
 
 /// `SubtleCrypto.generateKey(algorithm, extractable, keyUsages)`.
@@ -2346,6 +2442,90 @@ mod tests {
             "TypeError"
         );
         assert_eq!(eval(&mut realm, "crypto.subtle.generateKey.length")?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn export_key_returns_raw_bytes_only_when_extractable() -> Result<(), VmError> {
+        let mut realm = Realm::new()?;
+        eval(
+            &mut realm,
+            r"
+            function hex(buffer) {
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }
+              return parts.join('');
+            }
+            var aes = 'pending';
+            var hmac = 'pending';
+            var locked = 'pending';
+            var jwk = 'pending';
+            var badFormat = 'pending';
+            var key = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+            crypto.subtle.importKey('raw', key, 'AES-GCM', true, ['encrypt']).then(
+              function (cryptoKey) {
+                return crypto.subtle.exportKey('raw', cryptoKey).then(
+                  function (buffer) { aes = hex(buffer); },
+                  function (error) { aes = error.name; }
+                );
+              },
+              function (error) { aes = 'import:' + error.name; }
+            );
+            crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign']).then(
+              function (cryptoKey) {
+                return crypto.subtle.exportKey('raw', cryptoKey).then(
+                  function (buffer) { hmac = hex(buffer); },
+                  function (error) { hmac = error.name; }
+                );
+              },
+              function (error) { hmac = 'import:' + error.name; }
+            );
+            crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['encrypt']).then(
+              function (cryptoKey) {
+                return crypto.subtle.exportKey('raw', cryptoKey).then(
+                  function () { locked = 'ok'; },
+                  function (error) { locked = error.name; }
+                );
+              }
+            );
+            crypto.subtle.importKey('raw', key, 'AES-CTR', true, ['encrypt']).then(
+              function (cryptoKey) {
+                return crypto.subtle.exportKey('jwk', cryptoKey).then(
+                  function () { jwk = 'ok'; },
+                  function (error) { jwk = error.name; }
+                );
+              }
+            );
+            crypto.subtle.importKey('raw', key, 'AES-GCM', true, ['decrypt']).then(
+              function (cryptoKey) {
+                return crypto.subtle.exportKey('pem', cryptoKey).then(
+                  function () { badFormat = 'ok'; },
+                  function (error) { badFormat = error.name; }
+                );
+              }
+            );
+            ",
+        )?;
+        assert_eq!(eval(&mut realm, "aes")?, "0102030405060708090a0b0c0d0e0f10");
+        assert_eq!(
+            eval(&mut realm, "hmac")?,
+            "0102030405060708090a0b0c0d0e0f10"
+        );
+        assert_eq!(eval(&mut realm, "locked")?, "InvalidAccessError");
+        assert_eq!(eval(&mut realm, "jwk")?, "NotSupportedError");
+        assert_eq!(eval(&mut realm, "badFormat")?, "TypeError");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.subtle.exportKey.call({}, 'raw', {}); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(eval(&mut realm, "crypto.subtle.exportKey.length")?, "2");
         Ok(())
     }
 

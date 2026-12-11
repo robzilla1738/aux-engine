@@ -60,8 +60,11 @@ Landed and covered by `ae-js-vm` tests that call `ae-storage`:
 - AES-CTR `importKey`, `encrypt`, and `decrypt` (16-byte counter, `length`
   1 through 128, NIST SP 800-38A F.5.1 partial-width vector)
 - `generateKey` for AES-GCM, AES-CBC, and AES-CTR (128, 192, or 256 bits)
+- `exportKey('raw')` for extractable HMAC and AES secret keys. A
+  non-extractable key rejects with `InvalidAccessError`. `pkcs8`, `spki`,
+  and `jwk` reject with `NotSupportedError`.
 
-Not on the JS surface: AES-KW, `exportKey`, `wrapKey`, `unwrapKey`, HKDF,
+Not on the JS surface: AES-KW, `wrapKey`, `unwrapKey`, HKDF,
 PBKDF2, Ed25519, X25519, RSA, and ECDSA. The matching primitives for several
 of those already exist in `ae-storage`.
 

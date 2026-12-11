@@ -996,6 +996,10 @@ pub(crate) const N_FORM_DATA_VALUES: u32 = 2441;
 pub(crate) const N_FORM_DATA_ENTRIES: u32 = 2442;
 /// `Document.getSelection` / `Window.getSelection`.
 pub(crate) const N_DOM_GET_SELECTION: u32 = 2500;
+/// `Document.elementFromPoint(x, y)`, CSSOM View §5.
+pub(crate) const N_DOM_ELEMENT_FROM_POINT: u32 = 3020;
+/// `Element.getBoundingClientRect()`, CSSOM View §6.
+pub(crate) const N_DOM_GET_BOUNDING_CLIENT_RECT: u32 = 3021;
 /// `Selection.anchorNode`.
 pub(crate) const N_DOM_SELECTION_ANCHOR_NODE: u32 = 2501;
 /// `Selection.anchorOffset`.
@@ -4936,6 +4940,7 @@ pub(crate) fn call<'gc>(
             crate::exec::web_animation::call(vm, id, this, args)
         }
         id if crate::exec::canvas2d::owns(id) => crate::exec::canvas2d::call(vm, id, this, args),
+        id if crate::exec::hit_test::owns(id) => crate::exec::hit_test::call(vm, id, this, args),
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
             id,
@@ -14480,6 +14485,12 @@ pub(crate) fn install_dom(
                 id: N_WAAPI_ANIMATE,
                 length: 2,
             },
+            // CSSOM View §6. The rect is the border box from layout, or empty.
+            Method {
+                name: "getBoundingClientRect",
+                id: N_DOM_GET_BOUNDING_CLIENT_RECT,
+                length: 0,
+            },
         ],
     )?;
     let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
@@ -14798,6 +14809,12 @@ pub(crate) fn install_dom(
                 name: "getSelection",
                 id: N_DOM_GET_SELECTION,
                 length: 0,
+            },
+            // CSSOM View §5. Viewport CSS pixels; null when nothing is hit.
+            Method {
+                name: "elementFromPoint",
+                id: N_DOM_ELEMENT_FROM_POINT,
+                length: 2,
             },
         ],
     )?;

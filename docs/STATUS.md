@@ -57,10 +57,18 @@ Landed and covered by `ae-js-vm` tests that call `ae-storage`:
 - AES-GCM `importKey`, `encrypt`, and `decrypt` (raw 128/192/256, NIST vector)
 - AES-CBC `importKey`, `encrypt`, and `decrypt` (raw 128/192/256, NIST SP
   800-38A F.2.1)
+- AES-CTR `importKey`, `encrypt`, and `decrypt` (16-byte counter, `length`
+  1 through 128, NIST SP 800-38A F.5.1 partial-width vector)
+- `generateKey` for AES-GCM, AES-CBC, and AES-CTR (128, 192, or 256 bits)
 
-Not on the JS surface: AES-CTR, AES-KW, `generateKey`, `exportKey`,
-`wrapKey`, `unwrapKey`, HKDF, PBKDF2, Ed25519, X25519, RSA, and ECDSA. The
-matching primitives for several of those already exist in `ae-storage`.
+Not on the JS surface: AES-KW, `exportKey`, `wrapKey`, `unwrapKey`, HKDF,
+PBKDF2, Ed25519, X25519, RSA, and ECDSA. The matching primitives for several
+of those already exist in `ae-storage`.
+
+`Document.elementFromPoint` and `Element.getBoundingClientRect` use the
+laid-out border box. The topmost box wins. A point outside the 1024×768
+viewport is `null`. `pointer-events: none` is not a hit. There is no scroll
+offset in this tier.
 
 ## Other landed slices
 

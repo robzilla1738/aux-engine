@@ -57,11 +57,12 @@ use ae_dom::{
     ShadowOptions, ShadowRootMode, SlotAssignmentMode,
 };
 use ae_js_vm::{
-    AttributeName, AttributeValue, DomHost, DomHostError, MutationObserverInit, MutationRecord,
-    MutationRecordKind, SelectionPoint, ShadowRootInfo,
+    AttributeName, AttributeValue, ClientRect, DomHost, DomHostError, MutationObserverInit,
+    MutationRecord, MutationRecordKind, SelectionPoint, ShadowRootInfo,
 };
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
+mod hit_test;
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;
@@ -1967,6 +1968,33 @@ impl DomHost for RuntimeDomHost {
     fn disconnect_observer(&mut self, observer: u64) -> Result<(), DomHostError> {
         let observer = self.observer(observer)?;
         self.with(|document| document.disconnect(observer))
+    }
+
+    fn element_from_point(
+        &mut self,
+        document: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<u64>, DomHostError> {
+        let (index, _) = unpack(document);
+        // Only the window document has a viewport. A parsed document does not.
+        if index != 0 {
+            return Ok(None);
+        }
+        self.read_host_at(index, |document| {
+            let slot = hit_test::element_from_point(document, x, y)?;
+            Ok(slot.map(|slot| pack_in(index, slot)))
+        })
+    }
+
+    fn bounding_client_rect(&mut self, element: u64) -> Result<ClientRect, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(ClientRect::EMPTY);
+        }
+        self.read_host_at(index, |document| {
+            hit_test::bounding_client_rect(document, slot)
+        })
     }
 }
 

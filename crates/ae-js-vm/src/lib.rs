@@ -237,6 +237,33 @@ impl std::fmt::Display for DomHostError {
 
 impl std::error::Error for DomHostError {}
 
+/// Border box of one element, in CSS pixels, origin at the viewport top-left.
+///
+/// Spec: CSSOM View §6 (`getBoundingClientRect`) and Geometry Interfaces
+/// (`DOMRect`: `x`, `y`, `width`, `height`, with `top`/`left`/`right`/`bottom`
+/// derived from those). An element with no box is the zero rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClientRect {
+    /// Left edge, CSS pixels from the viewport origin.
+    pub x: f64,
+    /// Top edge, CSS pixels from the viewport origin.
+    pub y: f64,
+    /// Border-box width. Zero when the element has no box.
+    pub width: f64,
+    /// Border-box height. Zero when the element has no box.
+    pub height: f64,
+}
+
+impl ClientRect {
+    /// The rect CSSOM View returns when the element generates no box.
+    pub const EMPTY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+}
+
 /// One attribute's namespace-qualified identity.
 ///
 /// Spec: WHATWG DOM §4.9 (`Attr.name`, `Attr.localName`, `Attr.prefix`,
@@ -1497,6 +1524,36 @@ pub trait DomHost {
         Err(DomHostError::NotSupported(
             "this host has no canvas bitmap".to_owned(),
         ))
+    }
+
+    /// `Document.elementFromPoint(x, y)`.
+    ///
+    /// Spec: CSSOM View §5. Coordinates are CSS pixels from the viewport
+    /// origin. The default host has no layout, so it reports no hit rather
+    /// than inventing a box.
+    ///
+    /// # Errors
+    /// A host that lays out reports a host failure when the fragment tree
+    /// cannot be built. The default implementation does not fail.
+    fn element_from_point(
+        &mut self,
+        _document: u64,
+        _x: f64,
+        _y: f64,
+    ) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
+    /// `Element.getBoundingClientRect()`.
+    ///
+    /// Spec: CSSOM View §6. The default is the empty rect. A zero-area border
+    /// box keeps its origin. `display: none` stays [`ClientRect::EMPTY`].
+    ///
+    /// # Errors
+    /// A host that lays out reports a host failure when the fragment tree
+    /// cannot be built. The default implementation does not fail.
+    fn bounding_client_rect(&mut self, _element: u64) -> Result<ClientRect, DomHostError> {
+        Ok(ClientRect::EMPTY)
     }
 }
 

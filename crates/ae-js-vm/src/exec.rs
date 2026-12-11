@@ -2026,6 +2026,7 @@ mod dom_traversal_tree_walker;
 mod exec_eval;
 mod exec_run;
 mod forms_api;
+pub(crate) mod hit_test;
 mod mutation_observer;
 pub(crate) mod perf_api;
 mod promise;

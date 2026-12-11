@@ -3,7 +3,8 @@
 //! Spec: WHATWG HTML §4.12.1 (prepare a script) and the JavaScript MIME type
 //! list. The walk runs after the parse, which is when a parser-inserted
 //! classic script without `async` or `defer`, and every `defer` script, would
-//! execute. External scripts are not fetched. Module scripts and non-JavaScript
+//! execute. A classic `src` loads only when the caller supplies a fetch.
+//! Module scripts and non-JavaScript
 //! types are skipped. A script inside an HTML `<template>` does not run.
 //! `document.write` from these scripts is not implemented, and a script
 //! inserted by an earlier script is not picked up by this single walk.
@@ -52,6 +53,22 @@ pub struct ClassicScriptReport {
     pub errors: Vec<String>,
 }
 
+/// What a caller did with one classic `src`.
+#[derive(Debug)]
+pub enum ClassicScriptLoad {
+    /// No fetch was attempted. The script stays inert.
+    Inert,
+    /// The fetch was attempted and the file was not readable.
+    Missing,
+    /// The fetched source.
+    Source(String),
+}
+
+enum ClassicItem {
+    Inline(String),
+    External(String),
+}
+
 impl WindowProxy {
     /// Evaluates the document's classic inline scripts in tree order.
     ///
@@ -64,27 +81,49 @@ impl WindowProxy {
     /// Returns [`RuntimeError::Dom`] when no document is installed or a node
     /// cannot be read. Evaluation failures are not errors of this function.
     pub fn run_classic_scripts(&mut self) -> Result<ClassicScriptReport, RuntimeError> {
-        let sources = {
+        self.run_classic_scripts_with(|_| ClassicScriptLoad::Inert)
+    }
+
+    /// Like [`Self::run_classic_scripts`], but `load` may supply a classic `src`.
+    ///
+    /// [`ClassicScriptLoad::Inert`] leaves that script unexecuted and uncounted.
+    /// [`ClassicScriptLoad::Missing`] records an error and does not run the
+    /// element's inline text. A fetched source is evaluated like an inline script.
+    pub fn run_classic_scripts_with(
+        &mut self,
+        mut load: impl FnMut(&str) -> ClassicScriptLoad,
+    ) -> Result<ClassicScriptReport, RuntimeError> {
+        let items = {
             let document = self
                 .document()
                 .ok_or(RuntimeError::Dom(DomError::InvalidState))?;
             collect_classic_scripts(&document)?
         };
         self.set_instruction_fuel(CLASSIC_SCRIPT_INSTRUCTION_FUEL);
+        let mut executed = 0;
         let mut errors = Vec::new();
-        for source in &sources {
-            if let Err(error) = self.eval(source) {
+        for item in items {
+            let source = match item {
+                ClassicItem::Inline(source) => source,
+                ClassicItem::External(src) => match load(&src) {
+                    ClassicScriptLoad::Inert => continue,
+                    ClassicScriptLoad::Missing => {
+                        errors.push(format!("missing classic script {src}"));
+                        continue;
+                    }
+                    ClassicScriptLoad::Source(source) => source,
+                },
+            };
+            executed += 1;
+            if let Err(error) = self.eval(&source) {
                 errors.push(error.to_string());
             }
         }
-        Ok(ClassicScriptReport {
-            executed: sources.len(),
-            errors,
-        })
+        Ok(ClassicScriptReport { executed, errors })
     }
 }
 
-fn collect_classic_scripts(document: &Document) -> Result<Vec<String>, DomError> {
+fn collect_classic_scripts(document: &Document) -> Result<Vec<ClassicItem>, DomError> {
     let mut sources = Vec::new();
     walk_classic_scripts(document, document.root(), &mut sources)?;
     Ok(sources)
@@ -93,7 +132,7 @@ fn collect_classic_scripts(document: &Document) -> Result<Vec<String>, DomError>
 fn walk_classic_scripts(
     document: &Document,
     node: NodeSlot,
-    sources: &mut Vec<String>,
+    sources: &mut Vec<ClassicItem>,
 ) -> Result<(), DomError> {
     let mut child = document.first_child(node)?;
     while let Some(current) = child {
@@ -116,19 +155,19 @@ fn is_html(document: &Document, node: NodeSlot, name: &str) -> Result<bool, DomE
         && document.element_namespace_uri(node)? == Some(HTML_NAMESPACE))
 }
 
-fn classic_source(document: &Document, node: NodeSlot) -> Result<Option<String>, DomError> {
-    if document.attribute(node, "src")?.is_some() {
-        return Ok(None);
-    }
+fn classic_source(document: &Document, node: NodeSlot) -> Result<Option<ClassicItem>, DomError> {
     let type_attr = document.attribute(node, "type")?.map(str::to_owned);
     if !is_classic_type(type_attr.as_deref()) {
         return Ok(None);
+    }
+    if let Some(src) = document.attribute(node, "src")? {
+        return Ok(Some(ClassicItem::External(src.to_string())));
     }
     let text = document.text_content(node)?;
     if text.trim().is_empty() {
         Ok(None)
     } else {
-        Ok(Some(text))
+        Ok(Some(ClassicItem::Inline(text)))
     }
 }
 

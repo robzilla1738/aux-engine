@@ -44,10 +44,14 @@
 //!   non-interlaced 8-bit RGBA PNG using one fixed-Huffman DEFLATE block: valid
 //!   for every decoder and an order of magnitude smaller than stored blocks on
 //!   flat reftest images.
-//! - Classic inline scripts run in tree order before style and layout. An
-//!   external `src` is not fetched. `type=module` and a non-JavaScript MIME
-//!   type are skipped. A script inside `<template>` does not run. `onload` is
-//!   not dispatched, and `document.write` during these scripts is not
+//! - Classic inline scripts run in tree order before style and layout. A
+//!   classic `src` is read from [`RenderOptions::document_dir`] or
+//!   [`RenderOptions::server_root`] when that path stays inside the root.
+//!   A missing file is a script error and does not fail the page. With neither
+//!   root set, `src` stays inert. `type=module` and a non-JavaScript MIME
+//!   type are skipped. A script inside `<template>` does not run. After those
+//!   scripts, `window.onload` or a `<body onload>` attribute runs, then a
+//!   `load` event is dispatched. `document.write` during these scripts is not
 //!   implemented. A script inserted by an earlier script is not re-scanned.
 //!   XHTML rendering does not run scripts.
 //! - `<link rel=stylesheet>` resolves through [`RenderOptions::document_dir`]
@@ -493,10 +497,17 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
         .window()
         .set_document_html(html)
         .map_err(document_load_error)?;
-    let scripts = event_loop
+    let loader = ae_runtime::dom::stylesheets::FileLoader::new(
+        base.document_dir.clone(),
+        base.server_root.clone(),
+    );
+    let mut scripts = event_loop
         .window()
-        .run_classic_scripts()
+        .run_classic_scripts_with(|src| load_classic_script(&loader, src))
         .map_err(RenderError::Script)?;
+    if let Err(error) = event_loop.window().eval(WINDOW_LOAD_SCRIPT) {
+        scripts.errors.push(error.to_string());
+    }
     event_loop
         .pump(RENDER_ANIMATION_STEPS)
         .map_err(RenderError::Script)?;
@@ -507,6 +518,33 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     Ok(page)
+}
+
+/// `window.onload`, else the `<body onload>` source, then listeners for `load`.
+const WINDOW_LOAD_SCRIPT: &str = "\
+(function () {\
+  var body = document.body;\
+  var code = body && body.getAttribute && body.getAttribute('onload');\
+  if (typeof window.onload === 'function') window.onload();\
+  else if (code) (0, eval)(code);\
+  try {\
+    if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {\
+      window.dispatchEvent(new Event('load'));\
+    }\
+  } catch (e) {}\
+})()";
+
+fn load_classic_script(
+    loader: &ae_runtime::dom::stylesheets::FileLoader,
+    src: &str,
+) -> ae_runtime::ClassicScriptLoad {
+    let Some(path) = loader.resolve(src) else {
+        return ae_runtime::ClassicScriptLoad::Inert;
+    };
+    match std::fs::read_to_string(path) {
+        Ok(source) => ae_runtime::ClassicScriptLoad::Source(source),
+        Err(_) => ae_runtime::ClassicScriptLoad::Missing,
+    }
 }
 
 /// A parse failure stays [`RenderError::Html`]. A realm failure is the script host.
@@ -1630,6 +1668,33 @@ mod tests {
         assert_eq!(page.diagnostics.script_errors, 0);
         let image = decode(&page)?;
         assert_eq!(image.pixel(4, 4), [0, 128, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn local_classic_script_and_window_onload_paint_before_layout() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("ae-classic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("extra.js"),
+            "document.getElementById('t').style.backgroundColor = 'green';",
+        )?;
+        let html = "<!doctype html><style>html,body{margin:0}#t{width:20px;height:20px;background:#000}</style>\
+                    <div id=\"t\"></div><script src=\"extra.js\"></script>";
+        let mut opts = options(80.0);
+        opts.document_dir = Some(dir);
+        let page = render_html(html, &opts)?;
+        assert_eq!(page.diagnostics.scripts_executed, 1);
+        assert_eq!(page.diagnostics.script_errors, 0);
+        assert_eq!(decode(&page)?.pixel(4, 4), [0, 128, 0, 255]);
+
+        let onload = "<!doctype html><style>html,body{margin:0}#t{width:20px;height:20px;background:#000}</style>\
+                      <div id=\"t\"></div><script>window.onload = function () {\
+                        document.getElementById('t').style.backgroundColor = 'green';\
+                      };</script>";
+        let page = render_html(onload, &options(80.0))?;
+        assert_eq!(page.diagnostics.script_errors, 0);
+        assert_eq!(decode(&page)?.pixel(4, 4), [0, 128, 0, 255]);
         Ok(())
     }
 

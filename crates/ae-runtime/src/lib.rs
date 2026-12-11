@@ -58,7 +58,7 @@ mod scripts;
 mod storage;
 
 pub use event_loop::{PumpReport, PumpTurn};
-pub use scripts::ClassicScriptReport;
+pub use scripts::{ClassicScriptLoad, ClassicScriptReport};
 pub use storage::{
     StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,
     WebStorageError, WebStorageEvent, WebStorageRuntime,

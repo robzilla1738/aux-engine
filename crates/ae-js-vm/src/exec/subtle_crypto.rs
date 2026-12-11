@@ -619,7 +619,7 @@ fn new_hmac_key<'gc>(
             object.primitive_id = KEY_BRAND;
             object.func_id = hash_id;
             object.iter_index = usage_bits;
-            object.name = "HMAC".to_owned();
+            "HMAC".clone_into(&mut object.name);
             object.text = encoded;
         })
         .map_err(fail_gc)?;
@@ -1032,11 +1032,11 @@ fn push_hex(out: &mut String, byte: u8) {
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, &'static str> {
     let bytes = text.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("HMAC key encoding is corrupt");
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let Some(hi) = hex_nibble(pair[0]) else {
             return Err("HMAC key encoding is corrupt");
         };

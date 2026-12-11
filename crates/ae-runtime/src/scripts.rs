@@ -89,6 +89,11 @@ impl WindowProxy {
     /// [`ClassicScriptLoad::Inert`] leaves that script unexecuted and uncounted.
     /// [`ClassicScriptLoad::Missing`] records an error and does not run the
     /// element's inline text. A fetched source is evaluated like an inline script.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] when no document is installed or a node
+    /// cannot be read. Evaluation failures and a missing fetch are recorded in
+    /// the report, not returned.
     pub fn run_classic_scripts_with(
         &mut self,
         mut load: impl FnMut(&str) -> ClassicScriptLoad,

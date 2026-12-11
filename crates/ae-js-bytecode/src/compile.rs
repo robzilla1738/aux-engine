@@ -3528,13 +3528,25 @@ impl Compiler {
         let mut private_installs: Vec<(String, PropKey, MethodKind)> = Vec::new();
         // Spec: proposal-decorators static extra initializers run after static
         // methods are assigned but before any static field or block runs.
-        // The flag fires the class-wide static list ahead of the first static
-        // element in source order; when the class has no static elements the
-        // list runs after the element loop instead.
+        // Methods are applied in their own pass so a static field earlier in
+        // source cannot seal that shared list before a later static method
+        // decorator calls `addInitializer`. Fields and static blocks keep
+        // their source order in the second pass. The flag then fires the list
+        // ahead of the first static element; when the class has no static
+        // elements the list runs after the element loop instead.
         let mut static_inits_run = false;
-        let mut element_temps = key_temps.into_iter();
+        let mut ordered = Vec::with_capacity(elements.len());
+        let mut deferred = Vec::new();
         for (element_index, element) in elements.into_iter().enumerate() {
-            let key_temp = element_temps.next().flatten();
+            let key_temp = key_temps.get(element_index).cloned().flatten();
+            if matches!(element, ClassElement::Method { .. }) {
+                ordered.push((element_index, key_temp, element));
+            } else {
+                deferred.push((element_index, key_temp, element));
+            }
+        }
+        ordered.append(&mut deferred);
+        for (element_index, key_temp, element) in ordered {
             let deco_regs = &element_deco_regs[element_index];
             match element {
                 ClassElement::Method {

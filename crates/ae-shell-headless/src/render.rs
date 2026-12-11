@@ -73,7 +73,7 @@
 //! Spec: WHATWG HTML §13.2 (parsing), CSS Cascade 5 §6 (cascade), CSS 2.2 §9–§10 (box
 //! generation and layout), Aux Engine SPEC §13 (`PaintNG` display lists and raster).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -688,6 +688,7 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
     builder.set_selected_fragments(
         selected_text_slots(&laid.fragment_tree.root, document).map_err(RenderError::Html)?,
     );
+    builder.set_tree_order(document_tree_order(document).map_err(RenderError::Html)?);
     let display_list = builder.build();
     let mut text = GlyphText::new(Arc::clone(&fonts));
     let scene = ae_paint::lower_display_list_with_text(
@@ -1042,6 +1043,41 @@ const TEXT_NODE: u16 = 3;
 /// # Errors
 /// Returns a boundary error when the stored selection or a fragment node is
 /// not a point in `document`.
+/// DOM preorder of every node. Positioned paint uses this instead of the
+/// slot allocated at `createElement`.
+///
+/// Spec: CSS 2.2 Appendix E. Tree order is the order a preorder walk visits
+/// nodes after scripts have moved them.
+///
+/// # Errors
+/// Returns a boundary error when a child link does not name a node in `document`.
+fn document_tree_order(document: &Document) -> Result<HashMap<NodeSlot, u32>, DomError> {
+    let mut order = HashMap::new();
+    let mut next = 0u32;
+    number_tree(document, document.root(), &mut order, &mut next)?;
+    Ok(order)
+}
+
+/// Assigns `node` and its descendants the next preorder numbers.
+///
+/// # Errors
+/// Returns a boundary error when a child link does not name a node in `document`.
+fn number_tree(
+    document: &Document,
+    node: NodeSlot,
+    order: &mut HashMap<NodeSlot, u32>,
+    next: &mut u32,
+) -> Result<(), DomError> {
+    order.insert(node, *next);
+    *next = next.saturating_add(1);
+    let mut child = document.first_child(node)?;
+    while let Some(slot) = child {
+        number_tree(document, slot, order, next)?;
+        child = document.next_sibling(slot)?;
+    }
+    Ok(())
+}
+
 fn selected_text_slots(
     root: &Fragment,
     document: &Document,

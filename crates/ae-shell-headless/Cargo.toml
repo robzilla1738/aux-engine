@@ -22,8 +22,6 @@ ae-text = { workspace = true }
 
 [dev-dependencies]
 ae-codec = { workspace = true }
-ae-css = { workspace = true }
-ae-raster = { workspace = true }
 
 [lints]
 workspace = true

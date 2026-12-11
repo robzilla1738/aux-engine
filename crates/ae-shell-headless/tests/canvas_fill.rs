@@ -87,6 +87,43 @@ fn relative_canvas_paints_above_an_earlier_absolute() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn inline_span_background_covers_the_text() -> Result<(), Box<dyn std::error::Error>> {
+    let html = "<!doctype html>\
+        <style>html,body{margin:0} span{background-color:#ff0000;color:#ffffff;font-size:40px;line-height:1}</style>\
+        <span>XXXX</span>";
+    let page = render_html(html, &RenderOptions::new(200.0))?;
+    let image = decode_png(&page.png)?;
+    let pixel = rgba_at(&image, 1, 1)?;
+    assert_eq!(pixel, [255, 0, 0, 255], "span background was {pixel:?}");
+    Ok(())
+}
+
+#[test]
+fn reversed_append_paints_the_last_child_on_top() -> Result<(), Box<dyn std::error::Error>> {
+    let html = "<!doctype html>\
+        <style>html,body{margin:0}\
+        .box{position:relative;width:80px;height:80px}\
+        .box>div{position:absolute;width:100%;height:100%}</style>\
+        <script>\
+        const host=document.createElement('div');\
+        host.className='box';\
+        const layers=['red','blue'].map(function(color){\
+          const layer=document.createElement('div');\
+          layer.style.backgroundColor=color;\
+          return layer;\
+        }).toReversed();\
+        host.append(...layers);\
+        document.body.append(host);\
+        </script>";
+    let page = render_html(html, &RenderOptions::new(80.0))?;
+    assert_eq!(page.diagnostics.script_errors, 0);
+    let image = decode_png(&page.png)?;
+    let pixel = rgba_at(&image, 20, 20)?;
+    assert_eq!(pixel, [255, 0, 0, 255], "top layer was {pixel:?}");
+    Ok(())
+}
+
+#[test]
 fn absolute_covers_a_later_static_box() -> Result<(), Box<dyn std::error::Error>> {
     let html = "<!doctype html>\
         <style>html,body{margin:0}</style>\

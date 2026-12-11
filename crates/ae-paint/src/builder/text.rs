@@ -310,18 +310,12 @@ pub(super) fn emit_text(
         Vec::new()
     };
     diagnostics.decoration_lines += decorations.len();
+    // CSS Backgrounds 3 §3.2 and CSS 2.2 §9.4.2. A non-replaced inline paints
+    // its background on each line's fragment. The selection overlay uses that
+    // same rect, so `::selection` and `background-color: Highlight` cover one box.
+    push_solid(slot, bounds, inline_background(style), items);
     if let Some((background, _)) = highlight {
-        items.push(DisplayItem {
-            node: slot,
-            kind: DisplayItemKind::SolidRect {
-                rect: bounds,
-                color: background,
-            },
-            transform: TransformNodeId::ROOT,
-            clip: None,
-            effect: EffectNodeId::ROOT,
-            scroll: ScrollNodeId::ROOT,
-        });
+        push_solid(slot, bounds, Some(background), items);
     }
     items.push(DisplayItem {
         node: slot,
@@ -713,6 +707,72 @@ fn shaped_glyph(glyph: &PositionedGlyph) -> Option<ShapedGlyph> {
         advance: finite(narrow(glyph.advance)?)?,
         missing: glyph.missing,
     })
+}
+
+/// Paints one solid rect when `color` resolved.
+fn push_solid(
+    slot: NodeSlot,
+    bounds: Rect,
+    color: Option<LinearColor>,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(color) = color else {
+        return;
+    };
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::SolidRect {
+            rect: bounds,
+            color,
+        },
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
+}
+
+/// Background of a non-replaced inline, painted on the text run's line box.
+///
+/// A block's background is already the element's box. Painting it again on the
+/// run would composite a translucent color twice. `display: inline` is the span
+/// case that generates no box of its own.
+fn inline_background(style: &ComputedStyle) -> Option<LinearColor> {
+    if !is_inline_display(style) {
+        return None;
+    }
+    let rgba = match style.get("background-color") {
+        Some(PropertyValue::Color(rgba)) if rgba.a > 0.0 => *rgba,
+        Some(PropertyValue::DynamicColor(dynamic)) => {
+            let resolved = dynamic.resolve(style.current_color(), false);
+            if resolved.a <= 0.0 {
+                return None;
+            }
+            resolved
+        }
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
+            let resolved = style.current_color();
+            if resolved.a <= 0.0 {
+                return None;
+            }
+            resolved
+        }
+        _ => return None,
+    };
+    linear(rgba).ok()
+}
+
+/// Whether this run's element is a non-replaced inline.
+///
+/// The initial value of `display` is `inline`. A computed style omits that
+/// longhand when no rule set it, which is the normal span. A block box sets
+/// `display` explicitly, so its text run does not paint a second background.
+fn is_inline_display(style: &ComputedStyle) -> bool {
+    match style.get("display") {
+        None => true,
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("inline"),
+        Some(_) => false,
+    }
 }
 
 /// `Highlight` background and `HighlightText` foreground, or `None` when either

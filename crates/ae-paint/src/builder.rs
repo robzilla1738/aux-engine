@@ -27,9 +27,12 @@
 //! Fragments are visited in tree pre-order, so every box paints its background
 //! before its descendants paint theirs. After that walk, positioned boxes
 //! (`relative`, `absolute`, `fixed`, `sticky`) and the descendants painted
-//! inside them move after non-positioned items, keeping document order. A text
-//! fragment's glyph run still paints after its ancestors' backgrounds. Floats,
-//! `z-index`, and fragmentation are not reordered.
+//! inside them move after non-positioned items. Their order is the DOM tree
+//! order supplied to [`DisplayListBuilder::set_tree_order`]. Allocation order
+//! is only the fallback when that map is absent, because `createElement`
+//! followed by a reversed `append` is not document order. A text fragment's
+//! glyph run still paints after its ancestors' backgrounds. Floats, `z-index`,
+//! and fragmentation are not reordered.
 //!
 //! # Paint property trees
 //!
@@ -173,6 +176,9 @@ pub struct DisplayListBuilder<'a> {
     text: text::TextDiagnostics,
     /// Fragment pre-order slots whose text is inside the document selection.
     selection: HashSet<NodeSlot>,
+    /// DOM preorder of each element. Positioned boxes sort by this, not by
+    /// the slot allocated at `createElement`.
+    tree_order: HashMap<NodeSlot, u32>,
 }
 
 impl<'a> DisplayListBuilder<'a> {
@@ -188,6 +194,7 @@ impl<'a> DisplayListBuilder<'a> {
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
             selection: HashSet::new(),
+            tree_order: HashMap::new(),
         }
     }
 
@@ -211,6 +218,7 @@ impl<'a> DisplayListBuilder<'a> {
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
             selection: HashSet::new(),
+            tree_order: HashMap::new(),
         }
     }
 
@@ -222,6 +230,15 @@ impl<'a> DisplayListBuilder<'a> {
     pub fn set_selected_fragments(&mut self, slots: impl IntoIterator<Item = NodeSlot>) {
         self.selection.clear();
         self.selection.extend(slots);
+    }
+
+    /// Records DOM preorder so positioned boxes paint in tree order.
+    ///
+    /// Spec: CSS 2.2 Appendix E. `z-index: auto` positioned descendants paint
+    /// in tree order, which is not the order `createElement` allocated slots.
+    /// An empty map keeps the allocation-order fallback used by fragment fixtures.
+    pub fn set_tree_order(&mut self, order: HashMap<NodeSlot, u32>) {
+        self.tree_order = order;
     }
 
     ///
@@ -242,6 +259,7 @@ impl<'a> DisplayListBuilder<'a> {
             index: 0,
             clips_at: HashMap::new(),
             selection: self.selection.clone(),
+            tree_order: &self.tree_order,
         };
         recorder.walk(
             &self.fragments.root,
@@ -326,6 +344,7 @@ struct Recorder<'a> {
     /// Fragment slots that paint the selection highlight. See
     /// [`DisplayListBuilder::set_selected_fragments`].
     selection: HashSet<NodeSlot>,
+    tree_order: &'a HashMap<NodeSlot, u32>,
 }
 
 impl Recorder<'_> {
@@ -443,7 +462,7 @@ impl Recorder<'_> {
         node: Option<NodeSlot>,
     ) -> Option<u32> {
         let saved = self.paint_group;
-        if let Some(index) = positioned_dom_index(style.map(Arc::as_ref), node) {
+        if let Some(index) = positioned_dom_index(style.map(Arc::as_ref), node, self.tree_order) {
             self.paint_group = Some(index);
         }
         saved
@@ -566,15 +585,26 @@ impl Recorder<'_> {
 /// DOM index of a positioned box, or `None` when `position` is `static` or absent.
 ///
 /// The index is the element's document order, so a later relative canvas sorts
-/// after an earlier absolute.
-fn positioned_dom_index(style: Option<&ComputedStyle>, node: Option<NodeSlot>) -> Option<u32> {
+/// after an earlier absolute. `tree_order` is DOM preorder. Without an entry,
+/// the slot allocated at element creation is the order, which matches tree
+/// order only when nodes were created in the order they were inserted.
+fn positioned_dom_index(
+    style: Option<&ComputedStyle>,
+    node: Option<NodeSlot>,
+    tree_order: &HashMap<NodeSlot, u32>,
+) -> Option<u32> {
     let style = style?;
     let node = node?;
     let PropertyValue::Keyword(keyword) = style.get("position")? else {
         return None;
     };
     match keyword.to_ascii_lowercase().as_str() {
-        "relative" | "absolute" | "fixed" | "sticky" => Some(node.raw_index()),
+        "relative" | "absolute" | "fixed" | "sticky" => Some(
+            tree_order
+                .get(&node)
+                .copied()
+                .unwrap_or_else(|| node.raw_index()),
+        ),
         _ => None,
     }
 }

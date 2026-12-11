@@ -49,7 +49,10 @@
 //!   [`RenderOptions::server_root`] when that path stays inside the root.
 //!   A missing file is a script error and does not fail the page. With neither
 //!   root set, `src` stays inert. `type=module` and a non-JavaScript MIME
-//!   type are skipped. A script inside `<template>` does not run. After those
+//!   type are skipped. A script inside `<template>` does not run. Before those
+//!   scripts, again before the load event, and again before animation frames,
+//!   each element `id` is copied onto `window` when that property is still free
+//!   (WHATWG HTML §7.3.3, named access on the `Window` object). After the
 //!   scripts, `window.onload` or a `<body onload>` attribute runs, then a
 //!   `load` event is dispatched. `document.write` during these scripts is not
 //!   implemented. A script inserted by an earlier script is not re-scanned.
@@ -501,13 +504,21 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
         base.document_dir.clone(),
         base.server_root.clone(),
     );
+    // Named access has to precede the script that reads the bare name, and
+    // again after scripts and `load` so a frame callback sees an id they added.
+    let mut early_errors = Vec::new();
+    publish_window_named_elements(event_loop.window(), &mut early_errors);
     let mut scripts = event_loop
         .window()
         .run_classic_scripts_with(|src| load_classic_script(&loader, src))
         .map_err(RenderError::Script)?;
+    early_errors.append(&mut scripts.errors);
+    scripts.errors = early_errors;
+    publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     if let Err(error) = event_loop.window().eval(WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
     }
+    publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     event_loop
         .pump(RENDER_ANIMATION_STEPS)
         .map_err(RenderError::Script)?;
@@ -533,6 +544,31 @@ const WINDOW_LOAD_SCRIPT: &str = "\
     }\
   } catch (e) {}\
 })()";
+
+/// Copies element ids onto `window` when that name is still free.
+///
+/// Spec: WHATWG HTML §7.3.3 (named access on the `Window` object). A classic
+/// script's bare `target` reads that property. The realm global does not
+/// perform the lookup, so the render host publishes the ids that exist now.
+/// An own or inherited property of the same name is left alone.
+const WINDOW_NAMED_ELEMENTS: &str = "\
+(function () {\
+  try {\
+    var list = document.querySelectorAll('[id]');\
+    for (var i = 0; i < list.length; i++) {\
+      var el = list[i];\
+      var id = el.id;\
+      if (id && !(id in window)) window[id] = el;\
+    }\
+  } catch (e) {}\
+})()";
+
+/// Records a failure of [`WINDOW_NAMED_ELEMENTS`] without failing the page.
+fn publish_window_named_elements(window: &mut ae_runtime::WindowProxy, errors: &mut Vec<String>) {
+    if let Err(error) = window.eval(WINDOW_NAMED_ELEMENTS) {
+        errors.push(error.to_string());
+    }
+}
 
 fn load_classic_script(
     loader: &ae_runtime::dom::stylesheets::FileLoader,

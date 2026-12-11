@@ -1,6 +1,6 @@
 # Aux Engine — Agent Working Rules
 
-Read [SPEC.md](SPEC.md) (binding architectural contract) and [docs/ROADMAP-EXECUTION-GRAPH.md](docs/ROADMAP-EXECUTION-GRAPH.md) (execution graph, ownership boundaries, and milestone gates) before writing code.
+Read [SPEC.md](SPEC.md) (binding architectural contract), [docs/STATUS.md](docs/STATUS.md) (what local `main` actually does today), and [docs/ROADMAP-EXECUTION-GRAPH.md](docs/ROADMAP-EXECUTION-GRAPH.md) (execution graph, ownership boundaries, and milestone gates) before writing code. Historical measurements in the roadmap are not the current status.
 
 ## Core Invariants
 

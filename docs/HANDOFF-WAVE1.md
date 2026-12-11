@@ -1,5 +1,7 @@
 # Aux Engine Wave 1 Handoff — 2026-11-30
 
+Historical. The repository has moved far past this note. Read [STATUS.md](STATUS.md) for local `main`. Section 2 below described 2026-11-30 and is not the current tree.
+
 This is the operational handoff for the next model/integrator. Read it before touching any lane. It reflects the repository state after multiple implementation/remediation rounds and adversarial audits.
 
 ## 1. Binding context
@@ -17,7 +19,7 @@ Non-negotiables from the original orchestration brief:
 - Tier 0 default; `unsafe` only in ledgered Tier 1/2 crates with meaningful `// SAFETY:` proofs.
 - Zero slop/stubs; no silent fallbacks on web-exposed paths.
 - Do not push unless the user explicitly asks.
-- Commit locally as `robzilla1738 <robertcourson1738@gmail.com>`.
+- Commit locally as `robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`.
 - Use the pinned toolchain:
 
   ```sh

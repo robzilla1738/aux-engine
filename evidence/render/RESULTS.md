@@ -1,5 +1,11 @@
 # Lane E2 — render slice, measured
 
+The css-color table in section 2 is the committed 174/267 receipt, not the
+live suite. [docs/STATUS.md](../../docs/STATUS.md) records the later run:
+267 pass, 0 fail, 0 error, of 267, on `6a43654316`.
+
+
+
 Base commit `dba91a590` (`main` after `A11` `de2a5b0a9`, `A12b` `72b257ce9`, `E4`
 `f476ac61e`). Every number below is read from a committed artifact, decoded from a
 committed PNG, or timed from a real process. Nothing is estimated. The machine is

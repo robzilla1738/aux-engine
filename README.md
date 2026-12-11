@@ -3,6 +3,7 @@
 **Aux Engine** (`ae-*`) is a standalone, clean-room web engine written from scratch in Rust — built for standards exactness, bare-metal speed, formal memory safety, un-nerfed platform capabilities, and first-class agent-native primitives.
 
 - **Master Specification**: [SPEC.md](SPEC.md)
+- **Current status of local `main`**: [docs/STATUS.md](docs/STATUS.md)
 - **End-to-End Execution Plan & Dependency Graph**: [docs/ROADMAP-EXECUTION-GRAPH.md](docs/ROADMAP-EXECUTION-GRAPH.md)
 - **Agent Working Rules**: [AGENTS.md](AGENTS.md)
 - **Unsafe Code Ledger**: [security/unsafe-ledger.toml](security/unsafe-ledger.toml)

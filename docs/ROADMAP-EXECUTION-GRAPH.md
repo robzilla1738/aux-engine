@@ -2,6 +2,7 @@
 
 > Master dependency graph, ownership map, shared-resource schedule, and completion gates for building **Aux Engine** (`ae-*`) from M0 Foundations through M13 North-Star Graduation.
 > Canonical architectural contract: [SPEC.md](../SPEC.md).
+> Current measurements and open gaps: [STATUS.md](STATUS.md). Sections dated 2026-12-02 through 2026-12-10 below are historical.
 
 ---
 

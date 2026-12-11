@@ -1669,7 +1669,7 @@ mod tests {
             verdict(&actual, &expected, threshold, budget).0,
             Status::Fail
         );
-        let reference = r#"<meta name='fuzzy' content='maxDifference=2;totalPixels=4'>"#;
+        let reference = r"<meta name='fuzzy' content='maxDifference=2;totalPixels=4'>";
         assert_eq!(effective_limits(0, 0, "", reference), (2, 4));
         assert_eq!(
             effective_limits(5, 1, html, reference),

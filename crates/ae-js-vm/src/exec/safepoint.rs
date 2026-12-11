@@ -145,6 +145,9 @@ impl<'gc> Interp<'gc> {
         for cell in &self.native_callees {
             out.push(cell.compressed());
         }
+        for cell in &self.resume_pins {
+            out.push(cell.compressed());
+        }
         if let Some(val) = &self.exception
             && let Some(cell) = val.cell()
         {
@@ -368,6 +371,10 @@ impl<'gc> Interp<'gc> {
         for callee_index in 0..self.native_callees.len() {
             let cell = take_cell(&self.scope, ptrs, &mut idx)?;
             self.native_callees[callee_index] = cell;
+        }
+        for pin_index in 0..self.resume_pins.len() {
+            let cell = take_cell(&self.scope, ptrs, &mut idx)?;
+            self.resume_pins[pin_index] = cell;
         }
         if self.exception.as_ref().is_some_and(|v| v.cell().is_some()) {
             let cell = take_cell(&self.scope, ptrs, &mut idx)?;

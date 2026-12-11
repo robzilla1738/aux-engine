@@ -1935,6 +1935,10 @@ pub(crate) struct Interp<'gc> {
     /// without bytecode frames, so error branding reads the active builtin's
     /// realm capture from here (ECMA-262 §9.3.1).
     pub(crate) native_callees: Vec<Gc<'gc, JsCell>>,
+    /// Generator objects held across `generator_drive`. A minor safepoint
+    /// moves them; the resume local is a copy and would otherwise keep the
+    /// pre-move pointer. The safepoint rewrites this vector in place.
+    pub(crate) resume_pins: Vec<Gc<'gc, JsCell>>,
     exception: Option<Val<'gc>>,
     returned: Option<Val<'gc>>,
     throw_floor: usize,

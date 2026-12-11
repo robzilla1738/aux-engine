@@ -3684,43 +3684,55 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(gen_obj, |cell, _| cell.iter_done = true)
             .map_err(fail_gc)?;
         let depth = self.frames.len();
+        // The drive runs the body to the next yield. Loop backedges scavenge,
+        // which moves the generator; the pin is the copy the safepoint updates.
+        self.resume_pins.push(gen_obj);
+        let pin = self.resume_pins.len() - 1;
         let outcome = self.generator_drive(gen_obj, argument, mode, depth, has_argument);
-        match outcome {
-            Ok(()) => {
-                let (new_state, delivered) = {
-                    let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
-                    (cell.iter_index, cell.promise_result.imm)
-                };
-                let _ = delivered;
-                self.scope
-                    .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
-                    .map_err(fail_gc)?;
-                let value = self.generator_delivery(gen_obj)?;
-                if self.delegate_forward {
-                    // A delegated result object already carries its own
-                    // done/value shape — wrapping it would force the reads
-                    // the delegation deliberately deferred.
-                    self.delegate_forward = false;
-                    if self.is_object(value)? {
-                        return Ok(value);
+        let gen_obj = self.resume_pins[pin];
+        let result = (|| -> Result<Val<'gc>, Fail<'gc>> {
+            match outcome {
+                Ok(()) => {
+                    let (new_state, delivered) = {
+                        let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+                        (cell.iter_index, cell.promise_result.imm)
+                    };
+                    let _ = delivered;
+                    self.scope
+                        .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
+                        .map_err(fail_gc)?;
+                    let value = self.generator_delivery(gen_obj)?;
+                    if self.delegate_forward {
+                        // A delegated result object already carries its own
+                        // done/value shape — wrapping it would force the reads
+                        // the delegation deliberately deferred.
+                        self.delegate_forward = false;
+                        if self.is_object(value)? {
+                            Ok(value)
+                        } else if new_state == 1 {
+                            self.iter_result(value, false)
+                        } else {
+                            self.iter_result(value, true)
+                        }
+                    } else if new_state == 1 {
+                        self.iter_result(value, false)
+                    } else {
+                        self.iter_result(value, true)
                     }
                 }
-                if new_state == 1 {
-                    self.iter_result(value, false)
-                } else {
-                    self.iter_result(value, true)
+                Err(fail) => {
+                    self.scope
+                        .mutate_cell(gen_obj, |cell, _| {
+                            cell.iter_done = false;
+                            cell.iter_index = 2;
+                        })
+                        .map_err(fail_gc)?;
+                    Err(fail)
                 }
             }
-            Err(fail) => {
-                self.scope
-                    .mutate_cell(gen_obj, |cell, _| {
-                        cell.iter_done = false;
-                        cell.iter_index = 2;
-                    })
-                    .map_err(fail_gc)?;
-                Err(fail)
-            }
-        }
+        })();
+        self.resume_pins.pop();
+        result
     }
 
     /// `yield*` first step (ECMA-262 §14.4.4 `Evaluation of YieldDelegate`):

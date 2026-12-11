@@ -76,8 +76,12 @@ that round-trip bytes the primitive produced:
   non-extractable key rejects with `InvalidAccessError`. `pkcs8`, `spki`,
   and `jwk` reject with `NotSupportedError`. Any other format string is a
   `TypeError`.
+- AES-KW `importKey`, `wrapKey`, and `unwrapKey`. Wrapping uses RFC 3394.
+  The key being wrapped must be extractable. Integrity failure on unwrap is
+  `OperationError`. `generateKey` also accepts AES-KW at 128, 192, or 256
+  bits with `wrapKey` and `unwrapKey`.
 
-Not on the JS surface: AES-KW, `wrapKey`, `unwrapKey`, HKDF, PBKDF2,
+Not on the JS surface: HKDF, PBKDF2, Ed25519, X25519, RSA, and ECDSA.
 Ed25519, X25519, RSA, and ECDSA. Several of those primitives already exist
 in `ae-storage`. A 2026-12-02 roadmap sentence that says there is no
 WebCrypto JS surface describes that date, not this commit.

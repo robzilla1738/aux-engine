@@ -27,7 +27,8 @@ use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_storage::crypto::{
     AesCtrParameters, AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm,
     SecureHashAlgorithm, aes_cbc_decrypt, aes_cbc_encrypt, aes_ctr_decrypt, aes_ctr_encrypt,
-    aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, hmac_sign, hmac_verify,
+    aes_gcm_decrypt, aes_gcm_encrypt, aes_kw_unwrap, aes_kw_wrap, digest_bytes, hmac_sign,
+    hmac_verify,
 };
 
 use super::exec_run::fail_gc;
@@ -59,6 +60,10 @@ pub(crate) const N_SUBTLE_DECRYPT: u32 = 3187;
 pub(crate) const N_SUBTLE_GENERATE_KEY: u32 = 3188;
 /// `SubtleCrypto.exportKey`.
 pub(crate) const N_SUBTLE_EXPORT_KEY: u32 = 3189;
+/// `SubtleCrypto.wrapKey`.
+pub(crate) const N_SUBTLE_WRAP_KEY: u32 = 3190;
+/// `SubtleCrypto.unwrapKey`.
+pub(crate) const N_SUBTLE_UNWRAP_KEY: u32 = 3191;
 
 /// `primitive_id` brand of the realm's `crypto` object.
 const CRYPTO_BRAND: u32 = 0x4352_5950;
@@ -74,6 +79,8 @@ const USE_SIGN: u32 = 1;
 const USE_VERIFY: u32 = 2;
 const USE_ENCRYPT: u32 = 4;
 const USE_DECRYPT: u32 = 8;
+const USE_WRAP: u32 = 16;
+const USE_UNWRAP: u32 = 32;
 
 /// `getRandomValues` refuses views larger than this many bytes.
 ///
@@ -82,7 +89,7 @@ const RANDOM_QUOTA: usize = 65_536;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
-    (N_SUBTLE_DIGEST..=N_SUBTLE_EXPORT_KEY).contains(&id)
+    (N_SUBTLE_DIGEST..=N_SUBTLE_UNWRAP_KEY).contains(&id)
 }
 
 /// Dispatches `Crypto` and `SubtleCrypto` natives.
@@ -107,6 +114,19 @@ pub(crate) fn call<'gc>(
         N_SUBTLE_DECRYPT => decrypt(vm, this, arg(0), arg(1), arg(2), construct),
         N_SUBTLE_GENERATE_KEY => generate_key(vm, this, arg(0), arg(1), arg(2), construct),
         N_SUBTLE_EXPORT_KEY => export_key(vm, this, arg(0), arg(1), construct),
+        N_SUBTLE_WRAP_KEY => wrap_key(vm, this, arg(0), arg(1), arg(2), arg(3), construct),
+        N_SUBTLE_UNWRAP_KEY => unwrap_key(
+            vm,
+            this,
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            construct,
+        ),
         _ => Err(host("unknown subtle crypto native")),
     }
 }
@@ -163,6 +183,24 @@ pub(crate) fn install<'gc>(
         false,
     )?;
     def_gc(scope, subtle, "exportKey", export_key, true, true, true)?;
+    let wrap_key = make_fn(
+        scope,
+        "wrapKey",
+        4,
+        N_SUBTLE_WRAP_KEY,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, subtle, "wrapKey", wrap_key, true, true, true)?;
+    let unwrap_key = make_fn(
+        scope,
+        "unwrapKey",
+        7,
+        N_SUBTLE_UNWRAP_KEY,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, subtle, "unwrapKey", unwrap_key, true, true, true)?;
 
     let random_values = make_fn(
         scope,
@@ -847,9 +885,175 @@ fn aes_algorithm(name: &str) -> Option<&'static str> {
         Some("AES-CBC")
     } else if name.eq_ignore_ascii_case("AES-CTR") {
         Some("AES-CTR")
+    } else if name.eq_ignore_ascii_case("AES-KW") {
+        Some("AES-KW")
     } else {
         None
     }
+}
+
+/// `SubtleCrypto.wrapKey(format, key, wrappingKey, wrapAlgorithm)`.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.4 and §30.3.1. The only wrap
+/// algorithm is AES-KW. `format` must be `raw`. The key being wrapped must
+/// be extractable.
+fn wrap_key<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    format: Val<'gc>,
+    key: Val<'gc>,
+    wrapping_key: Val<'gc>,
+    wrap_algorithm: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.wrapKey is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        wrap_aes_kw(vm, format, key, wrapping_key, wrap_algorithm)
+    })
+}
+
+fn wrap_aes_kw<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+    key: Val<'gc>,
+    wrapping_key: Val<'gc>,
+    wrap_algorithm: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let format = key_format(vm, format)?;
+    let secret = load_secret_key(vm, key)?;
+    if !secret.extractable {
+        return reject_named(vm, "InvalidAccessError", "CryptoKey is not extractable");
+    }
+    if !matches!(format, KeyFormat::Raw) {
+        return reject_named(vm, "NotSupportedError", "AES-KW only wraps raw keys");
+    }
+    require_aes_kw(vm, wrap_algorithm)?;
+    let kek = load_aes_key(vm, wrapping_key, "AES-KW")?;
+    if !kek.wrap {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include wrapKey",
+        );
+    }
+    let wrapped = aes_kw_wrap(&kek.bytes, &secret.bytes).map_err(|error| aes_failure(vm, error))?;
+    Ok(Val::from_cell(new_array_buffer(vm, wrapped)?))
+}
+
+/// `SubtleCrypto.unwrapKey(...)`.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.5 and §30.3.2. AES-KW unwraps a
+/// raw secret into an AES or HMAC `CryptoKey`. Integrity failure is
+/// `OperationError`.
+fn unwrap_key<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    format: Val<'gc>,
+    wrapped_key: Val<'gc>,
+    unwrapping_key: Val<'gc>,
+    unwrap_algorithm: Val<'gc>,
+    unwrapped_algorithm: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.unwrapKey is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        unwrap_aes_kw(
+            vm,
+            format,
+            wrapped_key,
+            unwrapping_key,
+            unwrap_algorithm,
+            unwrapped_algorithm,
+            extractable,
+            usages,
+        )
+    })
+}
+
+fn unwrap_aes_kw<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+    wrapped_key: Val<'gc>,
+    unwrapping_key: Val<'gc>,
+    unwrap_algorithm: Val<'gc>,
+    unwrapped_algorithm: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let format = key_format(vm, format)?;
+    if !matches!(format, KeyFormat::Raw) {
+        return reject_named(vm, "NotSupportedError", "AES-KW only unwraps raw keys");
+    }
+    require_aes_kw(vm, unwrap_algorithm)?;
+    let kek = load_aes_key(vm, unwrapping_key, "AES-KW")?;
+    if !kek.unwrap {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include unwrapKey",
+        );
+    }
+    let Some(wrapped) = buffer_source(vm, wrapped_key, "unwrap")? else {
+        return Err(vm.type_error("Wrapped key must be a BufferSource"));
+    };
+    let bytes = aes_kw_unwrap(&kek.bytes, &wrapped).map_err(|error| aes_failure(vm, error))?;
+    let extractable = vm.to_boolean(extractable)?;
+    import_unwrapped(vm, &bytes, unwrapped_algorithm, extractable, usages)
+}
+
+fn require_aes_kw<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<(), Fail<'gc>> {
+    let name = algorithm_name(vm, algorithm)?;
+    if name.eq_ignore_ascii_case("AES-KW") {
+        Ok(())
+    } else {
+        reject_named(vm, "NotSupportedError", "Only AES-KW can wrap keys")
+    }
+}
+
+fn import_unwrapped<'gc>(
+    vm: &mut Interp<'gc>,
+    bytes: &[u8],
+    algorithm: Val<'gc>,
+    extractable: bool,
+    usages: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let name = algorithm_name(vm, algorithm)?;
+    if let Some(canonical) = aes_algorithm(&name) {
+        let bits = u32::try_from(bytes.len().saturating_mul(8)).unwrap_or(0);
+        if !matches!(bits, 128 | 192 | 256) {
+            return reject_named(vm, "DataError", "Unwrapped AES key has a bad length");
+        }
+        let uses = aes_usages(vm, usages, canonical)?;
+        return new_aes_key(vm, bytes, bits, extractable, &uses, canonical);
+    }
+    if name.eq_ignore_ascii_case("HMAC") {
+        let hash = hmac_import_hash(vm, algorithm)?;
+        let requested = optional_hmac_length(vm, algorithm)?;
+        let (material, material_bits) = match take_key_material(bytes, requested) {
+            Ok(taken) => taken,
+            Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
+            Err(_) => return reject_named(vm, "DataError", "HMAC key length is not valid"),
+        };
+        let uses = hmac_usages(vm, usages)?;
+        return new_hmac_key(vm, &material, hash, material_bits, extractable, &uses);
+    }
+    reject_named(
+        vm,
+        "NotSupportedError",
+        "Unwrapped key algorithm is not supported",
+    )
 }
 
 /// `SubtleCrypto.exportKey(format, key)`.
@@ -1298,6 +1502,8 @@ fn aes_key_material<'gc>(
 struct AesUsages {
     encrypt: bool,
     decrypt: bool,
+    wrap: bool,
+    unwrap: bool,
     names: Vec<&'static str>,
 }
 
@@ -1305,6 +1511,8 @@ struct LoadedAes {
     bytes: Vec<u8>,
     encrypt: bool,
     decrypt: bool,
+    wrap: bool,
+    unwrap: bool,
 }
 
 fn aes_usages<'gc>(
@@ -1321,12 +1529,21 @@ fn aes_usages<'gc>(
     let mut parsed = AesUsages {
         encrypt: false,
         decrypt: false,
+        wrap: false,
+        unwrap: false,
         names: Vec::new(),
     };
     for index in 0..count {
         let item = vm.get_index(usages, index)?;
         let usage = vm.to_string(item)?;
         match usage.as_str() {
+            "encrypt" | "decrypt" if name == "AES-KW" => {
+                return reject_named(
+                    vm,
+                    "SyntaxError",
+                    "AES-KW key usage must be wrapKey or unwrapKey",
+                );
+            }
             "encrypt" if parsed.encrypt => {
                 return reject_named(vm, "SyntaxError", "Duplicate key usage");
             }
@@ -1340,6 +1557,20 @@ fn aes_usages<'gc>(
             "decrypt" => {
                 parsed.decrypt = true;
                 parsed.names.push("decrypt");
+            }
+            "wrapKey" if name == "AES-KW" && parsed.wrap => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "wrapKey" if name == "AES-KW" => {
+                parsed.wrap = true;
+                parsed.names.push("wrapKey");
+            }
+            "unwrapKey" if name == "AES-KW" && parsed.unwrap => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "unwrapKey" if name == "AES-KW" => {
+                parsed.unwrap = true;
+                parsed.names.push("unwrapKey");
             }
             "wrapKey" | "unwrapKey" => {
                 return reject_named(
@@ -1358,7 +1589,12 @@ fn aes_usages<'gc>(
             _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
         }
     }
-    if !parsed.encrypt && !parsed.decrypt {
+    let present = if name == "AES-KW" {
+        parsed.wrap || parsed.unwrap
+    } else {
+        parsed.encrypt || parsed.decrypt
+    };
+    if !present {
         return reject_named(
             vm,
             "SyntaxError",
@@ -1387,6 +1623,12 @@ fn new_aes_key<'gc>(
     }
     if usages.decrypt {
         usage_bits |= USE_DECRYPT;
+    }
+    if usages.wrap {
+        usage_bits |= USE_WRAP;
+    }
+    if usages.unwrap {
+        usage_bits |= USE_UNWRAP;
     }
     vm.scope
         .mutate_cell(cell, |object, _| {
@@ -1478,6 +1720,8 @@ fn load_aes_key<'gc>(
         bytes: decode_hex(&text).map_err(host)?,
         encrypt: usages & USE_ENCRYPT != 0,
         decrypt: usages & USE_DECRYPT != 0,
+        wrap: usages & USE_WRAP != 0,
+        unwrap: usages & USE_UNWRAP != 0,
     })
 }
 
@@ -1818,7 +2062,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 mod tests {
     use ae_storage::crypto::{
         AesCtrParameters, AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_cbc_encrypt,
-        aes_ctr_encrypt, aes_gcm_encrypt, hmac_sign,
+        aes_ctr_encrypt, aes_gcm_encrypt, aes_kw_wrap, hmac_sign,
     };
 
     use crate::{Realm, VmError};
@@ -2526,6 +2770,100 @@ mod tests {
             "TypeError"
         );
         assert_eq!(eval(&mut realm, "crypto.subtle.exportKey.length")?, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn aes_kw_wrap_matches_rfc3394_and_unwraps_to_the_same_key() -> Result<(), VmError> {
+        let kek = hex_bytes("000102030405060708090a0b0c0d0e0f")?;
+        let key = hex_bytes("00112233445566778899aabbccddeeff")?;
+        let wrapped = aes_kw_wrap(&kek, &key).map_err(|error| VmError::Host(error.to_string()))?;
+        let wrapped_hex = super::encode_hex(&wrapped);
+        assert_eq!(
+            wrapped_hex,
+            "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"
+        );
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var wrapped = 'pending';
+            var opened = 'pending';
+            var locked = 'pending';
+            var tampered = 'pending';
+            var kek = {kek};
+            var key = {key};
+            crypto.subtle.importKey('raw', kek, 'AES-KW', false, ['wrapKey', 'unwrapKey']).then(
+              function (kekKey) {{
+                return crypto.subtle.importKey('raw', key, {{ name: 'AES-GCM', length: 128 }}, true, ['encrypt']).then(
+                  function (aesKey) {{
+                    return crypto.subtle.wrapKey('raw', aesKey, kekKey, 'AES-KW').then(
+                      function (buffer) {{
+                        wrapped = hex(buffer);
+                        return crypto.subtle.unwrapKey('raw', buffer, kekKey, 'AES-KW', {{ name: 'AES-GCM' }}, true, ['encrypt']).then(
+                          function (unwrapped) {{
+                            return crypto.subtle.exportKey('raw', unwrapped).then(
+                              function (raw) {{ opened = hex(raw); }},
+                              function (error) {{ opened = error.name; }}
+                            );
+                          }},
+                          function (error) {{ opened = error.name; }}
+                        );
+                      }},
+                      function (error) {{ wrapped = error.name; }}
+                    );
+                  }}
+                );
+              }},
+              function (error) {{ wrapped = 'import:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', kek, 'AES-KW', true, ['wrapKey']).then(
+              function (kekKey) {{
+                return crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']).then(
+                  function (aesKey) {{
+                    return crypto.subtle.wrapKey('raw', aesKey, kekKey, 'AES-KW').then(
+                      function () {{ locked = 'ok'; }},
+                      function (error) {{ locked = error.name; }}
+                    );
+                  }}
+                );
+              }}
+            );
+            crypto.subtle.importKey('raw', kek, 'AES-KW', false, ['unwrapKey']).then(
+              function (kekKey) {{
+                var bad = new Uint8Array({wrapped});
+                bad[0] = bad[0] ^ 1;
+                return crypto.subtle.unwrapKey('raw', bad, kekKey, 'AES-KW', 'AES-GCM', true, ['encrypt']).then(
+                  function () {{ tampered = 'ok'; }},
+                  function (error) {{ tampered = error.name; }}
+                );
+              }}
+            );
+            ",
+            kek = js_bytes(&kek),
+            key = js_bytes(&key),
+            wrapped = js_bytes(&wrapped),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "wrapped")?, wrapped_hex);
+        assert_eq!(eval(&mut realm, "opened")?, super::encode_hex(&key));
+        assert_eq!(eval(&mut realm, "locked")?, "InvalidAccessError");
+        assert_eq!(eval(&mut realm, "tampered")?, "OperationError");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "crypto.subtle.wrapKey.length + ',' + crypto.subtle.unwrapKey.length"
+            )?,
+            "4,7"
+        );
         Ok(())
     }
 

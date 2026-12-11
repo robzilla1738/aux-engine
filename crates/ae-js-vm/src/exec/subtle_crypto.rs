@@ -3,8 +3,9 @@
 //! `SubtleCrypto.digest` hashes a `BufferSource` with SHA-1, SHA-256, SHA-384,
 //! or SHA-512 via [`ae_storage::crypto::digest_bytes`]. HMAC `importKey`,
 //! `sign`, and `verify` call [`ae_storage::crypto::hmac_sign`] and
-//! [`ae_storage::crypto::hmac_verify`]. AES-GCM and AES-CBC `importKey`,
-//! `encrypt`, and `decrypt` call the matching `ae_storage::crypto` primitives.
+//! [`ae_storage::crypto::hmac_verify`]. AES-GCM, AES-CBC, and AES-CTR
+//! `importKey`, `generateKey`, `encrypt`, and `decrypt` call the matching
+//! `ae_storage::crypto` primitives.
 //! `getRandomValues` and `randomUUID`
 //! draw from the operating-system random source.
 //!
@@ -23,9 +24,9 @@ use std::io::Read;
 use ae_gc::external_table::ExternalTypeTag;
 use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_storage::crypto::{
-    AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm, SecureHashAlgorithm,
-    aes_cbc_decrypt, aes_cbc_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, hmac_sign,
-    hmac_verify,
+    AesCtrParameters, AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm,
+    SecureHashAlgorithm, aes_cbc_decrypt, aes_cbc_encrypt, aes_ctr_decrypt, aes_ctr_encrypt,
+    aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, hmac_sign, hmac_verify,
 };
 
 use super::exec_run::fail_gc;
@@ -53,6 +54,8 @@ pub(crate) const N_SUBTLE_VERIFY: u32 = 3185;
 pub(crate) const N_SUBTLE_ENCRYPT: u32 = 3186;
 /// `SubtleCrypto.decrypt`.
 pub(crate) const N_SUBTLE_DECRYPT: u32 = 3187;
+/// `SubtleCrypto.generateKey`.
+pub(crate) const N_SUBTLE_GENERATE_KEY: u32 = 3188;
 
 /// `primitive_id` brand of the realm's `crypto` object.
 const CRYPTO_BRAND: u32 = 0x4352_5950;
@@ -76,7 +79,7 @@ const RANDOM_QUOTA: usize = 65_536;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
-    (N_SUBTLE_DIGEST..=N_SUBTLE_DECRYPT).contains(&id)
+    (N_SUBTLE_DIGEST..=N_SUBTLE_GENERATE_KEY).contains(&id)
 }
 
 /// Dispatches `Crypto` and `SubtleCrypto` natives.
@@ -99,6 +102,7 @@ pub(crate) fn call<'gc>(
         N_SUBTLE_VERIFY => verify(vm, this, arg(0), arg(1), arg(2), arg(3), construct),
         N_SUBTLE_ENCRYPT => encrypt(vm, this, arg(0), arg(1), arg(2), construct),
         N_SUBTLE_DECRYPT => decrypt(vm, this, arg(0), arg(1), arg(2), construct),
+        N_SUBTLE_GENERATE_KEY => generate_key(vm, this, arg(0), arg(1), arg(2), construct),
         _ => Err(host("unknown subtle crypto native")),
     }
 }
@@ -137,6 +141,15 @@ pub(crate) fn install<'gc>(
     def_gc(scope, subtle, "encrypt", encrypt, true, true, true)?;
     let decrypt = make_fn(scope, "decrypt", 3, N_SUBTLE_DECRYPT, function_proto, false)?;
     def_gc(scope, subtle, "decrypt", decrypt, true, true, true)?;
+    let generate_key = make_fn(
+        scope,
+        "generateKey",
+        3,
+        N_SUBTLE_GENERATE_KEY,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, subtle, "generateKey", generate_key, true, true, true)?;
 
     let random_values = make_fn(
         scope,
@@ -279,7 +292,7 @@ fn import_key<'gc>(
     }
     promise_of(vm, |vm| {
         let name = algorithm_name(vm, algorithm)?;
-        if name.eq_ignore_ascii_case("AES-GCM") {
+        if let Some(canonical) = aes_algorithm(&name) {
             return import_aes(
                 vm,
                 format,
@@ -287,18 +300,7 @@ fn import_key<'gc>(
                 algorithm,
                 extractable,
                 usages,
-                "AES-GCM",
-            );
-        }
-        if name.eq_ignore_ascii_case("AES-CBC") {
-            return import_aes(
-                vm,
-                format,
-                key_data,
-                algorithm,
-                extractable,
-                usages,
-                "AES-CBC",
+                canonical,
             );
         }
         if !name.eq_ignore_ascii_case("HMAC") {
@@ -817,7 +819,90 @@ fn aes_cipher<'gc>(
     if name.eq_ignore_ascii_case("AES-CBC") {
         return aes_cbc_operation(vm, algorithm, key, data, encrypting);
     }
+    if name.eq_ignore_ascii_case("AES-CTR") {
+        return aes_ctr_operation(vm, algorithm, key, data, encrypting);
+    }
     reject_named(vm, "NotSupportedError", "Unrecognized cipher algorithm")
+}
+
+/// Canonical AES algorithm name, or `None` when `name` is not an AES mode
+/// this surface implements.
+fn aes_algorithm(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("AES-GCM") {
+        Some("AES-GCM")
+    } else if name.eq_ignore_ascii_case("AES-CBC") {
+        Some("AES-CBC")
+    } else if name.eq_ignore_ascii_case("AES-CTR") {
+        Some("AES-CTR")
+    } else {
+        None
+    }
+}
+
+/// `SubtleCrypto.generateKey(algorithm, extractable, keyUsages)`.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.6 and §28–§29 AES key generation.
+/// AES-GCM, AES-CBC, and AES-CTR share `AesKeyGenParams`.
+fn generate_key<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    algorithm: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.generateKey is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        let name = algorithm_name(vm, algorithm)?;
+        let Some(canonical) = aes_algorithm(&name) else {
+            return reject_named(
+                vm,
+                "NotSupportedError",
+                "Unrecognized key generation algorithm",
+            );
+        };
+        generate_aes(vm, algorithm, extractable, usages, canonical)
+    })
+}
+
+fn generate_aes<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+    name: &'static str,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let bits = aes_generation_length(vm, algorithm)?;
+    let uses = aes_usages(vm, usages, name)?;
+    let extractable = vm.to_boolean(extractable)?;
+    let mut bytes = vec![0_u8; (bits / 8) as usize];
+    fill_os_random(&mut bytes).map_err(host)?;
+    new_aes_key(vm, &bytes, bits, extractable, &uses, name)
+}
+
+/// `AesKeyGenParams.length`. 128, 192, or 256 are the only AES widths.
+fn aes_generation_length<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<u32, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error("AES key generation requires a length"));
+    }
+    let length = vm.get_str(algorithm, "length")?;
+    if vm.is_undefined(length) {
+        return Err(vm.type_error("AES key generation requires a length"));
+    }
+    let number = vm.to_number(length)?;
+    if !number.is_finite() || number.fract() != 0.0 || !(0.0..=65535.0).contains(&number) {
+        return Err(vm.type_error("AES length is out of range"));
+    }
+    let bits = number as u32;
+    if !matches!(bits, 128 | 192 | 256) {
+        return reject_named(vm, "OperationError", "AES length must be 128, 192, or 256");
+    }
+    Ok(bits)
 }
 
 fn aes_gcm_operation<'gc>(
@@ -1025,6 +1110,73 @@ fn aes_cbc_iv<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<Vec<u8>,
         return Err(vm.type_error("AES-CBC iv must be a BufferSource"));
     };
     Ok(iv)
+}
+
+/// `SubtleCrypto` AES-CTR encrypt or decrypt.
+///
+/// Spec: Web Cryptography API Level 2 §27.7. `counter` is 16 bytes and
+/// `length` is the number of low bits that increment, from 1 through 128.
+fn aes_ctr_operation<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    encrypting: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let loaded = load_aes_key(vm, key, "AES-CTR")?;
+    if encrypting && !loaded.encrypt {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include encrypt",
+        );
+    }
+    if !encrypting && !loaded.decrypt {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include decrypt",
+        );
+    }
+    let (counter, length_bits) = aes_ctr_parameters(vm, algorithm)?;
+    let verb = if encrypting { "encrypt" } else { "decrypt" };
+    let Some(bytes) = buffer_source(vm, data, verb)? else {
+        return Err(vm.type_error("SubtleCrypto cipher data must be a BufferSource"));
+    };
+    let parameters = AesCtrParameters::new(&counter, length_bits);
+    let output = if encrypting {
+        aes_ctr_encrypt(&loaded.bytes, parameters, &bytes)
+    } else {
+        aes_ctr_decrypt(&loaded.bytes, parameters, &bytes)
+    };
+    let output = output.map_err(|error| aes_failure(vm, error))?;
+    let buffer = new_array_buffer(vm, output)?;
+    Ok(Val::from_cell(buffer))
+}
+
+fn aes_ctr_parameters<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<(Vec<u8>, u32), Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error("AES-CTR parameters require a counter"));
+    }
+    let counter_value = vm.get_str(algorithm, "counter")?;
+    if vm.is_undefined(counter_value) {
+        return Err(vm.type_error("AES-CTR parameters require a counter"));
+    }
+    let Some(counter) = buffer_source(vm, counter_value, "AES-CTR")? else {
+        return Err(vm.type_error("AES-CTR counter must be a BufferSource"));
+    };
+    let length_value = vm.get_str(algorithm, "length")?;
+    if vm.is_undefined(length_value) {
+        return Err(vm.type_error("AES-CTR parameters require a length"));
+    }
+    let number = vm.to_number(length_value)?;
+    if !number.is_finite() || number.fract() != 0.0 || !(0.0..=255.0).contains(&number) {
+        return Err(vm.type_error("AES-CTR length is out of range"));
+    }
+    Ok((counter, number as u32))
 }
 
 fn aes_key_material<'gc>(
@@ -1569,8 +1721,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use ae_storage::crypto::{
-        AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_cbc_encrypt, aes_gcm_encrypt,
-        hmac_sign,
+        AesCtrParameters, AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_cbc_encrypt,
+        aes_ctr_encrypt, aes_gcm_encrypt, hmac_sign,
     };
 
     use crate::{Realm, VmError};
@@ -2046,6 +2198,154 @@ mod tests {
         assert_eq!(eval(&mut realm, "shortIv")?, "OperationError");
         assert_eq!(eval(&mut realm, "noEncrypt")?, "InvalidAccessError");
         assert_eq!(eval(&mut realm, "wrongAlg")?, "InvalidAccessError");
+        Ok(())
+    }
+
+    #[test]
+    fn aes_ctr_partial_length_matches_nist() -> Result<(), VmError> {
+        let key = hex_bytes("2b7e151628aed2a6abf7158809cf4f3c")?;
+        let counter = hex_bytes("f0f1f2f3f4f5f6f7f8f9fafbffffffff")?;
+        let plaintext =
+            hex_bytes("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?;
+        let sealed = aes_ctr_encrypt(&key, AesCtrParameters::new(&counter, 32), &plaintext)
+            .map_err(|error| VmError::Host(error.to_string()))?;
+        let sealed_hex = super::encode_hex(&sealed);
+        assert_eq!(
+            sealed_hex,
+            "5720de614e98a465919711117cf295e8e7091b04479b56b8804ca4af5f118836"
+        );
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var sealed = 'pending';
+            var opened = 'pending';
+            var badLength = 'pending';
+            var shortCounter = 'pending';
+            var key = {key};
+            var counter = {counter};
+            var plaintext = {plaintext};
+            crypto.subtle.importKey('raw', key, 'AES-CTR', false, ['encrypt', 'decrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt(
+                  {{ name: 'AES-CTR', counter: counter, length: 32 }},
+                  cryptoKey,
+                  plaintext
+                ).then(
+                  function (buffer) {{
+                    sealed = hex(buffer);
+                    return crypto.subtle.decrypt(
+                      {{ name: 'AES-CTR', counter: counter, length: 32 }},
+                      cryptoKey,
+                      buffer
+                    ).then(
+                      function (plain) {{ opened = hex(plain); }},
+                      function (error) {{ opened = error.name; }}
+                    );
+                  }},
+                  function (error) {{ sealed = error.name; }}
+                );
+              }},
+              function (error) {{ sealed = 'import:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-CTR', false, ['encrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt(
+                  {{ name: 'AES-CTR', counter: counter, length: 0 }},
+                  cryptoKey,
+                  plaintext
+                ).then(
+                  function () {{ badLength = 'ok'; }},
+                  function (error) {{ badLength = error.name; }}
+                );
+              }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-CTR', false, ['encrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt(
+                  {{ name: 'AES-CTR', counter: new Uint8Array(15), length: 32 }},
+                  cryptoKey,
+                  plaintext
+                ).then(
+                  function () {{ shortCounter = 'ok'; }},
+                  function (error) {{ shortCounter = error.name; }}
+                );
+              }}
+            );
+            ",
+            key = js_bytes(&key),
+            counter = js_bytes(&counter),
+            plaintext = js_bytes(&plaintext),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "sealed")?, sealed_hex);
+        assert_eq!(eval(&mut realm, "opened")?, super::encode_hex(&plaintext));
+        assert_eq!(eval(&mut realm, "badLength")?, "OperationError");
+        assert_eq!(eval(&mut realm, "shortCounter")?, "OperationError");
+        Ok(())
+    }
+
+    #[test]
+    fn generate_key_aes_round_trips_and_rejects_a_bad_length() -> Result<(), VmError> {
+        let mut realm = Realm::new()?;
+        eval(
+            &mut realm,
+            r"
+            var shape = 'pending';
+            var opened = 'pending';
+            var badLength = 'pending';
+            var gcm = 'pending';
+            crypto.subtle.generateKey({ name: 'AES-CBC', length: 128 }, false, ['encrypt', 'decrypt']).then(
+              function (cryptoKey) {
+                shape = String(cryptoKey.algorithm.name === 'AES-CBC' && cryptoKey.algorithm.length === 128 && cryptoKey.extractable === false);
+                var iv = new Uint8Array(16);
+                iv[0] = 7;
+                var plain = new Uint8Array([1, 2, 3, 4, 5]);
+                return crypto.subtle.encrypt({ name: 'AES-CBC', iv: iv }, cryptoKey, plain).then(
+                  function (buffer) {
+                    return crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv }, cryptoKey, buffer).then(
+                      function (out) {
+                        var view = new Uint8Array(out);
+                        opened = view.length === 5 && view[0] === 1 && view[4] === 5 ? 'yes' : 'no';
+                      },
+                      function (error) { opened = error.name; }
+                    );
+                  },
+                  function (error) { opened = error.name; }
+                );
+              },
+              function (error) { shape = 'err:' + error.name; }
+            );
+            crypto.subtle.generateKey({ name: 'AES-CBC', length: 64 }, true, ['encrypt']).then(
+              function () { badLength = 'ok'; },
+              function (error) { badLength = error.name; }
+            );
+            crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']).then(
+              function (cryptoKey) { gcm = String(cryptoKey.algorithm.name === 'AES-GCM' && cryptoKey.algorithm.length === 256); },
+              function (error) { gcm = error.name; }
+            );
+            ",
+        )?;
+        assert_eq!(eval(&mut realm, "shape")?, "true");
+        assert_eq!(eval(&mut realm, "opened")?, "yes");
+        assert_eq!(eval(&mut realm, "badLength")?, "OperationError");
+        assert_eq!(eval(&mut realm, "gcm")?, "true");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.subtle.generateKey.call({}, { name: 'AES-CBC', length: 128 }, false, ['encrypt']); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(eval(&mut realm, "crypto.subtle.generateKey.length")?, "3");
         Ok(())
     }
 

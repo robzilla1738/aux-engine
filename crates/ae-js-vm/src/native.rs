@@ -4519,6 +4519,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto,
         array_proto,
     )?;
+    // Spec: Web Cryptography API Level 2 §10 and §14.2. The first slice is
+    // `crypto.subtle.digest` for the four SHA algorithms.
+    crate::exec::subtle_crypto::install(scope, global, object_proto, function_proto, string_proto)?;
     // Spec: WHATWG HTML §8.6 (`WindowOrWorkerGlobalScope` timers). Timers are
     // deterministic by construction: the host owns the clock and pumps
     // `Realm::run_due_timers`, so the queue starts empty at clock 0 with the
@@ -4894,6 +4897,9 @@ pub(crate) fn call<'gc>(
         ),
         id if crate::exec::text_codec::owns(id) => {
             crate::exec::text_codec::call(vm, id, this, args, new_target, construct)
+        }
+        id if crate::exec::subtle_crypto::owns(id) => {
+            crate::exec::subtle_crypto::call(vm, id, this, args, construct)
         }
         id if crate::exec::css_style::owns(id) => crate::exec::css_style::call(vm, id, this, args),
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(

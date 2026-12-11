@@ -188,6 +188,7 @@ dependencies = [
  "ae-js-bytecode",
  "ae-js-syntax",
  "ae-regex",
+ "ae-storage",
  "ae-url",
  "ae-wasm",
  "fixed_decimal",

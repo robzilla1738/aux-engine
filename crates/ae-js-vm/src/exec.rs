@@ -2032,6 +2032,7 @@ mod safepoint;
 mod selection;
 mod shadow;
 mod structured_clone;
+pub(crate) mod subtle_crypto;
 pub(crate) mod text_codec;
 mod timers;
 pub(crate) mod wasm_api;

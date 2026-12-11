@@ -7,6 +7,7 @@
 pub mod anchor;
 pub mod animation;
 pub mod color;
+pub mod color_layers;
 pub mod color_mix;
 pub mod conditional;
 pub mod contain;

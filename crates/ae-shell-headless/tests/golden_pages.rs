@@ -8,7 +8,7 @@
 //! # Determinism
 //!
 //! The encoder in `src/render.rs` writes a fixed chunk sequence (`IHDR`, `IDAT`, `IEND`),
-//! a stored-DEFLATE zlib stream, and CRC/Adler checksums derived only from the pixels. It
+//! one fixed-Huffman DEFLATE block, and CRC/Adler checksums derived only from the pixels. It
 //! writes no timestamp or generator ancillary chunks, so identical pixels always encode to
 //! identical bytes. The CPU rasterizer is a scalar reference path; if a future revision
 //! changes its rounding, the goldens change with it and must be regenerated:
@@ -374,7 +374,8 @@ fn render_fixture(fixture: &Fixture) -> Result<RenderedPage, Box<dyn std::error:
     let path = fixture_path(fixture.stem);
     let html = std::fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let page = render_html(&html, RenderOptions::new(f64::from(FIXTURE_WIDTH)))?;
+    let options = RenderOptions::new(f64::from(FIXTURE_WIDTH));
+    let page = render_html(&html, &options)?;
     Ok(page)
 }
 
@@ -554,7 +555,8 @@ fn hello_letters_render_distinct_ink_columns() -> TestResult {
                 html, body { margin: 0; width: 100px }\
                 p { margin: 0; font-size: 20px; line-height: 24px }\
                 </style></head><body><p>Hello</p></body></html>";
-    let page = render_html(html, RenderOptions::new(100.0))?;
+    let options = RenderOptions::new(100.0);
+    let page = render_html(html, &options)?;
     assert_eq!(
         page.diagnostics.glyph_masks, 4,
         "'Hello' has four distinct glyphs"

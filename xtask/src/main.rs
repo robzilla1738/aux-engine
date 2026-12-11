@@ -26,8 +26,9 @@ fn run() -> Result<(), String> {
     match command {
         "verify" => run_verify(&root),
         "ledger" => run_ledger(&root),
+        "perf" => run_perf(&root),
         other => Err(format!(
-            "unknown xtask command '{other}' (expected 'verify' or 'ledger')"
+            "unknown xtask command '{other}' (expected 'verify', 'ledger', or 'perf')"
         )),
     }
 }
@@ -38,6 +39,53 @@ fn workspace_root() -> Result<PathBuf, String> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "could not determine workspace root".to_owned())
+}
+
+/// Runs the pinned-lab proxies and budget gates (`cargo xtask perf`).
+///
+/// Spec: Aux Engine SPEC §1 and §23; see `docs/perf-lab.md`. `--enforce`
+/// fails when a measured gate fails; the spare gate is skipped without a
+/// built `ae-renderer` binary and the RSS ratio gate stays pending without
+/// lab-supplied figures.
+fn run_perf(root: &Path) -> Result<(), String> {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut enforce = false;
+    let mut out = root.join("target/perf-lab-report.json");
+    let mut rest = env::args().skip(2);
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--enforce" => enforce = true,
+            "--out" => {
+                let value = rest
+                    .next()
+                    .ok_or_else(|| "cargo xtask perf --out needs a value".to_owned())?;
+                out = root.join(value);
+            }
+            other => return Err(format!("unknown cargo xtask perf argument '{other}'")),
+        }
+    }
+    run_step(
+        root,
+        &cargo,
+        &[
+            "build",
+            "--release",
+            "-p",
+            "ae-testing",
+            "--bin",
+            "perf_lab",
+        ],
+    )?;
+    let bin = root.join("target/release/perf_lab");
+    let bin_str = bin.display().to_string();
+    let out_str = out.display().to_string();
+    if enforce {
+        run_step(root, &bin_str, &["--out", &out_str, "--enforce"])?;
+    } else {
+        run_step(root, &bin_str, &["--out", &out_str])?;
+    }
+    println!("Perf lab report: {}", out.display());
+    Ok(())
 }
 
 fn run_ledger(root: &Path) -> Result<(), String> {

@@ -30,7 +30,9 @@ pub use tokenizer::{
     UnitDoctypeToken, UnitTagToken, UnitToken, UnitsText,
 };
 pub use tree_builder::{
-    FragmentContext, FragmentNamespace, HtmlParseError, HtmlParseResult, HtmlParserFailure,
-    HtmlParserOptions, InsertionMode, parse_document, parse_document_with_options, parse_fragment,
-    parse_fragment_context, parse_fragment_context_with_options, parse_fragment_with_options,
+    FragmentContext, FragmentNamespace, HostError, HtmlParseError, HtmlParseResult,
+    HtmlParserFailure, HtmlParserOptions, InsertionMode, ScriptHost, ScriptHostError,
+    parse_document, parse_document_with_options, parse_document_with_script_host, parse_fragment,
+    parse_fragment_context, parse_fragment_context_with_options,
+    parse_fragment_context_with_script_host, parse_fragment_with_options,
 };

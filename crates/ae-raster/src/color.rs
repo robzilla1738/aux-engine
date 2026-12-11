@@ -178,20 +178,6 @@ impl PremulLinearColor {
         }
     }
 
-    /// Porter-Duff source-over compositing in premultiplied form.
-    ///
-    /// Spec: Compositing and Blending Level 1 §5.1 (`source-over`).
-    #[must_use]
-    pub(crate) fn source_over(self, dst: Self) -> Self {
-        let inv_src_a = 1.0 - self.a;
-        Self {
-            r: self.r + (dst.r * inv_src_a),
-            g: self.g + (dst.g * inv_src_a),
-            b: self.b + (dst.b * inv_src_a),
-            a: self.a + (dst.a * inv_src_a),
-        }
-    }
-
     /// Converts back to straight alpha for final encoding. Fully transparent
     /// pixels have indeterminate straight color and canonically become black.
     #[must_use]
@@ -314,6 +300,31 @@ pub fn srgb_decode(value: f32) -> f32 {
         return value / 12.92;
     }
     sign * ((abs + 0.055) / 1.055).powf(2.4)
+}
+
+/// `invert(amount)` on one straight color channel.
+///
+/// Spec: CSS Filter Effects 1 §9. The transfer runs on gamma-encoded sRGB.
+/// `0` and `1` stay on those endpoints, because the binary32 evaluation of the
+/// sRGB encode of `1` is one ULP under `1` and would otherwise invert to a
+/// nonzero residue.
+#[allow(clippy::float_cmp)]
+#[must_use]
+pub fn invert_channel(linear: f32, amount: f32) -> f32 {
+    if amount == 0.0 {
+        return linear;
+    }
+    let encoded = if linear == 0.0 || linear == 1.0 {
+        linear
+    } else {
+        srgb_encode(linear)
+    };
+    let transferred = (encoded + amount * (1.0 - 2.0 * encoded)).clamp(0.0, 1.0);
+    if transferred == 0.0 || transferred == 1.0 {
+        transferred
+    } else {
+        srgb_decode(transferred)
+    }
 }
 
 /// Encodes the sRGB electro-optical transfer function.

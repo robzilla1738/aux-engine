@@ -4,7 +4,9 @@
 //! The corpus is copied verbatim from <https://github.com/html5lib/html5lib-tests>.
 
 use ae_html::{
-    HtmlParserOptions, Namespace, parse_document_with_options, parse_fragment_with_options,
+    FragmentContext, HtmlParserOptions, Namespace, ScriptHostError, parse_document_with_options,
+    parse_document_with_script_host, parse_fragment_context_with_script_host,
+    parse_fragment_with_options,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,10 @@ fn run_case(case: &Case) -> Result<(), String> {
     if let Some(script) = case.script {
         options.scripting_enabled = script;
     }
+    // Scripted fixtures execute parser-inserted scripts through the fixture
+    // host (`document.write` splicing plus the fixture DOM surface); anything
+    // outside the host language fails loudly instead of parsing silently.
+    let use_host = options.scripting_enabled;
     let result = if let Some(context) = &case.fragment {
         let context = context.trim();
         let (ns, tag) = if let Some(rest) = context.strip_prefix("svg ") {
@@ -106,11 +112,33 @@ fn run_case(case: &Case) -> Result<(), String> {
         } else {
             (Namespace::Html, context)
         };
-        parse_fragment_with_options(ns, tag, &case.data, options)
+        if use_host {
+            parse_fragment_context_with_script_host(
+                FragmentContext::new(ns, tag),
+                &case.data,
+                options,
+            )
+            .map_err(|error| match error {
+                ScriptHostError::Parse(fatal) => format!("fatal parser failure: {fatal}"),
+                ScriptHostError::Unsupported(detail) => {
+                    format!("script host rejected construct: {detail}")
+                }
+            })?
+        } else {
+            parse_fragment_with_options(ns, tag, &case.data, options)
+                .map_err(|e| format!("fatal parser failure: {e}"))?
+        }
+    } else if use_host {
+        parse_document_with_script_host(&case.data, options).map_err(|error| match error {
+            ScriptHostError::Parse(fatal) => format!("fatal parser failure: {fatal}"),
+            ScriptHostError::Unsupported(detail) => {
+                format!("script host rejected construct: {detail}")
+            }
+        })?
     } else {
         parse_document_with_options(&case.data, options)
-    }
-    .map_err(|e| format!("fatal parser failure: {e}"))?;
+            .map_err(|e| format!("fatal parser failure: {e}"))?
+    };
     let actual = result.document.html5lib_tree_dump().trim_end().to_owned();
     let expected = normalize_expected(&case.expected);
     if actual == expected {
@@ -160,14 +188,14 @@ fn html5lib_tree_construction_corpus() -> Result<(), String> {
     let mut scripted_cases = 0usize;
     let mut failures = Vec::new();
     for file in files {
-        // Scripted fixtures require a JavaScript host because they mutate the document during
-        // parsing. They are deliberately classified rather than silently dropped; this parser-only
-        // harness does not execute them, and the exact count is pinned so corpus changes are visible.
+        // Scripted fixtures execute parser-inserted scripts through the
+        // fixture host (`run_case` enables it whenever scripting is on), so
+        // they run like every other case; the exact count stays pinned so
+        // corpus changes remain visible.
         let scripted = file.components().any(|c| c.as_os_str() == "scripted");
         for case in cases(&file)? {
             if scripted {
                 scripted_cases += 1;
-                continue;
             }
             total += 1;
             let id = format!(

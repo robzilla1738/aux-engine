@@ -41,85 +41,120 @@ impl CpuRasterizer {
         let pixel_count = width
             .checked_mul(height)
             .ok_or_else(|| RasterError::Validation("scene pixel count overflows usize".into()))?;
-        let mut framebuffer = vec![PremulLinearColor::from_straight(scene.background); pixel_count];
+        let mut stack = vec![vec![
+            PremulLinearColor::from_straight(scene.background);
+            pixel_count
+        ]];
 
         for command in &scene.commands {
             match command {
-                DisplayCommand::SolidRect { rect, color, clip } => {
-                    rasterize_rect(
-                        &mut framebuffer,
-                        scene.width,
-                        scene.height,
-                        *rect,
-                        *clip,
-                        |_, _| *color,
-                    )?;
+                DisplayCommand::BeginLayer => {
+                    stack.push(vec![
+                        PremulLinearColor::from_straight(
+                            LinearColor::TRANSPARENT
+                        );
+                        pixel_count
+                    ]);
                 }
-                DisplayCommand::LinearGradientRect {
-                    rect,
-                    gradient,
-                    clip,
-                } => {
-                    gradient.validate()?;
-                    rasterize_rect(
-                        &mut framebuffer,
-                        scene.width,
-                        scene.height,
-                        *rect,
-                        *clip,
-                        |x, y| {
-                            gradient_color(
-                                gradient.x0,
-                                gradient.y0,
-                                gradient.x1,
-                                gradient.y1,
-                                gradient.start_color,
-                                gradient.end_color,
-                                x,
-                                y,
-                            )
-                        },
-                    )?;
+                DisplayCommand::EndLayer { opacity, filter } => {
+                    composite_top_layer(&mut stack, *opacity, *filter)?;
                 }
-                DisplayCommand::FillPath {
-                    path,
-                    fill_rule,
-                    color,
-                    clip,
-                } => {
-                    let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
-                    rasterize_path(
-                        &mut framebuffer,
-                        scene.width,
-                        scene.height,
-                        &segments,
-                        *fill_rule,
-                        *color,
-                        *clip,
-                    )?;
-                }
-                DisplayCommand::GlyphRun {
-                    glyphs,
-                    color,
-                    clip,
-                } => {
-                    rasterize_glyph_run(
-                        &mut framebuffer,
-                        scene.width,
-                        scene.height,
-                        glyphs,
-                        *color,
-                        *clip,
-                    )?;
+                drawn => {
+                    let frame = current_frame(&mut stack)?;
+                    draw_command(frame, scene.width, scene.height, drawn)?;
                 }
             }
         }
+        if stack.len() != 1 {
+            return Err(RasterError::Validation(
+                "opacity layer was not closed".into(),
+            ));
+        }
+        let framebuffer = stack
+            .pop()
+            .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))?;
 
         let mut pixels = Vec::with_capacity(pixel_count.saturating_mul(4));
         for color in framebuffer {
             pixels.extend_from_slice(&color.to_straight().to_rgba8_srgb());
         }
         Image::new(scene.width, scene.height, pixels)
+    }
+}
+
+fn current_frame(
+    stack: &mut [Vec<PremulLinearColor>],
+) -> Result<&mut [PremulLinearColor], RasterError> {
+    stack
+        .last_mut()
+        .map(Vec::as_mut_slice)
+        .ok_or_else(|| RasterError::Validation("raster framebuffer is missing".into()))
+}
+
+fn composite_top_layer(
+    stack: &mut Vec<Vec<PremulLinearColor>>,
+    opacity: f32,
+    filter: crate::scene::LayerFilter,
+) -> Result<(), RasterError> {
+    if stack.len() < 2 {
+        return Err(RasterError::Validation(
+            "opacity layer ended before it began".into(),
+        ));
+    }
+    let Some(layer) = stack.pop() else {
+        return Err(RasterError::Validation(
+            "opacity layer ended before it began".into(),
+        ));
+    };
+    let Some(parent) = stack.last_mut() else {
+        return Err(RasterError::Validation(
+            "opacity layer ended before it began".into(),
+        ));
+    };
+    if parent.len() != layer.len() {
+        return Err(RasterError::Validation(
+            "opacity layer size does not match its parent".into(),
+        ));
+    }
+    for (dst, src) in parent.iter_mut().zip(layer) {
+        let filtered = apply_layer_filter(src, filter);
+        if filtered.a <= 0.0 || opacity <= 0.0 {
+            continue;
+        }
+        *dst = composite_srgb(
+            PremulLinearColor {
+                r: filtered.r * opacity,
+                g: filtered.g * opacity,
+                b: filtered.b * opacity,
+                a: filtered.a * opacity,
+            },
+            *dst,
+        );
+    }
+    Ok(())
+}
+
+/// `invert()` is a component transfer on straight gamma-encoded sRGB. Alpha is
+/// kept. An amount of `0` skips the transfer so an identity filter does not
+/// move samples.
+fn apply_layer_filter(
+    src: PremulLinearColor,
+    filter: crate::scene::LayerFilter,
+) -> PremulLinearColor {
+    let crate::scene::LayerFilter::Invert { amount } = filter else {
+        return src;
+    };
+    if src.a <= 0.0 {
+        return src;
+    }
+    let straight_r = crate::color::invert_channel(src.r / src.a, amount);
+    let straight_g = crate::color::invert_channel(src.g / src.a, amount);
+    let straight_b = crate::color::invert_channel(src.b / src.a, amount);
+    PremulLinearColor {
+        r: straight_r * src.a,
+        g: straight_g * src.a,
+        b: straight_b * src.a,
+        a: src.a,
     }
 }
 
@@ -238,11 +273,37 @@ fn rasterize_path(
     Ok(())
 }
 
+/// Origin and width of the coverage buffer that holds one glyph run.
+struct CoverageSpan {
+    column: u32,
+    row: u32,
+    width: u32,
+}
+
+/// One glyph mask placed on the device grid, clipped to the framebuffer.
+struct PlacedGlyph<'a> {
+    mask: &'a crate::glyph::GlyphMask,
+    origin_x: f32,
+    origin_y: f32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
 /// Composites one placed glyph run over the framebuffer.
+///
+/// Masks in one run share a uniform color (group opacity is already baked into
+/// that color by the painter). Their coverages are source-over combined first,
+/// then the color blends once. Blending each glyph on its own would source-over
+/// the group opacity at every overlap.
 ///
 /// Each mask is sampled bilinearly at the destination pixel centers, so a
 /// fractional pen position keeps its subpixel phase instead of snapping to a whole
 /// pixel (see [`crate::glyph`]).
+///
+/// Spec: Compositing and Blending Level 1 §5.1 (`source-over`); CSS Color 3 §3.2
+/// (opacity applies to the element as one group).
 fn rasterize_glyph_run(
     framebuffer: &mut [PremulLinearColor],
     width: u32,
@@ -251,59 +312,184 @@ fn rasterize_glyph_run(
     color: LinearColor,
     clip: Option<Rect>,
 ) -> Result<(), RasterError> {
-    let premultiplied = PremulLinearColor::from_straight(color);
+    let mut placed = Vec::new();
     for glyph in glyphs {
-        let mask = &glyph.mask;
-        if mask.is_empty() {
-            continue;
+        if let Some(span) = place_glyph(glyph, clip, width, height)? {
+            placed.push(span);
         }
-        let origin_x = glyph.x + mask_offset(mask.left);
-        let origin_y = glyph.y + mask_offset(mask.top);
-        if !origin_x.is_finite() || !origin_y.is_finite() {
-            return Err(RasterError::Validation(
-                "glyph placement resolves to a non-finite origin".into(),
-            ));
-        }
-        let mut bounds = Rect {
-            x0: origin_x - 1.0,
-            y0: origin_y - 1.0,
-            x1: origin_x + exact_u32_to_f32(mask.width) + 1.0,
-            y1: origin_y + exact_u32_to_f32(mask.height) + 1.0,
-        };
-        if let Some(clip) = clip {
-            let Some(intersection) = bounds.intersection(clip) else {
-                continue;
-            };
-            bounds = intersection;
-        }
-        let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
-            continue;
-        };
-        for y in y0..y1 {
-            let center_y = exact_u32_to_f32(y) + 0.5;
-            if clip.is_some_and(|clip| center_y < clip.y0 || center_y >= clip.y1) {
+    }
+    let Some((x0, y0, x1, y1)) = union_span(&placed) else {
+        return Ok(());
+    };
+    let premultiplied = PremulLinearColor::from_straight(color);
+    // A zero-alpha run cannot change a pixel. Non-finite origins were already rejected.
+    if premultiplied.a <= 0.0 {
+        return Ok(());
+    }
+    let span_w = x1 - x0;
+    let span_h = y1 - y0;
+    let len = usize::try_from(span_w)
+        .ok()
+        .and_then(|w| usize::try_from(span_h).ok()?.checked_mul(w))
+        .ok_or_else(|| RasterError::Validation("glyph coverage buffer overflows usize".into()))?;
+    let mut coverage = vec![0.0_f32; len];
+    let span = CoverageSpan {
+        column: x0,
+        row: y0,
+        width: span_w,
+    };
+    for glyph in &placed {
+        accumulate_glyph_coverage(&mut coverage, &span, glyph, clip)?;
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let sample = coverage_at(&coverage, x - x0, y - y0, span_w)?;
+            if sample == 0.0 {
                 continue;
             }
-            for x in x0..x1 {
-                let center_x = exact_u32_to_f32(x) + 0.5;
-                if clip.is_some_and(|clip| center_x < clip.x0 || center_x >= clip.x1) {
-                    continue;
-                }
-                let coverage = mask.sample(center_x - origin_x, center_y - origin_y);
-                if coverage == 0.0 {
-                    continue;
-                }
-                blend_pixel(
-                    framebuffer,
-                    width,
-                    x,
-                    y,
-                    premultiplied.scaled_coverage(coverage),
-                )?;
-            }
+            blend_pixel(
+                framebuffer,
+                width,
+                x,
+                y,
+                premultiplied.scaled_coverage(sample),
+            )?;
         }
     }
     Ok(())
+}
+
+/// Resolves one glyph onto the pixels it can touch.
+///
+/// Empty masks are skipped. A non-finite pen is rejected before any pixel is written.
+fn place_glyph(
+    glyph: &GlyphPlacement,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Result<Option<PlacedGlyph<'_>>, RasterError> {
+    let mask = glyph.mask.as_ref();
+    if mask.is_empty() {
+        return Ok(None);
+    }
+    let origin_x = glyph.x + mask_offset(mask.left);
+    let origin_y = glyph.y + mask_offset(mask.top);
+    if !origin_x.is_finite() || !origin_y.is_finite() {
+        return Err(RasterError::Validation(
+            "glyph placement resolves to a non-finite origin".into(),
+        ));
+    }
+    let mut bounds = Rect {
+        x0: origin_x - 1.0,
+        y0: origin_y - 1.0,
+        x1: origin_x + exact_u32_to_f32(mask.width) + 1.0,
+        y1: origin_y + exact_u32_to_f32(mask.height) + 1.0,
+    };
+    if let Some(clip) = clip {
+        let Some(intersection) = bounds.intersection(clip) else {
+            return Ok(None);
+        };
+        bounds = intersection;
+    }
+    let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
+        return Ok(None);
+    };
+    Ok(Some(PlacedGlyph {
+        mask,
+        origin_x,
+        origin_y,
+        x0,
+        y0,
+        x1,
+        y1,
+    }))
+}
+
+/// Pixel span covering every placed glyph. `None` when nothing was placed.
+fn union_span(placed: &[PlacedGlyph<'_>]) -> Option<(u32, u32, u32, u32)> {
+    let first = placed.first()?;
+    let mut x0 = first.x0;
+    let mut y0 = first.y0;
+    let mut x1 = first.x1;
+    let mut y1 = first.y1;
+    for glyph in placed.iter().skip(1) {
+        x0 = x0.min(glyph.x0);
+        y0 = y0.min(glyph.y0);
+        x1 = x1.max(glyph.x1);
+        y1 = y1.max(glyph.y1);
+    }
+    Some((x0, y0, x1, y1))
+}
+
+/// Source-over one glyph's mask into the run's coverage buffer.
+///
+/// `acc = acc + c * (1 - acc)`. Identical ink is commutative, so glyph order does
+/// not change the combined coverage of one uniform color.
+fn accumulate_glyph_coverage(
+    coverage: &mut [f32],
+    span: &CoverageSpan,
+    glyph: &PlacedGlyph<'_>,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    for y in glyph.y0..glyph.y1 {
+        let center_y = exact_u32_to_f32(y) + 0.5;
+        if clip.is_some_and(|clip| center_y < clip.y0 || center_y >= clip.y1) {
+            continue;
+        }
+        for x in glyph.x0..glyph.x1 {
+            let center_x = exact_u32_to_f32(x) + 0.5;
+            if clip.is_some_and(|clip| center_x < clip.x0 || center_x >= clip.x1) {
+                continue;
+            }
+            let sample = glyph
+                .mask
+                .sample(center_x - glyph.origin_x, center_y - glyph.origin_y);
+            if sample == 0.0 {
+                continue;
+            }
+            let slot = coverage_slot(coverage, x - span.column, y - span.row, span.width)?;
+            *slot += sample * (1.0 - *slot);
+        }
+    }
+    Ok(())
+}
+
+/// Coverage stored for one pixel of the run's union span.
+fn coverage_at(
+    coverage: &[f32],
+    local_x: u32,
+    local_y: u32,
+    span_w: u32,
+) -> Result<f32, RasterError> {
+    let index = coverage_index(local_x, local_y, span_w)?;
+    coverage.get(index).copied().ok_or_else(|| {
+        RasterError::Validation("glyph coverage index outside the run buffer".into())
+    })
+}
+
+/// Mutable coverage for one pixel of the run's union span.
+fn coverage_slot(
+    coverage: &mut [f32],
+    local_x: u32,
+    local_y: u32,
+    span_w: u32,
+) -> Result<&mut f32, RasterError> {
+    let index = coverage_index(local_x, local_y, span_w)?;
+    coverage.get_mut(index).ok_or_else(|| {
+        RasterError::Validation("glyph coverage index outside the run buffer".into())
+    })
+}
+
+fn coverage_index(local_x: u32, local_y: u32, span_w: u32) -> Result<usize, RasterError> {
+    let x = usize::try_from(local_x)
+        .map_err(|_| RasterError::Validation("glyph coverage x does not fit usize".into()))?;
+    let y = usize::try_from(local_y)
+        .map_err(|_| RasterError::Validation("glyph coverage y does not fit usize".into()))?;
+    let width = usize::try_from(span_w)
+        .map_err(|_| RasterError::Validation("glyph coverage width does not fit usize".into()))?;
+    y.checked_mul(width)
+        .and_then(|row| row.checked_add(x))
+        .ok_or_else(|| RasterError::Validation("glyph coverage index overflows usize".into()))
 }
 
 /// Converts a mask offset to binary32. Mask edges are bounded by the atlas, so the
@@ -313,6 +499,162 @@ fn mask_offset(value: i32) -> f32 {
     #[allow(clippy::cast_precision_loss)] // bounded by the glyph atlas edge limit
     let converted = value as f32;
     converted
+}
+
+/// Blits an sRGB image over the destination rect with nearest-neighbour
+/// sampling, premultiplied source-over compositing, and an effect opacity.
+///
+/// Spec: CSS Images 3 §5.3 (default object sizing maps the whole image onto
+/// the destination); Compositing and Blending Level 1 §5.1 (`source-over`).
+#[allow(clippy::too_many_arguments)]
+fn rasterize_image(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    image: &Image,
+    opacity: f32,
+    clip: Option<Rect>,
+) -> Result<(), RasterError> {
+    if image.width == 0 || image.height == 0 || !(0.0..=1.0).contains(&opacity) {
+        return Err(RasterError::Validation(
+            "image blit is not representable".into(),
+        ));
+    }
+    if opacity == 0.0 {
+        return Ok(());
+    }
+    let mut bounds = rect;
+    if let Some(clip) = clip {
+        let Some(intersection) = bounds.intersection(clip) else {
+            return Ok(());
+        };
+        bounds = intersection;
+    }
+    let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
+        return Ok(());
+    };
+    let dest_w = rect.x1 - rect.x0;
+    let dest_h = rect.y1 - rect.y0;
+    if !dest_w.is_finite() || !dest_h.is_finite() || dest_w <= 0.0 || dest_h <= 0.0 {
+        return Ok(());
+    }
+    let src_w = exact_u32_to_f32(image.width);
+    let src_h = exact_u32_to_f32(image.height);
+    for y in y0..y1 {
+        let center_y = exact_u32_to_f32(y) + 0.5;
+        if clip.is_some_and(|clip| center_y < clip.y0 || center_y >= clip.y1) {
+            continue;
+        }
+        let src_y = ((center_y - rect.y0) / dest_h * src_h)
+            .floor()
+            .clamp(0.0, src_h - 1.0);
+        for x in x0..x1 {
+            let center_x = exact_u32_to_f32(x) + 0.5;
+            if clip.is_some_and(|clip| center_x < clip.x0 || center_x >= clip.x1) {
+                continue;
+            }
+            let src_x = ((center_x - rect.x0) / dest_w * src_w)
+                .floor()
+                .clamp(0.0, src_w - 1.0);
+            // `src_x`/`src_y` are clamped to `[0, dimension - 1]` above, so the
+            // casts below are non-negative by construction.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (sx, sy) = (src_x as u32, src_y as u32);
+            let Some(pixel) = image.pixel(sx, sy) else {
+                continue;
+            };
+            let color = crate::color::Color::srgb(
+                f32::from(pixel[0]) / 255.0,
+                f32::from(pixel[1]) / 255.0,
+                f32::from(pixel[2]) / 255.0,
+                f32::from(pixel[3]) / 255.0 * opacity,
+            )
+            .map_err(|_| RasterError::Validation("image pixel is not representable".into()))?;
+            blend_pixel(
+                framebuffer,
+                width,
+                x,
+                y,
+                PremulLinearColor::from_straight(color.to_linear_srgb()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Draws one display-list command into the working framebuffer.
+///
+/// Split from [`CpuRasterizer::rasterize`] so the top-level loop stays a
+/// readable dispatch instead of one long function.
+fn draw_command(
+    framebuffer: &mut [PremulLinearColor],
+    width: u32,
+    height: u32,
+    command: &DisplayCommand,
+) -> Result<(), RasterError> {
+    match command {
+        DisplayCommand::SolidRect { rect, color, clip } => {
+            rasterize_rect(framebuffer, width, height, *rect, *clip, |_, _| *color)?;
+        }
+        DisplayCommand::LinearGradientRect {
+            rect,
+            gradient,
+            clip,
+        } => {
+            gradient.validate()?;
+            rasterize_rect(framebuffer, width, height, *rect, *clip, |x, y| {
+                gradient_color(
+                    gradient.x0,
+                    gradient.y0,
+                    gradient.x1,
+                    gradient.y1,
+                    gradient.start_color,
+                    gradient.end_color,
+                    x,
+                    y,
+                )
+            })?;
+        }
+        DisplayCommand::FillPath {
+            path,
+            fill_rule,
+            color,
+            clip,
+        } => {
+            let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
+            rasterize_path(
+                framebuffer,
+                width,
+                height,
+                &segments,
+                *fill_rule,
+                *color,
+                *clip,
+            )?;
+        }
+        DisplayCommand::GlyphRun {
+            glyphs,
+            color,
+            clip,
+        } => {
+            rasterize_glyph_run(framebuffer, width, height, glyphs, *color, *clip)?;
+        }
+        DisplayCommand::Image {
+            rect,
+            image,
+            opacity,
+            clip,
+        } => {
+            rasterize_image(framebuffer, width, height, *rect, image, *opacity, *clip)?;
+        }
+        DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {
+            return Err(RasterError::Validation(
+                "opacity layers are applied around drawing commands".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn blend_pixel(
@@ -342,8 +684,59 @@ fn blend_pixel(
             "pixel index outside framebuffer".into(),
         ));
     };
-    *slot = color.source_over(dst);
+    *slot = composite_srgb(color, dst);
     Ok(())
+}
+
+/// Porter-Duff source-over performed in sRGB-encoded space.
+///
+/// Spec: Compositing and Blending Level 1 §5.1 (`source-over`); the CSS
+/// compositing color space defaults to sRGB, so a translucent gray over
+/// white is `0.4*102 + 0.6*255 = 194` (WPT `hsla-clamp`), not the
+/// linear-light `211` a linear blend would produce. Transparent pixels keep
+/// the canonical transparent-black form.
+fn composite_srgb(src: PremulLinearColor, dst: PremulLinearColor) -> PremulLinearColor {
+    if src.a <= 0.0 {
+        return dst;
+    }
+    // Straighten both sides; a zero alpha carries no color by construction.
+    let src_a = src.a.clamp(0.0, 1.0);
+    let (sr, sg, sb) = if src_a <= 0.0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (
+            crate::color::srgb_encode(src.r / src_a),
+            crate::color::srgb_encode(src.g / src_a),
+            crate::color::srgb_encode(src.b / src_a),
+        )
+    };
+    let dst_a = dst.a.clamp(0.0, 1.0);
+    let (dr, dg, db) = if dst_a <= 0.0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (
+            crate::color::srgb_encode(dst.r / dst_a),
+            crate::color::srgb_encode(dst.g / dst_a),
+            crate::color::srgb_encode(dst.b / dst_a),
+        )
+    };
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a <= 0.0 {
+        return PremulLinearColor {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+    }
+    let mix = |s: f32, d: f32| (s * src_a + d * dst_a * (1.0 - src_a)) / out_a;
+    let (or, og, ob) = (mix(sr, dr), mix(sg, dg), mix(sb, db));
+    PremulLinearColor {
+        r: crate::color::srgb_decode(or) * out_a,
+        g: crate::color::srgb_decode(og) * out_a,
+        b: crate::color::srgb_decode(ob) * out_a,
+        a: out_a,
+    }
 }
 
 /// Conservative pixel footprint overlap for an axis-aligned rectangle.
@@ -444,7 +837,7 @@ fn crossing_parity(x: f32, y: f32, segments: &[LineSegment]) -> bool {
 mod tests {
     use super::*;
     use crate::path::Path;
-    use crate::scene::DisplayCommand;
+    use crate::scene::{DisplayCommand, LayerFilter};
 
     #[test]
     fn integer_rect_produces_exact_pixels() -> Result<(), RasterError> {
@@ -465,6 +858,102 @@ mod tests {
         assert_eq!(image.pixel(2, 2), Some([255, 0, 0, 255]));
         assert_eq!(image.pixel(3, 3), Some([0, 0, 0, 0]));
         Ok(())
+    }
+
+    #[test]
+    fn overlapping_opacity_group_stays_uniform() -> Result<(), RasterError> {
+        let blue = LinearColor::new(0.0, 0.0, 1.0, 1.0)?;
+        let left = Rect::new(0.0, 0.0, 10.0, 10.0)?;
+        let right = Rect::new(5.0, 0.0, 15.0, 10.0)?;
+        let grouped = DisplayScene::new(
+            20,
+            10,
+            LinearColor::WHITE,
+            vec![
+                DisplayCommand::BeginLayer,
+                DisplayCommand::SolidRect {
+                    rect: left,
+                    color: blue,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: right,
+                    color: blue,
+                    clip: None,
+                },
+                DisplayCommand::EndLayer {
+                    opacity: 0.5,
+                    filter: LayerFilter::None,
+                },
+            ],
+        )?;
+        let single = DisplayScene::new(
+            20,
+            10,
+            LinearColor::WHITE,
+            vec![DisplayCommand::SolidRect {
+                rect: left,
+                color: LinearColor::new(0.0, 0.0, 1.0, 0.5)?,
+                clip: None,
+            }],
+        )?;
+        let grouped = CpuRasterizer::new().rasterize(&grouped)?;
+        let single = CpuRasterizer::new().rasterize(&single)?;
+        let sample = single.pixel(2, 2);
+        assert_eq!(grouped.pixel(2, 2), sample);
+        assert_eq!(grouped.pixel(7, 2), sample);
+        assert_eq!(grouped.pixel(12, 2), sample);
+
+        let per_item = DisplayScene::new(
+            20,
+            10,
+            LinearColor::WHITE,
+            vec![
+                DisplayCommand::SolidRect {
+                    rect: left,
+                    color: LinearColor::new(0.0, 0.0, 1.0, 0.5)?,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: right,
+                    color: LinearColor::new(0.0, 0.0, 1.0, 0.5)?,
+                    clip: None,
+                },
+            ],
+        )?;
+        let per_item = CpuRasterizer::new().rasterize(&per_item)?;
+        assert_ne!(grouped.pixel(7, 2), per_item.pixel(7, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn invert_of_opaque_yellow_is_blue() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            4,
+            4,
+            LinearColor::TRANSPARENT,
+            vec![
+                DisplayCommand::BeginLayer,
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(0.0, 0.0, 4.0, 4.0)?,
+                    color: LinearColor::new(1.0, 1.0, 0.0, 1.0)?,
+                    clip: None,
+                },
+                DisplayCommand::EndLayer {
+                    opacity: 1.0,
+                    filter: LayerFilter::Invert { amount: 1.0 },
+                },
+            ],
+        )?;
+        let image = CpuRasterizer::new().rasterize(&scene)?;
+        assert_eq!(image.pixel(1, 1), Some([0, 0, 255, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_must_be_closed() {
+        let opened = DisplayScene::new(1, 1, LinearColor::WHITE, vec![DisplayCommand::BeginLayer]);
+        assert!(opened.is_err());
     }
 
     #[test]
@@ -521,6 +1010,74 @@ mod tests {
         assert_eq!(image.pixel(4, 4), Some([0, 0, 0, 255]));
         assert_eq!(image.pixel(2, 2), Some([255, 255, 255, 255]));
         assert_eq!(image.pixel(5, 3), Some([255, 255, 255, 255]));
+        Ok(())
+    }
+
+    /// Overlapping masks of one translucent run blend the group opacity once.
+    ///
+    /// Spec: CSS Color 3 §3.2. Two fully covered pixels of black at alpha 0.5
+    /// over white must match a single glyph. Source-over of the color twice
+    /// would darken the overlap (0.5 over 0.5 is 0.75).
+    #[test]
+    fn overlapping_translucent_glyphs_blend_as_one_group() -> Result<(), RasterError> {
+        let color = LinearColor::new(0.0, 0.0, 0.0, 0.5)?;
+        let wide = std::sync::Arc::new(crate::glyph::GlyphMask {
+            left: 0,
+            top: 0,
+            width: 2,
+            height: 1,
+            coverage: vec![255, 255],
+        });
+        let overlap = std::sync::Arc::new(crate::glyph::GlyphMask {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            coverage: vec![255],
+        });
+        let once = DisplayScene::new(
+            3,
+            1,
+            LinearColor::WHITE,
+            vec![DisplayCommand::GlyphRun {
+                glyphs: vec![GlyphPlacement {
+                    mask: wide.clone(),
+                    x: 0.0,
+                    y: 0.0,
+                }],
+                color,
+                clip: None,
+            }],
+        )?;
+        let twice = DisplayScene::new(
+            3,
+            1,
+            LinearColor::WHITE,
+            vec![DisplayCommand::GlyphRun {
+                glyphs: vec![
+                    GlyphPlacement {
+                        mask: wide,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    GlyphPlacement {
+                        mask: overlap,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                ],
+                color,
+                clip: None,
+            }],
+        )?;
+        let single = CpuRasterizer::new().rasterize(&once)?;
+        let grouped = CpuRasterizer::new().rasterize(&twice)?;
+        let ink = single.pixel(0, 0);
+        assert_eq!(grouped.pixel(0, 0), ink);
+        assert_eq!(grouped.pixel(1, 0), single.pixel(1, 0));
+        assert_eq!(grouped.pixel(2, 0), Some([255, 255, 255, 255]));
+        assert_ne!(ink, Some([0, 0, 0, 255]));
+        assert_ne!(ink, Some([255, 255, 255, 255]));
         Ok(())
     }
 

@@ -231,8 +231,14 @@ impl ClipTree {
 pub enum FilterEffect {
     /// No filter graph effect.
     None,
+    /// `invert(amount)` component transfer. `amount` is the CSS number
+    /// (`1` is `100%`). Applied when the group is composited.
+    Invert {
+        /// Transfer amount. `0` leaves samples unchanged.
+        amount: f32,
+    },
     /// Gaussian blur radius in CSS pixels. Modelled but rejected by lowering
-    /// until Tier C render-graph effects land.
+    /// until a blur rasterizer exists.
     Blur {
         /// Gaussian standard deviation.
         radius: f32,

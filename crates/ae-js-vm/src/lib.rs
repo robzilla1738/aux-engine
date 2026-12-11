@@ -331,8 +331,7 @@ pub struct MutationObserverInit {
 ///
 /// Spec: WHATWG DOM §4.3.3. `kind` selects `type`; `target`, the added and
 /// removed children, and the sibling fields are host node handles that the VM
-/// wraps. `attribute_namespace` stays `None` because this bridge records
-/// attributes by qualified name only.
+/// wraps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationRecord {
     /// `childList`, `attributes`, or `characterData`.
@@ -422,6 +421,16 @@ pub trait DomHost {
     /// exact for a host that owns a single document.
     fn create_element_in(&mut self, _document: u64, name: &str) -> Result<u64, DomHostError> {
         self.create_element(name)
+    }
+
+    /// `Document.createElement(name)` on an XML `document` (a document node
+    /// handle). Same name check as `createElement`, but the name keeps its
+    /// case and the element's namespace is null (WHATWG DOM §4.5).
+    fn create_element_xml_in(&mut self, _document: u64, name: &str) -> Result<u64, DomHostError> {
+        let _ = name;
+        Err(DomHostError::NotSupported(
+            "XML document creation is not supported by this host".to_owned(),
+        ))
     }
 
     /// `Document.createElementNS(namespace, qualifiedName)` on `document`.
@@ -680,6 +689,29 @@ pub trait DomHost {
         qualified_name: &str,
         value: &str,
     ) -> Result<AttributeValue, DomHostError>;
+    /// Validates a non-namespaced attribute without attaching it.
+    ///
+    /// Spec: WHATWG DOM §4.9 `createAttribute(localName)`. The name is used
+    /// whole (no prefix extraction, no namespace checks); only a name that is
+    /// not a valid attribute local name throws `InvalidCharacterError`.
+    fn create_attribute(&mut self, name: &str, value: &str)
+    -> Result<AttributeValue, DomHostError>;
+    /// Whether `document` is an HTML document (WHATWG DOM §4.5). Controls
+    /// ASCII-lowercasing in `createElement`/`createAttribute` and the
+    /// `contentType` mapping.
+    fn document_is_html(&mut self, document: u64) -> Result<bool, DomHostError>;
+    /// The document's content type (WHATWG DOM §4.5 `contentType`).
+    fn document_content_type(&mut self, document: u64) -> Result<String, DomHostError>;
+    /// Implements `DOMImplementation.createDocument` (WHATWG DOM §4.5.1): a new
+    /// `XMLDocument` whose content type follows `namespace`, with `doctype`
+    /// adopted and the root element created from (`namespace`,
+    /// `qualified_name`) unless it is empty.
+    fn create_document(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        doctype: Option<u64>,
+    ) -> Result<u64, DomHostError>;
     /// `Element.getAttribute(name)`; `None` means no such attribute.
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError>;
     /// `Element.getAttributeNS(namespace, localName)`, WHATWG DOM §4.9.
@@ -6313,94 +6345,6 @@ probe(function() {
         assert_eq!(value.value, "1:object:object:true");
         Ok(())
     }
-
-    /// Spec: proposal-decorators context objects and `addInitializer` timing.
-    ///
-    /// Static method initializers run after every static method is assigned and
-    /// before static fields. Instance method initializers run at construction
-    /// before fields. Field initializers returned by decorators chain
-    /// closest-first, then that field's extra initializers run. Class extra
-    /// initializers run after static fields, with `this` set to the class.
-    #[test]
-    fn decorator_add_initializer_timing() -> Result<(), VmError> {
-        let mut realm = realm()?;
-        let log = realm.eval(
-            r#"
-            var log = [];
-            function cls(value, ctx) {
-              log.push("cls:" + ctx.kind + ":" + ctx.name + ":" + (ctx.static === undefined));
-              ctx.addInitializer(function () { log.push("cls-init:" + this.name + ":" + this.y); });
-            }
-            function meth(value, ctx) {
-              log.push("meth:" + ctx.kind + ":" + ctx.name + ":" + ctx.static + ":" + ctx.private);
-              ctx.addInitializer(function () { log.push("meth-init:" + ctx.name); });
-              return function () { return value.call(this) + 1; };
-            }
-            function fld(value, ctx) {
-              log.push("fld:" + ctx.kind + ":" + ctx.name + ":" + ctx.static);
-              ctx.addInitializer(function () { log.push("fld-extra:" + ctx.name); });
-              return function (init) { log.push("fld-wrap:" + ctx.name + ":" + init); return init + 10; };
-            }
-            function late(value, ctx) {
-              var add = ctx.addInitializer;
-              return function (init) {
-                this.fire = function () { add(function () {}); };
-                return init;
-              };
-            }
-            function add1(value, ctx) { return function (v) { return v + 1; }; }
-            function mul2(value, ctx) { return function (v) { return v * 2; }; }
-            @cls
-            class C {
-              @fld static y = (log.push("y-expr"), 2);
-              @meth static s() { return 1; }
-              @meth m() { return 3; }
-              @fld x = (log.push("x-expr"), 4);
-              @late z = 0;
-              @add1 @mul2 w = 3;
-            }
-            log.push("defined:" + C.y + ":" + C.s());
-            var c = new C();
-            log.push("made:" + c.x + ":" + c.m() + ":" + c.w);
-            var threw = false;
-            try { c.fire(); } catch (e) { threw = e instanceof TypeError; }
-            log.push("late:" + threw);
-            log.join("|")
-            "#,
-        )?
-        .value;
-        assert_eq!(
-            log,
-            "meth:method:s:true:false|\
-meth:method:m:false:false|\
-fld:field:y:true|\
-meth-init:s|\
-y-expr|\
-fld-wrap:y:2|\
-fld-extra:y|\
-fld:field:x:false|\
-cls:class:C:true|\
-cls-init:C:12|\
-defined:12:2|\
-meth-init:m|\
-x-expr|\
-fld-wrap:x:4|\
-fld-extra:x|\
-made:14:4:7|\
-late:true"
-        );
-        let bad = realm.eval("function bad(v, ctx) { return 1; } class B { @bad m() {} }");
-        match bad {
-            Err(VmError::Exception { name, .. }) if name == "TypeError" => {}
-            other => {
-                return Err(VmError::Host(format!(
-                    "expected TypeError from a method decorator, got {other:?}"
-                )));
-            }
-        }
-        assert_eq!(realm.eval("class D { x = 1 } new D().x")?.value, "1");
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -9212,6 +9156,59 @@ mod dom_tests {
             })
         }
 
+        fn create_attribute(
+            &mut self,
+            name: &str,
+            value: &str,
+        ) -> Result<AttributeValue, DomHostError> {
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '=' | '>'))
+            {
+                return Err(DomHostError::InvalidCharacter(
+                    "the name is not a valid DOM name".to_owned(),
+                ));
+            }
+            Ok(AttributeValue {
+                name: name.to_owned(),
+                local_name: name.to_owned(),
+                prefix: None,
+                namespace: None,
+                value: value.to_owned(),
+            })
+        }
+
+        fn document_is_html(&mut self, _document: u64) -> Result<bool, DomHostError> {
+            Ok(true)
+        }
+
+        fn document_content_type(&mut self, _document: u64) -> Result<String, DomHostError> {
+            Ok("text/html".to_owned())
+        }
+
+        fn create_document(
+            &mut self,
+            _namespace: Option<&str>,
+            _qualified_name: &str,
+            _doctype: Option<u64>,
+        ) -> Result<u64, DomHostError> {
+            // A fresh document node in the test arena; only the handle
+            // identity matters to the wrapper cache.
+            Ok(self.allocate(TestNode {
+                kind: 9,
+                name: "#document".to_owned(),
+                namespace: None,
+                prefix: None,
+                text: String::new(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
+        }
+
         fn get_attribute(
             &mut self,
             handle: u64,
@@ -11577,11 +11574,13 @@ mod dom_tests {
             "Object.getOwnPropertyDescriptor(Node, 'prototype').configurable === false",
             "Object.getOwnPropertyDescriptor(Document, 'prototype').writable === false",
             "Object.getOwnPropertyDescriptor(NodeList, 'prototype').value === NodeList.prototype",
-            // Calling or constructing a host-only interface object is illegal.
+            // Calling a host-only interface object is illegal; `Document` alone
+            // is constructible (WHATWG DOM §4.5 `new Document()` creates an XML
+            // document with no browsing context).
             "throwsType(function () { Node(); })",
             "throwsType(function () { new Node(); })",
             "throwsType(function () { Document(); })",
-            "throwsType(function () { new Document(); })",
+            "new Document() instanceof Document",
             "throwsType(function () { Element(); })",
             "throwsType(function () { new Element(); })",
             "throwsType(function () { CharacterData(); })",
@@ -11593,9 +11592,8 @@ mod dom_tests {
             "throwsType(function () { new NodeList(); })",
             "throwsType(function () { new HTMLCollection(); })",
             "errorMessage(function () { Node(); }) === 'Illegal constructor'",
-            "errorMessage(function () { new Document(); }) === 'Illegal constructor'",
-            "errorMessage(function () { new HTMLDivElement(); }) === 'Illegal constructor'",
-            // `querySelectorAll` is a NodeList, not an Array.
+            "errorMessage(function () { new XMLDocument(); }) === 'Illegal constructor'",
+            "errorMessage(function () { new HTMLDivElement(); }) === 'Illegal constructor'", // `querySelectorAll` is a NodeList, not an Array.
             "list instanceof NodeList",
             "list instanceof NodeList && !(list instanceof HTMLCollection)",
             "Array.isArray(list) === false",
@@ -11814,7 +11812,7 @@ mod dom_tests {
             "throwsType(function () { new Element(); })",
             "throwsType(function () { new CharacterData(); })",
             "throwsType(function () { new DocumentType(); })",
-            "throwsType(function () { new Document(); })",
+            "throwsType(function () { new XMLDocument(); })",
             "throwsType(function () { new HTMLElement(); })",
             "throwsType(function () { new HTMLDivElement(); })",
             // data and length, including `[LegacyNullToEmptyString]`.

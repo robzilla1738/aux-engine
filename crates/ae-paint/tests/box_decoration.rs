@@ -42,6 +42,7 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
         properties,
         custom_properties: HashMap::new(),
         had_invalid_var: false,
+        ..ComputedStyle::default()
     }
 }
 
@@ -124,7 +125,9 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
         DisplayItemKind::FillPath { color, .. } | DisplayItemKind::SolidRect { color, .. } => {
             Some(*color)
         }
-        DisplayItemKind::LinearGradientRect { .. } | DisplayItemKind::GlyphRun(_) => None,
+        DisplayItemKind::LinearGradientRect { .. }
+        | DisplayItemKind::GlyphRun(_)
+        | DisplayItemKind::Image(_) => None,
     }
 }
 
@@ -133,6 +136,7 @@ fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
         DisplayItemKind::FillPath { path, .. } => path.control_bounds(),
         DisplayItemKind::SolidRect { rect, .. }
         | DisplayItemKind::LinearGradientRect { rect, .. } => Some(*rect),
+        DisplayItemKind::Image(tile) => Some(tile.rect),
         DisplayItemKind::GlyphRun(_) => None,
     }
 }

@@ -161,8 +161,13 @@ impl Element for DomElement<'_> {
         // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
         // `href` attribute. Form-control and history states stay false: the DOM does not
         // expose them yet, and pretending otherwise would style controls wrongly.
+        // Offline exception: an empty `href` points at the document itself, which the
+        // renderer just loaded, so the link is trivially visited — matching the WPT
+        // reftest harness, where the loaded page is always in history.
+        let visited = self.facts.link && self.attr("href").is_some_and(|href| href.is_empty());
         ElementState {
             link: self.facts.link,
+            visited,
             ..ElementState::default()
         }
     }

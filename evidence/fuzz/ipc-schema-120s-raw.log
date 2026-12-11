@@ -1,0 +1,12 @@
+#55213	REDUCE cov: 416 ft: 481 corp: 91/315b lim: 349 exec/s: 460 rss: 202Mb L: 4/8 MS: 1 EraseBytes-
+#55333	DONE   cov: 416 ft: 481 corp: 91/315b lim: 349 exec/s: 457 rss: 202Mb
+###### Recommended dictionary. ######
+"\012\000" # Uses: 2891
+"\000\000" # Uses: 2446
+###### End of recommended dictionary. ######
+Done 55333 runs in 121 second(s)
+stat::number_of_executed_units: 55333
+stat::average_exec_per_sec:     457
+stat::new_units_added:          148
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              202

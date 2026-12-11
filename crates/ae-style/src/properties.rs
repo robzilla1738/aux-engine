@@ -115,6 +115,24 @@ fn is_color(values: &[ComponentValue]) -> bool {
     parse_color_from_values(trim_whitespace_slice(values)).is_ok()
 }
 
+/// Whether the value is one or two lengths (`border-spacing`).
+///
+/// Spec: CSS Tables 3 §2.4. Unitless zero counts as a length; anything else
+/// (percentages, keywords, functions that are not `calc()`) is rejected so
+/// the declaration drops and the initial `2px` spacing applies.
+fn is_border_spacing(values: &[ComponentValue]) -> bool {
+    let items: Vec<&ComponentValue> = values
+        .iter()
+        .filter(|item| !matches!(item, ComponentValue::PreservedToken(Token::Whitespace)))
+        .collect();
+    if !matches!(items.len(), 1 | 2) {
+        return false;
+    }
+    items
+        .iter()
+        .all(|item| ae_css::values::parse_length(std::slice::from_ref(item)).is_ok())
+}
+
 fn is_angle(values: &[ComponentValue]) -> bool {
     ae_css::values::parse_angle(trim_whitespace_slice(values)).is_ok()
 }
@@ -143,6 +161,8 @@ enum Grammar {
     Angle,
     Time,
     BorderWidth,
+    /// `<length>{1,2}` (`border-spacing`: one axis or horizontal + vertical).
+    BorderSpacing,
     Keywords(&'static [&'static str]),
     /// Complex grammar deferred: validate structural sanity only.
     Structural,
@@ -292,9 +312,11 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         // Spec: CSS Fonts Level 4 §2.2 (`normal | bold | bolder | lighter | <number [1,1000]>`).
         "font-weight" => (FontWeight, full),
         "letter-spacing" | "word-spacing" => (LengthOrAuto, full),
-        "border-spacing" | "perspective" | "tab-size" | "border-spacing-x" | "border-spacing-y" => {
-            (Length, full)
-        }
+        // Spec: CSS Tables 3 §2.4 (`<length>{1,2}`: one axis or horizontal +
+        // vertical). Two lengths must both validate so the layout's
+        // `border-spacing` split never sees a partial value.
+        "border-spacing" => (Grammar::BorderSpacing, full),
+        "perspective" | "tab-size" | "border-spacing-x" | "border-spacing-y" => (Length, full),
         "outline-width"
         | "border-top-width"
         | "border-right-width"
@@ -738,6 +760,7 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     match grammar {
         // Cascade-wide keywords and var() already returned true above.
         Grammar::CssWideOnly => false,
+        Grammar::BorderSpacing => is_border_spacing(trimmed),
         Grammar::Color => is_color(trimmed),
         Grammar::Length => is_length(trimmed),
         Grammar::LengthPercentage => is_length_percentage(trimmed),

@@ -2,17 +2,37 @@
 
 //! Reference shell entry point.
 //!
-//! Prints the embed ABI version and the accessible names of a built-in
-//! button named by `aria-label`. A headed `AppKit` window is not implemented.
+//! Without arguments, prints the embed ABI version and the accessible names
+//! of a built-in button named by `aria-label` (the original smoke behavior).
+//! With arguments, this is a small tabbed reference browser over
+//! [`ae_embed::sdk`]: `open` loads an HTML file through the address bar into
+//! a headed surface (or a headless fallback when no display server answers),
+//! `demo-tabs` opens several files as tabs and evaluates in the active one,
+//! `eval` evaluates one expression, and `snapshot` prints accessible names.
+//!
+//! Headed painting means selecting the session's [`HostSurface`](ae_embed::sdk::HostSurface)
+//! through `WAYLAND_DISPLAY` on Linux (Wayland) or the native layer path on
+//! macOS; X11 is refused loudly by falling back to headless rendering. There
+//! is no OS window yet: the shell owns tabs, navigation, and surfaces, and a
+//! toolkit window attaches later through the same `HostSurface`.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write as _};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ae_a11y::{Attribute, Snapshot, SnapshotNode};
-use ae_embed::{ABI_VERSION, Embed};
+use ae_embed::Embed;
+use ae_embed::sdk::{
+    AllowAllDelegate, Engine, EngineConfig, HostSurface, PartitionSpec, StoragePartition, WebView,
+};
+use ae_embed::{ABI_VERSION, EmbedError};
+
+const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
+                     eval <expression> | snapshot <html-file>]";
 
 fn main() -> ExitCode {
-    match report() {
+    match run(std::env::args_os().skip(1)) {
         Ok(text) => {
             if write_stdout(&text).is_err() {
                 return ExitCode::FAILURE;
@@ -24,6 +44,344 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let mut args = args.into_iter();
+    let Some(raw) = args.next() else {
+        return report();
+    };
+    let command = raw
+        .into_string()
+        .map_err(|_| "command is not utf-8".to_owned())?;
+    match command.as_str() {
+        "open" => command_open(args),
+        "demo-tabs" => command_demo_tabs(args),
+        "eval" => command_eval(args),
+        "snapshot" => command_snapshot(args),
+        other => Err(format!("unknown command {other}\n{USAGE}")),
+    }
+}
+
+/// What the address bar resolved to.
+#[derive(Debug, PartialEq, Eq)]
+enum Address {
+    /// An HTML file on disk.
+    File(PathBuf),
+}
+
+/// Resolves address-bar input to an [`Address`].
+///
+/// Only local HTML files load in this revision: a path naming a readable
+/// `.html`/`.htm` file opens it; anything else is a typed error (no silent
+/// search fallback, no network fetch).
+///
+/// # Errors
+/// The input is not a readable HTML file path.
+fn parse_address(input: &str) -> Result<Address, String> {
+    let path = PathBuf::from(input);
+    let is_html = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+        });
+    if is_html && path.is_file() {
+        return Ok(Address::File(path));
+    }
+    Err(format!(
+        "address bar needs a readable .html file, got {input:?}"
+    ))
+}
+
+/// One open tab: a [`WebView`] plus the URL it shows.
+#[derive(Debug)]
+struct Tab {
+    /// Engine-unique tab identifier.
+    id: u64,
+    /// The last navigated URL.
+    url: String,
+    /// The tab's view.
+    view: WebView,
+}
+
+/// The shell's in-process tab strip over one storage partition.
+#[derive(Debug)]
+struct ShellTabs {
+    /// Tabs by id, in open order.
+    tabs: BTreeMap<u64, Tab>,
+    /// Next tab identifier.
+    next_id: u64,
+    /// Currently active tab.
+    active: Option<u64>,
+    /// Partition every tab renders from.
+    partition: StoragePartition,
+    /// Surface every tab renders into.
+    surface: HostSurface,
+}
+
+impl ShellTabs {
+    /// Creates an empty tab strip over `partition` rendering into `surface`.
+    fn new(partition: StoragePartition, surface: HostSurface) -> Self {
+        Self {
+            tabs: BTreeMap::new(),
+            next_id: 0,
+            active: None,
+            partition,
+            surface,
+        }
+    }
+
+    /// Opens `url` with `html` in a new tab and activates it.
+    ///
+    /// # Errors
+    /// The backing realm or document could not be built.
+    fn open(&mut self, url: &str, html: &str) -> Result<u64, EmbedError> {
+        let mut view = self
+            .partition
+            .create_view(self.surface.clone(), Box::new(AllowAllDelegate))?;
+        view.navigate_html(url, html)?;
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.tabs.insert(
+            id,
+            Tab {
+                id,
+                url: url.to_owned(),
+                view,
+            },
+        );
+        self.active = Some(id);
+        Ok(id)
+    }
+
+    /// Closes `id`, returning whether a tab was removed.
+    fn close(&mut self, id: u64) -> bool {
+        let removed = self.tabs.remove(&id).is_some();
+        if self.active == Some(id) {
+            self.active = self.tabs.keys().next_back().copied();
+        }
+        removed
+    }
+
+    /// Activates `id`, returning whether it names an open tab.
+    fn switch(&mut self, id: u64) -> bool {
+        if self.tabs.contains_key(&id) {
+            self.active = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lists open tabs as `(id, url)` in open order.
+    #[must_use]
+    fn list(&self) -> Vec<(u64, String)> {
+        self.tabs
+            .values()
+            .map(|tab| (tab.id, tab.url.clone()))
+            .collect()
+    }
+
+    /// Returns the active tab's view, if any tab is open.
+    #[must_use]
+    fn active_view(&self) -> Option<&WebView> {
+        self.active
+            .and_then(|id| self.tabs.get(&id))
+            .map(|tab| &tab.view)
+    }
+
+    /// Returns the active tab's view mutably, if any tab is open.
+    fn active_view_mut(&mut self) -> Option<&mut WebView> {
+        self.active
+            .and_then(|id| self.tabs.get_mut(&id))
+            .map(|tab| &mut tab.view)
+    }
+}
+
+/// Builds an engine, one ephemeral partition, and the session surface.
+///
+/// `headless` forces [`HostSurface::Headless`]; otherwise the session picks
+/// its headed surface or falls back to headless (X11 included: Wayland or
+/// nothing on Linux).
+///
+/// # Errors
+/// The engine configuration was rejected.
+fn session(headless: bool) -> Result<(Engine, StoragePartition, HostSurface), EmbedError> {
+    let mut engine = Engine::new(EngineConfig::default())?;
+    let partition = engine.partition(PartitionSpec::ephemeral("shell"));
+    let surface = if headless {
+        HostSurface::Headless {
+            width: 1280,
+            height: 800,
+        }
+    } else {
+        HostSurface::detect_or_headless(1280, 800)
+    };
+    Ok((engine, partition, surface))
+}
+
+fn surface_line(surface: &HostSurface) -> String {
+    match surface {
+        HostSurface::Headless { width, height } => {
+            format!("surface=headless {width}x{height}")
+        }
+        HostSurface::Wayland {
+            display,
+            surface_id,
+        } => {
+            let name = display.as_deref().unwrap_or("wayland-0");
+            format!("surface=wayland {name} id={surface_id}")
+        }
+        HostSurface::MacOS { layer_id } => format!("surface=macos layer={layer_id}"),
+        HostSurface::Windows { window_id } => format!("surface=windows id={window_id}"),
+        HostSurface::Android { surface_id } => format!("surface=android id={surface_id}"),
+        HostSurface::OffscreenGpu { width, height } => {
+            format!("surface=offscreen-gpu {width}x{height}")
+        }
+    }
+}
+
+fn command_open(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let mut file: Option<String> = None;
+    let mut headless = false;
+    for raw in args {
+        let text = raw
+            .into_string()
+            .map_err(|_| "argument is not utf-8".to_owned())?;
+        if text == "--headless" {
+            headless = true;
+        } else if file.is_none() {
+            file = Some(text);
+        } else {
+            return Err(format!("unexpected open argument {text:?}\n{USAGE}"));
+        }
+    }
+    let Some(input) = file else {
+        return Err(format!("open needs an .html file\n{USAGE}"));
+    };
+    let Address::File(path) = parse_address(&input)?;
+    let html = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {display}: {error}", display = path.display()))?;
+    let (_engine, partition, surface) = session(headless).map_err(|error| error.to_string())?;
+    let mut tabs = ShellTabs::new(partition, surface.clone());
+    let url = format!("file://{display}", display = path.display());
+    let id = tabs.open(&url, &html).map_err(|error| error.to_string())?;
+    let names = visible_names(tabs.active_view());
+    let mut lines = vec![surface_line(&surface), format!("tab={id} {url}")];
+    lines.extend(names);
+    Ok(lines.join("\n"))
+}
+
+/// Non-empty accessible names of the active view, in tree order.
+///
+/// Structural containers report empty names; the shell prints only named
+/// views so snapshots stay readable.
+fn visible_names(view: Option<&WebView>) -> Vec<String> {
+    view.map(WebView::accessible_names)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn command_demo_tabs(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let files: Vec<String> = args
+        .into_iter()
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|_| "argument is not utf-8".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    if files.is_empty() {
+        return Err(format!("demo-tabs needs at least one .html file\n{USAGE}"));
+    }
+    let (_engine, partition, surface) = session(true).map_err(|error| error.to_string())?;
+    let mut tabs = ShellTabs::new(partition, surface.clone());
+    for input in &files {
+        let Address::File(path) = parse_address(input)?;
+        let html = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read {display}: {error}", display = path.display()))?;
+        let url = format!("file://{display}", display = path.display());
+        tabs.open(&url, &html).map_err(|error| error.to_string())?;
+    }
+    // Prove tab switching and closing inside one process: evaluate in the
+    // first tab, close the last one, and report what remains.
+    let ids: Vec<u64> = tabs.list().into_iter().map(|(id, _)| id).collect();
+    let Some(first) = ids.first().copied() else {
+        return Err(format!("demo-tabs opened no tabs\n{USAGE}"));
+    };
+    if !tabs.switch(first) {
+        return Err(format!(
+            "demo-tabs could not switch to tab {first}\n{USAGE}"
+        ));
+    }
+    let value = tabs
+        .active_view_mut()
+        .map(|view| view.evaluate("1+2"))
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    if let Some(last) = ids.last().copied()
+        && last != first
+    {
+        tabs.close(last);
+    }
+    let mut lines = vec![surface_line(&surface)];
+    for (id, url) in tabs.list() {
+        lines.push(format!("tab={id} {url}"));
+    }
+    lines.push(format!("first-tab-eval={value}"));
+    Ok(lines.join("\n"))
+}
+
+fn command_eval(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let expressions: Vec<String> = args
+        .into_iter()
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|_| "argument is not utf-8".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    if expressions.len() != 1 {
+        return Err(format!("eval needs exactly one expression\n{USAGE}"));
+    }
+    let Some(expression) = expressions.into_iter().next() else {
+        return Err(format!("eval needs exactly one expression\n{USAGE}"));
+    };
+    let (_engine, partition, surface) = session(true).map_err(|error| error.to_string())?;
+    let mut tabs = ShellTabs::new(partition, surface);
+    tabs.open("about:blank", "<!doctype html><html><body></body></html>")
+        .map_err(|error| error.to_string())?;
+    tabs.active_view_mut()
+        .map(|view| view.evaluate(&expression))
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "no tab is open".to_owned())
+}
+
+fn command_snapshot(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let files: Vec<String> = args
+        .into_iter()
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|_| "argument is not utf-8".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    if files.len() != 1 {
+        return Err(format!("snapshot needs exactly one .html file\n{USAGE}"));
+    }
+    let Some(input) = files.into_iter().next() else {
+        return Err(format!("snapshot needs exactly one .html file\n{USAGE}"));
+    };
+    let Address::File(path) = parse_address(&input)?;
+    let html = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {display}: {error}", display = path.display()))?;
+    let (_engine, partition, surface) = session(true).map_err(|error| error.to_string())?;
+    let mut tabs = ShellTabs::new(partition, surface);
+    let url = format!("file://{display}", display = path.display());
+    tabs.open(&url, &html).map_err(|error| error.to_string())?;
+    Ok(visible_names(tabs.active_view()).join("\n"))
 }
 
 fn report() -> Result<String, String> {
@@ -69,12 +427,121 @@ fn write_stderr(text: &str) -> Result<(), io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::report;
+    use super::{Address, ShellTabs, parse_address, report, run};
+    use ae_embed::sdk::{Engine, EngineConfig, HostSurface, PartitionSpec};
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn headless_tabs() -> Result<ShellTabs, String> {
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|error| error.to_string())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("test"));
+        Ok(ShellTabs::new(
+            partition,
+            HostSurface::Headless {
+                width: 800,
+                height: 600,
+            },
+        ))
+    }
+
+    fn temp_html(body: &str) -> Result<std::path::PathBuf, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ae-shell-{}_{id}.html", std::process::id()));
+        std::fs::write(
+            &path,
+            format!("<!doctype html><html><body>{body}</body></html>"),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(path)
+    }
 
     #[test]
     fn prints_abi_version_and_aria_label() -> Result<(), String> {
         let text = report()?;
         assert_eq!(text, "1\nSave");
         Ok(())
+    }
+
+    #[test]
+    fn address_bar_opens_html_files_only() -> Result<(), String> {
+        let path = temp_html("<p>hi</p>")?;
+        let address = parse_address(&path.to_string_lossy())?;
+        assert_eq!(address, Address::File(path.clone()));
+        let _ = std::fs::remove_file(&path);
+        assert!(parse_address("https://example.com").is_err());
+        assert!(parse_address("notes.txt").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tabs_open_switch_and_close() -> Result<(), String> {
+        let mut tabs = headless_tabs()?;
+        let first = tabs
+            .open("about:one", "<!doctype html><html><body></body></html>")
+            .map_err(|error| error.to_string())?;
+        let second = tabs
+            .open("about:two", "<!doctype html><html><body></body></html>")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(tabs.list().len(), 2);
+        assert!(tabs.switch(first));
+        assert!(!tabs.switch(999));
+        assert!(tabs.close(first));
+        assert!(!tabs.close(first));
+        assert_eq!(tabs.list().len(), 1);
+        assert_eq!(tabs.list()[0].0, second);
+        Ok(())
+    }
+
+    #[test]
+    fn tabs_share_one_partition_surface() -> Result<(), String> {
+        let mut tabs = headless_tabs()?;
+        tabs.open(
+            "about:a",
+            "<!doctype html><html><body><button aria-label=\"Go\">x</button></body></html>",
+        )
+        .map_err(|error| error.to_string())?;
+        let names = tabs
+            .active_view()
+            .map(super::WebView::accessible_names)
+            .unwrap_or_default();
+        assert!(names.contains(&"Go".to_owned()));
+        let value = tabs
+            .active_view_mut()
+            .map(|view| view.evaluate("1+2"))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        assert_eq!(value, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn run_open_reports_surface_tab_and_names() -> Result<(), String> {
+        let path = temp_html("<button aria-label=\"Save\">Click</button>")?;
+        let text = run([
+            OsString::from("open"),
+            path.clone().into_os_string(),
+            OsString::from("--headless"),
+        ])?;
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("surface=headless"), "{text}");
+        assert!(text.contains("tab=0"), "{text}");
+        assert!(text.contains("Save"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn run_rejects_unknown_commands_and_bad_addresses() {
+        assert!(run([OsString::from("nope")]).is_err());
+        assert!(run([OsString::from("open")]).is_err());
+        assert!(
+            run([
+                OsString::from("open"),
+                OsString::from("https://example.com")
+            ])
+            .is_err()
+        );
+        assert!(run([OsString::from("eval")]).is_err());
     }
 }

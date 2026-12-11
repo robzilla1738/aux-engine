@@ -16,6 +16,7 @@ use ae_css::media::MediaEnvironment;
 use ae_css::parser::{ComponentValue, RawDeclaration, parse_declaration_list};
 use ae_css::stylesheet::{CompiledStyleRule, LayerSegment, RuleCondition, ScopeSpec, Stylesheet};
 use ae_css::tokenizer::Token;
+use ae_css::{PseudoElement, SimpleSelector};
 
 use crate::bloom::StyleBloom;
 use crate::cascade::{
@@ -259,7 +260,11 @@ pub struct StyleResolver {
     invalidation: crate::invalidation::InvalidationAnalysis,
     /// Registered custom properties from `@property` rules across all sheets.
     property_registry: HashMap<String, RegisteredProperty>,
+    /// An author, user, or UA sheet contains `::first-line`.
+    has_first_line: bool,
 }
+
+const FIRST_LINE: PseudoElement = PseudoElement::FirstLine;
 
 /// Effective registration of a custom property per CSS Properties and Values API Level 1.
 /// `@property` registration governs inheritance behavior, syntax validation, and the
@@ -316,6 +321,9 @@ impl StyleResolver {
                 crate::invalidation::InvalidationAnalysis::default(),
                 crate::invalidation::InvalidationAnalysis::union,
             );
+        let has_first_line = indices
+            .iter()
+            .any(|entry| sheet_selects_first_line(&entry.sheet));
         let mut resolver = Self {
             media,
             indices,
@@ -324,6 +332,7 @@ impl StyleResolver {
             sharing_cache: HashMap::new(),
             invalidation,
             property_registry: HashMap::new(),
+            has_first_line,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -346,6 +355,9 @@ impl StyleResolver {
             } else {
                 namespaces.insert(key.clone(), value.clone());
             }
+        }
+        if sheet_selects_first_line(&sheet) {
+            self.has_first_line = true;
         }
         self.indices.push(SheetIndex {
             sheet,
@@ -469,7 +481,31 @@ impl StyleResolver {
     /// ancestor inline declarations (including custom properties) participate correctly.
     #[must_use]
     pub fn resolve<E: Element>(&mut self, element: &E) -> Arc<ComputedStyle> {
-        self.resolve_inner(element, 0)
+        self.resolve_inner(element, 0, None, None)
+    }
+
+    /// Computed style for `element`'s `::first-line`, if a rule sets one.
+    ///
+    /// The pseudo inherits from `originating` (the element's own computed style),
+    /// not from the element's parent. The element's inline style does not apply.
+    /// Only properties CSS 2.1 §5.12.1 assigns to `::first-line` are kept.
+    /// `None` means no applicable declaration won, so the caller must not invent
+    /// a first-line style from inheritance alone.
+    #[must_use]
+    pub fn resolve_first_line<E: Element>(
+        &mut self,
+        element: &E,
+        originating: &Arc<ComputedStyle>,
+    ) -> Option<Arc<ComputedStyle>> {
+        if !self.has_first_line {
+            return None;
+        }
+        let style = self.resolve_inner(element, 0, Some(&FIRST_LINE), Some(originating));
+        if style.specified.is_empty() {
+            None
+        } else {
+            Some(style)
+        }
     }
 
     /// FNV-1a hash of a byte string; used for share-key components.
@@ -482,17 +518,32 @@ impl StyleResolver {
         hash
     }
 
-    fn resolve_inner<E: Element>(&mut self, element: &E, depth: u32) -> Arc<ComputedStyle> {
+    fn resolve_inner<E: Element>(
+        &mut self,
+        element: &E,
+        depth: u32,
+        pseudo: Option<&PseudoElement>,
+        explicit_parent: Option<&Arc<ComputedStyle>>,
+    ) -> Arc<ComputedStyle> {
         if depth > crate::element::MAX_TREE_DEPTH {
             return Arc::new(ComputedStyle::default());
         }
-        let parent_style = element
-            .parent_element()
-            .map(|parent| self.resolve_inner(&parent, depth + 1));
+        let parent_style = if let Some(parent) = explicit_parent {
+            Some(Arc::clone(parent))
+        } else {
+            element
+                .parent_element()
+                .map(|parent| self.resolve_inner(&parent, depth + 1, None, None))
+        };
 
         // Inline declarations: element-attached, author origin. The sharing key keeps the
         // original attribute text; serialization would erase comments inside idents.
-        let inline_text = element.style_attribute().unwrap_or_default();
+        // A pseudo-element does not take the originating element's inline style.
+        let inline_text = if pseudo.is_some() {
+            String::new()
+        } else {
+            element.style_attribute().unwrap_or_default()
+        };
         let inline = if inline_text.is_empty() {
             Vec::new()
         } else {
@@ -508,7 +559,7 @@ impl StyleResolver {
             let sheet_ord = sheet_entry.sheet_ord;
             let base_ctx: MatchingContext<'_, E> = MatchingContext {
                 scope: None,
-                pseudo: None,
+                pseudo,
                 namespaces: &sheet_entry.namespaces,
                 bloom: Some(&bloom),
                 host: None,
@@ -560,28 +611,35 @@ impl StyleResolver {
         }
         // Inline style: author origin, element-attached. The element-attached criterion
         // outranks layers/specificity entirely, so specificity is correctly zero here.
-        let inline_layer = vec![LAYER_IMPLICIT];
-        append_expanded_inputs(
-            &mut inputs,
-            &inline,
-            &CascadeSlot {
-                origin: CascadeOrigin::Author,
-                element_attached: true,
-                layer_position: &inline_layer,
-                specificity: ae_css::selector::Specificity::ZERO,
-                proximity: None,
-                order: u64::MAX,
-            },
-        );
+        if pseudo.is_none() {
+            let inline_layer = vec![LAYER_IMPLICIT];
+            append_expanded_inputs(
+                &mut inputs,
+                &inline,
+                &CascadeSlot {
+                    origin: CascadeOrigin::Author,
+                    element_attached: true,
+                    layer_position: &inline_layer,
+                    specificity: ae_css::selector::Specificity::ZERO,
+                    proximity: None,
+                    order: u64::MAX,
+                },
+            );
+        }
 
         // Style sharing: intern the matched-rule path and consult the cache before paying
         // for cascade + computation. Equality confirms the original text and profile.
         let path = self.rule_tree.path(&steps);
-        let inline_hash = if inline_text.is_empty() {
+        let mut inline_hash = if inline_text.is_empty() {
             0
         } else {
             Self::fnv(inline_text.as_bytes())
         };
+        // The pseudo is a cascade input. An empty rule path must not share with
+        // the originating element's own style.
+        if pseudo.is_some() {
+            inline_hash ^= 0xF125_71E0;
+        }
         let parent_id = parent_style
             .as_ref()
             .map_or(0, |arc| Arc::as_ptr(arc) as usize);
@@ -616,6 +674,7 @@ impl StyleResolver {
             &winners,
             parent_style.as_ref(),
             &self.property_registry,
+            pseudo == Some(&FIRST_LINE),
         );
 
         self.sharing_cache
@@ -639,6 +698,7 @@ impl StyleResolver {
         winners: &[crate::cascade::CascadedProperty],
         parent_style: Option<&Arc<ComputedStyle>>,
         registry: &HashMap<String, RegisteredProperty>,
+        first_line: bool,
     ) -> Arc<ComputedStyle> {
         // Pass 1: custom properties. CSS-wide keywords are interpreted at cascaded-value
         // time (CSS Cascade 5 §7.3): they never survive as literal tokens in the computed
@@ -676,6 +736,12 @@ impl StyleResolver {
         let mut had_invalid_var = false;
         let mut cascaded = winners.to_vec();
         overlay_deferred_shorthands(&mut cascaded, &custom, &mut had_invalid_var);
+        // Custom properties already ran from the unfiltered winners. Drop longhands
+        // `::first-line` does not apply (CSS 2.1 §5.12.1) after shorthand expansion
+        // so a deferred `font` or `background` is not discarded by its shorthand name.
+        if first_line {
+            cascaded.retain(|winner| first_line_longhand(&winner.input.declaration.name));
+        }
 
         // Pass 2: regular longhands. Deferred shorthands have already been expanded
         // against the substituted value, or replaced with `unset` when that value is invalid.
@@ -683,6 +749,7 @@ impl StyleResolver {
             properties: HashMap::new(),
             custom_properties: custom.clone(),
             had_invalid_var: false,
+            ..ComputedStyle::default()
         };
         for winner in &cascaded {
             let name = winner.input.declaration.name.to_ascii_lowercase();
@@ -707,6 +774,9 @@ impl StyleResolver {
         ) {
             style.properties.remove("color");
             Self::inherit_or_initial(&mut style, "color", parent_style, true);
+            if style.specified.contains("color") {
+                style.color_from_inherit = true;
+            }
         }
 
         // Pass 3: inheritance for inherited properties never declared.
@@ -717,26 +787,132 @@ impl StyleResolver {
                 }
             }
         }
-        // Pass 4: `currentcolor` resolution for non-color properties. CSS Color 4 §4.4:
-        // outside the `color` property itself, currentcolor computes to the value of the
-        // element's `color` property (black initial when unspecified).
-        let current = style
-            .properties
-            .get("color")
+        // Pass 4: `currentcolor` resolution. CSS Color 4 §4.4 + Color 5 §3/§4:
+        // `currentcolor` (bare or nested in `color-mix()`, `color-layers()`,
+        // `light-dark()`, `contrast-color()`, or relative syntax) resolves against the
+        // element's own used `color` at used-value time. Only the `color`
+        // property itself can freeze here (against the inherited color, where
+        // `currentcolor` behaves as `inherit`); every other dynamic value
+        // stays live so that `inherit` and property inheritance re-resolve
+        // it against the inheriting element's own color (WPT
+        // `*-currentcolor-*` reftests).
+        let inherited = parent_style
+            .and_then(|parent| parent.properties.get("color"))
             .and_then(|value| match value {
                 crate::computed::PropertyValue::Color(color) => Some(*color),
                 _ => None,
             })
             .unwrap_or_else(|| ae_css::color::Rgba::from_u8(0, 0, 0, 255));
+        if let Some(value) = style.properties.get_mut("color")
+            && let crate::computed::PropertyValue::DynamicColor(dynamic) = value
+        {
+            let resolved = dynamic.resolve(inherited, false);
+            *value = crate::computed::PropertyValue::Color(resolved);
+        }
         for (name, value) in &mut style.properties {
             if name != "color"
-                && matches!(value, crate::computed::PropertyValue::Keyword(k) if k == "currentcolor")
+                && matches!(value, crate::computed::PropertyValue::Keyword(keyword) if keyword == "currentcolor")
             {
-                *value = crate::computed::PropertyValue::Color(current);
+                *value = crate::computed::PropertyValue::DynamicColor(
+                    ae_css::color::CssColor::CurrentColor,
+                );
             }
         }
         style.had_invalid_var = had_invalid_var;
+        Self::absolutize_font_size(&mut style, parent_style);
         Arc::new(style)
+    }
+
+    /// Reduces `font-size` to absolute pixels once per element.
+    ///
+    /// Spec: CSS Fonts 4 §5 — percentages, font-relative lengths, and
+    /// `smaller`/`larger` compute against the parent's size exactly once.
+    /// Inheriting the specified relative value instead would re-resolve it
+    /// against every descendant (`200%` compounding to `400%`, `275%`, ...),
+    /// so Pass 3 can only copy absolute sizes after this runs. Parents
+    /// resolve before children, hence the parent's stored size is already
+    /// absolute. Viewport- and root-relative lengths are idempotent under
+    /// inheritance and stay untouched.
+    fn absolutize_font_size(style: &mut ComputedStyle, parent_style: Option<&Arc<ComputedStyle>>) {
+        let parent_px = parent_style
+            .and_then(|parent| match parent.properties.get("font-size") {
+                Some(crate::computed::PropertyValue::LengthPercentage(
+                    ae_css::values::LengthPercentage::Length(px, ae_css::values::LengthUnit::Px),
+                )) => Some(*px),
+                _ => None,
+            })
+            .unwrap_or(16.0);
+        let resolved = match style.properties.get("font-size") {
+            Some(crate::computed::PropertyValue::Percentage(percent)) => {
+                Some(parent_px * percent / 100.0)
+            }
+            Some(crate::computed::PropertyValue::LengthPercentage(length)) => {
+                Self::absolutize_font_length(length, parent_px)
+            }
+            Some(crate::computed::PropertyValue::Keyword(keyword)) if keyword == "smaller" => {
+                Some(parent_px / 1.2)
+            }
+            Some(crate::computed::PropertyValue::Keyword(keyword)) if keyword == "larger" => {
+                Some(parent_px * 1.2)
+            }
+            _ => None,
+        };
+        if let Some(px) = resolved {
+            style.properties.insert(
+                "font-size".to_owned(),
+                crate::computed::PropertyValue::LengthPercentage(
+                    ae_css::values::LengthPercentage::Length(
+                        px.max(0.0),
+                        ae_css::values::LengthUnit::Px,
+                    ),
+                ),
+            );
+        }
+    }
+
+    /// Resolves a `font-size` length to px when it is parent-relative.
+    ///
+    /// Font-relative units and `calc()` expressions that resolve against the
+    /// parent collapse to px; every other length (absolute, viewport- and
+    /// root-relative) is idempotent under inheritance and stays as written.
+    fn absolutize_font_length(
+        length: &ae_css::values::LengthPercentage,
+        parent_px: f64,
+    ) -> Option<f64> {
+        use ae_css::values::LengthPercentage;
+        match length {
+            LengthPercentage::Length(value, unit) if unit.is_element_font_relative() => {
+                Some(unit.resolve_px(*value, &Self::font_value_context(parent_px)))
+            }
+            LengthPercentage::Calc(_) => length.resolve(&Self::font_value_context(parent_px)),
+            _ => None,
+        }
+    }
+
+    /// Value context for parent-relative `font-size` resolution.
+    ///
+    /// Only the parent font size feeds parent-relative units; the root slot
+    /// reuses it because `rlh` inside `font-size` is vanishingly rare and
+    /// viewport units never consult it.
+    fn font_value_context(parent_px: f64) -> ae_css::values::ValueContext {
+        ae_css::values::ValueContext {
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+            small_viewport_width: 0.0,
+            small_viewport_height: 0.0,
+            large_viewport_width: 0.0,
+            large_viewport_height: 0.0,
+            dynamic_viewport_width: 0.0,
+            dynamic_viewport_height: 0.0,
+            font_size: parent_px,
+            root_font_size: parent_px,
+            line_height: parent_px,
+            root_line_height: parent_px,
+            percentage_basis: Some(parent_px),
+            container_width: None,
+            container_height: None,
+            is_vertical_writing_mode: false,
+        }
     }
 
     /// Resolves one standard property from its winning cascaded declaration, looping through
@@ -763,6 +939,7 @@ impl StyleResolver {
             } else {
                 *had_invalid_var = true;
                 Self::inherit_or_initial(style, name, parent_style, false);
+                Self::note_specified(style, name, name == "color");
                 return;
             };
 
@@ -770,12 +947,14 @@ impl StyleResolver {
                 match keyword.as_str() {
                     "inherit" => {
                         Self::inherit_or_initial(style, name, parent_style, true);
+                        Self::note_specified(style, name, name == "color");
                         return;
                     }
                     "initial" => {
                         if let Some(value) = initial_value(name) {
                             style.properties.insert(name.to_owned(), value);
                         }
+                        Self::note_specified(style, name, false);
                         return;
                     }
                     "revert" => {
@@ -841,6 +1020,11 @@ impl StyleResolver {
                     // `unset` (Cascade 5 §7.3.2). `trim_keyword` only yields CSS-wide keywords.
                     _ => {
                         Self::inherit_or_initial(style, name, parent_style, false);
+                        Self::note_specified(
+                            style,
+                            name,
+                            name == "color" && is_inherited_property(name),
+                        );
                         return;
                     }
                 }
@@ -853,11 +1037,21 @@ impl StyleResolver {
             if current.css_wide_only || !validate_declaration_value(name, &resolved_tokens) {
                 *had_invalid_var = true;
                 Self::inherit_or_initial(style, name, parent_style, false);
+                Self::note_specified(style, name, name == "color" && is_inherited_property(name));
                 return;
             }
             let value = compute_value(name, &resolved_tokens);
             style.properties.insert(name.to_owned(), value);
+            Self::note_specified(style, name, false);
             return;
+        }
+    }
+
+    /// Records a winning declaration. `revert` that falls off the cascade does not call this.
+    fn note_specified(style: &mut ComputedStyle, name: &str, color_inherits: bool) {
+        style.specified.insert(name.to_owned());
+        if name == "color" && color_inherits {
+            style.color_from_inherit = true;
         }
     }
 
@@ -888,6 +1082,43 @@ impl StyleResolver {
             other => conditions_active(std::slice::from_ref(other), &self.media),
         })
     }
+}
+
+/// Properties that apply to `::first-line` (CSS 2.1 §5.12.1 and CSS Pseudo-Elements).
+fn first_line_longhand(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("--")
+        || name.starts_with("font-")
+        || name.starts_with("background-")
+        || name.starts_with("text-decoration-")
+        || matches!(
+            name.as_str(),
+            "color"
+                | "word-spacing"
+                | "letter-spacing"
+                | "text-transform"
+                | "line-height"
+                | "vertical-align"
+                | "text-shadow"
+                | "font"
+                | "background"
+                | "text-decoration"
+        )
+}
+
+fn sheet_selects_first_line(sheet: &Stylesheet) -> bool {
+    sheet.style_rules.iter().any(|rule| {
+        rule.selectors.selectors.iter().any(|selector| {
+            selector.compounds.iter().any(|compound| {
+                compound.simples.iter().any(|simple| {
+                    matches!(
+                        simple,
+                        SimpleSelector::PseudoElement(PseudoElement::FirstLine)
+                    )
+                })
+            })
+        })
+    })
 }
 
 /// Cascade metadata shared by every longhand expanded from one declaration.
@@ -1914,6 +2145,55 @@ mod tests {
     }
 
     #[test]
+    fn first_line_color_comes_from_the_pseudo_not_the_element() {
+        let sheet =
+            Stylesheet::parse("div { color: red } div::first-line { display: none; color: green }");
+        let mut resolver = StyleResolver::new(&[sheet], media_env());
+        let tree = Rc::new(TestTree::new());
+        let div_idx = tree.add("div", None);
+        let plain_idx = tree.add("span", Some(div_idx));
+        let blue_idx = tree.add("span", Some(div_idx));
+        let inherit_idx = tree.add("span", Some(div_idx));
+        let current_idx = tree.add("span", Some(div_idx));
+        let div = tree.element(div_idx);
+        let div_style = resolver.resolve(&div);
+        assert_eq!(div_style.get("color"), Some(&color_rgb(255, 0, 0)));
+        assert!(div_style.specifies_concrete_color());
+
+        let first = resolver.resolve_first_line(&div, &div_style);
+        assert!(first.as_ref().is_some_and(|style| {
+            style.get("color") == Some(&color_rgb(0, 128, 0))
+                && style.specifies_concrete_color()
+                && !style.properties.contains_key("display")
+        }));
+
+        let plain = tree.element(plain_idx);
+        let plain_style = resolver.resolve(&plain);
+        assert!(!plain_style.specifies_concrete_color());
+        assert!(!plain_style.specified.contains("color"));
+
+        let blue = tree.element(blue_idx);
+        blue.set_attr("style", "color: blue");
+        let blue_style = resolver.resolve(&blue);
+        assert_eq!(blue_style.get("color"), Some(&color_rgb(0, 0, 255)));
+        assert!(blue_style.specifies_concrete_color());
+
+        let inherited = tree.element(inherit_idx);
+        inherited.set_attr("style", "color: inherit");
+        let inherited_style = resolver.resolve(&inherited);
+        assert_eq!(inherited_style.get("color"), Some(&color_rgb(255, 0, 0)));
+        assert!(inherited_style.specified.contains("color"));
+        assert!(!inherited_style.specifies_concrete_color());
+
+        let current = tree.element(current_idx);
+        current.set_attr("style", "color: currentcolor");
+        let current_style = resolver.resolve(&current);
+        assert_eq!(current_style.get("color"), Some(&color_rgb(255, 0, 0)));
+        assert!(current_style.specified.contains("color"));
+        assert!(!current_style.specifies_concrete_color());
+    }
+
+    #[test]
     fn invalid_declarations_never_enter_computed_style() {
         let sheet = Stylesheet::parse(
             "div { color: not-a-real-color; width: nonsense; made-up-property: x; margin-top: 4px; }",
@@ -2157,6 +2437,24 @@ mod probe_regressions {
         crate::computed::PropertyValue::Color(ae_css::color::Rgba::from_u8(r, g, b, 255))
     }
 
+    /// Used-value resolution for tests: live dynamics resolve against the
+    /// style's own computed `color`, matching the paint-time behavior.
+    fn used_color(
+        style: &crate::computed::ComputedStyle,
+        property: &str,
+    ) -> Option<crate::computed::PropertyValue> {
+        let current = style.current_color();
+        match style.get(property) {
+            Some(crate::computed::PropertyValue::Color(color)) => {
+                Some(crate::computed::PropertyValue::Color(*color))
+            }
+            Some(crate::computed::PropertyValue::DynamicColor(dynamic)) => Some(
+                crate::computed::PropertyValue::Color(dynamic.resolve(current, false)),
+            ),
+            _ => None,
+        }
+    }
+
     fn px(value: f64) -> crate::computed::PropertyValue {
         crate::computed::PropertyValue::LengthPercentage(ae_css::values::LengthPercentage::Length(
             value,
@@ -2303,9 +2601,15 @@ mod probe_regressions {
             "div { color: rgb(1, 1, 1); border-top-color: rgb(2, 2, 2); all: initial; }",
         );
         assert_eq!(style.properties.get("color"), Some(&color_rgb(0, 0, 0)));
-        assert_eq!(
+        // Used-value model: the `currentcolor` initial value stays live and
+        // resolves against the element's own (initial black) color at use.
+        assert!(matches!(
             style.properties.get("border-top-color"),
-            Some(&color_rgb(0, 0, 0))
+            Some(crate::computed::PropertyValue::DynamicColor(_))
+        ));
+        assert_eq!(
+            used_color(&style, "border-top-color"),
+            Some(color_rgb(0, 0, 0))
         );
     }
 
@@ -2736,10 +3040,18 @@ mod probe_regressions {
 
     #[test]
     fn currentcolor_and_at_property_validation_last_wins_and_gating() {
-        // Explicit `border-top-color: currentcolor` resolves to computed `color`.
+        // Explicit `border-top-color: currentcolor` stays live and resolves
+        // to the element's computed `color` at used-value time.
         let style =
             resolve_single("div { color: rgb(200, 10, 20); border-top-color: currentcolor; }");
-        assert_eq!(style.get("border-top-color"), Some(&color_rgb(200, 10, 20)));
+        assert!(matches!(
+            style.get("border-top-color"),
+            Some(crate::computed::PropertyValue::DynamicColor(_))
+        ));
+        assert_eq!(
+            used_color(&style, "border-top-color"),
+            Some(color_rgb(200, 10, 20))
+        );
 
         // `color: currentcolor` inherits parent's `color` (CSS Color 4 §4.4).
         {

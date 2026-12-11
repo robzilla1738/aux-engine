@@ -513,6 +513,7 @@ fn anonymous_box(parent: &ComputedStyle, display: &str) -> ComputedStyle {
         properties,
         custom_properties: std::collections::HashMap::new(),
         had_invalid_var: false,
+        ..ComputedStyle::default()
     }
 }
 
@@ -794,6 +795,7 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
         &[
             "inline",
             "block",
+            "list-item",
             "inline-block",
             "flow-root",
             "none",
@@ -823,7 +825,10 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
     )?;
     Ok(match value.as_str() {
         "none" => Display::None,
-        "block" => Display::Block,
+        // Spec: CSS Lists 3 §2.1 — the principal box of a list item is a block
+        // box; markers are generated boxes this milestone does not paint, so
+        // the item lays out exactly like its block principal.
+        "block" | "list-item" => Display::Block,
         "inline-block" => Display::InlineBlock,
         "flow-root" => Display::FlowRoot,
         "flex" => Display::Flex,
@@ -1098,7 +1103,9 @@ fn columns_of(style: &ComputedStyle, font: f64, root: f64) -> Result<ColumnSpec,
 
 fn reject_column_extras(style: &ComputedStyle) -> Result<(), LayoutError> {
     // `column-span` stays readable: `multicol` treats `all` as a spanning box.
-    reject_keyword(style, "column-rule-style", &["none"])?;
+    // `none` and `hidden` paint no rule. `solid` is drawn in the column gap.
+    // Other border styles are not painted yet.
+    reject_keyword(style, "column-rule-style", &["none", "hidden", "solid"])?;
     match style.get("column-rule") {
         None => Ok(()),
         Some(PropertyValue::Keyword(keyword)) if keyword == "none" => Ok(()),
@@ -1242,8 +1249,12 @@ fn line_count(style: &ComputedStyle, name: &str) -> Result<usize, LayoutError> {
 }
 
 fn resolve_font_size(style: &ComputedStyle, inherited: &Inherited) -> Result<f64, LayoutError> {
+    // Spec: CSS Fonts 4 §5 — `font-size` is inherited; an unspecified value
+    // keeps the parent's computed size (the cascade absolutizes relatives, so
+    // this is already px in the render pipeline and only matters to direct
+    // layout callers that bypass the cascade).
     let Some(value) = style.get("font-size") else {
-        return Ok(16.0);
+        return Ok(inherited.font_size);
     };
     match value {
         PropertyValue::Keyword(keyword) => absolute_font_size(keyword, inherited.font_size),

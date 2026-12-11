@@ -19,6 +19,13 @@ name = "ae-codegen"
 version = "0.1.0"
 
 [[package]]
+name = "ae-compositor"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+]
+
+[[package]]
 name = "ae-css"
 version = "0.1.0"
 dependencies = [
@@ -318,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-codec",
+ "ae-compositor",
  "ae-gc",
  "ae-html",
  "ae-ipc-schema",
@@ -397,6 +405,7 @@ dependencies = [
  "ae-js-syntax",
  "ae-js-vm",
  "ae-testing",
+ "ae-url",
  "ae-wasm",
  "libfuzzer-sys",
 ]

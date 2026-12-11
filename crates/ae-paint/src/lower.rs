@@ -3,11 +3,12 @@
 //! Spec: Aux Engine SPEC §13 (`PaintNG` display lists and property trees);
 //! CSS Transforms 1 §5 (2D matrices); Compositing and Blending 1 §5.1.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_raster::{
-    AffineTransform, DisplayCommand, DisplayScene, GlyphMask, GlyphPlacement, LinearColor,
-    LinearGradient, Path, Point, Rect,
+    AffineTransform, DisplayCommand, DisplayScene, FillRule, GlyphMask, GlyphPlacement,
+    LayerFilter, LinearColor, LinearGradient, Path, Point, Rect,
 };
 
 use crate::PaintError;
@@ -15,7 +16,7 @@ use crate::builder::text::{
     FontFaceId, GlyphRun, TextDecoration, TextDecorationLine, TextDecorationStyle,
 };
 use crate::display::{DisplayItem, DisplayItemKind, DisplayList, PaintPropertyTrees};
-use crate::properties::{ClipShape, FilterEffect};
+use crate::properties::{ClipShape, EffectNode, EffectNodeId, FilterEffect};
 
 /// Decoration stroke geometry resolved from one face at one size.
 ///
@@ -118,7 +119,11 @@ impl TextProvider for NoText {
 ///
 /// # Errors
 /// Returns validation errors for malformed property trees and explicit unsupported
-/// errors for rounded/non-axis-transformed clips, filter effects, or glyph runs.
+/// errors for rounded/non-axis-transformed clips, `blur()` filters, or glyph runs.
+/// A multi-item opacity group, and an `invert()` that covers several items, are
+/// isolated and composited. One `invert()` on a single paint item is a color
+/// transfer. One opacity group with a single paint item and no filter stays an
+/// alpha scale: isolating it would run the sRGB transfer a second time.
 pub fn lower_display_list(
     width: u32,
     height: u32,
@@ -154,54 +159,32 @@ fn lower_with(
     trees: &PaintPropertyTrees,
     text: &mut dyn TextProvider,
 ) -> Result<DisplayScene, PaintError> {
-    validate_opacity_group_atomicity(display_list, trees)?;
+    let layers = isolation_layers(display_list, trees)?;
     let mut commands = Vec::with_capacity(display_list.items.len());
+    let mut cursor = LayerCursor::default();
     for item in &display_list.items {
-        let transform = trees.item_transform(item)?;
-        let opacity = trees.effects.opacity_to_root(item.effect)?;
-        if opacity == 0.0 {
+        if trees.effects.opacity_to_root(item.effect)? == 0.0 {
             continue;
         }
-        for filter in trees.effects.filters_to_root(item.effect)? {
-            if filter != FilterEffect::None {
-                return Err(PaintError::Unsupported(format!(
-                    "filter effect {filter:?} requires unimplemented Tier C render-graph effects"
-                )));
-            }
-        }
-        let clip = resolve_clip(item, trees)?;
-        match &item.kind {
-            DisplayItemKind::SolidRect { rect, color } => {
-                lower_solid_rect(*rect, *color, opacity, transform, clip, &mut commands)?;
-            }
-            DisplayItemKind::LinearGradientRect { rect, gradient } => {
-                lower_gradient_rect(*rect, *gradient, opacity, transform, clip, &mut commands)?;
-            }
-            DisplayItemKind::FillPath {
-                path,
-                fill_rule,
-                color,
-            } => {
-                commands.push(DisplayCommand::FillPath {
-                    path: path.transformed(transform),
-                    fill_rule: *fill_rule,
-                    color: scale_opacity(*color, opacity),
-                    clip,
-                });
-            }
-            DisplayItemKind::GlyphRun(run) => {
-                lower_glyph_run(run, opacity, transform, clip, text, &mut commands)?;
-            }
-        }
+        sync_layers(&mut cursor, item.effect, trees, &layers, &mut commands)?;
+        let opacity = baked_opacity(trees, item.effect, &layers)?;
+        push_item(item, opacity, trees, &layers, text, &mut commands)?;
     }
+    close_layers(&mut cursor, 0, trees, &mut commands)?;
     DisplayScene::new(width, height, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
+}
+
+#[derive(Default)]
+struct LayerCursor {
+    stack: Vec<EffectNodeId>,
+    closed: HashSet<EffectNodeId>,
 }
 
 /// Lowers one glyph run: placed masks for the glyphs, rects for the decorations.
 fn lower_glyph_run(
     run: &GlyphRun,
-    opacity: f32,
+    paint: DirectPaint<'_>,
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
@@ -252,12 +235,12 @@ fn lower_glyph_run(
     if !placements.is_empty() {
         commands.push(DisplayCommand::GlyphRun {
             glyphs: placements,
-            color: scale_opacity(run.color, opacity),
+            color: tone(run.color, paint),
             clip,
         });
     }
 
-    lower_decorations(run, face_key, opacity, transform, clip, text, commands)
+    lower_decorations(run, face_key, paint, transform, clip, text, commands)
 }
 
 /// Lowers the run's decoration lines into axis-aligned device rects.
@@ -267,7 +250,7 @@ fn lower_glyph_run(
 fn lower_decorations(
     run: &GlyphRun,
     face_key: u32,
-    opacity: f32,
+    paint: DirectPaint<'_>,
     transform: AffineTransform,
     clip: Option<Rect>,
     text: &mut dyn TextProvider,
@@ -284,9 +267,7 @@ fn lower_decorations(
         )));
     };
     for decoration in &run.decorations {
-        lower_decoration(
-            run, decoration, &metrics, opacity, transform, clip, commands,
-        )?;
+        lower_decoration(run, decoration, &metrics, paint, transform, clip, commands)?;
     }
     Ok(())
 }
@@ -295,7 +276,7 @@ fn lower_decoration(
     run: &GlyphRun,
     decoration: &TextDecoration,
     metrics: &DecorationMetrics,
-    opacity: f32,
+    paint: DirectPaint<'_>,
     transform: AffineTransform,
     clip: Option<Rect>,
     commands: &mut Vec<DisplayCommand>,
@@ -327,17 +308,186 @@ fn lower_decoration(
         x1: run.bounds.x1,
         y1: run.baseline + offset + thickness,
     };
+    // Spec: CSS Text Decoration 4 §2.4 — thickness floors at one device pixel.
+    // Patterns derive from the device thickness so dashes and dots stay
+    // proportionate at every text size.
+    let color = tone(decoration.color, paint);
+    match decoration.style {
+        TextDecorationStyle::Solid => {
+            push_decoration_rect(local, color, transform, clip, commands);
+        }
+        TextDecorationStyle::Double => {
+            // Spec: CSS Text Decoration 3 §2.4 — two parallel strokes with a
+            // gap; thirds of the thickness each.
+            let third = thickness / 3.0;
+            push_decoration_rect(
+                Rect {
+                    y1: local.y0 + third,
+                    ..local
+                },
+                color,
+                transform,
+                clip,
+                commands,
+            );
+            push_decoration_rect(
+                Rect {
+                    y0: local.y1 - third,
+                    ..local
+                },
+                color,
+                transform,
+                clip,
+                commands,
+            );
+        }
+        TextDecorationStyle::Dotted => {
+            // UA-defined dot pattern: square dots with a 1:1 dot:gap ratio.
+            push_decoration_dashes(local, color, transform, clip, commands, 1.0, 1.0);
+        }
+        TextDecorationStyle::Dashed => {
+            // UA-defined dash pattern: 3:1 dash:gap ratio.
+            push_decoration_dashes(local, color, transform, clip, commands, 3.0, 1.0);
+        }
+        TextDecorationStyle::Wavy => {
+            push_decoration_wavy(local, color, transform, clip, commands)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits one axis-aligned decoration rect (floored at one device pixel tall).
+fn push_decoration_rect(
+    local: Rect,
+    color: LinearColor,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) {
     let mut device = transform.transform_rect_bounds(local);
-    // CSS Text Decoration 4 §2.4: a decoration is at least one device pixel tall.
     if device.y1 - device.y0 < 1.0 {
         device.y1 = device.y0 + 1.0;
     }
     if device.x1 <= device.x0 {
-        return Ok(());
+        return;
     }
     commands.push(DisplayCommand::SolidRect {
         rect: device,
-        color: scale_opacity(decoration.color, opacity),
+        color,
+        clip,
+    });
+}
+
+/// Emits a run of dash rects along a decoration line.
+///
+/// `dash` and `gap` are multiples of the device thickness; the pattern starts
+/// and ends with a (possibly clipped) dash so short runs still show ink.
+fn push_decoration_dashes(
+    local: Rect,
+    color: LinearColor,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+    dash: f32,
+    gap: f32,
+) {
+    // Device thickness drives the pattern; flooring keeps sub-pixel
+    // decorations visible exactly like their solid counterparts.
+    let device_thickness = (transform.a * (local.y1 - local.y0)).max(1.0);
+    let dash_px = (dash * device_thickness).max(1.0);
+    let gap_px = (gap * device_thickness).max(0.0);
+    let period = dash_px + gap_px;
+    if period <= 0.0 {
+        return;
+    }
+    let scale = transform.a.max(f32::MIN_POSITIVE);
+    let mut device = transform.transform_rect_bounds(Rect {
+        y0: local.y0,
+        y1: local.y0 + device_thickness / scale,
+        ..local
+    });
+    if device.y1 - device.y0 < 1.0 {
+        device.y1 = device.y0 + 1.0;
+    }
+    let mut x = device.x0;
+    while x < device.x1 {
+        let end = (x + dash_px).min(device.x1);
+        if end > x {
+            commands.push(DisplayCommand::SolidRect {
+                rect: Rect {
+                    x0: x,
+                    y0: device.y0,
+                    x1: end,
+                    y1: device.y1,
+                },
+                color,
+                clip,
+            });
+        }
+        x += period;
+    }
+}
+
+/// Emits a wavy decoration as one filled sine ribbon.
+///
+/// The wave is UA-defined (CSS Text Decoration 3 §2.4): amplitude one device
+/// thickness, wavelength six device thicknesses, sampled every twenty-fourth
+/// of a wavelength. The ribbon is built in local space and transformed once,
+/// so it follows the run's own transform exactly like the solid rect would.
+fn push_decoration_wavy(
+    local: Rect,
+    color: LinearColor,
+    transform: AffineTransform,
+    clip: Option<Rect>,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    if local.x1 <= local.x0 {
+        return Ok(());
+    }
+    let thickness = (local.y1 - local.y0).max(0.0);
+    if thickness <= 0.0 {
+        return Ok(());
+    }
+    let amplitude = thickness;
+    let wavelength = 6.0 * thickness;
+    let step = (wavelength / 24.0).max(0.25);
+    let center = f32::midpoint(local.y0, local.y1);
+    let half = thickness * 0.5;
+    let phase = |x: f32| (2.0 * std::f32::consts::PI * (x - local.x0) / wavelength).sin();
+    let mut builder = Path::builder();
+    let mut first = true;
+    let mut x = local.x0;
+    while x < local.x1 {
+        let y = center + amplitude * phase(x);
+        let result = if first {
+            builder.move_to(x, y - half)
+        } else {
+            builder.line_to(x, y - half)
+        };
+        result.map_err(|error| {
+            PaintError::Validation(format!("wavy decoration path failed to extend: {error}"))
+        })?;
+        first = false;
+        x += step;
+    }
+    let mut x = local.x1;
+    loop {
+        let clamped = x.min(local.x1);
+        let y = center + amplitude * phase(clamped);
+        builder.line_to(clamped, y + half).map_err(|error| {
+            PaintError::Validation(format!("wavy decoration path failed to return: {error}"))
+        })?;
+        if x <= local.x0 {
+            break;
+        }
+        x -= step;
+    }
+    builder.close();
+    let path = builder.finish().transformed(transform);
+    commands.push(DisplayCommand::FillPath {
+        path,
+        fill_rule: FillRule::NonZero,
+        color,
         clip,
     });
     Ok(())
@@ -373,33 +523,234 @@ fn face_description(face: &FontFaceId) -> String {
     )
 }
 
-fn validate_opacity_group_atomicity(
+fn isolation_layers(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
-) -> Result<(), PaintError> {
-    let mut counts = std::collections::HashMap::<crate::properties::EffectNodeId, usize>::new();
+) -> Result<HashSet<EffectNodeId>, PaintError> {
+    let mut counts = HashMap::<EffectNodeId, usize>::new();
     for item in &display_list.items {
         if trees.effects.opacity_to_root(item.effect)? == 0.0 {
             continue;
         }
-        // Every opacity-introducing ancestor is an atomic group boundary, not
-        // merely the nearest one. Counting only the nearest group lets nested
-        // child groups bypass rejection even though they jointly belong to a
-        // parent opacity group. Until offscreen group compositing exists, any
-        // opacity node containing more than one paint item is unsupported.
         for effect_id in trees.effects.chain_ids_to_root(item.effect)? {
-            let opacity = trees.effects.node(effect_id)?.opacity;
-            if opacity < 1.0 {
-                *counts.entry(effect_id).or_insert(0) += 1;
-            }
+            *counts.entry(effect_id).or_insert(0) += 1;
         }
     }
-    for (group, count) in counts {
-        if count > 1 {
-            return Err(PaintError::Unsupported(format!(
-                "group opacity node {} contains {count} items and requires atomic offscreen group compositing",
-                group.0
+    let mut layers = HashSet::new();
+    for (id, count) in counts {
+        if isolates(trees.effects.node(id)?, count)? {
+            layers.insert(id);
+        }
+    }
+    Ok(layers)
+}
+
+/// A group is isolated when per-item alpha would composite the children against
+/// the backdrop, or when a filter has to see the children already composited.
+fn isolates(node: EffectNode, count: usize) -> Result<bool, PaintError> {
+    if count == 0 {
+        return Ok(false);
+    }
+    match node.filter {
+        FilterEffect::Blur { radius } => Err(PaintError::Unsupported(format!(
+            "filter effect blur({radius}px) requires unimplemented filter rasterization"
+        ))),
+        // One paint item can take `invert()` on its own color. Several items
+        // have to be composited before the transfer, so they need a layer.
+        FilterEffect::Invert { .. } => Ok(count > 1),
+        FilterEffect::None => Ok(node.opacity < 1.0 && count > 1),
+    }
+}
+
+fn baked_opacity(
+    trees: &PaintPropertyTrees,
+    effect: EffectNodeId,
+    layers: &HashSet<EffectNodeId>,
+) -> Result<f32, PaintError> {
+    let mut opacity = 1.0_f32;
+    for id in trees.effects.chain_ids_to_root(effect)? {
+        if layers.contains(&id) {
+            continue;
+        }
+        opacity *= trees.effects.node(id)?.opacity;
+    }
+    Ok(opacity)
+}
+
+fn sync_layers(
+    cursor: &mut LayerCursor,
+    effect: EffectNodeId,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let mut wanted = Vec::new();
+    for id in trees.effects.chain_ids_to_root(effect)? {
+        if layers.contains(&id) {
+            wanted.push(id);
+        }
+    }
+    let keep = cursor
+        .stack
+        .iter()
+        .zip(wanted.iter())
+        .take_while(|(open, next)| open == next)
+        .count();
+    close_layers(cursor, keep, trees, commands)?;
+    for id in wanted.into_iter().skip(cursor.stack.len()) {
+        if cursor.closed.contains(&id) {
+            return Err(PaintError::Validation(format!(
+                "opacity or filter group {} is not a contiguous paint range",
+                id.0
             )));
+        }
+        commands.push(DisplayCommand::BeginLayer);
+        cursor.stack.push(id);
+    }
+    Ok(())
+}
+
+fn close_layers(
+    cursor: &mut LayerCursor,
+    keep: usize,
+    trees: &PaintPropertyTrees,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    while cursor.stack.len() > keep {
+        let Some(id) = cursor.stack.pop() else {
+            break;
+        };
+        cursor.closed.insert(id);
+        let node = trees.effects.node(id)?;
+        commands.push(DisplayCommand::EndLayer {
+            opacity: node.opacity,
+            filter: raster_filter(node.filter)?,
+        });
+    }
+    Ok(())
+}
+
+fn raster_filter(filter: FilterEffect) -> Result<LayerFilter, PaintError> {
+    match filter {
+        FilterEffect::None => Ok(LayerFilter::None),
+        FilterEffect::Invert { amount } => Ok(LayerFilter::Invert { amount }),
+        FilterEffect::Blur { radius } => Err(PaintError::Unsupported(format!(
+            "filter effect blur({radius}px) requires unimplemented filter rasterization"
+        ))),
+    }
+}
+
+/// Opacity and single-item `invert()` amounts applied to one item's own color.
+#[derive(Clone, Copy)]
+struct DirectPaint<'a> {
+    opacity: f32,
+    inverts: &'a [f32],
+}
+
+fn direct_inverts(
+    trees: &PaintPropertyTrees,
+    effect: EffectNodeId,
+    layers: &HashSet<EffectNodeId>,
+) -> Result<Vec<f32>, PaintError> {
+    let mut amounts = Vec::new();
+    // The chain is outermost-first. A child's filter sees the item before an
+    // ancestor's filter does, so walk inward-out.
+    for id in trees.effects.chain_ids_to_root(effect)?.into_iter().rev() {
+        if layers.contains(&id) {
+            continue;
+        }
+        if let FilterEffect::Invert { amount } = trees.effects.node(id)?.filter {
+            amounts.push(amount);
+        }
+    }
+    Ok(amounts)
+}
+
+fn invert_color(mut color: LinearColor, amounts: &[f32]) -> LinearColor {
+    for &amount in amounts {
+        color.r = ae_raster::color::invert_channel(color.r, amount);
+        color.g = ae_raster::color::invert_channel(color.g, amount);
+        color.b = ae_raster::color::invert_channel(color.b, amount);
+    }
+    color
+}
+
+fn tone(color: LinearColor, paint: DirectPaint<'_>) -> LinearColor {
+    scale_opacity(invert_color(color, paint.inverts), paint.opacity)
+}
+
+fn push_item(
+    item: &DisplayItem,
+    opacity: f32,
+    trees: &PaintPropertyTrees,
+    layers: &HashSet<EffectNodeId>,
+    text: &mut dyn TextProvider,
+    commands: &mut Vec<DisplayCommand>,
+) -> Result<(), PaintError> {
+    let transform = trees.item_transform(item)?;
+    let clip = resolve_clip(item, trees)?;
+    let inverts = direct_inverts(trees, item.effect, layers)?;
+    let paint = DirectPaint {
+        opacity,
+        inverts: &inverts,
+    };
+    match &item.kind {
+        DisplayItemKind::SolidRect { rect, color } => {
+            lower_solid_rect(
+                *rect,
+                invert_color(*color, &inverts),
+                opacity,
+                transform,
+                clip,
+                commands,
+            )?;
+        }
+        DisplayItemKind::LinearGradientRect { rect, gradient } => {
+            let mut gradient = *gradient;
+            gradient.start_color = invert_color(gradient.start_color, &inverts);
+            gradient.end_color = invert_color(gradient.end_color, &inverts);
+            lower_gradient_rect(*rect, gradient, opacity, transform, clip, commands)?;
+        }
+        DisplayItemKind::FillPath {
+            path,
+            fill_rule,
+            color,
+        } => {
+            commands.push(DisplayCommand::FillPath {
+                path: path.transformed(transform),
+                fill_rule: *fill_rule,
+                color: tone(*color, paint),
+                clip,
+            });
+        }
+        DisplayItemKind::GlyphRun(run) => {
+            lower_glyph_run(run, paint, transform, clip, text, commands)?;
+        }
+        DisplayItemKind::Image(tile) => {
+            if !inverts.is_empty() {
+                return Err(PaintError::Unsupported(
+                    "invert() on a replaced image requires a filtered image sample".into(),
+                ));
+            }
+            let rect = if is_axis_aligned(transform) {
+                transform.transform_rect_bounds(tile.rect)
+            } else {
+                // Rotated/skewed images lower through their conservative
+                // bounding box; exact rotated sampling needs a textured
+                // Tier A quad that does not exist yet.
+                let mut bounds = transform.transform_rect_bounds(tile.rect);
+                bounds.x0 = bounds.x0.floor();
+                bounds.y0 = bounds.y0.floor();
+                bounds.x1 = bounds.x1.ceil();
+                bounds.y1 = bounds.y1.ceil();
+                bounds
+            };
+            commands.push(DisplayCommand::Image {
+                rect,
+                image: Arc::clone(&tile.image),
+                opacity,
+                clip,
+            });
         }
     }
     Ok(())

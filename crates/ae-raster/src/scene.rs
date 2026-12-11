@@ -175,6 +175,50 @@ pub enum DisplayCommand {
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
+    /// Axis-aligned image blit (replaced elements, background images).
+    ///
+    /// Spec: CSS Images 3 §5 (the concrete object size). The source is sampled
+    /// with nearest-neighbour filtering; `rect` is the destination in device
+    /// pixels and the image scales to cover it exactly.
+    Image {
+        /// Destination rectangle in device pixels.
+        rect: Rect,
+        /// Source pixels (sRGB-encoded RGBA8).
+        image: Arc<Image>,
+        /// Effect opacity multiplier (`1.0` when no group fades the image).
+        opacity: f32,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
+    /// Opens an isolated transparent buffer. Later commands paint into it until
+    /// the matching [`DisplayCommand::EndLayer`].
+    ///
+    /// Spec: CSS Color 3 §3.2 (opacity applies to the element and its
+    /// descendants as one group); CSS Filter Effects 1 §6 (a filter applies to
+    /// that group before the group is composited).
+    BeginLayer,
+    /// Filters the current layer, then composites it onto the parent.
+    EndLayer {
+        /// Group opacity in `[0, 1]`, applied after `filter`.
+        opacity: f32,
+        /// Filter applied to the isolated group. `None` leaves the samples.
+        filter: LayerFilter,
+    },
+}
+
+/// Filter applied to one isolated layer before its opacity composite.
+///
+/// Spec: CSS Filter Effects 1 §6 and §9 (`invert()` is a component transfer
+/// on gamma-encoded sRGB; alpha is unchanged).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayerFilter {
+    /// No filter.
+    None,
+    /// `invert(amount)`. `0` is the identity and `1` is a full inversion.
+    Invert {
+        /// Amount in the CSS filter function (`1` means `100%`).
+        amount: f32,
+    },
 }
 
 impl DisplayCommand {
@@ -185,7 +229,9 @@ impl DisplayCommand {
             Self::SolidRect { clip, .. }
             | Self::LinearGradientRect { clip, .. }
             | Self::FillPath { clip, .. }
-            | Self::GlyphRun { clip, .. } => clip,
+            | Self::GlyphRun { clip, .. }
+            | Self::Image { clip, .. } => clip,
+            Self::BeginLayer | Self::EndLayer { .. } => None,
         }
     }
 }
@@ -277,9 +323,25 @@ impl DisplayScene {
                         }
                     }
                 }
+                DisplayCommand::Image {
+                    rect, image, clip, ..
+                } => {
+                    validate_rect(*rect, "image rect")?;
+                    if let Some(clip) = clip {
+                        validate_rect(*clip, "image clip")?;
+                    }
+                    let expected = pixel_byte_len(image.width, image.height)
+                        .map_err(|_| RasterError::Validation("image dimensions overflow".into()))?;
+                    if image.pixels.len() != expected {
+                        return Err(RasterError::Validation(
+                            "image byte length does not match its dimensions".into(),
+                        ));
+                    }
+                }
+                DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {}
             }
         }
-        Ok(())
+        validate_layer_stack(&self.commands)
     }
 
     /// Scene bounds rectangle.
@@ -291,6 +353,47 @@ impl DisplayScene {
             x1: crate::geometry::exact_u32_to_f32(self.width),
             y1: crate::geometry::exact_u32_to_f32(self.height),
         }
+    }
+}
+
+fn validate_layer_stack(commands: &[DisplayCommand]) -> Result<(), RasterError> {
+    let mut depth: u32 = 0;
+    for command in commands {
+        match command {
+            DisplayCommand::BeginLayer => {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    RasterError::Validation("opacity layer nesting overflows".into())
+                })?;
+            }
+            DisplayCommand::EndLayer { opacity, filter } => {
+                if depth == 0 {
+                    return Err(RasterError::Validation(
+                        "opacity layer ended before it began".into(),
+                    ));
+                }
+                if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+                    return Err(RasterError::Validation(
+                        "opacity layer opacity must be finite and in [0, 1]".into(),
+                    ));
+                }
+                if let LayerFilter::Invert { amount } = filter
+                    && !amount.is_finite()
+                {
+                    return Err(RasterError::Validation(
+                        "invert() amount must be finite".into(),
+                    ));
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Ok(())
+    } else {
+        Err(RasterError::Validation(
+            "opacity layer was not closed".into(),
+        ))
     }
 }
 

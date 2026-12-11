@@ -1145,7 +1145,9 @@ fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     }
     let mut harness_rows = Vec::new();
     let steps = execution_plan(&extracted.blocks, &includes);
+    publish_named_elements(&mut window);
     evaluate_steps(&mut window, &steps, &mut result, &mut harness_rows);
+    fire_window_load(&mut window, &mut harness_rows);
     finish_harness(&mut window, &mut result, &mut harness_rows);
     result.subtests.extend(harness_rows);
     result
@@ -1294,6 +1296,43 @@ fn execution_plan<'a>(blocks: &'a [ScriptBlock], includes: &'a [ResolvedInclude]
     steps
 }
 
+/// Publishes named elements as `Window` properties (WHATWG HTML §7.3.3,
+/// named access on the `Window` object).
+///
+/// Many DOM tests address `<div id=container>` or `<iframe id=target>` as a
+/// bare global (`container`, `target`, `scroller`, ...). The engine resolves
+/// those through the live document; this harness approximates that by copying
+/// every `[id]` element onto the realm global when no property of that name
+/// exists yet, once after the harness is installed and again after every
+/// script block so dynamically inserted ids become visible too. Names that
+/// already exist (builtins, helper globals, test-declared bindings) are never
+/// overwritten, matching the rule that named access yields to real properties.
+/// A failing snapshot is ignored: it can only make later rows `UNSUPPORTED`
+/// with a named global, never invent a pass.
+fn publish_named_elements(window: &mut WindowProxy) {
+    const SNAPSHOT: &str = ";(function(){try{var list=document.querySelectorAll('[id]');for(var i=0;i<list.length;i++){var el=list[i];var id=el.id;if(id&&!(id in window)){window[id]=el;}}}catch(e){}})();";
+    let _ = window.eval(SNAPSHOT);
+}
+
+/// Fires a `load` event on the window after the test scripts run (WHATWG HTML
+/// §7.3, "fire the load event").
+///
+/// Test scripts register `load` listeners during parsing; with no subresource
+/// pipeline the load step runs once the scripts have. Without this,
+/// load-gated files (shadow-range tests, `Document-createElement`) define no
+/// subtests or never settle. The event is a script dispatch (untrusted), and
+/// a follow-up pump lets listener-scheduled timers and async tests settle.
+/// A failing dispatch is ignored: a realm without `Event` reports its own
+/// missing-API rows.
+fn fire_window_load(window: &mut WindowProxy, harness_rows: &mut Vec<SubtestResult>) {
+    let fired =
+        window.eval("(function(){try{window.dispatchEvent(new Event('load'));}catch(e){} })();");
+    if fired.is_err() {
+        return;
+    }
+    pump_async_steps(window, harness_rows);
+}
+
 fn evaluate_steps(
     window: &mut WindowProxy,
     steps: &[Step<'_>],
@@ -1318,6 +1357,10 @@ fn evaluate_steps(
             }
         };
         let evaluated = window.eval(source);
+        // Named elements inserted by this block become globals before the next
+        // block runs, mirroring live named access for the common case where
+        // the id is set in an earlier block than the bare reference.
+        publish_named_elements(window);
         // Update the rendering precedes the task queues, so a frame requested by
         // the block that just ran is delivered before any queued step.
         pump_animation_frames(window, harness_rows);

@@ -489,9 +489,13 @@ element but no style entry. Landed code cannot distinguish these. D4 adds
   missing glyph → `.notdef` or another face; unsupported `background-clip` → border box;
   unsupported `background-color` → `currentcolor`; transformed text → unrotated text;
   unsupported filter → no filter with pixels still emitted.
-- Lowering and hit testing reject before emitting anything wrong. `lower_display_list` validates
-  opacity-group atomicity before it builds commands; a mid-loop `Unsupported` returns `Err` and
-  the partial command vector is dropped.
+- Lowering and hit testing reject before emitting anything wrong. A multi-item opacity group,
+  and an `invert()` that covers several paint items, are isolated to an offscreen layer and
+  composited with source-over. A single paint item's `invert()` is a color transfer applied
+  before opacity. A single-item opacity group with no filter stays an alpha scale. `blur()` and
+  any other filter return `Unsupported` before commands are kept. `invert()` on a replaced image
+  returns `Unsupported` rather than painting the image unfiltered. A mid-loop `Unsupported`
+  returns `Err` and the partial command vector is dropped.
 
 ---
 

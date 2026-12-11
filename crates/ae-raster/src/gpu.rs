@@ -14,13 +14,21 @@ use ae_gpu::{
 };
 
 use crate::RasterError;
-use crate::color::{LinearColor, PremulLinearColor, quantize_u8, srgb_encode};
+use crate::color::{LinearColor, PremulLinearColor, quantize_u8};
 use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment, Path};
 use crate::scene::{DisplayCommand, DisplayScene, Image};
 
 const TIER_A_WGSL: &str = r"
+// sRGB electro-optical transfer (encode only). The hybrid framebuffer holds
+// sRGB-encoded premultiplied values so fixed-function blending performs CSS
+// sRGB compositing, exactly like the CPU reference rasterizer.
+fn srgb_encode(c: f32) -> f32 {
+    if (c <= 0.0031308) { return 12.92 * c; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
 struct QuadInstance {
     rect: vec4<f32>,
     color0: vec4<f32>,
@@ -131,11 +139,17 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         );
     }
     let alpha = color.w * coverage;
-    return vec4<f32>(color.x * alpha, color.y * alpha, color.z * alpha, alpha);
+    let encoded = vec3<f32>(srgb_encode(color.x), srgb_encode(color.y), srgb_encode(color.z));
+    return vec4<f32>(encoded * alpha, alpha);
 }
 ";
 
 const TIER_B_WGSL: &str = r"
+// sRGB electro-optical transfer (encode only); see tier A.
+fn srgb_encode(c: f32) -> f32 {
+    if (c <= 0.0031308) { return 12.92 * c; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
 @group(0) @binding(0) var<storage, read> params: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> edges: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> jobs: array<vec4<u32>>;
@@ -235,10 +249,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (coverage > 0.0) {
                 let index = (py * width) + px;
                 let alpha = path_color.w * coverage;
+                let encoded = vec3<f32>(
+                    srgb_encode(path_color.x),
+                    srgb_encode(path_color.y),
+                    srgb_encode(path_color.z),
+                );
                 let src = vec4<f32>(
-                    path_color.x * alpha,
-                    path_color.y * alpha,
-                    path_color.z * alpha,
+                    encoded.x * alpha,
+                    encoded.y * alpha,
+                    encoded.z * alpha,
                     alpha,
                 );
                 framebuffer[index] = source_over_premul(src, framebuffer[index]);
@@ -377,6 +396,18 @@ impl HybridRasterizer {
                             .into(),
                     ));
                 }
+                DisplayCommand::Image { .. } => {
+                    // Textured quads are a Tier A instanced batch that does not
+                    // exist yet; the CPU reference rasterizer owns image blits.
+                    return Err(RasterError::Unsupported(
+                        "image blits rasterize on the CPU reference path; the hybrid GPU path has no texture pipeline yet".into(),
+                    ));
+                }
+                DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {
+                    return Err(RasterError::Unsupported(
+                        "opacity and filter layers rasterize on the CPU reference path; the hybrid GPU path has no offscreen layer pipeline yet".into(),
+                    ));
+                }
             }
         }
         self.flush_tier_a(scene, &mut target, &mut batch)?;
@@ -385,7 +416,7 @@ impl HybridRasterizer {
             .device
             .read_texture(&target)
             .map_err(RasterError::Gpu)?;
-        let rgba = premul_linear_to_rgba8(&premul_bytes)?;
+        let rgba = premul_srgb_to_rgba8(&premul_bytes)?;
         Image::new(scene.width, scene.height, rgba)
     }
 
@@ -741,14 +772,16 @@ fn write_background_to_texture(
         .map_err(RasterError::Gpu)
 }
 
-fn premul_linear_to_rgba8(linear: &[u8]) -> Result<Vec<u8>, RasterError> {
-    if !linear.len().is_multiple_of(16) {
+fn premul_srgb_to_rgba8(encoded: &[u8]) -> Result<Vec<u8>, RasterError> {
+    // The hybrid framebuffer holds sRGB-encoded premultiplied values, so
+    // readback only un-premultiplies and quantizes; no transfer applies.
+    if !encoded.len().is_multiple_of(16) {
         return Err(RasterError::Validation(
-            "premultiplied linear framebuffer byte length is not vec4-aligned".into(),
+            "premultiplied sRGB framebuffer byte length is not vec4-aligned".into(),
         ));
     }
-    let mut out = Vec::with_capacity((linear.len() / 16).saturating_mul(4));
-    for texel in linear.as_chunks::<16>().0 {
+    let mut out = Vec::with_capacity((encoded.len() / 16).saturating_mul(4));
+    for texel in encoded.as_chunks::<16>().0 {
         let mut values = [0.0_f32; 4];
         for (channel_index, value) in values.iter_mut().enumerate() {
             let start = channel_index * 4;
@@ -759,23 +792,14 @@ fn premul_linear_to_rgba8(linear: &[u8]) -> Result<Vec<u8>, RasterError> {
                 texel[start + 3],
             ]);
         }
-        let straight = PremulLinearColor {
-            r: values[0],
-            g: values[1],
-            b: values[2],
-            a: values[3],
-        }
-        .to_straight();
-        for (channel_index, value) in [straight.r, straight.g, straight.b, straight.a]
-            .iter()
-            .enumerate()
-        {
-            let encoded = if channel_index == 3 {
-                *value
-            } else {
-                srgb_encode(*value)
-            };
-            out.push(quantize_u8(encoded));
+        let alpha = values[3].clamp(0.0, 1.0);
+        let straight = if alpha <= 0.0 {
+            [0.0, 0.0, 0.0]
+        } else {
+            [values[0] / alpha, values[1] / alpha, values[2] / alpha]
+        };
+        for value in [straight[0], straight[1], straight[2], alpha] {
+            out.push(quantize_u8(value.clamp(0.0, 1.0)));
         }
     }
     Ok(out)

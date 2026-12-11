@@ -49,8 +49,11 @@ use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::media::{MediaEnvironment, MediaQueryList, parse_media_query_list};
-use ae_css::parser::{RawDeclaration, parse_component_values_str, parse_declaration_list};
+use ae_css::parser::{
+    ComponentValue, RawDeclaration, parse_component_values_str, parse_declaration_list,
+};
 use ae_css::stylesheet::Stylesheet;
+use ae_css::tokenizer::Token;
 use ae_dom::{Document, DomError};
 
 use super::{HTML_NAMESPACE_URI, collect_preorder};
@@ -94,6 +97,104 @@ pub struct NoLoader;
 impl StylesheetLoader for NoLoader {
     fn load(&mut self, _request: &LinkRequest) -> Option<String> {
         None
+    }
+}
+
+/// File-system stylesheet loader for offline rendering.
+///
+/// Resolves `href` like a static file server: a relative reference resolves
+/// against the document's directory, a server-absolute path (leading `/`)
+/// against `server_root` (WPT harness parity: `/fonts/ahem.css` lives at the
+/// corpus root, not beside the test). Absolute URLs with a scheme, protocol-
+/// relative references, fragments, query strings, and paths that escape both
+/// roots (after lexical normalization) stay inert (`None`). Every accepted
+/// read is UTF-8 text; anything else stays inert too.
+#[derive(Debug, Clone, Default)]
+pub struct FileLoader {
+    /// Directory of the document being rendered, for relative references.
+    pub document_dir: Option<std::path::PathBuf>,
+    /// File-system root for server-absolute (`/...`) references.
+    pub server_root: Option<std::path::PathBuf>,
+}
+
+impl FileLoader {
+    /// Loader with both roots set.
+    #[must_use]
+    pub fn new(
+        document_dir: Option<std::path::PathBuf>,
+        server_root: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            document_dir,
+            server_root,
+        }
+    }
+
+    /// Resolves `href` to a file inside one of the roots, or `None`.
+    #[must_use]
+    pub fn resolve(&self, href: &str) -> Option<std::path::PathBuf> {
+        let href = href.trim();
+        if href.is_empty() {
+            return None;
+        }
+        let href = href.split(['#', '?']).next().unwrap_or("");
+        if href.is_empty()
+            || href.contains("://")
+            || href.starts_with("data:")
+            || href.starts_with("//")
+        {
+            return None;
+        }
+        let (base, tail) = if let Some(absolute) = href.strip_prefix('/') {
+            (self.server_root.as_ref()?, absolute)
+        } else {
+            (self.document_dir.as_ref()?, href)
+        };
+        // Lexical normalization: collapse `.`/`..` without touching the file
+        // system, then require the result to stay inside the base root.
+        let mut parts: Vec<&str> = Vec::new();
+        for part in tail.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                _ => parts.push(part),
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut path = base.clone();
+        path.extend(parts);
+        Some(path)
+    }
+
+    /// Reads one resolved stylesheet as UTF-8 text.
+    #[must_use]
+    pub fn read(&self, href: &str) -> Option<String> {
+        let path = self.resolve(href)?;
+        if path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("ttf")
+        }) {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    /// Reads one resolved URL as raw bytes (images, fonts, ICC profiles).
+    #[must_use]
+    pub fn read_bytes(&self, href: &str) -> Option<Vec<u8>> {
+        let path = self.resolve(href)?;
+        std::fs::read(path).ok()
+    }
+}
+
+impl StylesheetLoader for FileLoader {
+    fn load(&mut self, request: &LinkRequest) -> Option<String> {
+        self.read(&request.href)
     }
 }
 
@@ -238,6 +339,75 @@ pub struct CollectedStyles {
 }
 
 impl CollectedStyles {
+    /// Applies `@color-profile` rules to `color(--name ...)` uses.
+    ///
+    /// Spec: W3C CSS Color Module Level 5 §7 (custom profiles) & §4.2 (the
+    /// `color()` function with a custom profile name).
+    ///
+    /// Scans every collected sheet for
+    /// `@color-profile --name { src: <url> }`, fetches each profile once
+    /// through `fetch`, and rewrites literal-channel
+    /// `color(--name c1 c2 c3 [/ a])` functions to the ICC-computed
+    /// `color(srgb r g b [/ a])` in the cascade's flattened rules. Returns
+    /// the profile names that resolved.
+    ///
+    /// Only all-literal channels rewrite; anything dynamic (`var()`,
+    /// `currentcolor`, `calc()` with references, `none`) stays as authored
+    /// and fails closed at parse time. A missing or undecodable profile
+    /// leaves its uses untouched (the typed `InvalidColorSpace` refusal).
+    /// Inline `style` attributes are not sheets and are not rewritten.
+    pub fn apply_color_profiles(&mut self, fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<String> {
+        use ae_codec::parse_icc_profile;
+        use ae_css::stylesheet::CssRule;
+
+        let mut profiles: std::collections::HashMap<String, ae_codec::IccMatrixProfile> =
+            std::collections::HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for collected in &self.sheets {
+            for rule in &collected.sheet.rules {
+                let CssRule::Unknown(at) = rule else {
+                    continue;
+                };
+                if !at.name.eq_ignore_ascii_case("color-profile") {
+                    continue;
+                }
+                let Some(name) = color_profile_name(&at.prelude) else {
+                    continue;
+                };
+                if profiles.contains_key(&name) {
+                    continue;
+                }
+                let block = at.block.as_deref().unwrap_or(&[]);
+                let Some(src) = color_profile_src(block) else {
+                    continue;
+                };
+                let Some(bytes) = fetch(&src) else {
+                    continue;
+                };
+                if let Ok(profile) = parse_icc_profile(&bytes) {
+                    profiles.insert(name.clone(), profile);
+                    order.push(name);
+                }
+            }
+        }
+        if profiles.is_empty() {
+            return Vec::new();
+        }
+        for collected in &mut self.sheets {
+            let mut sheet = (*collected.sheet).clone();
+            let mut changed = false;
+            for rule in &mut sheet.style_rules {
+                for declaration in &mut rule.declarations {
+                    changed |= rewrite_profile_colors(&mut declaration.value, &profiles);
+                }
+            }
+            if changed {
+                collected.sheet = std::sync::Arc::new(sheet);
+            }
+        }
+        order
+    }
+
     /// Author sheets in document order, each with its element and media condition.
     #[must_use]
     pub fn sheets(&self) -> &[CollectedSheet] {
@@ -476,6 +646,180 @@ fn child_text_content(document: &Document, element: NodeSlot) -> Result<String, 
         child = document.next_sibling(node)?;
     }
     Ok(text)
+}
+
+/// Extracts the `--name` from an `@color-profile` prelude.
+fn color_profile_name(prelude: &[ComponentValue]) -> Option<String> {
+    let mut idents = prelude
+        .iter()
+        .filter(|item| !matches!(item, ComponentValue::PreservedToken(Token::Whitespace)));
+    match (idents.next(), idents.next()) {
+        (Some(ComponentValue::PreservedToken(Token::Ident(name))), None)
+            if name.starts_with("--") =>
+        {
+            Some(name.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the first `src` URL from an `@color-profile` block.
+fn color_profile_src(block: &[ComponentValue]) -> Option<String> {
+    let mut items = block.iter().peekable();
+    while let Some(item) = items.next() {
+        let is_src = matches!(item, ComponentValue::PreservedToken(Token::Ident(name)) if name.eq_ignore_ascii_case("src"));
+        if !is_src {
+            continue;
+        }
+        let mut colon = false;
+        for next in items.by_ref() {
+            match next {
+                ComponentValue::PreservedToken(Token::Whitespace) => {}
+                ComponentValue::PreservedToken(Token::Colon) => {
+                    colon = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !colon {
+            continue;
+        }
+        for next in items.by_ref() {
+            match next {
+                ComponentValue::PreservedToken(Token::Semicolon | Token::Comma) => break,
+                ComponentValue::PreservedToken(Token::Url(url)) => return Some(url.clone()),
+                ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("url") => {
+                    for arg in value {
+                        if let ComponentValue::PreservedToken(Token::String(text)) = arg {
+                            return Some(text.clone());
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Rewrites `color(--name ...)` functions with literal channels to ICC-computed
+/// `color(srgb ...)` in place; returns whether anything changed.
+fn rewrite_profile_colors(
+    values: &mut [ComponentValue],
+    profiles: &std::collections::HashMap<String, ae_codec::IccMatrixProfile>,
+) -> bool {
+    let mut changed = false;
+    for value in values.iter_mut() {
+        match value {
+            ComponentValue::Function { name, value: args } => {
+                changed |= rewrite_profile_colors(args, profiles);
+                if name.eq_ignore_ascii_case("color") {
+                    changed |= rewrite_one_profile_color(args, profiles);
+                }
+            }
+            ComponentValue::SimpleBlock { value: inner, .. } => {
+                changed |= rewrite_profile_colors(inner, profiles);
+            }
+            ComponentValue::PreservedToken(_) => {}
+        }
+    }
+    changed
+}
+
+/// Rewrites one `color(--name c1 c2 c3 [/ a])` with literal channels.
+fn rewrite_one_profile_color(
+    args: &mut Vec<ComponentValue>,
+    profiles: &std::collections::HashMap<String, ae_codec::IccMatrixProfile>,
+) -> bool {
+    let mut channels: Vec<&ComponentValue> = Vec::new();
+    let mut alpha: Option<&ComponentValue> = None;
+    let mut seen_slash = false;
+    for item in args.iter() {
+        match item {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Delim('/')) if !seen_slash => {
+                seen_slash = true;
+            }
+            _ if seen_slash => {
+                if alpha.is_some() {
+                    return false;
+                }
+                alpha = Some(item);
+            }
+            _ => channels.push(item),
+        }
+    }
+    if seen_slash && alpha.is_none() {
+        return false;
+    }
+    if channels.len() != 4 {
+        return false;
+    }
+    let ComponentValue::PreservedToken(Token::Ident(profile_name)) = channels[0] else {
+        return false;
+    };
+    if !profile_name.starts_with("--") {
+        return false;
+    }
+    let Some(profile) = profiles.get(&profile_name.to_ascii_lowercase()) else {
+        return false;
+    };
+    let mut literal = [0.0f64; 3];
+    for (index, channel) in channels[1..4].iter().enumerate() {
+        let Some(value) = profile_channel_literal(channel) else {
+            return false;
+        };
+        literal[index] = value;
+    }
+    let alpha_value = match alpha {
+        None => 1.0,
+        Some(item) => {
+            let Some(value) = profile_channel_literal(item) else {
+                return false;
+            };
+            value.clamp(0.0, 1.0)
+        }
+    };
+    let srgb = profile.map_rgb(literal);
+    // `map_rgb` yields linear-light sRGB; `color(srgb ...)` takes gamma-encoded
+    // channels, so encode here (sign-preserving for extended values).
+    let encoded = [
+        ae_css::color::linear_to_srgb(srgb[0]),
+        ae_css::color::linear_to_srgb(srgb[1]),
+        ae_css::color::linear_to_srgb(srgb[2]),
+    ];
+    let mut rewritten = vec![
+        ComponentValue::PreservedToken(Token::Ident("srgb".to_owned())),
+        number_token(encoded[0]),
+        number_token(encoded[1]),
+        number_token(encoded[2]),
+    ];
+    if seen_slash {
+        rewritten.push(ComponentValue::PreservedToken(Token::Delim('/')));
+        rewritten.push(number_token(alpha_value));
+    }
+    *args = rewritten;
+    true
+}
+
+/// Reads one literal profile channel (`<number>` or `<percentage>` as written).
+fn profile_channel_literal(item: &ComponentValue) -> Option<f64> {
+    match item {
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => Some(*value),
+        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => Some(*value / 100.0),
+        _ => None,
+    }
+}
+
+/// Builds a `<number>` token with full `f64` precision.
+fn number_token(value: f64) -> ComponentValue {
+    ComponentValue::PreservedToken(Token::Number {
+        value,
+        int_value: None,
+        has_sign: value < 0.0,
+    })
 }
 
 #[cfg(test)]

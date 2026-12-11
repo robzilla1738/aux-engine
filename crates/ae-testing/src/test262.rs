@@ -952,12 +952,21 @@ fn execute_case_matrix(
                 | Test262BaselineState::Unavailable => false,
             },
             // Tier 2 is the guarded-region engine: like Tier 1 it is evidence
-            // only when compiled code actually ran. Tier 3 has no engine yet,
-            // so its cells pass from an `Unreported` row.
+            // only when compiled code actually ran. Tier 3 is the peak engine:
+            // a guarded region (`Emitted`) or a compiled loop body (`Osr`)
+            // counts, sharing the Tier 1/2 evidence rule over the peak backend.
             Test262Tier::Tier2FastOptimizingJit => run.baseline == Test262BaselineState::Emitted,
-            Test262Tier::Tier0Interpreter | Test262Tier::Tier3PeakOptimizingCompiler => {
-                run.baseline == Test262BaselineState::Unreported
-            }
+            Test262Tier::Tier3PeakOptimizingCompiler => match run.baseline {
+                Test262BaselineState::Emitted => true,
+                Test262BaselineState::Osr => run
+                    .osr
+                    .as_ref()
+                    .is_some_and(Test262OsrObservation::executed_compiled),
+                Test262BaselineState::Unreported
+                | Test262BaselineState::Deoptimized
+                | Test262BaselineState::Unavailable => false,
+            },
+            Test262Tier::Tier0Interpreter => run.baseline == Test262BaselineState::Unreported,
         };
         let expectation_passed = baseline_counts
             && run

@@ -1,0 +1,10 @@
+
+running 5 tests
+test implementation_port_normalization_per_scheme ... ok
+test model_scheme_tables_agree_with_implementation ... ok
+test model_reconsume_rank_strictly_decreases ... ok
+test model_port_normalization_never_keeps_default ... ok
+test implementation_totality_and_structural_invariants ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+

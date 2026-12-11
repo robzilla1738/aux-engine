@@ -129,6 +129,7 @@ pub(super) fn emit_box(
     fragment: &Fragment,
     slot: NodeSlot,
     computed: &ComputedStyle,
+    images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
@@ -141,6 +142,8 @@ pub(super) fn emit_box(
     };
     let corners = resolve_corners(computed, rect, diagnostics);
     emit_background(rect, corners, computed, slot, diagnostics, items);
+    emit_background_image(rect, computed, slot, images, diagnostics, items);
+    emit_element_image(rect, computed, slot, images, diagnostics, items);
     if !rect.is_empty() {
         emit_borders(
             &fragment.kind,
@@ -605,7 +608,12 @@ fn border_shorthand(value: &PropertyValue, current: Rgba) -> Result<BorderShorth
                 color: ColorSpec::CurrentColor,
             });
         }
-        PropertyValue::Percentage(_) | PropertyValue::Number(_) | PropertyValue::Color(_) => {
+        // A bare dynamic color never reaches the `border` shorthand (it computes
+        // to deferred tokens instead); reject like `Color`.
+        PropertyValue::Percentage(_)
+        | PropertyValue::Number(_)
+        | PropertyValue::Color(_)
+        | PropertyValue::DynamicColor(_) => {
             return Err(());
         }
     };
@@ -714,7 +722,12 @@ fn edge_widths(value: &PropertyValue) -> Option<[WidthSpec; 4]> {
             let groups = value_groups(values);
             four_of(&groups, width_spec_component)
         }
-        PropertyValue::Percentage(_) | PropertyValue::Number(_) | PropertyValue::Color(_) => None,
+        // `border-*-width` never computes to a color, so a dynamic here only
+        // arrives from hand-built styles; treat like an unresolvable width.
+        PropertyValue::Percentage(_)
+        | PropertyValue::Number(_)
+        | PropertyValue::Color(_)
+        | PropertyValue::DynamicColor(_) => None,
     }
 }
 
@@ -734,6 +747,9 @@ fn edge_styles(value: &PropertyValue) -> Option<[StyleSpec; 4]> {
 fn edge_colors(value: &PropertyValue, current: Rgba) -> Option<[ColorSpec; 4]> {
     match value {
         PropertyValue::Color(color) => Some([ColorSpec::Color(*color); 4]),
+        PropertyValue::DynamicColor(dynamic) => {
+            Some([ColorSpec::Color(dynamic.resolve(current, false)); 4])
+        }
         PropertyValue::Keyword(keyword) => Some([color_spec_keyword(keyword); 4]),
         PropertyValue::Tokens(values) => {
             let groups = value_groups(values);
@@ -814,6 +830,7 @@ fn style_spec_keyword(keyword: &str) -> StyleSpec {
 fn color_spec_from_property(value: &PropertyValue, current: Rgba) -> ColorSpec {
     match value {
         PropertyValue::Color(color) => ColorSpec::Color(*color),
+        PropertyValue::DynamicColor(dynamic) => ColorSpec::Color(dynamic.resolve(current, false)),
         PropertyValue::Tokens(values) => color_spec_component(values, current),
         PropertyValue::Keyword(keyword) => color_spec_keyword(keyword),
         _ => ColorSpec::Unresolved,
@@ -1059,7 +1076,194 @@ enum BackgroundColor {
     Unresolved,
 }
 
-/// Whether the computed `background-clip` keeps the background in the border box.
+/// Emits an `img` element's content image over its border box.
+///
+/// Spec: CSS Images 3 §5 (replaced content paints over the background but
+/// under borders/outlines in paint order; the caller emits backgrounds
+/// first). A fragment whose slot names no image paints nothing here.
+fn emit_element_image(
+    rect: BoxRect,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let _ = computed;
+    let Some(store) = images else {
+        return;
+    };
+    let Some(key) = store.by_slot.get(&slot) else {
+        return;
+    };
+    let Some(image) = store.by_url.get(key) else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    if image.width == 0 || image.height == 0 {
+        diagnostics.unresolved_images += 1;
+        return;
+    }
+    let Some(area) = rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::Image(crate::display::ImageTile {
+            rect: area,
+            image: std::sync::Arc::clone(image),
+        }),
+        transform: crate::properties::TransformNodeId::ROOT,
+        clip: None,
+        effect: crate::properties::EffectNodeId::ROOT,
+        scroll: crate::properties::ScrollNodeId::ROOT,
+    });
+}
+
+/// Emits `background-image` tiles under the box's other decoration.
+///
+/// Spec: CSS Backgrounds 3 §3.2 (the image paints over the background color)
+/// and CSS Images 3 §5.2 (default `repeat` tiling from the padding-box
+/// origin at the intrinsic size). Only `repeat` tiling at the intrinsic size
+/// is implemented; `background-size`, `background-position`, and
+/// `no-repeat`/`round`/`space` report `unresolved_images` instead of
+/// painting a wrong tile. A missing image never blocks the color.
+fn emit_background_image(
+    rect: BoxRect,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(store) = images else {
+        return;
+    };
+    let Some(url) = background_image_url(computed) else {
+        return;
+    };
+    if has_non_repeat_background(computed) {
+        diagnostics.unresolved_images += 1;
+        return;
+    }
+    let Some(resolve) = store.resolve_url.as_ref() else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    let Some(key) = resolve(&url) else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    let Some(image) = store.by_url.get(&key) else {
+        diagnostics.unresolved_images += 1;
+        return;
+    };
+    if image.width == 0 || image.height == 0 {
+        diagnostics.unresolved_images += 1;
+        return;
+    }
+    let Some(area) = rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    // Non-zero dimensions were checked above, so these casts are exact for
+    // any decoded image (bounded by `MAX_IMAGE_BYTES`).
+    #[allow(clippy::cast_precision_loss)]
+    let (tile_w, tile_h) = (image.width as f32, image.height as f32);
+    let cols = ((area.x1 - area.x0) / tile_w).ceil().max(1.0) as usize;
+    let rows = ((area.y1 - area.y0) / tile_h).ceil().max(1.0) as usize;
+    if cols.saturating_mul(rows) > 4096 {
+        diagnostics.unresolved_images += 1;
+        return;
+    }
+    // The box's node owns every tile so hit testing and invalidation treat
+    // the tiling as one background layer.
+    for row in 0..rows {
+        for col in 0..cols {
+            let tile = Rect {
+                x0: area.x0 + col as f32 * tile_w,
+                y0: area.y0 + row as f32 * tile_h,
+                x1: (area.x0 + (col + 1) as f32 * tile_w).min(area.x1),
+                y1: (area.y0 + (row + 1) as f32 * tile_h).min(area.y1),
+            };
+            if tile.x1 <= tile.x0 || tile.y1 <= tile.y0 {
+                continue;
+            }
+            diagnostics.image_items += 1;
+            items.push(DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::Image(crate::display::ImageTile {
+                    rect: tile,
+                    image: std::sync::Arc::clone(image),
+                }),
+                transform: crate::properties::TransformNodeId::ROOT,
+                clip: None,
+                effect: crate::properties::EffectNodeId::ROOT,
+                scroll: crate::properties::ScrollNodeId::ROOT,
+            });
+        }
+    }
+}
+
+/// First `url()` reference in `background-image`, else in `background`.
+fn background_image_url(computed: &ComputedStyle) -> Option<String> {
+    for property in ["background-image", "background"] {
+        let Some(value) = computed.get(property) else {
+            continue;
+        };
+        if let PropertyValue::Tokens(tokens) = value
+            && let Some(url) = first_url(tokens)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// First URL in a token stream (`url(...)` or `url("...")`).
+fn first_url(tokens: &[ComponentValue]) -> Option<String> {
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Url(url)) => return Some(url.clone()),
+            ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("url") => {
+                // The quoted `url("...")` form carries the reference as a
+                // string argument instead of a URL token.
+                if let [ComponentValue::PreservedToken(Token::String(text))] = value.as_slice() {
+                    return Some(text.clone());
+                }
+                if let Some(url) = first_url(value) {
+                    return Some(url);
+                }
+            }
+            ComponentValue::Function { value, .. } | ComponentValue::SimpleBlock { value, .. } => {
+                if let Some(url) = first_url(value) {
+                    return Some(url);
+                }
+            }
+            ComponentValue::PreservedToken(_) => {}
+        }
+    }
+    None
+}
+
+/// Whether `background-repeat`/`background-size`/`background-position` ask for
+/// anything but default `repeat` tiling (unimplemented tilings stay unpainted).
+fn has_non_repeat_background(computed: &ComputedStyle) -> bool {
+    for property in [
+        "background-repeat",
+        "background-size",
+        "background-position",
+    ] {
+        match computed.get(property) {
+            None => {}
+            Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("repeat") => {}
+            Some(_) => return true,
+        }
+    }
+    false
+}
 fn clips_to_border_box(computed: &ComputedStyle) -> bool {
     match computed.get("background-clip") {
         None => true,
@@ -1077,6 +1281,17 @@ fn background_color(computed: &ComputedStyle) -> BackgroundColor {
         None => BackgroundColor::Transparent,
         Some(PropertyValue::Color(rgba)) if rgba.a <= 0.0 => BackgroundColor::Transparent,
         Some(PropertyValue::Color(rgba)) => BackgroundColor::Resolved(*rgba),
+        // Used-value model: live `currentcolor` dynamics resolve against the
+        // element's own computed `color` at paint time, so `inherit` and
+        // property inheritance re-resolve against the inheriting element.
+        Some(PropertyValue::DynamicColor(dynamic)) => {
+            let resolved = dynamic.resolve(computed.current_color(), false);
+            if resolved.a <= 0.0 {
+                BackgroundColor::Transparent
+            } else {
+                BackgroundColor::Resolved(resolved)
+            }
+        }
         Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
             BackgroundColor::Resolved(computed.current_color())
         }
@@ -1089,6 +1304,67 @@ fn linear_color(rgba: Rgba) -> Option<LinearColor> {
     Color::srgb(rgba.r, rgba.g, rgba.b, rgba.a)
         .ok()
         .map(Color::to_linear_srgb)
+}
+
+/// Paints one solid column rule from `column-rule-color`.
+///
+/// The initial color is `currentcolor`. A fully transparent color paints
+/// nothing and is not an error. Anything else that is not a color is counted.
+pub(super) fn emit_column_rule(
+    fragment: &Fragment,
+    slot: NodeSlot,
+    computed: &ComputedStyle,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(rect) = BoxRect::from_physical(fragment.rect) else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let Some(rgba) = column_rule_color(computed) else {
+        diagnostics.unresolved_column_rules += 1;
+        return;
+    };
+    if rgba.a <= 0.0 {
+        return;
+    }
+    let Some(color) = linear_color(rgba) else {
+        diagnostics.unresolved_column_rules += 1;
+        return;
+    };
+    let Some(raster) = rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::SolidRect {
+            rect: raster,
+            color,
+        },
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
+    diagnostics.column_rule_items += 1;
+}
+
+fn column_rule_color(computed: &ComputedStyle) -> Option<Rgba> {
+    match computed.get("column-rule-color") {
+        None => Some(computed.current_color()),
+        Some(PropertyValue::Color(rgba)) => Some(*rgba),
+        Some(PropertyValue::DynamicColor(dynamic)) => {
+            Some(dynamic.resolve(computed.current_color(), false))
+        }
+        Some(PropertyValue::Keyword(keyword)) if keyword.eq_ignore_ascii_case("currentcolor") => {
+            Some(computed.current_color())
+        }
+        Some(_) => None,
+    }
 }
 
 fn fill_item(slot: NodeSlot, path: Path, color: LinearColor) -> DisplayItem {

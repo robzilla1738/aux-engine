@@ -4,11 +4,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod energy;
+pub mod frame;
 pub mod html5lib;
+pub mod html5lib_reconciliation;
 pub mod ipc_fuzz;
+pub mod memory;
 pub mod oracle;
 pub mod perf;
 pub mod repeatability;
+pub mod startup;
 pub mod test262;
 pub mod test262_vm;
 pub mod url_suite;

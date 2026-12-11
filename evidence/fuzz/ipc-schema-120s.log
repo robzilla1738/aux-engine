@@ -1,0 +1,14 @@
+Bounded libFuzzer run: IPC schema decoder (`fuzz/fuzz_targets/ipc_schema_decode.rs`)
+Command: cargo +nightly fuzz run ipc_schema_decode -- -max_total_time=120 -max_len=1024 -print_final_stats=1
+Date (UTC): 2026-12-10. Toolchain: nightly-aarch64-apple-darwin (ASan-instrumented release build).
+
+Tail output:
+  Done 55333 runs in 121 second(s)
+  stat::number_of_executed_units: 55333
+  stat::average_exec_per_sec:     457
+  stat::new_units_added:          148
+  stat::slowest_unit_time_sec:    0
+  stat::peak_rss_mb:              202
+
+Result: exit 0 — no panics, no ASan reports, no hangs, no crasher artifacts.
+Raw tail: evidence/fuzz/ipc-schema-120s-raw.log.

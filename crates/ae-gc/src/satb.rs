@@ -32,6 +32,14 @@ struct WorkerControl {
     in_flight: bool,
 }
 
+/// Bounded spin iterations before `pause_worker` sleeps in the kernel.
+///
+/// The worker yields within one object trace once `pause_requested` is latched, so a
+/// quiescing worker is typically observable within microseconds of its own CPU time;
+/// spinning briefly avoids a futex sleep/wakeup round trip on the STW path and only
+/// falls back to the condvar when the worker is descheduled longer.
+const PAUSE_SPIN_ITERATIONS: u32 = 256;
+
 /// Shared synchronization state between `GcHeap` and its concurrent SATB background marker thread.
 pub(crate) struct SatbShared {
     active: AtomicBool,
@@ -44,6 +52,11 @@ pub(crate) struct SatbShared {
     satb_barrier_hits: AtomicU64,
     trace_panics: AtomicU64,
     control: Mutex<WorkerControl>,
+    /// Lock-free mirror of [`WorkerControl::in_flight`] for the STW pause fast path.
+    /// Every mutation of the guarded flag stores this atomically under the same lock,
+    /// so an `Acquire` load that observes `false` followed by a re-check under the
+    /// control lock is a sound quiescence proof (see `pause_worker`).
+    in_flight: AtomicBool,
     wake_worker: Condvar,
     worker_quiescent: Condvar,
     mapping: Arc<CageMapping>,
@@ -76,6 +89,15 @@ struct BatchScan {
 }
 
 impl SatbShared {
+    /// Sets the guarded in-flight flag and its lock-free mirror together.
+    ///
+    /// Must be called with the control lock held; the `Release` store pairs with the
+    /// `Acquire` fast-path load in `pause_worker` (see the mirror's docs).
+    fn set_in_flight(shared: &Arc<Self>, ctrl: &mut WorkerControl, value: bool) {
+        ctrl.in_flight = value;
+        shared.in_flight.store(value, Ordering::Release);
+    }
+
     fn run_worker_loop(shared: &Arc<Self>) {
         let mut local_gray: Vec<CompressedPtr> = Vec::with_capacity(WORKER_BATCH_SIZE);
         let mut scratch_children: Vec<CompressedPtr> = Vec::with_capacity(64);
@@ -110,7 +132,7 @@ impl SatbShared {
 
             // Guarantee quiescence signal when breaking out due to pause request.
             if let Ok(mut ctrl) = shared.control.lock() {
-                ctrl.in_flight = false;
+                Self::set_in_flight(shared, &mut ctrl, false);
                 shared.worker_quiescent.notify_all();
             }
         }
@@ -123,18 +145,18 @@ impl SatbShared {
         loop {
             match ctrl.state {
                 WorkerState::Shutdown => {
-                    ctrl.in_flight = false;
+                    Self::set_in_flight(shared, &mut ctrl, false);
                     shared.worker_quiescent.notify_all();
                     return None;
                 }
                 WorkerState::Running { epoch }
                     if !shared.pause_requested.load(Ordering::Acquire) =>
                 {
-                    ctrl.in_flight = true;
+                    Self::set_in_flight(shared, &mut ctrl, true);
                     return Some(epoch);
                 }
                 WorkerState::Idle | WorkerState::Running { .. } => {
-                    ctrl.in_flight = false;
+                    Self::set_in_flight(shared, &mut ctrl, false);
                     shared.worker_quiescent.notify_all();
                     let Ok(next_ctrl) = shared.wake_worker.wait(ctrl) else {
                         return None;
@@ -182,7 +204,7 @@ impl SatbShared {
             if ctrl.state == (WorkerState::Running { epoch }) {
                 ctrl.state = WorkerState::Idle;
             }
-            ctrl.in_flight = false;
+            Self::set_in_flight(shared, &mut ctrl, false);
             shared.worker_quiescent.notify_all();
         }
     }
@@ -412,6 +434,7 @@ impl SatbCoordinator {
                 state: WorkerState::Idle,
                 in_flight: false,
             }),
+            in_flight: AtomicBool::new(false),
             wake_worker: Condvar::new(),
             worker_quiescent: Condvar::new(),
             mapping,
@@ -508,8 +531,36 @@ impl SatbCoordinator {
 
     /// Pauses the background marker thread until it reaches quiescence (required before `&mut T`
     /// access or STW relocation/sweep to uphold Rust exclusive-aliasing guarantees).
+    ///
+    /// Fast path: when the lock-free in-flight mirror reads clear, a re-check under the
+    /// control lock proves quiescence without sleeping. This is sound because every
+    /// transition into the in-flight state happens under that lock after observing
+    /// `pause_requested` clear — and the pause flag was stored *before* this check, so a
+    /// worker that could still go in-flight is already ordered after our lock acquisition
+    /// and will observe the pause. Only a genuinely in-flight worker takes the slow path.
     pub(crate) fn pause_worker(&self) {
         self.shared.pause_requested.store(true, Ordering::Release);
+        if !self.shared.in_flight.load(Ordering::Acquire)
+            && let Ok(ctrl) = self.shared.control.lock()
+            && !ctrl.in_flight
+        {
+            return;
+        }
+        self.pause_worker_slow();
+    }
+
+    /// Slow pause: bounded spin for a promptly quiescing worker, then a kernel sleep.
+    ///
+    /// The worker exits its scan within one object trace of observing the pause flag, so
+    /// spinning briefly avoids a futex sleep/wakeup round trip on the STW path; the
+    /// condvar wait below only fires when the worker is descheduled longer.
+    fn pause_worker_slow(&self) {
+        for _ in 0..PAUSE_SPIN_ITERATIONS {
+            if !self.shared.in_flight.load(Ordering::Acquire) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
         if let Ok(mut ctrl) = self.shared.control.lock() {
             while ctrl.in_flight {
                 let Ok(next) = self.shared.worker_quiescent.wait(ctrl) else {

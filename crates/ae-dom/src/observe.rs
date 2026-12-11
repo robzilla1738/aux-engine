@@ -120,6 +120,7 @@ impl Document {
             previous_sibling: previous,
             next_sibling: next,
             attribute_name: None,
+            attribute_namespace: None,
             old_value: None,
         });
     }
@@ -128,6 +129,7 @@ impl Document {
         &mut self,
         target: NodeSlot,
         name: &str,
+        namespace: Option<&str>,
         old_value: Option<String>,
     ) {
         self.queue_record(&MutationRecord {
@@ -138,6 +140,7 @@ impl Document {
             previous_sibling: None,
             next_sibling: None,
             attribute_name: Some(name.to_owned()),
+            attribute_namespace: namespace.map(str::to_owned),
             old_value,
         });
     }
@@ -151,6 +154,7 @@ impl Document {
             previous_sibling: None,
             next_sibling: None,
             attribute_name: None,
+            attribute_namespace: None,
             old_value: Some(old_value),
         });
     }

@@ -587,6 +587,9 @@ impl Realm {
             )
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(native::DOM_STYLE_PROTO_ROOT, &installed.style_proto)
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_EVENT_PROTO_ROOT, &installed.event_proto)
             .map_err(host_gc)?;
         self.heap
@@ -595,6 +598,81 @@ impl Realm {
                 &installed.custom_event_proto,
             )
             .map_err(host_gc)?;
+        for (root, proto) in [
+            (native::DOM_UI_EVENT_PROTO_ROOT, &installed.ui_event_proto),
+            (
+                native::DOM_FOCUS_EVENT_PROTO_ROOT,
+                &installed.focus_event_proto,
+            ),
+            (
+                native::DOM_MOUSE_EVENT_PROTO_ROOT,
+                &installed.mouse_event_proto,
+            ),
+            (
+                native::DOM_WHEEL_EVENT_PROTO_ROOT,
+                &installed.wheel_event_proto,
+            ),
+            (
+                native::DOM_KEYBOARD_EVENT_PROTO_ROOT,
+                &installed.keyboard_event_proto,
+            ),
+            (
+                native::DOM_COMPOSITION_EVENT_PROTO_ROOT,
+                &installed.composition_event_proto,
+            ),
+            (
+                native::DOM_INPUT_EVENT_PROTO_ROOT,
+                &installed.input_event_proto,
+            ),
+            (
+                native::DOM_ERROR_EVENT_PROTO_ROOT,
+                &installed.error_event_proto,
+            ),
+            (
+                native::DOM_TOUCH_EVENT_PROTO_ROOT,
+                &installed.touch_event_proto,
+            ),
+            (
+                native::DOM_BEFORE_UNLOAD_PROTO_ROOT,
+                &installed.before_unload_proto,
+            ),
+            (
+                native::DOM_DRAG_EVENT_PROTO_ROOT,
+                &installed.drag_event_proto,
+            ),
+            (
+                native::DOM_HASH_CHANGE_PROTO_ROOT,
+                &installed.hash_change_proto,
+            ),
+            (
+                native::DOM_MESSAGE_EVENT_PROTO_ROOT,
+                &installed.message_event_proto,
+            ),
+            (
+                native::DOM_STORAGE_EVENT_PROTO_ROOT,
+                &installed.storage_event_proto,
+            ),
+            (
+                native::DOM_TEXT_EVENT_PROTO_ROOT,
+                &installed.text_event_proto,
+            ),
+            (
+                native::DOM_DEVICE_MOTION_PROTO_ROOT,
+                &installed.device_motion_proto,
+            ),
+            (
+                native::DOM_DEVICE_ORIENTATION_PROTO_ROOT,
+                &installed.device_orientation_proto,
+            ),
+            (
+                native::DOM_XML_DOCUMENT_PROTO_ROOT,
+                &installed.xml_document_proto,
+            ),
+        ] {
+            self.heap
+                .register_named_root(root, proto)
+                .map_err(host_gc)?;
+        }
         self.heap
             .register_named_root(
                 native::DOM_EVENT_TARGET_PROTO_ROOT,
@@ -1919,6 +1997,7 @@ pub(crate) struct Interp<'gc> {
 mod abort;
 mod animation_frame;
 mod console;
+pub(crate) mod css_style;
 mod custom_elements;
 mod dom;
 mod dom_attr;
@@ -1945,6 +2024,7 @@ mod forms_api;
 mod mutation_observer;
 pub(crate) mod perf_api;
 mod promise;
+mod safepoint;
 mod selection;
 mod shadow;
 mod structured_clone;

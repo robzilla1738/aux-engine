@@ -19,6 +19,7 @@ ae-jit = { path = "../crates/ae-jit" }
 ae-js-vm = { path = "../crates/ae-js-vm" }
 ae-js-syntax = { path = "../crates/ae-js-syntax" }
 ae-testing = { path = "../crates/ae-testing" }
+ae-url = { path = "../crates/ae-url" }
 ae-wasm = { path = "../crates/ae-wasm" }
 libfuzzer-sys = "=0.4.10"
 
@@ -41,6 +42,10 @@ path = "targets/jit_diff/main.rs"
 [[bin]]
 name = "js_parse"
 path = "fuzz_targets/js_parse.rs"
+
+[[bin]]
+name = "url_parse"
+path = "fuzz_targets/url_parse.rs"
 
 [[bin]]
 name = "wasm_decode"

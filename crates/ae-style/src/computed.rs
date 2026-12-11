@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ae_css::color::{Rgba, parse_color_from_values};
+use ae_css::color::{CssColor, Rgba, parse_color_from_values};
 use ae_css::conditional::StyleQuery;
 use ae_css::parser::{ComponentValue, RawDeclaration, trim_whitespace_slice};
 use ae_css::tokenizer::Token;
@@ -33,6 +33,11 @@ pub enum PropertyValue {
     Keyword(String),
     /// Resolved color.
     Color(Rgba),
+    /// Color that references `currentcolor` (directly or nested in `color-mix()`,
+    /// `light-dark()`, `contrast-color()`, or relative syntax). The resolver's
+    /// Pass 4 replaces it with `Color` once the element's computed `color`
+    /// (or the inherited one for the `color` property itself) is known.
+    DynamicColor(CssColor),
     /// Parsed `<length>`/`<length-percentage>` (calc expressions preserved inside).
     LengthPercentage(LengthPercentage),
     /// Single number.
@@ -57,11 +62,33 @@ impl PropertyValue {
                     format!("rgba({red}, {green}, {blue}, {alpha})")
                 }
             }
+            Self::DynamicColor(color) => {
+                // Debugging serialization resolves against opaque black; layout
+                // and paint always see the Pass-4-resolved `Color` instead.
+                let resolved = color.resolve(Rgba::from_u8(0, 0, 0, 255), false);
+                let [red, green, blue, alpha] = resolved.to_u8_rgba();
+                if alpha == 255 {
+                    format!("rgb({red}, {green}, {blue})")
+                } else {
+                    format!("rgba({red}, {green}, {blue}, {alpha})")
+                }
+            }
             Self::Number(n) => format!("{n}"),
             Self::Percentage(p) => format!("{p}%"),
             Self::LengthPercentage(lp) => format!("{lp:?}"),
             Self::Tokens(values) => ae_css::parser::serialize_component_values(values),
         }
+    }
+}
+
+/// Resolves a parsed color to its computed value: colors that reference
+/// `currentcolor` stay dynamic so the resolver can supply the element's own
+/// computed `color` in Pass 4; every other color resolves immediately.
+fn finish_color(color: CssColor) -> PropertyValue {
+    if color.uses_currentcolor() {
+        PropertyValue::DynamicColor(color)
+    } else {
+        PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false))
     }
 }
 
@@ -233,6 +260,16 @@ pub struct ComputedStyle {
     /// Whether any `var()` reference was invalid at computed-value time for at least one
     /// property. Exposed for diagnostics; the affected properties already fell back per spec.
     pub had_invalid_var: bool,
+    /// Longhands set by a winning cascade declaration on this element.
+    ///
+    /// Properties copied from the parent because nothing was declared are absent.
+    /// Styles built outside the cascade (anonymous boxes, tests) leave this empty.
+    pub specified: HashSet<String>,
+    /// The winning `color` declaration was `inherit`, `unset`, or `currentcolor`.
+    ///
+    /// `color: currentcolor` computes as `inherit` (CSS Color 4 §4.4). A concrete
+    /// specified color stays false so a later pass can tell it from an inherited one.
+    pub color_from_inherit: bool,
 }
 
 impl ComputedStyle {
@@ -255,6 +292,15 @@ impl ComputedStyle {
             Some(PropertyValue::Color(c)) => *c,
             _ => Rgba::from_u8(0, 0, 0, 255),
         }
+    }
+
+    /// Whether this element specified a concrete `color`, not `inherit` / `currentcolor`.
+    ///
+    /// An inherited color compares equal to the parent's, so equality cannot answer
+    /// this. `::first-line` replaces only colors that were not specified here.
+    #[must_use]
+    pub fn specifies_concrete_color(&self) -> bool {
+        self.specified.contains("color") && !self.color_from_inherit
     }
 }
 
@@ -605,7 +651,7 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
                 if is_color_property(name)
                     && let Ok(color) = parse_color_from_values(trimmed)
                 {
-                    return PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false));
+                    return finish_color(color);
                 }
                 return PropertyValue::Keyword(ident.to_ascii_lowercase());
             }
@@ -621,7 +667,7 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     if is_color_property(name)
         && let Ok(color) = parse_color_from_values(trimmed)
     {
-        return PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false));
+        return finish_color(color);
     }
     if is_length_property(name)
         && let Ok(lp) = LengthPercentage::parse(trimmed)
@@ -726,6 +772,7 @@ fn is_length_property(name: &str) -> bool {
             | "column-gap"
             | "perspective"
             | "outline-width"
+            | "column-rule-width"
             | "border-spacing"
             | "flex-basis"
             | "stroke-width"
@@ -1005,6 +1052,7 @@ mod tests {
             properties,
             custom_properties: custom,
             had_invalid_var: false,
+            ..ComputedStyle::default()
         };
 
         let query = |text: &str| ae_css::parse_style_query(&parse_component_values_str(text)).ok();

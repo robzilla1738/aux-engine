@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 
 use ae_base::NodeSlot;
+use ae_css::{ComponentValue, Token};
 use ae_style::computed::ComputedStyle;
 use ae_style::{ContainerBox, Direction, PropertyValue, WritingMode};
 use ae_text::FontSet;
@@ -889,7 +890,7 @@ fn layout_block_container(
         return crate::multicol::layout(element, env, state, &columns);
     }
     if element_is_ifc(element, &env.ctx.inherited)? {
-        layout_as_ifc(element, env.ctx, env.style, env.metrics, exclusions, state)
+        layout_as_ifc(element, env, exclusions, state)
     } else {
         layout_grouped(element, env, exclusions, state)
     }
@@ -953,14 +954,7 @@ pub(crate) fn layout_column(
     let mut state = FlowState::new(request.content_start);
     let mut exclusions = ExclusionSpace::new();
     if element_is_ifc(element, &ctx.inherited)? {
-        layout_as_ifc(
-            element,
-            &ctx,
-            env.style,
-            &metrics,
-            &mut exclusions,
-            &mut state,
-        )?;
+        layout_as_ifc(element, &column_env, &mut exclusions, &mut state)?;
     } else {
         layout_grouped(element, &column_env, &mut exclusions, &mut state)?;
     }
@@ -1009,8 +1003,49 @@ fn element_is_ifc(element: &ElementNode<'_>, inherited: &Inherited) -> Result<bo
         if is_in_flow_block(child, inherited)? {
             return Ok(false);
         }
+        // Spec: CSS 2.2 §9.2.1.1 — an in-flow block nested inside an inline
+        // descendant still forces the split, so the container is not an
+        // inline formatting context either. Atomic inlines (and floats and
+        // out-of-flow boxes) establish opaque boxes and are not traversed.
+        if let Node::Element(inline) = child {
+            let used = resolve(inline.style, inherited)?;
+            if used.display == Display::Inline
+                && inline_contains_block(inline, &inherited.child(&used))?
+            {
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
+}
+
+/// Whether `node` flattens to any in-flow block-level box through inline-level,
+/// non-atomic descendants (CSS 2.2 §9.2.1.1 block-in-inline content).
+fn inline_contains_block(
+    node: &ElementNode<'_>,
+    inherited: &Inherited,
+) -> Result<bool, LayoutError> {
+    for child in &node.children {
+        let Node::Element(element) = child else {
+            continue;
+        };
+        let used = resolve(element.style, inherited)?;
+        if used.display == Display::None
+            || used.position.is_out_of_flow()
+            || used.float_side.is_some()
+        {
+            continue;
+        }
+        if is_block_level(used.display) {
+            return Ok(true);
+        }
+        if used.display == Display::Inline
+            && inline_contains_block(element, &inherited.child(&used))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_in_flow_block(node: &Node<'_>, inherited: &Inherited) -> Result<bool, LayoutError> {
@@ -1027,13 +1062,14 @@ fn is_in_flow_block(node: &Node<'_>, inherited: &Inherited) -> Result<bool, Layo
 
 fn layout_as_ifc(
     element: &ElementNode<'_>,
-    ctx: &BlockContext<'_>,
-    style: &UsedStyle,
-    metrics: &BoxMetrics,
+    env: &BoxEnv<'_>,
     exclusions: &mut ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
-    note_ifc_static_absolutes(element, ctx, style, metrics, exclusions, state)?;
+    let ctx = env.ctx;
+    let style = env.style;
+    let metrics = env.metrics;
+    note_ifc_static_absolutes(element, env, exclusions, state)?;
     let items = inline_items(element, &ctx.inherited, ctx.fonts, metrics.solved.content)?;
     let line_ctx = LineContext {
         block: style,
@@ -1123,25 +1159,47 @@ fn layout_grouped(
         }
         match classify(child, element, &ctx.inherited)? {
             ChildKind::Skip => {
-                note_grouped_static(child, index, !run.is_empty(), env, exclusions, state)?;
+                note_grouped_static(child, index, element, &run, env, exclusions, state)?;
             }
             ChildKind::Float(node) => {
                 run.push(InlineItem::new(index, InlineBody::Float(node)));
             }
             ChildKind::Inline(node) => {
-                run_has_inline = true;
-                push_inline(
-                    node,
-                    index,
-                    &ctx.inherited,
-                    &mut run,
-                    &[index],
-                    &InlineEmit {
-                        fonts: ctx.fonts,
-                        basis: env.metrics.solved.content,
-                        ancestors: &[],
-                    },
-                )?;
+                // Spec: CSS 2.2 §9.2.1.1 — an inline that flattens to in-flow
+                // blocks splits around them: leading/trailing inline content
+                // joins the open line run while each block child flushes the
+                // run and places as a block sibling.
+                if inline_contains_block(node, &ctx.inherited)? {
+                    push_mixed_inline(
+                        node,
+                        index,
+                        element,
+                        env,
+                        exclusions,
+                        state,
+                        &mut run,
+                        &mut run_has_inline,
+                        &[],
+                    )?;
+                    if state.break_token.is_some() {
+                        break;
+                    }
+                } else {
+                    run_has_inline = true;
+                    push_inline(
+                        node,
+                        index,
+                        &ctx.inherited,
+                        &mut run,
+                        &[index],
+                        &InlineEmit {
+                            fonts: ctx.fonts,
+                            basis: env.metrics.solved.content,
+                            ancestors: &[],
+                            effect_groups: &[],
+                        },
+                    )?;
+                }
             }
             ChildKind::Text(text) => {
                 run_has_inline = true;
@@ -1246,7 +1304,8 @@ fn place_anonymous_table_run(
         note_grouped_static(
             &element.children[*skipped],
             *skipped,
-            false,
+            element,
+            &[],
             env,
             exclusions,
             state,
@@ -1327,6 +1386,36 @@ struct InlineEmit<'a> {
     fonts: &'a FontSet,
     basis: f64,
     ancestors: &'a [RelEdge],
+    /// Grouping inline ancestors already entered, outer to inner.
+    effect_groups: &'a [NodeSlot],
+}
+
+/// Whether this inline's opacity or filter must group a descendant float.
+///
+/// Spec: CSS Color 3 §3.2 and CSS Filter Effects 1 §2. A value paint cannot
+/// represent still groups, because paint suppresses the descendants of a box
+/// with that value rather than painting them ungrouped.
+fn inline_effect_group(style: &ComputedStyle) -> bool {
+    opacity_groups(style.get("opacity")) || filter_groups(style.get("filter"))
+}
+
+fn opacity_groups(value: Option<&PropertyValue>) -> bool {
+    match value {
+        Some(PropertyValue::Number(value)) if value.is_finite() => value.clamp(0.0, 1.0) < 1.0,
+        Some(PropertyValue::Percentage(value)) if value.is_finite() => {
+            (value / 100.0).clamp(0.0, 1.0) < 1.0
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn filter_groups(value: Option<&PropertyValue>) -> bool {
+    match value {
+        None => false,
+        Some(PropertyValue::Keyword(keyword)) => !keyword.eq_ignore_ascii_case("none"),
+        Some(_) => true,
+    }
 }
 
 fn push_inline<'a>(
@@ -1348,7 +1437,9 @@ fn push_inline<'a>(
         return Err(LayoutError::unsupported("position", "sticky"));
     }
     if used.float_side.is_some() {
-        items.push(InlineItem::new(origin, InlineBody::Float(element)));
+        let mut item = InlineItem::new(origin, InlineBody::Float(element));
+        item.effect_groups = emit.effect_groups.to_vec();
+        items.push(item);
         return Ok(());
     }
     if used.display == Display::Ruby {
@@ -1379,9 +1470,19 @@ fn push_inline<'a>(
         return Err(LayoutError::unsupported("display", "block"));
     }
     let next = inherited.child(&used);
+    if element.name.eq_ignore_ascii_case("br") {
+        push_forced_break(element, origin, next, items);
+        return Ok(());
+    }
     let mut edges = emit.ancestors.to_vec();
     if used.position == Position::Relative {
         edges.push(rel_edge(path, &used, emit.fonts, emit.basis));
+    }
+    let mut groups = emit.effect_groups.to_vec();
+    if inline_effect_group(element.style)
+        && let Some(slot) = element.node
+    {
+        groups.push(slot);
     }
     let before = items.len();
     for (index, child) in element.children.iter().enumerate() {
@@ -1412,6 +1513,7 @@ fn push_inline<'a>(
                         fonts: emit.fonts,
                         basis: emit.basis,
                         ancestors: &edges,
+                        effect_groups: &groups,
                     },
                 )?;
             }
@@ -1421,6 +1523,22 @@ fn push_inline<'a>(
         stamp_rel_ends(items, before, origin, path, &used, emit.basis, &edges);
     }
     Ok(())
+}
+
+/// A `br` is a line break. It is a void element, so its children are not boxes.
+///
+/// Spec: WHATWG HTML (the `br` element). The caller has already handled
+/// `display` values other than a non-atomic inline.
+fn push_forced_break<'a>(
+    element: &'a ElementNode<'a>,
+    origin: usize,
+    inherited: Inherited,
+    items: &mut Vec<InlineItem<'a>>,
+) {
+    items.push(InlineItem::new(
+        origin,
+        InlineBody::Break { element, inherited },
+    ));
 }
 
 /// Collects the in-flow inline items below one element.
@@ -1439,6 +1557,7 @@ pub(crate) fn collect_inline_items<'a>(
         fonts,
         basis,
         ancestors: &[],
+        effect_groups: &[],
     };
     push_inline(element, origin, inherited, items, &[], &emit)
 }
@@ -1532,6 +1651,7 @@ fn stamp_rel_ends(
         items.push(InlineItem {
             origin,
             edges: marker_edges,
+            effect_groups: Vec::new(),
             body: InlineBody::Marker,
         });
         return;
@@ -1561,6 +1681,108 @@ fn inline_font_box(fonts: &FontSet, used: &UsedStyle) -> (f64, f64) {
         face.scale_px(ascent, used.font_size),
         face.scale_px(descent.abs(), used.font_size),
     )
+}
+
+/// Flattens an inline element that contains in-flow block-level boxes.
+///
+/// Spec: CSS 2.2 §9.2.1.1 — leading and trailing inline content joins the open
+/// line run (keeping the inline's own style on every item, like split inline
+/// fragments), while each block child flushes the run and places as a block
+/// sibling of the surrounding flow. Table-internal boxes inside an inline keep
+/// the previous explicit refusal: only plain block-level children split.
+#[allow(clippy::too_many_arguments)]
+fn push_mixed_inline<'a>(
+    node: &'a ElementNode<'a>,
+    origin: usize,
+    element: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    exclusions: &mut ExclusionSpace,
+    state: &mut FlowState,
+    run: &mut Vec<InlineItem<'a>>,
+    run_has_inline: &mut bool,
+    parent_groups: &[NodeSlot],
+) -> Result<(), LayoutError> {
+    let node_used = resolve(node.style, &env.ctx.inherited)?;
+    let inherited = env.ctx.inherited.child(&node_used);
+    let mut groups = parent_groups.to_vec();
+    if inline_effect_group(node.style)
+        && let Some(slot) = node.node
+    {
+        groups.push(slot);
+    }
+    let emit = InlineEmit {
+        fonts: env.ctx.fonts,
+        basis: env.metrics.solved.content,
+        ancestors: &[],
+        effect_groups: &groups,
+    };
+    for child in &node.children {
+        match child {
+            Node::Text(text) => {
+                *run_has_inline = true;
+                run.push(InlineItem::new(
+                    origin,
+                    InlineBody::Text {
+                        text,
+                        style: node.style,
+                        inherited,
+                        node: node.node,
+                    },
+                ));
+            }
+            Node::Element(nested) => {
+                let used = resolve(nested.style, &inherited)?;
+                if used.display == Display::None || used.position.is_out_of_flow() {
+                    // Mirrors `push_inline`: out-of-flow and hidden boxes inside
+                    // inlines generate no inline item on this milestone.
+                    continue;
+                }
+                if used.float_side.is_some()
+                    || used.display == Display::Ruby
+                    || is_atomic_inline(used.display)
+                {
+                    *run_has_inline = true;
+                    push_inline(nested, origin, &inherited, run, &[origin], &emit)?;
+                    continue;
+                }
+                if is_block_level(used.display) {
+                    if is_table_internal(used.display) {
+                        return Err(LayoutError::unsupported("display", "block"));
+                    }
+                    flush_run(element, env, exclusions, state, run, *run_has_inline)?;
+                    *run_has_inline = false;
+                    if state.break_token.is_some() {
+                        return Ok(());
+                    }
+                    place_block_child(nested, origin, Some(origin), env, exclusions, state)?;
+                    if state.break_token.is_some() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if inline_contains_block(nested, &inherited.child(&used))? {
+                    push_mixed_inline(
+                        nested,
+                        origin,
+                        element,
+                        env,
+                        exclusions,
+                        state,
+                        run,
+                        run_has_inline,
+                        &groups,
+                    )?;
+                    if state.break_token.is_some() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                *run_has_inline = true;
+                push_inline(nested, origin, &inherited, run, &[origin], &emit)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn flush_run(
@@ -2249,9 +2471,10 @@ fn finish_box(
 ///
 /// Spec: CSS 2.2 §10.1.4 (absolute: the padding edge of the nearest non-static
 /// ancestor, else the initial containing block) and §9.6.1 with §10.1 (fixed:
-/// the viewport, here the layout root's padding edge, regardless of any
-/// positioned ancestor). No transform or filter containing block is modeled,
-/// so nothing else can become a fixed box's containing block.
+/// the viewport). A `transform`, `perspective`, `filter`, or `backdrop-filter`
+/// other than `none` is also that containing block, including for fixed boxes
+/// (CSS Transforms 1, CSS Filters 1). `will-change` naming one of those
+/// properties is too (CSS Will Change 1).
 fn place_absolutes(
     element: &ElementNode<'_>,
     env: &BoxEnv<'_>,
@@ -2260,7 +2483,8 @@ fn place_absolutes(
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     let style = env.style;
-    if env.ctx.role != Role::Root && style.position == Position::Static {
+    let forms_fixed_cb = forms_fixed_containing_block(element.style);
+    if env.ctx.role != Role::Root && style.position == Position::Static && !forms_fixed_cb {
         return Ok(());
     }
     let padding_edge_height =
@@ -2277,6 +2501,7 @@ fn place_absolutes(
     );
     let fragmented = env.ctx.resume.is_some() || state.break_token.is_some();
     let mut path = Vec::new();
+    let mut groups = Vec::new();
     let inherited = env.ctx.inherited.child(style);
     let mut walk = AbsWalk {
         cb: &cb,
@@ -2285,8 +2510,11 @@ fn place_absolutes(
         fragmented,
         path: &mut path,
         state,
-        place_fixed: env.ctx.role == Role::Root,
+        place_fixed: env.ctx.role == Role::Root || forms_fixed_cb,
         row_cb: None,
+        groups: &mut groups,
+        cb_node: element.node,
+        group_here: true,
     };
     for (index, child) in element.children.iter().enumerate() {
         walk.path.push(index);
@@ -2303,12 +2531,23 @@ struct AbsWalk<'a> {
     fragmented: bool,
     path: &'a mut Vec<usize>,
     state: &'a mut FlowState,
-    /// Only the root walk places fixed boxes, against its own padding edge.
+    /// The root walk places fixed boxes, and so does a walk whose box is a
+    /// transform, perspective, filter, or backdrop-filter containing block.
     ///
-    /// Spec: CSS 2.2 §9.6.1 and §10.1.
+    /// Spec: CSS 2.2 §9.6.1 and §10.1; CSS Transforms 1; CSS Filters 1.
     place_fixed: bool,
-    /// Set while descending through a relative table-row.
+    /// Set while descending through a relative table-row or relative inline.
     row_cb: Option<RowCb>,
+    /// Opacity or filter ancestors between this containing block and the node
+    /// being placed, outer to inner. The placed box is parented under the last
+    /// one so the group stays one effect (CSS Color 3 §3.2).
+    groups: &'a mut Vec<NodeSlot>,
+    /// DOM node of the containing block. Paint uses it to drop clips that sit
+    /// between an out-of-flow box and this block (CSS 2.2 §11.1.1).
+    cb_node: Option<NodeSlot>,
+    /// A table-row or relative-inline containing block has no box fragment to
+    /// hang the group on, so those walks leave the box on this containing block.
+    group_here: bool,
 }
 
 struct RowCb {
@@ -2335,12 +2574,15 @@ fn place_abs_descendant(
     if used.display == Display::None {
         return Ok(());
     }
+    let fixed_cb = forms_fixed_containing_block(element.style);
     if used.position == Position::Fixed {
-        // A non-root walk leaves this box for the root walk. Its own absolutes
-        // are placed when the root lays it out as a containing block.
+        // A walk that is not this box's fixed containing block leaves it alone.
+        // Its own layout places descendants when it is one itself.
         if walk.place_fixed {
             place_out_of_flow(element, inherited, "fixed", walk)?;
-            descend_abs_children(element, inherited, &used, true, walk)?;
+            if !fixed_cb {
+                descend_through(element, inherited, &used, true, walk)?;
+            }
         }
         return Ok(());
     }
@@ -2348,37 +2590,72 @@ fn place_abs_descendant(
         if !fixed_only {
             place_out_of_flow(element, inherited, "absolute", walk)?;
         }
-        if walk.place_fixed {
-            descend_abs_children(element, inherited, &used, true, walk)?;
+        if !fixed_cb && walk.place_fixed {
+            descend_through(element, inherited, &used, true, walk)?;
         }
         return Ok(());
     }
     if used.position != Position::Static {
-        // This box already ran `place_absolutes` inside `layout_block`.
-        // A relative table-row uses its border box. A relative inline uses its
-        // padding box when that inline generates one box (CSS 2.2 §10.1.4).
-        // A split inline's containing block stays unsupported.
-        let next = inherited.child(&used);
-        if !laid_out_as_box(parent_display, &used) {
-            if used.position == Position::Relative
-                && let Some(rect) = relative_padding_box(walk)
-            {
-                return place_against_row(element, inherited, &used, rect, walk);
-            }
-            if contains_unplaced_absolute(element, &next, used.display)? {
-                return Err(LayoutError::unsupported("position", "absolute"));
-            }
-            if walk.place_fixed && contains_fixed(element, &next)? {
-                return Err(LayoutError::unsupported("position", "fixed"));
-            }
+        return place_relative_descendant(
+            element,
+            inherited,
+            &used,
+            parent_display,
+            fixed_cb,
+            walk,
+        );
+    }
+    if fixed_cb {
+        // This box already ran `place_absolutes` for both absolute and fixed
+        // descendants. A non-box cannot be their containing block.
+        if laid_out_as_box(parent_display, &used) {
             return Ok(());
         }
-        if walk.place_fixed {
-            descend_abs_children(element, inherited, &used, true, walk)?;
+        let next = inherited.child(&used);
+        if subtree_needs_box(element, &next, used.display)? {
+            return Err(LayoutError::unsupported("position", "absolute"));
         }
         return Ok(());
     }
-    descend_abs_children(element, inherited, &used, fixed_only, walk)
+    descend_through(element, inherited, &used, fixed_only, walk)
+}
+
+/// A relative or sticky box. Its own `place_absolutes` already placed absolute
+/// descendants. Fixed descendants stay with this walk unless the box is a
+/// transform or filter containing block.
+fn place_relative_descendant(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    used: &UsedStyle,
+    parent_display: Display,
+    fixed_cb: bool,
+    walk: &mut AbsWalk<'_>,
+) -> Result<(), LayoutError> {
+    // A relative table-row uses its border box. A relative inline uses its
+    // padding box when that inline generates one box (CSS 2.2 §10.1.4).
+    // A split inline's containing block stays unsupported.
+    let next = inherited.child(used);
+    if !laid_out_as_box(parent_display, used) {
+        if fixed_cb && subtree_needs_box(element, &next, used.display)? {
+            return Err(LayoutError::unsupported("position", "absolute"));
+        }
+        if used.position == Position::Relative
+            && let Some(rect) = relative_padding_box(walk)
+        {
+            return place_against_row(element, inherited, used, rect, walk);
+        }
+        if contains_unplaced_absolute(element, &next, used.display)? {
+            return Err(LayoutError::unsupported("position", "absolute"));
+        }
+        if walk.place_fixed && contains_fixed(element, &next, used.display)? {
+            return Err(LayoutError::unsupported("position", "fixed"));
+        }
+        return Ok(());
+    }
+    if fixed_cb || !walk.place_fixed {
+        return Ok(());
+    }
+    descend_through(element, inherited, used, true, walk)
 }
 
 fn relative_padding_box(walk: &AbsWalk<'_>) -> Option<PhysicalRect> {
@@ -2398,6 +2675,13 @@ fn place_against_row(
     walk: &mut AbsWalk<'_>,
 ) -> Result<(), LayoutError> {
     let saved = walk.row_cb.take();
+    let saved_groups = std::mem::take(walk.groups);
+    let saved_cb = walk.cb_node;
+    let saved_group_here = walk.group_here;
+    // This inline or row is the containing block. It has no box fragment, so
+    // descendants stay on the outer walk instead of being reparented.
+    walk.group_here = false;
+    walk.cb_node = element.node;
     walk.row_cb = Some(RowCb {
         cb: AbsContaining {
             width: rect.width,
@@ -2408,6 +2692,32 @@ fn place_against_row(
     });
     let placed = descend_abs_children(element, inherited, used, false, walk);
     walk.row_cb = saved;
+    *walk.groups = saved_groups;
+    walk.cb_node = saved_cb;
+    walk.group_here = saved_group_here;
+    placed
+}
+
+/// Descends through `element`, recording it when it groups opacity or a filter.
+fn descend_through(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    used: &UsedStyle,
+    fixed_only: bool,
+    walk: &mut AbsWalk<'_>,
+) -> Result<(), LayoutError> {
+    let group = if walk.group_here && inline_effect_group(element.style) {
+        element.node
+    } else {
+        None
+    };
+    if let Some(slot) = group {
+        walk.groups.push(slot);
+    }
+    let placed = descend_abs_children(element, inherited, used, fixed_only, walk);
+    if group.is_some() {
+        walk.groups.pop();
+    }
     placed
 }
 
@@ -2465,15 +2775,57 @@ fn place_out_of_flow(
     let mut laid = layout_absolute(element, inherited, cb, origin, walk.ctx, static_pos)?;
     prepend_path(&mut laid.containers, walk.path);
     walk.state.containers.append(&mut laid.containers);
-    if value == "fixed" {
+    // The viewport shift belongs to the root walk only. A transform or filter
+    // containing block already positions the box on its own padding edge.
+    if value == "fixed" && walk.ctx.role == Role::Root {
         let (dx, dy) = walk.ctx.fixed_viewport_adjust;
         shift_fragment(&mut laid.fragment, dx, dy);
     }
-    walk.state.children.push(laid.fragment);
+    attach_out_of_flow(laid.fragment, walk);
     Ok(())
 }
 
-fn contains_fixed(element: &ElementNode<'_>, inherited: &Inherited) -> Result<bool, LayoutError> {
+/// Parents an out-of-flow box under the innermost opacity or filter ancestor
+/// between its containing block and itself. The box stays a child of the
+/// containing block when no such ancestor exists, or when that ancestor's
+/// fragment was not laid out.
+fn attach_out_of_flow(mut fragment: Fragment, walk: &mut AbsWalk<'_>) {
+    let group = walk
+        .group_here
+        .then_some(())
+        .and_then(|()| walk.groups.last().copied());
+    let Some(group) = group else {
+        walk.state.children.push(fragment);
+        return;
+    };
+    fragment.clip_from = walk.cb_node;
+    if let Some(parent) = find_fragment(&mut walk.state.children, group) {
+        parent.children.push(fragment);
+        return;
+    }
+    fragment.clip_from = None;
+    walk.state.children.push(fragment);
+}
+
+fn find_fragment(fragments: &mut [Fragment], node: NodeSlot) -> Option<&mut Fragment> {
+    let mut rest = fragments;
+    while let Some((first, tail)) = rest.split_first_mut() {
+        if first.node == Some(node) {
+            return Some(first);
+        }
+        if let Some(found) = find_fragment(&mut first.children, node) {
+            return Some(found);
+        }
+        rest = tail;
+    }
+    None
+}
+
+fn contains_fixed(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    display: Display,
+) -> Result<bool, LayoutError> {
     for child in &element.children {
         let Node::Element(child) = child else {
             continue;
@@ -2485,19 +2837,88 @@ fn contains_fixed(element: &ElementNode<'_>, inherited: &Inherited) -> Result<bo
         if used.position == Position::Fixed {
             return Ok(true);
         }
-        if contains_fixed(child, &inherited.child(&used))? {
+        // A box that is itself a fixed containing block places its own fixed
+        // descendants during its layout.
+        if forms_fixed_containing_block(child.style) && laid_out_as_box(display, &used) {
+            continue;
+        }
+        if contains_fixed(child, &inherited.child(&used), used.display)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// True when layout built this child with `layout_block`.
+/// True when an out-of-flow descendant would need this element to be a box.
+fn subtree_needs_box(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    display: Display,
+) -> Result<bool, LayoutError> {
+    Ok(contains_unplaced_absolute(element, inherited, display)?
+        || contains_fixed(element, inherited, display)?)
+}
+
+/// Properties whose specified value other than `none` makes a box the
+/// containing block of absolute and fixed descendants.
+const FIXED_CB_PROPERTIES: [&str; 4] = ["transform", "perspective", "filter", "backdrop-filter"];
+
+fn forms_fixed_containing_block(style: &ComputedStyle) -> bool {
+    FIXED_CB_PROPERTIES
+        .iter()
+        .any(|property| specified_not_none(style, property))
+        || will_change_forms_containing_block(style.get("will-change"))
+}
+
+fn specified_not_none(style: &ComputedStyle, property: &str) -> bool {
+    match style.get(property) {
+        None => false,
+        Some(PropertyValue::Keyword(keyword)) => !keyword.eq_ignore_ascii_case("none"),
+        Some(_) => true,
+    }
+}
+
+fn will_change_forms_containing_block(value: Option<&PropertyValue>) -> bool {
+    match value {
+        Some(PropertyValue::Keyword(keyword)) => names_fixed_containing_block(keyword),
+        Some(PropertyValue::Tokens(tokens)) => {
+            tokens.iter().any(token_names_fixed_containing_block)
+        }
+        None | Some(_) => false,
+    }
+}
+
+fn names_fixed_containing_block(ident: &str) -> bool {
+    FIXED_CB_PROPERTIES
+        .iter()
+        .any(|name| ident.eq_ignore_ascii_case(name))
+}
+
+fn token_names_fixed_containing_block(value: &ComponentValue) -> bool {
+    match value {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => names_fixed_containing_block(ident),
+        ComponentValue::Function { value, .. } | ComponentValue::SimpleBlock { value, .. } => {
+            value.iter().any(token_names_fixed_containing_block)
+        }
+        ComponentValue::PreservedToken(_) => false,
+    }
+}
+
+/// True when this element's own layout already placed its absolute descendants.
 ///
-/// Flex and grid items, and table cells, are principal boxes even if `display`
-/// is inline. A table row is not, and neither is an inline box.
+/// Block-level boxes, floats, flex and grid items, and table cells run
+/// `layout_block`. An atomic inline does too (`inline-block`, `inline-flex`,
+/// `inline-grid`, `inline-table`): its principal box is the containing block
+/// for its absolutes (CSS 2.2 §10.1). A non-atomic inline is not a principal
+/// box, and `display: math` does not run that placement.
 fn laid_out_as_box(parent: Display, used: &UsedStyle) -> bool {
     if used.float_side.is_some() {
+        return true;
+    }
+    if matches!(
+        used.display,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+    ) {
         return true;
     }
     match parent {
@@ -2556,7 +2977,11 @@ fn contains_unplaced_absolute(
         if used.position == Position::Absolute {
             return Ok(true);
         }
-        if laid_out_as_box(display, &used) && used.position != Position::Static {
+        // A non-static box, and a static box that is a transform or filter
+        // containing block, already placed its own absolute descendants.
+        if laid_out_as_box(display, &used)
+            && (used.position != Position::Static || forms_fixed_containing_block(child.style))
+        {
             continue;
         }
         if contains_unplaced_absolute(child, &inherited.child(&used), used.display)? {
@@ -2574,35 +2999,44 @@ fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {
     }
 }
 
-/// Records static positions for out-of-flow block children before inline content or floats.
+/// Records the hypothetical static position of each out-of-flow block.
 ///
-/// An inline formatting context has no block cursor. A later float, or a float
-/// already in `exclusions`, leaves the position unrecorded.
+/// Spec: CSS 2.2 §9.7 and §10.3.7. Absolute and fixed blockify, then take the
+/// margin edge they would have had as `position: static`. Preceding inline
+/// content is that hypothetical box's anonymous block. A float, a non-empty
+/// exclusion space, or a fragmented measure leaves the position unrecorded.
 fn note_ifc_static_absolutes(
     element: &ElementNode<'_>,
-    ctx: &BlockContext<'_>,
-    style: &UsedStyle,
-    metrics: &BoxMetrics,
+    env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     if !state.floats.is_empty() || !exclusions.is_empty() {
         return Ok(());
     }
-    let inherited = ctx.inherited.child(style);
+    let inherited = env.ctx.inherited.child(env.style);
+    let mut preceding = Vec::new();
     for (index, child) in element.children.iter().enumerate() {
-        let Node::Element(node) = child else {
-            break;
-        };
-        let used = resolve(node.style, &inherited)?;
-        if used.display == Display::None {
-            continue;
-        }
-        if !used.position.is_out_of_flow() {
-            break;
-        }
-        if is_block_level(used.display) {
-            push_static_anchor(index, &used, ctx, style, metrics, state);
+        match child {
+            Node::Text(_) => preceding.push(child.clone()),
+            Node::Element(node) => {
+                let used = resolve(node.style, &inherited)?;
+                if used.display == Display::None {
+                    continue;
+                }
+                if used.float_side.is_some() && !used.position.is_out_of_flow() {
+                    return Ok(());
+                }
+                if used.position.is_out_of_flow() {
+                    if static_block(&used) {
+                        record_static_after(
+                            index, &used, element, &preceding, env, exclusions, state,
+                        )?;
+                    }
+                    continue;
+                }
+                preceding.push(child.clone());
+            }
         }
     }
     Ok(())
@@ -2610,28 +3044,99 @@ fn note_ifc_static_absolutes(
 
 /// Records an out-of-flow block child seen by the block child loop.
 ///
-/// A pending inline run, a float already in this box, or a non-empty exclusion
-/// space leaves the position unrecorded. The cursor and pending margin stay put.
+/// `run` is the inline content not yet flushed. A float in that run, a float
+/// already in this box, or a non-empty exclusion space leaves the position
+/// unrecorded. The real cursor and pending margin stay put.
 fn note_grouped_static(
     node: &Node<'_>,
     index: usize,
-    run_pending: bool,
+    parent: &ElementNode<'_>,
+    run: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
-    if run_pending || !state.floats.is_empty() || !exclusions.is_empty() {
+    if !state.floats.is_empty() || !exclusions.is_empty() || run_contains_float(run) {
         return Ok(());
     }
     let Node::Element(element) = node else {
         return Ok(());
     };
     let used = resolve(element.style, &env.ctx.inherited.child(env.style))?;
-    if !used.position.is_out_of_flow() || !is_block_level(used.display) {
+    if !used.position.is_out_of_flow() || !static_block(&used) {
         return Ok(());
     }
-    push_static_anchor(index, &used, env.ctx, env.style, env.metrics, state);
+    let (preceding, _) = anonymous_run_children(parent, run);
+    record_static_after(index, &used, parent, &preceding, env, exclusions, state)
+}
+
+/// `position` is absolute or fixed, so the hypothetical box is block-level.
+///
+/// Spec: CSS 2.2 §9.7.
+fn static_block(used: &UsedStyle) -> bool {
+    is_block_level(blockify(used.display, Role::Float))
+}
+
+fn run_contains_float(run: &[InlineItem<'_>]) -> bool {
+    run.iter()
+        .any(|item| matches!(item.body, InlineBody::Float(_)))
+}
+
+fn record_static_after(
+    index: usize,
+    used: &UsedStyle,
+    parent: &ElementNode<'_>,
+    preceding: &[Node<'_>],
+    env: &BoxEnv<'_>,
+    exclusions: &ExclusionSpace,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    if preceding.is_empty() {
+        push_static_anchor(index, used, env.ctx, env.style, env.metrics, state);
+        return Ok(());
+    }
+    let probe = flow_after_preceding(parent, preceding, env, exclusions, state)?;
+    if probe.break_token.is_some() || !probe.floats.is_empty() {
+        return Ok(());
+    }
+    let (path, anchor) = static_anchor(index, used, env.ctx, env.style, env.metrics, &probe);
+    state.static_anchors.insert(path, anchor);
     Ok(())
+}
+
+/// Lays `preceding` out as the anonymous block a static box would follow.
+///
+/// The real flow is untouched. A collapsed whitespace run leaves the cursor
+/// where it was.
+fn flow_after_preceding(
+    parent: &ElementNode<'_>,
+    preceding: &[Node<'_>],
+    env: &BoxEnv<'_>,
+    exclusions: &ExclusionSpace,
+    state: &FlowState,
+) -> Result<FlowState, LayoutError> {
+    let mut probe = FlowState::new(state.cursor);
+    probe.pending = state.pending;
+    probe.placed_in_flow = state.placed_in_flow;
+    probe.saw_line = state.saw_line;
+    let mut probe_exclusions = exclusions.clone();
+    let anon_style = anonymous_style(parent.style);
+    let anon = ElementNode {
+        name: "",
+        style: &anon_style,
+        node: parent.node,
+        children: preceding.to_vec(),
+    };
+    let laid = layout_child(
+        &anon,
+        env,
+        &mut probe_exclusions,
+        &probe,
+        Role::Anonymous,
+        None,
+    )?;
+    adopt_child(laid, None, Clear::None, env, &probe_exclusions, &mut probe);
+    Ok(probe)
 }
 
 fn push_static_anchor(
@@ -2642,9 +3147,21 @@ fn push_static_anchor(
     metrics: &BoxMetrics,
     state: &mut FlowState,
 ) {
+    let (path, anchor) = static_anchor(index, used, ctx, style, metrics, state);
+    state.static_anchors.insert(path, anchor);
+}
+
+fn static_anchor(
+    index: usize,
+    used: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    style: &UsedStyle,
+    metrics: &BoxMetrics,
+    flow: &FlowState,
+) -> (Vec<usize>, StaticAnchor) {
     let ltr = style.direction == ae_text::BaseDirection::Ltr;
     let content_left = style.border.left + metrics.padding.left;
-    state.static_anchors.insert(
+    (
         vec![index],
         StaticAnchor {
             x: if ltr {
@@ -2652,10 +3169,10 @@ fn push_static_anchor(
             } else {
                 content_left + metrics.solved.content
             },
-            y: static_top(used, ctx, style, metrics, state),
+            y: static_top(used, ctx, style, metrics, flow),
             ltr,
         },
-    );
+    )
 }
 
 /// Hypothetical top margin edge, relative to this box’s border edge.
@@ -3223,6 +3740,7 @@ fn inline_items<'a>(
                     fonts,
                     basis,
                     ancestors: &[],
+                    effect_groups: &[],
                 },
             )?,
         }
@@ -3307,6 +3825,24 @@ fn record_sticky(fragment: &mut Fragment, style: &UsedStyle, ctx: &BlockContext<
 
 fn margin_or_zero(spec: &crate::used::Specified, style: &UsedStyle) -> f64 {
     margin_px(spec, style.font_size, style.root_font_size, 0.0).unwrap_or(0.0)
+}
+
+pub(crate) fn fragment_box(fragment: Fragment) -> LaidBox {
+    LaidBox {
+        fragment,
+        margin_top: Collapse::zero(),
+        margin_bottom: Collapse::zero(),
+        margin_left: 0.0,
+        margin_right: 0.0,
+        through: false,
+        floats: Vec::new(),
+        break_token: None,
+        line_split: None,
+        containers: Vec::new(),
+        static_anchors: BTreeMap::new(),
+        row_bounds: BTreeMap::new(),
+        inline_bounds: BTreeMap::new(),
+    }
 }
 
 fn empty_box() -> LaidBox {

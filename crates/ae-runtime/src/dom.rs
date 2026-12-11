@@ -85,6 +85,36 @@ const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 /// Namespace of the `parsererror` root (WHATWG DOM Parsing §3).
 const PARSERERROR_NAMESPACE: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 
+/// Web-exposed per-document metadata (WHATWG DOM §4.5: document type and
+/// content type). Index-aligned with [`RuntimeDomHost::documents`]; the tree
+/// itself stays in `ae-dom` while the embedding-facing classification lives
+/// here, where the parser and creator know which flavor they built.
+#[derive(Debug, Clone)]
+struct DocumentMeta {
+    /// Whether this is an HTML document (name lowercasing, `contentType`).
+    is_html: bool,
+    /// Serialization of the document's content type (`contentType`).
+    content_type: String,
+}
+
+impl DocumentMeta {
+    /// Metadata for an HTML document served as `text/html`.
+    fn html() -> Self {
+        Self {
+            is_html: true,
+            content_type: "text/html".to_owned(),
+        }
+    }
+
+    /// Metadata for an XML document served as `content_type`.
+    fn xml(content_type: &str) -> Self {
+        Self {
+            is_html: false,
+            content_type: content_type.to_owned(),
+        }
+    }
+}
+
 /// The runtime documents shared between the realm host and the embedder.
 ///
 /// Cloning shares the same documents: an embedder can install one handle in a
@@ -93,6 +123,8 @@ const PARSERERROR_NAMESPACE: &str = "http://www.mozilla.org/newlayout/xml/parser
 #[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
     documents: Vec<Rc<RefCell<Document>>>,
+    /// Per-document [`DocumentMeta`], index-aligned with `documents`.
+    meta: Vec<DocumentMeta>,
     /// The primary document's focused element, `None` while focus rests on the
     /// viewport.
     ///
@@ -145,6 +177,7 @@ impl RuntimeDomHost {
         Ok((
             Self {
                 documents: vec![Rc::clone(&document)],
+                meta: vec![DocumentMeta::html()],
                 focused: None,
                 shadow_hosts: HashMap::new(),
                 selection_backwards: false,
@@ -155,7 +188,7 @@ impl RuntimeDomHost {
     }
 
     /// Appends `document` and returns its document-node handle.
-    fn push(&mut self, document: Document) -> Result<u64, DomHostError> {
+    fn push(&mut self, document: Document, meta: DocumentMeta) -> Result<u64, DomHostError> {
         if self.documents.len() >= MAX_DOCUMENTS {
             return Err(DomHostError::Host(
                 "this realm already owns the maximum number of documents".to_owned(),
@@ -164,7 +197,15 @@ impl RuntimeDomHost {
         let index = self.documents.len();
         let root = document.root();
         self.documents.push(Rc::new(RefCell::new(document)));
+        self.meta.push(meta);
         Ok(pack_in(index, root))
+    }
+
+    /// Metadata for the document at `index`, or `NotFoundError`.
+    fn meta_at(&self, index: usize) -> Result<&DocumentMeta, DomHostError> {
+        self.meta.get(index).ok_or_else(|| {
+            DomHostError::NotFound("node handle names an unknown document".to_owned())
+        })
     }
 
     /// The document at `index`, or `NotFoundError` for a forged handle.
@@ -253,6 +294,31 @@ impl RuntimeDomHost {
         import_xml(&mut document, &events, parser.document()).map_err(dom_host_error)?;
         Ok(document)
     }
+}
+
+/// Parses an XHTML document.
+///
+/// XHTML is XML. A `<style>` element's `<![CDATA[ ... ]]>` is character data,
+/// not CSS source text. A well-formedness error is returned to the caller;
+/// `DOMParser` still turns that error into a `parsererror` document.
+///
+/// Spec: XML 1.0 §2.7 (CDATA sections), WHATWG DOM Parsing §3.
+///
+/// # Errors
+/// Returns the XML parser's message, or a DOM error if the tree cannot be imported.
+pub fn document_from_xhtml(text: &str) -> Result<Document, String> {
+    let mut parser = XmlParser::new(text);
+    let mut events = Vec::new();
+    loop {
+        match parser.next_event() {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => break,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let mut document = Document::new().map_err(|error| error.to_string())?;
+    import_xml(&mut document, &events, parser.document()).map_err(|error| error.to_string())?;
+    Ok(document)
 }
 
 /// Packs `slot` from document `index`.
@@ -355,6 +421,8 @@ pub fn dom_host_error(error: DomError) -> DomHostError {
 
 /// The HTML namespace, WHATWG Infra §6.
 const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+/// SVG namespace URI (WHATWG DOM §4.5.1 `createDocument` content-type mapping).
+const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
 
 /// HTML's listed form-associated element local names, WHATWG HTML §4.10.18.1.
 const LISTED_FORM_ASSOCIATED: [&str; 7] = [
@@ -596,6 +664,12 @@ impl DomHost for RuntimeDomHost {
             .map(|slot| pack_in(index, slot))
     }
 
+    fn create_element_xml_in(&mut self, document: u64, name: &str) -> Result<u64, DomHostError> {
+        let (index, _) = unpack(document);
+        self.with_at(index, |target| target.create_element_xml(name))
+            .map(|slot| pack_in(index, slot))
+    }
+
     fn create_element_ns(
         &mut self,
         namespace: Option<&str>,
@@ -675,12 +749,12 @@ impl DomHost for RuntimeDomHost {
 
     fn parse_html_document(&mut self, text: &str) -> Result<u64, DomHostError> {
         let document = Self::html_document(text)?;
-        self.push(document)
+        self.push(document, DocumentMeta::html())
     }
 
     fn parse_xml_document(&mut self, text: &str) -> Result<u64, DomHostError> {
         let document = Self::xml_document(text)?;
-        self.push(document)
+        self.push(document, DocumentMeta::xml("application/xml"))
     }
 
     fn create_html_document(&mut self, title: Option<&str>) -> Result<u64, DomHostError> {
@@ -708,7 +782,7 @@ impl DomHost for RuntimeDomHost {
                 .append_child(head, element)
                 .map_err(dom_host_error)?;
         }
-        self.push(document)
+        self.push(document, DocumentMeta::html())
     }
 
     fn append_child(&mut self, parent: u64, child: u64) -> Result<(), DomHostError> {
@@ -852,8 +926,10 @@ impl DomHost for RuntimeDomHost {
         name: &str,
     ) -> Result<Vec<u64>, DomHostError> {
         let (index, scope) = unpack(scope);
+        let is_html = self.meta_at(index).map_or(true, |meta| meta.is_html);
         self.read_host_at(index, |document| {
-            selectors::get_elements_by_tag_name(document, scope, name).map_err(selector_host_error)
+            selectors::get_elements_by_tag_name(document, scope, name, is_html)
+                .map_err(selector_host_error)
         })
         .map(|found| found.into_iter().map(|slot| pack_in(index, slot)).collect())
     }
@@ -906,6 +982,83 @@ impl DomHost for RuntimeDomHost {
                     value: attribute.value,
                 })
         })
+    }
+
+    fn create_attribute(
+        &mut self,
+        name: &str,
+        value: &str,
+    ) -> Result<AttributeValue, DomHostError> {
+        self.read(|document| {
+            document
+                .create_attribute(name, value)
+                .map(|attribute| AttributeValue {
+                    name: attribute.name,
+                    local_name: attribute.local_name,
+                    prefix: attribute.prefix,
+                    namespace: attribute.namespace,
+                    value: attribute.value,
+                })
+        })
+    }
+
+    fn document_is_html(&mut self, document: u64) -> Result<bool, DomHostError> {
+        let (index, _) = unpack(document);
+        self.meta_at(index).map(|meta| meta.is_html)
+    }
+
+    fn document_content_type(&mut self, document: u64) -> Result<String, DomHostError> {
+        let (index, _) = unpack(document);
+        self.meta_at(index).map(|meta| meta.content_type.clone())
+    }
+
+    fn create_document(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        doctype: Option<u64>,
+    ) -> Result<u64, DomHostError> {
+        // Spec: WHATWG DOM §4.5.1 `createDocument`. Validation runs before any
+        // mutation: an invalid qualified name throws before a document exists.
+        // The doctype is read out of its current document and recreated in the
+        // new one (adoption across `Document` arenas has no move primitive).
+        let doctype_data = doctype
+            .map(|handle| {
+                let (index, slot) = unpack(handle);
+                self.read_at(index, |document| {
+                    Ok((
+                        document.doctype_name(slot)?.to_owned(),
+                        document.doctype_public_id(slot)?.to_owned(),
+                        document.doctype_system_id(slot)?.to_owned(),
+                    ))
+                })
+            })
+            .transpose()?;
+        let content_type = match namespace {
+            Some(uri) if uri == HTML_NAMESPACE_URI => "application/xhtml+xml",
+            Some(uri) if uri == SVG_NAMESPACE_URI => "image/svg+xml",
+            _ => "application/xml",
+        };
+        let mut document = Document::new().map_err(dom_host_error)?;
+        if let Some((name, public_id, system_id)) = doctype_data {
+            let created = document
+                .create_document_type(&name, &public_id, &system_id)
+                .map_err(dom_host_error)?;
+            let root = document.root();
+            document
+                .append_child(root, created)
+                .map_err(dom_host_error)?;
+        }
+        if !qualified_name.is_empty() {
+            let created = document
+                .create_element_ns_uri(namespace, qualified_name)
+                .map_err(dom_host_error)?;
+            let root = document.root();
+            document
+                .append_child(root, created)
+                .map_err(dom_host_error)?;
+        }
+        self.push(document, DocumentMeta::xml(content_type))
     }
 
     fn get_attribute(&mut self, handle: u64, name: &str) -> Result<Option<String>, DomHostError> {
@@ -1777,7 +1930,7 @@ impl DomHost for RuntimeDomHost {
                         previous_sibling: record.previous_sibling.map(pack),
                         next_sibling: record.next_sibling.map(pack),
                         attribute_name: record.attribute_name,
-                        attribute_namespace: None,
+                        attribute_namespace: record.attribute_namespace,
                         old_value: record.old_value,
                     })
                     .collect()

@@ -26,7 +26,8 @@ pub use builder::{
 };
 pub use cache::{CacheVersion, CachedBoxDisplayItems, DisplayListCache};
 pub use display::{
-    DisplayItem, DisplayItemKind, DisplayList, HitTestResult, PaintPropertyTrees, hit_test,
+    DisplayItem, DisplayItemKind, DisplayList, HitTestResult, ImagePaintStore, ImageTile,
+    PaintPropertyTrees, UrlResolver, hit_test,
 };
 pub use lower::{
     DecorationGeometry, DecorationMetrics, TextProvider, lower_display_list,
@@ -63,7 +64,7 @@ impl std::error::Error for PaintError {}
 #[cfg(test)]
 mod tests {
     use ae_base::SlotAllocator;
-    use ae_raster::{Color, CpuRasterizer, LinearColor, Point, Rect};
+    use ae_raster::{Color, CpuRasterizer, DisplayCommand, DisplayScene, LinearColor, Point, Rect};
 
     use super::*;
 
@@ -202,14 +203,34 @@ mod tests {
         Ok(())
     }
 
+    fn solid(
+        node: ae_base::NodeSlot,
+        rect: Rect,
+        color: LinearColor,
+        effect: EffectNodeId,
+    ) -> DisplayItem {
+        DisplayItem {
+            node,
+            kind: DisplayItemKind::SolidRect { rect, color },
+            transform: TransformNodeId::ROOT,
+            clip: None,
+            effect,
+            scroll: ScrollNodeId::ROOT,
+        }
+    }
+
+    fn raster(scene: &DisplayScene) -> Result<ae_raster::Image, PaintError> {
+        CpuRasterizer::new()
+            .rasterize(scene)
+            .map_err(|err| PaintError::Raster(err.to_string()))
+    }
+
     #[test]
-    fn nested_multi_item_opacity_groups_are_reliably_rejected() -> Result<(), PaintError> {
+    fn overlapping_opacity_group_matches_one_translucent_rect() -> Result<(), PaintError> {
         let mut trees = PaintPropertyTrees::new();
-        let parent_half = trees
+        let group = trees
             .effects
             .insert(EffectNodeId::ROOT, 0.5, FilterEffect::None)?;
-        let child_a = trees.effects.insert(parent_half, 0.8, FilterEffect::None)?;
-        let child_b = trees.effects.insert(parent_half, 0.7, FilterEffect::None)?;
         let mut allocator = SlotAllocator::new();
         let slot_a = allocator
             .allocate()
@@ -217,35 +238,131 @@ mod tests {
         let slot_b = allocator
             .allocate()
             .map_err(|err| PaintError::Validation(err.to_string()))?;
+        let blue = LinearColor::new(0.0, 0.0, 1.0, 1.0)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let left =
+            Rect::new(0.0, 0.0, 10.0, 10.0).map_err(|err| PaintError::Raster(err.to_string()))?;
+        let right =
+            Rect::new(5.0, 0.0, 15.0, 10.0).map_err(|err| PaintError::Raster(err.to_string()))?;
+        let list = DisplayList {
+            items: vec![
+                solid(slot_a, left, blue, group),
+                solid(slot_b, right, blue, group),
+            ],
+        };
+        let image = raster(&lower_display_list(
+            20,
+            10,
+            LinearColor::WHITE,
+            &list,
+            &trees,
+        )?)?;
+        let half = LinearColor::new(0.0, 0.0, 1.0, 0.5)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let reference = DisplayScene::new(
+            20,
+            10,
+            LinearColor::WHITE,
+            vec![DisplayCommand::SolidRect {
+                rect: left,
+                color: half,
+                clip: None,
+            }],
+        )
+        .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let sample = raster(&reference)?.pixel(2, 2);
+        assert_eq!(image.pixel(2, 2), sample);
+        assert_eq!(image.pixel(7, 2), sample);
+        assert_eq!(image.pixel(12, 2), sample);
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_opacity_stays_an_alpha_scale() -> Result<(), PaintError> {
+        let mut trees = PaintPropertyTrees::new();
+        let parent = trees
+            .effects
+            .insert(EffectNodeId::ROOT, 0.5, FilterEffect::None)?;
+        let child = trees.effects.insert(parent, 0.8, FilterEffect::None)?;
+        let mut allocator = SlotAllocator::new();
+        let slot = allocator
+            .allocate()
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
         let rect =
             Rect::new(0.0, 0.0, 8.0, 8.0).map_err(|err| PaintError::Raster(err.to_string()))?;
-        let make_item = |node, effect| DisplayItem {
-            node,
-            kind: DisplayItemKind::SolidRect {
-                rect,
-                color: LinearColor::BLACK,
-            },
-            transform: TransformNodeId::ROOT,
-            clip: None,
-            effect,
-            scroll: ScrollNodeId::ROOT,
-        };
         let list = DisplayList {
-            items: vec![make_item(slot_a, child_a), make_item(slot_b, child_b)],
+            items: vec![solid(slot, rect, LinearColor::BLACK, child)],
         };
-        let result = lower_display_list(16, 16, LinearColor::TRANSPARENT, &list, &trees);
-        assert!(
-            matches!(result, Err(PaintError::Unsupported(_))),
-            "nested overlapping opacity groups must not lower non-atomically"
-        );
+        let scene = lower_display_list(8, 8, LinearColor::TRANSPARENT, &list, &trees)?;
+        assert_eq!(scene.commands.len(), 1);
+        let DisplayCommand::SolidRect { color, .. } = &scene.commands[0] else {
+            return Err(PaintError::Validation(
+                "a singleton opacity group must not open a layer".into(),
+            ));
+        };
+        let scaled = LinearColor::new(0.0, 0.0, 0.0, 0.4)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        if color.a.to_bits() != scaled.a.to_bits() {
+            return Err(PaintError::Validation(format!(
+                "composed opacity {} is not 0.4",
+                color.a
+            )));
+        }
+        Ok(())
+    }
 
-        // A nested opacity chain around exactly one item is still exact: atomic
-        // compositing a singleton group is mathematically identical to scaling
-        // that item's alpha by the composed opacity.
-        let single = DisplayList {
-            items: vec![make_item(slot_a, child_a)],
+    #[test]
+    fn invert_under_group_opacity_paints_translucent_blue() -> Result<(), PaintError> {
+        let mut trees = PaintPropertyTrees::new();
+        let parent = trees
+            .effects
+            .insert(EffectNodeId::ROOT, 0.5, FilterEffect::None)?;
+        let invert = FilterEffect::Invert { amount: 1.0 };
+        let child_a = trees.effects.insert(parent, 1.0, invert)?;
+        let child_b = trees.effects.insert(parent, 1.0, invert)?;
+        let mut allocator = SlotAllocator::new();
+        let slot_a = allocator
+            .allocate()
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        let slot_b = allocator
+            .allocate()
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        let yellow = LinearColor::new(1.0, 1.0, 0.0, 1.0)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let left =
+            Rect::new(0.0, 0.0, 10.0, 10.0).map_err(|err| PaintError::Raster(err.to_string()))?;
+        let right =
+            Rect::new(5.0, 0.0, 15.0, 10.0).map_err(|err| PaintError::Raster(err.to_string()))?;
+        let list = DisplayList {
+            items: vec![
+                solid(slot_a, left, yellow, child_a),
+                solid(slot_b, right, yellow, child_b),
+            ],
         };
-        lower_display_list(16, 16, LinearColor::TRANSPARENT, &single, &trees)?;
+        let image = raster(&lower_display_list(
+            20,
+            10,
+            LinearColor::WHITE,
+            &list,
+            &trees,
+        )?)?;
+        let blue = LinearColor::new(0.0, 0.0, 1.0, 0.5)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let reference = DisplayScene::new(
+            20,
+            10,
+            LinearColor::WHITE,
+            vec![DisplayCommand::SolidRect {
+                rect: left,
+                color: blue,
+                clip: None,
+            }],
+        )
+        .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let sample = raster(&reference)?.pixel(2, 2);
+        assert_eq!(image.pixel(2, 2), sample);
+        assert_eq!(image.pixel(7, 2), sample);
+        assert_eq!(image.pixel(12, 2), sample);
         Ok(())
     }
 

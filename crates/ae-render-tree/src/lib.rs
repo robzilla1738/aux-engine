@@ -48,8 +48,9 @@
 //!   exposes them.
 //! - `dir=auto` directionality is inherited from the parent rather than computed from the
 //!   element's first strong character; that needs the bidi milestone.
-//! - Pseudo-elements (`::before`, `::selection`, …) are not resolved; the map is keyed by
-//!   element [`ae_base::NodeSlot`] and has no pseudo key.
+//! - Pseudo-elements other than `::first-line` are not resolved. `::first-line` is
+//!   stored beside the element style ([`StyleMap::first_line`]); the element map
+//!   itself stays keyed by element [`ae_base::NodeSlot`].
 //!
 //! Spec: CSS Cascade Level 5 §6 (cascade sorting), CSS Style Attributes 1 §3, WHATWG HTML
 //! §15 (rendering defaults), and W3C Selectors Level 4 §18 (evaluating a selector against a
@@ -88,6 +89,8 @@ use crate::walk::visit_elements;
 #[derive(Debug, Default)]
 pub struct StyleMap {
     styles: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// `::first-line` styles whose cascade set at least one applicable property.
+    first_lines: HashMap<NodeSlot, Arc<ComputedStyle>>,
     traversal_errors: usize,
     shadow_roots_skipped: usize,
 }
@@ -97,6 +100,18 @@ impl StyleMap {
     #[must_use]
     pub fn style(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
         self.styles.get(&node)
+    }
+
+    /// `::first-line` style for `node`, when a rule set an applicable property.
+    #[must_use]
+    pub fn first_line(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
+        self.first_lines.get(&node)
+    }
+
+    /// Every resolved `::first-line` style, keyed by the originating element.
+    #[must_use]
+    pub fn first_lines(&self) -> &HashMap<NodeSlot, Arc<ComputedStyle>> {
+        &self.first_lines
     }
 
     /// All resolved element styles, keyed by element slot.
@@ -196,19 +211,80 @@ impl RenderTree {
     ) -> StyleMap {
         let mut resolver = StyleResolver::new(sheets, media);
         let mut styles = HashMap::new();
+        let mut first_lines = HashMap::new();
         let mut shadow_roots_skipped = 0usize;
         let traversal_errors = visit_elements(document, |slot| {
             if document.shadow_root(slot).is_ok_and(|root| root.is_some()) {
                 shadow_roots_skipped = shadow_roots_skipped.saturating_add(1);
             }
-            let style = resolver.resolve(&element_of(slot));
+            let element = element_of(slot);
+            let style = resolver.resolve(&element);
+            let style = Self::apply_table_span_hints(document, slot, style);
+            if let Some(first) = resolver.resolve_first_line(&element, &style) {
+                first_lines.insert(slot, first);
+            }
             styles.insert(slot, style);
         });
         StyleMap {
             styles,
+            first_lines,
             traversal_errors,
             shadow_roots_skipped,
         }
+    }
+
+    /// Carries HTML `colspan`/`rowspan` into layout as custom properties.
+    ///
+    /// WHATWG HTML §4.9.11 gives `td`/`th` spanning attributes; `ae-layout` reads
+    /// them from its span properties, which are unreachable by name from this
+    /// crate — the property strings are repeated here (and pinned equal by the
+    /// `table_span_property_names` test below).
+    ///
+    /// Every `td`/`th` gets explicit values (attribute text, or `1` when absent)
+    /// so a nested table never inherits its ancestor cell's span through the
+    /// default custom-property inheritance. Author declarations of the same
+    /// properties win: hints only fill gaps, matching presentational-hint
+    /// priority (CSS Cascade 5 §6.4.4).
+    fn apply_table_span_hints(
+        document: &Document,
+        slot: NodeSlot,
+        style: Arc<ComputedStyle>,
+    ) -> Arc<ComputedStyle> {
+        use ae_css::parser::parse_component_values_str;
+
+        const COLSPAN_PROPERTY: &str = "--ae-table-colspan";
+        const ROWSPAN_PROPERTY: &str = "--ae-table-rowspan";
+
+        if document
+            .element_local_name(slot)
+            .is_ok_and(|name| name != "td" && name != "th")
+        {
+            return style;
+        }
+        if style.custom_properties.contains_key(COLSPAN_PROPERTY)
+            && style.custom_properties.contains_key(ROWSPAN_PROPERTY)
+        {
+            return style;
+        }
+        let mut owned = (*style).clone();
+        for (property, attribute) in [(COLSPAN_PROPERTY, "colspan"), (ROWSPAN_PROPERTY, "rowspan")]
+        {
+            if owned.custom_properties.contains_key(property) {
+                continue;
+            }
+            let text = document
+                .attribute(slot, attribute)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let tokens = if text.is_empty() {
+                parse_component_values_str("1")
+            } else {
+                parse_component_values_str(text)
+            };
+            owned.custom_properties.insert(property.to_owned(), tokens);
+        }
+        Arc::new(owned)
     }
 
     /// Reference build with the pre-snapshot projection, for the differential test.

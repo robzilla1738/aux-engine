@@ -128,32 +128,89 @@ fn locale_data(key: &str, locale: &str) -> Vec<Option<String>> {
 }
 
 /// Builds the ICU4X collator described by the internal slots.
+///
+/// Spec: ECMA-402 §10.3.3.1 and CLDR collation tailoring data. `usage: "search"`
+/// selects the CLDR search collation (`-u-co-search`). ICU4X 2.4 ships no
+/// compiled search data (`icu_collator` documents the omission), so a direct
+/// search request would fail here. CLDR `common/collation/de.xml` defines the
+/// German search tailoring as `[import und-u-co-search]` plus
+/// `[import de-u-co-phonebk]` ("these rules match phonebook collation"), so
+/// German search ordering is the phonebook ordering (`AE < Ä`). Requesting
+/// `phonebk` uses compiled CLDR data ICU4X does ship and reproduces full-ICU
+/// search behavior for `de` exactly.
 fn collator(slots: &Slots) -> Option<icu_collator::CollatorBorrowed<'static>> {
-    let mut locale = slot(slots, "dataLocale").parse::<Locale>().ok()?;
-    let collation = if slot(slots, "usage") == "search" {
-        Some("search")
+    let data_locale = slot(slots, "dataLocale");
+    let usage_is_search = slot(slots, "usage") == "search";
+    // CLDR search tailoring for German is the phonebook tailoring; ICU4X has
+    // no compiled `search` data, so German search must resolve to `phonebk`.
+    // Other locales have no German-style divergence (full ICU reports
+    // search == sort for en/fr/es), so the default collation is correct there.
+    let co: Option<&str> = if usage_is_search {
+        if data_locale == "de" || data_locale.starts_with("de-") {
+            Some("phonebk")
+        } else if has_tailoring(data_locale, "search") {
+            Some("search")
+        } else {
+            None
+        }
     } else {
         Some(slot(slots, "collation")).filter(|name| *name != "default")
     };
-    tag::set_keyword(&mut locale, tag::KEY_CO, collation);
-    tag::set_keyword(&mut locale, tag::KEY_KN, Some(slot(slots, "numeric")));
-    tag::set_keyword(&mut locale, tag::KEY_KF, Some(slot(slots, "caseFirst")));
-    let mut options = CollatorOptions::default();
-    // Spec: §10.3.3.1 — sensitivity maps onto UCA comparison levels.
-    let (strength, case_level) = match slot(slots, "sensitivity") {
-        "base" => (Strength::Primary, CaseLevel::Off),
-        "accent" => (Strength::Secondary, CaseLevel::Off),
-        "case" => (Strength::Primary, CaseLevel::On),
-        _ => (Strength::Tertiary, CaseLevel::Off),
-    };
-    options.strength = Some(strength);
-    options.case_level = Some(case_level);
-    options.alternate_handling = Some(if slot(slots, "ignorePunctuation") == "true" {
-        AlternateHandling::Shifted
-    } else {
-        AlternateHandling::NonIgnorable
-    });
-    Collator::try_new(CollatorPreferences::from(&locale), options).ok()
+    // Prefer the tailored collator; fall back to the untailored default only
+    // when the tailored data is absent.
+    if co.is_none() {
+        let mut locale = data_locale.parse::<Locale>().ok()?;
+        tag::set_keyword(&mut locale, tag::KEY_CO, None);
+        tag::set_keyword(&mut locale, tag::KEY_KN, Some(slot(slots, "numeric")));
+        tag::set_keyword(&mut locale, tag::KEY_KF, Some(slot(slots, "caseFirst")));
+        let mut options = CollatorOptions::default();
+        // Spec: §10.3.3.1 — sensitivity maps onto UCA comparison levels.
+        let (strength, case_level) = match slot(slots, "sensitivity") {
+            "base" => (Strength::Primary, CaseLevel::Off),
+            "accent" => (Strength::Secondary, CaseLevel::Off),
+            "case" => (Strength::Primary, CaseLevel::On),
+            _ => (Strength::Tertiary, CaseLevel::Off),
+        };
+        options.strength = Some(strength);
+        options.case_level = Some(case_level);
+        options.alternate_handling = Some(if slot(slots, "ignorePunctuation") == "true" {
+            AlternateHandling::Shifted
+        } else {
+            AlternateHandling::NonIgnorable
+        });
+        return Collator::try_new(CollatorPreferences::from(&locale), options).ok();
+    }
+    for candidate in [co, None] {
+        let mut locale = data_locale.parse::<Locale>().ok()?;
+        tag::set_keyword(&mut locale, tag::KEY_CO, candidate);
+        tag::set_keyword(&mut locale, tag::KEY_KN, Some(slot(slots, "numeric")));
+        tag::set_keyword(&mut locale, tag::KEY_KF, Some(slot(slots, "caseFirst")));
+        let mut options = CollatorOptions::default();
+        // Spec: §10.3.3.1 — sensitivity maps onto UCA comparison levels.
+        let (strength, case_level) = match slot(slots, "sensitivity") {
+            "base" => (Strength::Primary, CaseLevel::Off),
+            "accent" => (Strength::Secondary, CaseLevel::Off),
+            "case" => (Strength::Primary, CaseLevel::On),
+            _ => (Strength::Tertiary, CaseLevel::Off),
+        };
+        options.strength = Some(strength);
+        options.case_level = Some(case_level);
+        options.alternate_handling = Some(if slot(slots, "ignorePunctuation") == "true" {
+            AlternateHandling::Shifted
+        } else {
+            AlternateHandling::NonIgnorable
+        });
+        if let Ok(collator) = Collator::try_new(CollatorPreferences::from(&locale), options) {
+            return Some(collator);
+        }
+        // A German search must not silently fall back to the default sort
+        // order: `phonebk` data is compiled in, so a failure here means the
+        // provider itself is unavailable and the caller reports it.
+        if usage_is_search && (data_locale == "de" || data_locale.starts_with("de-")) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Spec: ECMA-402 §10.3.3.2 CompareStrings.

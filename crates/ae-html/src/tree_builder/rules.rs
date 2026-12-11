@@ -822,9 +822,10 @@ impl TreeBuilder<'_> {
                 reprocess(mode, TreeToken::Eof)
             }
             TreeToken::Tag(tag) if tag.is_end_tag => {
-                self.pop();
+                let popped = self.pop();
                 let mode = self.original_mode().unwrap_or(InsertionMode::InBody);
                 self.set_mode(mode);
+                self.maybe_run_script_host(&tag, popped);
                 R::Done
             }
             token => self.unexpected(&token),

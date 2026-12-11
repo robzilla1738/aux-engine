@@ -343,6 +343,10 @@ fn text_color(style: &ComputedStyle) -> Result<LinearColor, Unresolved> {
         // engine's cascade resolves to opaque black.
         None => Rgba::from_u8(0, 0, 0, 255),
         Some(PropertyValue::Color(rgba)) => *rgba,
+        // The cascade freezes `color` itself; a live dynamic only arrives
+        // from hand-built styles and resolves against the inherited color
+        // (black here, matching `current_color()`).
+        Some(PropertyValue::DynamicColor(dynamic)) => dynamic.resolve(style.current_color(), false),
         // CSS Color 4 §4.4: `currentcolor` on `color` itself is treated as
         // `inherit`, which the resolver already applied; keep the engine's
         // documented resolution for hand-built styles.
@@ -752,6 +756,7 @@ mod tests {
             properties,
             custom_properties: HashMap::new(),
             had_invalid_var: false,
+            ..ComputedStyle::default()
         }
     }
 
@@ -941,6 +946,49 @@ mod tests {
             }
         );
         assert_eq!(builder.diagnostics().background_items, 0);
+        Ok(())
+    }
+
+    /// Text paints in the opacity group of its ancestor element box.
+    ///
+    /// Spec: CSS Color 3 §3.2. A text run is not an element, so it does not
+    /// create the group; it belongs to the group the box already installed.
+    #[test]
+    fn text_paints_inside_the_ancestor_opacity_group() -> TestResult {
+        let root = styles(&[("padding", "0px"), ("opacity", "0.5")]);
+        let text = styles(&[("font-family", "monospace"), ("color", "black")]);
+        let tree = layout_document(
+            &root,
+            vec![Node::Element(element(&text, vec![Node::Text("ab")]))],
+        )?;
+        let all = fragments(&tree);
+        let text_index = index_of(&all, &FragmentKind::Text)?;
+        let map = style_map(&all, |index, _| {
+            if index == 0 {
+                Some(root.clone())
+            } else if index == text_index {
+                Some(text.clone())
+            } else {
+                None
+            }
+        })?;
+
+        let mut builder = DisplayListBuilder::new(&tree, &map);
+        let list = builder.build();
+        let item = list
+            .items
+            .iter()
+            .find(|item| matches!(item.kind, DisplayItemKind::GlyphRun(_)))
+            .ok_or("no glyph run")?;
+        assert_ne!(item.effect, crate::EffectNodeId::ROOT);
+        let opacity = builder
+            .properties()
+            .effects
+            .opacity_to_root(item.effect)
+            .map_err(|err| err.to_string())?;
+        if (opacity - 0.5).abs() > 1.0e-6 {
+            return Err(format!("opacity {opacity}"));
+        }
         Ok(())
     }
 

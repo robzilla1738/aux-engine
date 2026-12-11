@@ -601,6 +601,32 @@ impl<'a> Tokenizer<'a> {
         self.last_token_start_pos
     }
 
+    /// Splices `text` into the input stream at the current position.
+    ///
+    /// Spec: WHATWG HTML §13.2.3.5 (insertion point) and §13.2.6.4.8
+    /// (`document.write` during script execution re-enters tokenization at the
+    /// insertion point, just before the next unconsumed character). The
+    /// inserted text passes through newline preprocessing like the original
+    /// input; an escaped-units stream additionally doubles a literal escape
+    /// noncharacter so the units encoding stays reversible. Recorded error
+    /// positions at or before the insertion point are unaffected.
+    pub fn insert_at_current_pos(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = normalize_newlines(text);
+        let owned = self.input.to_mut();
+        if self.unit_escapes && normalized.contains(SURROGATE_ESCAPE) {
+            let doubled = normalized.replace(
+                SURROGATE_ESCAPE,
+                &format!("{SURROGATE_ESCAPE}{SURROGATE_ESCAPE}"),
+            );
+            owned.insert_str(self.pos, &doubled);
+        } else {
+            owned.insert_str(self.pos, &normalized);
+        }
+    }
+
     pub fn next_token(&mut self) -> Token {
         loop {
             if let Some(tok) = self.pending_tokens.pop_front() {

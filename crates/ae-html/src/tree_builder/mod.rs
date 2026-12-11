@@ -13,11 +13,15 @@
 mod data;
 mod rules;
 
+pub mod script_host;
+
+pub use script_host::{HostError, ScriptHost};
+
 use ae_base::NodeSlot;
 
 use crate::dom::{
-    AttrNamespace, Attribute, HtmlDocument, Namespace, QuirksMode, ShadowRootData, ShadowRootMode,
-    SlotAssignmentMode,
+    AttrNamespace, Attribute, HtmlDocument, Namespace, NodeKind, QuirksMode, ShadowRootData,
+    ShadowRootMode, SlotAssignmentMode,
 };
 use crate::tokenizer::{DoctypeToken, RawAttribute, TagToken, Token, Tokenizer, TokenizerState};
 
@@ -141,6 +145,37 @@ pub struct HtmlParseResult {
     pub tokenizer_errors: Vec<crate::tokenizer::TokenizeError>,
 }
 
+/// Fatal failure of a script-host parse: either parser capacity exhaustion or a
+/// script construct outside the host's fixture-scoped language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptHostError {
+    /// Node/atom capacity exhausted during parsing.
+    Parse(HtmlParserFailure),
+    /// A script used a construct the fixture host does not implement. The
+    /// message names the construct so the corpus gap is actionable.
+    Unsupported(String),
+}
+
+impl core::fmt::Display for ScriptHostError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "{err}"),
+            Self::Unsupported(detail) => write!(f, "script host: unsupported construct: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ScriptHostError {}
+
+/// Internal completion signal for [`TreeBuilder::run`].
+enum RunError {
+    /// Node/atom capacity exhausted.
+    Fatal(HtmlParserFailure),
+    /// The script host rejected a script construct (only possible when a host
+    /// is installed by the `*_with_script_host` entry points).
+    Host(String),
+}
+
 /// Parse a complete `text/html` document with default options.
 ///
 /// Spec: WHATWG HTML §13.2.6.
@@ -161,7 +196,40 @@ pub fn parse_document_with_options(
     input: &str,
     options: HtmlParserOptions,
 ) -> Result<HtmlParseResult, HtmlParserFailure> {
-    TreeBuilder::new_document(input, options).run()
+    TreeBuilder::new_document(input, options)
+        .run()
+        .map_err(|err| match err {
+            RunError::Fatal(fatal) => fatal,
+            RunError::Host(_) => HtmlParserFailure {
+                message: "script host installed on a plain parse",
+            },
+        })
+}
+
+/// Parse a complete `text/html` document, executing parser-inserted scripts
+/// through the fixture-scoped scripting host.
+///
+/// Spec: WHATWG HTML §13.2.6.4.8 (script execution at `</script>`) with the
+/// host standing in for the JavaScript engine: `document.write` output is
+/// spliced into the input stream at the insertion point (§13.2.3.5) and
+/// tokenized re-entrantly, while DOM reads/writes apply to the live tree at
+/// execution time, so adoption-agency cloning observes post-mutation state.
+/// Scripts using constructs outside the host language fail loudly with
+/// [`ScriptHostError::Unsupported`] instead of parsing silently.
+///
+/// # Errors
+/// Returns [`ScriptHostError::Parse`] on capacity exhaustion or
+/// [`ScriptHostError::Unsupported`] for out-of-scope script constructs.
+pub fn parse_document_with_script_host(
+    input: &str,
+    options: HtmlParserOptions,
+) -> Result<HtmlParseResult, ScriptHostError> {
+    let mut builder = TreeBuilder::new_document(input, options);
+    builder.script_host = Some(ScriptHost::new());
+    builder.run().map_err(|err| match err {
+        RunError::Fatal(fatal) => ScriptHostError::Parse(fatal),
+        RunError::Host(detail) => ScriptHostError::Unsupported(detail),
+    })
 }
 
 /// Namespace of a fragment parsing context element.
@@ -319,7 +387,35 @@ pub fn parse_fragment_context_with_options(
     input: &str,
     options: HtmlParserOptions,
 ) -> Result<HtmlParseResult, HtmlParserFailure> {
-    TreeBuilder::new_fragment(input, context, options).run()
+    TreeBuilder::new_fragment(input, context, options)
+        .run()
+        .map_err(|err| match err {
+            RunError::Fatal(fatal) => fatal,
+            RunError::Host(_) => HtmlParserFailure {
+                message: "script host installed on a plain parse",
+            },
+        })
+}
+
+/// Parse an HTML fragment in an explicit context element, executing
+/// parser-inserted scripts through the fixture-scoped scripting host.
+///
+/// See [`parse_document_with_script_host`] for the host semantics.
+///
+/// # Errors
+/// Returns [`ScriptHostError::Parse`] on capacity exhaustion or
+/// [`ScriptHostError::Unsupported`] for out-of-scope script constructs.
+pub fn parse_fragment_context_with_script_host(
+    context: FragmentContext<'_>,
+    input: &str,
+    options: HtmlParserOptions,
+) -> Result<HtmlParseResult, ScriptHostError> {
+    let mut builder = TreeBuilder::new_fragment(input, context, options);
+    builder.script_host = Some(ScriptHost::new());
+    builder.run().map_err(|err| match err {
+        RunError::Fatal(fatal) => ScriptHostError::Parse(fatal),
+        RunError::Host(detail) => ScriptHostError::Unsupported(detail),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +527,12 @@ pub(super) struct TreeBuilder<'a> {
     context_element: Option<NodeSlot>,
     errors: Vec<HtmlParseError>,
     fatal: Option<HtmlParserFailure>,
+    /// Fixture-scoped scripting host, installed only by the
+    /// `*_with_script_host` entry points. [`None`] parses never execute scripts.
+    script_host: Option<ScriptHost>,
+    /// Detail for a rejected script construct; [`TreeBuilder::run`] converts
+    /// it into [`RunError::Host`] so failures stay loud and attributable.
+    host_error: Option<String>,
 }
 
 impl<'a> TreeBuilder<'a> {
@@ -455,6 +557,8 @@ impl<'a> TreeBuilder<'a> {
             context_element: None,
             errors: Vec::new(),
             fatal: None,
+            script_host: None,
+            host_error: None,
         }
     }
 
@@ -514,6 +618,8 @@ impl<'a> TreeBuilder<'a> {
             context_element: None,
             errors: Vec::new(),
             fatal: None,
+            script_host: None,
+            host_error: None,
         };
 
         // The context element never joins the stack of open elements, but the tree
@@ -554,14 +660,17 @@ impl<'a> TreeBuilder<'a> {
         builder
     }
 
-    fn run(mut self) -> Result<HtmlParseResult, HtmlParserFailure> {
+    fn run(mut self) -> Result<HtmlParseResult, RunError> {
         loop {
+            if let Some(detail) = self.host_error.take() {
+                return Err(RunError::Host(detail));
+            }
             self.sync_cdata_policy();
             let token = self.tokenizer.next_token();
             let eof = matches!(token, Token::Eof);
             self.process_tokenizer_token(token);
             if let Some(fatal) = self.fatal.clone() {
-                return Err(fatal);
+                return Err(RunError::Fatal(fatal));
             }
             if eof {
                 break;
@@ -881,15 +990,26 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn insert_node_at(&mut self, point: InsertionPoint, child: NodeSlot) {
-        match point {
-            InsertionPoint::Append(parent) => self.document.append_child(parent, child),
-            InsertionPoint::TableFoster { table, fallback } => {
-                if let Some(parent) = self.document.node(table).and_then(|node| node.parent) {
-                    self.document.insert_before(parent, child, Some(table));
-                } else {
-                    self.document.append_child(fallback, child);
-                }
-            }
+        let (parent, before) = self.insertion_point_details(point);
+        // Spec: WHATWG HTML §13.2.6.1 (insert an element at the adjusted
+        // insertion location), step 2 — an element is never inserted into a
+        // `Document` node that already has an element child. This only bites
+        // when scripting detaches the document element (a scripted
+        // `documentElement.remove()` + `appendChild` re-roots the document);
+        // ordinary parses never target the `Document` node with an element.
+        let child_is_element = matches!(
+            self.document.node(child).map(|node| &node.kind),
+            Some(NodeKind::Element(_))
+        );
+        if child_is_element
+            && self.document.is_document_node(parent)
+            && self.document.document_element().is_some()
+        {
+            return;
+        }
+        match before {
+            Some(reference) => self.document.insert_before(parent, child, Some(reference)),
+            None => self.document.append_child(parent, child),
         }
     }
 
@@ -909,6 +1029,12 @@ impl<'a> TreeBuilder<'a> {
     fn insert_text_appropriately(&mut self, text: &str, override_target: Option<NodeSlot>) {
         let point = self.appropriate_place_for_insertion(override_target);
         let (parent, before) = self.insertion_point_details(point);
+        // Spec: WHATWG HTML §13.2.6.1 (insert a character), step 6 — text
+        // never lands directly in the `Document` node. Reachable only after
+        // scripting detaches the document element; see `insert_node_at`.
+        if self.document.is_document_node(parent) {
+            return;
+        }
         self.document.insert_text(parent, before, text);
     }
 
@@ -1042,6 +1168,49 @@ impl<'a> TreeBuilder<'a> {
 
     pub(super) fn pop(&mut self) -> Option<NodeSlot> {
         self.open_elements.pop()
+    }
+
+    /// Executes a just-closed parser-inserted `<script>` element through the
+    /// fixture host, if one is installed and scripting is enabled.
+    ///
+    /// Spec: WHATWG HTML §13.2.6.4.8 (`</script>` prepares the element, which
+    /// may write into the input stream). `document.write` output is spliced at
+    /// the tokenizer insertion point so the main loop tokenizes it
+    /// re-entrantly; DOM reads/writes already applied to the live tree, so
+    /// later tree-construction steps observe post-mutation state. A rejected
+    /// construct is stashed for [`TreeBuilder::run`] to report loudly.
+    pub(super) fn maybe_run_script_host(&mut self, tag: &TagToken, popped: Option<NodeSlot>) {
+        if tag.name != "script" || !self.options.scripting_enabled || self.script_host.is_none() {
+            return;
+        }
+        let Some(slot) = popped else {
+            return;
+        };
+        if !self.document.is_html_element(slot, "script") {
+            return;
+        }
+        let mut text = String::new();
+        for child in self.document.children(slot) {
+            if let Some(crate::dom::NodeKind::Text(data)) =
+                self.document.node(child).map(|node| &node.kind)
+            {
+                text.push_str(data);
+            }
+        }
+        let Some(mut host) = self.script_host.take() else {
+            return;
+        };
+        match host.execute(&text, &mut self.document) {
+            Ok(writes) => {
+                for chunk in writes {
+                    self.tokenizer.insert_at_current_pos(&chunk);
+                }
+            }
+            Err(err) => {
+                self.host_error = Some(err.into_detail());
+            }
+        }
+        self.script_host = Some(host);
     }
 
     pub(super) fn current_node(&self) -> Option<NodeSlot> {

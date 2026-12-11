@@ -230,6 +230,35 @@ impl DomHost for TraversalDom {
         ))
     }
 
+    fn create_attribute(
+        &mut self,
+        _name: &str,
+        _value: &str,
+    ) -> Result<crate::AttributeValue, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "attributes are unused here".to_owned(),
+        ))
+    }
+
+    fn document_is_html(&mut self, _document: u64) -> Result<bool, DomHostError> {
+        Ok(true)
+    }
+
+    fn document_content_type(&mut self, _document: u64) -> Result<String, DomHostError> {
+        Ok("text/html".to_owned())
+    }
+
+    fn create_document(
+        &mut self,
+        _namespace: Option<&str>,
+        _qualified_name: &str,
+        _doctype: Option<u64>,
+    ) -> Result<u64, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "documents are unused here".to_owned(),
+        ))
+    }
+
     fn get_attribute(&mut self, _handle: u64, _name: &str) -> Result<Option<String>, DomHostError> {
         Ok(None)
     }

@@ -48,6 +48,19 @@ pub(crate) fn valid_attribute_local_name(name: &str) -> bool {
             .all(|character| !is_forbidden_attribute_char(character))
 }
 
+/// `true` when `name` is a valid doctype name: no ASCII whitespace, no
+/// U+0000 NULL, no U+003E (>). The empty string is valid.
+///
+/// Spec: WHATWG DOM §1.4, valid doctype name. Deliberately looser than the
+/// XML `Name` production: `~`, `@`, `<`, `/`, and quotes are all accepted,
+/// which is what `DOMImplementation-createDocumentType.html` pins.
+#[must_use]
+pub(crate) fn valid_doctype_name(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|character| character.is_ascii_whitespace() || matches!(character, '\0' | '>'))
+}
+
 /// `true` when `name` matches the HTML custom element production and is not reserved.
 ///
 /// Spec: WHATWG HTML, valid custom element name.

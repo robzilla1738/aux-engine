@@ -1,0 +1,5816 @@
+{
+  "errors": 8,
+  "executed": 267,
+  "failed": 4,
+  "harness": "aux-engine/wpt-reftest-runner",
+  "passed": 255,
+  "policy": {
+    "background": "#ffffff",
+    "channel_threshold": 0,
+    "pixel_budget": 0
+  },
+  "schema": "aux-engine-wpt-reftest/1",
+  "skipped": 0,
+  "suite": "css-color",
+  "tests": [
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/a98rgb-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/a98rgb-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "a98rgb-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/a98rgb-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/a98rgb-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "a98rgb-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/a98rgb-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/a98rgb-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "a98rgb-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "98e57addd2f14e064cfc8b41cedd96a29913bad1cfc7e93e1844bd012784fb12",
+        "expected": "98e57addd2f14e064cfc8b41cedd96a29913bad1cfc7e93e1844bd012784fb12"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/a98rgb-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/a98rgb-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "a98rgb-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/at-color-profile-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/at-color-profile-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "at-color-profile-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "4458bb8af1d1fa74b6033e49348c2ab69a7de4ce6b8ac8e9764ec6b99613202a",
+        "expected": "4458bb8af1d1fa74b6033e49348c2ab69a7de4ce6b8ac8e9764ec6b99613202a"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-hsl-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "c624f27ac6c8bac0d14cdbe6a0942e4779772ec2e1ca71eaf37ae3d8e6d459c5",
+        "expected": "c624f27ac6c8bac0d14cdbe6a0942e4779772ec2e1ca71eaf37ae3d8e6d459c5"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-hsl-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "4fa7cd711afd7782ca8efbc541e83a500470698a18f56ce3ba217a75230b05f3",
+        "expected": "4fa7cd711afd7782ca8efbc541e83a500470698a18f56ce3ba217a75230b05f3"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-hsl-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "138367b67bc6f7304b4f4fc3ad406760f908013506d6b251d8383bfd706f2143",
+        "expected": "138367b67bc6f7304b4f4fc3ad406760f908013506d6b251d8383bfd706f2143"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-hsl-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-hsl-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "d2af9ee66e0501cf20b5fb77b67c4460ef8329b2ba110faa9b974a1957c11c28",
+        "expected": "d2af9ee66e0501cf20b5fb77b67c4460ef8329b2ba110faa9b974a1957c11c28"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-rgb-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-rgb-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-rgb-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "74f7f29b7708b067d27fbce27807e4170bb1b39610d120465d945e3537c9c789",
+        "expected": "74f7f29b7708b067d27fbce27807e4170bb1b39610d120465d945e3537c9c789"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-rgb-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-rgb-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-rgb-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x176",
+      "artifact_hashes": {
+        "actual": "7c58efb399ed0109966c85ad0f7aab6f7db6f3d39aed53f64ef46f162639b02c",
+        "expected": "7c58efb399ed0109966c85ad0f7aab6f7db6f3d39aed53f64ef46f162639b02c"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/background-color-rgb-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/background-color-rgb-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x176",
+      "max_channel_delta": 0,
+      "name": "background-color-rgb-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "artifact_hashes": {
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "expected": {
+          "path": "target/wpt-reftest/css-color/body-opacity-0-to-1-stacking-context.html/expected.png"
+        }
+      },
+      "expected_size": "800x224",
+      "name": "body-opacity-0-to-1-stacking-context.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout value left: auto",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x142",
+      "artifact_hashes": {
+        "actual": "fce3da7c74d336a5d6d8c5cfb07014ed99705adf14127c4a9cdbde2ae647c870",
+        "expected": "fce3da7c74d336a5d6d8c5cfb07014ed99705adf14127c4a9cdbde2ae647c870"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/border-color-currentcolor.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/border-color-currentcolor.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x142",
+      "max_channel_delta": 0,
+      "name": "border-color-currentcolor.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "artifact_hashes": {
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "expected": {
+          "path": "target/wpt-reftest/css-color/canvas-change-opacity.html/expected.png"
+        }
+      },
+      "expected_size": "800x224",
+      "name": "canvas-change-opacity.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout input element: canvas",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "name": "clip-opacity-out-of-flow.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout value left: auto",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "cd6abd237d0dbf6c9387a317f7a4ab6d73627f6de94ef153eafcf0614bc7392d",
+        "expected": "cd6abd237d0dbf6c9387a317f7a4ab6d73627f6de94ef153eafcf0614bc7392d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "color-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "cd4a1585bd7d729d1ec4e1678659a7450f893bc904189e0f88c8af0760d05189",
+        "expected": "cd4a1585bd7d729d1ec4e1678659a7450f893bc904189e0f88c8af0760d05189"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "color-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "cd6abd237d0dbf6c9387a317f7a4ab6d73627f6de94ef153eafcf0614bc7392d",
+        "expected": "cd6abd237d0dbf6c9387a317f7a4ab6d73627f6de94ef153eafcf0614bc7392d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "color-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x8",
+      "artifact_hashes": {
+        "actual": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe",
+        "expected": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-layers-no-blend-mode.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-layers-no-blend-mode.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x8",
+      "max_channel_delta": 0,
+      "name": "color-layers-no-blend-mode.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x8",
+      "artifact_hashes": {
+        "actual": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe",
+        "expected": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-basic-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-basic-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x8",
+      "max_channel_delta": 0,
+      "name": "color-mix-basic-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "color-mix-currentcolor-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "9752dcdb15e824cf705bd5be251c0f91890f45d1024faf9a31a081e0c31c060e",
+        "expected": "9752dcdb15e824cf705bd5be251c0f91890f45d1024faf9a31a081e0c31c060e"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "color-mix-currentcolor-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "f0b6fd1f9f99e830845fb976178dfec6c3f336c897749640195d0a39db100bd1",
+        "expected": "f0b6fd1f9f99e830845fb976178dfec6c3f336c897749640195d0a39db100bd1"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "color-mix-currentcolor-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "11f1eaa699804c263aadab45a6e77257a201158bf5faf159edd7a7a2f5b8dc26",
+        "expected": "11f1eaa699804c263aadab45a6e77257a201158bf5faf159edd7a7a2f5b8dc26"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-nested-for-color-property.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-nested-for-color-property.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "color-mix-currentcolor-nested-for-color-property.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "3b1423cdcecadd463171c315e9000cb537533ed8c717a1486dbf61f7aad0a6dd",
+        "expected": "3b1423cdcecadd463171c315e9000cb537533ed8c717a1486dbf61f7aad0a6dd"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-visited.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-currentcolor-visited.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "color-mix-currentcolor-visited.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x8",
+      "artifact_hashes": {
+        "actual": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe",
+        "expected": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-non-srgb-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-non-srgb-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x8",
+      "max_channel_delta": 0,
+      "name": "color-mix-non-srgb-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x256",
+      "artifact_hashes": {
+        "actual": "7affc0450999cb08b3822dc4f8dd6df96027a7f9abbc0d78ae22ba29a8b53510",
+        "expected": "7affc0450999cb08b3822dc4f8dd6df96027a7f9abbc0d78ae22ba29a8b53510"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-percents-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-percents-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x256",
+      "max_channel_delta": 0,
+      "name": "color-mix-percents-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x256",
+      "artifact_hashes": {
+        "actual": "7affc0450999cb08b3822dc4f8dd6df96027a7f9abbc0d78ae22ba29a8b53510",
+        "expected": "7affc0450999cb08b3822dc4f8dd6df96027a7f9abbc0d78ae22ba29a8b53510"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-mix-percents-02.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-mix-percents-02.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x256",
+      "max_channel_delta": 0,
+      "name": "color-mix-percents-02.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x8",
+      "artifact_hashes": {
+        "actual": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe",
+        "expected": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/color-svg-visited.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/color-svg-visited.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x8",
+      "max_channel_delta": 0,
+      "name": "color-svg-visited.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "name": "composited-filters-under-opacity.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout value left: auto",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x336",
+      "artifact_hashes": {
+        "actual": "86d116cf5667a86e5ca5900c12039880b030073d33dc1c4287086ce1bf9407c3",
+        "expected": "86d116cf5667a86e5ca5900c12039880b030073d33dc1c4287086ce1bf9407c3"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/contrast-color-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/contrast-color-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x336",
+      "max_channel_delta": 0,
+      "name": "contrast-color-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x8",
+      "artifact_hashes": {
+        "actual": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe",
+        "expected": "5b8c1d302ab35c1589da7947b9d9900512f1dd049066adb78b2219bc8b39c1fe"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/contrast-color-style-query.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/contrast-color-style-query.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x8",
+      "max_channel_delta": 0,
+      "name": "contrast-color-style-query.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/currentcolor-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/currentcolor-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "currentcolor-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/currentcolor-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/currentcolor-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "currentcolor-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "artifact_hashes": {
+        "expected": "4a5486c83e7cc219e178cdb42b92cd9bce262e0abdba7c982efc24adb997e0a4"
+      },
+      "artifacts": {
+        "expected": {
+          "path": "target/wpt-reftest/css-color/currentcolor-003.html/expected.png"
+        }
+      },
+      "expected_size": "800x198",
+      "name": "currentcolor-003.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout input element: br",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "51d5b95d72886723ede8f84eaa3ed8d667acd2978090b3493d29f64128077af0",
+        "expected": "51d5b95d72886723ede8f84eaa3ed8d667acd2978090b3493d29f64128077af0"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/currentcolor-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/currentcolor-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "currentcolor-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "name": "currentcolor-005.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout input element: br",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x48",
+      "artifact_hashes": {
+        "actual": "73dc130a64fc0032fae72c740a55c7818fb4e0c5506b1a918b0e4820c68fc08f",
+        "expected": "73dc130a64fc0032fae72c740a55c7818fb4e0c5506b1a918b0e4820c68fc08f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/currentcolor-visited-fallback.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/currentcolor-visited-fallback.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x48",
+      "max_channel_delta": 0,
+      "name": "currentcolor-visited-fallback.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "20b6460fc2595e7667bd12cbbf054366cef2c8cfedcfdaeea81e627be2520895",
+        "expected": "20b6460fc2595e7667bd12cbbf054366cef2c8cfedcfdaeea81e627be2520895"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "20b6460fc2595e7667bd12cbbf054366cef2c8cfedcfdaeea81e627be2520895",
+        "expected": "20b6460fc2595e7667bd12cbbf054366cef2c8cfedcfdaeea81e627be2520895"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94",
+        "expected": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-010.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-010.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-010.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-011.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-011.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-011.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94",
+        "expected": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-012.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-012.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-012.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-013.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-013.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-013.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94",
+        "expected": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-014.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-014.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-014.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-015.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-015.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-015.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-016.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-016.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-016.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "20b6460fc2595e7667bd12cbbf054366cef2c8cfedcfdaeea81e627be2520895",
+        "expected": "20b6460fc2595e7667bd12cbbf054366cef2c8cfedcfdaeea81e627be2520895"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-017.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-017.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-017.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-018.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-018.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-018.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-019.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-019.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-019.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-020.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-020.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-020.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f",
+        "expected": "52f41e302f5279dad9038ba213a95208ea4b64985022275a54584c75cf9f1b7f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-021.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-021.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-021.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365",
+        "expected": "0b6218ca4d14cdef0ddec2e4e621626e8fc8ff39f2558f75f216a3a420d21365"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-022.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-022.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-022.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94",
+        "expected": "12e9732e3fe4fbd56d1a17662744350bb54f7616f0beab58e5b2fafb625c9f94"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-023.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/deprecated-sameas-023.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "deprecated-sameas-023.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "3e8feeca286b838fa554ab95aac73a70bb83a3948da44355b177aab262984d97",
+        "expected": "3e8feeca286b838fa554ab95aac73a70bb83a3948da44355b177aab262984d97"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "display-p3-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "102ac98eaeba68bf77c5bb89ce358df202380fb7c85c3052cd467f7ec79cdd1a",
+        "expected": "102ac98eaeba68bf77c5bb89ce358df202380fb7c85c3052cd467f7ec79cdd1a"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "ee6a99a0ac5fea95440add1cdd12ea191de55c04d9346254dcd202a51e24484d",
+        "expected": "ee6a99a0ac5fea95440add1cdd12ea191de55c04d9346254dcd202a51e24484d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-linear-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-linear-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-linear-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "3e8feeca286b838fa554ab95aac73a70bb83a3948da44355b177aab262984d97",
+        "expected": "3e8feeca286b838fa554ab95aac73a70bb83a3948da44355b177aab262984d97"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "display-p3-linear-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "102ac98eaeba68bf77c5bb89ce358df202380fb7c85c3052cd467f7ec79cdd1a",
+        "expected": "102ac98eaeba68bf77c5bb89ce358df202380fb7c85c3052cd467f7ec79cdd1a"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-linear-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "ee6a99a0ac5fea95440add1cdd12ea191de55c04d9346254dcd202a51e24484d",
+        "expected": "ee6a99a0ac5fea95440add1cdd12ea191de55c04d9346254dcd202a51e24484d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/display-p3-linear-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "display-p3-linear-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "name": "filters-under-will-change-opacity.html",
+      "pixel_budget": 0,
+      "reason": "actual: unsupported layout value left: auto",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hex-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hex-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hex-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hex-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hex-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hex-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "208ef73c9cb2d8308b6856ee38c04c0e98152b179d617296d20d5e7e48c202ba",
+        "expected": "208ef73c9cb2d8308b6856ee38c04c0e98152b179d617296d20d5e7e48c202ba"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hex-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hex-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hex-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "208ef73c9cb2d8308b6856ee38c04c0e98152b179d617296d20d5e7e48c202ba",
+        "expected": "208ef73c9cb2d8308b6856ee38c04c0e98152b179d617296d20d5e7e48c202ba"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hex-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hex-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hex-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsl-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "37fe1cede53ef6b913453a23a047ae4e6b57468a8f680e0002f2b28f1c878a88",
+        "expected": "37fe1cede53ef6b913453a23a047ae4e6b57468a8f680e0002f2b28f1c878a88"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "hsl-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "cf5acc980ca13e643f2cc3b0136c84b82318cb1c82deb7286525da75c79d5b6b",
+        "expected": "cf5acc980ca13e643f2cc3b0136c84b82318cb1c82deb7286525da75c79d5b6b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-010.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-010.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "hsl-010.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "fd87a06d5b4c51ceb300b3b16bba59f0668662b28a604c419fa7e2a05a22ac5d",
+        "expected": "fd87a06d5b4c51ceb300b3b16bba59f0668662b28a604c419fa7e2a05a22ac5d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-011.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-011.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "hsl-011.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x113",
+      "artifact_hashes": {
+        "actual": "67d0e70967a2fc262103a0a4b7e316735b94a69b13b02ae2c89febf9482fc6f0",
+        "expected": "67d0e70967a2fc262103a0a4b7e316735b94a69b13b02ae2c89febf9482fc6f0"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsl-clamp-negative-saturation.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsl-clamp-negative-saturation.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x113",
+      "max_channel_delta": 0,
+      "name": "hsl-clamp-negative-saturation.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hsla-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x113",
+      "artifact_hashes": {
+        "actual": "c3fedb28111b86d29c0e98fc7b88f868150d13a47aad7c4b45ef914289f2df09",
+        "expected": "c3fedb28111b86d29c0e98fc7b88f868150d13a47aad7c4b45ef914289f2df09"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hsla-clamp-negative-saturation.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hsla-clamp-negative-saturation.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x113",
+      "max_channel_delta": 0,
+      "name": "hsla-clamp-negative-saturation.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hwb-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hwb-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hwb-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hwb-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hwb-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "hwb-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "5fd79c9c1ad4296366460270d3625fa098d562626c7810b33a42e65b7b211490",
+        "expected": "5fd79c9c1ad4296366460270d3625fa098d562626c7810b33a42e65b7b211490"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hwb-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hwb-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "hwb-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "a2b84120deade6e2107a62cf834d42456231dac6bdbeff4aaf496e06ec1ea7a6",
+        "expected": "a2b84120deade6e2107a62cf834d42456231dac6bdbeff4aaf496e06ec1ea7a6"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hwb-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hwb-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "hwb-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "d73b899c50cf0a8d8d62db639b50c2628c04a36191288bb0e02d51fe1545fbb6",
+        "expected": "d73b899c50cf0a8d8d62db639b50c2628c04a36191288bb0e02d51fe1545fbb6"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/hwb-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/hwb-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "hwb-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x132",
+      "artifact_hashes": {
+        "actual": "976e732e16acc4fc1f6deaff45c57c89a5821d7ff4c91a8f3cdd8449b525c4b7",
+        "expected": "6574e6267ead342a34305d8e2321d3633a2b3fc60a9cacea282550774f7e0081"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/inline-opacity-float-child.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/inline-opacity-float-child.html/expected.png"
+        }
+      },
+      "differing_pixels": 81664,
+      "expected_size": "800x32",
+      "max_channel_delta": 255,
+      "name": "inline-opacity-float-child.html",
+      "pixel_budget": 0,
+      "reason": "size mismatch: actual 800x132, expected 800x32",
+      "status": "fail",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lab-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lab-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lab-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "55aae287d495ab48f074a7185f2f9b31f014257eb2e93cf7e2c406b856267020",
+        "expected": "55aae287d495ab48f074a7185f2f9b31f014257eb2e93cf7e2c406b856267020"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lab-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "a8ae546ac22509d412132391889eaedf151a9a9704188515a19b955012a256fa",
+        "expected": "a8ae546ac22509d412132391889eaedf151a9a9704188515a19b955012a256fa"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lab-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "79a73e8d5736126e590979b8eed0f510c94835aee900a8f45bbfdc6c9ef0de23",
+        "expected": "79a73e8d5736126e590979b8eed0f510c94835aee900a8f45bbfdc6c9ef0de23"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lab-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "d52730a6b343d1b8de2874ec2afb9845079f7bbf4abd68397a080529d73612c2",
+        "expected": "d52730a6b343d1b8de2874ec2afb9845079f7bbf4abd68397a080529d73612c2"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lab-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lab-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-l-over-100-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-l-over-100-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "lab-l-over-100-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lab-l-over-100-2.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lab-l-over-100-2.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "lab-l-over-100-2.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lch-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lch-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lch-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "55aae287d495ab48f074a7185f2f9b31f014257eb2e93cf7e2c406b856267020",
+        "expected": "55aae287d495ab48f074a7185f2f9b31f014257eb2e93cf7e2c406b856267020"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lch-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "a8ae546ac22509d412132391889eaedf151a9a9704188515a19b955012a256fa",
+        "expected": "a8ae546ac22509d412132391889eaedf151a9a9704188515a19b955012a256fa"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lch-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "79a73e8d5736126e590979b8eed0f510c94835aee900a8f45bbfdc6c9ef0de23",
+        "expected": "79a73e8d5736126e590979b8eed0f510c94835aee900a8f45bbfdc6c9ef0de23"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lch-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "d52730a6b343d1b8de2874ec2afb9845079f7bbf4abd68397a080529d73612c2",
+        "expected": "d52730a6b343d1b8de2874ec2afb9845079f7bbf4abd68397a080529d73612c2"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "lch-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lch-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lch-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-010.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-010.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "lch-010.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-l-over-100-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-l-over-100-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "lch-l-over-100-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/lch-l-over-100-2.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/lch-l-over-100-2.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "lch-l-over-100-2.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x132",
+      "artifact_hashes": {
+        "actual": "df9904334a5e24d0cc39eda9f5ffda95c547c899d70aa420576001835186dfa9",
+        "expected": "df9904334a5e24d0cc39eda9f5ffda95c547c899d70aa420576001835186dfa9"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/light-dark-currentcolor.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/light-dark-currentcolor.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x132",
+      "max_channel_delta": 0,
+      "name": "light-dark-currentcolor.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "0259c705add4c77d956a370692c94e1fbe600380de9fb6fa0d99dbda91e1a9cf",
+        "expected": "0259c705add4c77d956a370692c94e1fbe600380de9fb6fa0d99dbda91e1a9cf"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/light-dark-image-none-interpolation.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/light-dark-image-none-interpolation.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "light-dark-image-none-interpolation.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "0259c705add4c77d956a370692c94e1fbe600380de9fb6fa0d99dbda91e1a9cf",
+        "expected": "0259c705add4c77d956a370692c94e1fbe600380de9fb6fa0d99dbda91e1a9cf"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/light-dark-image-none.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/light-dark-image-none.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x32",
+      "max_channel_delta": 0,
+      "name": "light-dark-image-none.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x132",
+      "artifact_hashes": {
+        "actual": "df9904334a5e24d0cc39eda9f5ffda95c547c899d70aa420576001835186dfa9",
+        "expected": "df9904334a5e24d0cc39eda9f5ffda95c547c899d70aa420576001835186dfa9"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/light-dark-inheritance.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/light-dark-inheritance.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x132",
+      "max_channel_delta": 0,
+      "name": "light-dark-inheritance.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x192",
+      "artifact_hashes": {
+        "actual": "cc6f8cf6fbfa3a791c721e29e4331afa8179ea0a639bac0022ed53929c95b198",
+        "expected": "cc6f8cf6fbfa3a791c721e29e4331afa8179ea0a639bac0022ed53929c95b198"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/named-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/named-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x192",
+      "max_channel_delta": 0,
+      "name": "named-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklab-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklab-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklab-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "ae15e93b75ca9c24211eb10163da6dd5ceff7d7099a929ca0bf8b9ed3d8b6055",
+        "expected": "ae15e93b75ca9c24211eb10163da6dd5ceff7d7099a929ca0bf8b9ed3d8b6055"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklab-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "05be69006ca1d8039caea358900f379a2c4a01dfec68ed5ec448d6640b355335",
+        "expected": "05be69006ca1d8039caea358900f379a2c4a01dfec68ed5ec448d6640b355335"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklab-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "019f7e27e10e3a5c606d9d3aeb02e9476c536408ec2e32a62f2bbf0d4d1cc23f",
+        "expected": "019f7e27e10e3a5c606d9d3aeb02e9476c536408ec2e32a62f2bbf0d4d1cc23f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklab-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "e32749a418643cc7dde7ef263926b3d5bb0d0f28a538f2d55b99ccbb05bc9771",
+        "expected": "e32749a418643cc7dde7ef263926b3d5bb0d0f28a538f2d55b99ccbb05bc9771"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklab-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklab-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklab-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "eb200a3671457b88c06edf68b1dda11dfecfd44c3b601c2c4f1de120a6683817",
+        "expected": "eb200a3671457b88c06edf68b1dda11dfecfd44c3b601c2c4f1de120a6683817"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-l-almost-0.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-l-almost-0.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklab-l-almost-0.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-l-almost-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-l-almost-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklab-l-almost-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-l-over-1-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-l-over-1-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklab-l-over-1-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklab-l-over-1-2.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklab-l-over-1-2.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklab-l-over-1-2.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "c13f4452109f9d6f88207842d506946dd9199097098fbaf29c6565ff5375ffa7",
+        "expected": "c13f4452109f9d6f88207842d506946dd9199097098fbaf29c6565ff5375ffa7"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklch-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "04ffbfcc37c0db37656b83393fc4f50eae6483e12c290c81dc0807445b840cd4",
+        "expected": "04ffbfcc37c0db37656b83393fc4f50eae6483e12c290c81dc0807445b840cd4"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklch-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "bb07b90891bb0d89067fef54a22ea39b15aa8a09ed9bd6ca3f67d9870ed6467b",
+        "expected": "bb07b90891bb0d89067fef54a22ea39b15aa8a09ed9bd6ca3f67d9870ed6467b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklch-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "04b26c46e45039088766ef49353cff370f9a1a4e67b87f7bcc071bd7ad549626",
+        "expected": "04b26c46e45039088766ef49353cff370f9a1a4e67b87f7bcc071bd7ad549626"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "oklch-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40",
+        "expected": "f26fc925e2735dcc4cba915c89d8faeffea99b26ae23f6bd5160400642b1db40"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-010.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-010.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-010.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-011.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-011.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "oklch-011.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "eb200a3671457b88c06edf68b1dda11dfecfd44c3b601c2c4f1de120a6683817",
+        "expected": "eb200a3671457b88c06edf68b1dda11dfecfd44c3b601c2c4f1de120a6683817"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-l-almost-0.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-l-almost-0.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklch-l-almost-0.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-l-almost-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-l-almost-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklch-l-almost-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-l-over-1-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-l-over-1-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklch-l-over-1-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x248",
+      "artifact_hashes": {
+        "actual": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f",
+        "expected": "e2288524402696842a82b455535e64707a8bf822882ae94b4a802e74d276bc4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/oklch-l-over-1-2.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/oklch-l-over-1-2.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x248",
+      "max_channel_delta": 0,
+      "name": "oklch-l-over-1-2.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x32",
+      "artifact_hashes": {
+        "actual": "4f67ec57c5c5760fbd5c51de26176ae25e01f72c14a5333ac5ca989632cfd158",
+        "expected": "d1f95cebe18e94bc3108dc907379e1e8795de93382f85fe88fa9ea8e6340e0f0"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/opacity-overlapping-letters.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/opacity-overlapping-letters.html/expected.png"
+        }
+      },
+      "differing_pixels": 207,
+      "expected_size": "800x32",
+      "max_channel_delta": 236,
+      "name": "opacity-overlapping-letters.html",
+      "pixel_budget": 0,
+      "reason": "channel delta 236 exceeds threshold 0 (207 differing pixels)",
+      "status": "fail",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "449b4659e4766ad2f23c248993746021c7382fbcc0022286a0b66c4ab1dd51da",
+        "expected": "449b4659e4766ad2f23c248993746021c7382fbcc0022286a0b66c4ab1dd51da"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/out-of-gamut-legacy-rgb.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/out-of-gamut-legacy-rgb.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "out-of-gamut-legacy-rgb.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-010.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-010.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-010.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-011.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-011.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-011.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-012.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-012.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-012.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/predefined-016.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/predefined-016.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "predefined-016.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "prophoto-rgb-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "prophoto-rgb-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "prophoto-rgb-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "5ee20b128514a74bb6d8c5ff943a67c7cee5352a7de4ff5bcb4db754c8744732",
+        "expected": "5ee20b128514a74bb6d8c5ff943a67c7cee5352a7de4ff5bcb4db754c8744732"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "prophoto-rgb-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/prophoto-rgb-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "prophoto-rgb-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "rec2020-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "fcb01b22b80289cbfcf78b1f89ab0bba9df984ee202d2bdbba71e509b028491f",
+        "expected": "fcb01b22b80289cbfcf78b1f89ab0bba9df984ee202d2bdbba71e509b028491f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "rec2020-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "3f3d9102b0a9f80046d118d56b0d20c64b63430b665093f0aa3a9928470f185d",
+        "expected": "3f3d9102b0a9f80046d118d56b0d20c64b63430b665093f0aa3a9928470f185d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "96dc3ce362b6dca5a4893f022f8fd45fd2d1fc3153ea34f5bf1c17bed47909ff",
+        "expected": "96dc3ce362b6dca5a4893f022f8fd45fd2d1fc3153ea34f5bf1c17bed47909ff"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "4606fe0d2be3aefa5423bb9db8d667fdd4640d28a31bcef3a929d6ff5d63977b",
+        "expected": "4606fe0d2be3aefa5423bb9db8d667fdd4640d28a31bcef3a929d6ff5d63977b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "53b93a67fffa8bbcba17ea0a8ea6ffede202a910993e509998e8269a08788293",
+        "expected": "53b93a67fffa8bbcba17ea0a8ea6ffede202a910993e509998e8269a08788293"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "96a40612f380aa9317aec91fde016f1d98ce5d2261b714c9c84950f107710545",
+        "expected": "96a40612f380aa9317aec91fde016f1d98ce5d2261b714c9c84950f107710545"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "e8945dce91c8aed7538d66aaf9a9b417e44dbe74a5314adfa2e69c8cd6537131",
+        "expected": "e8945dce91c8aed7538d66aaf9a9b417e44dbe74a5314adfa2e69c8cd6537131"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "6664cd92cbcd0964b9ff76166034783f8c0016abcaa85f52e444776d6dcfc914",
+        "expected": "6664cd92cbcd0964b9ff76166034783f8c0016abcaa85f52e444776d6dcfc914"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "a7505c609ab1e7c76cc8ce597bb9d1aff1cf0b9346198cfef6f0993080ea5143",
+        "expected": "a7505c609ab1e7c76cc8ce597bb9d1aff1cf0b9346198cfef6f0993080ea5143"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "84de39fcd154a764c5b7f6deab0d04d678757760528d46651a1b47995287196a",
+        "expected": "84de39fcd154a764c5b7f6deab0d04d678757760528d46651a1b47995287196a"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-009.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-009.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-009.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "fa6f9fc829daf16498cb40c809f2f78a7dc049f00cb707095460d9e8b13b45c4",
+        "expected": "fa6f9fc829daf16498cb40c809f2f78a7dc049f00cb707095460d9e8b13b45c4"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-010.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rec2020-gamma-010.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rec2020-gamma-010.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-a98rgb-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-a98rgb-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-a98rgb-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-displayp3-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-displayp3-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-displayp3-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-hsl-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-hsl-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-hsl-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-hsl-02.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-hsl-02.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-hsl-02.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-hwb-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-hwb-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-hwb-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-lab-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-lab-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-lab-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-lch-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-lch-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-lch-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-oklab-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-oklab-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-oklab-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-oklch-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-oklch-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-oklch-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-prophoto-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-prophoto-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-prophoto-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rec2020-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rec2020-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-rec2020-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "1e52a98928af5df4505d39a8f66a71e2e4a87b9bf5bdcc813b8218583a3d2181",
+        "expected": "1e52a98928af5df4505d39a8f66a71e2e4a87b9bf5bdcc813b8218583a3d2181"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rec2020-02.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rec2020-02.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-rec2020-02.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rgb-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rgb-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-rgb-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rgb-02.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-rgb-02.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-rgb-02.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-xyzd50-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-xyzd50-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-xyzd50-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x116",
+      "artifact_hashes": {
+        "actual": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712",
+        "expected": "2bcf57ff89be5a6da18c7db116734fd26e99eccd201b4a1ce8d65b9b66757712"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-xyzd65-01.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/relative-currentcolor-xyzd65-01.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x116",
+      "max_channel_delta": 0,
+      "name": "relative-currentcolor-xyzd65-01.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgb-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgb-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgb-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-006.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-006.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-006.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-007.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-007.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-007.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/rgba-008.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/rgba-008.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "rgba-008.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "srgb-linear-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "srgb-linear-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "srgb-linear-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "e6840f2c6161eebfab3023b62b1959da23fde63083e5372b18d69eb6669acf3d",
+        "expected": "e6840f2c6161eebfab3023b62b1959da23fde63083e5372b18d69eb6669acf3d"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/srgb-linear-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "srgb-linear-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x136",
+      "artifact_hashes": {
+        "actual": "41350acc7d2c7f4e1e28eeb3d137441b234cb45981867d793bb563c3e0d197a8"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/system-color-hightlights-vs-getSelection-001.html/actual.png"
+        }
+      },
+      "name": "system-color-hightlights-vs-getSelection-001.html",
+      "pixel_budget": 0,
+      "reason": "expected: unsupported layout input element: br",
+      "status": "error",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x136",
+      "artifact_hashes": {
+        "actual": "8526805c3d973e463a3d47a391ac774c2b91995e8217e4f2df15e6dd0cf701d3",
+        "expected": "2844f7efd420919d6c11a49d8c0a439983e2d73bcfd8c7b6fabc283460731f03"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/system-color-hightlights-vs-getSelection-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/system-color-hightlights-vs-getSelection-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 5084,
+      "expected_size": "800x136",
+      "max_channel_delta": 255,
+      "name": "system-color-hightlights-vs-getSelection-002.html",
+      "pixel_budget": 0,
+      "reason": "channel delta 255 exceeds threshold 0 (5084 differing pixels)",
+      "status": "fail",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "020c6d2b6c0f5edf53e34b836fba250a445a6b67ee7e34ef37b8c4667332f887",
+        "expected": "020c6d2b6c0f5edf53e34b836fba250a445a6b67ee7e34ef37b8c4667332f887"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-1.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-1.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-1.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "d90fbc5989df17f3da4aaef566620da55376712a40624dbbdef6a76bc0cc154b",
+        "expected": "d90fbc5989df17f3da4aaef566620da55376712a40624dbbdef6a76bc0cc154b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-10.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-10.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-10.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "8b7a24ef30fe04d9aea8a2b346fd792e050a8fddb50860af5795c29b67ee61a9",
+        "expected": "8b7a24ef30fe04d9aea8a2b346fd792e050a8fddb50860af5795c29b67ee61a9"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-11.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-11.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-11.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "cd1ce9cf390dfd1c0b06ffd0a4295fb6b53cc516c89c9f913fd56392fb55232a",
+        "expected": "cd1ce9cf390dfd1c0b06ffd0a4295fb6b53cc516c89c9f913fd56392fb55232a"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-12.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-12.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-12.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "991bbffd7b9be8674637adf56846d6002a69989aa7a4695d8db9dbe8893be131",
+        "expected": "991bbffd7b9be8674637adf56846d6002a69989aa7a4695d8db9dbe8893be131"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-13.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-13.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-13.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "2a6815c5f6e936417f221d9115cfe257233020ab43d4273eb09d91c9da89f930",
+        "expected": "2a6815c5f6e936417f221d9115cfe257233020ab43d4273eb09d91c9da89f930"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-14.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-14.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-14.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "b4751617e036f31abf6144a834729b652bba0279d3e7f7d53b9cbecc357a4ba5",
+        "expected": "b4751617e036f31abf6144a834729b652bba0279d3e7f7d53b9cbecc357a4ba5"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-15.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-15.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-15.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "36f47a5495c40002369b58cc7fcb8e6bd136f24a54d7dbc9cbab79149ba5d009",
+        "expected": "36f47a5495c40002369b58cc7fcb8e6bd136f24a54d7dbc9cbab79149ba5d009"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-2.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-2.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-2.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "739b1ea9638100ae00c0ee11f6c0d6d6a5240d3d9d7262219248554a033af48b",
+        "expected": "739b1ea9638100ae00c0ee11f6c0d6d6a5240d3d9d7262219248554a033af48b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-3.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-3.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-3.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "6978009ab450add22d6d9b487989bab38fa9aaa02782f1b5c489c1d1e87c2522",
+        "expected": "6978009ab450add22d6d9b487989bab38fa9aaa02782f1b5c489c1d1e87c2522"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-4.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-4.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-4.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "45b8ceb072f0ea9f3b07db7beba377a3c820383449835c02877305e2316f2a23",
+        "expected": "45b8ceb072f0ea9f3b07db7beba377a3c820383449835c02877305e2316f2a23"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-5.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-5.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-5.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "ca050ecc419034eaaf9b7a423e11176b808600d6b18cf413410cff1ff15cc781",
+        "expected": "ca050ecc419034eaaf9b7a423e11176b808600d6b18cf413410cff1ff15cc781"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-6.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-6.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-6.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "db9e8ba838a1d03ce454fe61aaa78f83ddb818a3cadc42b7ef51eb03495c8abb",
+        "expected": "db9e8ba838a1d03ce454fe61aaa78f83ddb818a3cadc42b7ef51eb03495c8abb"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-7.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-7.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-7.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "b258105ea9a4645dd747fe193817756581644d9bb5d717076095683890eda4f6",
+        "expected": "b258105ea9a4645dd747fe193817756581644d9bb5d717076095683890eda4f6"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-8.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-8.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-8.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x119",
+      "artifact_hashes": {
+        "actual": "c438392f9975d218ea18f591c678d26c0c8026cd5423ca617a6a42b5ffd102ea",
+        "expected": "c438392f9975d218ea18f591c678d26c0c8026cd5423ca617a6a42b5ffd102ea"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-9.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/t424-hsl-values-b-9.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x119",
+      "max_channel_delta": 0,
+      "name": "t424-hsl-values-b-9.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x232",
+      "artifact_hashes": {
+        "actual": "a65e9b9169fbba840ce0b169f3d1c9aa227ce933085e31b513d3ba641559ba4f",
+        "expected": "a65e9b9169fbba840ce0b169f3d1c9aa227ce933085e31b513d3ba641559ba4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/tagged-images-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/tagged-images-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x232",
+      "max_channel_delta": 0,
+      "name": "tagged-images-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x232",
+      "artifact_hashes": {
+        "actual": "a65e9b9169fbba840ce0b169f3d1c9aa227ce933085e31b513d3ba641559ba4f",
+        "expected": "a65e9b9169fbba840ce0b169f3d1c9aa227ce933085e31b513d3ba641559ba4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/tagged-images-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/tagged-images-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x232",
+      "max_channel_delta": 0,
+      "name": "tagged-images-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/tagged-images-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/tagged-images-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "tagged-images-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59",
+        "expected": "de4cd9e1f6579804ed3f85c243937711be021dc95b488b5f89cf56651b99dd59"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/tagged-images-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/tagged-images-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "tagged-images-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x232",
+      "artifact_hashes": {
+        "actual": "a65e9b9169fbba840ce0b169f3d1c9aa227ce933085e31b513d3ba641559ba4f",
+        "expected": "a65e9b9169fbba840ce0b169f3d1c9aa227ce933085e31b513d3ba641559ba4f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/untagged-images-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/untagged-images-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x232",
+      "max_channel_delta": 0,
+      "name": "untagged-images-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "xyz-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "68874559441344d9049653731f03adb56c2750ff241240c6055ff34c3ef39501",
+        "expected": "68874559441344d9049653731f03adb56c2750ff241240c6055ff34c3ef39501"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "xyz-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-d50-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-d50-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "xyz-d50-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "36e5086646117644d24c64eff4577394d31a5cab8c972d60f821df790e3b1a84",
+        "expected": "68874559441344d9049653731f03adb56c2750ff241240c6055ff34c3ef39501"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 18432,
+      "expected_size": "800x240",
+      "max_channel_delta": 1,
+      "name": "xyz-d50-004.html",
+      "pixel_budget": 0,
+      "reason": "channel delta 1 exceeds threshold 0 (18432 differing pixels)",
+      "status": "fail",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d50-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-d50-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f",
+        "expected": "edfedd74084226f20015457a3ac89e318cca4944f7bd122027f7d85a2a1d595f"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-001.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-001.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-d65-001.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b",
+        "expected": "b5642b1c5c3d7b62def948db74bfe4ffda0ccc6730abf23efa78d0af63ab363b"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-002.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-002.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-d65-002.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab",
+        "expected": "54ade0bbf3520daa551a58a3561baaf2a2df38076c13d916acf523703c60f0ab"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-003.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-003.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "xyz-d65-003.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x240",
+      "artifact_hashes": {
+        "actual": "68874559441344d9049653731f03adb56c2750ff241240c6055ff34c3ef39501",
+        "expected": "68874559441344d9049653731f03adb56c2750ff241240c6055ff34c3ef39501"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-004.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-004.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x240",
+      "max_channel_delta": 0,
+      "name": "xyz-d65-004.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_size": "800x224",
+      "artifact_hashes": {
+        "actual": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305",
+        "expected": "8bdf3e1665d8a3a54a9af0cc79c06bb5c8431267577a7e2ea12678e5bb413305"
+      },
+      "artifacts": {
+        "actual": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-005.html/actual.png"
+        },
+        "expected": {
+          "path": "target/wpt-reftest/css-color/xyz-d65-005.html/expected.png"
+        }
+      },
+      "differing_pixels": 0,
+      "expected_size": "800x224",
+      "max_channel_delta": 0,
+      "name": "xyz-d65-005.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    }
+  ],
+  "total": 267,
+  "viewport": {
+    "height": 600,
+    "width": 800
+  }
+}

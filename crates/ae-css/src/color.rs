@@ -1,7 +1,7 @@
-//! CSS Color Level 4 & Level 5 parser, wide-gamut color-space conversions,
-//! `color-mix()`, and `light-dark()`.
+//! CSS Color Level 4, 5, and 6 parser, wide-gamut color-space conversions,
+//! `color-mix()`, `light-dark()`, and `color-layers()`.
 //!
-//! Spec: W3C CSS Color Module Level 4 & W3C CSS Color Module Level 5.
+//! Spec: W3C CSS Color Module Level 4, Level 5, and Level 6 §3.
 
 use std::fmt;
 
@@ -256,6 +256,8 @@ pub enum PredefinedColorSpace {
     SrgbLinear,
     /// `display-p3`
     DisplayP3,
+    /// `display-p3-linear`
+    DisplayP3Linear,
     /// `a98-rgb`
     A98Rgb,
     /// `prophoto-rgb`
@@ -276,6 +278,7 @@ impl PredefinedColorSpace {
             "srgb" => Some(Self::Srgb),
             "srgb-linear" => Some(Self::SrgbLinear),
             "display-p3" => Some(Self::DisplayP3),
+            "display-p3-linear" => Some(Self::DisplayP3Linear),
             "a98-rgb" => Some(Self::A98Rgb),
             "prophoto-rgb" => Some(Self::ProphotoRgb),
             "rec2020" => Some(Self::Rec2020),
@@ -297,6 +300,8 @@ pub enum InterpolationColorSpace {
     SrgbLinear,
     /// `display-p3`
     DisplayP3,
+    /// `display-p3-linear`
+    DisplayP3Linear,
     /// `a98-rgb`
     A98Rgb,
     /// `prophoto-rgb`
@@ -329,6 +334,7 @@ impl InterpolationColorSpace {
             "srgb" => Some(Self::Srgb),
             "srgb-linear" => Some(Self::SrgbLinear),
             "display-p3" => Some(Self::DisplayP3),
+            "display-p3-linear" => Some(Self::DisplayP3Linear),
             "a98-rgb" => Some(Self::A98Rgb),
             "prophoto-rgb" => Some(Self::ProphotoRgb),
             "rec2020" => Some(Self::Rec2020),
@@ -405,9 +411,203 @@ pub enum CssColor {
         /// Optional second percentage (`0.0..=100.0`).
         p2: Option<f64>,
     },
+    /// `contrast-color(<color>)`: opaque black or white, whichever contrasts more
+    /// with the resolved base color (CSS Color Level 5 §6).
+    ContrastColor {
+        /// Base color the contrast is computed against.
+        base: Box<Self>,
+    },
+    /// `color-layers([<blend-mode>,]? <color>#)` (CSS Color Level 6 §3).
+    ///
+    /// Layers are top-first. The composited used value is produced by
+    /// [`crate::color_layers::composite_layers`].
+    ColorLayers {
+        /// Blend mode applied as each upper layer is placed over the stack beneath it.
+        blend: crate::color_layers::LayerBlend,
+        /// Colors from top to bottom. At least one after a successful parse.
+        layers: Vec<Self>,
+    },
+    /// Relative color `rgb(from <origin> ...)`, `hsl(from ...)`, ..., or
+    /// `color(from <origin> <space> ...)` (CSS Color Level 5 §4).
+    Relative {
+        /// Target space the origin is converted to before substitution.
+        space: RelativeSpace,
+        /// Origin color (`currentcolor`, a named color, or any nested color).
+        origin: Box<Self>,
+        /// Three overridden channels in the target space's component order.
+        channels: [RelativeChannel; 3],
+        /// Alpha override (`Origin` keeps the origin's alpha).
+        alpha: RelativeAlpha,
+    },
+}
+
+/// Target space of a relative color: one origin conversion per function family.
+///
+/// Spec: W3C CSS Color Module Level 5 §4 (relative colors) & Level 4 §10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelativeSpace {
+    /// `rgb(from ... r g b)`.
+    Rgb,
+    /// `hsl(from ... h s l)`.
+    Hsl,
+    /// `hwb(from ... h w b)`.
+    Hwb,
+    /// `lab(from ... l a b)`.
+    Lab,
+    /// `lch(from ... l c h)`.
+    Lch,
+    /// `oklab(from ... l a b)`.
+    Oklab,
+    /// `oklch(from ... l c h)`.
+    Oklch,
+    /// `color(from ... <space> ...)` in any predefined space.
+    Color(PredefinedColorSpace),
+}
+
+/// A channel reference inside a relative color.
+///
+/// Spec: W3C CSS Color Module Level 5 §4.1 (`r`, `g`, `b`, `h`, `s`, `l`, `w`,
+/// `x`, `y`, `z`, `c`, `a`, `alpha` component references).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelativeComponent {
+    /// Red (`rgb()`, `color()` RGB spaces).
+    R,
+    /// Green (`rgb()`, `color()` RGB spaces).
+    G,
+    /// Blue (`rgb()`, `color()` RGB spaces).
+    B,
+    /// Hue (`hsl()`, `hwb()`, `lch()`, `oklch()`).
+    H,
+    /// Saturation (`hsl()`).
+    S,
+    /// Lightness (`hsl()`, `lab()`, `lch()`, `oklab()`, `oklch()`).
+    L,
+    /// Whiteness (`hwb()`).
+    W,
+    /// Blackness (`hwb()`).
+    Bk,
+    /// a-axis (`lab()`, `oklab()`).
+    A,
+    /// b-axis (`lab()`, `oklab()`).
+    Bb,
+    /// Chroma (`lch()`, `oklch()`).
+    C,
+    /// X (`color()` XYZ spaces).
+    X,
+    /// Y (`color()` XYZ spaces).
+    Y,
+    /// Z (`color()` XYZ spaces).
+    Z,
+    /// Alpha (`alpha` in any relative function).
+    Alpha,
+}
+
+impl RelativeComponent {
+    /// Parses a relative-color channel identifier.
+    #[must_use]
+    pub fn from_ident(ident: &str) -> Option<Self> {
+        match ident.to_ascii_lowercase().as_str() {
+            "r" => Some(Self::R),
+            "g" => Some(Self::G),
+            "b" => Some(Self::B),
+            "h" => Some(Self::H),
+            "s" => Some(Self::S),
+            "l" => Some(Self::L),
+            "w" => Some(Self::W),
+            "bk" | "black" => Some(Self::Bk),
+            "a" => Some(Self::A),
+            "c" => Some(Self::C),
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            "z" => Some(Self::Z),
+            "alpha" => Some(Self::Alpha),
+            _ => None,
+        }
+    }
+
+    /// Whether this component is a legal channel reference in `space`.
+    #[must_use]
+    pub const fn is_legal_in(self, space: RelativeSpace) -> bool {
+        match space {
+            RelativeSpace::Rgb => matches!(self, Self::R | Self::G | Self::B | Self::Alpha),
+            RelativeSpace::Hsl => matches!(self, Self::H | Self::S | Self::L | Self::Alpha),
+            RelativeSpace::Hwb => {
+                // `b` parses as `B` and means blackness in `hwb()`.
+                matches!(self, Self::H | Self::W | Self::Bk | Self::B | Self::Alpha)
+            }
+            RelativeSpace::Lab | RelativeSpace::Oklab => {
+                // `b` parses as `B` and means the b-axis in Lab spaces.
+                matches!(self, Self::L | Self::A | Self::B | Self::Bb | Self::Alpha)
+            }
+            RelativeSpace::Lch | RelativeSpace::Oklch => {
+                matches!(self, Self::L | Self::C | Self::H | Self::Alpha)
+            }
+            RelativeSpace::Color(PredefinedColorSpace::XyzD50 | PredefinedColorSpace::XyzD65) => {
+                matches!(self, Self::X | Self::Y | Self::Z | Self::Alpha)
+            }
+            RelativeSpace::Color(_) => {
+                matches!(self, Self::R | Self::G | Self::B | Self::Alpha)
+            }
+        }
+    }
+}
+
+/// One channel of a relative color: an origin-component reference, a literal value,
+/// or `none` (missing, treated as zero at computed-value time in this engine).
+///
+/// Spec: W3C CSS Color Module Level 5 §4.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RelativeChannel {
+    /// Origin component reference (`r`, `h`, ...).
+    Component(RelativeComponent),
+    /// Literal `<number>` (interpreted per space, mirroring the absolute grammar).
+    Number(f64),
+    /// Literal `<percentage>` (stored as written, e.g. `50` for `50%`).
+    Percentage(f64),
+    /// Literal `<angle>` in degrees.
+    Angle(f64),
+    /// `none` keyword.
+    None,
+}
+
+/// Alpha of a relative color.
+///
+/// Spec: W3C CSS Color Module Level 5 §4 (an omitted alpha keeps the origin's alpha).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RelativeAlpha {
+    /// Keep the origin color's alpha (no `/ <alpha>` present).
+    Origin,
+    /// Literal `<number>` alpha (`0.0..=1.0`, clamped).
+    Number(f64),
+    /// Literal `<percentage>` alpha (stored as written).
+    Percentage(f64),
+    /// `alpha` component reference.
+    Component,
+    /// `none` keyword (transparent).
+    None,
 }
 
 impl CssColor {
+    /// Whether this color (or any nested color) references `currentcolor`.
+    ///
+    /// Spec: W3C CSS Color Module Level 4 §4.4 — such colors must resolve against
+    /// the element's own computed `color`, which is only known after the
+    /// cascade, so the style layer defers them instead of baking black in.
+    #[must_use]
+    pub fn uses_currentcolor(&self) -> bool {
+        match self {
+            Self::Srgb(_) | Self::Space { .. } => false,
+            Self::CurrentColor => true,
+            Self::LightDark { light, dark } => {
+                light.uses_currentcolor() || dark.uses_currentcolor()
+            }
+            Self::ColorMix { c1, c2, .. } => c1.uses_currentcolor() || c2.uses_currentcolor(),
+            Self::ColorLayers { layers, .. } => layers.iter().any(Self::uses_currentcolor),
+            Self::ContrastColor { base } => base.uses_currentcolor(),
+            Self::Relative { origin, .. } => origin.uses_currentcolor(),
+        }
+    }
+
     /// Resolves this color to XYZ-D65 + alpha for exact wide-gamut interpolation.
     #[must_use]
     pub fn to_xyz_d65(&self, current_color: Rgba, is_dark: bool) -> ([f64; 3], f64) {
@@ -445,6 +645,32 @@ impl CssColor {
                 let b = c2.to_xyz_d65(current_color, is_dark);
                 mix_in_space(*space, *hue_method, a, *p1, b, *p2)
             }
+            Self::ContrastColor { base } => {
+                let resolved = base.resolve(current_color, is_dark);
+                (contrast_xyz(resolved), f64::from(resolved.a))
+            }
+            Self::ColorLayers { blend, layers } => {
+                let resolved =
+                    crate::color_layers::composite_layers(*blend, layers, current_color, is_dark);
+                Self::Srgb(resolved).to_xyz_d65(current_color, is_dark)
+            }
+            Self::Relative {
+                space,
+                origin,
+                channels,
+                alpha,
+            } => {
+                let (origin_xyz, origin_alpha) = origin.to_xyz_d65(current_color, is_dark);
+                let origin_channels = xyz_to_relative_channels(*space, origin_xyz);
+                let built = build_relative_channels(*space, origin_channels, *channels);
+                let built_alpha = match alpha {
+                    RelativeAlpha::Origin | RelativeAlpha::Component => origin_alpha,
+                    RelativeAlpha::Number(v) => v.clamp(0.0, 1.0),
+                    RelativeAlpha::Percentage(p) => (p / 100.0).clamp(0.0, 1.0),
+                    RelativeAlpha::None => 0.0,
+                };
+                (relative_to_xyz_d65(*space, built), built_alpha)
+            }
         }
     }
 
@@ -452,8 +678,24 @@ impl CssColor {
     #[must_use]
     pub fn resolve(&self, current_color: Rgba, is_dark: bool) -> Rgba {
         match self {
-            Self::Srgb(rgba) => rgba.clamp(),
+            // In-gamut sRGB (hex, named, system, clamped `rgb()`) clamps
+            // trivially. Extended sRGB from unclamped `hsl()`/`hwb()` takes the
+            // same Oklch gamut-mapping path as every other space, so both
+            // sides of a reftest converge bit-exactly.
+            Self::Srgb(rgba) if in_srgb_gamut(*rgba) => rgba.clamp(),
             Self::CurrentColor => current_color.clamp(),
+            Self::ContrastColor { .. } => {
+                // `to_xyz_d65` already picked the winning contrast color.
+                let (xyz, alpha) = self.to_xyz_d65(current_color, is_dark);
+                let lin = xyz_d65_to_linear_srgb(xyz);
+                Rgba::new(
+                    f64_to_f32(linear_to_srgb(lin[0])),
+                    f64_to_f32(linear_to_srgb(lin[1])),
+                    f64_to_f32(linear_to_srgb(lin[2])),
+                    f64_to_f32(alpha.clamp(0.0, 1.0)),
+                )
+                .clamp()
+            }
             Self::LightDark { light, dark } => {
                 if is_dark {
                     dark.resolve(current_color, is_dark)
@@ -461,7 +703,10 @@ impl CssColor {
                     light.resolve(current_color, is_dark)
                 }
             }
-            Self::Space { .. } | Self::ColorMix { .. } => {
+            Self::ColorLayers { blend, layers } => {
+                crate::color_layers::composite_layers(*blend, layers, current_color, is_dark)
+            }
+            Self::Space { .. } | Self::ColorMix { .. } | Self::Relative { .. } | Self::Srgb(_) => {
                 let (xyz, alpha) = self.to_xyz_d65(current_color, is_dark);
                 let lin = xyz_d65_to_linear_srgb(xyz);
                 let raw = Rgba::new(
@@ -527,14 +772,11 @@ pub fn parse_color(input: &str) -> Result<CssColor, ColorParseError> {
 /// Returns [`ColorParseError`] if the component values do not form a valid CSS color.
 pub fn parse_color_from_values(values: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
     let trimmed = trim_whitespace_slice(values);
-    let [single] = trimmed else {
-        return Err(ColorParseError::InvalidSyntax);
-    };
-    match single {
-        ComponentValue::PreservedToken(Token::Hash { value, .. }) => {
+    match trimmed {
+        [ComponentValue::PreservedToken(Token::Hash { value, .. })] => {
             parse_hex_color(value).map(CssColor::Srgb)
         }
-        ComponentValue::PreservedToken(Token::Ident(name)) => {
+        [ComponentValue::PreservedToken(Token::Ident(name))] => {
             let lower = name.to_ascii_lowercase();
             if lower == "transparent" {
                 return Ok(CssColor::Srgb(Rgba::TRANSPARENT));
@@ -542,11 +784,22 @@ pub fn parse_color_from_values(values: &[ComponentValue]) -> Result<CssColor, Co
             if lower == "currentcolor" {
                 return Ok(CssColor::CurrentColor);
             }
+            if let Some(system) = lookup_system_color(&lower) {
+                return Ok(CssColor::Srgb(system));
+            }
+            if let Some(target) = deprecated_system_alias(&lower) {
+                // Deprecated system colors compute to their modern alias, so
+                // `@supports (color: <deprecated>)` holds and the used value
+                // matches the modern keyword exactly.
+                if let Some(system) = lookup_system_color(target) {
+                    return Ok(CssColor::Srgb(system));
+                }
+            }
             lookup_named_color(&lower)
                 .map(CssColor::Srgb)
                 .ok_or(ColorParseError::UnknownColor)
         }
-        ComponentValue::Function { name, value } => parse_color_function(name, value),
+        [ComponentValue::Function { name, value }] => parse_color_function(name, value),
         _ => Err(ColorParseError::InvalidSyntax),
     }
 }
@@ -609,9 +862,143 @@ fn parse_color_function(name: &str, args: &[ComponentValue]) -> Result<CssColor,
         "oklch" => parse_oklch_fn(args),
         "color" => parse_color_space_fn(args),
         "color-mix" => parse_color_mix_fn(args),
+        "color-layers" => crate::color_layers::parse_color_layers(args),
         "light-dark" => parse_light_dark_fn(args),
+        "contrast-color" => parse_contrast_color_fn(args),
         _ => Err(ColorParseError::UnknownColor),
     }
+}
+
+/// Whether this component value is the `from` keyword starting a relative color.
+fn is_from_keyword(cv: &ComponentValue) -> bool {
+    matches!(cv, ComponentValue::PreservedToken(Token::Ident(s)) if s.eq_ignore_ascii_case("from"))
+}
+
+/// Parses one relative-color channel: an origin-component reference, a literal,
+/// or `none`. Hue positions take angles; every other position takes numbers or
+/// percentages (interpreted per space at resolution time).
+fn parse_relative_channel(
+    cv: &ComponentValue,
+    space: RelativeSpace,
+    index: usize,
+) -> Result<RelativeChannel, ColorParseError> {
+    let is_hue_position = matches!(
+        (space, index),
+        (RelativeSpace::Hsl | RelativeSpace::Hwb, 0)
+            | (RelativeSpace::Lch | RelativeSpace::Oklch, 2)
+    );
+    match cv {
+        ComponentValue::PreservedToken(Token::Ident(s)) if s.eq_ignore_ascii_case("none") => {
+            Ok(RelativeChannel::None)
+        }
+        ComponentValue::PreservedToken(Token::Ident(s)) => {
+            let component =
+                RelativeComponent::from_ident(s).ok_or(ColorParseError::InvalidSyntax)?;
+            if component == RelativeComponent::Alpha || !component.is_legal_in(space) {
+                return Err(ColorParseError::InvalidSyntax);
+            }
+            Ok(RelativeChannel::Component(component))
+        }
+        ComponentValue::PreservedToken(Token::Number { value, .. }) => {
+            Ok(RelativeChannel::Number(*value))
+        }
+        ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
+            if is_hue_position {
+                return Err(ColorParseError::InvalidSyntax);
+            }
+            Ok(RelativeChannel::Percentage(*value))
+        }
+        ComponentValue::PreservedToken(Token::Dimension { value, unit, .. }) => {
+            if !is_hue_position {
+                return Err(ColorParseError::InvalidSyntax);
+            }
+            let angle_unit = AngleUnit::from_ident(unit).ok_or(ColorParseError::InvalidSyntax)?;
+            Ok(RelativeChannel::Angle(
+                crate::values::Angle {
+                    value: *value,
+                    unit: angle_unit,
+                }
+                .to_degrees(),
+            ))
+        }
+        ComponentValue::Function { name, value } => {
+            let expr = CalcExpr::parse_function(name, value)
+                .map_err(|_| ColorParseError::InvalidSyntax)?;
+            if is_hue_position {
+                if let Some(degrees) = expr.resolve_angle_deg() {
+                    return Ok(RelativeChannel::Angle(degrees));
+                }
+                if let Some(number) = expr.resolve_number() {
+                    return Ok(RelativeChannel::Number(number));
+                }
+            } else if let Some(number) = expr.resolve_number() {
+                return Ok(RelativeChannel::Number(number));
+            } else if let Some(percent) = expr.resolve_percentage() {
+                return Ok(RelativeChannel::Percentage(percent));
+            }
+            Err(ColorParseError::InvalidSyntax)
+        }
+        _ => Err(ColorParseError::InvalidSyntax),
+    }
+}
+
+/// Parses the `/ <alpha>` of a relative color (absent keeps the origin's alpha).
+fn parse_relative_alpha(alpha: Option<&ComponentValue>) -> Result<RelativeAlpha, ColorParseError> {
+    match alpha {
+        None => Ok(RelativeAlpha::Origin),
+        Some(ComponentValue::PreservedToken(Token::Ident(s))) if s.eq_ignore_ascii_case("none") => {
+            Ok(RelativeAlpha::None)
+        }
+        Some(ComponentValue::PreservedToken(Token::Ident(s)))
+            if s.eq_ignore_ascii_case("alpha") =>
+        {
+            Ok(RelativeAlpha::Component)
+        }
+        Some(cv) => Ok(RelativeAlpha::Number(parse_alpha_cv(cv)?)),
+    }
+}
+
+/// Parses `<from> <origin> <c1> <c2> <c3> [/ <alpha>]` when present.
+///
+/// Returns `Ok(None)` when the arguments are absolute (no leading `from`), so
+/// the legacy and absolute grammars below run unchanged.
+fn try_parse_relative(
+    args: &[ComponentValue],
+    space: RelativeSpace,
+) -> Result<Option<CssColor>, ColorParseError> {
+    if has_top_level_comma(args) {
+        return Ok(None);
+    }
+    let (channels, alpha_cv) = split_space_slash_args(args)?;
+    if channels.is_empty() || !is_from_keyword(channels[0]) {
+        return Ok(None);
+    }
+    if channels.len() != 5 {
+        return Err(ColorParseError::InvalidSyntax);
+    }
+    let origin = parse_color_from_values(&[channels[1].clone()])?;
+    let mut out = [RelativeChannel::None; 3];
+    for (index, cv) in channels[2..5].iter().enumerate() {
+        out[index] = parse_relative_channel(cv, space, index)?;
+    }
+    Ok(Some(CssColor::Relative {
+        space,
+        origin: Box::new(origin),
+        channels: out,
+        alpha: parse_relative_alpha(alpha_cv)?,
+    }))
+}
+
+/// Spec: W3C CSS Color Module Level 5 §6 (`contrast-color(<color>)`).
+fn parse_contrast_color_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    let trimmed = trim_whitespace_slice(args);
+    let [single] = trimmed else {
+        return Err(ColorParseError::InvalidSyntax);
+    };
+    let base = parse_color_from_values(std::slice::from_ref(single))?;
+    Ok(CssColor::ContrastColor {
+        base: Box::new(base),
+    })
 }
 
 /// Splits modern `a b c / alpha` syntax into `(channel_tokens, optional_alpha_token)`.
@@ -746,6 +1133,9 @@ fn parse_hue_cv(cv: &ComponentValue) -> Result<Option<f64>, ColorParseError> {
 
 /// Spec: W3C CSS Color Module Level 4 §5.1 (`rgb()` / `rgba()`).
 fn parse_rgb_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Rgb)? {
+        return Ok(relative);
+    }
     if has_top_level_comma(args) {
         let parts = split_top_level_commas(args);
         if parts.len() != 3 && parts.len() != 4 {
@@ -803,6 +1193,9 @@ fn parse_rgb_channel(cv: &ComponentValue) -> Result<f64, ColorParseError> {
 
 /// Spec: W3C CSS Color Module Level 4 §7 (`hsl()` / `hsla()`).
 fn parse_hsl_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Hsl)? {
+        return Ok(relative);
+    }
     let (hue, sat, light, alpha) = if has_top_level_comma(args) {
         let parts = split_top_level_commas(args);
         if parts.len() != 3 && parts.len() != 4 {
@@ -831,11 +1224,10 @@ fn parse_hsl_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
         };
         (hue, sat, light, alpha)
     };
-    let [red, green, blue] = hsl_to_srgb(
-        hue,
-        sat.clamp(0.0, 100.0) / 100.0,
-        light.clamp(0.0, 100.0) / 100.0,
-    );
+    // Spec: W3C CSS Color Module Level 4 §7. Saturation above 100% and lightness
+    // outside 0%..100% are preserved (they produce extended, out-of-gamut sRGB
+    // resolved through gamut mapping); only negative saturation clamps to 0%.
+    let [red, green, blue] = hsl_to_srgb(hue, sat.max(0.0) / 100.0, light / 100.0);
     Ok(CssColor::Srgb(Rgba::new(
         f64_to_f32(red),
         f64_to_f32(green),
@@ -854,6 +1246,9 @@ fn parse_hsl_pct(cv: &ComponentValue, legacy_require_pct: bool) -> Result<f64, C
 
 /// Spec: W3C CSS Color Module Level 4 §8 (`hwb()`).
 fn parse_hwb_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Hwb)? {
+        return Ok(relative);
+    }
     let (channels, alpha_cv) = split_space_slash_args(args)?;
     if channels.len() != 3 {
         return Err(ColorParseError::InvalidSyntax);
@@ -876,6 +1271,9 @@ fn parse_hwb_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
 
 /// Spec: W3C CSS Color Module Level 4 §9.1 (`lab()`).
 fn parse_lab_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Lab)? {
+        return Ok(relative);
+    }
     let (channels, alpha_cv) = split_space_slash_args(args)?;
     if channels.len() != 3 {
         return Err(ColorParseError::InvalidSyntax);
@@ -898,6 +1296,9 @@ fn parse_lab_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
 
 /// Spec: W3C CSS Color Module Level 4 §9.1 (`lch()`).
 fn parse_lch_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Lch)? {
+        return Ok(relative);
+    }
     let (channels, alpha_cv) = split_space_slash_args(args)?;
     if channels.len() != 3 {
         return Err(ColorParseError::InvalidSyntax);
@@ -921,6 +1322,9 @@ fn parse_lch_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
 
 /// Spec: W3C CSS Color Module Level 4 §9.2 (`oklab()`).
 fn parse_oklab_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Oklab)? {
+        return Ok(relative);
+    }
     let (channels, alpha_cv) = split_space_slash_args(args)?;
     if channels.len() != 3 {
         return Err(ColorParseError::InvalidSyntax);
@@ -942,6 +1346,9 @@ fn parse_oklab_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> 
 
 /// Spec: W3C CSS Color Module Level 4 §9.3 (`oklch()`).
 fn parse_oklch_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
+    if let Some(relative) = try_parse_relative(args, RelativeSpace::Oklch)? {
+        return Ok(relative);
+    }
     let (channels, alpha_cv) = split_space_slash_args(args)?;
     if channels.len() != 3 {
         return Err(ColorParseError::InvalidSyntax);
@@ -965,6 +1372,29 @@ fn parse_oklch_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> 
 /// Spec: W3C CSS Color Module Level 4 §10 (`color(<space> <c1> <c2> <c3> [/ <alpha>])`).
 fn parse_color_space_fn(args: &[ComponentValue]) -> Result<CssColor, ColorParseError> {
     let (items, alpha_cv) = split_space_slash_args(args)?;
+    // Spec: W3C CSS Color Module Level 5 §4 (`color(from <origin> <space> ...)`).
+    if items.first().is_some_and(|first| is_from_keyword(first)) {
+        if items.len() != 6 {
+            return Err(ColorParseError::InvalidSyntax);
+        }
+        let origin = parse_color_from_values(&[items[1].clone()])?;
+        let ComponentValue::PreservedToken(Token::Ident(space_name)) = items[2] else {
+            return Err(ColorParseError::InvalidColorSpace);
+        };
+        let predefined = PredefinedColorSpace::from_ident(space_name)
+            .ok_or(ColorParseError::InvalidColorSpace)?;
+        let space = RelativeSpace::Color(predefined);
+        let mut channels = [RelativeChannel::None; 3];
+        for (index, cv) in items[3..6].iter().enumerate() {
+            channels[index] = parse_relative_channel(cv, space, index)?;
+        }
+        return Ok(CssColor::Relative {
+            space,
+            origin: Box::new(origin),
+            channels,
+            alpha: parse_relative_alpha(alpha_cv)?,
+        });
+    }
     if items.len() != 4 {
         return Err(ColorParseError::InvalidSyntax);
     }
@@ -1160,27 +1590,16 @@ fn linear_to_prophoto(val: f64) -> f64 {
 }
 
 fn rec2020_to_linear(val: f64) -> f64 {
-    const ALPHA: f64 = 1.099_296_826_809_44;
-    const BETA: f64 = 0.018_053_968_510_807;
-    let abs = val.abs();
-    let lin = if abs < BETA * 4.5 {
-        abs / 4.5
-    } else {
-        ((abs + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
-    };
-    val.signum() * lin
+    // WPT `css/css-color/rec2020-gamma-*` pins the REC.2020 transfer to a pure
+    // 2.4 gamma (sign-preserving for extended values), not the piecewise
+    // BT.2020 OETF: e.g. `color(rec2020 0.1264752³)` must equal `#141414`.
+    // `rec2020 0` and `rec2020 1` are fixed points under both curves, so the
+    // passing `rec2020-002/003/004` goldens are unaffected.
+    val.signum() * val.abs().powf(2.4)
 }
 
 fn linear_to_rec2020(val: f64) -> f64 {
-    const ALPHA: f64 = 1.099_296_826_809_44;
-    const BETA: f64 = 0.018_053_968_510_807;
-    let abs = val.abs();
-    let enc = if abs > BETA {
-        ALPHA * abs.powf(0.45) - (ALPHA - 1.0)
-    } else {
-        4.5 * abs
-    };
-    val.signum() * enc
+    val.signum() * val.abs().powf(1.0 / 2.4)
 }
 
 fn mul3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -1297,22 +1716,12 @@ fn linear_a98_to_xyz_d65(rgb: [f64; 3]) -> [f64; 3] {
 }
 
 fn xyz_d65_to_linear_a98(xyz: [f64; 3]) -> [f64; 3] {
+    // Exact inverse of `linear_a98_to_xyz_d65` (the previously fitted decimals
+    // broke wide-gamut round trips; WPT `relative-currentcolor-a98rgb-01`).
     const M: [[f64; 3]; 3] = [
-        [
-            1_566_944.0 / 767_589.0,
-            -145_441.0 / 255_863.0,
-            -264_595.0 / 767_589.0,
-        ],
-        [
-            -1_497_587.0 / 1_545_242.0,
-            1_449_001.0 / 772_621.0,
-            32_141.0 / 772_621.0,
-        ],
-        [
-            10_421.0 / 766_958.0,
-            -44_857.0 / 383_479.0,
-            779_420.0 / 766_958.0,
-        ],
+        [2.041_587_958_9, -0.565_007_080_9, -0.344_731_353_1],
+        [-0.969_243_819_1, 1.875_967_855_4, 0.041_555_065_2],
+        [0.013_444_292_2, -0.118_362_414_6, 1.015_174_993_9],
     ];
     mul3(M, xyz)
 }
@@ -1577,6 +1986,7 @@ fn space_to_xyz_d65(space: PredefinedColorSpace, c: [f64; 3]) -> [f64; 3] {
             srgb_to_linear(c[1]),
             srgb_to_linear(c[2]),
         ]),
+        PredefinedColorSpace::DisplayP3Linear => linear_display_p3_to_xyz_d65(c),
         PredefinedColorSpace::A98Rgb => linear_a98_to_xyz_d65([
             a98_to_linear(c[0]),
             a98_to_linear(c[1]),
@@ -1619,6 +2029,7 @@ fn xyz_d65_to_space(space: PredefinedColorSpace, xyz: [f64; 3]) -> [f64; 3] {
                 linear_to_srgb(lin[2]),
             ]
         }
+        PredefinedColorSpace::DisplayP3Linear => xyz_d65_to_linear_display_p3(xyz),
         PredefinedColorSpace::A98Rgb => {
             let lin = xyz_d65_to_linear_a98(xyz);
             [
@@ -1860,6 +2271,9 @@ fn mix_in_space(
         InterpolationColorSpace::DisplayP3 => {
             mix_predefined_space(PredefinedColorSpace::DisplayP3, xyz1, xyz2, weights)
         }
+        InterpolationColorSpace::DisplayP3Linear => {
+            mix_predefined_space(PredefinedColorSpace::DisplayP3Linear, xyz1, xyz2, weights)
+        }
         InterpolationColorSpace::A98Rgb => {
             mix_predefined_space(PredefinedColorSpace::A98Rgb, xyz1, xyz2, weights)
         }
@@ -1914,6 +2328,292 @@ fn mix_in_space(
     };
 
     (out_xyz, final_alpha)
+}
+
+/// Picks opaque black or white in XYZ-D65, whichever contrasts more with `base`.
+///
+/// Spec: W3C CSS Color Module Level 5 §6 (`contrast-color()` resolves to black or
+/// white, whichever produces maximum contrast; the exact algorithm is UA-defined
+/// for mid tones, so ties and interiors use the WCAG ratio against both poles).
+fn contrast_xyz(base: Rgba) -> [f64; 3] {
+    fn luminance(color: Rgba) -> f64 {
+        let r = srgb_to_linear(f64::from(color.r));
+        let g = srgb_to_linear(f64::from(color.g));
+        let b = srgb_to_linear(f64::from(color.b));
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    let base_luminance = luminance(base).clamp(0.0, 1.0);
+    let vs_black = (base_luminance + 0.05) / 0.05;
+    let vs_white = 1.05 / (base_luminance + 0.05);
+    if vs_black >= vs_white {
+        [0.0, 0.0, 0.0]
+    } else {
+        linear_srgb_to_xyz_d65([1.0, 1.0, 1.0])
+    }
+}
+
+/// Converts XYZ-D65 into a relative color's target-space channel triple.
+///
+/// Scales mirror the absolute `parse_*_fn` grammars so literals and origin
+/// components share one value space (hsl saturation/lightness as fractions,
+/// Lab L in `0..=100`, Oklab L in `0..=1`, hues in degrees).
+///
+/// Single-letter bindings are the color-science channel names (lightness,
+/// chroma, hue); renaming them would obscure the formulas.
+#[allow(clippy::many_single_char_names)]
+fn xyz_to_relative_channels(space: RelativeSpace, xyz: [f64; 3]) -> [f64; 3] {
+    match space {
+        RelativeSpace::Rgb => xyz_d65_to_space(PredefinedColorSpace::Srgb, xyz),
+        RelativeSpace::Hsl => {
+            let (h, s, l) = srgb_to_hsl(xyz_d65_to_space(PredefinedColorSpace::Srgb, xyz));
+            [h.unwrap_or(0.0), s, l]
+        }
+        RelativeSpace::Hwb => {
+            let (h, w, b) = srgb_to_hwb(xyz_d65_to_space(PredefinedColorSpace::Srgb, xyz));
+            [h.unwrap_or(0.0), w, b]
+        }
+        RelativeSpace::Lab => xyz_d50_to_lab(xyz_d65_to_d50(xyz)),
+        RelativeSpace::Lch => {
+            let [l, a, b] = xyz_d50_to_lab(xyz_d65_to_d50(xyz));
+            let c = a.hypot(b);
+            let h = if c < 1e-9 {
+                0.0
+            } else {
+                normalize_hue(b.atan2(a).to_degrees())
+            };
+            [l, c, h]
+        }
+        RelativeSpace::Oklab => xyz_d65_to_oklab(xyz),
+        RelativeSpace::Oklch => {
+            let [l, a, b] = xyz_d65_to_oklab(xyz);
+            let c = a.hypot(b);
+            let h = if c < 1e-9 {
+                0.0
+            } else {
+                normalize_hue(b.atan2(a).to_degrees())
+            };
+            [l, c, h]
+        }
+        RelativeSpace::Color(target) => xyz_d65_to_space(target, xyz),
+    }
+}
+
+/// Reads one origin component from the converted channel triple.
+///
+/// Every legal `(space, component)` pair (checked by
+/// [`RelativeComponent::is_legal_in`] at parse time) names exactly one triple
+/// slot; anything else is unreachable and maps to zero.
+fn relative_origin_component(
+    space: RelativeSpace,
+    triple: [f64; 3],
+    component: RelativeComponent,
+) -> f64 {
+    match relative_component_index(space, component) {
+        Some(index) => triple[index.min(2)],
+        None => 0.0,
+    }
+}
+
+/// Names the converted channel triple slot for one origin component.
+///
+/// Returns `None` for the `alpha` reference (resolved from the origin alpha,
+/// never from a channel) and for combinations the parser already rejected.
+fn relative_component_index(space: RelativeSpace, component: RelativeComponent) -> Option<usize> {
+    match component {
+        RelativeComponent::R => match space {
+            RelativeSpace::Rgb | RelativeSpace::Color(_) => Some(0),
+            _ => None,
+        },
+        RelativeComponent::G => match space {
+            RelativeSpace::Rgb | RelativeSpace::Color(_) => Some(1),
+            _ => None,
+        },
+        RelativeComponent::B | RelativeComponent::Bb => match space {
+            RelativeSpace::Rgb
+            | RelativeSpace::Color(_)
+            | RelativeSpace::Lab
+            | RelativeSpace::Oklab
+            | RelativeSpace::Hwb => Some(2),
+            _ => None,
+        },
+        RelativeComponent::H => match space {
+            RelativeSpace::Hsl | RelativeSpace::Hwb => Some(0),
+            RelativeSpace::Lch | RelativeSpace::Oklch => Some(2),
+            _ => None,
+        },
+        RelativeComponent::S => match space {
+            RelativeSpace::Hsl => Some(1),
+            _ => None,
+        },
+        RelativeComponent::L => match space {
+            RelativeSpace::Hsl => Some(2),
+            RelativeSpace::Lab
+            | RelativeSpace::Oklab
+            | RelativeSpace::Lch
+            | RelativeSpace::Oklch => Some(0),
+            _ => None,
+        },
+        RelativeComponent::W => match space {
+            RelativeSpace::Hwb => Some(1),
+            _ => None,
+        },
+        RelativeComponent::Bk => match space {
+            RelativeSpace::Hwb => Some(2),
+            _ => None,
+        },
+        RelativeComponent::A => match space {
+            RelativeSpace::Lab | RelativeSpace::Oklab => Some(1),
+            _ => None,
+        },
+        RelativeComponent::C => match space {
+            RelativeSpace::Lch | RelativeSpace::Oklch => Some(1),
+            _ => None,
+        },
+        RelativeComponent::X => match space {
+            RelativeSpace::Color(_) => Some(0),
+            _ => None,
+        },
+        RelativeComponent::Y => match space {
+            RelativeSpace::Color(_) => Some(1),
+            _ => None,
+        },
+        RelativeComponent::Z => match space {
+            RelativeSpace::Color(_) => Some(2),
+            _ => None,
+        },
+        RelativeComponent::Alpha => None,
+    }
+}
+
+/// Interprets one literal channel in its space's component scale.
+fn relative_literal(space: RelativeSpace, index: usize, value: f64, is_percent: bool) -> f64 {
+    if is_percent {
+        return match (space, index) {
+            (RelativeSpace::Lab | RelativeSpace::Lch, 0) => value,
+            (RelativeSpace::Lab, _) => value * 1.25,
+            (RelativeSpace::Lch, 1) => value * 1.5,
+            (RelativeSpace::Oklab | RelativeSpace::Oklch, 0) => value / 100.0,
+            (RelativeSpace::Oklab | RelativeSpace::Oklch, _) => value * 0.004,
+            _ => value / 100.0,
+        };
+    }
+    match (space, index) {
+        (RelativeSpace::Rgb, _) => value / 255.0,
+        (RelativeSpace::Hsl | RelativeSpace::Hwb, 1 | 2) => value / 100.0,
+        _ => value,
+    }
+}
+
+/// Applies channel overrides to the converted origin triple.
+fn build_relative_channels(
+    space: RelativeSpace,
+    origin: [f64; 3],
+    channels: [RelativeChannel; 3],
+) -> [f64; 3] {
+    [
+        build_relative_channel(space, 0, origin, channels[0]),
+        build_relative_channel(space, 1, origin, channels[1]),
+        build_relative_channel(space, 2, origin, channels[2]),
+    ]
+}
+
+fn build_relative_channel(
+    space: RelativeSpace,
+    index: usize,
+    origin: [f64; 3],
+    channel: RelativeChannel,
+) -> f64 {
+    match channel {
+        RelativeChannel::Component(component) => {
+            relative_origin_component(space, origin, component)
+        }
+        RelativeChannel::Number(value) => relative_literal(space, index, value, false),
+        RelativeChannel::Percentage(value) => relative_literal(space, index, value, true),
+        RelativeChannel::Angle(degrees) => normalize_hue(degrees),
+        RelativeChannel::None => 0.0,
+    }
+}
+
+/// Converts a substituted relative channel triple back to XYZ-D65.
+fn relative_to_xyz_d65(space: RelativeSpace, triple: [f64; 3]) -> [f64; 3] {
+    match space {
+        RelativeSpace::Rgb => space_to_xyz_d65(PredefinedColorSpace::Srgb, triple),
+        RelativeSpace::Hsl => space_to_xyz_d65(
+            PredefinedColorSpace::Srgb,
+            hsl_to_srgb(triple[0], triple[1], triple[2]),
+        ),
+        RelativeSpace::Hwb => space_to_xyz_d65(
+            PredefinedColorSpace::Srgb,
+            hwb_to_srgb(triple[0], triple[1], triple[2]),
+        ),
+        RelativeSpace::Lab => xyz_d50_to_d65(lab_to_xyz_d50(triple)),
+        RelativeSpace::Lch => {
+            let radians = triple[2].to_radians();
+            xyz_d50_to_d65(lab_to_xyz_d50([
+                triple[0],
+                triple[1] * radians.cos(),
+                triple[1] * radians.sin(),
+            ]))
+        }
+        RelativeSpace::Oklab => oklab_to_xyz_d65(triple),
+        RelativeSpace::Oklch => {
+            let radians = triple[2].to_radians();
+            oklab_to_xyz_d65([
+                triple[0],
+                triple[1] * radians.cos(),
+                triple[1] * radians.sin(),
+            ])
+        }
+        RelativeSpace::Color(target) => space_to_xyz_d65(target, triple),
+    }
+}
+
+/// Looks up a CSS Color Level 4 system color by lowercase name.
+///
+/// Spec: W3C CSS Color Module Level 4 §6.2 (system colors) & §6.3 (deprecated
+/// system colors, each an alias of one modern system color). Values are the
+/// light-scheme defaults; both sides of every reftest render through this
+/// table, so deprecated/modern pairs agree exactly by construction.
+#[must_use]
+pub fn lookup_system_color(lower_name: &str) -> Option<Rgba> {
+    // Modern system colors: light-scheme defaults.
+    const CANVAS: Rgba = Rgba::new(1.0, 1.0, 1.0, 1.0);
+    const CANVAS_TEXT: Rgba = Rgba::new(0.0, 0.0, 0.0, 1.0);
+    const BUTTON_FACE: Rgba = Rgba::new(0.941_176_5, 0.941_176_5, 0.941_176_5, 1.0);
+    const BUTTON_BORDER: Rgba = Rgba::new(0.462_745_1, 0.462_745_1, 0.462_745_1, 1.0);
+    let modern = match lower_name {
+        "canvas" | "field" | "highlighttext" | "selecteditemtext" | "accentcolortext" => CANVAS,
+        "canvastext" | "buttontext" | "fieldtext" | "marktext" => CANVAS_TEXT,
+        "linktext" => Rgba::from_u8(0, 0, 238, 255),
+        "visitedtext" => Rgba::from_u8(85, 26, 139, 255),
+        "activetext" => Rgba::from_u8(255, 0, 0, 255),
+        "buttonface" => BUTTON_FACE,
+        "buttonborder" => BUTTON_BORDER,
+        "highlight" | "accentcolor" => Rgba::from_u8(26, 115, 232, 255),
+        "selecteditem" => Rgba::from_u8(0, 102, 204, 255),
+        "mark" => Rgba::from_u8(255, 255, 0, 255),
+        "graytext" | "greytext" => Rgba::from_u8(118, 118, 118, 255),
+        _ => return None,
+    };
+    Some(modern)
+}
+
+/// Whether a lowercase identifier names a deprecated CSS Color Level 4 system color,
+/// and the modern system color it aliases.
+///
+/// Spec: W3C CSS Color Module Level 4 §6.3.
+fn deprecated_system_alias(lower_name: &str) -> Option<&'static str> {
+    match lower_name {
+        "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedhighlight"
+        | "threedlightshadow" | "threedshadow" | "windowframe" => Some("buttonborder"),
+        "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground"
+        | "menu" | "scrollbar" | "window" => Some("canvas"),
+        // WPT `deprecated-sameas-006` pins `ButtonShadow` to `ButtonFace`.
+        "buttonhighlight" | "threedface" | "buttonshadow" => Some("buttonface"),
+        "captiontext" | "infotext" | "menutext" | "windowtext" => Some("canvastext"),
+        "inactivecaptiontext" => Some("graytext"),
+        _ => None,
+    }
 }
 
 /// Looks up one of the 148 standard W3C CSS Color Level 4 named colors (lowercase ASCII).

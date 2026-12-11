@@ -54,9 +54,11 @@ use ae_storage::StorageError;
 /// [`dom::DocumentRef`] for devtools and embedder inspection.
 pub mod dom;
 mod event_loop;
+mod scripts;
 mod storage;
 
 pub use event_loop::{PumpReport, PumpTurn};
+pub use scripts::ClassicScriptReport;
 pub use storage::{
     StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,
     WebStorageError, WebStorageEvent, WebStorageRuntime,
@@ -497,6 +499,18 @@ impl EventLoop {
     /// Returns [`RuntimeError`] when the realm cannot be constructed.
     pub fn new() -> Result<Self, RuntimeError> {
         Self::with_config(embedder_cage())
+    }
+
+    /// Loop whose window uses the production cage ([`GcConfig::default`]).
+    ///
+    /// Page rendering uses this. [`Self::new`] stays on the small embedder cage,
+    /// which is too small for a document script that builds a few hundred
+    /// elements: the following animation-frame pump then fails to allocate.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] when the realm cannot be constructed.
+    pub fn for_document() -> Result<Self, RuntimeError> {
+        Self::with_config(GcConfig::default())
     }
 
     /// Loop whose window uses `config`.

@@ -1,0 +1,21 @@
+Bounded libFuzzer run: ae-url totality target (`fuzz/fuzz_targets/url_parse.rs`)
+Command: cargo +nightly fuzz run url_parse fuzz/corpus/url_parse -- -max_total_time=240 -max_len=256 -print_final_stats=1
+Date (UTC): 2026-12-10. Toolchain: nightly-aarch64-apple-darwin (ASan-instrumented release build).
+Seeds: 17 hand-written adversarial URLs in fuzz/corpus/url_parse_seed/ + 2,113 generated corpus entries.
+
+Tail output:
+  Done 377842 runs in 241 second(s)
+  stat::number_of_executed_units: 377842
+  stat::average_exec_per_sec:     1567
+  stat::new_units_added:          3613
+  stat::slowest_unit_time_sec:    0
+  stat::peak_rss_mb:              862
+
+Result: exit 0 — no panics, no ASan reports, no hangs (slowest unit 0 s),
+no crasher artifacts. The target additionally asserts the Verus structural
+invariants on every accepted URL, so the run is also a 377k-sample
+differential check of model-vs-implementation agreement.
+
+Note: this bounded session stands in for continuous fuzzing; the 72h
+Fuzzilli differential farm remains open per docs/security/REDTEAM-PACK.md
+Appendix A.

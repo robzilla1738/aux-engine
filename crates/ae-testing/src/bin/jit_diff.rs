@@ -1304,10 +1304,15 @@ mod tests {
         assert_eq!(tier2.unavailable, 1, "the harness call has no region");
         assert!(tier2.available());
         assert_eq!(tier2.diverged, 0);
-        // Tier 3 still has no engine.
+        // Tier 3 is now a real peak engine: the arithmetic case compiles
+        // through the peak pipeline, the harness call is a typed unavailable
+        // cell.
         let tier3 = report.tier_summaries[&TIER3];
-        assert_eq!(tier3.unavailable, 2);
-        assert!(!tier3.available());
+        assert_eq!(tier3.total, 2);
+        assert_eq!(tier3.agreed, 1, "the peak region matches the interpreter");
+        assert_eq!(tier3.unavailable, 1, "the harness call has no peak region");
+        assert!(tier3.available());
+        assert_eq!(tier3.diverged, 0);
         assert_eq!(report.divergences, []);
         assert!(report.is_clean());
         assert!(report_json(&report, &corpus()).contains("\"clean\": true"));

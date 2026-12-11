@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use ae_testing::html5lib::{
     AeHtmlTokenizerExecutor, AeHtmlTreeBuilderExecutor, TokenizerCaseStatus, TreeCaseStatus,
-    TreeRunOptions, load_tokenizer_test, load_tree_construction_dat, run_tokenizer_cases,
-    run_tree_construction_cases_with_options,
+    TreeRunOptions, load_tokenizer_test, load_tree_construction_dat,
+    run_tokenizer_cases_with_source, run_tree_construction_cases_with_source,
 };
 
 fn main() {
@@ -116,13 +116,23 @@ fn run() -> Result<(), String> {
     let mut per_file = Vec::new();
     let mut first_failures = Vec::new();
     let mut cases_seen = 0usize;
+    let mut reconciled = 0usize;
+    let mut reconciled_cases: Vec<String> = Vec::new();
 
     'files: for file in &files {
         let cases =
             load_tokenizer_test(file).map_err(|err| format!("load {}: {err}", file.display()))?;
-        let report = run_tokenizer_cases(&cases, &executor);
+        let report =
+            run_tokenizer_cases_with_source(&cases, &executor, &file.display().to_string());
         total_runs += report.total_runs;
         matched += report.matched;
+        reconciled += report.reconciled;
+        reconciled_cases.extend(
+            report
+                .reconciled_cases
+                .iter()
+                .map(|entry| format!("{}: {entry}", file.display())),
+        );
         cases_seen += cases.len();
         for failure in &report.failures {
             match &failure.status {
@@ -164,9 +174,11 @@ fn run() -> Result<(), String> {
             error_mismatches,
             harness_errors,
             diagnostics_ignored: 0,
+            reconciled,
         },
         &per_file,
         &first_failures,
+        &reconciled_cases,
     );
 
     if let Some(parent) = out.parent() {
@@ -175,7 +187,7 @@ fn run() -> Result<(), String> {
     fs::write(&out, &report).map_err(|err| format!("write {}: {err}", out.display()))?;
     let _ = writeln!(
         std::io::stdout().lock(),
-        "html5lib tokenizer: {matched}/{total_runs} matched ({token_mismatches} token, {error_mismatches} error, {harness_errors} harness)"
+        "html5lib tokenizer: {matched}/{total_runs} matched ({token_mismatches} token, {error_mismatches} error, {harness_errors} harness, {reconciled} reconciled)"
     );
     Ok(())
 }
@@ -197,6 +209,8 @@ fn run_tree_mode(
     let mut count_mismatches = 0usize;
     let mut harness_errors = 0usize;
     let mut diagnostics_ignored = 0usize;
+    let mut reconciled = 0usize;
+    let mut reconciled_cases: Vec<String> = Vec::new();
     let mut first_failures: Vec<String> = Vec::new();
     let mut cases_seen = 0usize;
     let mut per_file = Vec::new();
@@ -207,10 +221,22 @@ fn run_tree_mode(
         }
         let cases = load_tree_construction_dat(file)
             .map_err(|err| format!("load {}: {err}", file.display()))?;
-        let report = run_tree_construction_cases_with_options(&cases, &executor, options);
+        let report = run_tree_construction_cases_with_source(
+            &cases,
+            &executor,
+            options,
+            &file.display().to_string(),
+        );
         total += report.total_runs;
         matched += report.matched;
         diagnostics_ignored += report.diagnostics_mismatched;
+        reconciled += report.reconciled;
+        reconciled_cases.extend(
+            report
+                .reconciled_cases
+                .iter()
+                .map(|entry| format!("{}: {entry}", file.display())),
+        );
         cases_seen += cases.len();
         for failure in &report.failures {
             match &failure.status {
@@ -249,9 +275,11 @@ fn run_tree_mode(
             error_mismatches: error_mismatches + count_mismatches,
             harness_errors,
             diagnostics_ignored,
+            reconciled,
         },
         &per_file,
         &first_failures,
+        &reconciled_cases,
     );
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
@@ -259,7 +287,7 @@ fn run_tree_mode(
     fs::write(out, &report).map_err(|err| format!("write {}: {err}", out.display()))?;
     let _ = writeln!(
         std::io::stdout().lock(),
-        "html5lib tree: {matched}/{total} matched ({tree_mismatches} tree, {error_mismatches} error, {count_mismatches} count, {harness_errors} harness, {diagnostics_ignored} diagnostics ignored)"
+        "html5lib tree: {matched}/{total} matched ({tree_mismatches} tree, {error_mismatches} error, {count_mismatches} count, {harness_errors} harness, {diagnostics_ignored} diagnostics ignored, {reconciled} reconciled)"
     );
     Ok(())
 }
@@ -272,12 +300,14 @@ struct ReportCounts {
     error_mismatches: usize,
     harness_errors: usize,
     diagnostics_ignored: usize,
+    reconciled: usize,
 }
 
 fn render_json_report(
     counts: ReportCounts,
     per_file: &[String],
     first_failures: &[String],
+    reconciled_cases: &[String],
 ) -> String {
     use std::fmt::Write as _;
     let ReportCounts {
@@ -287,11 +317,12 @@ fn render_json_report(
         error_mismatches,
         harness_errors,
         diagnostics_ignored,
+        reconciled,
     } = counts;
     let mut report = String::from("{\n");
     let _ = write!(
         report,
-        "  \"totalRuns\": {total_runs},\n  \"matched\": {matched},\n  \"tokenMismatches\": {token_mismatches},\n  \"errorMismatches\": {error_mismatches},\n  \"harnessErrors\": {harness_errors},\n  \"diagnosticsIgnored\": {diagnostics_ignored},\n  \"files\": [\n"
+        "  \"totalRuns\": {total_runs},\n  \"matched\": {matched},\n  \"tokenMismatches\": {token_mismatches},\n  \"errorMismatches\": {error_mismatches},\n  \"harnessErrors\": {harness_errors},\n  \"diagnosticsIgnored\": {diagnostics_ignored},\n  \"reconciled\": {reconciled},\n  \"files\": [\n"
     );
     for (index, line) in per_file.iter().enumerate() {
         let _ = writeln!(
@@ -310,6 +341,19 @@ fn render_json_report(
                 .replace('"', "\\\"")
                 .replace('\n', "\\n"),
             if index + 1 == first_failures.len() {
+                ""
+            } else {
+                ","
+            }
+        );
+    }
+    report.push_str("  ],\n  \"reconciledCases\": [\n");
+    for (index, line) in reconciled_cases.iter().enumerate() {
+        let _ = writeln!(
+            report,
+            "    \"{}\"{}",
+            line.replace('\\', "\\\\").replace('"', "\\\""),
+            if index + 1 == reconciled_cases.len() {
                 ""
             } else {
                 ","

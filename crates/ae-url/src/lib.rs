@@ -7,6 +7,7 @@
 //! Spec: WHATWG URL Standard (<https://url.spec.whatwg.org/>) and RFC 3492 (Punycode).
 
 pub mod host;
+mod kani_proofs;
 pub mod origin;
 pub mod parser;
 pub mod percent;

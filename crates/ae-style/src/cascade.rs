@@ -92,6 +92,8 @@ pub enum DeferredShorthand {
     Pair([&'static str; 2]),
     /// `background`, expanded into every background longhand after substitution.
     Background,
+    /// `font`, expanded into the font longhands it sets and the ones it resets.
+    Font,
 }
 
 /// Longhands written by a supported `background` expansion, in reset order.
@@ -176,6 +178,7 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
         "place-items" => Some(DeferredShorthand::Pair(["align-items", "justify-items"])),
         "place-self" => Some(DeferredShorthand::Pair(["align-self", "justify-self"])),
         "background" => Some(DeferredShorthand::Background),
+        "font" => Some(DeferredShorthand::Font),
         _ => None,
     }
 }
@@ -188,6 +191,7 @@ impl DeferredShorthand {
             Self::Edges(names) => names.to_vec(),
             Self::Pair(names) => names.to_vec(),
             Self::Background => BACKGROUND_LONGHANDS.to_vec(),
+            Self::Font => FONT_LONGHANDS.to_vec(),
         }
     }
 }
@@ -439,6 +443,7 @@ fn expand_resolved_shorthand(
         DeferredShorthand::Edges(longhands) => expand_box4(declaration, &longhands, out),
         DeferredShorthand::Pair(longhands) => expand_two(declaration, &longhands, out),
         DeferredShorthand::Background => expand_background(declaration, out),
+        DeferredShorthand::Font => expand_font(declaration, out),
     }
 }
 
@@ -503,6 +508,339 @@ fn is_ident(values: &[ComponentValue], expected: &str) -> bool {
         [ComponentValue::PreservedToken(Token::Ident(ident))]
             if ident.eq_ignore_ascii_case(expected)
     )
+}
+
+/// Longhands the `font` shorthand writes, including the ones it resets.
+///
+/// Spec: CSS Fonts Level 4 §2.1. System font keywords stay unexpanded: this
+/// engine has no system font metrics, and inventing a size would be a lie.
+const FONT_LONGHANDS: [&str; 9] = [
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "font-stretch",
+    "font-size",
+    "line-height",
+    "font-family",
+    "font-kerning",
+    "font-feature-settings",
+];
+
+const FONT_SIZE_KEYWORDS: [&str; 10] = [
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "smaller",
+    "larger",
+];
+
+const FONT_STRETCH_KEYWORDS: [&str; 8] = [
+    "ultra-condensed",
+    "extra-condensed",
+    "condensed",
+    "semi-condensed",
+    "semi-expanded",
+    "expanded",
+    "extra-expanded",
+    "ultra-expanded",
+];
+
+const SYSTEM_FONT_KEYWORDS: [&str; 6] = [
+    "caption",
+    "icon",
+    "menu",
+    "message-box",
+    "small-caption",
+    "status-bar",
+];
+
+/// One parsed `font` value, ready to emit as longhands.
+struct ParsedFont {
+    style: Vec<ComponentValue>,
+    variant: Vec<ComponentValue>,
+    weight: Vec<ComponentValue>,
+    stretch: Vec<ComponentValue>,
+    size: Vec<ComponentValue>,
+    line_height: Vec<ComponentValue>,
+    family: Vec<ComponentValue>,
+    kerning: Vec<ComponentValue>,
+    features: Vec<ComponentValue>,
+}
+
+/// Expands `font` into its longhands, or drops the declaration when the value is invalid.
+///
+/// Spec: CSS Fonts Level 4 §2.1. A system-font keyword is kept as the shorthand
+/// because there is no face to expand it into. A CSS-wide keyword resets every
+/// longhand. Anything else that is not `[style || variant || weight || stretch]?
+/// size [/ line-height]? family` is dropped whole.
+fn expand_font(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        emit_font_longhands(declaration, &cascade_wide_font(trimmed), out);
+        return;
+    }
+    if is_system_font(trimmed) {
+        out.push(declaration.clone());
+        return;
+    }
+    let Some(parsed) = parse_font(trimmed) else {
+        return;
+    };
+    emit_font_longhands(declaration, &parsed, out);
+}
+
+fn cascade_wide_font(keyword: &[ComponentValue]) -> ParsedFont {
+    let value = keyword.to_vec();
+    ParsedFont {
+        style: value.clone(),
+        variant: value.clone(),
+        weight: value.clone(),
+        stretch: value.clone(),
+        size: value.clone(),
+        line_height: value.clone(),
+        family: value.clone(),
+        kerning: value.clone(),
+        features: value,
+    }
+}
+
+fn is_system_font(values: &[ComponentValue]) -> bool {
+    let [ComponentValue::PreservedToken(Token::Ident(ident))] = values else {
+        return false;
+    };
+    SYSTEM_FONT_KEYWORDS
+        .iter()
+        .any(|keyword| ident.eq_ignore_ascii_case(keyword))
+}
+
+fn parse_font(values: &[ComponentValue]) -> Option<ParsedFont> {
+    let mut index = 0;
+    let mut style = None;
+    let mut variant = None;
+    let mut weight = None;
+    let mut stretch = None;
+    loop {
+        skip_whitespace(values, &mut index);
+        let token = values.get(index)?;
+        if is_font_size(token) {
+            break;
+        }
+        match prefix_kind(token)? {
+            FontPrefix::Normal => {
+                assign_normal(&mut style, &mut variant, &mut weight, &mut stretch)?;
+            }
+            FontPrefix::Style => assign_one(&mut style, token)?,
+            FontPrefix::Variant => assign_one(&mut variant, token)?,
+            FontPrefix::Weight => assign_one(&mut weight, token)?,
+            FontPrefix::Stretch => assign_one(&mut stretch, token)?,
+        }
+        index += 1;
+    }
+    let size = one_token(values.get(index)?);
+    index += 1;
+    skip_whitespace(values, &mut index);
+    let line_height = if is_slash(values.get(index)?) {
+        index += 1;
+        skip_whitespace(values, &mut index);
+        let token = values.get(index)?;
+        if !is_line_height(token) {
+            return None;
+        }
+        index += 1;
+        one_token(token)
+    } else {
+        ident_value("normal")
+    };
+    skip_whitespace(values, &mut index);
+    if index >= values.len() || !family_is_present(&values[index..]) {
+        return None;
+    }
+    Some(ParsedFont {
+        style: style.unwrap_or_else(|| ident_value("normal")),
+        variant: variant.unwrap_or_else(|| ident_value("normal")),
+        weight: weight.unwrap_or_else(|| ident_value("normal")),
+        stretch: stretch.unwrap_or_else(|| ident_value("normal")),
+        size,
+        line_height,
+        family: trim_trailing_whitespace(&values[index..]),
+        kerning: ident_value("auto"),
+        features: ident_value("normal"),
+    })
+}
+
+enum FontPrefix {
+    Normal,
+    Style,
+    Variant,
+    Weight,
+    Stretch,
+}
+
+fn prefix_kind(token: &ComponentValue) -> Option<FontPrefix> {
+    match token {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => {
+            if ident.eq_ignore_ascii_case("normal") {
+                Some(FontPrefix::Normal)
+            } else if ident.eq_ignore_ascii_case("italic") || ident.eq_ignore_ascii_case("oblique")
+            {
+                Some(FontPrefix::Style)
+            } else if ident.eq_ignore_ascii_case("small-caps") {
+                Some(FontPrefix::Variant)
+            } else if matches!(
+                ident.to_ascii_lowercase().as_str(),
+                "bold" | "bolder" | "lighter"
+            ) {
+                Some(FontPrefix::Weight)
+            } else if FONT_STRETCH_KEYWORDS
+                .iter()
+                .any(|keyword| ident.eq_ignore_ascii_case(keyword))
+            {
+                Some(FontPrefix::Stretch)
+            } else {
+                None
+            }
+        }
+        ComponentValue::PreservedToken(Token::Number { value, .. })
+            if (1.0..=1000.0).contains(value) =>
+        {
+            Some(FontPrefix::Weight)
+        }
+        _ => None,
+    }
+}
+
+/// `normal` fills the first unset optional font property. A fifth `normal` is invalid.
+fn assign_normal(
+    style: &mut Option<Vec<ComponentValue>>,
+    variant: &mut Option<Vec<ComponentValue>>,
+    weight: &mut Option<Vec<ComponentValue>>,
+    stretch: &mut Option<Vec<ComponentValue>>,
+) -> Option<()> {
+    let normal = ident_value("normal");
+    if style.is_none() {
+        *style = Some(normal);
+    } else if variant.is_none() {
+        *variant = Some(normal);
+    } else if weight.is_none() {
+        *weight = Some(normal);
+    } else if stretch.is_none() {
+        *stretch = Some(normal);
+    } else {
+        return None;
+    }
+    Some(())
+}
+
+fn assign_one(slot: &mut Option<Vec<ComponentValue>>, token: &ComponentValue) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(one_token(token));
+    Some(())
+}
+
+fn is_font_size(token: &ComponentValue) -> bool {
+    match token {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => FONT_SIZE_KEYWORDS
+            .iter()
+            .any(|keyword| ident.eq_ignore_ascii_case(keyword)),
+        ComponentValue::PreservedToken(
+            Token::Dimension { value, .. } | Token::Percentage { value, .. },
+        ) => *value >= 0.0,
+        _ => false,
+    }
+}
+
+fn is_line_height(token: &ComponentValue) -> bool {
+    match token {
+        ComponentValue::PreservedToken(Token::Ident(ident)) => ident.eq_ignore_ascii_case("normal"),
+        ComponentValue::PreservedToken(
+            Token::Number { value, .. }
+            | Token::Dimension { value, .. }
+            | Token::Percentage { value, .. },
+        ) => *value >= 0.0,
+        _ => false,
+    }
+}
+
+fn is_slash(token: &ComponentValue) -> bool {
+    matches!(token, ComponentValue::PreservedToken(Token::Delim('/')))
+}
+
+fn family_is_present(values: &[ComponentValue]) -> bool {
+    values.iter().any(|value| {
+        matches!(
+            value,
+            ComponentValue::PreservedToken(Token::Ident(_) | Token::String(_))
+        )
+    })
+}
+
+fn skip_whitespace(values: &[ComponentValue], index: &mut usize) {
+    while matches!(
+        values.get(*index),
+        Some(ComponentValue::PreservedToken(Token::Whitespace))
+    ) {
+        *index += 1;
+    }
+}
+
+fn one_token(token: &ComponentValue) -> Vec<ComponentValue> {
+    vec![token.clone()]
+}
+
+fn ident_value(ident: &str) -> Vec<ComponentValue> {
+    vec![ComponentValue::PreservedToken(Token::Ident(
+        ident.to_owned(),
+    ))]
+}
+
+fn trim_trailing_whitespace(values: &[ComponentValue]) -> Vec<ComponentValue> {
+    let mut end = values.len();
+    while matches!(
+        values.get(end.wrapping_sub(1)),
+        Some(ComponentValue::PreservedToken(Token::Whitespace))
+    ) {
+        end -= 1;
+    }
+    values[..end].to_vec()
+}
+
+fn emit_font_longhands(
+    declaration: &RawDeclaration,
+    parsed: &ParsedFont,
+    out: &mut Vec<RawDeclaration>,
+) {
+    let values = [
+        &parsed.style,
+        &parsed.variant,
+        &parsed.weight,
+        &parsed.stretch,
+        &parsed.size,
+        &parsed.line_height,
+        &parsed.family,
+        &parsed.kerning,
+        &parsed.features,
+    ];
+    if !FONT_LONGHANDS
+        .iter()
+        .zip(values.iter())
+        .all(|(name, value)| crate::properties::validate_declaration_value(name, value))
+    {
+        return;
+    }
+    for (name, value) in FONT_LONGHANDS.iter().zip(values) {
+        out.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value: (*value).clone(),
+            important: declaration.important,
+        });
+    }
 }
 
 /// Splits a declaration value into 1–4 top-level whitespace-separated component groups and
@@ -830,5 +1168,58 @@ mod tests {
         assert_eq!(overscroll.len(), 2);
         assert_eq!(overscroll[0].name, "overscroll-behavior-x");
         assert_eq!(overscroll[1].name, "overscroll-behavior-y");
+    }
+
+    #[test]
+    fn font_shorthand_sets_size_line_height_and_family_and_resets_the_rest() {
+        let expanded = expand_shorthands(&[decl("font", "italic bold 100px/1 Ahem", false)]);
+        assert_eq!(
+            expanded.len(),
+            9,
+            "the shorthand must not survive as `font`"
+        );
+        let has_named = |name: &str, ident: &str| {
+            expanded
+                .iter()
+                .any(|declaration| declaration.name == name && has_ident(&declaration.value, ident))
+        };
+        assert!(has_named("font-style", "italic"));
+        assert!(has_named("font-variant", "normal"));
+        assert!(has_named("font-weight", "bold"));
+        assert!(has_named("font-stretch", "normal"));
+        assert!(expanded.iter().any(|declaration| {
+            declaration.name == "font-size"
+                && matches!(
+                    declaration.value.as_slice(),
+                    [ComponentValue::PreservedToken(Token::Dimension { value, unit, .. })]
+                        if value.to_bits() == 100.0_f64.to_bits() && unit == "px"
+                )
+        }));
+        assert!(expanded.iter().any(|declaration| {
+            declaration.name == "line-height"
+                && matches!(
+                    declaration.value.as_slice(),
+                    [ComponentValue::PreservedToken(Token::Number { value, .. })]
+                        if value.to_bits() == 1.0_f64.to_bits()
+                )
+        }));
+        assert!(has_named("font-family", "Ahem"));
+        assert!(has_named("font-kerning", "auto"));
+        assert!(has_named("font-feature-settings", "normal"));
+
+        assert!(
+            expand_shorthands(&[decl("font", "16px", false)]).is_empty(),
+            "a font without a family is invalid"
+        );
+        let system = expand_shorthands(&[decl("font", "caption", false)]);
+        assert_eq!(system.len(), 1);
+        assert_eq!(system[0].name, "font");
+        let inherited = expand_shorthands(&[decl("font", "inherit", false)]);
+        assert_eq!(inherited.len(), 9);
+        assert!(
+            inherited
+                .iter()
+                .all(|declaration| has_ident(&declaration.value, "inherit"))
+        );
     }
 }

@@ -608,6 +608,56 @@ impl HtmlDocument {
         }
     }
 
+    /// Sets an unnamespaced attribute on an element, replacing the value when the
+    /// attribute already exists and appending otherwise. Returns `false` when
+    /// the slot is not a live element or interning the name fails.
+    pub fn set_attr(&mut self, slot: NodeSlot, local_name: &str, value: String) -> bool {
+        let Some(name) = self.intern(local_name) else {
+            return false;
+        };
+        let Some(Node {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.node_mut(slot)
+        else {
+            return false;
+        };
+        if let Some(existing) = el
+            .attributes
+            .iter_mut()
+            .find(|a| a.namespace == AttrNamespace::None && a.local_name == name)
+        {
+            existing.value = value;
+        } else {
+            el.attributes.push(Attribute {
+                namespace: AttrNamespace::None,
+                prefix: None,
+                local_name: name,
+                value,
+            });
+        }
+        true
+    }
+
+    /// Returns the document element (first element child of the document root), if any.
+    #[must_use]
+    pub fn document_element(&self) -> Option<NodeSlot> {
+        let root = self.root();
+        self.children(root).into_iter().find(|slot| {
+            matches!(
+                self.node(*slot).map(|n| &n.kind),
+                Some(NodeKind::Element(_))
+            )
+        })
+    }
+
+    /// Whether `slot` is the `Document` node itself (as opposed to a
+    /// `DocumentFragment` root or an element).
+    #[must_use]
+    pub fn is_document_node(&self, slot: NodeSlot) -> bool {
+        matches!(self.node(slot).map(|n| &n.kind), Some(NodeKind::Document))
+    }
+
     fn descendants_of(&self, root: NodeSlot) -> Vec<NodeSlot> {
         let mut out = Vec::new();
         let mut stack: Vec<_> = self.children(root).iter().rev().copied().collect();

@@ -11,14 +11,17 @@
 //! reports the live tree that scripts mutate rather than the accessibility
 //! projection.
 //!
-//! Absent: a headed window, Swift bindings, and Kotlin bindings.
+//! Absent: a headed OS window (see `ae-shell` and `HostSurface`).
 
 mod json;
+pub mod sdk;
 
 use std::cell::Ref;
 use std::fmt;
 
-use ae_a11y::{AccessibleNode, Snapshot, SnapshotError, accessibility_tree};
+use ae_a11y::{
+    AccessibleNode, Attribute, Snapshot, SnapshotError, SnapshotNode, accessibility_tree,
+};
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError};
@@ -142,7 +145,60 @@ impl Embed {
         self.document.as_ref().map(|document| document.borrow())
     }
 
+    /// Replaces the live document by parsing `html` (WHATWG HTML §13.2).
+    ///
+    /// JavaScript state in the session realm survives; the DOM tree is
+    /// replaced and the accessibility snapshot re-syncs, so
+    /// [`accessible_names`](Self::accessible_names) follows the new document.
+    /// Used by [`sdk::WebView::navigate_html`]..
+    ///
+    /// # Errors
+    /// The session has no document, the document is borrowed elsewhere, or
+    /// the HTML tree could not be installed.
+    pub fn load_html(&mut self, html: &str) -> Result<(), EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Err(EmbedError::Response("embed has no document".to_owned()));
+        };
+        let mut borrowed = document
+            .try_borrow_mut()
+            .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+        borrowed
+            .set_document_html(html)
+            .map_err(EmbedError::Document)?;
+        drop(borrowed);
+        self.sync_snapshot_from_document()
+    }
+
+    /// Rebuilds the accessibility snapshot from the live document.
+    ///
+    /// Walks the document tree and records one snapshot node per element
+    /// (`element_local_name` plus every attribute) and text node (`#text`
+    /// plus character data). Document, doctype, and comment nodes structure
+    /// the walk but contribute no node.
+    ///
+    /// Spec: WHATWG DOM §4 (node types) feeding the HTML-AAM name computation.
+    ///
+    /// # Errors
+    /// The session has no document, the document is borrowed elsewhere, or
+    /// the rebuilt snapshot is rejected.
+    pub fn sync_snapshot_from_document(&mut self) -> Result<(), EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Err(EmbedError::Response("embed has no document".to_owned()));
+        };
+        let borrowed = document
+            .try_borrow()
+            .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+        let nodes = snapshot_nodes(&borrowed).map_err(EmbedError::Document)?;
+        drop(borrowed);
+        self.snapshot = Snapshot::new(nodes).map_err(EmbedError::Snapshot)?;
+        Ok(())
+    }
+
     /// Accessible names from [`accessibility_tree`], in tree order.
+    ///
+    /// Names follow the last [`sync_snapshot_from_document`](Self::sync_snapshot_from_document)
+    /// sync. A freshly navigated document reports no names until it syncs;
+    /// [`sdk::WebView::navigate_html`] syncs on every navigation.
     #[must_use]
     pub fn accessible_names(&self) -> Vec<String> {
         let mut pending = accessibility_tree(&self.snapshot);
@@ -320,6 +376,65 @@ fn exception_text(details: &Json) -> String {
         .and_then(Json::as_str)
         .unwrap_or("evaluation exception")
         .to_owned()
+}
+
+/// Walks `document` and records one snapshot node per element and text node.
+///
+/// Elements keep their local name and every attribute; text nodes keep their
+/// character data under `#text`. All other node types only forward their
+/// parent link to their children. Ids start at 1 (0 is reserved) in
+/// document order, so every parent precedes its children.
+fn snapshot_nodes(document: &Document) -> Result<Vec<SnapshotNode>, DomError> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![(document.root(), None)];
+    let mut next_id: u32 = 1;
+    while let Some((slot, parent)) = stack.pop() {
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        match document.node_type(slot)? {
+            1 => {
+                let local_name = document.element_local_name(slot)?.to_owned();
+                let mut attributes = Vec::new();
+                for attribute in document.attribute_pairs_ns(slot)? {
+                    attributes.push(Attribute {
+                        name: attribute.name,
+                        value: attribute.value,
+                    });
+                }
+                nodes.push(SnapshotNode {
+                    id,
+                    parent,
+                    local_name,
+                    attributes,
+                    text: String::new(),
+                });
+                for node in children.into_iter().rev() {
+                    stack.push((node, Some(id)));
+                }
+            }
+            3 => {
+                nodes.push(SnapshotNode {
+                    id,
+                    parent,
+                    local_name: "#text".to_owned(),
+                    attributes: Vec::new(),
+                    text: document.character_data(slot)?.to_owned(),
+                });
+            }
+            _ => {
+                for node in children.into_iter().rev() {
+                    stack.push((node, parent));
+                }
+            }
+        }
+    }
+    Ok(nodes)
 }
 
 fn description_text(remote: &Json) -> String {

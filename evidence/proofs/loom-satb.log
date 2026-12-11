@@ -1,0 +1,8 @@
+     Running tests/satb_loom_model.rs (target/debug/deps/satb_loom_model-7532f10cdb687f67)
+
+running 2 tests
+test satb_protocol_buffer_promotion_is_lossless ... ok
+test satb_protocol_two_mutators_scanned_exactly_once ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.78s
+

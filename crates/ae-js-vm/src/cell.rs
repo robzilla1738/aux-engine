@@ -230,6 +230,11 @@ pub(crate) const KIND_DOM_EVENT_TARGET: u8 = 69;
 /// every named property and supported name is re-derived from the host
 /// attribute list, so the map stays live.
 pub(crate) const KIND_DOM_STRING_MAP: u8 = 70;
+/// `[SameObject]` `CSSStyleDeclaration` for one element's inline `style`
+/// attribute (CSSOM §2.1, WHATWG HTML §3.2.6.5). `text` stores the element's
+/// host handle as decimal. Every read re-parses the attribute and every write
+/// replaces it, so the declaration the cascade sees is the one the script set.
+pub(crate) const KIND_DOM_STYLE: u8 = 71;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -543,20 +548,22 @@ impl JsCell {
     /// inline caches (SPEC.md §14, Tier 1 property templates).
     ///
     /// The id covers every input the *ordinary* own-property fast path depends
-    /// on: the object kind, `[[Prototype]]`, and the ordered own property list
-    /// with each property's key and `[[Writable]]` / `[[Enumerable]]` /
-    /// `[[Configurable]]` / accessor state. Two cells with the same id have the
-    /// same slot layout, so a cache may reuse the slot index it recorded for
-    /// the other one. Because it hashes the layout rather than interning it, a
-    /// collision cannot make a cache wrong: a cache revalidates the recorded
-    /// slot's key and attribute bits before it reads or writes, and treats a
-    /// disagreement as a fresh lookup. The only cost of a collision is a
-    /// spurious hit.
+    /// on: the object kind and the ordered own property list with each
+    /// property's key and `[[Writable]]` / `[[Enumerable]]` /
+    /// `[[Configurable]]` / accessor state. `[[Prototype]]` is not included.
+    /// That fast path never walks it (a missing own name bails to Tier 0), and
+    /// the prototype's compressed pointer changes when the cage relocates the
+    /// object, which would split one layout into a new shape on every move.
+    /// Two cells with the same id have the same own slot layout, so a cache
+    /// may reuse the slot index it recorded for the other one. Because it
+    /// hashes the layout rather than interning it, a collision cannot make a
+    /// cache wrong: a cache revalidates the recorded slot's key and attribute
+    /// bits before it reads or writes, and treats a disagreement as a fresh
+    /// lookup. The only cost of a collision is a spurious hit.
     #[must_use]
     pub(crate) fn layout_id(&self) -> u64 {
         let mut hash = FNV_OFFSET;
         Self::mix(&mut hash, &[self.kind]);
-        Self::mix(&mut hash, &self.proto.raw().raw().to_le_bytes());
         let count = u32::try_from(self.props.len()).unwrap_or(u32::MAX);
         Self::mix(&mut hash, &count.to_le_bytes());
         for prop in &self.props {

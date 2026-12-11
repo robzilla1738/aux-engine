@@ -25,8 +25,9 @@
 
 use super::exec_run::fail_gc;
 use super::{Fail, Interp, PKey, Val, host};
-use crate::cell::{JsCell, KIND_DOM_RANGE, KIND_DOM_STATIC_RANGE};
+use crate::cell::{JsCell, KIND_DOM_ATTR, KIND_DOM_RANGE, KIND_DOM_STATIC_RANGE};
 use crate::native::{DOM_RANGE_CACHE_ROOT, DOM_RANGE_PROTO_ROOT, DOM_STATIC_RANGE_PROTO_ROOT};
+use ae_gc::Gc;
 
 const NODE_TYPE_DOCUMENT_TYPE: u16 = 10;
 
@@ -118,11 +119,15 @@ impl<'gc> Interp<'gc> {
         crate::native::apply_new_target(self, range, new_target)
     }
 
-    /// `Range.startContainer` (WHATWG DOM §5.3).
+    /// `Range.startContainer` (WHATWG DOM §5.3). An `Attr`-rooted range
+    /// answers its stored `Attr` node (whatwg/dom#607).
     pub(crate) fn dom_range_start_container(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return self.dom_range_attr_node(this);
+        }
         let range = self.dom_range_id(this)?;
         let node = self.dom_host_call(|host| host.range_start_container(range))?;
         self.dom_wrap(node)
@@ -130,16 +135,23 @@ impl<'gc> Interp<'gc> {
 
     /// `Range.startOffset` (WHATWG DOM §5.3).
     pub(crate) fn dom_range_start_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return Ok(Val::number(0.0));
+        }
         let range = self.dom_range_id(this)?;
         let offset = self.dom_host_call(|host| host.range_start_offset(range))?;
         Ok(Val::number(f64::from(offset)))
     }
 
-    /// `Range.endContainer` (WHATWG DOM §5.3).
+    /// `Range.endContainer` (WHATWG DOM §5.3). An `Attr`-rooted range answers
+    /// its stored `Attr` node.
     pub(crate) fn dom_range_end_container(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return self.dom_range_attr_node(this);
+        }
         let range = self.dom_range_id(this)?;
         let node = self.dom_host_call(|host| host.range_end_container(range))?;
         self.dom_wrap(node)
@@ -147,29 +159,42 @@ impl<'gc> Interp<'gc> {
 
     /// `Range.endOffset` (WHATWG DOM §5.3).
     pub(crate) fn dom_range_end_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return Ok(Val::number(0.0));
+        }
         let range = self.dom_range_id(this)?;
         let offset = self.dom_host_call(|host| host.range_end_offset(range))?;
         Ok(Val::number(f64::from(offset)))
     }
 
-    /// `Range.collapsed` (WHATWG DOM §5.3).
+    /// `Range.collapsed` (WHATWG DOM §5.3). An `Attr`-rooted range is always
+    /// collapsed at `(attr, 0)`.
     pub(crate) fn dom_range_collapsed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return Ok(Val::bool(true));
+        }
         let range = self.dom_range_id(this)?;
         let collapsed = self.dom_host_call(|host| host.range_collapsed(range))?;
         Ok(Val::bool(collapsed))
     }
 
-    /// `Range.commonAncestorContainer` (WHATWG DOM §5.6).
+    /// `Range.commonAncestorContainer` (WHATWG DOM §5.6). An `Attr`-rooted
+    /// range answers the `Attr` node itself.
     pub(crate) fn dom_range_common_ancestor(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return self.dom_range_attr_node(this);
+        }
         let range = self.dom_range_id(this)?;
         let node = self.dom_host_call(|host| host.range_common_ancestor(range))?;
         self.dom_wrap(node)
     }
 
-    /// `Range.setStart(node, offset)` (WHATWG DOM §5.6).
+    /// `Range.setStart(node, offset)` (WHATWG DOM §5.6). An `Attr` node is a
+    /// valid boundary at offset 0 only; anything past its length (0) is an
+    /// `IndexSizeError` (whatwg/dom#607).
     pub(crate) fn dom_range_set_start(
         &mut self,
         this: Val<'gc>,
@@ -177,13 +202,26 @@ impl<'gc> Interp<'gc> {
         offset: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            let offset = self.dom_unsigned_long(offset)?;
+            if offset != 0 {
+                return Err(self.dom_exception(
+                    "IndexSizeError",
+                    "The offset is larger than the Attr node's length",
+                ));
+            }
+            self.dom_range_root_at_attr(this, node)?;
+            return Ok(Val::undef());
+        }
         let node = self.dom_node_argument(node)?;
         let offset = self.dom_unsigned_long(offset)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_set_start(range, node, offset))?;
         Ok(Val::undef())
     }
 
-    /// `Range.setEnd(node, offset)` (WHATWG DOM §5.6).
+    /// `Range.setEnd(node, offset)` (WHATWG DOM §5.6). Same `Attr` rule as
+    /// [`Self::dom_range_set_start`].
     pub(crate) fn dom_range_set_end(
         &mut self,
         this: Val<'gc>,
@@ -191,97 +229,147 @@ impl<'gc> Interp<'gc> {
         offset: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            let offset = self.dom_unsigned_long(offset)?;
+            if offset != 0 {
+                return Err(self.dom_exception(
+                    "IndexSizeError",
+                    "The offset is larger than the Attr node's length",
+                ));
+            }
+            self.dom_range_root_at_attr(this, node)?;
+            return Ok(Val::undef());
+        }
         let node = self.dom_node_argument(node)?;
         let offset = self.dom_unsigned_long(offset)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_set_end(range, node, offset))?;
         Ok(Val::undef())
     }
 
-    /// `Range.setStartBefore(node)` (WHATWG DOM §5.6).
+    /// `Range.setStartBefore(node)` (WHATWG DOM §5.6). An `Attr` node has no
+    /// parent, so this is an `InvalidNodeTypeError` (whatwg/dom#607).
     pub(crate) fn dom_range_set_start_before(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            return Err(self.dom_exception("InvalidNodeTypeError", "An Attr node has no parent"));
+        }
         let node = self.dom_node_argument(node)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_set_start_before(range, node))?;
         Ok(Val::undef())
     }
 
-    /// `Range.setStartAfter(node)` (WHATWG DOM §5.6).
+    /// `Range.setStartAfter(node)` (WHATWG DOM §5.6). Same `Attr` rule as
+    /// [`Self::dom_range_set_start_before`].
     pub(crate) fn dom_range_set_start_after(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            return Err(self.dom_exception("InvalidNodeTypeError", "An Attr node has no parent"));
+        }
         let node = self.dom_node_argument(node)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_set_start_after(range, node))?;
         Ok(Val::undef())
     }
 
-    /// `Range.setEndBefore(node)` (WHATWG DOM §5.6).
+    /// `Range.setEndBefore(node)` (WHATWG DOM §5.6). Same `Attr` rule as
+    /// [`Self::dom_range_set_start_before`].
     pub(crate) fn dom_range_set_end_before(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            return Err(self.dom_exception("InvalidNodeTypeError", "An Attr node has no parent"));
+        }
         let node = self.dom_node_argument(node)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_set_end_before(range, node))?;
         Ok(Val::undef())
     }
 
-    /// `Range.setEndAfter(node)` (WHATWG DOM §5.6).
+    /// `Range.setEndAfter(node)` (WHATWG DOM §5.6). Same `Attr` rule as
+    /// [`Self::dom_range_set_start_before`].
     pub(crate) fn dom_range_set_end_after(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            return Err(self.dom_exception("InvalidNodeTypeError", "An Attr node has no parent"));
+        }
         let node = self.dom_node_argument(node)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_set_end_after(range, node))?;
         Ok(Val::undef())
     }
 
-    /// `Range.collapse(toStart = false)` (WHATWG DOM §5.6).
+    /// `Range.collapse(toStart = false)` (WHATWG DOM §5.6). An `Attr`-rooted
+    /// range is already collapsed, so this is a no-op.
     pub(crate) fn dom_range_collapse(
         &mut self,
         this: Val<'gc>,
         to_start: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return Ok(Val::undef());
+        }
         let range = self.dom_range_id(this)?;
         let to_start = self.to_boolean(to_start)?;
         self.dom_host_call(|host| host.range_collapse(range, to_start))?;
         Ok(Val::undef())
     }
 
-    /// `Range.selectNode(node)` (WHATWG DOM §5.6).
+    /// `Range.selectNode(node)` (WHATWG DOM §5.6). An `Attr` node has no
+    /// parent, so this is an `InvalidNodeTypeError`.
     pub(crate) fn dom_range_select_node(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            return Err(self.dom_exception("InvalidNodeTypeError", "An Attr node has no parent"));
+        }
         let node = self.dom_node_argument(node)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_select_node(range, node))?;
         Ok(Val::undef())
     }
 
-    /// `Range.selectNodeContents(node)` (WHATWG DOM §5.6).
+    /// `Range.selectNodeContents(node)` (WHATWG DOM §5.6). Over an `Attr`
+    /// node this selects the empty `(attr, 0)` range rooted at the `Attr`.
     pub(crate) fn dom_range_select_node_contents(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            self.dom_range_root_at_attr(this, node)?;
+            return Ok(Val::undef());
+        }
         let node = self.dom_node_argument(node)?;
+        self.dom_range_unroot_attr(this)?;
         self.dom_host_call(|host| host.range_select_node_contents(range, node))?;
         Ok(Val::undef())
     }
 
     /// `Range.comparePoint(node, offset)` (WHATWG DOM §5.6): -1, 0, or 1.
+    /// An `Attr` node's root is itself, so a point there never shares a
+    /// document-rooted range's root (`WrongDocumentError`); inside the same
+    /// `Attr`-rooted range only offset 0 is in bounds.
     pub(crate) fn dom_range_compare_point(
         &mut self,
         this: Val<'gc>,
@@ -289,6 +377,29 @@ impl<'gc> Interp<'gc> {
         offset: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            let offset = self.dom_unsigned_long(offset)?;
+            if self.dom_range_is_attr_rooted(this)? {
+                let stored = self.dom_range_attr_node(this)?;
+                if !self.dom_range_same_attr(stored, node)? {
+                    return Err(self.dom_exception(
+                        "WrongDocumentError",
+                        "The Attr node does not share the range's root",
+                    ));
+                }
+                if offset != 0 {
+                    return Err(self.dom_exception(
+                        "IndexSizeError",
+                        "The offset is larger than the Attr node's length",
+                    ));
+                }
+                return Ok(Val::number(0.0));
+            }
+            return Err(self.dom_exception(
+                "WrongDocumentError",
+                "The Attr node does not share the range's root",
+            ));
+        }
         let node = self.dom_node_argument(node)?;
         let offset = self.dom_unsigned_long(offset)?;
         let result = self.dom_host_call(|host| host.range_compare_point(range, node, offset))?;
@@ -299,7 +410,9 @@ impl<'gc> Interp<'gc> {
     ///
     /// Spec step 1: an unknown `how` is `NotSupportedError`. Step 2: a
     /// `sourceRange` whose boundary points are in another tree is
-    /// `WrongDocumentError`; the host reports both.
+    /// `WrongDocumentError`; the host reports both. Two ranges rooted at the
+    /// same `Attr` node compare equal; any other `Attr` involvement crosses
+    /// roots and is a `WrongDocumentError`.
     pub(crate) fn dom_range_compare_boundary_points(
         &mut self,
         this: Val<'gc>,
@@ -314,74 +427,144 @@ impl<'gc> Interp<'gc> {
                 "The comparison method provided is not supported",
             ));
         }
+        let this_attr = self.dom_range_is_attr_rooted(this)?;
+        let source_attr = self.dom_range_is_attr_rooted_by_val(source)?;
+        if this_attr || source_attr {
+            if this_attr && source_attr {
+                let first = self.dom_range_attr_node(this)?;
+                let second = self.dom_range_attr_node(source)?;
+                if self.dom_range_same_attr(first, second)? {
+                    return Ok(Val::number(0.0));
+                }
+            }
+            return Err(self.dom_exception(
+                "WrongDocumentError",
+                "The ranges do not share a common root",
+            ));
+        }
         let source = self.dom_range_argument(source)?;
         let result =
             self.dom_host_call(|host| host.range_compare_boundary_points(range, how, source))?;
         Ok(Val::number(f64::from(result)))
     }
 
-    /// `Range.cloneContents()` (WHATWG DOM §5.6).
+    /// Whether the `Range` wrapper in `value` is `Attr`-rooted. A non-`Range`
+    /// value answers `false` so callers keep the Web IDL brand check in
+    /// [`Self::dom_range_argument`].
+    fn dom_range_is_attr_rooted_by_val(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(false);
+        };
+        if self.kind(cell)? != KIND_DOM_RANGE {
+            return Ok(false);
+        }
+        self.dom_range_is_attr_rooted(value)
+    }
+
+    /// An empty `DocumentFragment` in the primary document: the §5.6
+    /// `cloneContents`/`extractContents` answer for an `Attr`-rooted range,
+    /// whose length-0 span contains no nodes.
+    fn dom_range_empty_fragment(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_host_call(|host| Ok(host.handle_of_document()))?;
+        let fragment = self.dom_host_call(|host| host.create_document_fragment_in(document))?;
+        self.dom_wrap(fragment)
+    }
+
+    /// `Range.cloneContents()` (WHATWG DOM §5.6). An `Attr`-rooted range
+    /// clones to an empty fragment.
     pub(crate) fn dom_range_clone_contents(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return self.dom_range_empty_fragment();
+        }
         let range = self.dom_range_id(this)?;
         let fragment = self.dom_host_call(|host| host.range_clone_contents(range))?;
         self.dom_wrap(fragment)
     }
 
-    /// `Range.deleteContents()` (WHATWG DOM §5.6).
+    /// `Range.deleteContents()` (WHATWG DOM §5.6). An `Attr`-rooted range is
+    /// already empty, so this is a no-op.
     pub(crate) fn dom_range_delete_contents(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return Ok(Val::undef());
+        }
         let range = self.dom_range_id(this)?;
         self.dom_host_call(|host| host.range_delete_contents(range))?;
         Ok(Val::undef())
     }
 
-    /// `Range.extractContents()` (WHATWG DOM §5.6).
+    /// `Range.extractContents()` (WHATWG DOM §5.6). An `Attr`-rooted range
+    /// extracts to an empty fragment.
     pub(crate) fn dom_range_extract_contents(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return self.dom_range_empty_fragment();
+        }
         let range = self.dom_range_id(this)?;
         let fragment = self.dom_host_call(|host| host.range_extract_contents(range))?;
         self.dom_wrap(fragment)
     }
 
-    /// `Range.insertNode(node)` (WHATWG DOM §5.6).
+    /// `Range.insertNode(node)` (WHATWG DOM §5.6). Neither the inserted node
+    /// nor the range's start node may be an `Attr`: both are
+    /// `HierarchyRequestError`.
     pub(crate) fn dom_range_insert_node(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() || self.dom_range_is_attr_rooted(this)? {
+            return Err(self.dom_exception(
+                "HierarchyRequestError",
+                "An Attr node cannot be inserted into a range",
+            ));
+        }
         let node = self.dom_node_argument(node)?;
         self.dom_host_call(|host| host.range_insert_node(range, node))?;
         Ok(Val::undef())
     }
 
-    /// `Range.surroundContents(newParent)` (WHATWG DOM §5.6).
+    /// `Range.surroundContents(newParent)` (WHATWG DOM §5.6). An `Attr`
+    /// argument or an `Attr`-rooted range is a `HierarchyRequestError`.
     pub(crate) fn dom_range_surround_contents(
         &mut self,
         this: Val<'gc>,
         new_parent: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(new_parent)?.is_some() || self.dom_range_is_attr_rooted(this)? {
+            return Err(self.dom_exception(
+                "HierarchyRequestError",
+                "An Attr node is not a valid surround parent",
+            ));
+        }
         let new_parent = self.dom_node_argument(new_parent)?;
         self.dom_host_call(|host| host.range_surround_contents(range, new_parent))?;
         Ok(Val::undef())
     }
 
-    /// `Range.toString()` (WHATWG DOM §5.6 stringifier).
+    /// `Range.toString()` (WHATWG DOM §5.6 stringifier). An `Attr`-rooted
+    /// range stringifies to the empty string.
     pub(crate) fn dom_range_to_string(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.dom_range_is_attr_rooted(this)? {
+            return self.new_string("");
+        }
         let range = self.dom_range_id(this)?;
         let text = self.dom_host_call(|host| host.range_to_string(range))?;
         self.new_string(&text)
     }
 
-    /// `Range.isPointInRange(node, offset)` (WHATWG DOM §5.6).
+    /// `Range.isPointInRange(node, offset)` (WHATWG DOM §5.6). An `Attr`
+    /// point never lies in a document-rooted range; inside the same
+    /// `Attr`-rooted range only offset 0 qualifies.
     pub(crate) fn dom_range_is_point_in_range(
         &mut self,
         this: Val<'gc>,
@@ -389,6 +572,22 @@ impl<'gc> Interp<'gc> {
         offset: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            let offset = self.dom_unsigned_long(offset)?;
+            if self.dom_range_is_attr_rooted(this)? {
+                let stored = self.dom_range_attr_node(this)?;
+                if self.dom_range_same_attr(stored, node)? {
+                    if offset != 0 {
+                        return Err(self.dom_exception(
+                            "IndexSizeError",
+                            "The offset is larger than the Attr node's length",
+                        ));
+                    }
+                    return Ok(Val::bool(true));
+                }
+            }
+            return Ok(Val::bool(false));
+        }
         let node = self.dom_node_argument(node)?;
         let offset = self.dom_unsigned_long(offset)?;
         let inside =
@@ -396,23 +595,37 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(inside))
     }
 
-    /// `Range.intersectsNode(node)` (WHATWG DOM §5.6).
+    /// `Range.intersectsNode(node)` (WHATWG DOM §5.6). An `Attr` node only
+    /// intersects the range rooted at itself.
     pub(crate) fn dom_range_intersects_node(
         &mut self,
         this: Val<'gc>,
         node: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
+        if self.dom_range_attr_cell(node)?.is_some() {
+            if self.dom_range_is_attr_rooted(this)? {
+                let stored = self.dom_range_attr_node(this)?;
+                return Ok(Val::bool(self.dom_range_same_attr(stored, node)?));
+            }
+            return Ok(Val::bool(false));
+        }
         let node = self.dom_node_argument(node)?;
         let intersects = self.dom_host_call(|host| host.range_intersects_node(range, node))?;
         Ok(Val::bool(intersects))
     }
 
-    /// `Range.cloneRange()` (WHATWG DOM §5.6).
+    /// `Range.cloneRange()` (WHATWG DOM §5.6). An `Attr`-rooted range clones
+    /// to a second range rooted at the same `Attr` node.
     pub(crate) fn dom_range_clone_range(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let range = self.dom_range_id(this)?;
         let clone = self.dom_host_call(|host| host.range_clone(range))?;
-        self.dom_wrap_range(clone)
+        let wrapper = self.dom_wrap_range(clone)?;
+        if self.dom_range_is_attr_rooted(this)? {
+            let stored = self.dom_range_attr_node(this)?;
+            self.dom_range_root_at_attr(wrapper, stored)?;
+        }
+        Ok(wrapper)
     }
 
     /// `Range.detach()` (WHATWG DOM §5.6): a no-op that keeps the range live.
@@ -647,5 +860,110 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| host("StaticRange wrapper is missing a field"))?;
         text.parse::<u64>()
             .map_err(|_| host("StaticRange wrapper holds a corrupt field"))
+    }
+}
+
+/// Hidden own-property keys for an `Attr`-rooted live range (WHATWG DOM §5.6,
+/// `Range` boundary points over `Attr` nodes, whatwg/dom#607). An `Attr`
+/// node's length is 0, its root is itself, and it has no parent, so a range
+/// rooted at one never consults the host registry while the flag is set.
+const RANGE_ATTR_ROOT: &str = "\0attrRoot";
+const RANGE_ATTR_NODE: &str = "\0attrNode";
+
+impl<'gc> Interp<'gc> {
+    /// The `Attr` wrapper cell when `value` is one, else `None`.
+    ///
+    /// Spec: WHATWG DOM §4.9. `Attr` wrappers deliberately do not inherit
+    /// `Node.prototype`, so they are not `KIND_DOM_NODE` cells and never reach
+    /// [`Interp::dom_node_argument`].
+    fn dom_range_attr_cell(
+        &mut self,
+        value: Val<'gc>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(None);
+        };
+        if self.kind(cell)? == KIND_DOM_ATTR {
+            return Ok(Some(cell));
+        }
+        Ok(None)
+    }
+
+    /// Whether `this` range is currently rooted at an `Attr` node.
+    fn dom_range_is_attr_rooted(&mut self, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let cell = self.dom_range_id_cell(this)?;
+        let value = self.get_str(Val::from_cell(cell), RANGE_ATTR_ROOT)?;
+        if self.is_undefined(value) {
+            return Ok(false);
+        }
+        self.to_boolean(value)
+    }
+
+    /// The stored `Attr` node of an `Attr`-rooted range.
+    fn dom_range_attr_node(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.dom_range_id_cell(this)?;
+        let value = self.get_str(Val::from_cell(cell), RANGE_ATTR_NODE)?;
+        if value.cell.is_none() {
+            return Err(host("Attr-rooted range lost its Attr node"));
+        }
+        Ok(value)
+    }
+
+    /// The `Range` wrapper cell with the Web IDL brand check.
+    fn dom_range_id_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_RANGE {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(cell)
+    }
+
+    /// Roots `this` range at `attr`: both boundaries become `(attr, 0)`.
+    ///
+    /// Spec: WHATWG DOM §5.6 `setStart`/`setEnd` with an `Attr` node at offset
+    /// 0, and `selectNodeContents` over an `Attr` node.
+    fn dom_range_root_at_attr(&mut self, this: Val<'gc>, attr: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let cell = self.dom_range_id_cell(this)?;
+        self.def_val(
+            cell,
+            &PKey::Str(RANGE_ATTR_ROOT.to_owned()),
+            Val::bool(true),
+            true,
+            false,
+            true,
+        )?;
+        self.def_val(
+            cell,
+            &PKey::Str(RANGE_ATTR_NODE.to_owned()),
+            attr,
+            true,
+            false,
+            true,
+        )
+    }
+
+    /// Leaves an `Attr` root behind: the next boundary write consults the host
+    /// registry again.
+    fn dom_range_unroot_attr(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let cell = self.dom_range_id_cell(this)?;
+        self.def_val(
+            cell,
+            &PKey::Str(RANGE_ATTR_ROOT.to_owned()),
+            Val::bool(false),
+            true,
+            false,
+            true,
+        )
+    }
+
+    /// Whether two stored `Attr` values name the same attribute node.
+    fn dom_range_same_attr(
+        &mut self,
+        first: Val<'gc>,
+        second: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        self.same_value(first, second)
     }
 }

@@ -420,6 +420,9 @@ pub struct MutationRecord {
     pub next_sibling: Option<NodeSlot>,
     /// Attribute local name.
     pub attribute_name: Option<String>,
+    /// Attribute namespace for `attributes` records, `None` for the null
+    /// namespace (WHATWG DOM §4.3.3 `attributeNamespace`).
+    pub attribute_namespace: Option<String>,
     /// Previous attribute or character data when the matching old-value flag applied.
     pub old_value: Option<String>,
 }

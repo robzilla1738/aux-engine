@@ -16,16 +16,20 @@
 //! columns that fit in the space it was given (CSS Multicol 1 §4 and CSS
 //! Fragmentation 3 §4). Content left over stays for the next fragment, and
 //! the container returns a [`BreakToken`] that resumes at that child.
-//! `column-rule` and `column-fill: balance-all` stay unsupported.
+//! A `solid` column rule is painted in the middle of each gap between column
+//! boxes and does not take space. `none` and `hidden` paint nothing. Other
+//! rule styles, and `column-fill: balance-all`, stay unsupported.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
+use ae_css::LengthPercentage;
 use ae_style::computed::{ComputedStyle, PropertyValue};
 
 use crate::block::{self, BoxEnv, ColumnRequest, FlowState};
 use crate::error::LayoutError;
 use crate::flow::{Collapse, EPS};
+use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, Node};
 use crate::used::{
@@ -41,6 +45,8 @@ pub(crate) struct UsedColumns {
     pub width: f64,
     pub gap: f64,
     pub fill: ColumnFill,
+    /// Used width of a solid rule, or `None` when the gap stays empty.
+    rule_width: Option<f64>,
 }
 
 pub(crate) fn used_columns(
@@ -57,11 +63,13 @@ pub(crate) fn used_columns(
     if count < 2 {
         return Ok(None);
     }
+    let rule_width = column_rule_width(computed, style.font_size, style.root_font_size)?;
     Ok(Some(UsedColumns {
         count,
         width,
         gap,
         fill: style.columns.fill,
+        rule_width,
     }))
 }
 
@@ -249,6 +257,18 @@ fn place_segment(
                 placement.resume,
                 placement.limit_end,
             )?;
+            // The rule sits under this segment's columns. Earlier segments stay
+            // before it, and the columns that follow paint over an overlap.
+            let gaps = packed.pieces.len().saturating_sub(1);
+            insert_column_rules(
+                state,
+                element,
+                env,
+                columns,
+                placement.cursor,
+                packed.block_size,
+                gaps,
+            );
             for (index, piece) in packed.pieces.into_iter().enumerate() {
                 let dx = count_px(index) * (columns.width + columns.gap);
                 block::adopt_column(state, piece, dx);
@@ -330,7 +350,92 @@ fn hidden_style() -> ComputedStyle {
         properties,
         custom_properties: HashMap::new(),
         had_invalid_var: false,
+        ..ComputedStyle::default()
     }
+}
+
+/// Used width of a solid column rule, or `None` when the rule paints nothing.
+///
+/// `medium` is 3px, `thin` 1px, and `thick` 5px, matching border widths.
+/// A percentage has no column-rule basis here and is rejected rather than
+/// painted at the medium width. Zero width paints nothing.
+fn column_rule_width(
+    style: &ComputedStyle,
+    font_size: f64,
+    root_font_size: f64,
+) -> Result<Option<f64>, LayoutError> {
+    let keyword = match style.get("column-rule-style") {
+        None => return Ok(None),
+        Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
+        Some(other) => {
+            return Err(LayoutError::unsupported(
+                "column-rule-style",
+                &other.serialize(),
+            ));
+        }
+    };
+    if keyword == "none" || keyword == "hidden" {
+        return Ok(None);
+    }
+    if keyword != "solid" {
+        return Err(LayoutError::unsupported("column-rule-style", keyword));
+    }
+    let width = match style.get("column-rule-width") {
+        None => 3.0,
+        Some(PropertyValue::Keyword(keyword)) if keyword == "thin" => 1.0,
+        Some(PropertyValue::Keyword(keyword)) if keyword == "medium" => 3.0,
+        Some(PropertyValue::Keyword(keyword)) if keyword == "thick" => 5.0,
+        Some(PropertyValue::LengthPercentage(length)) => {
+            if let LengthPercentage::Percentage(value) = length {
+                return Err(LayoutError::unsupported(
+                    "column-rule-width",
+                    &format!("{value}%"),
+                ));
+            }
+            let Some(px) = resolve_length(length, font_size, root_font_size, None) else {
+                return Err(LayoutError::unsupported("column-rule-width", "length"));
+            };
+            px.max(0.0)
+        }
+        Some(other) => {
+            return Err(LayoutError::unsupported(
+                "column-rule-width",
+                &other.serialize(),
+            ));
+        }
+    };
+    Ok((width > 0.0).then_some(width))
+}
+
+fn insert_column_rules(
+    state: &mut FlowState,
+    element: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    columns: &UsedColumns,
+    y: f64,
+    height: f64,
+    gaps: usize,
+) {
+    let Some(width) = columns.rule_width else {
+        return;
+    };
+    if gaps == 0 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let content_x = env.style.border.left + env.metrics.padding.left;
+    let mut rules = Vec::with_capacity(gaps);
+    for index in 0..gaps {
+        let i = count_px(index);
+        let gap_start = content_x + (i + 1.0) * columns.width + i * columns.gap;
+        let x = gap_start + (columns.gap - width) / 2.0;
+        rules.push(Fragment::new(
+            FragmentKind::ColumnRule,
+            PhysicalRect::new(x, y, width, height),
+            element.node,
+        ));
+    }
+    let at = state.children.len();
+    state.children.splice(at..at, rules);
 }
 
 fn resume_index(token: Option<&BreakToken>) -> Option<usize> {

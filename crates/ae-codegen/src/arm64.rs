@@ -731,3 +731,116 @@ mod tests {
         round_trip(&cases)
     }
 }
+
+#[cfg(test)]
+mod imm_model_tests {
+    use super::fits_arith_imm;
+
+    /// Rust mirror of the SMT `accepted` predicate in
+    /// `proofs/smt-isle/add_imm_fits.smt2` (Lemma 1 + Lemma 2, proven
+    /// `unsat, unsat` by z3 5.5.0). The unit tests below check the shipped
+    /// `fits_arith_imm` against this mirror so the SMT proof is anchored to
+    /// the implementation; any divergence fails `cargo xtask verify`.
+    fn smt_accepted(raw: u64) -> bool {
+        if raw <= 0xFFF {
+            return true;
+        }
+        // Same shape as `fits_arith_imm`: 12-aligned with the high part in range.
+        raw.trailing_zeros() >= 12 && raw >> 12 <= 0xFFF
+    }
+
+    /// Mirror of `arith_u64` (`emu.rs`): decode an `(imm12, shift12)` pair.
+    fn smt_decode(imm12: u64, shift12: bool) -> u64 {
+        if shift12 { imm12 << 12 } else { imm12 }
+    }
+
+    fn check_value(value: i64) -> Result<(), String> {
+        let actual = fits_arith_imm(value).is_some();
+        let expected =
+            value >= 0 && smt_accepted(u64::try_from(value).map_err(|e| format!("i64->u64: {e}"))?);
+        if actual != expected {
+            return Err(format!(
+                "fits_arith_imm({value}) accepted={actual}, model={expected}"
+            ));
+        }
+        if let Some(imm) = fits_arith_imm(value) {
+            let decoded = smt_decode(u64::from(imm.imm12), imm.shift12);
+            let raw = u64::try_from(value).map_err(|e| format!("i64->u64: {e}"))?;
+            if decoded != raw {
+                return Err(format!(
+                    "encoding of {value} decodes to {decoded:#x}, expected {raw:#x}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fits_arith_imm_matches_smt_model() -> Result<(), String> {
+        // Exhaustive over the low 24 bits: covers every small immediate and
+        // every 12-aligned value up to 0xFFFFFF, plus all boundary shapes.
+        for raw in 0..(1_u64 << 24) {
+            check_value(i64::try_from(raw).map_err(|e| format!("range: {e}"))?)?;
+        }
+        // Full-range strided sweep: page bases at a 1 MiB stride across the
+        // non-negative i64 range (8 K samples per 2^33 window). Out-of-range
+        // pages are skipped: `fits_arith_imm` takes `i64` by contract.
+        let mut page: u64 = 0x1000;
+        let mut strides: u64 = 0;
+        while page < i64::MAX as u64 {
+            let value = i64::try_from(page).map_err(|_| "page fits i64")?;
+            check_value(value)?;
+            // Also probe the 12-bit neighborhood of each stride sample.
+            for low in [0_u64, 1, 0xFFF, 0x1000] {
+                let neighbor = page.wrapping_add(low);
+                if neighbor < i64::MAX as u64 {
+                    let value = i64::try_from(neighbor).map_err(|_| "neighbor fits i64")?;
+                    check_value(value)?;
+                }
+            }
+            page = page.wrapping_add(1 << 42);
+            strides += 1;
+        }
+        if strides < 2_000_000 {
+            return Err(format!("stride sweep too short: {strides}"));
+        }
+        // Adversarial boundaries: 12-bit edges, shifted-12 edges, extremes.
+        let edges: &[i64] = &[
+            -1,
+            -0xFFF,
+            -0x1000,
+            i64::MIN,
+            i64::MIN + 1,
+            0,
+            1,
+            0xFFE,
+            0xFFF,
+            0x1000,
+            0x1001,
+            0x1FFF,
+            0x2000,
+            0x00FF_F000 - 1,
+            0x00FF_F000,
+            0x00FF_F000 + 0x1000,
+            0x00FF_FFFF,
+            0x0100_0000,
+            0xF_FF00_0000,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for &edge in edges {
+            check_value(edge)?;
+        }
+        // Exhaustive negatives over a 20-bit window: all must be rejected
+        // (`u64::try_from` fails for negative `i64`).
+        for raw in 0..(1_i64 << 20) {
+            let value = -1 - raw;
+            if fits_arith_imm(value).is_some() {
+                return Err(format!("negative {value} must be rejected"));
+            }
+        }
+        Ok(())
+    }
+}

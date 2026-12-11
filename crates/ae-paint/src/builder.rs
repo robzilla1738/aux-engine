@@ -84,6 +84,7 @@ use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
 use crate::display::{DisplayItem, DisplayList, PaintPropertyTrees};
+use crate::properties::ClipNodeId;
 
 mod box_decoration;
 pub mod effects;
@@ -145,6 +146,15 @@ pub struct BuildDiagnostics {
     pub collapsed_table_borders: usize,
     /// Outline values that were present but not usable.
     pub unresolved_outlines: usize,
+    /// Image items emitted (`img` content and background tiles).
+    pub image_items: usize,
+    /// Image references that could not be painted (missing pixels, bad URL,
+    /// empty source). Never a placeholder; the box keeps its other paint.
+    pub unresolved_images: usize,
+    /// Solid column-rule rectangles emitted.
+    pub column_rule_items: usize,
+    /// Column rules whose color was present but not a resolvable color.
+    pub unresolved_column_rules: usize,
 }
 
 /// Stateful display-list builder over one fragment tree.
@@ -156,6 +166,7 @@ pub struct BuildDiagnostics {
 pub struct DisplayListBuilder<'a> {
     fragments: &'a FragmentTree,
     styles: &'a StyleMap,
+    images: Option<&'a crate::display::ImagePaintStore>,
     diagnostics: BuildDiagnostics,
     properties: PaintPropertyTrees,
     property_diagnostics: effects::PropertyDiagnostics,
@@ -169,6 +180,7 @@ impl<'a> DisplayListBuilder<'a> {
         Self {
             fragments,
             styles,
+            images: None,
             diagnostics: BuildDiagnostics::default(),
             properties: PaintPropertyTrees::new(),
             property_diagnostics: effects::PropertyDiagnostics::default(),
@@ -176,7 +188,27 @@ impl<'a> DisplayListBuilder<'a> {
         }
     }
 
-    /// Records the display list in paint order.
+    /// Creates a builder that can also paint raster images.
+    ///
+    /// `images` supplies decoded pixels for `img` fragments (by DOM slot) and
+    /// `background-image` URLs (resolved through the store); anything missing
+    /// stays unpainted with a typed diagnostic.
+    #[must_use]
+    pub fn with_images(
+        fragments: &'a FragmentTree,
+        styles: &'a StyleMap,
+        images: &'a crate::display::ImagePaintStore,
+    ) -> Self {
+        Self {
+            fragments,
+            styles,
+            images: Some(images),
+            diagnostics: BuildDiagnostics::default(),
+            properties: PaintPropertyTrees::new(),
+            property_diagnostics: effects::PropertyDiagnostics::default(),
+            text: text::TextDiagnostics::default(),
+        }
+    }
     ///
     /// Calling this again restarts from the beginning of the tree and rebuilds both the
     /// diagnostics counters and the property trees from scratch.
@@ -184,12 +216,14 @@ impl<'a> DisplayListBuilder<'a> {
     pub fn build(&mut self) -> DisplayList {
         let mut recorder = Recorder {
             styles: self.styles,
+            images: self.images,
             properties: PaintPropertyTrees::new(),
             diagnostics: BuildDiagnostics::default(),
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
             items: Vec::new(),
             index: 0,
+            clips_at: HashMap::new(),
         };
         recorder.walk(
             &self.fragments.root,
@@ -254,12 +288,17 @@ pub fn build_display_list(fragments: &FragmentTree, styles: &StyleMap) -> Displa
 /// One display-list recording pass: fragment cursor, counters, trees, and items.
 struct Recorder<'a> {
     styles: &'a StyleMap,
+    images: Option<&'a crate::display::ImagePaintStore>,
     properties: PaintPropertyTrees,
     diagnostics: BuildDiagnostics,
     property_diagnostics: effects::PropertyDiagnostics,
     text: text::TextDiagnostics,
     items: Vec<DisplayItem>,
     index: u32,
+    /// Children-clip of each element, saved when that element's fragment is
+    /// entered. An out-of-flow descendant whose containing block is an ancestor
+    /// of a clip reads the containing block's clip back (CSS 2.2 §11.1.1).
+    clips_at: HashMap<NodeSlot, Option<ClipNodeId>>,
 }
 
 impl Recorder<'_> {
@@ -271,10 +310,17 @@ impl Recorder<'_> {
     fn walk(
         &mut self,
         fragment: &Fragment,
-        context: effects::PropertyContext,
+        mut context: effects::PropertyContext,
         suppressed: bool,
         in_math: bool,
     ) {
+        // The box was parented under an opacity or filter ancestor. Its
+        // containing block's clip replaces the clips of the elements in between.
+        if let Some(cb) = fragment.clip_from
+            && let Some(clip) = self.clips_at.get(&cb).copied()
+        {
+            context.clip = clip;
+        }
         let slot = fragment_slot(self.index);
         self.index = self.index.saturating_add(1);
         self.diagnostics.fragments += 1;
@@ -289,6 +335,23 @@ impl Recorder<'_> {
 
         let mut children_context = context;
         let mut children_suppressed = suppressed;
+        // An effect fragment is the inline ancestor of a float. It installs that
+        // inline's opacity or filter and paints no box of its own.
+        // Spec: CSS Color 3 §3.2.
+        if matches!(fragment.kind, FragmentKind::Effect)
+            && let Some(style) = style
+        {
+            let plan = effects::resolve(style, fragment.rect, &mut self.property_diagnostics);
+            let installed = effects::install(
+                &plan,
+                context,
+                suppressed,
+                &mut self.properties,
+                &mut self.property_diagnostics,
+            );
+            children_context = installed.children;
+            children_suppressed = suppressed || installed.suppress_children;
+        }
         // Anonymous boxes are generated by layout and are not associated with an
         // element, so they have no background of their own even if a caller leaves a
         // style entry at their index (CSS 2.2 §9.2.1.1). The same holds for line
@@ -316,6 +379,7 @@ impl Recorder<'_> {
                         fragment,
                         slot,
                         style,
+                        self.images,
                         &mut self.diagnostics,
                         &mut self.items,
                     );
@@ -330,11 +394,17 @@ impl Recorder<'_> {
         }
 
         // A text fragment paints its shaped glyphs; it never contributes a box
-        // background. A suppressed ancestor property suppresses text as well.
+        // background and it does not install a property node of its own. It still
+        // paints inside the ancestor group: opacity, transform, clip, and scroll
+        // established by an element box apply to that element's text.
+        //
+        // Spec: CSS Color 3 §3.2 (opacity applies to the element as one group);
+        // CSS Transforms 1 §2 (a transform applies to the element and its descendants).
         if matches!(fragment.kind, FragmentKind::Text) {
             if suppressed {
                 self.text.hidden_text_fragments += 1;
             } else {
+                let start = self.items.len();
                 text::emit_text(
                     fragment,
                     slot,
@@ -343,12 +413,60 @@ impl Recorder<'_> {
                     &mut self.text,
                     &mut self.items,
                 );
+                for item in &mut self.items[start..] {
+                    item.transform = context.transform;
+                    item.clip = context.clip;
+                    item.effect = context.effect;
+                    item.scroll = context.scroll;
+                }
             }
+        }
+
+        self.paint_column_rule(fragment, slot, style, context, suppressed);
+
+        if let Some(node) = fragment.node {
+            self.clips_at.entry(node).or_insert(children_context.clip);
         }
 
         let child_in_math = in_math || matches!(fragment.kind, FragmentKind::Math);
         for child in &fragment.children {
             self.walk(child, children_context, children_suppressed, child_in_math);
+        }
+    }
+
+    /// A column rule is not a box. It paints in the parent's property context,
+    /// under the column content that follows it in the tree.
+    fn paint_column_rule(
+        &mut self,
+        fragment: &Fragment,
+        slot: NodeSlot,
+        style: Option<&Arc<ComputedStyle>>,
+        context: effects::PropertyContext,
+        suppressed: bool,
+    ) {
+        if !matches!(fragment.kind, FragmentKind::ColumnRule) {
+            return;
+        }
+        if suppressed {
+            return;
+        }
+        let Some(style) = style else {
+            self.diagnostics.unresolved_column_rules += 1;
+            return;
+        };
+        let start = self.items.len();
+        box_decoration::emit_column_rule(
+            fragment,
+            slot,
+            style,
+            &mut self.diagnostics,
+            &mut self.items,
+        );
+        for item in &mut self.items[start..] {
+            item.transform = context.transform;
+            item.clip = context.clip;
+            item.effect = context.effect;
+            item.scroll = context.scroll;
         }
     }
 }
@@ -371,7 +489,9 @@ fn is_box(kind: &FragmentKind) -> bool {
         FragmentKind::AnonymousBlock
         | FragmentKind::Line
         | FragmentKind::Text
-        | FragmentKind::MathRule => false,
+        | FragmentKind::MathRule
+        | FragmentKind::ColumnRule
+        | FragmentKind::Effect => false,
     }
 }
 

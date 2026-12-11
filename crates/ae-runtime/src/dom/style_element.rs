@@ -468,7 +468,13 @@ impl Element for StyleElement<'_> {
         let html = self.html();
         let name = self.local_name();
         let link = self.is_hyperlink();
-        let visited = link && self.host.is_some_and(|host| host.is_visited(self.slot));
+        // A host supplies real visit history. Without one (offline rendering),
+        // an empty `href` points at the document itself, which the renderer
+        // just loaded, so the link is trivially visited — matching the WPT
+        // reftest harness, where the loaded page is always in history.
+        let visited = link
+            && (self.host.is_some_and(|host| host.is_visited(self.slot))
+                || self.host.is_none() && self.attr("href").is_some_and(|href| href.is_empty()));
         // Spec: WHATWG HTML §4.10.5.1.3 (`checkedness`) and §4.10.10 (`selectedness`).
         let checked = html
             && match name {

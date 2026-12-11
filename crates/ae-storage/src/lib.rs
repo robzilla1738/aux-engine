@@ -15,7 +15,8 @@
 //! shorten a value to make it fit. This is not a WPT run and it does not claim
 //! `IndexedDB` throughput against Chromium.
 //!
-//! `WebCrypto` covers SHA-256, HMAC-SHA-256, and AES-GCM through `aws-lc-rs`.
+//! `WebCrypto` covers SHA digests, HMAC, HKDF, PBKDF2, AES-GCM, AES-CBC, AES-CTR,
+//! AES-KW, Ed25519, X25519, ECDSA P-256, and RSA-OAEP through `aws-lc-rs`.
 //! `WebAuthn` is a ceremony state machine with a software test authenticator,
 //! not a platform dialog. `FedCM` returns an identity assertion only after
 //! mediation allows it. Device reads stay hidden until the embedder grants them.

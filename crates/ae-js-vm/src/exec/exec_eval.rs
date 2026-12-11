@@ -2372,7 +2372,15 @@ impl<'gc> Interp<'gc> {
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
         let from = frame.pc;
         frame.pc = usize::try_from(pc).unwrap_or(usize::MAX);
-        self.jit_after_jump(from, pc)
+        self.jit_after_jump(from, pc)?;
+        // Host-driven minor-GC safepoint on loop backedges (SPEC.md §9).
+        // One long eval runs in one mutator epoch, so without an in-eval
+        // scavenge the nursery pins every dead string until the eval returns
+        // and Trusted Space mark slots exhaust (`requesting 8 bytes`).
+        if usize::try_from(pc).unwrap_or(usize::MAX) < from {
+            self.safepoint_poll()?;
+        }
+        Ok(())
     }
 
     pub(super) fn try_info(&self, index: usize) -> Result<TryView, Fail<'gc>> {

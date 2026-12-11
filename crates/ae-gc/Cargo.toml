@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 ae-base.workspace = true
 
+[dev-dependencies]
+loom = "0.7"
+
 [lints.rust]
 unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

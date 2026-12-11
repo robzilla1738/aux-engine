@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use ae_base::NodeSlot;
 use ae_css::selector::{SelectorList, parse_selector_list_str};
-use ae_dom::{Document, DomError, Namespace};
+use ae_dom::{Document, DomError};
 use ae_style::element::Element;
 use ae_style::matcher::{MatchingContext, matches_selector_list};
 
@@ -210,9 +210,13 @@ pub(crate) fn closest(
 
 /// `getElementsByTagName` (WHATWG DOM §4.2.6).
 ///
-/// `"*"` returns every descendant element. In an HTML document, HTML element names compare
-/// ASCII case-insensitively; elements in other namespaces compare case-sensitively
-/// (Selectors 4 §4.3 applies the same rule to type selectors).
+/// `"*"` returns every descendant element. Otherwise the query is matched
+/// against each candidate's qualified name (prefix included): in an HTML
+/// document the query is ASCII-lowercased first, so `"TABLE"` finds
+/// `<table>` but an HTML-namespace element literally named `"I"` matches
+/// neither `"I"` nor `"i"`; in a non-HTML document the query is used
+/// verbatim. A prefixed non-HTML name such as `"te:st"` only ever matches
+/// itself.
 ///
 /// # Errors
 /// Returns [`SelectorError::Dom`] when the tree cannot be read.
@@ -220,17 +224,21 @@ pub(crate) fn get_elements_by_tag_name(
     document: &Document,
     scope: NodeSlot,
     name: &str,
+    is_html_document: bool,
 ) -> Result<Vec<NodeSlot>, SelectorError> {
     let all = name == "*";
+    let folded: String;
+    let query = if is_html_document && !all {
+        folded = name.to_ascii_lowercase();
+        folded.as_str()
+    } else {
+        name
+    };
     let mut matches = Vec::new();
     for node in descendant_elements(document, scope)? {
         let keep = all || {
-            let local = document.element_local_name(node)?;
-            if document.element_namespace_uri(node)? == Some(Namespace::Html.as_uri()) {
-                local.eq_ignore_ascii_case(name)
-            } else {
-                local == name
-            }
+            let qualified = document.element_qualified_name(node)?;
+            qualified == query
         };
         if keep {
             matches.push(node);
@@ -455,16 +463,16 @@ mod tests {
         let sample = sample().map_err(SelectorError::Dom)?;
         let root = sample.document.root();
         assert_eq!(
-            get_elements_by_tag_name(&sample.document, root, "*")?.len(),
+            get_elements_by_tag_name(&sample.document, root, "*", true)?.len(),
             6,
             "html, body, div, section, span, em"
         );
         assert_eq!(
-            get_elements_by_tag_name(&sample.document, root, "DIV")?,
+            get_elements_by_tag_name(&sample.document, root, "DIV", true)?,
             vec![sample.div]
         );
         assert_eq!(
-            get_elements_by_tag_name(&sample.document, root, "div")?,
+            get_elements_by_tag_name(&sample.document, root, "div", true)?,
             vec![sample.div]
         );
         assert_eq!(

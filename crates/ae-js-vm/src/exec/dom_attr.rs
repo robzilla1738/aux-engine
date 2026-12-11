@@ -310,9 +310,12 @@ impl<'gc> Interp<'gc> {
 
     /// `Document.createAttribute(localName)`.
     ///
-    /// Spec: WHATWG DOM §4.9. The document is an HTML document, so the name is
-    /// ASCII-lowercased before the host validates it. The new attribute is
-    /// detached and has the empty-string value.
+    /// Spec: WHATWG DOM §4.9. An XML document keeps the name as given; an
+    /// HTML document ASCII-lowercases it first. The host validates the Name
+    /// production whole (no prefix extraction, no namespace checks): `"a:0"`,
+    /// `":"`, and `"~"` are all accepted and only a name that is not a
+    /// valid attribute local name throws `InvalidCharacterError`. The new
+    /// attribute is detached and has the empty-string value.
     pub(crate) fn dom_create_attribute(
         &mut self,
         this: Val<'gc>,
@@ -320,8 +323,19 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let document = self.dom_document_handle(this)?;
         let name = self.to_string(local_name)?;
-        let lowered = name.to_ascii_lowercase();
-        let attribute = self.dom_host_call(|host| host.create_attribute_ns(None, &lowered, ""))?;
+        if name.is_empty() {
+            return Err(self.dom_exception(
+                "InvalidCharacterError",
+                "the local name is not a valid DOM name",
+            ));
+        }
+        let is_html = self.dom_host_call(|host| host.document_is_html(document))?;
+        let folded = if is_html {
+            name.to_ascii_lowercase()
+        } else {
+            name
+        };
+        let attribute = self.dom_host_call(|host| host.create_attribute(&folded, ""))?;
         let cell = self.dom_attr_allocate(AttrParts {
             mode: ATTR_DETACHED,
             name: attribute.name,

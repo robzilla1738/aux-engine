@@ -3528,229 +3528,178 @@ impl Compiler {
         let mut private_installs: Vec<(String, PropKey, MethodKind)> = Vec::new();
         // Spec: proposal-decorators static extra initializers run after static
         // methods are assigned but before any static field or block runs.
-        // Methods are applied in their own pass so a static field earlier in
-        // source cannot seal that shared list before a later static method
-        // decorator calls `addInitializer`. The flag then fires the list ahead
-        // of the first static element; when the class has no static elements
-        // the list runs after the element loop instead.
+        // The flag fires the class-wide static list ahead of the first static
+        // element in source order; when the class has no static elements the
+        // list runs after the element loop instead.
         let mut static_inits_run = false;
-        for methods_first in [true, false] {
-            for element_index in 0..elements.len() {
-                let element = elements[element_index];
-                let is_method = matches!(element, ClassElement::Method { .. });
-                if is_method != methods_first {
-                    continue;
-                }
-                let key_temp = key_temps[element_index].clone();
-                let deco_regs = &element_deco_regs[element_index];
-                match element {
-                    ClassElement::Method {
-                        key,
-                        func,
-                        kind,
-                        is_static,
-                        decorators: _,
-                    } => {
-                        let home = if *is_static { ctor } else { proto };
-                        let method = self.compile_method(func, *kind)?;
-                        // Spec: proposal-decorators method/getter/setter decorators.
-                        //
-                        // Each decorator runs as `(value, context)` with
-                        // `context = { kind, name, static, private, access,
-                        // addInitializer }`. Instance-element initializers collect
-                        // into the class-wide instance list (run at construction
-                        // before fields); static-element initializers collect into
-                        // the class-wide static list (run at definition before
-                        // static fields). `access.get` observes the finished
-                        // method via a hidden binding updated after application.
-                        let method = if deco_regs.is_empty() {
-                            self.apply_decorators(deco_regs, method, None)?
-                        } else {
-                            let kind_str = match kind {
-                                MethodKind::Method => "method",
-                                MethodKind::Getter => "getter",
-                                MethodKind::Setter => "setter",
-                            };
-                            let name_reg = self.decorator_name_reg(key, key_temp.as_deref())?;
-                            let is_private = matches!(key, PropKey::Private(_));
-                            static NEXT_FINAL: std::sync::atomic::AtomicU64 =
-                                std::sync::atomic::AtomicU64::new(1);
-                            let final_name = format!(
-                                "\u{200c}df{}",
-                                NEXT_FINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            );
-                            self.declare(&final_name, DECL_LET)?;
-                            self.init_name(&final_name, method)?;
-                            let access = match kind {
-                                MethodKind::Method => {
-                                    let func = self.compile_access_get_method(&final_name)?;
-                                    let reg = self.closure_here(func)?;
-                                    Some(self.make_access_object(Some(reg), None)?)
-                                }
-                                MethodKind::Getter => {
-                                    let func = self.compile_access_call_getter(&final_name)?;
-                                    let reg = self.closure_here(func)?;
-                                    Some(self.make_access_object(Some(reg), None)?)
-                                }
-                                MethodKind::Setter => {
-                                    let func = self.compile_access_call_setter(&final_name)?;
-                                    let reg = self.closure_here(func)?;
-                                    Some(self.make_access_object(None, Some(reg))?)
-                                }
-                            };
-                            let list = if *is_static {
-                                static_method_inits.as_ref()
-                            } else {
-                                instance_method_inits.as_ref()
-                            };
-                            let method = if let Some((list, func)) = list {
-                                self.apply_decorators(
-                                    deco_regs,
-                                    method,
-                                    Some((
-                                        kind_str,
-                                        name_reg,
-                                        Some(*is_static),
-                                        Some(is_private),
-                                        access,
-                                        list,
-                                        *func,
-                                    )),
-                                )?
-                            } else {
-                                self.apply_decorators(deco_regs, method, None)?
-                            };
-                            self.set_name(&final_name, method)?;
-                            method
+        let mut element_temps = key_temps.into_iter();
+        for (element_index, element) in elements.into_iter().enumerate() {
+            let key_temp = element_temps.next().flatten();
+            let deco_regs = &element_deco_regs[element_index];
+            match element {
+                ClassElement::Method {
+                    key,
+                    func,
+                    kind,
+                    is_static,
+                    decorators: _,
+                } => {
+                    let home = if *is_static { ctor } else { proto };
+                    let method = self.compile_method(func, *kind)?;
+                    // Spec: proposal-decorators method/getter/setter decorators.
+                    //
+                    // Each decorator runs as `(value, context)` with
+                    // `context = { kind, name, static, private, access,
+                    // addInitializer }`. Instance-element initializers collect
+                    // into the class-wide instance list (run at construction
+                    // before fields); static-element initializers collect into
+                    // the class-wide static list (run at definition before
+                    // static fields). `access.get` observes the finished
+                    // method via a hidden binding updated after application.
+                    let method = if deco_regs.is_empty() {
+                        self.apply_decorators(deco_regs, method, None)?
+                    } else {
+                        let kind_str = match kind {
+                            MethodKind::Method => "method",
+                            MethodKind::Getter => "getter",
+                            MethodKind::Setter => "setter",
                         };
-                        self.emit(Op::SetHome { func: method, home });
-                        // Private methods are immutable bindings (ECMA-262 §15.7.1
-                        // PrivateSet step 4): install them non-writable so the
-                        // write path can detect assignment attempts exactly.
-                        let private_method = matches!(key, PropKey::Private(_));
-                        if private_method && !*is_static {
-                            // ECMA-262 §9.2.7 InitializeInstanceElements: instance
-                            // private methods and accessors install per-instance
-                            // during construction — not on the prototype at class
-                            // definition time. The closure object itself is created
-                            // once here and shared across every instance; the
-                            // hidden lexical temp carries it to the per-instance
-                            // installer, which runs ahead of the field
-                            // initializers.
-                            let temp = format!("\u{200c}pm{temp_index}");
-                            temp_index += 1;
-                            self.declare(&temp, DECL_LET)?;
-                            self.init_name(&temp, method)?;
-                            private_installs.push((temp, key.clone(), *kind));
-                            continue;
-                        }
-                        let key = self.compile_key_hoisted(key, key_temp.as_deref())?;
-                        if *is_static {
-                            self.emit(Op::CheckStaticKey { key });
-                        }
-                        match kind {
+                        let name_reg = self.decorator_name_reg(key, key_temp.as_deref())?;
+                        let is_private = matches!(key, PropKey::Private(_));
+                        static NEXT_FINAL: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let final_name = format!(
+                            "\u{200c}df{}",
+                            NEXT_FINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        );
+                        self.declare(&final_name, DECL_LET)?;
+                        self.init_name(&final_name, method)?;
+                        let access = match kind {
+                            MethodKind::Method => {
+                                let func = self.compile_access_get_method(&final_name)?;
+                                let reg = self.closure_here(func)?;
+                                Some(self.make_access_object(Some(reg), None)?)
+                            }
                             MethodKind::Getter => {
-                                self.emit(Op::DefGetter {
-                                    obj: home,
-                                    key,
-                                    src: method,
-                                    enumerable: 0,
-                                });
+                                let func = self.compile_access_call_getter(&final_name)?;
+                                let reg = self.closure_here(func)?;
+                                Some(self.make_access_object(Some(reg), None)?)
                             }
                             MethodKind::Setter => {
-                                self.emit(Op::DefSetter {
-                                    obj: home,
-                                    key,
-                                    src: method,
-                                    enumerable: 0,
-                                });
+                                let func = self.compile_access_call_setter(&final_name)?;
+                                let reg = self.closure_here(func)?;
+                                Some(self.make_access_object(None, Some(reg))?)
                             }
-                            MethodKind::Method => {
-                                self.emit(Op::DefMethod {
-                                    obj: home,
-                                    key,
-                                    src: method,
-                                    attrs: if private_method { 0b1100 } else { 0b1101 },
-                                });
-                            }
-                        }
-                    }
-                    ClassElement::Field {
-                        key,
-                        init,
-                        is_static,
-                        decorators: _,
-                        auto,
-                    } => {
-                        // Spec: proposal-decorators field decorators and extra
-                        // initializers.
-                        //
-                        // Each decorator runs as `(undefined, context)` with
-                        // `context = { kind: "field", name, static, private,
-                        // addInitializer }`. Returned initializer functions chain
-                        // closest-first over the field value; `addInitializer`
-                        // functions collect into a per-field list that runs
-                        // immediately after this field initializes, with `this`
-                        // set to the instance (or the constructor when static).
-                        // The list seals right after application so late adds
-                        // throw; per-construction runs use the noseal path.
-                        let field_inits_list = if deco_regs.is_empty() {
-                            None
-                        } else {
-                            let list = self.new_decor_init_list()?;
-                            let func = self.compile_add_initializer_fn(&list)?;
-                            Some((list, func))
                         };
-                        // Spec: proposal-decorators auto-accessors use the
-                        // accessor calling convention (`{ get, set }` in,
-                        // `{ get, set, init }` out), never the field convention.
-                        if *auto {
-                            if let Some((list, func)) = field_inits_list.as_ref() {
-                                self.compile_decorated_auto_field(
-                                    key,
-                                    init.as_ref(),
-                                    *is_static,
-                                    key_temp.as_deref(),
-                                    ctor,
-                                    proto,
-                                    &mut field_inits,
-                                    deco_regs,
-                                    list,
-                                    *func,
-                                )?;
-                                continue;
-                            }
-                        }
-                        let extras = if let Some((list, func)) = field_inits_list.as_ref() {
-                            let name_reg = self.decorator_name_reg(key, key_temp.as_deref())?;
-                            let is_private = matches!(key, PropKey::Private(_));
-                            // Spec: proposal-decorators field `access` observes the
-                            // finished storage directly from the receiver.
-                            let get_fn = self.compile_access_get_field(key, key_temp.as_deref())?;
-                            let get_reg = self.closure_here(get_fn)?;
-                            let set_fn = self.compile_access_set_field(key, key_temp.as_deref())?;
-                            let set_reg = self.closure_here(set_fn)?;
-                            let access = self.make_access_object(Some(get_reg), Some(set_reg))?;
-                            let temps = self.apply_field_decorators(
+                        let list = if *is_static {
+                            static_method_inits.as_ref()
+                        } else {
+                            instance_method_inits.as_ref()
+                        };
+                        let method = if let Some((list, func)) = list {
+                            self.apply_decorators(
                                 deco_regs,
+                                method,
                                 Some((
-                                    "field",
+                                    kind_str,
                                     name_reg,
                                     Some(*is_static),
                                     Some(is_private),
-                                    Some(access),
+                                    access,
                                     list,
                                     *func,
                                 )),
-                            )?;
-                            self.emit_seal_inits(list)?;
-                            temps
+                            )?
                         } else {
-                            self.apply_field_decorators(deco_regs, None)?
+                            self.apply_decorators(deco_regs, method, None)?
                         };
-                        let field_inits_ref = field_inits_list.as_ref().map(|(list, _)| list);
-                        if *auto {
-                            self.compile_auto_field(
+                        self.set_name(&final_name, method)?;
+                        method
+                    };
+                    self.emit(Op::SetHome { func: method, home });
+                    // Private methods are immutable bindings (ECMA-262 §15.7.1
+                    // PrivateSet step 4): install them non-writable so the
+                    // write path can detect assignment attempts exactly.
+                    let private_method = matches!(key, PropKey::Private(_));
+                    if private_method && !*is_static {
+                        // ECMA-262 §9.2.7 InitializeInstanceElements: instance
+                        // private methods and accessors install per-instance
+                        // during construction — not on the prototype at class
+                        // definition time. The closure object itself is created
+                        // once here and shared across every instance; the
+                        // hidden lexical temp carries it to the per-instance
+                        // installer, which runs ahead of the field
+                        // initializers.
+                        let temp = format!("\u{200c}pm{temp_index}");
+                        temp_index += 1;
+                        self.declare(&temp, DECL_LET)?;
+                        self.init_name(&temp, method)?;
+                        private_installs.push((temp, key.clone(), *kind));
+                        continue;
+                    }
+                    let key = self.compile_key_hoisted(key, key_temp.as_deref())?;
+                    if *is_static {
+                        self.emit(Op::CheckStaticKey { key });
+                    }
+                    match kind {
+                        MethodKind::Getter => {
+                            self.emit(Op::DefGetter {
+                                obj: home,
+                                key,
+                                src: method,
+                                enumerable: 0,
+                            });
+                        }
+                        MethodKind::Setter => {
+                            self.emit(Op::DefSetter {
+                                obj: home,
+                                key,
+                                src: method,
+                                enumerable: 0,
+                            });
+                        }
+                        MethodKind::Method => {
+                            self.emit(Op::DefMethod {
+                                obj: home,
+                                key,
+                                src: method,
+                                attrs: if private_method { 0b1100 } else { 0b1101 },
+                            });
+                        }
+                    }
+                }
+                ClassElement::Field {
+                    key,
+                    init,
+                    is_static,
+                    decorators: _,
+                    auto,
+                } => {
+                    // Spec: proposal-decorators field decorators and extra
+                    // initializers.
+                    //
+                    // Each decorator runs as `(undefined, context)` with
+                    // `context = { kind: "field", name, static, private,
+                    // addInitializer }`. Returned initializer functions chain
+                    // closest-first over the field value; `addInitializer`
+                    // functions collect into a per-field list that runs
+                    // immediately after this field initializes, with `this`
+                    // set to the instance (or the constructor when static).
+                    // The list seals right after application so late adds
+                    // throw; per-construction runs use the noseal path.
+                    let field_inits_list = if deco_regs.is_empty() {
+                        None
+                    } else {
+                        let list = self.new_decor_init_list()?;
+                        let func = self.compile_add_initializer_fn(&list)?;
+                        Some((list, func))
+                    };
+                    // Spec: proposal-decorators auto-accessors use the
+                    // accessor calling convention (`{ get, set }` in,
+                    // `{ get, set, init }` out), never the field convention.
+                    if *auto {
+                        if let Some((list, func)) = field_inits_list.as_ref() {
+                            self.compile_decorated_auto_field(
                                 key,
                                 init.as_ref(),
                                 *is_static,
@@ -3758,90 +3707,96 @@ impl Compiler {
                                 ctor,
                                 proto,
                                 &mut field_inits,
-                                &extras,
-                                field_inits_ref,
+                                deco_regs,
+                                list,
+                                *func,
                             )?;
                             continue;
                         }
-                        let init_idx = self.compile_field_fn(
+                    }
+                    let extras = if let Some((list, func)) = field_inits_list.as_ref() {
+                        let name_reg = self.decorator_name_reg(key, key_temp.as_deref())?;
+                        let is_private = matches!(key, PropKey::Private(_));
+                        // Spec: proposal-decorators field `access` observes the
+                        // finished storage directly from the receiver.
+                        let get_fn = self.compile_access_get_field(key, key_temp.as_deref())?;
+                        let get_reg = self.closure_here(get_fn)?;
+                        let set_fn = self.compile_access_set_field(key, key_temp.as_deref())?;
+                        let set_reg = self.closure_here(set_fn)?;
+                        let access = self.make_access_object(Some(get_reg), Some(set_reg))?;
+                        let temps = self.apply_field_decorators(
+                            deco_regs,
+                            Some((
+                                "field",
+                                name_reg,
+                                Some(*is_static),
+                                Some(is_private),
+                                Some(access),
+                                list,
+                                *func,
+                            )),
+                        )?;
+                        self.emit_seal_inits(list)?;
+                        temps
+                    } else {
+                        self.apply_field_decorators(deco_regs, None)?
+                    };
+                    let field_inits_ref = field_inits_list.as_ref().map(|(list, _)| list);
+                    if *auto {
+                        self.compile_auto_field(
                             key,
                             init.as_ref(),
+                            *is_static,
                             key_temp.as_deref(),
+                            ctor,
+                            proto,
+                            &mut field_inits,
                             &extras,
                             field_inits_ref,
                         )?;
-                        // Computed static field keys face the same `prototype`
-                        // ban as methods — validate the hoisted key before the
-                        // initializer runs (ECMA-262 §15.7.14). Literal keys
-                        // already error at parse time.
-                        if *is_static {
-                            if let Some(temp) = key_temp.as_deref() {
-                                let key_name = self.name_id(temp)?;
-                                let key_reg = self.reg()?;
-                                self.emit(Op::GetName {
-                                    dst: key_reg,
-                                    name: key_name,
-                                });
-                                self.emit(Op::CheckStaticKey { key: key_reg });
-                            }
-                        }
-                        if *is_static {
-                            if !static_inits_run {
-                                if let Some((list, _)) = static_method_inits.as_ref() {
-                                    self.emit_run_inits(list, ctor)?;
-                                }
-                                static_inits_run = true;
-                            }
-                            self.emit(Op::ArgMark);
-                            let call = self.reg()?;
-                            let func = self.reg()?;
-                            let id = u32::try_from(init_idx)
-                                .map_err(|_| err("function index overflow"))?;
-                            self.emit(Op::Closure {
-                                dst: func,
-                                func: id,
+                        continue;
+                    }
+                    let init_idx = self.compile_field_fn(
+                        key,
+                        init.as_ref(),
+                        key_temp.as_deref(),
+                        &extras,
+                        field_inits_ref,
+                    )?;
+                    // Computed static field keys face the same `prototype`
+                    // ban as methods — validate the hoisted key before the
+                    // initializer runs (ECMA-262 §15.7.14). Literal keys
+                    // already error at parse time.
+                    if *is_static {
+                        if let Some(temp) = key_temp.as_deref() {
+                            let key_name = self.name_id(temp)?;
+                            let key_reg = self.reg()?;
+                            self.emit(Op::GetName {
+                                dst: key_reg,
+                                name: key_name,
                             });
-                            // Static field initializers home-bind to the class
-                            // constructor itself so `super` resolves against the
-                            // superclass static surface (ECMA-262 §15.7.14).
-                            self.emit(Op::SetHome { func, home: ctor });
-                            self.emit(Op::Call {
-                                dst: call,
-                                callee: func,
-                                this_reg: ctor,
-                                mode: CALL_METHOD,
-                            });
-                        } else {
-                            field_inits.push(
-                                u32::try_from(init_idx)
-                                    .map_err(|_| err("function index overflow"))?,
-                            );
+                            self.emit(Op::CheckStaticKey { key: key_reg });
                         }
                     }
-                    ClassElement::StaticBlock { body } => {
-                        // Static fields and blocks share one evaluation order —
-                        // textual — because both compile to immediate constructor-
-                        // receiver calls in element order (ECMA-262 §15.7.14).
+                    if *is_static {
                         if !static_inits_run {
                             if let Some((list, _)) = static_method_inits.as_ref() {
                                 self.emit_run_inits(list, ctor)?;
                             }
                             static_inits_run = true;
                         }
-                        let block_idx = self.compile_static_block_fn(body)?;
                         self.emit(Op::ArgMark);
                         let call = self.reg()?;
                         let func = self.reg()?;
                         let id =
-                            u32::try_from(block_idx).map_err(|_| err("function index overflow"))?;
+                            u32::try_from(init_idx).map_err(|_| err("function index overflow"))?;
                         self.emit(Op::Closure {
                             dst: func,
                             func: id,
                         });
-                        // ECMA-262 §15.7.14: the static block's [[HomeObject]] is
-                        // the class constructor itself — `super.x` inside the
-                        // block reads the heritage chain exactly as static
-                        // methods do.
+                        // Static field initializers home-bind to the class
+                        // constructor itself so `super` resolves against the
+                        // superclass static surface (ECMA-262 §15.7.14).
                         self.emit(Op::SetHome { func, home: ctor });
                         self.emit(Op::Call {
                             dst: call,
@@ -3849,7 +3804,43 @@ impl Compiler {
                             this_reg: ctor,
                             mode: CALL_METHOD,
                         });
+                    } else {
+                        field_inits.push(
+                            u32::try_from(init_idx).map_err(|_| err("function index overflow"))?,
+                        );
                     }
+                }
+                ClassElement::StaticBlock { body } => {
+                    // Static fields and blocks share one evaluation order —
+                    // textual — because both compile to immediate constructor-
+                    // receiver calls in element order (ECMA-262 §15.7.14).
+                    if !static_inits_run {
+                        if let Some((list, _)) = static_method_inits.as_ref() {
+                            self.emit_run_inits(list, ctor)?;
+                        }
+                        static_inits_run = true;
+                    }
+                    let block_idx = self.compile_static_block_fn(body)?;
+                    self.emit(Op::ArgMark);
+                    let call = self.reg()?;
+                    let func = self.reg()?;
+                    let id =
+                        u32::try_from(block_idx).map_err(|_| err("function index overflow"))?;
+                    self.emit(Op::Closure {
+                        dst: func,
+                        func: id,
+                    });
+                    // ECMA-262 §15.7.14: the static block's [[HomeObject]] is
+                    // the class constructor itself — `super.x` inside the
+                    // block reads the heritage chain exactly as static
+                    // methods do.
+                    self.emit(Op::SetHome { func, home: ctor });
+                    self.emit(Op::Call {
+                        dst: call,
+                        callee: func,
+                        this_reg: ctor,
+                        mode: CALL_METHOD,
+                    });
                 }
             }
         }

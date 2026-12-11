@@ -45,6 +45,10 @@ pub enum DisplayItemKind {
     /// Spec: CSS Text Decoration 4 §5.1 (underlines and overlines paint below the
     /// glyphs, line-throughs above them).
     GlyphRun(GlyphRun),
+    /// One raster image tile in local paint space.
+    ///
+    /// Spec: CSS Images 3 §5 (replaced content and background tiling).
+    Image(ImageTile),
 }
 
 impl DisplayItemKind {
@@ -55,7 +59,51 @@ impl DisplayItemKind {
             Self::SolidRect { rect, .. } | Self::LinearGradientRect { rect, .. } => Some(*rect),
             Self::FillPath { path, .. } => path.control_bounds(),
             Self::GlyphRun(run) => Some(run.bounds),
+            Self::Image(tile) => Some(tile.rect),
         }
+    }
+}
+
+/// One raster image tile: a destination rect plus shared source pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageTile {
+    /// Destination rectangle in local paint space (the image scales to cover it).
+    pub rect: Rect,
+    /// Shared source pixels (sRGB-encoded RGBA8).
+    pub image: std::sync::Arc<ae_raster::scene::Image>,
+}
+
+/// Resolves a raw `url()` reference to an [`ImagePaintStore`] key, or `None`.
+///
+/// The offline renderer binds this to its file roots; anything else (network
+/// hosts, data URLs the decoder rejects) stays unloadable by returning `None`.
+pub type UrlResolver = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Raster images available to paint, keyed by resolved URL.
+///
+/// The offline renderer decodes each referenced file once (applying any ICC
+/// profile) and shares the pixels between layout intrinsic sizing and paint.
+/// `by_slot` names the `img` element fragments; `resolve_url` maps a raw
+/// `url()` reference (as authored in `background-image`) to a `by_url` key.
+/// An empty store paints no images; every miss is a typed diagnostic, never a
+/// placeholder color.
+#[derive(Clone, Default)]
+pub struct ImagePaintStore {
+    /// Decoded pixels by resolved URL key.
+    pub by_url: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
+    /// `img` element fragment slots to their image URL key.
+    pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
+    /// Resolves a raw `url()` reference to a `by_url` key, or `None`.
+    pub resolve_url: Option<UrlResolver>,
+}
+
+impl std::fmt::Debug for ImagePaintStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImagePaintStore")
+            .field("by_url", &self.by_url.keys().collect::<Vec<_>>())
+            .field("by_slot", &self.by_slot)
+            .field("resolve_url", &self.resolve_url.is_some())
+            .finish()
     }
 }
 
@@ -167,6 +215,7 @@ pub fn hit_test(
         let hit = match &item.kind {
             DisplayItemKind::SolidRect { rect, .. }
             | DisplayItemKind::LinearGradientRect { rect, .. } => rect.contains(local),
+            DisplayItemKind::Image(tile) => tile.rect.contains(local),
             DisplayItemKind::FillPath {
                 path, fill_rule, ..
             } => {

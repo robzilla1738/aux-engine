@@ -614,3 +614,55 @@ Nothing from this pause was pushed. `cargo xtask verify` was not run.
 
 `worktrees/` and the `*.bundle` files stay untracked. The campaign ledger
 for the transfer checkout is `baseline-data/continuation-state.md`.
+
+## 17. Wrap-up for a fresh agent (2026-12-11)
+
+Sections 15 and 16 are history. Where they say a lane is unmerged, that
+the integration head is `15e17d117`, or that the three `ae-jit` tests are
+still failing, use this section instead.
+
+Aux chat `SUd33uo4WEqkDiOo` died while pausing. The code it had already
+committed is on `aux/integrate-frozen-n21-lanes-piO4kq` at `013eccd78`
+("Keep absolute and fixed boxes in the ancestor opacity group."). This
+transfer snapshot and aux-engine `main` both carry that engine tree.
+Worktrees under `.git/aux-worktrees/` are clean. Nothing here was pushed.
+
+`013eccd78` is 60 commits ahead of the previous snapshot `777293fd8`.
+After the `15e17d117` pause note it includes the WebCrypto primitive
+commit `4623e167f` (AES-CBC, AES-CTR, AES-KW, ECDSA P-256, RSA-OAEP in
+`ae-storage`; no JS or WebIDL surface), the flex/grid text-child layout
+commit `c03b4da68`, the JIT cache commit `8ab19e1f1`, and the css-color
+layout and paint commits through `013eccd78`.
+
+`8ab19e1f1` reports `cargo test -p ae-jit --lib` 93 passed and
+`cargo test -p ae-js-vm --lib property_cache` 7 passed. That is the
+commit's own report. This wrap-up did not re-run those tests. The three
+names in section 16 were the failures that commit claims to close.
+
+Latest css-color measurement, from the worker, receipt not committed
+(`/tmp/css-color-after-abs-opacity.json`): **258 pass, 9 fail, 0 error
+of 267**. The nine misses are `clip-opacity-out-of-flow.html` (channel
+delta 1; the runner ignores the test's fuzzy meta), `xyz-d50-004.html`
+(channel delta 1), `color-mix-non-srgb-001.html` (lab/lch gamut map),
+`canvas-change-opacity.html` (no canvas bitmap), `color-mix-basic-001.html`
+(no Web Animations), `body-opacity-0-to-1-stacking-context.html` and
+`filters-under-will-change-opacity.html` (external scripts are not
+fetched), and both selection Highlight pages (`onload` does not run).
+`composited-filters-under-opacity.html` passes. The same entry is the
+bottom of `baseline-data/continuation-state.md` before the wrap-up note.
+
+Not done, and not claimed:
+
+- `cargo xtask verify` on this head.
+- N21 acceptance.
+- A JS `crypto.subtle` surface. WebCrypto here is the primitive layer only.
+- The methods-before-fields `addInitializer` order from aux-engine
+  `d6b4b8fd9e`. That commit and `tests::decorator_add_initializer_timing`
+  stay in aux-engine history. This tree decorates class elements in
+  source order. Re-apply that commit's two-pass if that order is still
+  required. Do not expect the test on this tree.
+
+`worktrees/` and `*.bundle` at the transfer root stay untracked. Two
+bundles are over GitHub's file limit. Do not push, merge to `origin`,
+or start another swarm until `cargo xtask verify` has been run on this
+head on purpose.

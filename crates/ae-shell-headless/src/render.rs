@@ -3,13 +3,19 @@
 //! [`render_html`] runs the full render pipeline on a standalone HTML string:
 //!
 //! 1. Parse into [`ae_dom::Document`] (`set_document_html`).
-//! 2. Collect author styles (`<style>`, inline `style=`, inert `<link>`), then resolve the
+//! 2. Evaluate classic inline scripts in the production heap, then pump at most
+//!    32 animation frames so a `requestAnimationFrame` callback can change the
+//!    document before style and layout. A script exception is counted and does
+//!    not fail the page. The small embedder heap is not used: a document script
+//!    that builds a few hundred elements has to survive the animation-frame pump.
+//! 3. Collect author styles (`<style>`, inline `style=`, plus `<link>` when the
+//!    host supplied file roots), then resolve the
 //!    cascade with [`ae_render_tree::RenderTree`] and a viewport [`MediaEnvironment`].
-//! 3. Project the document onto a [`LayoutArena`] and lay it out under a viewport
+//! 4. Project the document onto a [`LayoutArena`] and lay it out under a viewport
 //!    [`ConstraintSpace`].
-//! 4. Build the paint style side table from each fragment's governing DOM slot
+//! 5. Build the paint style side table from each fragment's governing DOM slot
 //!    ([`ae_layout::Fragment::node`]), never by zipping layout node order with DOM order.
-//! 5. Record a [`DisplayListBuilder`] display list, lower it, rasterize it with the CPU
+//! 6. Record a [`DisplayListBuilder`] display list, lower it, rasterize it with the CPU
 //!    reference rasterizer, and encode the result as PNG.
 //!
 //! # Canvas size
@@ -23,31 +29,50 @@
 //! These are reported as typed errors or counted in [`RenderDiagnostics`]; none is
 //! approximated silently.
 //!
-//! - `ae-layout` records no computed style on a text fragment (`Fragment::node` is
-//!   `None`), so text runs are keyed with the nearest ancestor element's style. That is the
-//!   style that shaped the run only while no inline element intervenes; a styled nested
-//!   inline is not recoverable from the fragment tree at this revision.
+//! - Text fragments carry the element that owns the characters (`Fragment::node`).
+//!   `::first-line` recolors that text on the block's first line box unless an
+//!   element between the run and the originating block specified a concrete
+//!   `color`. A later line keeps the element color. Other pseudo-elements are
+//!   not painted.
 //! - Text rasterizes through `ae-raster`'s Tier A glyph atlas: `ae-text` draws each glyph
 //!   outline at the run's device size and the atlas caches the coverage mask by
 //!   `(face, size, glyph id)`. The atlas key has no variation coordinates, so a variable
 //!   face reports [`RenderError::Paint`] instead of drawing the wrong instance.
-//! - Decoration lines lower to solid rectangles. `double`, `dotted`, `dashed`, and `wavy`
-//!   need pattern or multi-stroke rasterization and report a typed paint error.
+//! - Text decoration lines lower to solid rectangles, double bands, dotted
+//!   and dashed patterns, and wavy sine ribbons.
 //! - `ae-codec` at this revision decodes PNG only. The encoder below writes a valid
-//!   non-interlaced 8-bit RGBA PNG using stored (uncompressed) DEFLATE blocks, so output
-//!   files are correct but larger than a compressed encoder would produce.
-//! - `<link rel=stylesheet>` stays inert: this entry point has no network loader. The
-//!   collection stage reports every inert styling element, and the count is exposed in
+//!   non-interlaced 8-bit RGBA PNG using one fixed-Huffman DEFLATE block: valid
+//!   for every decoder and an order of magnitude smaller than stored blocks on
+//!   flat reftest images.
+//! - Classic inline scripts run in tree order before style and layout. An
+//!   external `src` is not fetched. `type=module` and a non-JavaScript MIME
+//!   type are skipped. A script inside `<template>` does not run. `onload` is
+//!   not dispatched, and `document.write` during these scripts is not
+//!   implemented. A script inserted by an earlier script is not re-scanned.
+//!   XHTML rendering does not run scripts.
+//! - `<link rel=stylesheet>` resolves through [`RenderOptions::document_dir`]
+//!   and [`RenderOptions::server_root`] when set; with neither set every
+//!   `<link>` stays inert and is counted in
 //!   [`RenderDiagnostics::inert_stylesheets`].
+//! - `@font-face` `url()` sources load through those same roots and are
+//!   appended after the user-agent face. The `font-family` descriptor is the
+//!   family used for matching. A `unicode-range` other than the whole
+//!   codespace, a `local()` source, and `woff` / `woff2` are counted in
+//!   [`RenderDiagnostics::font_faces_skipped`] and are not given a substitute
+//!   face. An explicit `font-weight`, `font-style`, or `font-stretch`
+//!   descriptor is not yet the matching key; matching uses the font's own
+//!   tables.
 //!
 //! Spec: WHATWG HTML §13.2 (parsing), CSS Cascade 5 §6 (cascade), CSS 2.2 §9–§10 (box
 //! generation and layout), Aux Engine SPEC §13 (`PaintNG` display lists and raster).
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
+use ae_css::{FontFaceSource, Stylesheet, UnicodeRange};
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, FragmentTree, PhysicalRect};
 use ae_paint::{
@@ -60,9 +85,10 @@ use ae_raster::{
 };
 use ae_render_tree::RenderTree;
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
-use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
+use ae_runtime::dom::stylesheets::{FileLoader, NoLoader, collect_stylesheets};
+use ae_style::{ComputedStyle, PropertyValue};
 use ae_text::TextError;
-use ae_text::{FontQuery, FontSet, OutlineCommand, builtin_face};
+use ae_text::{Face, FontQuery, FontSet, OutlineCommand, builtin_face};
 
 /// Default layout viewport width in CSS pixels for [`RenderOptions`].
 pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1024.0;
@@ -79,27 +105,75 @@ const PNG_COLOR_TYPE_RGBA: u8 = 6;
 /// PNG bit depth 8 (PNG Specification §11.2.2).
 const PNG_BIT_DEPTH_8: u8 = 8;
 
+/// Animation-frame steps [`render_html`] pumps after classic scripts.
+///
+/// Two steps are enough for the nested `requestAnimationFrame` in
+/// `currentcolor-005`. The cap stops a callback that reschedules itself forever.
+const RENDER_ANIMATION_STEPS: usize = 32;
+
 /// Inputs for one offline render.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderOptions {
     /// Layout viewport width in CSS pixels (the containing block and `@media` width).
     pub viewport_width: f64,
-    /// Viewport height in CSS pixels. Layout height stays indefinite; this only feeds
-    /// media-query features.
+    /// Viewport height in CSS pixels. Layout height stays indefinite. Media
+    /// queries always see this height. When [`Self::canvas_covers_viewport`] is
+    /// set, the canvas is at least this tall.
     pub viewport_height: f64,
     /// Opaque or transparent canvas background. The document's own backgrounds paint over
     /// it.
     pub background: LinearColor,
+    /// Directory of the document being rendered, for relative external
+    /// references (`<link rel=stylesheet href>`, images, fonts). `None`
+    /// keeps every external reference inert (previous behavior).
+    pub document_dir: Option<PathBuf>,
+    /// File-system root for server-absolute (`/...`) references (WPT harness
+    /// parity). `None` keeps them inert.
+    pub server_root: Option<PathBuf>,
+    /// Augment the builtin face with system fonts for the generic families.
+    ///
+    /// Off by default: the builtin stays the only face, keeping every pixel
+    /// deterministic across hosts. When on, glyphs the builtin lacks fall
+    /// back to system faces (per-cluster fallback in `ae-text`) and
+    /// `sans-serif`/`serif`/`monospace` resolve to real faces; pixels then
+    /// depend on host fonts and must not be committed as goldens.
+    pub system_fonts: bool,
+    /// When set, each canvas edge is the larger of the layout root and the
+    /// viewport. The layout root stays the border box. Off by default so
+    /// fixture canvases stay the border box.
+    pub canvas_covers_viewport: bool,
 }
 
 impl RenderOptions {
     /// Options with a given viewport width and the default height and canvas background.
     #[must_use]
-    pub const fn new(viewport_width: f64) -> Self {
+    pub fn new(viewport_width: f64) -> Self {
         Self {
             viewport_width,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             background: LinearColor::WHITE,
+            document_dir: None,
+            server_root: None,
+            system_fonts: false,
+            canvas_covers_viewport: false,
+        }
+    }
+
+    /// Options that also resolve external references against the file roots.
+    #[must_use]
+    pub fn with_resource_dirs(
+        viewport_width: f64,
+        document_dir: Option<PathBuf>,
+        server_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            viewport_width,
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            background: LinearColor::WHITE,
+            document_dir,
+            server_root,
+            system_fonts: false,
+            canvas_covers_viewport: false,
         }
     }
 }
@@ -164,6 +238,18 @@ pub struct RenderDiagnostics {
     pub glyph_atlas_misses: usize,
     /// Raster commands after lowering.
     pub scene_commands: usize,
+    /// `@font-face` rules whose bytes were added to the font set.
+    pub font_faces_installed: usize,
+    /// Classic inline scripts evaluated before style and layout.
+    pub scripts_executed: usize,
+    /// Classic inline scripts whose evaluation reported an exception or host error.
+    pub script_errors: usize,
+    /// `@font-face` rules with a family and sources that were not installed.
+    ///
+    /// Counted when `unicode-range` is not the whole codespace, when no `url()`
+    /// source uses a format this renderer can parse, or when those bytes are
+    /// not a font. `local()` is not a loadable source here.
+    pub font_faces_skipped: usize,
     /// Paint builder coverage counters.
     pub paint: BuildDiagnostics,
 }
@@ -185,6 +271,13 @@ pub enum RenderError {
     Font(TextError),
     /// Canvas geometry or PNG encoding failed.
     Encode(String),
+    /// An XHTML document was not well-formed XML, or its tree could not be imported.
+    Xml(String),
+    /// The script realm, document host, or animation-frame pump failed.
+    ///
+    /// A script that throws does not use this variant. The page still paints,
+    /// and [`RenderDiagnostics::script_errors`] counts the throw.
+    Script(ae_runtime::RuntimeError),
 }
 
 impl fmt::Display for RenderError {
@@ -197,6 +290,8 @@ impl fmt::Display for RenderError {
             Self::Raster(error) => write!(f, "rasterization failed: {error}"),
             Self::Font(error) => write!(f, "font setup failed: {error}"),
             Self::Encode(message) => write!(f, "png encoding failed: {message}"),
+            Self::Xml(message) => write!(f, "xhtml parse failed: {message}"),
+            Self::Script(error) => write!(f, "script host failed: {error}"),
         }
     }
 }
@@ -209,19 +304,235 @@ impl std::error::Error for RenderError {
             Self::Paint(error) => Some(error),
             Self::Raster(error) => Some(error),
             Self::Font(error) => Some(error),
-            Self::Encode(_) => None,
+            Self::Encode(_) | Self::Xml(_) => None,
+            Self::Script(error) => Some(error),
         }
     }
 }
 
-/// Renders `html` to a PNG using `base` for the viewport and canvas background.
+/// Process-wide font set: the deterministic builtin face first, then system
+/// faces for the three generic families.
+///
+/// The builtin stays index zero, so every glyph it covers (all ASCII the
+/// goldens and reftests use) shapes exactly as before; system faces only
+/// supply glyphs the builtin lacks (per-cluster fallback in `ae-text`) and
+/// real matches for `sans-serif`/`serif`/`monospace`. Discovery runs once per
+/// process; a host without system fonts renders builtin-only.
+fn shared_fonts() -> &'static Arc<FontSet> {
+    static FONTS: std::sync::OnceLock<Arc<FontSet>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut faces = Vec::new();
+        if let Ok(builtin) = builtin_face() {
+            faces.push(builtin);
+        }
+        if let Ok(system) = ae_text::discover_system_fonts() {
+            for family in ["sans-serif", "serif", "monospace"] {
+                let query = ae_text::FontQuery {
+                    families: vec![family.to_owned()],
+                    ..Default::default()
+                };
+                if let Ok(face) = ae_text::load_matching_face(&system, &query) {
+                    faces.push(face);
+                }
+            }
+        }
+        Arc::new(FontSet::new(faces))
+    })
+}
+
+/// Decoded raster images referenced by one page: intrinsic sizes for layout
+/// plus shared pixels and URL resolution for paint.
+struct PageImages {
+    /// Intrinsic sizes for layout, keyed by `img` DOM slot.
+    intrinsic: std::collections::HashMap<NodeSlot, (u32, u32)>,
+    /// Paint store: shared pixels plus slot/URL resolution.
+    paint: ae_paint::ImagePaintStore,
+}
+
+/// Decodes every raster image the page references.
+///
+/// Walks `img[src]` elements and computed `background-image` URLs, resolving
+/// each through the file roots. PNG decodes through `ae-codec` with any
+/// embedded ICC profile applied; anything else stays unloadable and keeps
+/// the typed refusal its use site always produced.
+fn load_page_images(
+    document: &Document,
+    styles: &ae_render_tree::StyleMap,
+    base: &RenderOptions,
+) -> PageImages {
+    let loader = FileLoader::new(base.document_dir.clone(), base.server_root.clone());
+    let mut pixels: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>> =
+        std::collections::HashMap::new();
+    let mut by_slot: std::collections::HashMap<NodeSlot, String> = std::collections::HashMap::new();
+    let mut intrinsic: std::collections::HashMap<NodeSlot, (u32, u32)> =
+        std::collections::HashMap::new();
+    // Key URLs by their resolved absolute form so layout, paint, and the
+    // `background-image` resolver all name one decode.
+    let mut load_url = |raw: &str| -> Option<String> {
+        let key = loader.resolve(raw)?.to_string_lossy().into_owned();
+        if !pixels.contains_key(&key) {
+            let bytes = std::fs::read(&key).ok()?;
+            let (width, height, rgba) = decode_image_bytes(&bytes)?;
+            let image =
+                std::sync::Arc::new(ae_raster::scene::Image::new(width, height, rgba).ok()?);
+            pixels.insert(key.clone(), image);
+        }
+        Some(key)
+    };
+    collect_img_urls(document, &mut load_url, &mut by_slot);
+    for style in styles.map().values() {
+        for property in ["background-image", "background"] {
+            let Some(value) = style.get(property) else {
+                continue;
+            };
+            let ae_style::computed::PropertyValue::Tokens(tokens) = value else {
+                continue;
+            };
+            if let Some(url) = first_page_url(tokens) {
+                load_url(&url);
+            }
+        }
+    }
+    // Intrinsic sizes for layout come from the decoded pixels named above.
+    for (slot, key) in &by_slot {
+        if let Some(image) = pixels.get(key) {
+            intrinsic.insert(*slot, (image.width, image.height));
+        }
+    }
+    let document_dir = base.document_dir.clone();
+    let server_root = base.server_root.clone();
+    PageImages {
+        intrinsic,
+        paint: ae_paint::ImagePaintStore {
+            by_url: pixels,
+            by_slot,
+            resolve_url: Some(std::sync::Arc::new(move |href: &str| {
+                FileLoader::new(document_dir.clone(), server_root.clone())
+                    .resolve(href)
+                    .map(|path| path.to_string_lossy().into_owned())
+            })),
+        },
+    }
+}
+
+/// Decodes PNG bytes to straight RGBA8, applying an embedded ICC profile.
+fn decode_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let image = ae_codec::decode_png(bytes).ok()?;
+    let mut rgba = image.rgba().to_vec();
+    if let Ok(Some(profile)) = ae_codec::extract_icc_profile(bytes)
+        && let Ok(matrix) = ae_codec::parse_icc_profile(&profile)
+    {
+        matrix.apply_rgba(&mut rgba);
+    }
+    Some((image.width(), image.height(), rgba))
+}
+
+/// First `url()` reference in a token stream.
+fn first_page_url(tokens: &[ae_css::ComponentValue]) -> Option<String> {
+    for token in tokens {
+        match token {
+            ae_css::ComponentValue::PreservedToken(ae_css::Token::Url(url)) => {
+                return Some(url.clone());
+            }
+            ae_css::ComponentValue::Function { name, value }
+                if name.eq_ignore_ascii_case("url") =>
+            {
+                for arg in value {
+                    if let ae_css::ComponentValue::PreservedToken(ae_css::Token::String(text)) = arg
+                    {
+                        return Some(text.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Records `img[src]` URL keys by DOM slot for paint.
+fn collect_img_urls(
+    document: &Document,
+    load_url: &mut dyn FnMut(&str) -> Option<String>,
+    by_slot: &mut std::collections::HashMap<NodeSlot, String>,
+) {
+    fn walk(
+        document: &Document,
+        slot: NodeSlot,
+        load_url: &mut dyn FnMut(&str) -> Option<String>,
+        by_slot: &mut std::collections::HashMap<NodeSlot, String>,
+    ) {
+        let mut cursor = document.first_child(slot).ok().flatten();
+        while let Some(child) = cursor {
+            if document.node_type(child).ok() == Some(1)
+                && document.element_local_name(child).as_deref() == Ok("img")
+                && let Ok(Some(src)) = document.attribute(child, "src")
+                && let Some(key) = load_url(src)
+            {
+                by_slot.insert(child, key);
+            }
+            walk(document, child, load_url, by_slot);
+            cursor = document.next_sibling(child).ok().flatten();
+        }
+    }
+    walk(document, document.root(), load_url, by_slot);
+}
 ///
 /// # Errors
 /// Returns [`RenderError`] from the stage that rejected the document: HTML parse, stylesheet
 /// collection, layout, paint lowering, rasterization, or encoding. A stage this revision
 /// does not support returns its own typed error (for example
 /// [`PaintError::Unsupported`] for text), never an approximate page.
-pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, RenderError> {
+pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
+    let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
+    event_loop
+        .window()
+        .install_dom()
+        .map_err(RenderError::Script)?;
+    event_loop
+        .window()
+        .set_document_html(html)
+        .map_err(document_load_error)?;
+    let scripts = event_loop
+        .window()
+        .run_classic_scripts()
+        .map_err(RenderError::Script)?;
+    event_loop
+        .pump(RENDER_ANIMATION_STEPS)
+        .map_err(RenderError::Script)?;
+    let document = event_loop.window().document().ok_or(RenderError::Script(
+        ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
+    ))?;
+    let mut page = render_document(&document, base)?;
+    page.diagnostics.scripts_executed = scripts.executed;
+    page.diagnostics.script_errors = scripts.errors.len();
+    Ok(page)
+}
+
+/// A parse failure stays [`RenderError::Html`]. A realm failure is the script host.
+fn document_load_error(error: ae_runtime::RuntimeError) -> RenderError {
+    match error {
+        ae_runtime::RuntimeError::Dom(error) => RenderError::Html(error),
+        ae_runtime::RuntimeError::Realm(error) => {
+            RenderError::Script(ae_runtime::RuntimeError::Realm(error))
+        }
+    }
+}
+
+/// Renders one XHTML document.
+///
+/// The input is parsed as XML, so a stylesheet wrapped in `<![CDATA[ ... ]]>`
+/// is the style element's character data.
+///
+/// # Errors
+/// Returns [`RenderError::Xml`] when the document is not well-formed, and the
+/// same later-stage errors as [`render_html`].
+pub fn render_xhtml(xhtml: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
+    let document = ae_runtime::dom::document_from_xhtml(xhtml).map_err(RenderError::Xml)?;
+    render_document(&document, base)
+}
+
+fn render_document(document: &Document, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
     if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
         return Err(RenderError::Encode(format!(
             "viewport width must be finite and positive, got {}",
@@ -229,31 +540,57 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
         )));
     }
 
-    let mut document = Document::new().map_err(RenderError::Html)?;
-    document
-        .set_document_html(html)
-        .map_err(RenderError::Html)?;
-
-    let collected = collect_stylesheets(&document, &mut NoLoader).map_err(RenderError::Styles)?;
-    let media = media_environment(&base);
+    // External stylesheets resolve against the file roots when the host
+    // supplied them; otherwise every `<link>` stays inert (previous behavior).
+    // ICC color profiles (`@color-profile`) resolve the same way, rewriting
+    // literal `color(--name ...)` uses to computed sRGB before the cascade.
+    let (collected, loader) = if base.document_dir.is_some() || base.server_root.is_some() {
+        let mut loader = FileLoader::new(base.document_dir.clone(), base.server_root.clone());
+        let mut collected =
+            collect_stylesheets(document, &mut loader).map_err(RenderError::Styles)?;
+        collected.apply_color_profiles(&|href| loader.read_bytes(href));
+        (collected, Some(loader))
+    } else {
+        (
+            collect_stylesheets(document, &mut NoLoader).map_err(RenderError::Styles)?,
+            None,
+        )
+    };
+    let media = media_environment(base);
     let sheets = collected.sheets_matching(&media);
     let sheet_count = sheets.len();
-    let styles = RenderTree::build_with_sheets_and_media(&document, &sheets, media);
+    let styles = RenderTree::build_with_sheets_and_media(document, &sheets, media);
 
-    let face = builtin_face().map_err(RenderError::Font)?;
-    let fonts = Arc::new(FontSet::new(vec![face]));
-    let arena =
-        LayoutArena::build(&document, &styles, Arc::clone(&fonts)).map_err(RenderError::Layout)?;
+    let (fonts, font_faces_installed, font_faces_skipped) =
+        assemble_fonts(base.system_fonts, &sheets, loader.as_ref())?;
+    // Raster images are decoded once up front (applying any ICC profile):
+    // layout takes intrinsic sizes, paint takes shared pixels, and anything
+    // unloadable keeps the typed refusal it always produced.
+    let image_store = load_page_images(document, &styles, base);
+    let arena = LayoutArena::build_with_images(
+        document,
+        &styles,
+        Arc::clone(&fonts),
+        &image_store.intrinsic,
+    )
+    .map_err(RenderError::Layout)?;
     let laid = arena
         .layout(&ConstraintSpace::horizontal(base.viewport_width))
         .map_err(RenderError::Layout)?;
 
     let layout_root = laid.fragment_tree.root.rect;
-    let width = canvas_edge(layout_root.width)?;
-    let height = canvas_edge(layout_root.height)?;
+    let mut canvas_width = layout_root.width;
+    let mut canvas_height = layout_root.height;
+    if base.canvas_covers_viewport {
+        canvas_width = canvas_width.max(base.viewport_width);
+        canvas_height = canvas_height.max(base.viewport_height);
+    }
+    let width = canvas_edge(canvas_width)?;
+    let height = canvas_edge(canvas_height)?;
 
-    let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles);
-    let mut builder = DisplayListBuilder::new(&laid.fragment_tree, &paint_styles);
+    let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
+    let mut builder =
+        DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
     let display_list = builder.build();
     let mut text = GlyphText::new(Arc::clone(&fonts));
     let scene = ae_paint::lower_display_list_with_text(
@@ -289,6 +626,10 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
         glyph_atlas_hits: text.atlas.hits(),
         glyph_atlas_misses: text.atlas.misses(),
         scene_commands: scene.commands.len(),
+        font_faces_installed,
+        font_faces_skipped,
+        scripts_executed: 0,
+        script_errors: 0,
         paint: *builder.diagnostics(),
     };
 
@@ -299,6 +640,99 @@ pub fn render_html(html: &str, base: RenderOptions) -> Result<RenderedPage, Rend
         layout_root,
         diagnostics,
     })
+}
+
+/// User-agent faces first, then authored `@font-face` rules from `sheets`.
+///
+/// Spec: CSS Fonts Level 4 §4.1–§4.3 and §5.2. The user-agent face stays at
+/// index 0 so an unmatched family still falls back to it. An authored face is
+/// appended, and ties keep the earlier face.
+fn assemble_fonts(
+    system_fonts: bool,
+    sheets: &[Arc<Stylesheet>],
+    loader: Option<&FileLoader>,
+) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
+    let mut fonts = if system_fonts {
+        shared_fonts().as_ref().clone()
+    } else {
+        FontSet::new(vec![builtin_face().map_err(RenderError::Font)?])
+    };
+    let (installed, skipped) = loader.map_or((0, 0), |loader| {
+        install_authored_faces(&mut fonts, sheets, loader)
+    });
+    Ok((Arc::new(fonts), installed, skipped))
+}
+
+/// Loads each valid `@font-face` whose `src` this renderer can read.
+///
+/// A rule whose `unicode-range` is not the whole codespace is skipped: the
+/// matcher has no per-face range, and installing the face would paint glyphs
+/// the descriptor excludes. `local()` and unsupported `format()` hints are
+/// skipped the same way. The first parseable `url()` wins, which is the
+/// source-list order in CSS Fonts Level 4 §4.3.
+fn install_authored_faces(
+    fonts: &mut FontSet,
+    sheets: &[Arc<Stylesheet>],
+    loader: &FileLoader,
+) -> (usize, usize) {
+    let mut installed = 0;
+    let mut skipped = 0;
+    for sheet in sheets {
+        for rule in &sheet.font_faces {
+            let descriptors = rule.parse_descriptors();
+            if !descriptors.is_valid() {
+                continue;
+            }
+            if !covers_whole_codespace(&descriptors.unicode_ranges) {
+                skipped += 1;
+                continue;
+            }
+            let Some(family) = descriptors.family.clone() else {
+                continue;
+            };
+            let Some(bytes) = load_face_bytes(&descriptors.sources, loader) else {
+                skipped += 1;
+                continue;
+            };
+            match Face::from_bytes_named(&bytes, 0, Some(family)) {
+                Ok(face) => {
+                    fonts.push(face);
+                    installed += 1;
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+    }
+    (installed, skipped)
+}
+
+/// `unicode-range` initial value, or one interval covering every code point.
+fn covers_whole_codespace(ranges: &[UnicodeRange]) -> bool {
+    ranges.is_empty() || (ranges.len() == 1 && ranges[0] == UnicodeRange::FULL)
+}
+
+/// First `url()` whose `format()` hint this renderer can parse, as raw bytes.
+fn load_face_bytes(sources: &[FontFaceSource], loader: &FileLoader) -> Option<Vec<u8>> {
+    for source in sources {
+        let FontFaceSource::Url { url, formats, .. } = source else {
+            continue;
+        };
+        if !formats.is_empty() && !formats.iter().any(|format| format_is_sfnt(format)) {
+            continue;
+        }
+        if let Some(bytes) = loader.read_bytes(url) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// `format()` keywords Skrifa can read. `woff` and `woff2` are not among them.
+fn format_is_sfnt(format: &str) -> bool {
+    matches!(
+        format.to_ascii_lowercase().as_str(),
+        "truetype" | "opentype" | "collection"
+    )
 }
 
 /// Text resources for one render: the layout font set plus the glyph atlas.
@@ -486,77 +920,246 @@ struct StyleKeying {
     missing_element_styles: usize,
 }
 
+/// `::first-line` color active for the fragment currently being keyed.
+#[derive(Clone)]
+struct FirstLine {
+    style: Arc<ComputedStyle>,
+    originating: NodeSlot,
+    /// Set once the block's first line box has been found.
+    active: bool,
+}
+
+struct KeyCtx<'a> {
+    document: &'a Document,
+    cascade: &'a ae_render_tree::StyleMap,
+    styles: &'a mut ae_paint::StyleMap,
+    keying: &'a mut StyleKeying,
+    index: &'a mut u32,
+}
+
 /// Builds the paint style side table keyed by fragment pre-order slot.
 ///
-/// A fragment's own DOM slot ([`Fragment::node`]) supplies its style. Text fragments carry
-/// no slot, so they inherit the nearest ancestor element's style (see the module gaps).
+/// A fragment's own DOM slot ([`Fragment::node`]) supplies its style. Text on a
+/// block's first line box takes that block's `::first-line` color when no
+/// element between the text and the block specified a concrete `color`.
 fn paint_styles(
     tree: &FragmentTree,
     cascade: &ae_render_tree::StyleMap,
+    document: &Document,
 ) -> (ae_paint::StyleMap, StyleKeying) {
     let mut styles = ae_paint::StyleMap::new();
     let mut keying = StyleKeying::default();
     let mut index = 0u32;
-    key_fragment(
-        &tree.root,
-        None,
+    let mut ctx = KeyCtx {
+        document,
         cascade,
-        &mut styles,
-        &mut keying,
-        &mut index,
-    );
+        styles: &mut styles,
+        keying: &mut keying,
+        index: &mut index,
+    };
+    key_fragment(&tree.root, None, None, &mut ctx);
     (styles, keying)
 }
 
 /// Keys one fragment and recurses into its children in pre-order.
+///
+/// Returns whether this subtree consumed a still-seeking ancestor first line.
+/// An element box starts its own search and does not consume its ancestor's.
 fn key_fragment(
     fragment: &Fragment,
     inherited: Option<NodeSlot>,
-    cascade: &ae_render_tree::StyleMap,
-    styles: &mut ae_paint::StyleMap,
-    keying: &mut StyleKeying,
-    index: &mut u32,
-) {
-    let slot = ae_paint::fragment_slot(*index);
+    incoming: Option<FirstLine>,
+    ctx: &mut KeyCtx<'_>,
+) -> bool {
+    let slot = ae_paint::fragment_slot(*ctx.index);
     // The display-list recorder counts exactly one index per fragment and saturates the
     // same way, so the two walks cannot diverge on an adversarial tree.
-    *index = index.saturating_add(1);
-    keying.fragments = keying.fragments.saturating_add(1);
+    *ctx.index = ctx.index.saturating_add(1);
+    ctx.keying.fragments = ctx.keying.fragments.saturating_add(1);
 
     let governing = if let Some(node) = fragment.node {
-        match cascade.style(node) {
+        match ctx.cascade.style(node) {
             Some(style) => {
-                styles.insert(slot, Arc::clone(style));
-                keying.element_fragments = keying.element_fragments.saturating_add(1);
+                ctx.styles.insert(slot, Arc::clone(style));
+                ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
             }
             None => {
-                keying.missing_element_styles = keying.missing_element_styles.saturating_add(1);
+                ctx.keying.missing_element_styles =
+                    ctx.keying.missing_element_styles.saturating_add(1);
             }
         }
         Some(node)
     } else {
         if matches!(fragment.kind, FragmentKind::Text) {
-            match inherited.and_then(|node| cascade.style(node)) {
+            match inherited.and_then(|node| ctx.cascade.style(node)) {
                 Some(style) => {
-                    styles.insert(slot, Arc::clone(style));
-                    keying.text_fragments = keying.text_fragments.saturating_add(1);
+                    ctx.styles.insert(slot, Arc::clone(style));
+                    ctx.keying.text_fragments = ctx.keying.text_fragments.saturating_add(1);
                 }
                 None => {
-                    keying.text_without_style = keying.text_without_style.saturating_add(1);
+                    ctx.keying.text_without_style = ctx.keying.text_without_style.saturating_add(1);
                 }
             }
         }
         inherited
     };
+    recolor_first_line(fragment, inherited, incoming.as_ref(), slot, ctx);
 
-    for child in &fragment.children {
-        key_fragment(child, governing, cascade, styles, keying, index);
+    if element_box(&fragment.kind) {
+        let seeking = fragment.node.and_then(|node| {
+            ctx.cascade.first_line(node).map(|style| FirstLine {
+                style: Arc::clone(style),
+                originating: node,
+                active: false,
+            })
+        });
+        walk_first_line(fragment, governing, seeking, ctx);
+        return false;
     }
+    match fragment.kind {
+        FragmentKind::Line => {
+            let active = incoming.map(|mut line| {
+                line.active = true;
+                line
+            });
+            for child in &fragment.children {
+                key_fragment(child, governing, active.clone(), ctx);
+            }
+            false
+        }
+        FragmentKind::AnonymousBlock if incoming.as_ref().is_some_and(|line| !line.active) => {
+            walk_first_line(fragment, governing, incoming, ctx)
+        }
+        FragmentKind::AnonymousBlock => {
+            for child in &fragment.children {
+                key_fragment(child, governing, incoming.clone(), ctx);
+            }
+            false
+        }
+        _ => {
+            let pass = incoming.filter(|line| line.active);
+            for child in &fragment.children {
+                key_fragment(child, governing, pass.clone(), ctx);
+            }
+            false
+        }
+    }
+}
+
+/// Walks children while `seeking` is still looking for the first line box.
+fn walk_first_line(
+    fragment: &Fragment,
+    governing: Option<NodeSlot>,
+    mut seeking: Option<FirstLine>,
+    ctx: &mut KeyCtx<'_>,
+) -> bool {
+    let mut consumed = false;
+    for child in &fragment.children {
+        let (incoming, took_line) = assign_first_line(&mut seeking, child);
+        let nested = key_fragment(child, governing, incoming, ctx);
+        if took_line || (matches!(child.kind, FragmentKind::AnonymousBlock) && nested) {
+            seeking = None;
+            consumed = true;
+        }
+    }
+    consumed
+}
+
+/// The state a child receives from a block that is still seeking its first line.
+fn assign_first_line(
+    seeking: &mut Option<FirstLine>,
+    child: &Fragment,
+) -> (Option<FirstLine>, bool) {
+    let Some(arm) = seeking.clone() else {
+        return (None, false);
+    };
+    if arm.active {
+        return (Some(arm), false);
+    }
+    match child.kind {
+        FragmentKind::Line => {
+            let mut active = arm;
+            active.active = true;
+            *seeking = None;
+            (Some(active), true)
+        }
+        FragmentKind::AnonymousBlock => (Some(arm), false),
+        _ => (None, false),
+    }
+}
+
+fn element_box(kind: &FragmentKind) -> bool {
+    matches!(
+        kind,
+        FragmentKind::Block
+            | FragmentKind::Float { .. }
+            | FragmentKind::InlineBlock
+            | FragmentKind::Flex
+            | FragmentKind::Grid
+            | FragmentKind::Table
+            | FragmentKind::TableRow
+            | FragmentKind::TableCell
+            | FragmentKind::Math
+    )
+}
+
+fn recolor_first_line(
+    fragment: &Fragment,
+    inherited: Option<NodeSlot>,
+    line: Option<&FirstLine>,
+    slot: NodeSlot,
+    ctx: &mut KeyCtx<'_>,
+) {
+    let Some(line) = line.filter(|line| line.active) else {
+        return;
+    };
+    if !matches!(fragment.kind, FragmentKind::Text) {
+        return;
+    }
+    let Some(color) = first_line_text_color(fragment, inherited, line, ctx) else {
+        return;
+    };
+    let Some(style) = ctx.styles.get(&slot) else {
+        return;
+    };
+    if style.current_color() == color {
+        return;
+    }
+    let mut owned = (**style).clone();
+    owned
+        .properties
+        .insert("color".to_owned(), PropertyValue::Color(color));
+    ctx.styles.insert(slot, Arc::new(owned));
+}
+
+/// First-line color for this text, or `None` when a concrete specified color wins.
+fn first_line_text_color(
+    fragment: &Fragment,
+    inherited: Option<NodeSlot>,
+    line: &FirstLine,
+    ctx: &KeyCtx<'_>,
+) -> Option<ae_css::color::Rgba> {
+    let mut slot = fragment.node.or(inherited);
+    while let Some(current) = slot {
+        if current == line.originating {
+            return Some(line.style.current_color());
+        }
+        if ctx
+            .cascade
+            .style(current)
+            .is_some_and(|style| style.specifies_concrete_color())
+        {
+            return None;
+        }
+        slot = ctx.document.parent(current).ok().flatten();
+    }
+    None
 }
 
 /// Encodes straight RGBA8 pixels as a non-interlaced 8-bit PNG.
 ///
-/// The zlib stream uses stored DEFLATE blocks: valid for every decoder, at the cost of
+/// The zlib stream carries one fixed-Huffman DEFLATE block: valid for every
+/// decoder and far smaller than stored blocks on flat images (PNG §9.2).
 /// compression. `ae-codec` at this revision has no encoder (see the module gaps).
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
     let expected = rgba_len(width, height).ok_or_else(|| {
@@ -597,7 +1200,7 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
     let mut png = Vec::with_capacity(scanlines.len() + 64);
     png.extend_from_slice(&PNG_SIGNATURE);
     write_png_chunk(&mut png, *b"IHDR", &header)?;
-    write_png_chunk(&mut png, *b"IDAT", &zlib_stored(&scanlines)?)?;
+    write_png_chunk(&mut png, *b"IDAT", &zlib_fixed(&scanlines))?;
     write_png_chunk(&mut png, *b"IEND", &[])?;
     Ok(png)
 }
@@ -654,29 +1257,214 @@ fn crc32_table() -> [u32; 256] {
     table
 }
 
-/// zlib stream with stored DEFLATE blocks (RFC 1950 §2.2, RFC 1951 §3.2.4).
-fn zlib_stored(data: &[u8]) -> Result<Vec<u8>, RenderError> {
-    // CMF: deflate, 32 KiB window. FLG: no dictionary, fastest compression level.
-    let mut out = Vec::with_capacity(data.len() + data.len() / u16::MAX as usize * 5 + 16);
-    out.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0usize;
-    loop {
-        let remaining = data.len().saturating_sub(offset);
-        let chunk = remaining.min(usize::from(u16::MAX));
-        let final_block = chunk == remaining;
-        let len = u16::try_from(chunk)
-            .map_err(|_| RenderError::Encode("deflate block length overflows".to_owned()))?;
-        out.push(u8::from(final_block));
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(&data[offset..offset + chunk]);
-        offset = offset.saturating_add(chunk);
-        if final_block {
+/// zlib stream with one fixed-Huffman DEFLATE block (RFC 1950 §2.2, RFC 1951 §3.2.6).
+///
+/// Deterministic: one final block, greedy LZ77 against the last-seen position
+/// table, fixed code lengths. Decoders (including `ae-codec`) read it as any
+/// other deflate stream; flat reftest images shrink by an order of magnitude
+/// versus stored blocks while byte output stays a pure function of the pixels.
+fn zlib_fixed(data: &[u8]) -> Vec<u8> {
+    let mut out = BitWriter::new();
+    // CMF: deflate, 32 KiB window. FLG: default compression, FCHECK adjusted
+    // so the header is a multiple of 31.
+    out.bytes.extend_from_slice(&[0x78, 0x9C]);
+    // Final block, fixed Huffman codes.
+    out.bits(1, 1);
+    out.bits(0b01, 2);
+    deflate_fixed(data, &mut out);
+    // End-of-block symbol 256 is seven zero bits in the fixed code.
+    out.code(0, 7);
+    out.flush();
+    out.bytes.extend_from_slice(&adler32(data).to_be_bytes());
+    out.bytes
+}
+
+/// LSB-first bit writer for DEFLATE (RFC 1951 §3.1.1: codes pack low-bit first).
+struct BitWriter {
+    bytes: Vec<u8>,
+    current: u32,
+    filled: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            current: 0,
+            filled: 0,
+        }
+    }
+
+    fn bits(&mut self, value: u32, count: u32) {
+        self.current |= value << self.filled;
+        self.filled += count;
+        while self.filled >= 8 {
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = (self.current & 0xFF) as u8;
+            self.bytes.push(byte);
+            self.current >>= 8;
+            self.filled -= 8;
+        }
+    }
+
+    /// Emits a Huffman code most-significant-bit first (RFC 1951 §3.1.1:
+    /// Huffman codes pack MSB-first; all other multi-bit values pack LSB-first).
+    fn code(&mut self, value: u32, count: u32) {
+        for index in (0..count).rev() {
+            self.bits((value >> index) & 1, 1);
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.filled > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = (self.current & 0xFF) as u8;
+            self.bytes.push(byte);
+            self.current = 0;
+            self.filled = 0;
+        }
+    }
+}
+
+/// Greedy LZ77 with fixed Huffman codes over `data`.
+fn deflate_fixed(data: &[u8], out: &mut BitWriter) {
+    // Last-seen position for each 3-byte hash; 15 bits cover the 32 KiB window.
+    // The position table lives on the heap (256 KiB): a stack array this size
+    // trips the large-stack lint and risks overflow in test threads.
+    const TABLE_BITS: u32 = 15;
+    const TABLE_MASK: usize = (1 << TABLE_BITS) - 1;
+    let mut table = vec![0usize; 1 << TABLE_BITS].into_boxed_slice();
+    let mut seen = vec![false; 1 << TABLE_BITS];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let mut length = 0usize;
+        let mut distance = 0usize;
+        if pos + 3 <= data.len() {
+            let hash = (usize::from(data[pos]) << 10
+                ^ usize::from(data[pos + 1]) << 5
+                ^ usize::from(data[pos + 2]))
+                & TABLE_MASK;
+            if seen[hash] {
+                let candidate = table[hash];
+                if candidate < pos && pos - candidate <= 32_768 {
+                    let max = (data.len() - pos).min(258);
+                    let mut matched = 0usize;
+                    while matched < max && data[candidate + matched] == data[pos + matched] {
+                        matched += 1;
+                    }
+                    if matched >= 3 {
+                        length = matched;
+                        distance = pos - candidate;
+                    }
+                }
+            }
+            // Every position enters the table, including match interiors:
+            // interior entries only ever seed longer matches at the same spot.
+            table[hash] = pos;
+            seen[hash] = true;
+        }
+        if length >= 3 {
+            emit_length_distance(length, distance, out);
+            // Index the interior starts so later matches can chain through them.
+            let mut next = pos + 1;
+            while next + 3 <= pos + length && next + 3 <= data.len() {
+                let hash = (usize::from(data[next]) << 10
+                    ^ usize::from(data[next + 1]) << 5
+                    ^ usize::from(data[next + 2]))
+                    & TABLE_MASK;
+                table[hash] = next;
+                seen[hash] = true;
+                next += 1;
+            }
+            pos += length;
+        } else {
+            emit_literal(data[pos], out);
+            pos += 1;
+        }
+    }
+}
+
+/// Emits one literal byte in the fixed Huffman code.
+fn emit_literal(byte: u8, out: &mut BitWriter) {
+    let value = u32::from(byte);
+    if value < 144 {
+        out.code(0x30 + value, 8);
+    } else {
+        out.code(0x190 + (value - 144), 9);
+    }
+}
+
+/// Fixed-Huffman length code bases (RFC 1951 §3.2.5).
+const LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+/// Fixed-Huffman length extra bits (RFC 1951 §3.2.5).
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+/// Fixed-Huffman distance code bases (RFC 1951 §3.2.5).
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+/// Fixed-Huffman distance extra bits (RFC 1951 §3.2.5).
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Emits one length/distance pair in the fixed Huffman code (RFC 1951 §3.2.5).
+/// Lengths cap at 258 and distances at the 32 KiB window, so every `u32`
+/// cast below is exact by construction.
+#[allow(clippy::cast_possible_truncation)]
+fn emit_length_distance(length: usize, distance: usize, out: &mut BitWriter) {
+    // Codes, bases, and extras all fit in `u32` (lengths cap at 258, distances
+    // at the 32 KiB window), so the selection runs in `u32` with no casts.
+    let mut code = 285u32;
+    for (index, base) in LENGTH_BASE.iter().enumerate() {
+        let top = if index + 1 < LENGTH_BASE.len() {
+            LENGTH_BASE[index + 1]
+        } else {
+            usize::MAX
+        };
+        if length >= *base && length < top {
+            code = 257 + index as u32;
             break;
         }
     }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    Ok(out)
+    if code <= 279 {
+        out.code(code - 256, 7);
+    } else {
+        out.code(0xC0 + (code - 280), 8);
+    }
+    let extra = LENGTH_EXTRA[(code - 257) as usize];
+    if extra > 0 {
+        out.bits(
+            length as u32 - LENGTH_BASE[(code - 257) as usize] as u32,
+            extra,
+        );
+    }
+    let mut dist_code = 29u32;
+    for (index, base) in DIST_BASE.iter().enumerate() {
+        let top = if index + 1 < DIST_BASE.len() {
+            DIST_BASE[index + 1]
+        } else {
+            usize::MAX
+        };
+        if distance >= *base && distance < top {
+            dist_code = index as u32;
+            break;
+        }
+    }
+    out.code(dist_code, 5);
+    let extra = DIST_EXTRA[dist_code as usize];
+    if extra > 0 {
+        out.bits(
+            distance as u32 - DIST_BASE[dist_code as usize] as u32,
+            extra,
+        );
+    }
 }
 
 /// Adler-32 checksum (RFC 1950 §2.2).
@@ -699,7 +1487,7 @@ mod tests {
 
     use ae_raster::LinearColor;
 
-    use super::{PNG_SIGNATURE, RenderError, RenderOptions, render_html};
+    use super::{PNG_SIGNATURE, RenderError, RenderOptions, render_html, render_xhtml};
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -773,6 +1561,20 @@ mod tests {
             ]
         }
 
+        /// Pixels in `x0..x1` × `y0..y1` that are darker than white.
+        fn ink_count(&self, x0: u32, x1: u32, y0: u32, y1: u32) -> u32 {
+            let mut count = 0;
+            for y in y0..y1.min(self.height) {
+                for x in x0..x1.min(self.width) {
+                    let [red, green, blue, _] = self.pixel(x, y);
+                    if red < 250 || green < 250 || blue < 250 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+
         /// Whether any pixel centre in `x0..x1` × `y0..y1` is darker than white.
         fn has_ink_in(&self, x0: u32, x1: u32, y0: u32, y1: u32) -> bool {
             for y in y0..y1.min(self.height) {
@@ -817,12 +1619,48 @@ mod tests {
     }
 
     #[test]
+    fn inline_script_animation_frame_paints_the_assigned_background() -> TestResult {
+        let html = "<!doctype html><style>html,body{margin:0}#t{width:20px;height:20px;background-color:#000}</style>\
+                    <div id=\"t\"></div><script>\
+                    requestAnimationFrame(() => { requestAnimationFrame(() => {\
+                      document.getElementById('t').style.backgroundColor = 'green';\
+                    }); });</script>";
+        let page = render_html(html, &options(80.0))?;
+        assert_eq!(page.diagnostics.scripts_executed, 1);
+        assert_eq!(page.diagnostics.script_errors, 0);
+        let image = decode(&page)?;
+        assert_eq!(image.pixel(4, 4), [0, 128, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn script_built_element_list_still_paints() -> TestResult {
+        let mut markup = String::from(
+            "<!doctype html><style>html,body{margin:0}div{height:2px;background:#000}</style><script>",
+        );
+        markup.push_str(
+            "for (let i = 0; i < 800; i++) document.body.appendChild(document.createElement('div'));",
+        );
+        markup.push_str("</script>");
+        let page = render_html(&markup, &options(40.0))?;
+        assert_eq!(page.diagnostics.scripts_executed, 1);
+        assert_eq!(page.diagnostics.script_errors, 0);
+        assert!(
+            page.height > 400,
+            "the created blocks must extend the page, height was {}",
+            page.height
+        );
+        Ok(())
+    }
+
+    #[test]
     fn renders_block_page_with_canvas_from_the_layout_root() -> TestResult {
         let html = "<!doctype html><html><head><style>\
                     html, body { margin: 0 }\
                     div { width: 120px; height: 60px; background-color: #3366cc }\
                     </style></head><body><div></div></body></html>";
-        let page = render_html(html, options(320.0))?;
+        let inline_options = options(320.0);
+        let page = render_html(html, &inline_options)?;
 
         assert_eq!(
             f64::from(page.width),
@@ -865,6 +1703,58 @@ mod tests {
         assert_file_round_trip("block", &page.png)
     }
 
+    /// An absolute and a fixed box inside `opacity: 0.5` stay in that one group.
+    /// The inner overflow does not clip them; the transform containing block does.
+    #[test]
+    fn absolute_in_opacity_group_escapes_inner_clip() -> TestResult {
+        let html = "<!doctype html><style>html,body{margin:8px}</style>\
+            <div style=\"overflow:hidden;width:250px;height:250px;will-change:transform\">\
+            <div style=\"overflow:hidden;width:300px;height:300px;transform:translateX(0)\">\
+            <div style=\"overflow:hidden;width:200px;height:200px\">\
+            <div style=\"width:300px;height:300px;background:red;opacity:0.5\">\
+            <div style=\"width:400px;height:400px;background:yellow\">\
+            <div style=\"position:absolute;width:400px;height:100px;background:blue\"></div>\
+            <div style=\"position:fixed;width:100px;height:400px;background:green\"></div>\
+            </div></div></div></div></div>";
+        let mut viewport = options(800.0);
+        viewport.viewport_height = 600.0;
+        viewport.canvas_covers_viewport = true;
+        let page = render_html(html, &viewport)?;
+        assert_eq!((page.width, page.height), (800, 600));
+        assert!(
+            page.layout_root.height < 600.0,
+            "layout root {} must stay the border box",
+            page.layout_root.height
+        );
+        let image = decode(&page)?;
+        // x=228 is past the inner 200px clip and past the 100px green, inside the
+        // outer 250px clip and the 100px-tall blue. One group fades blue over white.
+        let blue = image.pixel(228, 28);
+        assert!(
+            blue[0] > 80 && blue[0] < 180 && blue[1] > 80 && blue[1] < 180 && blue[2] > 240,
+            "escaped grouped blue was {blue:?}"
+        );
+        // The corner is blue under green. One group keeps the later opaque green,
+        // then fades it once. Separate groups would blend the two fades.
+        let overlap = image.pixel(18, 18);
+        assert!(
+            overlap[0] > 80 && overlap[0] < 180 && overlap[1] > 160 && overlap[2] < 180,
+            "single-group green was {overlap:?}"
+        );
+        // Below the blue, still past the inner clip: the fixed green, faded once.
+        let green = image.pixel(28, 228);
+        assert!(
+            green[0] > 80 && green[0] < 180 && green[1] > 160 && green[2] < 180,
+            "escaped fixed green was {green:?}"
+        );
+        let outside = image.pixel(268, 28);
+        assert!(
+            outside[0] > 250 && outside[1] > 250 && outside[2] > 250,
+            "outer clip leaked {outside:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn renders_block_with_border_and_background() -> TestResult {
         let html = "<!doctype html><html><head><style>\
@@ -873,7 +1763,8 @@ mod tests {
                             background-color: #ffffff;\
                             border: 4px solid #101010 }\
                     </style></head><body><div class=\"card\"></div></body></html>";
-        let page = render_html(html, options(480.0))?;
+        let inline_options = options(480.0);
+        let page = render_html(html, &inline_options)?;
 
         assert!(page.diagnostics.paint.background_items >= 1);
         assert!(
@@ -904,7 +1795,8 @@ mod tests {
                     <div class=\"flex\"><div></div><div></div><div></div></div>\
                     <div class=\"grid\"><div></div><div></div></div>\
                     </body></html>";
-        let page = render_html(html, options(360.0))?;
+        let inline_options = options(360.0);
+        let page = render_html(html, &inline_options)?;
 
         assert!(
             page.diagnostics.paint.background_items >= 5,
@@ -925,7 +1817,8 @@ mod tests {
                     </style></head><body>\
                     <p>the quick brown fox jumps</p>\
                     </body></html>";
-        let page = render_html(html, options(240.0))?;
+        let inline_options = options(240.0);
+        let page = render_html(html, &inline_options)?;
         assert!(page.diagnostics.glyph_runs >= 3, "the paragraph wraps");
         assert!(
             page.diagnostics.glyph_masks > 0,
@@ -956,7 +1849,8 @@ mod tests {
                     </style></head><body>\
                     <p>the quick brown fox jumps</p>\
                     </body></html>";
-        let page = render_html(html, options(240.0))?;
+        let inline_options = options(240.0);
+        let page = render_html(html, &inline_options)?;
         let image = decode(&page)?;
         let bands = image.ink_row_bands(0, 80);
         assert!(
@@ -988,7 +1882,7 @@ mod tests {
                       {declarations} }}\
                  </style></head><body><p>M</p></body></html>"
             );
-            render_html(&html, options(240.0))
+            render_html(&html, &options(240.0))
         };
         let base = "text-decoration-line:";
 
@@ -1042,7 +1936,8 @@ mod tests {
                     html, body { margin: 0 }\
                     p { width: 60px; margin: 0; font-size: 16px; line-height: 20px }\
                     </style></head><body><p>é</p></body></html>";
-        let page = render_html(html, options(240.0))?;
+        let inline_options = options(240.0);
+        let page = render_html(html, &inline_options)?;
         assert_eq!(page.diagnostics.glyph_runs, 1, "the run is still recorded");
         assert_eq!(
             page.diagnostics.glyph_masks, 0,
@@ -1060,25 +1955,227 @@ mod tests {
     fn empty_page_still_writes_a_nonzero_png() -> TestResult {
         // No content: the layout root is empty, and the canvas clamps to 1x1 rather than
         // failing or writing a zero-byte file.
-        let page = render_html(
-            "<!doctype html><html><body></body></html>",
-            RenderOptions {
-                viewport_width: 200.0,
-                background: LinearColor::WHITE,
-                ..RenderOptions::default()
-            },
-        )?;
+        let empty_options = RenderOptions {
+            viewport_width: 200.0,
+            background: LinearColor::WHITE,
+            ..RenderOptions::default()
+        };
+        let page = render_html("<!doctype html><html><body></body></html>", &empty_options)?;
         assert!(page.width >= 1 && page.height >= 1);
         assert_ne!(page.png.len(), 0);
         assert_file_round_trip("empty", &page.png)
     }
 
     #[test]
+    fn opacity_on_an_inline_hides_its_float_and_matches_xhtml() -> TestResult {
+        let html = "<!doctype html><style>\
+            html, body, p { margin: 0 } \
+            p { font-size: 20px; line-height: 20px } \
+            </style>\
+            <p>Test passes if there is a filled green square and no red.</p>\
+            <div style=\"width: 100px; height: 100px; background: green\">\
+            <span style=\"opacity: 0\">\
+            <div style=\"width: 100px; height: 100px; float: left; background: red\"></div>\
+            </span></div>";
+        let xhtml = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml"><head>
+            <style type="text/css"><![CDATA[
+            html, body, p { margin: 0 }
+            p { font-size: 20px; line-height: 20px }
+            div { background-color: green; height: 100px; width: 100px; }
+            ]]></style></head><body>
+            <p>Test passes if there is a filled green square and no red.</p>
+            <div></div>
+            </body></html>"#;
+        let viewport = options(800.0);
+        let actual = decode(&render_html(html, &viewport)?)?;
+        let expected = decode(&render_xhtml(xhtml, &viewport)?)?;
+        if actual.width != expected.width || actual.height != expected.height {
+            return Err(format!(
+                "size {}x{} vs {}x{}",
+                actual.width, actual.height, expected.width, expected.height
+            )
+            .into());
+        }
+        let mut red = 0u32;
+        let mut differ = 0u32;
+        for y in 0..actual.height {
+            for x in 0..actual.width {
+                let left = actual.pixel(x, y);
+                let right = expected.pixel(x, y);
+                if left[0] > 200 && left[1] < 80 {
+                    red += 1;
+                }
+                if left != right {
+                    differ += 1;
+                }
+            }
+        }
+        if red != 0 || differ != 0 {
+            return Err(format!("{red} red pixels, {differ} differing pixels").into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authored_font_face_uses_the_declared_family_and_size() -> TestResult {
+        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../corpora/wpt");
+        let html =
+            std::fs::read_to_string(corpus.join("css/css-color/opacity-overlapping-letters.html"))?;
+        let with_fonts = RenderOptions::with_resource_dirs(800.0, None, Some(corpus.clone()));
+        let page = render_html(&html, &with_fonts)?;
+        assert_eq!(page.diagnostics.font_faces_installed, 1);
+        assert_eq!(page.diagnostics.font_faces_skipped, 0);
+        assert!(
+            page.height >= 100,
+            "the font shorthand must use 100px, got height {}",
+            page.height
+        );
+        // Ahem's em box is solid. The builtin face is a sparse 5×8 outline, so
+        // the same 100px run stays mostly white. Body margin is 8px.
+        let image = decode(&page)?;
+        let ahem_ink = image.ink_count(12, 90, 12, 90);
+        assert!(
+            ahem_ink > 5000,
+            "Ahem should fill the first em, ink pixels {ahem_ink}"
+        );
+
+        let bare = render_html(&html, &options(800.0))?;
+        assert_eq!(bare.diagnostics.font_faces_installed, 0);
+        assert!(
+            bare.height >= 100,
+            "the shorthand sets 100px even before the face loads, got {}",
+            bare.height
+        );
+        let bare_image = decode(&bare)?;
+        let builtin_ink = bare_image.ink_count(12, 90, 12, 90);
+        assert!(
+            builtin_ink < ahem_ink / 2,
+            "the builtin outline must stay sparser than Ahem ({builtin_ink} vs {ahem_ink})"
+        );
+
+        let relative = "<!doctype html><html><head><style>\
+            @font-face { font-family: \"Ahem\"; src: url(\"Ahem.ttf\") format(\"truetype\"); }\
+            html, body { margin: 0 }\
+            div { font: 50px/1 Ahem }\
+            </style></head><body><div>X</div></body></html>";
+        let relative_options =
+            RenderOptions::with_resource_dirs(200.0, Some(corpus.join("fonts")), None);
+        let relative_page = render_html(relative, &relative_options)?;
+        assert_eq!(relative_page.diagnostics.font_faces_installed, 1);
+        assert!(
+            relative_page.height >= 50,
+            "relative url() must load Ahem, got {}",
+            relative_page.height
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_a_non_positive_viewport() {
-        let result = render_html("<html></html>", options(0.0));
+        let inline_options = options(0.0);
+        let result = render_html("<html></html>", &inline_options);
         assert!(
             matches!(result, Err(RenderError::Encode(ref message)) if message.contains("viewport")),
             "zero viewport must be rejected"
         );
+    }
+
+    fn is_green(pixel: [u8; 4]) -> bool {
+        let [red, green, blue, _] = pixel;
+        green > 60 && green > red.saturating_add(20) && green > blue.saturating_add(20)
+    }
+
+    fn is_red(pixel: [u8; 4]) -> bool {
+        let [red, green, blue, _] = pixel;
+        red > 60 && red > green.saturating_add(20) && red > blue.saturating_add(20)
+    }
+
+    fn is_blue(pixel: [u8; 4]) -> bool {
+        let [red, green, blue, _] = pixel;
+        blue > 60 && blue > red.saturating_add(20) && blue > green.saturating_add(20)
+    }
+
+    fn first_row(image: &DecodedImage, ink: impl Fn([u8; 4]) -> bool) -> Option<u32> {
+        for y in 0..image.height {
+            for x in 0..image.width {
+                if ink(image.pixel(x, y)) {
+                    return Some(y);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn first_line_paints_green_above_the_red_second_line() -> TestResult {
+        let html = "<!doctype html><style>\
+            body { margin: 0 }\
+            div { color: red }\
+            div::first-line { color: green }\
+            </style><div>AAAA<br>BBBB</div>";
+        let page = render_html(html, &options(200.0))?;
+        let image = decode(&page)?;
+        let green = first_row(&image, is_green).ok_or("no green ink")?;
+        let red = first_row(&image, is_red).ok_or("no red ink")?;
+        assert!(
+            green < red,
+            "green row {green} should be above red row {red}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn specified_inline_color_beats_first_line() -> TestResult {
+        let html = "<!doctype html><style>\
+            body { margin: 0 }\
+            div { color: red }\
+            div::first-line { color: green }\
+            span { color: blue }\
+            </style><div><span>AAAA<br>BBBB</span></div>";
+        let page = render_html(html, &options(200.0))?;
+        let image = decode(&page)?;
+        assert!(
+            first_row(&image, is_green).is_none(),
+            "span color stays blue"
+        );
+        let blue = first_row(&image, is_blue).ok_or("no blue ink")?;
+        assert!(image.height > blue + 8, "the second line must also paint");
+        let mut lower_blue = false;
+        for y in (blue + 8)..image.height {
+            for x in 0..image.width {
+                if is_blue(image.pixel(x, y)) {
+                    lower_blue = true;
+                }
+            }
+        }
+        assert!(lower_blue, "both lines stay blue");
+        Ok(())
+    }
+
+    #[test]
+    fn solid_column_rule_paints_red_in_the_gap() -> TestResult {
+        let html = "<!doctype html><style>\
+            body { margin: 0 }\
+            div {\
+              width: 220px;\
+              column-count: 2;\
+              column-gap: 20px;\
+              column-rule-style: solid;\
+              column-rule-width: 10px;\
+              column-rule-color: red;\
+              height: 16px;\
+              font-size: 16px;\
+              color: black;\
+            }\
+            </style><div>A<br>B</div>";
+        let page = render_html(html, &options(320.0))?;
+        let image = decode(&page)?;
+        let [red, green, blue, alpha] = image.pixel(110, 8);
+        assert!(
+            red > 200 && green < 40 && blue < 40 && alpha > 200,
+            "gap pixel ({red}, {green}, {blue}, {alpha})"
+        );
+        Ok(())
     }
 }

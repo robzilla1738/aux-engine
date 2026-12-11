@@ -263,6 +263,203 @@ mod os_sandbox {
     }
 }
 
+/// Linux sandbox policy staged per process profile.
+///
+/// The kernel floor is applied today by [`apply_current_process_sandbox`]
+/// (`PR_SET_NO_NEW_PRIVS`, irreversible, no pointers). The restriction record
+/// below is the contract the launcher enforces on top of it: user, mount,
+/// network, and PID namespace isolation plus a seccomp-BPF filter and a
+/// Landlock filesystem scope. Profiles that broker a resource keep the host
+/// namespace for exactly that resource and deny everything else.
+///
+/// Spec: Aux Engine SPEC §4 (OS sandboxes; Linux namespaces, seccomp-BPF,
+/// Landlock; Wayland as the Linux display protocol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeccompFilter {
+    /// Tightest filter: no direct socket, display, or GPU syscalls.
+    Strict,
+    /// May open outbound sockets on behalf of the kernel network service.
+    NetworkBroker,
+    /// May submit GPU/display work through the brokered display socket.
+    DisplayBroker,
+}
+
+/// Landlock filesystem scope staged for one sandboxed profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockScope {
+    /// No filesystem access beyond the inherited IPC descriptor.
+    NoFilesystem,
+    /// Read/write confined to the partition directories handed over IPC.
+    PartitionReadWrite,
+}
+
+/// One Linux namespace kind a sandboxed profile is isolated in.
+///
+/// Profiles that broker a resource keep the host namespace for exactly
+/// that resource (the network broker shares [`Namespace::Network`]) and
+/// isolate everything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Namespace {
+    /// User namespace (`CLONE_NEWUSER`).
+    User,
+    /// Mount namespace (`CLONE_NEWNS`).
+    Mount,
+    /// Network namespace (`CLONE_NEWNET`); absent for the network broker.
+    Network,
+    /// PID namespace (`CLONE_NEWPID`).
+    Pid,
+}
+
+/// The Linux restriction record staged for one [`SandboxProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxRestrictions {
+    /// Namespaces the profile is isolated in; all others stay shared.
+    pub isolated_namespaces: &'static [Namespace],
+    /// The seccomp-BPF filter staged after `PR_SET_NO_NEW_PRIVS`.
+    pub seccomp: SeccompFilter,
+    /// The Landlock filesystem scope staged after `PR_SET_NO_NEW_PRIVS`.
+    pub landlock: LandlockScope,
+    /// The profile may talk to the Wayland compositor socket.
+    pub allow_wayland_display: bool,
+}
+
+/// Every namespace: full isolation for renderers, decoders, storage, GPU,
+/// and extension hosts.
+const ALL_NAMESPACES: &[Namespace] = &[
+    Namespace::User,
+    Namespace::Mount,
+    Namespace::Network,
+    Namespace::Pid,
+];
+
+/// Every namespace except the network one: the network broker keeps host
+/// sockets and isolates the rest.
+const NONET_NAMESPACES: &[Namespace] = &[Namespace::User, Namespace::Mount, Namespace::Pid];
+
+/// Returns the Linux restriction record staged for `profile`.
+///
+/// Only the network broker keeps the host network namespace, only the GPU
+/// process may reach the Wayland compositor socket, and only the storage
+/// process gets a filesystem scope (its partition directories). Every other
+/// profile is fully namespaced with a strict seccomp filter and no
+/// filesystem.
+#[must_use]
+pub const fn linux_restrictions(profile: SandboxProfile) -> LinuxRestrictions {
+    match profile {
+        SandboxProfile::Renderer | SandboxProfile::Decoder | SandboxProfile::ExtensionHost => {
+            LinuxRestrictions {
+                isolated_namespaces: ALL_NAMESPACES,
+                seccomp: SeccompFilter::Strict,
+                landlock: LandlockScope::NoFilesystem,
+                allow_wayland_display: false,
+            }
+        }
+        SandboxProfile::Network => LinuxRestrictions {
+            isolated_namespaces: NONET_NAMESPACES,
+            seccomp: SeccompFilter::NetworkBroker,
+            landlock: LandlockScope::NoFilesystem,
+            allow_wayland_display: false,
+        },
+        SandboxProfile::Storage => LinuxRestrictions {
+            isolated_namespaces: ALL_NAMESPACES,
+            seccomp: SeccompFilter::Strict,
+            landlock: LandlockScope::PartitionReadWrite,
+            allow_wayland_display: false,
+        },
+        SandboxProfile::Gpu => LinuxRestrictions {
+            isolated_namespaces: ALL_NAMESPACES,
+            seccomp: SeccompFilter::DisplayBroker,
+            landlock: LandlockScope::NoFilesystem,
+            allow_wayland_display: true,
+        },
+    }
+}
+
+/// The display server the current session offers to embedders.
+///
+/// Linux embeds through Wayland (`WAYLAND_DISPLAY`); X11 (`DISPLAY` without
+/// Wayland) is reported so the shell can refuse it loudly instead of
+/// silently mispainting. macOS uses its native layer path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayServer {
+    /// macOS native compositing (`CALayer`/`IOSurface` host surface).
+    MacOS,
+    /// Wayland compositor socket name from `WAYLAND_DISPLAY`, if present.
+    Wayland {
+        /// Socket name from `WAYLAND_DISPLAY` (`None` means the default).
+        socket: Option<String>,
+    },
+    /// X11 only (no Wayland socket); the shell must not paint here silently.
+    X11,
+    /// No display server; headed shells fall back to headless rendering.
+    Headless,
+}
+
+/// Reports the display server the current session offers.
+///
+/// Reads `WAYLAND_DISPLAY` and `DISPLAY` only; it never contacts a socket.
+#[must_use]
+pub fn display_server() -> DisplayServer {
+    #[cfg(target_os = "macos")]
+    {
+        DisplayServer::MacOS
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if std::env::var("WAYLAND_SOCKET")
+            .ok()
+            .is_some_and(|value| !value.is_empty())
+            || wayland.is_some()
+        {
+            return DisplayServer::Wayland { socket: wayland };
+        }
+        let x11 = std::env::var("DISPLAY")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if x11.is_some() {
+            return DisplayServer::X11;
+        }
+        DisplayServer::Headless
+    }
+}
+
+/// Candidate Wayland socket paths for `wayland_display` under `runtime_dir`.
+///
+/// Pure helper behind [`wayland_socket_candidates`]: `XDG_RUNTIME_DIR` layouts
+/// put the compositor socket directly under the runtime directory.
+#[must_use]
+pub fn wayland_candidates_from(
+    wayland_display: Option<&str>,
+    runtime_dir: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    let display = wayland_display
+        .filter(|value| !value.is_empty())
+        .unwrap_or("wayland-0");
+    if display.starts_with('/') {
+        return vec![std::path::PathBuf::from(display)];
+    }
+    runtime_dir
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(display))
+        .into_iter()
+        .collect()
+}
+
+/// Candidate Wayland socket paths from the live process environment.
+///
+/// Reads `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` only; it never contacts a
+/// socket. Empty when no runtime directory is set and the display is not an
+/// absolute path.
+#[must_use]
+pub fn wayland_socket_candidates() -> Vec<std::path::PathBuf> {
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    wayland_candidates_from(display.as_deref(), runtime.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::STRICT_SEATBELT_PROFILE;
@@ -280,5 +477,105 @@ mod tests {
         assert!(!STRICT_SEATBELT_PROFILE.contains("network"));
         assert!(!STRICT_SEATBELT_PROFILE.contains("mach-lookup"));
         assert!(!STRICT_SEATBELT_PROFILE.contains("process-exec"));
+    }
+
+    #[test]
+    fn renderer_is_fully_namespaced_with_strict_seccomp() {
+        let restrictions = super::linux_restrictions(super::SandboxProfile::Renderer);
+        assert_eq!(
+            restrictions.isolated_namespaces,
+            super::ALL_NAMESPACES,
+            "renderer must isolate every namespace"
+        );
+        assert!(
+            restrictions
+                .isolated_namespaces
+                .contains(&super::Namespace::Network)
+        );
+        assert_eq!(restrictions.seccomp, super::SeccompFilter::Strict);
+        assert_eq!(restrictions.landlock, super::LandlockScope::NoFilesystem);
+        assert!(!restrictions.allow_wayland_display);
+    }
+
+    #[test]
+    fn only_the_network_broker_keeps_host_network() {
+        for profile in [
+            super::SandboxProfile::Renderer,
+            super::SandboxProfile::Decoder,
+            super::SandboxProfile::Storage,
+            super::SandboxProfile::Gpu,
+            super::SandboxProfile::ExtensionHost,
+        ] {
+            assert!(
+                super::linux_restrictions(profile)
+                    .isolated_namespaces
+                    .contains(&super::Namespace::Network),
+                "{profile:?} must not keep host network"
+            );
+        }
+        let network = super::linux_restrictions(super::SandboxProfile::Network);
+        assert!(
+            !network
+                .isolated_namespaces
+                .contains(&super::Namespace::Network)
+        );
+        assert_eq!(
+            network.isolated_namespaces,
+            super::NONET_NAMESPACES,
+            "network broker isolates everything but the network"
+        );
+        assert_eq!(network.seccomp, super::SeccompFilter::NetworkBroker);
+        assert!(!network.allow_wayland_display);
+    }
+
+    #[test]
+    fn only_gpu_and_storage_get_display_or_filesystem() {
+        let gpu = super::linux_restrictions(super::SandboxProfile::Gpu);
+        assert!(gpu.allow_wayland_display);
+        assert_eq!(gpu.seccomp, super::SeccompFilter::DisplayBroker);
+        let storage = super::linux_restrictions(super::SandboxProfile::Storage);
+        assert_eq!(storage.landlock, super::LandlockScope::PartitionReadWrite);
+        assert!(!storage.allow_wayland_display);
+        for profile in [
+            super::SandboxProfile::Renderer,
+            super::SandboxProfile::Decoder,
+            super::SandboxProfile::Network,
+            super::SandboxProfile::ExtensionHost,
+        ] {
+            let restrictions = super::linux_restrictions(profile);
+            assert!(!restrictions.allow_wayland_display, "{profile:?}");
+            assert_eq!(
+                restrictions.landlock,
+                super::LandlockScope::NoFilesystem,
+                "{profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_candidates_follow_the_runtime_dir_layout() {
+        let candidates = super::wayland_candidates_from(Some("wayland-1"), Some("/run/user/1000"));
+        assert_eq!(
+            candidates,
+            vec![std::path::PathBuf::from("/run/user/1000/wayland-1")]
+        );
+        let absolute =
+            super::wayland_candidates_from(Some("/tmp/wayland-0"), Some("/run/user/1000"));
+        assert_eq!(absolute, vec![std::path::PathBuf::from("/tmp/wayland-0")]);
+        let fallback = super::wayland_candidates_from(None, Some("/run/user/1000"));
+        assert_eq!(
+            fallback,
+            vec![std::path::PathBuf::from("/run/user/1000/wayland-0")]
+        );
+        assert!(
+            super::wayland_candidates_from(None, None).is_empty(),
+            "no runtime dir means no candidates"
+        );
+    }
+
+    #[test]
+    fn display_server_report_never_panics() {
+        let _ = super::display_server();
+        let _ = super::wayland_socket_candidates();
     }
 }

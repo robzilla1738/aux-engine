@@ -97,6 +97,7 @@ mod inline;
 mod loop_osr;
 mod region;
 mod safepoint;
+pub mod tier3;
 
 #[cfg(test)]
 mod cache_tests;

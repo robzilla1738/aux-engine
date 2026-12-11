@@ -5,7 +5,8 @@
 //! A WPT reftest is a pair: a test document and a reference document that must
 //! render to the same pixels. This runner discovers match pairs in one corpus
 //! directory, renders both sides through
-//! [`ae_shell_headless::render::render_html`] at WPT's default 800x600 viewport,
+//! [`ae_shell_headless::render::render_html`] (or `render_xhtml` for `.xht`,
+//! `.xhtml`, and `.xml`) at WPT's default 800x600 viewport,
 //! and compares the decoded RGBA buffers under an explicit tolerance.
 //!
 //! Usage:
@@ -85,7 +86,7 @@ use ae_layout::LayoutError;
 use ae_paint::PaintError;
 use ae_raster::RasterError;
 use ae_runtime::dom::layout_tree::LayoutTreeError;
-use ae_shell_headless::render::{RenderError, RenderOptions, render_html};
+use ae_shell_headless::render::{RenderError, RenderOptions, render_html, render_xhtml};
 use ae_specgen::{JsonValue, to_json_string_pretty};
 
 /// Receipt schema frozen by `tools/evidence/bundle.py`.
@@ -813,11 +814,34 @@ enum RenderOutcome {
     Failed(String),
 }
 
-fn render_path(path: &Path) -> Result<RenderOutcome, String> {
+/// `.xht`, `.xhtml`, and `.xml` are XML. HTML parsing would keep a stylesheet's
+/// `<![CDATA[` markers as CSS text.
+fn is_xhtml_document(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "xht" | "xhtml" | "xml"
+            )
+        })
+}
+
+fn render_path(path: &Path, corpus_root: &Path) -> Result<RenderOutcome, String> {
     let html = read_text(path)?;
-    let mut options = RenderOptions::new(VIEWPORT_WIDTH);
+    let mut options = RenderOptions::with_resource_dirs(
+        VIEWPORT_WIDTH,
+        path.parent().map(Path::to_path_buf),
+        Some(corpus_root.to_path_buf()),
+    );
     options.viewport_height = VIEWPORT_HEIGHT;
-    Ok(match render_html(&html, options) {
+    options.canvas_covers_viewport = true;
+    let rendered = if is_xhtml_document(path) {
+        render_xhtml(&html, &options)
+    } else {
+        render_html(&html, &options)
+    };
+    Ok(match rendered {
         Ok(page) => match decode_png(&page.png) {
             Ok(image) => RenderOutcome::Rendered {
                 png: page.png,
@@ -854,7 +878,9 @@ fn classify_render_error(error: &RenderError) -> RenderOutcome {
         | RenderError::Paint(_)
         | RenderError::Raster(_)
         | RenderError::Font(_)
-        | RenderError::Encode(_) => None,
+        | RenderError::Encode(_)
+        | RenderError::Xml(_)
+        | RenderError::Script(_) => None,
     };
     match unsupported {
         Some(reason) => RenderOutcome::Unsupported(reason),
@@ -980,8 +1006,8 @@ fn run_suite(options: &SuiteOptions) -> Result<Report, String> {
 }
 
 fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, String> {
-    let actual = render_path(&pair.test)?;
-    let expected = render_path(&pair.reference)?;
+    let actual = render_path(&pair.test, &options.corpus_root)?;
+    let expected = render_path(&pair.reference, &options.corpus_root)?;
     let mut artifacts = Vec::new();
     let artifact_dir = options.out_dir.join(artifact_slug(&pair.name));
     let record_paths = options.record_artifact_paths;

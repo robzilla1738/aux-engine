@@ -210,6 +210,20 @@ pub(crate) struct CellRecord {
     /// rides on the record so a validated access costs one map probe instead
     /// of two; the record itself stays until sweep frees the metadata.
     pub(crate) pending_death: bool,
+    /// Position of this cell's entry in the dense [`TrustedSpace::live_list`].
+    /// Maintained by insert/remove/relocate so Final Remark can scan live cells
+    /// with cache-dense iteration instead of hashing the whole cell map.
+    pub(crate) live_index: u32,
+}
+
+/// Dense live-cell entry for the Final Remark white scan.
+///
+/// Kept in lockstep with [`CellRecord::live_index`] by every cell-map mutation
+/// so the STW remark walks one contiguous array instead of the whole hash map.
+#[derive(Debug, Clone, Copy)]
+struct LiveEntry {
+    ptr: CompressedPtr,
+    mark_slot: u32,
 }
 
 /// Lock-free epoch-stamped tri-color mark slab living in Trusted Space.
@@ -247,6 +261,38 @@ impl MarkSlab {
         let cell = self.segments.get(seg_idx)?;
         let segment = cell.get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
         Some(&segment[off])
+    }
+
+    /// Borrows the first mark segment when it is already allocated.
+    ///
+    /// Cell mark slots are issued densely from zero and freed slots are recycled, so in
+    /// practice every live slot lands in segment 0. The Final Remark white scan hoists
+    /// this borrow out of its per-cell loop, replacing a vector index plus an
+    /// `OnceLock` probe per object with one bounds check.
+    fn segment_zero(&self) -> Option<&[AtomicU64; MARK_SEGMENT_LEN]> {
+        self.segments.first()?.get().map(|boxed| &**boxed)
+    }
+
+    /// Reads the color of a segment-0 slot without any lookup (see `segment_zero`).
+    /// Slots outside segment 0 must use [`MarkSlab::color_of`].
+    fn color_of_segment_zero(
+        segment: &[AtomicU64; MARK_SEGMENT_LEN],
+        mark_slot: u32,
+        current_epoch: u32,
+    ) -> MarkColor {
+        let idx = mark_slot as usize;
+        if idx >= MARK_SEGMENT_LEN {
+            return MarkColor::White;
+        }
+        let packed = segment[idx].load(Ordering::Acquire);
+        let Ok(epoch) = u32::try_from(packed >> 8) else {
+            return MarkColor::White;
+        };
+        if epoch == current_epoch {
+            mark_color_from_packed(packed)
+        } else {
+            MarkColor::White
+        }
     }
 
     pub(crate) fn ensure_slot(&self, mark_slot: u32) -> Result<(), GcError> {
@@ -402,6 +448,10 @@ pub struct TrustedSpace {
     descriptors: Vec<TypeDescriptor>,
     type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
     cells: CellMap<CellRecord>,
+    /// Dense list of every live cell, parallel to `cells` and indexed by
+    /// [`CellRecord::live_index`]. Insert appends, remove swap-removes, relocate
+    /// rewrites in place; Final Remark scans this instead of the hash map.
+    live_list: Vec<LiveEntry>,
     /// Disjoint half-open byte extents `[start_offset, end_offset)` for every cell in `cells`
     /// (including `pending_death` cells until sweep removes them). Enforces O(log N) non-overlap
     /// before any raw `ptr::write` or relocation into the cage.
@@ -421,6 +471,7 @@ impl TrustedSpace {
             descriptors: Vec::new(),
             type_id_to_desc: HashMap::new(),
             cells: CellMap::default(),
+            live_list: Vec::new(),
             live_extents: BTreeMap::new(),
             next_mark_slot: 0,
             free_mark_slots: Vec::new(),
@@ -621,7 +672,9 @@ impl TrustedSpace {
             region,
             dom_slot,
             pending_death: false,
+            live_index: u32::try_from(self.live_list.len()).unwrap_or(u32::MAX),
         };
+        self.live_list.push(LiveEntry { ptr, mark_slot });
         self.cells.insert(ptr, record);
         self.live_extents.insert(start, end);
         // Concurrent publication is deliberately a separate second phase. The heap first finishes
@@ -648,6 +701,21 @@ impl TrustedSpace {
 
     pub(crate) fn remove_cell(&mut self, ptr: CompressedPtr) -> Option<CellRecord> {
         let record = self.cells.remove(&ptr)?;
+        // Keep the dense live list in lockstep via swap-remove, repairing the moved
+        // entry's back-pointer. The index is always in range by construction; the
+        // fallback retains consistency if that invariant ever broke.
+        let idx = record.live_index as usize;
+        if idx < self.live_list.len() && self.live_list[idx].ptr == ptr {
+            self.live_list.swap_remove(idx);
+            if let Some(moved) = self.live_list.get(idx)
+                && let Some(moved_record) = self.cells.get_mut(&moved.ptr)
+            {
+                moved_record.live_index = u32::try_from(idx).unwrap_or(u32::MAX);
+            }
+        } else {
+            debug_assert!(false, "live_list out of lockstep in remove_cell");
+            self.live_list.retain(|entry| entry.ptr != ptr);
+        }
         if let Some(start) = ptr.offset() {
             self.live_extents.remove(&start);
         }
@@ -685,6 +753,14 @@ impl TrustedSpace {
         self.directory.remove(old_ptr);
         record.ptr = new_ptr;
         record.region = new_region;
+
+        // The mark slot travels with the object; only the address changes in the dense list.
+        let live_index = record.live_index as usize;
+        if live_index < self.live_list.len() && self.live_list[live_index].ptr == old_ptr {
+            self.live_list[live_index].ptr = new_ptr;
+        } else {
+            debug_assert!(false, "live_list out of lockstep in relocate_cell");
+        }
 
         let trace_sync = self
             .descriptors
@@ -738,14 +814,51 @@ impl TrustedSpace {
         }
     }
 
-    /// Marks Final-Remark-white objects as irrevocably pending death. Even if their metadata
-    /// briefly remains visible for lazy sweep, they must never validate as capabilities again.
-    pub(crate) fn mark_pending_death(&mut self, ptrs: impl IntoIterator<Item = CompressedPtr>) {
-        for ptr in ptrs {
-            if let Some(record) = self.cells.get_mut(&ptr) {
-                record.pending_death = true;
+    /// Single-pass Final Remark white collection over the dense live list.
+    ///
+    /// Spec: SPEC.md §9 (brief final remark). Walks one contiguous array with direct
+    /// mark-word reads instead of hashing the whole cell map, stamps `pending_death`
+    /// inline so swept cells can never validate as capabilities again, and appends the
+    /// white (dead) set to the caller-supplied buffer so the STW remark performs no
+    /// allocation in the steady state.
+    ///
+    /// Callers must hold the SATB worker paused: no concurrent marker may change mark
+    /// words while the scan runs, and no mutator epoch may be active.
+    pub(crate) fn collect_white_into<'a>(
+        &mut self,
+        epoch: u32,
+        dead: &'a mut Vec<CompressedPtr>,
+    ) -> &'a [CompressedPtr] {
+        // Disjoint field borrows: the dense list is read-only here while pending-death
+        // stamps go through the cell map. White cells are rare, so only they pay a map probe.
+        // Hoist the segment-0 borrow: nearly all live slots live there, so the hot path
+        // is one bounds check plus an atomic load per cell. Slots outside segment 0
+        // take the general path per slot (heaps with more issued slots than one
+        // segment holds must never misread a live mark word as White).
+        if let Some(segment) = self.mark_slab.segment_zero() {
+            for entry in &self.live_list {
+                let is_white = if (entry.mark_slot as usize) < MARK_SEGMENT_LEN {
+                    MarkSlab::color_of_segment_zero(segment, entry.mark_slot, epoch)
+                        == MarkColor::White
+                } else {
+                    self.mark_slab.color_of(entry.mark_slot, epoch) == MarkColor::White
+                };
+                if is_white && let Some(record) = self.cells.get_mut(&entry.ptr) {
+                    record.pending_death = true;
+                    dead.push(entry.ptr);
+                }
+            }
+        } else {
+            for entry in &self.live_list {
+                if self.mark_slab.color_of(entry.mark_slot, epoch) == MarkColor::White
+                    && let Some(record) = self.cells.get_mut(&entry.ptr)
+                {
+                    record.pending_death = true;
+                    dead.push(entry.ptr);
+                }
             }
         }
+        dead
     }
 
     /// Clears one pending-death tombstone. Sweeping the record drops the flag

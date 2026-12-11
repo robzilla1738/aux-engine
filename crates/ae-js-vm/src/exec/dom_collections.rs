@@ -28,13 +28,20 @@
 //!   a named getter, setter, and deleter; named properties are writable and
 //!   enumerable, and `[LegacyOverrideBuiltIns]` lets them win over a same-named
 //!   prototype member.
+//! * [`LegacyShape::Style`] — `CSSStyleDeclaration`: declared inline properties
+//!   in IDL form, plus a dashed or `float` raw name. Named properties are
+//!   writable and enumerable. Interface members stay on the prototype because
+//!   the interface does not set `[LegacyOverrideBuiltIns]`.
 
 use ae_gc::Gc;
 
 use super::dom::HTML_NAMESPACE_URI;
 use super::exec_run::{fail_gc, parse_key};
 use super::{Fail, Interp, OwnProperty, PKey, PropertyDesc, Val, host};
-use crate::cell::{JsCell, KIND_DOM_ATTR_MAP, KIND_DOM_COLLECTION, KIND_DOM_STRING_MAP};
+use crate::cell::{
+    JsCell, KIND_DOM_ATTR_MAP, KIND_DOM_COLLECTION, KIND_DOM_STRING_MAP, KIND_DOM_STYLE,
+    KIND_DOM_TOKEN_LIST,
+};
 use crate::native::{DOM_CACHE_ROOT, DOM_STRING_MAP_PROTO_ROOT};
 
 /// The `primitive_id` of a live `HTMLCollection` cell (WHATWG DOM §4.9).
@@ -49,19 +56,23 @@ pub(crate) enum LegacyShape {
     AttributeMap,
     /// `DOMStringMap`: `data-*` named properties with a setter and deleter.
     StringMap,
+    /// `CSSStyleDeclaration`: inline declarations with a named setter and deleter.
+    Style,
 }
 
 impl LegacyShape {
-    /// Whether the object has a named property setter (Web IDL §3.9.2). Only
-    /// `DOMStringMap` does, which makes its named properties writable.
+    /// Whether the object has a named property setter (Web IDL §3.9.2).
+    /// `DOMStringMap` and `CSSStyleDeclaration` do, which makes their named
+    /// properties writable.
     const fn named_properties_writable(self) -> bool {
-        matches!(self, Self::StringMap)
+        matches!(self, Self::StringMap | Self::Style)
     }
 
     /// Whether the object implements `[LegacyUnenumerableNamedProperties]`.
-    /// `DOMStringMap` does not, so its named properties are enumerable.
+    /// `DOMStringMap` and `CSSStyleDeclaration` do not, so their named
+    /// properties are enumerable.
     const fn named_properties_enumerable(self) -> bool {
-        matches!(self, Self::StringMap)
+        matches!(self, Self::StringMap | Self::Style)
     }
 
     /// Whether the object implements `[LegacyOverrideBuiltIns]`, which makes a
@@ -131,6 +142,7 @@ impl<'gc> Interp<'gc> {
             }
             KIND_DOM_ATTR_MAP => Ok(Some(LegacyShape::AttributeMap)),
             KIND_DOM_STRING_MAP => Ok(Some(LegacyShape::StringMap)),
+            KIND_DOM_STYLE => Ok(Some(LegacyShape::Style)),
             _ => Ok(None),
         }
     }
@@ -159,6 +171,11 @@ impl<'gc> Interp<'gc> {
         match self.kind(cell)? {
             KIND_DOM_COLLECTION => self.dom_collection_is_live(cell),
             KIND_DOM_ATTR_MAP => Ok(true),
+            // WHATWG DOM §7.1 and Web IDL §3.9.1: `DOMTokenList` has
+            // supported property indices (`0 <= index < length`), which
+            // `Array.prototype` generics (`forEach`, iterators shared by
+            // identity) probe with `HasProperty`.
+            KIND_DOM_TOKEN_LIST | KIND_DOM_STYLE => Ok(true),
             _ => Ok(false),
         }
     }
@@ -172,6 +189,16 @@ impl<'gc> Interp<'gc> {
         match self.kind(cell)? {
             KIND_DOM_COLLECTION => self.dom_collection_has_index(cell, index),
             KIND_DOM_ATTR_MAP => Ok((index as usize) < self.dom_attribute_map_count(cell)?),
+            KIND_DOM_TOKEN_LIST => {
+                let element = self.dom_cell_handle(cell)?;
+                let attr = self.dom_token_list_attr_cell(cell)?;
+                let tokens = self.dom_live_token_set(element, attr)?;
+                Ok(usize::try_from(index).is_ok_and(|i| i < tokens.len()))
+            }
+            KIND_DOM_STYLE => {
+                let len = self.style_len(cell)?;
+                Ok(usize::try_from(index).is_ok_and(|i| i < len))
+            }
             _ => Ok(false),
         }
     }
@@ -249,6 +276,7 @@ impl<'gc> Interp<'gc> {
                     }
                 }
             }
+            LegacyShape::Style => names.extend(self.style_supported_names(cell)?),
         }
         Ok(names)
     }
@@ -317,7 +345,7 @@ impl<'gc> Interp<'gc> {
         let Some(shape) = self.dom_legacy_shape(cell)? else {
             return Ok(false);
         };
-        if shape == LegacyShape::StringMap {
+        if matches!(shape, LegacyShape::StringMap | LegacyShape::Style) {
             return Ok(false);
         }
         self.dom_legacy_named_visible(cell, shape, name)
@@ -367,6 +395,12 @@ impl<'gc> Interp<'gc> {
                     None => Ok(None),
                 }
             }
+            LegacyShape::Style => {
+                let Some(value) = self.style_named_value(cell, name)? else {
+                    return Ok(None);
+                };
+                Ok(Some(self.new_string(&value)?))
+            }
         }
     }
 
@@ -376,10 +410,16 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         index: u32,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        if self.kind(cell)? != KIND_DOM_COLLECTION {
-            return Ok(None);
+        match self.kind(cell)? {
+            KIND_DOM_COLLECTION => self.dom_collection_index(cell, index),
+            KIND_DOM_STYLE => {
+                let Some(name) = self.style_item_name(cell, index)? else {
+                    return Ok(None);
+                };
+                Ok(Some(self.new_string(&name)?))
+            }
+            _ => Ok(None),
         }
-        self.dom_collection_index(cell, index)
     }
 
     /// Web IDL §3.9.1: the indexed or named own value a `[[Get]]` walk returns
@@ -463,7 +503,7 @@ impl<'gc> Interp<'gc> {
             getter: None,
             setter: None,
             // A named property is writable only when the interface has a
-            // named property setter; only DOMStringMap does.
+            // named property setter.
             writable: shape.named_properties_writable(),
             enumerable: shape.named_properties_enumerable(),
             configurable: true,
@@ -544,16 +584,25 @@ impl<'gc> Interp<'gc> {
         let Some(shape) = self.dom_legacy_shape(cell)? else {
             return Ok(false);
         };
-        if shape != LegacyShape::StringMap {
-            return Ok(false);
-        }
         let PKey::Str(name) = key else {
             return Ok(false);
         };
         let name = name.clone();
-        let value = self.to_string(value)?;
-        self.dom_string_map_set(cell, &name, &value)?;
-        Ok(true)
+        match shape {
+            LegacyShape::StringMap => {
+                let value = self.to_string(value)?;
+                self.dom_string_map_set(cell, &name, &value)?;
+                Ok(true)
+            }
+            // An interface member (`cssText`, `setProperty`, …) is not a named
+            // property, so the prototype setter runs. Any other name is the
+            // CSS property setter, including a property that is not declared yet.
+            LegacyShape::Style => {
+                let value = self.to_string(value)?;
+                Ok(self.style_assign(cell, &name, &value)?)
+            }
+            LegacyShape::Collection | LegacyShape::AttributeMap => Ok(false),
+        }
     }
 
     /// Web IDL §3.9.3 `[[DefineOwnProperty]]`. `Some` is the internal method's
@@ -595,6 +644,18 @@ impl<'gc> Interp<'gc> {
                 self.dom_string_map_set(cell, &name, &value)?;
                 Ok(Some(true))
             }
+            LegacyShape::Style => {
+                if !desc.is_data() {
+                    return Ok(Some(false));
+                }
+                let name = name.clone();
+                let value = self.to_string(desc.value.unwrap_or_else(Val::undef))?;
+                if self.style_assign(cell, &name, &value)? {
+                    Ok(Some(true))
+                } else {
+                    Ok(None)
+                }
+            }
             // Step 2: a supported name without a named property setter is not
             // definable; an unsupported name falls through to the ordinary
             // algorithm and becomes a shadowing expando.
@@ -635,8 +696,12 @@ impl<'gc> Interp<'gc> {
                 self.dom_string_map_delete(cell, &name)?;
                 Ok(Some(true))
             }
+            LegacyShape::Style => {
+                let name = name.clone();
+                Ok(Some(self.style_delete_named(cell, &name)?))
+            }
             // A named property with no deleter is not deletable.
-            _ => Ok(Some(false)),
+            LegacyShape::Collection | LegacyShape::AttributeMap => Ok(Some(false)),
         }
     }
 

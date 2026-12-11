@@ -19,8 +19,13 @@ use super::window_event::WINDOW_TARGET_KEY;
 use super::{Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_DOM_EVENT, KIND_DOM_EVENT_TARGET};
 use crate::native::{
-    DOM_CACHE_ROOT, DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_EVENT_PROTO_ROOT, DOM_EVENT_TARGET_PROTO_ROOT,
-    apply_new_target,
+    DOM_BEFORE_UNLOAD_PROTO_ROOT, DOM_CACHE_ROOT, DOM_COMPOSITION_EVENT_PROTO_ROOT,
+    DOM_CUSTOM_EVENT_PROTO_ROOT, DOM_DEVICE_MOTION_PROTO_ROOT, DOM_DEVICE_ORIENTATION_PROTO_ROOT,
+    DOM_DRAG_EVENT_PROTO_ROOT, DOM_ERROR_EVENT_PROTO_ROOT, DOM_EVENT_PROTO_ROOT,
+    DOM_EVENT_TARGET_PROTO_ROOT, DOM_FOCUS_EVENT_PROTO_ROOT, DOM_HASH_CHANGE_PROTO_ROOT,
+    DOM_INPUT_EVENT_PROTO_ROOT, DOM_KEYBOARD_EVENT_PROTO_ROOT, DOM_MESSAGE_EVENT_PROTO_ROOT,
+    DOM_MOUSE_EVENT_PROTO_ROOT, DOM_STORAGE_EVENT_PROTO_ROOT, DOM_TEXT_EVENT_PROTO_ROOT,
+    DOM_UI_EVENT_PROTO_ROOT, apply_new_target,
 };
 
 /// Walls the EventTarget id space before the u64 counter overflows.
@@ -197,9 +202,33 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("1 argument required, but only 0 present"));
         }
         let name = self.to_string(interface)?.to_ascii_lowercase();
+        // Spec: WHATWG DOM §4.5 `createEvent` table. `WheelEvent` stays a
+        // `NotSupportedError` even though the constructor exists, and unknown
+        // names (including `TouchEvent` without the legacy-touch opt-in) are
+        // rejected rather than fabricated.
         let (proto_root, custom) = match name.as_str() {
             "event" | "events" | "htmlevents" | "svgevents" => (DOM_EVENT_PROTO_ROOT, false),
             "customevent" => (DOM_CUSTOM_EVENT_PROTO_ROOT, true),
+            "uievent" | "uievents" => (DOM_UI_EVENT_PROTO_ROOT, false),
+            "mouseevent" | "mouseevents" => (DOM_MOUSE_EVENT_PROTO_ROOT, false),
+            "keyboardevent" => (DOM_KEYBOARD_EVENT_PROTO_ROOT, false),
+            "focusevent" => (DOM_FOCUS_EVENT_PROTO_ROOT, false),
+            "compositionevent" => (DOM_COMPOSITION_EVENT_PROTO_ROOT, false),
+            "inputevent" => (DOM_INPUT_EVENT_PROTO_ROOT, false),
+            "errorevent" => (DOM_ERROR_EVENT_PROTO_ROOT, false),
+            // `TouchEvent` stays a `NotSupportedError` here: this realm does
+            // not expose legacy touch event APIs (`'ontouchstart' in
+            // document` is false), which `Document-createEvent-touchevent`
+            // pins. The `TouchEvent` constructor itself still exists for
+            // `new TouchEvent(type)` synthetic events.
+            "beforeunloadevent" => (DOM_BEFORE_UNLOAD_PROTO_ROOT, false),
+            "hashchangeevent" => (DOM_HASH_CHANGE_PROTO_ROOT, false),
+            "messageevent" => (DOM_MESSAGE_EVENT_PROTO_ROOT, false),
+            "storageevent" => (DOM_STORAGE_EVENT_PROTO_ROOT, false),
+            "deviceorientationevent" => (DOM_DEVICE_ORIENTATION_PROTO_ROOT, false),
+            "devicemotionevent" => (DOM_DEVICE_MOTION_PROTO_ROOT, false),
+            "textevent" => (DOM_TEXT_EVENT_PROTO_ROOT, false),
+            "dragevent" => (DOM_DRAG_EVENT_PROTO_ROOT, false),
             _ => {
                 return Err(self.dom_exception(
                     "NotSupportedError",

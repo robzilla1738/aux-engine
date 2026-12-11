@@ -4,10 +4,13 @@
 //! `order` sorts items before line packing, `flex-wrap: wrap-reverse` flips the
 //! cross-start edge, and `align-content` distributes free space across lines.
 //! The automatic minimum size is the content minimum and `flex-basis` accepts
-//! the intrinsic keywords. Items are monolithic. Cross-axis `align-self:
+//! the intrinsic keywords. A contiguous text sequence is an anonymous flex
+//! item (CSS Flexbox 1 §4); a sequence of only document white space is not
+//! rendered. Items are monolithic. Cross-axis `align-self:
 //! baseline` (first or last) aligns text baselines within each line and grows
 //! the line for the baseline offsets (CSS Box Alignment 3 §9).
 
+use ae_base::NodeSlot;
 use ae_css::{ComponentValue, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 use ae_text::{BaseDirection, FontSet};
@@ -16,7 +19,7 @@ use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
 use crate::flow::{self, EPS, shift_fragment, unit_px};
 use crate::fragment::Fragment;
-use crate::tree::{ElementNode, LaidQueryContainer, Node};
+use crate::tree::{ElementNode, LaidQueryContainer};
 use crate::used::{
     self, BoxSizing, Display, Inherited, Role, Specified, SpecifiedPx, UsedMargin, UsedStyle,
     resolve, resolve_specified,
@@ -77,6 +80,8 @@ struct FlexCtx<'a> {
     cross_gap: f64,
     main_limit: Option<f64>,
     cross_limit: Option<f64>,
+    /// Container slot copied onto anonymous text fragments.
+    node: Option<NodeSlot>,
 }
 
 impl<'a> FlexCtx<'a> {
@@ -147,6 +152,7 @@ impl<'a> FlexCtx<'a> {
             )?,
             main_limit: main_basis,
             cross_limit: cross_basis,
+            node: element.node,
             env,
         })
     }
@@ -267,10 +273,15 @@ impl Axis {
     }
 }
 
+enum ItemContent<'a> {
+    Element(&'a ElementNode<'a>),
+    Text(String),
+}
+
 struct FlexItem<'a> {
     index: usize,
     order: i32,
-    element: &'a ElementNode<'a>,
+    content: ItemContent<'a>,
     align: Align,
     grow: f64,
     shrink: f64,
@@ -431,20 +442,94 @@ fn collect<'a>(
     ctx: &FlexCtx<'_>,
 ) -> Result<Vec<FlexItem<'a>>, LayoutError> {
     let mut items = Vec::new();
-    for (index, child) in element.children.iter().enumerate() {
-        let Node::Element(child) = child else {
-            return Err(LayoutError::unsupported("display", "flex-text"));
-        };
-        let used = resolve(child.style, &ctx.inherited)?;
-        if used.display == Display::None || used.position.is_out_of_flow() {
-            continue;
+    for child in crate::anonymous::flow_children(&element.children) {
+        match child {
+            crate::anonymous::Child::Text(run) => items.push(flex_text_item(run, ctx)?),
+            crate::anonymous::Child::Element {
+                index,
+                element: child,
+            } => {
+                let used = resolve(child.style, &ctx.inherited)?;
+                if used.display == Display::None || used.position.is_out_of_flow() {
+                    continue;
+                }
+                if used.float_side.is_some() {
+                    return Err(LayoutError::unsupported("float", "flex-item"));
+                }
+                items.push(flex_item(index, child, &used, ctx)?);
+            }
         }
-        if used.float_side.is_some() {
-            return Err(LayoutError::unsupported("float", "flex-item"));
-        }
-        items.push(flex_item(index, child, &used, ctx)?);
     }
     Ok(items)
+}
+
+/// Anonymous flex item for one text sequence.
+///
+/// Spec: CSS Flexbox 1 §4 and §9.2. The item's margins, borders, and padding
+/// are the initial zeros. `flex` is the initial `0 1 auto`, so a row item's
+/// base is its max-content size and its minimum is its min-content size. A
+/// column item's base is the block size of that text at the available cross
+/// size.
+fn flex_text_item<'a>(
+    run: crate::anonymous::TextRun,
+    ctx: &FlexCtx<'_>,
+) -> Result<FlexItem<'a>, LayoutError> {
+    let (min_content, max_content) =
+        crate::inline::measure_text(&run.source, ctx.env.style, ctx.env.ctx.fonts)?;
+    let base = if ctx.direction.row {
+        max_content
+    } else {
+        layout_text_item(&run.source, ctx, ctx.cross_limit, None)?
+            .fragment
+            .rect
+            .height
+    };
+    let min = if ctx.direction.row { min_content } else { base };
+    Ok(FlexItem {
+        index: run.index,
+        order: 0,
+        content: ItemContent::Text(run.source),
+        align: ctx.align,
+        grow: 0.0,
+        shrink: 1.0,
+        base,
+        min,
+        max: None,
+        hypothetical: clamp_size(base, min, None),
+        margin_main_start: zero_margin(),
+        margin_main_end: zero_margin(),
+        margin_cross_start: zero_margin(),
+        margin_cross_end: zero_margin(),
+        border_padding_main: 0.0,
+        border_padding_cross: 0.0,
+        cross_content: None,
+    })
+}
+
+fn zero_margin() -> UsedMargin {
+    UsedMargin {
+        fixed: 0.0,
+        auto: false,
+    }
+}
+
+fn layout_text_item(
+    text: &str,
+    ctx: &FlexCtx<'_>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<crate::block::LaidBox, LayoutError> {
+    let fragment = crate::anonymous::layout_text(&crate::anonymous::TextLayout {
+        text,
+        used: ctx.env.style,
+        inherited: &ctx.inherited,
+        fonts: ctx.env.ctx.fonts,
+        constraint: ctx.env.ctx.constraint,
+        width,
+        height,
+        node: ctx.node,
+    })?;
+    Ok(block::fragment_box(fragment))
 }
 
 fn flex_item<'a>(
@@ -514,7 +599,6 @@ fn flex_item<'a>(
     Ok(FlexItem {
         index,
         order: used::integer_of(element.style, "order", 0)?,
-        element,
         align: self_align(element.style, ctx.align)?.in_direction(ctx.direction.row),
         grow: used::number_of(element.style, "flex-grow", 0.0)?,
         shrink: used::number_of(element.style, "flex-shrink", 1.0)?,
@@ -529,6 +613,7 @@ fn flex_item<'a>(
         border_padding_main: main_extra,
         border_padding_cross: cross_extra,
         cross_content: definite_content(&cross_spec, used, cross_extra, cross_basis),
+        content: ItemContent::Element(element),
     })
 }
 
@@ -721,18 +806,22 @@ fn inline_intrinsic(
     let mut sum_min = 0.0_f64;
     let mut total_max = 0.0_f64;
     let mut count = 0usize;
-    for child in &element.children {
-        let Node::Element(child) = child else {
-            return Err(LayoutError::unsupported("display", "flex-text"));
+    for child in crate::anonymous::flow_children(&element.children) {
+        let (min, max) = match child {
+            crate::anonymous::Child::Text(run) => {
+                crate::inline::measure_text(&run.source, &used, fonts)?
+            }
+            crate::anonymous::Child::Element { element: child, .. } => {
+                let child_used = resolve(child.style, &next)?;
+                if child_used.display == Display::None || child_used.position.is_out_of_flow() {
+                    continue;
+                }
+                if child_used.float_side.is_some() {
+                    return Err(LayoutError::unsupported("float", "flex-item"));
+                }
+                inline_contribution(child, &child_used, fonts, &next)?
+            }
         };
-        let child_used = resolve(child.style, &next)?;
-        if child_used.display == Display::None || child_used.position.is_out_of_flow() {
-            continue;
-        }
-        if child_used.float_side.is_some() {
-            return Err(LayoutError::unsupported("float", "flex-item"));
-        }
-        let (min, max) = inline_contribution(child, &child_used, fonts, &next)?;
         largest_min = largest_min.max(min);
         sum_min += min;
         total_max = if row {
@@ -1144,7 +1233,12 @@ fn item_outer_cross(
         let laid = layout_item(item, ctx, Some(main_content), None)?;
         return Ok(laid.fragment.rect.height + margin);
     }
-    let (min, max) = content_inline_intrinsic(item.element, ctx)?;
+    let (min, max) = match &item.content {
+        ItemContent::Element(element) => content_inline_intrinsic(element, ctx)?,
+        ItemContent::Text(text) => {
+            crate::inline::measure_text(text, ctx.env.style, ctx.env.ctx.fonts)?
+        }
+    };
     // Spec: CSS Flexbox Level 1 §9.4. The hypothetical cross size is
     // fit-content for an automatic cross size in a column container.
     let content = match ctx.cross_limit {
@@ -1473,12 +1567,15 @@ fn layout_item(
     width: Option<f64>,
     height: Option<f64>,
 ) -> Result<crate::block::LaidBox, LayoutError> {
-    block::layout_in_context(
-        item.element,
-        ctx.env,
-        &ctx.inherited,
-        Role::FlexItem,
-        width,
-        height,
-    )
+    match &item.content {
+        ItemContent::Element(element) => block::layout_in_context(
+            element,
+            ctx.env,
+            &ctx.inherited,
+            Role::FlexItem,
+            width,
+            height,
+        ),
+        ItemContent::Text(text) => layout_text_item(text, ctx, width, height),
+    }
 }

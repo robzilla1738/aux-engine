@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use ae_base::NodeSlot;
 use ae_css::parse_component_values_str;
 use ae_css::stylesheet::Stylesheet;
 use ae_css::{LengthPercentage, LengthUnit, MediaEnvironment};
@@ -28,6 +29,7 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
         properties,
         custom_properties: HashMap::new(),
         had_invalid_var: false,
+        ..ComputedStyle::default()
     }
 }
 
@@ -201,6 +203,70 @@ fn inline_text_uses_font_metrics() -> Result<(), String> {
     if text.glyphs[0].glyph_id != 34 || text.glyphs[0].missing {
         return Err("A was missing".to_owned());
     }
+    Ok(())
+}
+
+/// An inter-word space keeps its advance. A collapsible space that ends the
+/// line is removed, including when the space itself fit and the next word did
+/// not. `white-space: pre` paints that trailing space.
+///
+/// Spec: CSS Text 3 §4.1.2 and §7.1.
+#[test]
+fn a_collapsible_space_keeps_its_advance_until_the_line_ends() -> Result<(), String> {
+    let style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let wide = layout(
+        &element(&style, vec![Node::Text("AB CD")]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let glyphs = glyph_origins(&wide.fragment_tree.root);
+    if glyphs.len() != 5 {
+        return Err(format!("{} wide glyphs", glyphs.len()));
+    }
+    expect_numbers(
+        "wide x",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[0.0, 20.0, 40.0, 60.0, 80.0],
+    )?;
+
+    // 70px holds "AB " (60) and not "AB C" (80). The space ends the line.
+    let wrapped = layout(
+        &element(&style, vec![Node::Text("AB CD")]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(70.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let glyphs = glyph_origins(&wrapped.fragment_tree.root);
+    if glyphs.len() != 4 {
+        return Err(format!("{} wrapped glyphs", glyphs.len()));
+    }
+    expect_numbers(
+        "wrapped x",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[0.0, 20.0, 0.0, 20.0],
+    )?;
+
+    let preserved = styles(&[
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("white-space", "pre"),
+    ]);
+    let kept = layout(
+        &element(&preserved, vec![Node::Text("AB ")]),
+        &fonts()?,
+        &ConstraintSpace::horizontal(200.0),
+    )
+    .map_err(|err| err.to_string())?;
+    let glyphs = glyph_origins(&kept.fragment_tree.root);
+    if glyphs.len() != 3 {
+        return Err(format!("{} preserved glyphs", glyphs.len()));
+    }
+    expect_numbers(
+        "preserved x",
+        &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
+        &[0.0, 20.0, 40.0],
+    )?;
     Ok(())
 }
 
@@ -2416,6 +2482,52 @@ fn fixed_root_is_positioned_against_the_viewport() -> Result<(), String> {
 }
 
 #[test]
+fn absolute_in_relative_inline_block_uses_its_padding_edge() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let box_style = styles(&[
+        ("display", "inline-block"),
+        ("position", "relative"),
+        ("width", "50px"),
+        ("height", "40px"),
+        ("padding-top", "5px"),
+        ("padding-left", "3px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "2px"),
+        ("left", "4px"),
+        ("width", "10px"),
+        ("height", "6px"),
+    ]);
+    let atomic = element(
+        &box_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(atomic)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&laid.fragment_tree.root, &mut all);
+    let host = all
+        .iter()
+        .find(|fragment| fragment.kind == FragmentKind::InlineBlock)
+        .ok_or("missing inline-block")?;
+    let abs = all
+        .iter()
+        .find(|fragment| {
+            (fragment.rect.width - 10.0).abs() < 0.01 && (fragment.rect.height - 6.0).abs() < 0.01
+        })
+        .ok_or("missing absolute")?;
+    // The padding edge is the border edge when the border is zero. Padding
+    // grows the border box and does not inset an absolute.
+    near("host width", host.rect.width, 53.0)?;
+    near("host height", host.rect.height, 45.0)?;
+    near("abs x", abs.rect.x, host.rect.x + 4.0)?;
+    near("abs y", abs.rect.y, host.rect.y + 2.0)?;
+    Ok(())
+}
+
+#[test]
 fn absolute_in_relative_inline_uses_the_padding_edge() -> Result<(), String> {
     let root_style = mono_styles(&[("display", "block")]);
     let inline_style = mono_styles(&[("position", "relative")]);
@@ -2953,21 +3065,140 @@ fn absolute_root_does_not_stretch_without_a_viewport_height() -> Result<(), Stri
 }
 
 #[test]
-fn absolute_auto_offsets_are_unsupported() -> Result<(), String> {
+fn float_inside_an_opacity_inline_keeps_that_ancestor() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let box_style = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let span_style = styles(&[("display", "inline"), ("opacity", "0")]);
+    let float_style = styles(&[
+        ("display", "block"),
+        ("float", "left"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let span_slot = NodeSlot::new(4, 1);
+    let floated = element(&float_style, Vec::new());
+    let span = ElementNode {
+        name: "span",
+        style: &span_style,
+        node: Some(span_slot),
+        children: vec![Node::Element(floated)],
+    };
+    let green = element(&box_style, vec![Node::Element(span)]);
+    let root = element(&root_style, vec![Node::Element(green)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let mut fragments = Vec::new();
+    collect(&tree.fragment_tree.root, &mut fragments);
+    let effect = fragments
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Effect))
+        .ok_or("missing effect ancestor")?;
+    if effect.node != Some(span_slot) {
+        return Err(format!("effect node {:?}", effect.node));
+    }
+    let float_box = effect
+        .children
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("effect does not contain the float")?;
+    near("float width", float_box.rect.width, 40.0)?;
+    near("float height", float_box.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_inline_display_blockifies_and_shrinks_to_zero() -> Result<(), String> {
+    // CSS 2.2 §9.7 blockifies `display: inline` on an absolute. §10.3.7 then
+    // uses the static position and shrink-to-fit, which is empty here.
     let root_style = styles(&[("display", "block"), ("height", "100px")]);
     let abs_style = styles(&[("position", "absolute"), ("top", "0px"), ("height", "10px")]);
     let root = element(
         &root_style,
         vec![Node::Element(element(&abs_style, Vec::new()))],
     );
-    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
-        Err(LayoutError::Unsupported { property, value })
-            if property == "left" && value == "auto" =>
-        {
-            Ok(())
-        }
-        other => Err(format!("{other:?}")),
-    }
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 100.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 0.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_after_text_uses_the_line_as_its_static_position() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("line-height", "20px"),
+    ]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("Hi"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_after_a_block_and_a_line_uses_that_static_position() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+        ("line-height", "20px"),
+    ]);
+    let block_style = styles(&[("display", "block"), ("height", "30px")]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&block_style, Vec::new())),
+            Node::Text("Hi"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 50.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_after_collapsed_whitespace_stays_at_the_content_start() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text(" \n\t "),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 0.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
 }
 
 fn definite_absolute(pairs: &[(&str, &str)]) -> ComputedStyle {
@@ -3463,7 +3694,8 @@ fn absolute_static_auto_margin_top_stays_put_when_max_height_applies() -> Result
 }
 
 #[test]
-fn absolute_inline_block_static_position_is_unsupported() -> Result<(), String> {
+fn absolute_inline_block_blockifies_to_the_static_position() -> Result<(), String> {
+    // CSS 2.2 §9.7: `inline-block` blockifies when `position` is absolute.
     let root_style = styles(&[("display", "block"), ("height", "40px")]);
     let abs_style = styles(&[
         ("position", "absolute"),
@@ -3475,11 +3707,13 @@ fn absolute_inline_block_static_position_is_unsupported() -> Result<(), String> 
         &root_style,
         vec![Node::Element(element(&abs_style, Vec::new()))],
     );
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "left",
-        "auto",
-    )
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
 }
 
 #[test]
@@ -3959,7 +4193,9 @@ fn absolute_max_width_caps_shrink_to_fit() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_shrink_without_static_position_is_unsupported() -> Result<(), String> {
+fn absolute_shrink_after_text_uses_the_static_inline_edge() -> Result<(), String> {
+    // `top` is definite, so only the inline static position is consumed.
+    // The hypothetical box's left margin edge is the content start.
     let root_style = styles(&[
         ("display", "block"),
         ("position", "relative"),
@@ -3981,11 +4217,13 @@ fn absolute_shrink_without_static_position_is_unsupported() -> Result<(), String
         ],
     );
     let root = element(&root_style, vec![Node::Element(nested)]);
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "left",
-        "auto",
-    )
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 80.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 0.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
 }
 
 #[test]
@@ -7181,6 +7419,80 @@ fn multicol_gap_separates_the_columns() -> Result<(), String> {
     near("second width", kids[1].rect.width, 100.0)?;
     near("height", laid.fragment_tree.root.rect.height, 30.0)?;
     Ok(())
+}
+
+#[test]
+fn solid_column_rule_sits_in_the_gap() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "220px"),
+        ("column-count", "2"),
+        ("column-gap", "20px"),
+        ("column-rule-style", "solid"),
+        ("column-rule-width", "10px"),
+    ]);
+    let child = column_child("30px");
+    let root = element(&root_style, repeated(&child, 2));
+    let laid = lay_columns(&root, 220.0)?;
+    let kids = &laid.fragment_tree.root.children;
+    let Some(rule) = kids.first() else {
+        return Err("missing children".to_owned());
+    };
+    if !matches!(rule.kind, FragmentKind::ColumnRule) {
+        return Err(format!("rule is not under the columns: {:?}", rule.kind));
+    }
+    near("rule x", rule.rect.x, 105.0)?;
+    near("rule y", rule.rect.y, 0.0)?;
+    near("rule width", rule.rect.width, 10.0)?;
+    near("rule height", rule.rect.height, 30.0)?;
+    near("first width", kids[1].rect.width, 100.0)?;
+    near("second x", kids[2].rect.x, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn column_rule_none_adds_no_rule() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "220px"),
+        ("column-count", "2"),
+        ("column-gap", "20px"),
+        ("column-rule-style", "none"),
+        ("column-rule-width", "10px"),
+    ]);
+    let child = column_child("30px");
+    let laid = lay_columns(&element(&root_style, repeated(&child, 2)), 220.0)?;
+    let rules = laid
+        .fragment_tree
+        .root
+        .children
+        .iter()
+        .filter(|kid| matches!(kid.kind, FragmentKind::ColumnRule))
+        .count();
+    if rules != 0 {
+        return Err(format!("{rules} column rules"));
+    }
+    Ok(())
+}
+
+#[test]
+fn column_rule_dotted_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "220px"),
+        ("column-count", "2"),
+        ("column-rule-style", "dotted"),
+    ]);
+    let child = column_child("30px");
+    expect_unsupported(
+        layout(
+            &element(&root_style, repeated(&child, 2)),
+            &fonts()?,
+            &ConstraintSpace::horizontal(220.0),
+        ),
+        "column-rule-style",
+        "dotted",
+    )
 }
 
 #[test]
@@ -12723,5 +13035,472 @@ fn collapsed_spanning_cell_tiles_its_grid_columns() -> Result<(), String> {
     let blocks = table_blocks(&laid.fragment_tree.root);
     near("spanning content x", blocks[0].rect.x, 2.0)?;
     near("single content x", blocks[1].rect.x, 62.0)?;
+    Ok(())
+}
+
+fn text_descendant(fragment: &Fragment) -> Result<&Fragment, String> {
+    let mut all = Vec::new();
+    collect(fragment, &mut all);
+    all.into_iter()
+        .find(|item| matches!(item.kind, FragmentKind::Text))
+        .ok_or_else(|| "missing text".to_owned())
+}
+
+fn mono_flex(width: &str) -> ComputedStyle {
+    styles(&[
+        ("display", "flex"),
+        ("width", width),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ])
+}
+
+/// Two consecutive text nodes, one element, and a later text run.
+///
+/// Spec: CSS Flexbox 1 §4. Contiguous text is one anonymous flex item. The
+/// item's flex base is its max-content size (the initial `flex: 0 1 auto`).
+#[test]
+fn flex_row_places_text_runs_and_an_element() -> Result<(), String> {
+    let root_style = mono_flex("200px");
+    let item = styles(&[
+        ("display", "block"),
+        ("width", "30px"),
+        ("height", "20px"),
+        ("flex-shrink", "0"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Text("B"),
+            Node::Element(element(&item, Vec::new())),
+            Node::Text("CD"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    if !matches!(laid.fragment_tree.root.kind, FragmentKind::Flex) {
+        return Err(format!("{:?}", laid.fragment_tree.root.kind));
+    }
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 3 {
+        return Err(format!("{} flex items", kids.len()));
+    }
+    if !matches!(kids[0].kind, FragmentKind::AnonymousBlock) {
+        return Err(format!("text item {:?}", kids[0].kind));
+    }
+    if !matches!(kids[1].kind, FragmentKind::Block) {
+        return Err(format!("element {:?}", kids[1].kind));
+    }
+    near("root height", laid.fragment_tree.root.rect.height, 20.0)?;
+    near("ab x", kids[0].rect.x, 0.0)?;
+    near("ab y", kids[0].rect.y, 0.0)?;
+    near("ab width", kids[0].rect.width, 40.0)?;
+    near("ab height", kids[0].rect.height, 20.0)?;
+    near("box x", kids[1].rect.x, 40.0)?;
+    near("box width", kids[1].rect.width, 30.0)?;
+    near("box height", kids[1].rect.height, 20.0)?;
+    near("cd x", kids[2].rect.x, 70.0)?;
+    near("cd width", kids[2].rect.width, 40.0)?;
+    near("cd height", kids[2].rect.height, 20.0)?;
+    let ab = text_descendant(&kids[0])?;
+    let cd = text_descendant(&kids[2])?;
+    near("ab ink", ab.rect.width, 40.0)?;
+    near("cd ink", cd.rect.width, 40.0)?;
+    if ab.glyphs.len() != 2 || cd.glyphs.len() != 2 {
+        return Err(format!("glyphs {} {}", ab.glyphs.len(), cd.glyphs.len()));
+    }
+    Ok(())
+}
+
+/// A flex container whose only child is text used to return
+/// `LayoutError::unsupported("display", "flex-text")`.
+#[test]
+fn flex_text_child_returns_a_frame() -> Result<(), String> {
+    let root_style = mono_flex("80px");
+    let root = element(&root_style, vec![Node::Text("AB")]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(80.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 1 {
+        return Err(format!("{} items", kids.len()));
+    }
+    near("x", kids[0].rect.x, 0.0)?;
+    near("y", kids[0].rect.y, 0.0)?;
+    near("width", kids[0].rect.width, 40.0)?;
+    near("height", kids[0].rect.height, 20.0)?;
+    let text = text_descendant(&kids[0])?;
+    if text.glyphs.len() != 2 {
+        return Err(format!("{} glyphs", text.glyphs.len()));
+    }
+    Ok(())
+}
+
+/// Whitespace-only flex text is not an item, including under `white-space: pre`.
+///
+/// Spec: CSS Flexbox 1 §4. A run that contains only characters the
+/// `white-space` property can affect is not rendered, as if it were
+/// `display: none`. That class is document white space (CSS Text 4 §4.1:
+/// spaces, tabs, and segment breaks), not the characters that survive
+/// collapsing. `white-space: pre` preserves those characters inside a real
+/// item and still does not generate an item for a run of only those characters.
+#[test]
+fn flex_whitespace_only_text_is_not_an_item() -> Result<(), String> {
+    let mut root_style = mono_flex("200px");
+    root_style.properties.insert(
+        "white-space".to_owned(),
+        PropertyValue::Keyword("pre".to_owned()),
+    );
+    let item = styles(&[
+        ("display", "block"),
+        ("width", "30px"),
+        ("height", "10px"),
+        ("flex-shrink", "0"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text(" \n\t "),
+            Node::Element(element(&item, Vec::new())),
+            Node::Text("AB"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 2 {
+        return Err(format!("{} items", kids.len()));
+    }
+    near("box x", kids[0].rect.x, 0.0)?;
+    near("box width", kids[0].rect.width, 30.0)?;
+    near("text x", kids[1].rect.x, 30.0)?;
+    near("text width", kids[1].rect.width, 40.0)?;
+    let only = element(&root_style, vec![Node::Text(" \n\t ")]);
+    let empty = layout(&only, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    if !empty.fragment_tree.root.children.is_empty() {
+        return Err(format!(
+            "{} whitespace items",
+            empty.fragment_tree.root.children.len()
+        ));
+    }
+    Ok(())
+}
+
+/// A grid container's text runs are anonymous items and auto-place.
+///
+/// Spec: CSS Grid 1 §6 and §8.5. Contiguous text is one item with no
+/// placement properties, so it takes the next auto cell. `justify-items` and
+/// `align-items` are `normal`, which computes to `stretch`.
+#[test]
+fn grid_places_a_text_run_with_elements() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("justify-content", "start"),
+        ("grid-template-columns", "40px 50px"),
+        ("grid-auto-rows", "20px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let item = styles(&[("display", "block"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("A"),
+            Node::Text("B"),
+            Node::Element(element(&item, Vec::new())),
+            Node::Element(element(&item, Vec::new())),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    if !matches!(laid.fragment_tree.root.kind, FragmentKind::Grid) {
+        return Err(format!("{:?}", laid.fragment_tree.root.kind));
+    }
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 3 {
+        return Err(format!("{} grid items", kids.len()));
+    }
+    if !matches!(kids[0].kind, FragmentKind::AnonymousBlock) {
+        return Err(format!("text item {:?}", kids[0].kind));
+    }
+    near("root height", laid.fragment_tree.root.rect.height, 40.0)?;
+    near("ab x", kids[0].rect.x, 0.0)?;
+    near("ab y", kids[0].rect.y, 0.0)?;
+    near("ab width", kids[0].rect.width, 40.0)?;
+    near("ab height", kids[0].rect.height, 20.0)?;
+    near("first x", kids[1].rect.x, 40.0)?;
+    near("first y", kids[1].rect.y, 0.0)?;
+    near("first width", kids[1].rect.width, 50.0)?;
+    near("first height", kids[1].rect.height, 20.0)?;
+    near("second x", kids[2].rect.x, 0.0)?;
+    near("second y", kids[2].rect.y, 20.0)?;
+    near("second width", kids[2].rect.width, 40.0)?;
+    near("second height", kids[2].rect.height, 20.0)?;
+    let text = text_descendant(&kids[0])?;
+    near("ab ink", text.rect.width, 40.0)?;
+    if text.glyphs.len() != 2 {
+        return Err(format!("{} glyphs", text.glyphs.len()));
+    }
+    Ok(())
+}
+
+/// A grid container whose only child is text used to return
+/// `LayoutError::unsupported("display", "grid-text")`.
+#[test]
+fn grid_text_child_returns_a_frame() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "100px"),
+        ("justify-content", "start"),
+        ("grid-template-columns", "40px"),
+        ("grid-auto-rows", "20px"),
+        ("font-size", "20px"),
+        ("font-family", "Aux Mono"),
+    ]);
+    let root = element(&root_style, vec![Node::Text("AB")]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 1 {
+        return Err(format!("{} items", kids.len()));
+    }
+    near("x", kids[0].rect.x, 0.0)?;
+    near("y", kids[0].rect.y, 0.0)?;
+    near("width", kids[0].rect.width, 40.0)?;
+    near("height", kids[0].rect.height, 20.0)?;
+    let text = text_descendant(&kids[0])?;
+    if text.glyphs.len() != 2 {
+        return Err(format!("{} glyphs", text.glyphs.len()));
+    }
+    Ok(())
+}
+
+/// A flex item with `display: list-item` lays out its principal block box.
+///
+/// Spec: CSS Lists 3 §2.1 and CSS Display 3 §2.7. The principal box is a block
+/// flex item. The marker box is not generated, so the item has no extra child.
+#[test]
+fn flex_list_item_principal_box_is_the_flex_item() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "100px")]);
+    let item = styles(&[
+        ("display", "list-item"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let root = element(&root_style, vec![Node::Element(element(&item, Vec::new()))]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(100.0))
+        .map_err(|err| err.to_string())?;
+    let kids = &laid.fragment_tree.root.children;
+    if kids.len() != 1 {
+        return Err(format!("{} items", kids.len()));
+    }
+    near("x", kids[0].rect.x, 0.0)?;
+    near("y", kids[0].rect.y, 0.0)?;
+    near("width", kids[0].rect.width, 10.0)?;
+    near("height", kids[0].rect.height, 10.0)?;
+    if !kids[0].children.is_empty() {
+        return Err(format!("{} extra fragments", kids[0].children.len()));
+    }
+    Ok(())
+}
+
+fn mono_inline(extra: &[(&str, &str)]) -> ComputedStyle {
+    let mut pairs = vec![
+        ("display", "block"),
+        ("font-family", "Aux Mono"),
+        ("font-size", "20px"),
+        ("line-height", "20px"),
+    ];
+    pairs.extend_from_slice(extra);
+    styles(&pairs)
+}
+
+fn line_boxes(root: &Fragment) -> Vec<&Fragment> {
+    let mut all = Vec::new();
+    collect(root, &mut all);
+    all.into_iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .collect()
+}
+
+/// `br` ends the line it sits on. The following text starts on the next line.
+///
+/// Spec: WHATWG HTML (the `br` element) and CSS 2.2 §10.8. The break is
+/// zero-width, so it does not add a line of its own between the two words.
+#[test]
+fn br_ends_the_line_and_the_next_text_starts_below() -> Result<(), String> {
+    let root_style = mono_inline(&[]);
+    let br_style = styles(&[("display", "inline")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("Hi"),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("there"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    near("first y", lines[0].rect.y, 0.0)?;
+    near("first height", lines[0].rect.height, 20.0)?;
+    near("second y", lines[1].rect.y, 20.0)?;
+    near("second height", lines[1].rect.height, 20.0)?;
+    let first = text_descendant(lines[0])?;
+    let second = text_descendant(lines[1])?;
+    near("first width", first.rect.width, 40.0)?;
+    near("second width", second.rect.width, 100.0)?;
+    if first.glyphs.len() != 2 || second.glyphs.len() != 5 {
+        return Err(format!(
+            "{} and {} glyphs",
+            first.glyphs.len(),
+            second.glyphs.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Two `br` elements produce the empty line between them.
+#[test]
+fn consecutive_br_elements_insert_an_empty_line() -> Result<(), String> {
+    let root_style = mono_inline(&[]);
+    let br_style = styles(&[("display", "inline")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("Hi"),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("there"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", laid.fragment_tree.root.rect.height, 60.0)?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 3 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    near("gap y", lines[1].rect.y, 20.0)?;
+    near("gap height", lines[1].rect.height, 20.0)?;
+    if lines[1]
+        .children
+        .iter()
+        .any(|child| matches!(child.kind, FragmentKind::Text))
+    {
+        return Err("the empty line painted text".to_owned());
+    }
+    near("third y", lines[2].rect.y, 40.0)?;
+    Ok(())
+}
+
+/// `br { line-height: 0 }` contributes nothing above the block strut, and it
+/// does not insert an extra line between the words.
+#[test]
+fn br_line_height_zero_stays_on_the_text_line() -> Result<(), String> {
+    let root_style = mono_inline(&[]);
+    let br_style = styles(&[("display", "inline"), ("line-height", "0")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("Hi"),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("there"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    Ok(())
+}
+
+/// A `br` with a taller line-height grows the line it ends, including a line
+/// that contains only the break.
+#[test]
+fn br_line_height_grows_its_line() -> Result<(), String> {
+    let root_style = mono_inline(&[]);
+    let br_style = styles(&[("display", "inline"), ("line-height", "40px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(named("br", &br_style, Vec::new()))],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", laid.fragment_tree.root.rect.height, 40.0)?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 1 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    near("line height", lines[0].rect.height, 40.0)?;
+    Ok(())
+}
+
+/// A collapsible space before a `br` is trailing white space and is removed.
+///
+/// Spec: CSS Text 3 §4.1.2. The break ends the line, so the space belongs to
+/// neither line.
+#[test]
+fn collapsible_space_before_br_is_trimmed() -> Result<(), String> {
+    let root_style = mono_inline(&[]);
+    let br_style = styles(&[("display", "inline")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("Hi "),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("there"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 2 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    let first = text_descendant(lines[0])?;
+    near("trimmed width", first.rect.width, 40.0)?;
+    if first.glyphs.len() != 2 {
+        return Err(format!("{} glyphs", first.glyphs.len()));
+    }
+    Ok(())
+}
+
+/// `display: none` on a `br` generates no box and no break.
+#[test]
+fn hidden_br_does_not_break_the_line() -> Result<(), String> {
+    let root_style = mono_inline(&[]);
+    let br_style = styles(&[("display", "none")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Text("Hi"),
+            Node::Element(named("br", &br_style, Vec::new())),
+            Node::Text("there"),
+        ],
+    );
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", laid.fragment_tree.root.rect.height, 20.0)?;
+    let lines = line_boxes(&laid.fragment_tree.root);
+    if lines.len() != 1 {
+        return Err(format!("{} lines", lines.len()));
+    }
+    let second = lines[0]
+        .children
+        .iter()
+        .filter(|child| matches!(child.kind, FragmentKind::Text))
+        .nth(1)
+        .ok_or("missing second run")?;
+    near("second x", second.rect.x, 40.0)?;
     Ok(())
 }

@@ -873,13 +873,45 @@ impl<'gc> Interp<'gc> {
         self.dom_dispatch_path(event, &path)
     }
 
+    /// The WHATWG DOM §2.9 dispatch algorithm over `path`, target first, with
+    /// `Window.event` tracking (WHATWG HTML §7.3).
+    ///
+    /// When the global's `event` is `undefined`, it is set to the event being
+    /// dispatched and restored afterwards (nesting leaves the outer event in
+    /// place); an author-replaced value is never touched.
+    pub(crate) fn dom_dispatch_path(
+        &mut self,
+        event: Val<'gc>,
+        path: &[String],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let window = self.window_object()?;
+        let previous = self.get_str(window, "event")?;
+        let track = self.is_undefined(previous);
+        if track {
+            self.set_str(window, "event", event, true)?;
+        }
+        let result = self.dom_dispatch_path_inner(event, path);
+        if track {
+            // Restore even when dispatch threw: a failing listener must not
+            // leak the event onto the window.
+            let restore = self.set_str(window, "event", previous, true);
+            match (result, restore) {
+                (Ok(value), Ok(())) => Ok(value),
+                (Err(fail), _) => Err(fail),
+                (Ok(_), Err(fail)) => Err(fail),
+            }
+        } else {
+            result
+        }
+    }
+
     /// The WHATWG DOM §2.9 dispatch algorithm over `path`, target first.
     ///
     /// A path entry is a listener-registry key: a decimal host handle for a
     /// node, or [`WINDOW_TARGET_KEY`] for the realm global. A node dispatch
     /// builds the ancestor chain; the `Window` target passes a single entry,
     /// so its capture and bubble listeners both run `AT_TARGET`.
-    pub(crate) fn dom_dispatch_path(
+    fn dom_dispatch_path_inner(
         &mut self,
         event: Val<'gc>,
         path: &[String],
@@ -1146,5 +1178,1222 @@ impl<'gc> Interp<'gc> {
             current = parent;
         }
         Ok(path)
+    }
+}
+
+/// Hidden own-property keys for UI-event members (UI Events §5.2–§5.8, HTML
+/// §7.5.2). A leading NUL keeps them out of every web-visible enumeration
+/// while staying a valid property key; prototype accessors stay authoritative
+/// and `property in event` holds through the prototype chain.
+const H_VIEW: &str = "\0view";
+const H_DETAIL: &str = "\0detail";
+const H_RELATED: &str = "\0relatedTarget";
+const H_SCREEN_X: &str = "\0screenX";
+const H_SCREEN_Y: &str = "\0screenY";
+const H_CLIENT_X: &str = "\0clientX";
+const H_CLIENT_Y: &str = "\0clientY";
+const H_BUTTON: &str = "\0button";
+const H_BUTTONS: &str = "\0buttons";
+const H_CTRL: &str = "\0ctrlKey";
+const H_SHIFT: &str = "\0shiftKey";
+const H_ALT: &str = "\0altKey";
+const H_META: &str = "\0metaKey";
+const H_KEY: &str = "\0key";
+const H_CODE: &str = "\0code";
+const H_LOCATION: &str = "\0location";
+const H_REPEAT: &str = "\0repeat";
+const H_COMPOSING: &str = "\0isComposing";
+const H_KEYCODE: &str = "\0keyCode";
+const H_CHARCODE: &str = "\0charCode";
+const H_WHICH: &str = "\0which";
+const H_DELTAX: &str = "\0deltaX";
+const H_DELTAY: &str = "\0deltaY";
+const H_DELTAZ: &str = "\0deltaZ";
+const H_DELTAMODE: &str = "\0deltaMode";
+const H_DATA: &str = "\0data";
+const H_INPUT_TYPE: &str = "\0inputType";
+const H_MESSAGE: &str = "\0message";
+const H_FILENAME: &str = "\0filename";
+const H_LINENO: &str = "\0lineno";
+const H_COLNO: &str = "\0colno";
+const H_ERROR: &str = "\0error";
+
+impl<'gc> Interp<'gc> {
+    /// Stores one hidden UI-event member (writable, non-enumerable, configurable).
+    ///
+    /// Spec: UI Events §5.2–§5.8. Hidden storage keeps prototype accessors
+    /// authoritative while preserving GC-traced values such as `view`.
+    fn dom_ui_store(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &str,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)
+    }
+
+    /// Reads one hidden UI-event member; missing storage answers `undefined` so
+    /// getters can substitute the interface default.
+    fn dom_ui_load(&mut self, this: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.dom_event_cell(this)?;
+        let value = self.get_str(Val::from_cell(cell), key)?;
+        Ok(value)
+    }
+
+    /// `view` conversion (UI Events §5.2, `Window?`): `null`/`undefined` stay
+    /// null, the realm global passes through, anything else is a `TypeError`.
+    fn dom_ui_view(&mut self, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_null(value) || self.is_undefined(value) {
+            return Ok(Val::null());
+        }
+        let window = self.window_object()?;
+        if self.same_value(value, window)? {
+            return Ok(window);
+        }
+        Err(self.type_error("The provided value is not of type 'Window'"))
+    }
+
+    /// Reads an optional dictionary member as a number, defaulting to `default`.
+    fn dom_ui_number(
+        &mut self,
+        dictionary: Option<Val<'gc>>,
+        name: &str,
+        default: f64,
+    ) -> Result<f64, Fail<'gc>> {
+        let Some(dictionary) = dictionary else {
+            return Ok(default);
+        };
+        let value = self.get_str(dictionary, name)?;
+        if self.is_undefined(value) {
+            return Ok(default);
+        }
+        self.to_number(value)
+    }
+
+    /// Reads an optional dictionary member as a boolean, defaulting to `default`.
+    fn dom_ui_bool(
+        &mut self,
+        dictionary: Val<'gc>,
+        has_dictionary: bool,
+        name: &str,
+        default: bool,
+    ) -> Result<bool, Fail<'gc>> {
+        if !has_dictionary {
+            return Ok(default);
+        }
+        let value = self.get_str(dictionary, name)?;
+        if self.is_undefined(value) {
+            return Ok(default);
+        }
+        self.to_boolean(value)
+    }
+
+    /// Reads an optional dictionary member as a string, defaulting to `default`.
+    fn dom_ui_string(
+        &mut self,
+        dictionary: Val<'gc>,
+        has_dictionary: bool,
+        name: &str,
+        default: &str,
+    ) -> Result<String, Fail<'gc>> {
+        if !has_dictionary {
+            return Ok(default.to_owned());
+        }
+        let value = self.get_str(dictionary, name)?;
+        if self.is_undefined(value) {
+            return Ok(default.to_owned());
+        }
+        self.to_string(value)
+    }
+
+    /// Reads an optional dictionary member as a nullable event target.
+    /// `null`/`undefined` stay null; any other value is stored as-is so
+    /// `relatedTarget` keeps object identity (Node, Window, or EventTarget).
+    fn dom_ui_related(
+        &mut self,
+        dictionary: Val<'gc>,
+        has_dictionary: bool,
+        name: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !has_dictionary {
+            return Ok(Val::null());
+        }
+        let value = self.get_str(dictionary, name)?;
+        if self.is_null(value) || self.is_undefined(value) {
+            return Ok(Val::null());
+        }
+        Ok(value)
+    }
+
+    /// Shared `EventInit` triple plus the `composed` flag.
+    fn dom_ui_flags(
+        &mut self,
+        dictionary: Option<Val<'gc>>,
+    ) -> Result<(bool, bool, bool), Fail<'gc>> {
+        let Some(dictionary) = dictionary else {
+            return Ok((false, false, false));
+        };
+        Ok((
+            self.dom_dictionary_bool(dictionary, "bubbles")?,
+            self.dom_dictionary_bool(dictionary, "cancelable")?,
+            self.dom_dictionary_bool(dictionary, "composed")?,
+        ))
+    }
+
+    /// Allocates one `KIND_DOM_EVENT` cell under `proto_root` with `flags` and
+    /// `type_name`, attaches the shared `isTrusted` accessor, and stores the
+    /// deterministic timestamp.
+    fn dom_ui_alloc(
+        &mut self,
+        type_name: &str,
+        bubbles: bool,
+        cancelable: bool,
+        composed: bool,
+        proto_root: &str,
+    ) -> Result<(Gc<'gc, JsCell>, Val<'gc>), Fail<'gc>> {
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(proto_root)
+            .map_err(fail_gc)?;
+        let mut flags = 0;
+        if bubbles {
+            flags |= FLAG_BUBBLES;
+        }
+        if cancelable {
+            flags |= FLAG_CANCELABLE;
+        }
+        if composed {
+            flags |= FLAG_COMPOSED;
+        }
+        flags |= FLAG_INITIALIZED;
+        let time_stamp = self.dom_event_next_time_stamp()?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = flags;
+            type_name.clone_into(&mut object.text);
+            object.number = time_stamp;
+            object
+        })?;
+        let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
+        Ok((cell, event))
+    }
+
+    /// `new UIEvent(type, eventInitDict)` (UI Events §5.2).
+    pub(crate) fn dom_ui_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor UIEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let view = if has_dictionary {
+            let raw = self.get_str(dictionary.unwrap_or(Val::undef()), "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_UI_EVENT_PROTO_ROOT,
+        )?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new FocusEvent(type, eventInitDict)` (UI Events §5.5).
+    pub(crate) fn dom_focus_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor FocusEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let view = if has_dictionary {
+            let raw = self.get_str(dictionary.unwrap_or(Val::undef()), "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let related = if has_dictionary {
+            self.dom_ui_related(dictionary.unwrap_or(Val::undef()), true, "relatedTarget")?
+        } else {
+            Val::null()
+        };
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_FOCUS_EVENT_PROTO_ROOT,
+        )?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_RELATED, related)?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// Shared modifier quadruple from an `EventModifierInit` dictionary.
+    fn dom_ui_modifiers(
+        &mut self,
+        dictionary: Val<'gc>,
+        has_dictionary: bool,
+    ) -> Result<(bool, bool, bool, bool), Fail<'gc>> {
+        Ok((
+            self.dom_ui_bool(dictionary, has_dictionary, "ctrlKey", false)?,
+            self.dom_ui_bool(dictionary, has_dictionary, "shiftKey", false)?,
+            self.dom_ui_bool(dictionary, has_dictionary, "altKey", false)?,
+            self.dom_ui_bool(dictionary, has_dictionary, "metaKey", false)?,
+        ))
+    }
+
+    /// `new MouseEvent(type, eventInitDict)` (UI Events §5.3).
+    pub(crate) fn dom_mouse_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor MouseEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let view = if has_dictionary {
+            let raw = self.get_str(probe, "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let screen_x = self.dom_ui_number(dictionary, "screenX", 0.0)?;
+        let screen_y = self.dom_ui_number(dictionary, "screenY", 0.0)?;
+        let client_x = self.dom_ui_number(dictionary, "clientX", 0.0)?;
+        let client_y = self.dom_ui_number(dictionary, "clientY", 0.0)?;
+        let button = self.dom_ui_number(dictionary, "button", 0.0)?;
+        let buttons = self.dom_ui_number(dictionary, "buttons", 0.0)?;
+        let (ctrl, shift, alt, meta) = self.dom_ui_modifiers(probe, has_dictionary)?;
+        let related = self.dom_ui_related(probe, has_dictionary, "relatedTarget")?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_MOUSE_EVENT_PROTO_ROOT,
+        )?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_SCREEN_X, Val::number(screen_x))?;
+        self.dom_ui_store(cell, H_SCREEN_Y, Val::number(screen_y))?;
+        self.dom_ui_store(cell, H_CLIENT_X, Val::number(client_x))?;
+        self.dom_ui_store(cell, H_CLIENT_Y, Val::number(client_y))?;
+        self.dom_ui_store(cell, H_BUTTON, Val::number(button))?;
+        self.dom_ui_store(cell, H_BUTTONS, Val::number(buttons))?;
+        self.dom_ui_store(cell, H_CTRL, Val::bool(ctrl))?;
+        self.dom_ui_store(cell, H_SHIFT, Val::bool(shift))?;
+        self.dom_ui_store(cell, H_ALT, Val::bool(alt))?;
+        self.dom_ui_store(cell, H_META, Val::bool(meta))?;
+        self.dom_ui_store(cell, H_RELATED, related)?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new WheelEvent(type, eventInitDict)` (UI Events §5.6).
+    pub(crate) fn dom_wheel_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor WheelEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let view = if has_dictionary {
+            let raw = self.get_str(probe, "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let delta_x = self.dom_ui_number(dictionary, "deltaX", 0.0)?;
+        let delta_y = self.dom_ui_number(dictionary, "deltaY", 0.0)?;
+        let delta_z = self.dom_ui_number(dictionary, "deltaZ", 0.0)?;
+        let delta_mode = self.dom_ui_number(dictionary, "deltaMode", 0.0)?;
+        let (ctrl, shift, alt, meta) = self.dom_ui_modifiers(probe, has_dictionary)?;
+        let screen_x = self.dom_ui_number(dictionary, "screenX", 0.0)?;
+        let screen_y = self.dom_ui_number(dictionary, "screenY", 0.0)?;
+        let client_x = self.dom_ui_number(dictionary, "clientX", 0.0)?;
+        let client_y = self.dom_ui_number(dictionary, "clientY", 0.0)?;
+        let button = self.dom_ui_number(dictionary, "button", 0.0)?;
+        let buttons = self.dom_ui_number(dictionary, "buttons", 0.0)?;
+        let related = self.dom_ui_related(probe, has_dictionary, "relatedTarget")?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_WHEEL_EVENT_PROTO_ROOT,
+        )?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_SCREEN_X, Val::number(screen_x))?;
+        self.dom_ui_store(cell, H_SCREEN_Y, Val::number(screen_y))?;
+        self.dom_ui_store(cell, H_CLIENT_X, Val::number(client_x))?;
+        self.dom_ui_store(cell, H_CLIENT_Y, Val::number(client_y))?;
+        self.dom_ui_store(cell, H_BUTTON, Val::number(button))?;
+        self.dom_ui_store(cell, H_BUTTONS, Val::number(buttons))?;
+        self.dom_ui_store(cell, H_RELATED, related)?;
+        self.dom_ui_store(cell, H_DELTAX, Val::number(delta_x))?;
+        self.dom_ui_store(cell, H_DELTAY, Val::number(delta_y))?;
+        self.dom_ui_store(cell, H_DELTAZ, Val::number(delta_z))?;
+        self.dom_ui_store(cell, H_DELTAMODE, Val::number(delta_mode))?;
+        self.dom_ui_store(cell, H_CTRL, Val::bool(ctrl))?;
+        self.dom_ui_store(cell, H_SHIFT, Val::bool(shift))?;
+        self.dom_ui_store(cell, H_ALT, Val::bool(alt))?;
+        self.dom_ui_store(cell, H_META, Val::bool(meta))?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new KeyboardEvent(type, eventInitDict)` (UI Events §5.4).
+    pub(crate) fn dom_keyboard_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor KeyboardEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let view = if has_dictionary {
+            let raw = self.get_str(probe, "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let key = self.dom_ui_string(probe, has_dictionary, "key", "")?;
+        let code = self.dom_ui_string(probe, has_dictionary, "code", "")?;
+        let location = self.dom_ui_number(dictionary, "location", 0.0)?;
+        let repeat = self.dom_ui_bool(probe, has_dictionary, "repeat", false)?;
+        let is_composing = self.dom_ui_bool(probe, has_dictionary, "isComposing", false)?;
+        let (ctrl, shift, alt, meta) = self.dom_ui_modifiers(probe, has_dictionary)?;
+        let key_code = self.dom_ui_number(dictionary, "keyCode", 0.0)?;
+        let char_code = self.dom_ui_number(dictionary, "charCode", 0.0)?;
+        let which = self.dom_ui_number(dictionary, "which", 0.0)?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_KEYBOARD_EVENT_PROTO_ROOT,
+        )?;
+        let key_value = self.new_string(&key)?;
+        let code_value = self.new_string(&code)?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_KEY, key_value)?;
+        self.dom_ui_store(cell, H_CODE, code_value)?;
+        self.dom_ui_store(cell, H_LOCATION, Val::number(location))?;
+        self.dom_ui_store(cell, H_REPEAT, Val::bool(repeat))?;
+        self.dom_ui_store(cell, H_COMPOSING, Val::bool(is_composing))?;
+        self.dom_ui_store(cell, H_CTRL, Val::bool(ctrl))?;
+        self.dom_ui_store(cell, H_SHIFT, Val::bool(shift))?;
+        self.dom_ui_store(cell, H_ALT, Val::bool(alt))?;
+        self.dom_ui_store(cell, H_META, Val::bool(meta))?;
+        self.dom_ui_store(cell, H_KEYCODE, Val::number(key_code))?;
+        self.dom_ui_store(cell, H_CHARCODE, Val::number(char_code))?;
+        self.dom_ui_store(cell, H_WHICH, Val::number(which))?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new CompositionEvent(type, eventInitDict)` (UI Events §5.7).
+    pub(crate) fn dom_composition_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor CompositionEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let view = if has_dictionary {
+            let raw = self.get_str(probe, "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let data = self.dom_ui_string(probe, has_dictionary, "data", "")?;
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_COMPOSITION_EVENT_PROTO_ROOT,
+        )?;
+        let data_value = self.new_string(&data)?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_DATA, data_value)?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new InputEvent(type, eventInitDict)` (UI Events §5.8).
+    pub(crate) fn dom_input_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor InputEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let view = if has_dictionary {
+            let raw = self.get_str(probe, "view")?;
+            if self.is_undefined(raw) {
+                Val::null()
+            } else {
+                self.dom_ui_view(raw)?
+            }
+        } else {
+            Val::null()
+        };
+        let detail = self.dom_ui_number(dictionary, "detail", 0.0)?;
+        let is_composing = self.dom_ui_bool(probe, has_dictionary, "isComposing", false)?;
+        let input_type = self.dom_ui_string(probe, has_dictionary, "inputType", "")?;
+        let data_value = if !has_dictionary {
+            Val::null()
+        } else {
+            let raw = self.get_str(probe, "data")?;
+            if self.is_undefined(raw) || self.is_null(raw) {
+                Val::null()
+            } else {
+                raw
+            }
+        };
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_INPUT_EVENT_PROTO_ROOT,
+        )?;
+        let input_type_value = self.new_string(&input_type)?;
+        self.dom_ui_store(cell, H_VIEW, view)?;
+        self.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+        self.dom_ui_store(cell, H_DATA, data_value)?;
+        self.dom_ui_store(cell, H_COMPOSING, Val::bool(is_composing))?;
+        self.dom_ui_store(cell, H_INPUT_TYPE, input_type_value)?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new ErrorEvent(type, eventInitDict)` (HTML §7.5.2).
+    pub(crate) fn dom_error_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor ErrorEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let has_dictionary = dictionary.is_some();
+        let probe = dictionary.unwrap_or(Val::undef());
+        let message = self.dom_ui_string(probe, has_dictionary, "message", "")?;
+        let filename = self.dom_ui_string(probe, has_dictionary, "filename", "")?;
+        let lineno = self.dom_ui_number(dictionary, "lineno", 0.0)?;
+        let colno = self.dom_ui_number(dictionary, "colno", 0.0)?;
+        let error = if !has_dictionary {
+            Val::undef()
+        } else {
+            let raw = self.get_str(probe, "error")?;
+            if self.is_undefined(raw) {
+                Val::undef()
+            } else {
+                raw
+            }
+        };
+        let (cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_ERROR_EVENT_PROTO_ROOT,
+        )?;
+        let message_value = self.new_string(&message)?;
+        let filename_value = self.new_string(&filename)?;
+        self.dom_ui_store(cell, H_MESSAGE, message_value)?;
+        self.dom_ui_store(cell, H_FILENAME, filename_value)?;
+        self.dom_ui_store(cell, H_LINENO, Val::number(lineno))?;
+        self.dom_ui_store(cell, H_COLNO, Val::number(colno))?;
+        self.dom_ui_store(cell, H_ERROR, error)?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// `new TouchEvent(type, eventInitDict)` (Touch Events §5.1, minimal).
+    ///
+    /// Only the `EventInit` surface plus empty touch lists are modeled; the
+    /// `Touch` interface itself stays absent, so list entries are empty arrays.
+    pub(crate) fn dom_touch_event_constructor(
+        &mut self,
+        type_arg: Val<'gc>,
+        init: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        if !construct {
+            return Err(self.type_error("Constructor TouchEvent requires 'new'"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let dictionary = self.dom_dictionary(init)?;
+        let (bubbles, cancelable, composed) = self.dom_ui_flags(dictionary)?;
+        let (_cell, event) = self.dom_ui_alloc(
+            &type_name,
+            bubbles,
+            cancelable,
+            composed,
+            crate::native::DOM_TOUCH_EVENT_PROTO_ROOT,
+        )?;
+        crate::native::apply_new_target(self, event, new_target)
+    }
+
+    /// Reads a hidden member or answers `default` when storage is absent.
+    fn dom_ui_or(
+        &mut self,
+        this: Val<'gc>,
+        key: &str,
+        default: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let value = self.dom_ui_load(this, key)?;
+        if self.is_undefined(value) {
+            return Ok(default);
+        }
+        Ok(value)
+    }
+
+    /// `UIEvent.view` (UI Events §5.2).
+    pub(crate) fn dom_ui_view_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, H_VIEW, Val::null())
+    }
+
+    /// `UIEvent.detail` (UI Events §5.2).
+    pub(crate) fn dom_ui_detail_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, H_DETAIL, Val::number(0.0))
+    }
+
+    /// `FocusEvent.relatedTarget` (UI Events §5.5).
+    pub(crate) fn dom_focus_related_value(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, H_RELATED, Val::null())
+    }
+
+    /// Generic numeric UI member.
+    fn dom_ui_num(&mut self, this: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, key, Val::number(0.0))
+    }
+
+    /// Generic boolean UI member.
+    fn dom_ui_flag(&mut self, this: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, key, Val::bool(false))
+    }
+
+    /// Generic string UI member.
+    fn dom_ui_text(&mut self, this: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let empty = self.new_string("")?;
+        self.dom_ui_or(this, key, empty)
+    }
+
+    /// `MouseEvent.screenX` and siblings.
+    pub(crate) fn dom_mouse_screen_x(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_SCREEN_X)
+    }
+
+    /// `MouseEvent.screenY`.
+    pub(crate) fn dom_mouse_screen_y(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_SCREEN_Y)
+    }
+
+    /// `MouseEvent.clientX`.
+    pub(crate) fn dom_mouse_client_x(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_CLIENT_X)
+    }
+
+    /// `MouseEvent.clientY`.
+    pub(crate) fn dom_mouse_client_y(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_CLIENT_Y)
+    }
+
+    /// `MouseEvent.button`.
+    pub(crate) fn dom_mouse_button(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_BUTTON)
+    }
+
+    /// `MouseEvent.buttons`.
+    pub(crate) fn dom_mouse_buttons(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_BUTTONS)
+    }
+
+    /// `MouseEvent.relatedTarget`.
+    pub(crate) fn dom_mouse_related(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, H_RELATED, Val::null())
+    }
+
+    /// `EventModifierInit.ctrlKey`.
+    pub(crate) fn dom_mod_ctrl(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_CTRL)
+    }
+
+    /// `EventModifierInit.shiftKey`.
+    pub(crate) fn dom_mod_shift(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_SHIFT)
+    }
+
+    /// `EventModifierInit.altKey`.
+    pub(crate) fn dom_mod_alt(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_ALT)
+    }
+
+    /// `EventModifierInit.metaKey`.
+    pub(crate) fn dom_mod_meta(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_META)
+    }
+
+    /// `getModifierState(key)` (UI Events §5.2.2).
+    pub(crate) fn dom_mod_get_state(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_event_cell(this)?;
+        let name = self.to_string(key)?;
+        let stored = match name.as_str() {
+            "Control" => self.dom_ui_load(this, H_CTRL)?,
+            "Shift" => self.dom_ui_load(this, H_SHIFT)?,
+            "Alt" => self.dom_ui_load(this, H_ALT)?,
+            "Meta" => self.dom_ui_load(this, H_META)?,
+            _ => Val::bool(false),
+        };
+        if self.is_undefined(stored) {
+            return Ok(Val::bool(false));
+        }
+        Ok(Val::bool(self.to_boolean(stored)?))
+    }
+
+    /// `KeyboardEvent.key`.
+    pub(crate) fn dom_key_key(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_KEY)
+    }
+
+    /// `KeyboardEvent.code`.
+    pub(crate) fn dom_key_code_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_CODE)
+    }
+
+    /// `KeyboardEvent.location`.
+    pub(crate) fn dom_key_location(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_LOCATION)
+    }
+
+    /// `KeyboardEvent.repeat`.
+    pub(crate) fn dom_key_repeat(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_REPEAT)
+    }
+
+    /// `KeyboardEvent.isComposing`.
+    pub(crate) fn dom_key_composing(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_COMPOSING)
+    }
+
+    /// `KeyboardEvent.keyCode` (legacy).
+    pub(crate) fn dom_key_keycode(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_KEYCODE)
+    }
+
+    /// `KeyboardEvent.charCode` (legacy).
+    pub(crate) fn dom_key_charcode(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_CHARCODE)
+    }
+
+    /// `KeyboardEvent.which` (legacy).
+    pub(crate) fn dom_key_which(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_WHICH)
+    }
+
+    /// `WheelEvent.deltaX`.
+    pub(crate) fn dom_wheel_delta_x(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_DELTAX)
+    }
+
+    /// `WheelEvent.deltaY`.
+    pub(crate) fn dom_wheel_delta_y(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_DELTAY)
+    }
+
+    /// `WheelEvent.deltaZ`.
+    pub(crate) fn dom_wheel_delta_z(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_DELTAZ)
+    }
+
+    /// `WheelEvent.deltaMode`.
+    pub(crate) fn dom_wheel_delta_mode(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_DELTAMODE)
+    }
+
+    /// `CompositionEvent.data`.
+    pub(crate) fn dom_comp_data(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_DATA)
+    }
+
+    /// `InputEvent.data` (nullable).
+    pub(crate) fn dom_input_data(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_or(this, H_DATA, Val::null())
+    }
+
+    /// `InputEvent.isComposing`.
+    pub(crate) fn dom_input_composing(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_flag(this, H_COMPOSING)
+    }
+
+    /// `InputEvent.inputType`.
+    pub(crate) fn dom_input_type(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_INPUT_TYPE)
+    }
+
+    /// `ErrorEvent.message`.
+    pub(crate) fn dom_err_message(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_MESSAGE)
+    }
+
+    /// `ErrorEvent.filename`.
+    pub(crate) fn dom_err_filename(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_text(this, H_FILENAME)
+    }
+
+    /// `ErrorEvent.lineno`.
+    pub(crate) fn dom_err_lineno(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_LINENO)
+    }
+
+    /// `ErrorEvent.colno`.
+    pub(crate) fn dom_err_colno(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_ui_num(this, H_COLNO)
+    }
+
+    /// `ErrorEvent.error`.
+    pub(crate) fn dom_err_error(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let value = self.dom_ui_load(this, H_ERROR)?;
+        if self.is_undefined(value) {
+            return Ok(Val::undef());
+        }
+        Ok(value)
+    }
+
+    /// Shared legacy-init guard: a no-op while the event is dispatching (WHATWG
+    /// DOM §2.2), otherwise delegates to `update`.
+    fn dom_ui_init_guard(
+        &mut self,
+        this: Val<'gc>,
+        update: impl FnOnce(&mut Self, Gc<'gc, JsCell>) -> Result<(), Fail<'gc>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.dom_event_cell(this)?;
+        if self.dom_event_flag(cell, FLAG_DISPATCHING)? {
+            return Ok(Val::undef());
+        }
+        update(self, cell)?;
+        Ok(Val::undef())
+    }
+
+    /// `UIEvent.initUIEvent(type, bubbles, cancelable, view, detail)` (legacy).
+    pub(crate) fn dom_ui_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        view: Val<'gc>,
+        detail: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        let view = if arg_count < 4 || self.is_undefined(view) {
+            Val::null()
+        } else {
+            self.dom_ui_view(view)?
+        };
+        let detail = if arg_count < 5 || self.is_undefined(detail) {
+            0.0
+        } else {
+            self.to_number(detail)?
+        };
+        self.dom_ui_init_guard(this, |vm, cell| {
+            vm.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+            vm.dom_ui_store(cell, H_VIEW, view)?;
+            vm.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+            Ok(())
+        })
+    }
+
+    /// `MouseEvent.initMouseEvent(...)` (legacy, 15 parameters).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dom_mouse_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        view: Val<'gc>,
+        detail: Val<'gc>,
+        screen_x: Val<'gc>,
+        screen_y: Val<'gc>,
+        client_x: Val<'gc>,
+        client_y: Val<'gc>,
+        ctrl: Val<'gc>,
+        alt: Val<'gc>,
+        shift: Val<'gc>,
+        meta: Val<'gc>,
+        button: Val<'gc>,
+        related: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        let view = if arg_count < 4 || self.is_undefined(view) {
+            Val::null()
+        } else {
+            self.dom_ui_view(view)?
+        };
+        let number_or = |vm: &mut Self,
+                         value: Val<'gc>,
+                         count: usize,
+                         index: usize|
+         -> Result<f64, Fail<'gc>> {
+            if arg_count < count || vm.is_undefined(value) {
+                let _ = index;
+                return Ok(0.0);
+            }
+            vm.to_number(value)
+        };
+        let flag_or = |vm: &mut Self, value: Val<'gc>, count: usize| -> Result<bool, Fail<'gc>> {
+            if arg_count < count || vm.is_undefined(value) {
+                return Ok(false);
+            }
+            vm.to_boolean(value)
+        };
+        let detail = number_or(self, detail, 5, 0)?;
+        let screen_x = number_or(self, screen_x, 6, 0)?;
+        let screen_y = number_or(self, screen_y, 7, 0)?;
+        let client_x = number_or(self, client_x, 8, 0)?;
+        let client_y = number_or(self, client_y, 9, 0)?;
+        let ctrl = flag_or(self, ctrl, 10)?;
+        let alt = flag_or(self, alt, 11)?;
+        let shift = flag_or(self, shift, 12)?;
+        let meta = flag_or(self, meta, 13)?;
+        let button = number_or(self, button, 14, 0)?;
+        let related = if arg_count < 16 || self.is_null(related) || self.is_undefined(related) {
+            Val::null()
+        } else {
+            related
+        };
+        self.dom_ui_init_guard(this, |vm, cell| {
+            vm.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+            vm.dom_ui_store(cell, H_VIEW, view)?;
+            vm.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+            vm.dom_ui_store(cell, H_SCREEN_X, Val::number(screen_x))?;
+            vm.dom_ui_store(cell, H_SCREEN_Y, Val::number(screen_y))?;
+            vm.dom_ui_store(cell, H_CLIENT_X, Val::number(client_x))?;
+            vm.dom_ui_store(cell, H_CLIENT_Y, Val::number(client_y))?;
+            vm.dom_ui_store(cell, H_CTRL, Val::bool(ctrl))?;
+            vm.dom_ui_store(cell, H_ALT, Val::bool(alt))?;
+            vm.dom_ui_store(cell, H_SHIFT, Val::bool(shift))?;
+            vm.dom_ui_store(cell, H_META, Val::bool(meta))?;
+            vm.dom_ui_store(cell, H_BUTTON, Val::number(button))?;
+            vm.dom_ui_store(cell, H_BUTTONS, Val::number(0.0))?;
+            vm.dom_ui_store(cell, H_RELATED, related)?;
+            Ok(())
+        })
+    }
+
+    /// `KeyboardEvent.initKeyboardEvent(...)` (legacy, WebKit nine-argument form
+    /// plus the modern key/location tail). Only the dispatch guard is
+    /// observable in `init-while-dispatching`; otherwise positional arguments
+    /// update the most common members.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dom_keyboard_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        view: Val<'gc>,
+        key: Val<'gc>,
+        location: Val<'gc>,
+        modifiers: Val<'gc>,
+        repeat: Val<'gc>,
+        locale: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        let view = if arg_count < 4 || self.is_undefined(view) {
+            Val::null()
+        } else {
+            self.dom_ui_view(view)?
+        };
+        let key = if arg_count < 5 || self.is_undefined(key) {
+            None
+        } else {
+            Some(self.to_string(key)?)
+        };
+        let location = if arg_count < 6 || self.is_undefined(location) {
+            None
+        } else {
+            Some(self.to_number(location)?)
+        };
+        let repeat = if arg_count < 9 || self.is_undefined(repeat) {
+            None
+        } else {
+            Some(self.to_boolean(repeat)?)
+        };
+        let modifiers = if arg_count < 7 || self.is_undefined(modifiers) {
+            None
+        } else {
+            Some(self.to_string(modifiers)?)
+        };
+        let locale = if arg_count < 10 || self.is_undefined(locale) {
+            None
+        } else {
+            Some(self.to_string(locale)?)
+        };
+        let _ = locale;
+        self.dom_ui_init_guard(this, |vm, cell| {
+            vm.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+            vm.dom_ui_store(cell, H_VIEW, view)?;
+            if let Some(key) = key.clone() {
+                let value = vm.new_string(&key)?;
+                vm.dom_ui_store(cell, H_KEY, value)?;
+            }
+            if let Some(location) = location {
+                vm.dom_ui_store(cell, H_LOCATION, Val::number(location))?;
+            }
+            if let Some(repeat) = repeat {
+                vm.dom_ui_store(cell, H_REPEAT, Val::bool(repeat))?;
+            }
+            if let Some(modifiers) = modifiers.clone() {
+                let lower = modifiers.to_ascii_lowercase();
+                let has = |name: &str| lower.contains(name);
+                vm.dom_ui_store(cell, H_CTRL, Val::bool(has("ctrl")))?;
+                vm.dom_ui_store(cell, H_SHIFT, Val::bool(has("shift")))?;
+                vm.dom_ui_store(cell, H_ALT, Val::bool(has("alt")))?;
+                vm.dom_ui_store(cell, H_META, Val::bool(has("meta")))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `FocusEvent.initFocusEvent(type, bubbles, cancelable, view, detail,
+    /// relatedTarget)` (legacy).
+    pub(crate) fn dom_focus_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        view: Val<'gc>,
+        detail: Val<'gc>,
+        related: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        let view = if arg_count < 4 || self.is_undefined(view) {
+            Val::null()
+        } else {
+            self.dom_ui_view(view)?
+        };
+        let detail = if arg_count < 5 || self.is_undefined(detail) {
+            0.0
+        } else {
+            self.to_number(detail)?
+        };
+        let related = if arg_count < 6 || self.is_null(related) || self.is_undefined(related) {
+            Val::null()
+        } else {
+            related
+        };
+        self.dom_ui_init_guard(this, |vm, cell| {
+            vm.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+            vm.dom_ui_store(cell, H_VIEW, view)?;
+            vm.dom_ui_store(cell, H_DETAIL, Val::number(detail))?;
+            vm.dom_ui_store(cell, H_RELATED, related)?;
+            Ok(())
+        })
+    }
+
+    /// `CompositionEvent.initCompositionEvent(type, bubbles, cancelable, view,
+    /// data)` (legacy).
+    pub(crate) fn dom_composition_init_event(
+        &mut self,
+        this: Val<'gc>,
+        type_arg: Val<'gc>,
+        bubbles: Val<'gc>,
+        cancelable: Val<'gc>,
+        view: Val<'gc>,
+        data: Val<'gc>,
+        arg_count: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if arg_count == 0 {
+            return Err(self.type_error("1 argument required, but only 0 present"));
+        }
+        let type_name = self.to_string(type_arg)?;
+        let bubbles = self.to_boolean(bubbles)?;
+        let cancelable = self.to_boolean(cancelable)?;
+        let view = if arg_count < 4 || self.is_undefined(view) {
+            Val::null()
+        } else {
+            self.dom_ui_view(view)?
+        };
+        let data = if arg_count < 5 || self.is_undefined(data) {
+            String::new()
+        } else {
+            self.to_string(data)?
+        };
+        self.dom_ui_init_guard(this, |vm, cell| {
+            vm.dom_event_initialize(cell, &type_name, bubbles, cancelable)?;
+            vm.dom_ui_store(cell, H_VIEW, view)?;
+            let value = vm.new_string(&data)?;
+            vm.dom_ui_store(cell, H_DATA, value)?;
+            Ok(())
+        })
     }
 }

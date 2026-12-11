@@ -1,15 +1,42 @@
 //! `WebCrypto` service-layer primitives implemented with `aws-lc-rs`.
 //!
 //! This module is deliberately typed Rust, not a JavaScript `WebIDL` binding.
-//! It covers the SHA digests and HMAC/HKDF/PBKDF2 hash functions listed
-//! below, AES-GCM with every tag length permitted by `WebCrypto`, Ed25519, and
-//! X25519. RSA, ECDSA, AES-CBC, AES-CTR, AES-KW, key import/export formats,
-//! algorithm normalization, key usages, and JavaScript exception mapping are
-//! outside this batch.
+//! It covers SHA digests, HMAC, HKDF, PBKDF2, AES-GCM (every tag length
+//! `WebCrypto` permits), AES-CBC, AES-CTR, AES-KW, Ed25519, X25519, ECDSA
+//! P-256 with SHA-256, and RSA-OAEP with SHA-256. Algorithm normalization,
+//! key usages, JWK, and JavaScript exception mapping are outside this module.
+//! Raw key bytes, PKCS#8, and X.509 `SubjectPublicKeyInfo` are the encodings
+//! these primitives consume; this is not `importKey` or `exportKey`.
 //!
 //! Spec: Web Cryptography API Level 2 §32.3.1 (digest), §31.6.1 and §31.6.2
-//! (HMAC), §29.4.1 and §29.4.2 (AES-GCM), §25.3.1 and §25.3.2 (Ed25519),
-//! §26.3.1 (X25519), §33.4.1 (HKDF), and §34.4.1 (PBKDF2).
+//! (HMAC), §22.4.1 and §22.4.2 (RSA-OAEP), §23.7.1 and §23.7.2 (ECDSA),
+//! §25.3.1 and §25.3.2 (Ed25519), §26.3.1 (X25519), §27.7.1 and §27.7.2
+//! (AES-CTR), §28.4.1 and §28.4.2 (AES-CBC), §29.4.1 and §29.4.2 (AES-GCM),
+//! §30.3.1 and §30.3.2 (AES-KW), §33.4.1 (HKDF), and §34.4.1 (PBKDF2).
+//!
+//! AES-CTR increments only the rightmost `length` bits of the 16-byte counter
+//! block, as a big-endian integer modulo `2^length` (NIST SP 800-38A Appendix
+//! B.1). Those bits may wrap to zero. The operation fails when a counter
+//! block would be used twice, which is when the input needs more blocks than
+//! `2^length`. `aws-lc-rs` CTR increments the whole 128-bit block, so this
+//! module applies the AES block primitive itself.
+//!
+//! AES-CBC uses a 16-byte IV and PKCS#7 padding (RFC 5652 §6.3) around NIST SP
+//! 800-38A CBC. An empty plaintext encrypts as one full padding block.
+//! Decryption rejects an empty ciphertext, a length that is not a multiple of
+//! the block size, and invalid padding.
+//!
+//! AES-KW is RFC 3394 with the default IV, for 128-, 192-, and 256-bit KEKs.
+//! Key data must be a multiple of 8 bytes and at least 16 bytes (`n >= 2`).
+//! An integrity failure is one error and does not return plaintext. AES-KWP
+//! (RFC 5649) is not implemented. `aws-lc-rs` key wrap has no AES-192, so the
+//! RFC 3394 rounds run on the AES block primitive.
+//!
+//! ECDSA P-256 signatures are raw IEEE P1363 `r || s` (32 bytes each), which
+//! is the `WebCrypto` `EcdsaParams` format. DER signatures are rejected.
+//! Signing is not deterministic. RSA-OAEP uses SHA-256 for both the hash and
+//! MGF1. An empty label is the absent label. Every RSA-OAEP decrypt failure
+//! is the same error.
 //!
 //! AES-GCM notes:
 //!
@@ -44,23 +71,51 @@ use aws_lc_rs::aead::{
     self, AES_128_GCM, AES_192_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey,
 };
 use aws_lc_rs::cipher::{
-    self, AES_128, AES_192, AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey,
+    self, AES_128, AES_192, AES_256, DecryptingKey, DecryptionContext, EncryptingKey,
+    EncryptionContext, PaddedBlockDecryptingKey, PaddedBlockEncryptingKey, UnboundCipherKey,
 };
 use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512};
 use aws_lc_rs::hkdf::{self, HKDF_SHA256, HKDF_SHA384, HKDF_SHA512};
 use aws_lc_rs::hmac::{self, HMAC_SHA256, HMAC_SHA384, HMAC_SHA512};
+use aws_lc_rs::iv::FixedLength;
 use aws_lc_rs::pbkdf2::{self, PBKDF2_HMAC_SHA256, PBKDF2_HMAC_SHA384, PBKDF2_HMAC_SHA512};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::{
+    OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, OaepPublicEncryptingKey,
+    PrivateDecryptingKey, PublicEncryptingKey,
+};
 use aws_lc_rs::signature::KeyPair as _;
 use aws_lc_rs::{agreement, constant_time, signature};
 
 /// Failure of a `WebCrypto` primitive in this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
-    /// AES-GCM key length is not 16, 24, or 32 bytes.
+    /// AES key length is not 16, 24, or 32 bytes.
     InvalidAesKeyLength {
         /// Length supplied by the caller.
         actual: usize,
     },
+    /// AES-CBC IV or AES-CTR counter block was not 16 bytes.
+    InvalidAesBlockIvLength {
+        /// Length supplied by the caller.
+        actual: usize,
+    },
+    /// AES-CBC ciphertext was empty, not a multiple of the block size, or PKCS#7 padding was invalid.
+    InvalidPkcs7Padding,
+    /// AES-CTR `length` was not in `1..=128`.
+    InvalidAesCtrLength {
+        /// Bit length supplied by the caller.
+        actual: u32,
+    },
+    /// An AES-CTR message would reuse a counter block.
+    AesCtrCounterRepeated,
+    /// AES-KW input was not a multiple of 8 bytes, or was shorter than RFC 3394 allows.
+    InvalidAesKwDataLength {
+        /// Length supplied by the caller.
+        actual: usize,
+    },
+    /// AES-KW integrity check failed.
+    AesKwIntegrityFailed,
     /// AES-GCM IV was empty. Non-empty arbitrary-length IVs are accepted.
     InvalidIvLength {
         /// Length supplied by the caller.
@@ -88,8 +143,10 @@ pub enum CryptoError {
     DecryptFailed,
     /// HMAC verification failed.
     MacMismatch,
-    /// An Ed25519 or X25519 private key was malformed or could not be used.
+    /// An Ed25519, X25519, ECDSA P-256, or RSA private key was malformed or could not be used.
     InvalidPrivateKey,
+    /// An RSA public key could not be parsed.
+    InvalidPublicKey,
     /// X25519 key agreement failed. In particular, the all-zero shared secret required
     /// to be rejected by RFC 7748 §6.1 never reaches the caller.
     KeyAgreementFailed,
@@ -107,6 +164,15 @@ pub enum CryptoError {
         /// Maximum bytes for the selected hash as a wide integer.
         maximum: u128,
     },
+    /// RSA-OAEP plaintext is longer than the key and SHA-256 allow.
+    RsaMessageTooLong {
+        /// Plaintext length supplied by the caller.
+        actual: usize,
+        /// Maximum plaintext length for this key.
+        maximum: usize,
+    },
+    /// RSA-OAEP decryption failed. Padding, label, and ciphertext failures are not distinguished.
+    RsaOaepDecryptFailed,
     /// The underlying implementation rejected a request whose inputs had already
     /// been validated. This is not used for normal authentication failures.
     Internal,
@@ -115,10 +181,31 @@ pub enum CryptoError {
 impl fmt::Display for CryptoError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidAesKeyLength { actual } => write!(
+            Self::InvalidAesKeyLength { actual } => {
+                write!(
+                    formatter,
+                    "AES key length {actual} is not 16, 24, or 32 bytes"
+                )
+            }
+            Self::InvalidAesBlockIvLength { actual } => write!(
                 formatter,
-                "AES-GCM key length {actual} is not 16, 24, or 32 bytes"
+                "AES-CBC IV or AES-CTR counter length {actual} is not 16 bytes"
             ),
+            Self::InvalidPkcs7Padding => formatter.write_str(
+                "AES-CBC ciphertext is empty, not a multiple of the block size, or has invalid PKCS#7 padding",
+            ),
+            Self::InvalidAesCtrLength { actual } => write!(
+                formatter,
+                "AES-CTR counter length {actual} is not between 1 and 128 bits"
+            ),
+            Self::AesCtrCounterRepeated => {
+                formatter.write_str("AES-CTR counter block would repeat")
+            }
+            Self::InvalidAesKwDataLength { actual } => write!(
+                formatter,
+                "AES-KW data length {actual} is not a multiple of 8 bytes of at least the RFC 3394 minimum"
+            ),
+            Self::AesKwIntegrityFailed => formatter.write_str("AES-KW integrity check failed"),
             Self::InvalidIvLength { actual } => {
                 write!(formatter, "AES-GCM IV length {actual} is empty")
             }
@@ -140,6 +227,7 @@ impl fmt::Display for CryptoError {
             Self::DecryptFailed => formatter.write_str("AES-GCM authentication failed"),
             Self::MacMismatch => formatter.write_str("HMAC verification failed"),
             Self::InvalidPrivateKey => formatter.write_str("private key is invalid"),
+            Self::InvalidPublicKey => formatter.write_str("public key is invalid"),
             Self::KeyAgreementFailed => formatter.write_str("X25519 key agreement failed"),
             Self::HkdfOutputTooLong { requested, maximum } => write!(
                 formatter,
@@ -149,6 +237,11 @@ impl fmt::Display for CryptoError {
                 formatter,
                 "PBKDF2 output length {requested} exceeds maximum {maximum} bytes"
             ),
+            Self::RsaMessageTooLong { actual, maximum } => write!(
+                formatter,
+                "RSA-OAEP plaintext length {actual} exceeds maximum {maximum} bytes"
+            ),
+            Self::RsaOaepDecryptFailed => formatter.write_str("RSA-OAEP decryption failed"),
             Self::Internal => formatter.write_str("crypto implementation failed"),
         }
     }
@@ -747,15 +840,27 @@ fn aws_aead_key(
 }
 
 struct AesBlockCipher {
-    inner: EncryptingKey,
+    encrypting: EncryptingKey,
+    decrypting: DecryptingKey,
 }
 
 impl AesBlockCipher {
     fn new(width: AesWidth, key: &[u8]) -> Result<Self, CryptoError> {
-        let unbound = UnboundCipherKey::new(width.cipher_algorithm(), key)
-            .map_err(|_| CryptoError::InvalidAesKeyLength { actual: key.len() })?;
-        let inner = EncryptingKey::ecb(unbound).map_err(|_| CryptoError::Internal)?;
-        Ok(Self { inner })
+        let algorithm = width.cipher_algorithm();
+        let encrypting = EncryptingKey::ecb(
+            UnboundCipherKey::new(algorithm, key)
+                .map_err(|_| CryptoError::InvalidAesKeyLength { actual: key.len() })?,
+        )
+        .map_err(|_| CryptoError::Internal)?;
+        let decrypting = DecryptingKey::ecb(
+            UnboundCipherKey::new(algorithm, key)
+                .map_err(|_| CryptoError::InvalidAesKeyLength { actual: key.len() })?,
+        )
+        .map_err(|_| CryptoError::Internal)?;
+        Ok(Self {
+            encrypting,
+            decrypting,
+        })
     }
 
     fn encrypt_block(
@@ -763,10 +868,22 @@ impl AesBlockCipher {
         input: [u8; AES_BLOCK_BYTES],
     ) -> Result<[u8; AES_BLOCK_BYTES], CryptoError> {
         let mut block = input;
-        self.inner
+        self.encrypting
             .less_safe_encrypt(&mut block, EncryptionContext::None)
             .map_err(|_| CryptoError::Internal)?;
         Ok(block)
+    }
+
+    fn decrypt_block(
+        &self,
+        input: [u8; AES_BLOCK_BYTES],
+    ) -> Result<[u8; AES_BLOCK_BYTES], CryptoError> {
+        let mut block = input;
+        let decrypted = self
+            .decrypting
+            .decrypt(&mut block, DecryptionContext::None)
+            .map_err(|_| CryptoError::Internal)?;
+        decrypted.try_into().map_err(|_| CryptoError::Internal)
     }
 }
 
@@ -1235,6 +1352,533 @@ impl X25519PrivateKey {
                 Ok(out)
             },
         )
+    }
+}
+
+/// Parameters for one AES-CTR operation.
+///
+/// `counter` is the 16-byte initial counter block. `length_bits` is the
+/// `WebCrypto` `length` member: the number of rightmost bits that increment.
+#[derive(Debug, Clone, Copy)]
+pub struct AesCtrParameters<'a> {
+    /// Initial 16-byte counter block.
+    pub counter: &'a [u8],
+    /// Number of low-order counter bits, from 1 through 128.
+    pub length_bits: u32,
+}
+
+impl<'a> AesCtrParameters<'a> {
+    /// Constructs AES-CTR parameters.
+    #[must_use]
+    pub const fn new(counter: &'a [u8], length_bits: u32) -> Self {
+        Self {
+            counter,
+            length_bits,
+        }
+    }
+}
+
+fn aes_block_iv(bytes: &[u8]) -> Result<[u8; AES_BLOCK_BYTES], CryptoError> {
+    <[u8; AES_BLOCK_BYTES]>::try_from(bytes).map_err(|_| CryptoError::InvalidAesBlockIvLength {
+        actual: bytes.len(),
+    })
+}
+
+/// Encrypts `plaintext` with AES-CBC and PKCS#7 padding.
+///
+/// An empty plaintext is valid and becomes one block of `0x10` bytes. The IV
+/// must be exactly 16 bytes.
+///
+/// Spec: Web Cryptography API Level 2 §28.4.1, NIST SP 800-38A §6.2, and
+/// RFC 5652 §6.3.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidAesBlockIvLength`] when `iv` is not 16 bytes,
+/// [`CryptoError::InvalidAesKeyLength`] when `key` is not an AES key, or
+/// [`CryptoError::Internal`] when the implementation fails after those checks.
+pub fn aes_cbc_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let iv = aes_block_iv(iv)?;
+    let width = aes_width(key)?;
+    let encrypting = PaddedBlockEncryptingKey::cbc_pkcs7(
+        UnboundCipherKey::new(width.cipher_algorithm(), key)
+            .map_err(|_| CryptoError::InvalidAesKeyLength { actual: key.len() })?,
+    )
+    .map_err(|_| CryptoError::Internal)?;
+    let mut buffer = plaintext.to_vec();
+    encrypting
+        .less_safe_encrypt(&mut buffer, EncryptionContext::Iv128(FixedLength::from(iv)))
+        .map_err(|_| CryptoError::Internal)?;
+    Ok(buffer)
+}
+
+/// Decrypts an AES-CBC ciphertext and removes PKCS#7 padding.
+///
+/// Spec: Web Cryptography API Level 2 §28.4.2, NIST SP 800-38A §6.2, and
+/// RFC 5652 §6.3.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidAesBlockIvLength`] when `iv` is not 16 bytes,
+/// [`CryptoError::InvalidAesKeyLength`] when `key` is not an AES key, or
+/// [`CryptoError::InvalidPkcs7Padding`] when `ciphertext` is empty, is not a
+/// multiple of 16 bytes, or has invalid PKCS#7 padding.
+pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let iv = aes_block_iv(iv)?;
+    let width = aes_width(key)?;
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(AES_BLOCK_BYTES) {
+        return Err(CryptoError::InvalidPkcs7Padding);
+    }
+    let decrypting = PaddedBlockDecryptingKey::cbc_pkcs7(
+        UnboundCipherKey::new(width.cipher_algorithm(), key)
+            .map_err(|_| CryptoError::InvalidAesKeyLength { actual: key.len() })?,
+    )
+    .map_err(|_| CryptoError::Internal)?;
+    let mut buffer = ciphertext.to_vec();
+    let plaintext = decrypting
+        .decrypt(&mut buffer, DecryptionContext::Iv128(FixedLength::from(iv)))
+        .map_err(|_| CryptoError::InvalidPkcs7Padding)?;
+    Ok(plaintext.to_vec())
+}
+
+fn reject_repeated_aes_ctr(input_len: usize, length_bits: u32) -> Result<(), CryptoError> {
+    if length_bits == 128 {
+        return Ok(());
+    }
+    let blocks =
+        u128::try_from(input_len.div_ceil(AES_BLOCK_BYTES)).map_err(|_| CryptoError::Internal)?;
+    let distinct = 1_u128
+        .checked_shl(length_bits)
+        .ok_or(CryptoError::Internal)?;
+    if blocks > distinct {
+        return Err(CryptoError::AesCtrCounterRepeated);
+    }
+    Ok(())
+}
+
+fn increment_aes_ctr(
+    counter: &mut [u8; AES_BLOCK_BYTES],
+    length_bits: u32,
+) -> Result<(), CryptoError> {
+    let current = u128::from_be_bytes(*counter);
+    let next = if length_bits == 128 {
+        current.wrapping_add(1)
+    } else {
+        let distinct = 1_u128
+            .checked_shl(length_bits)
+            .ok_or(CryptoError::Internal)?;
+        let mask = distinct.checked_sub(1).ok_or(CryptoError::Internal)?;
+        let low = (current & mask).wrapping_add(1) & mask;
+        (current & !mask) | low
+    };
+    *counter = next.to_be_bytes();
+    Ok(())
+}
+
+fn aes_ctr_apply(
+    key: &[u8],
+    parameters: AesCtrParameters<'_>,
+    input: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let mut counter = aes_block_iv(parameters.counter)?;
+    if parameters.length_bits == 0 || parameters.length_bits > 128 {
+        return Err(CryptoError::InvalidAesCtrLength {
+            actual: parameters.length_bits,
+        });
+    }
+    let width = aes_width(key)?;
+    reject_repeated_aes_ctr(input.len(), parameters.length_bits)?;
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cipher = AesBlockCipher::new(width, key)?;
+    let mut out = Vec::with_capacity(input.len());
+    for chunk in input.chunks(AES_BLOCK_BYTES) {
+        let stream = cipher.encrypt_block(counter)?;
+        out.extend(
+            chunk
+                .iter()
+                .zip(stream)
+                .map(|(input_byte, stream_byte)| input_byte ^ stream_byte),
+        );
+        increment_aes_ctr(&mut counter, parameters.length_bits)?;
+    }
+    Ok(out)
+}
+
+/// Encrypts `plaintext` with AES-CTR.
+///
+/// The low `length_bits` of `parameters.counter` wrap modulo `2^length_bits`.
+/// Encryption fails before producing output when that wrap would reuse a
+/// counter block inside this call.
+///
+/// Spec: Web Cryptography API Level 2 §27.7.1 and NIST SP 800-38A §6.5 and
+/// Appendix B.1.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidAesBlockIvLength`],
+/// [`CryptoError::InvalidAesCtrLength`], [`CryptoError::InvalidAesKeyLength`],
+/// [`CryptoError::AesCtrCounterRepeated`], or [`CryptoError::Internal`].
+pub fn aes_ctr_encrypt(
+    key: &[u8],
+    parameters: AesCtrParameters<'_>,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    aes_ctr_apply(key, parameters, plaintext)
+}
+
+/// Decrypts `ciphertext` with AES-CTR.
+///
+/// CTR decryption is the same keystream operation as encryption, including
+/// the counter-repetition check.
+///
+/// Spec: Web Cryptography API Level 2 §27.7.2 and NIST SP 800-38A §6.5 and
+/// Appendix B.1.
+///
+/// # Errors
+/// Returns the same errors as [`aes_ctr_encrypt`].
+pub fn aes_ctr_decrypt(
+    key: &[u8],
+    parameters: AesCtrParameters<'_>,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    aes_ctr_apply(key, parameters, ciphertext)
+}
+
+const AES_KW_IV: [u8; 8] = [0xA6; 8];
+const AES_KW_ROUNDS: u64 = 6;
+const AES_SEMI_BLOCK_BYTES: usize = 8;
+
+fn aes_kw_semiblocks(len: usize, minimum_bytes: usize) -> Result<u64, CryptoError> {
+    if len < minimum_bytes || !len.is_multiple_of(AES_SEMI_BLOCK_BYTES) {
+        return Err(CryptoError::InvalidAesKwDataLength { actual: len });
+    }
+    u64::try_from(len / AES_SEMI_BLOCK_BYTES)
+        .map_err(|_| CryptoError::InvalidAesKwDataLength { actual: len })
+}
+
+fn semiblock_start(index: u64) -> Result<usize, CryptoError> {
+    let bytes = index
+        .checked_mul(u64::try_from(AES_SEMI_BLOCK_BYTES).map_err(|_| CryptoError::Internal)?)
+        .ok_or(CryptoError::Internal)?;
+    usize::try_from(bytes).map_err(|_| CryptoError::Internal)
+}
+
+fn kw_load(data: &[u8], index: u64) -> Result<[u8; AES_SEMI_BLOCK_BYTES], CryptoError> {
+    let start = semiblock_start(index)?;
+    let end = start
+        .checked_add(AES_SEMI_BLOCK_BYTES)
+        .ok_or(CryptoError::Internal)?;
+    data.get(start..end)
+        .ok_or(CryptoError::Internal)?
+        .try_into()
+        .map_err(|_| CryptoError::Internal)
+}
+
+fn kw_store(
+    data: &mut [u8],
+    index: u64,
+    bytes: [u8; AES_SEMI_BLOCK_BYTES],
+) -> Result<(), CryptoError> {
+    let start = semiblock_start(index)?;
+    let end = start
+        .checked_add(AES_SEMI_BLOCK_BYTES)
+        .ok_or(CryptoError::Internal)?;
+    data.get_mut(start..end)
+        .ok_or(CryptoError::Internal)?
+        .copy_from_slice(&bytes);
+    Ok(())
+}
+
+fn aes_kw_t(blocks: u64, round: u64, index: u64) -> Result<u64, CryptoError> {
+    blocks
+        .checked_mul(round)
+        .and_then(|value| value.checked_add(index))
+        .ok_or(CryptoError::Internal)
+}
+
+fn xor_be_u64(bytes: &mut [u8; AES_SEMI_BLOCK_BYTES], value: u64) {
+    *bytes = (u64::from_be_bytes(*bytes) ^ value).to_be_bytes();
+}
+
+fn kw_half(
+    block: [u8; AES_BLOCK_BYTES],
+    high: bool,
+) -> Result<[u8; AES_SEMI_BLOCK_BYTES], CryptoError> {
+    let slice = if high { &block[..8] } else { &block[8..] };
+    slice.try_into().map_err(|_| CryptoError::Internal)
+}
+
+/// Wraps `plaintext` with AES-KW and the RFC 3394 default IV.
+///
+/// `plaintext` is the key data, not an arbitrary message. It must be a
+/// multiple of 8 bytes and at least 16 bytes.
+///
+/// Spec: Web Cryptography API Level 2 §30.3.1 and RFC 3394 §2.2.1.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidAesKwDataLength`] when `plaintext` is the
+/// wrong length, [`CryptoError::InvalidAesKeyLength`] when `key` is not an
+/// AES KEK, or [`CryptoError::Internal`] after those checks succeed.
+pub fn aes_kw_wrap(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let blocks = aes_kw_semiblocks(plaintext.len(), AES_BLOCK_BYTES)?;
+    let cipher = AesBlockCipher::new(aes_width(key)?, key)?;
+    let mut register = AES_KW_IV;
+    let mut wrapped = plaintext.to_vec();
+    for round in 0..AES_KW_ROUNDS {
+        for index in 1..=blocks {
+            let mut block = [0_u8; AES_BLOCK_BYTES];
+            block[..AES_SEMI_BLOCK_BYTES].copy_from_slice(&register);
+            block[AES_SEMI_BLOCK_BYTES..].copy_from_slice(&kw_load(&wrapped, index - 1)?);
+            let encrypted = cipher.encrypt_block(block)?;
+            register = kw_half(encrypted, true)?;
+            xor_be_u64(&mut register, aes_kw_t(blocks, round, index)?);
+            kw_store(&mut wrapped, index - 1, kw_half(encrypted, false)?)?;
+        }
+    }
+    let capacity = AES_SEMI_BLOCK_BYTES
+        .checked_add(wrapped.len())
+        .ok_or(CryptoError::Internal)?;
+    let mut out = Vec::new();
+    out.try_reserve(capacity)
+        .map_err(|_| CryptoError::Internal)?;
+    out.extend_from_slice(&register);
+    out.extend_from_slice(&wrapped);
+    Ok(out)
+}
+
+/// Unwraps an AES-KW ciphertext with the RFC 3394 default IV.
+///
+/// The integrity check compares the recovered IV in constant time. A mismatch
+/// discards the candidate plaintext.
+///
+/// Spec: Web Cryptography API Level 2 §30.3.2 and RFC 3394 §2.2.2.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidAesKwDataLength`] when `ciphertext` is not a
+/// multiple of 8 bytes or is shorter than 24 bytes,
+/// [`CryptoError::InvalidAesKeyLength`] when `key` is not an AES KEK,
+/// [`CryptoError::AesKwIntegrityFailed`] when the default IV does not match,
+/// or [`CryptoError::Internal`] after the inputs have been validated.
+pub fn aes_kw_unwrap(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let blocks = aes_kw_semiblocks(ciphertext.len(), AES_BLOCK_BYTES + AES_SEMI_BLOCK_BYTES)?;
+    let data_blocks = blocks.checked_sub(1).ok_or(CryptoError::Internal)?;
+    let cipher = AesBlockCipher::new(aes_width(key)?, key)?;
+    let (prefix, rest) = ciphertext
+        .split_at_checked(AES_SEMI_BLOCK_BYTES)
+        .ok_or(CryptoError::Internal)?;
+    let mut register =
+        <[u8; AES_SEMI_BLOCK_BYTES]>::try_from(prefix).map_err(|_| CryptoError::Internal)?;
+    let mut wrapped = rest.to_vec();
+    for round in (0..AES_KW_ROUNDS).rev() {
+        for index in (1..=data_blocks).rev() {
+            let mut prefixed = register;
+            xor_be_u64(&mut prefixed, aes_kw_t(data_blocks, round, index)?);
+            let mut block = [0_u8; AES_BLOCK_BYTES];
+            block[..AES_SEMI_BLOCK_BYTES].copy_from_slice(&prefixed);
+            block[AES_SEMI_BLOCK_BYTES..].copy_from_slice(&kw_load(&wrapped, index - 1)?);
+            let decrypted = cipher.decrypt_block(block)?;
+            register = kw_half(decrypted, true)?;
+            kw_store(&mut wrapped, index - 1, kw_half(decrypted, false)?)?;
+        }
+    }
+    constant_time::verify_slices_are_equal(&register, &AES_KW_IV)
+        .map_err(|_| CryptoError::AesKwIntegrityFailed)?;
+    Ok(wrapped)
+}
+
+/// ECDSA P-256 signing key.
+///
+/// The private scalar is a 32-byte big-endian integer. The public key is the
+/// SEC 1 uncompressed point `04 || x || y`. The two components must describe
+/// the same key.
+pub struct EcdsaP256SigningKey {
+    inner: signature::EcdsaKeyPair,
+}
+
+impl fmt::Debug for EcdsaP256SigningKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EcdsaP256SigningKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl EcdsaP256SigningKey {
+    /// Imports a P-256 scalar and its uncompressed public key.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidPrivateKey`] when either component is
+    /// the wrong length, the point is not on the curve, or the public key
+    /// does not match the scalar.
+    pub fn from_scalar_and_public(scalar: &[u8], public_key: &[u8]) -> Result<Self, CryptoError> {
+        signature::EcdsaKeyPair::from_private_key_and_public_key(
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            scalar,
+            public_key,
+        )
+        .map(|inner| Self { inner })
+        .map_err(|_| CryptoError::InvalidPrivateKey)
+    }
+
+    /// Signs `message` with ECDSA P-256 and SHA-256.
+    ///
+    /// The result is the 64-byte IEEE P1363 encoding `r || s`. `aws-lc-rs`
+    /// hashes `message` with SHA-256 and draws a fresh nonce; the signature
+    /// is not the RFC 6979 deterministic signature.
+    ///
+    /// Spec: Web Cryptography API Level 2 §23.7.1.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] when signing fails after the key was
+    /// imported, or when the implementation does not return 64 bytes.
+    pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], CryptoError> {
+        let signature = self
+            .inner
+            .sign(&SystemRandom::new(), message)
+            .map_err(|_| CryptoError::Internal)?;
+        signature
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Internal)
+    }
+}
+
+/// Verifies an ECDSA P-256 SHA-256 signature in raw `r || s` form.
+///
+/// A malformed public key, a signature that is not 64 bytes, and a signature
+/// that does not verify all return `false`.
+///
+/// Spec: Web Cryptography API Level 2 §23.7.2.
+#[must_use]
+pub fn ecdsa_p256_sha256_verify(public_key: &[u8], message: &[u8], signature_bytes: &[u8]) -> bool {
+    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, public_key)
+        .verify(message, signature_bytes)
+        .is_ok()
+}
+
+const RSA_OAEP_SHA256_OVERHEAD: usize = (32 * 2) + 2;
+
+/// RSA-OAEP SHA-256 private key, parsed from PKCS#8 v1 DER.
+pub struct RsaOaepSha256PrivateKey {
+    inner: PrivateDecryptingKey,
+}
+
+impl fmt::Debug for RsaOaepSha256PrivateKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RsaOaepSha256PrivateKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RsaOaepSha256PrivateKey {
+    /// Imports an unencrypted PKCS#8 v1 RSA private key.
+    ///
+    /// `aws-lc-rs` accepts moduli from 2048 through 8192 bits.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidPrivateKey`] when `pkcs8` is not an
+    /// acceptable RSA private key.
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, CryptoError> {
+        PrivateDecryptingKey::from_pkcs8(pkcs8)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::InvalidPrivateKey)
+    }
+
+    /// Returns the public key that matches this private key.
+    #[must_use]
+    pub fn public_key(&self) -> RsaOaepSha256PublicKey {
+        RsaOaepSha256PublicKey {
+            inner: self.inner.public_key(),
+        }
+    }
+
+    /// Decrypts an RSA-OAEP SHA-256 ciphertext.
+    ///
+    /// `label` may be empty. That is the same input as an absent `WebCrypto`
+    /// label. Padding failures, a wrong label, and a ciphertext of the wrong
+    /// length all return [`CryptoError::RsaOaepDecryptFailed`].
+    ///
+    /// Spec: Web Cryptography API Level 2 §22.4.2 and RFC 8017 §7.1.2.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::RsaOaepDecryptFailed`] for every decrypt
+    /// failure, or [`CryptoError::Internal`] if the already-imported key
+    /// cannot be prepared.
+    pub fn decrypt(&self, ciphertext: &[u8], label: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let decrypting =
+            OaepPrivateDecryptingKey::new(self.inner.clone()).map_err(|_| CryptoError::Internal)?;
+        let mut buffer = vec![0_u8; decrypting.min_output_size()];
+        let plaintext = decrypting
+            .decrypt(
+                &OAEP_SHA256_MGF1SHA256,
+                ciphertext,
+                &mut buffer,
+                Some(label),
+            )
+            .map_err(|_| CryptoError::RsaOaepDecryptFailed)?;
+        Ok(plaintext.to_vec())
+    }
+}
+
+/// RSA-OAEP SHA-256 public key.
+pub struct RsaOaepSha256PublicKey {
+    inner: PublicEncryptingKey,
+}
+
+impl fmt::Debug for RsaOaepSha256PublicKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RsaOaepSha256PublicKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RsaOaepSha256PublicKey {
+    /// Imports an X.509 `SubjectPublicKeyInfo` DER encoding of an RSA public key.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidPublicKey`] when `spki` is not an
+    /// acceptable RSA public key.
+    pub fn from_spki(spki: &[u8]) -> Result<Self, CryptoError> {
+        PublicEncryptingKey::from_der(spki)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::InvalidPublicKey)
+    }
+
+    /// Maximum plaintext length for RSA-OAEP with SHA-256, in bytes.
+    #[must_use]
+    pub fn max_plaintext_len(&self) -> usize {
+        self.inner
+            .key_size_bytes()
+            .saturating_sub(RSA_OAEP_SHA256_OVERHEAD)
+    }
+
+    /// Encrypts `plaintext` with RSA-OAEP SHA-256.
+    ///
+    /// The ciphertext is not deterministic: the OAEP seed comes from the
+    /// implementation RNG. `label` may be empty.
+    ///
+    /// Spec: Web Cryptography API Level 2 §22.4.1 and RFC 8017 §7.1.1.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::RsaMessageTooLong`] when `plaintext` exceeds
+    /// [`Self::max_plaintext_len`], or [`CryptoError::Internal`] if encryption
+    /// fails after that check.
+    pub fn encrypt(&self, plaintext: &[u8], label: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let maximum = self.max_plaintext_len();
+        if plaintext.len() > maximum {
+            return Err(CryptoError::RsaMessageTooLong {
+                actual: plaintext.len(),
+                maximum,
+            });
+        }
+        let encrypting =
+            OaepPublicEncryptingKey::new(self.inner.clone()).map_err(|_| CryptoError::Internal)?;
+        let mut buffer = vec![0_u8; encrypting.ciphertext_size()];
+        let ciphertext = encrypting
+            .encrypt(&OAEP_SHA256_MGF1SHA256, plaintext, &mut buffer, Some(label))
+            .map_err(|_| CryptoError::Internal)?;
+        Ok(ciphertext.to_vec())
     }
 }
 
@@ -1730,6 +2374,338 @@ mod tests {
         let first = generated.derive_shared_secret(&generated_public)?;
         let second = generated.derive_shared_secret(&generated_public)?;
         assert_eq!(first, second);
+        Ok(())
+    }
+
+    /// PKCS#8 v1 RSA private key from Wycheproof `rsa_oaep_2048_sha256_mgf1sha256`.
+    const WYCHEPROOF_RSA_OAEP_SHA256_PKCS8: &str = "308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d502030100010282010024cdc62317f5d72a6f6ba6cc9632899b01d1ff28867d72f61688995bc855a4e420a8405250089bdb13cf8e09543827b748b9d27fbb2b4d9e20af8c5a6a862796d1a4cc18ad16ea678bc1bd4a83bbbe9c5e57453b5ce7388e41a3ba4ce2b77b4438a229e954f720dae0353dc088ac8a76b26dc276f8e1b7851ddd6398ad16ff2e78195123b9b036e945c38c9d12434f6df76fe22359eb3e1ac9c011678fc926fad3ae475a4fffff55feb2d147e9c894f4c0e29a599e762462482d968bf42780945fc0d2c31c573c4431b8f4fe8b8c67bec815abd44f7a86edca1c2308737358d2c2ae5e2e0e2dadf730980262377e58b13b7d9992060a0bc870ccfdb4a9319ee102818100dc431050f782e894fb5248247d98cb7d58b8d1e24f3b55d041c56e4de086b0d5bb028bda42eeb5d234d5681e5809d415e6a289ad4cfbf78f978f6c35814f50eebff1c5b80a69f788e81e6bab5ddaa78369d659d143ec6f17e79813a575cfad9c569156b90113e2e9110ad9e7b48a1c9348a6e653321191290ea36cfb3a5b18f102818100bd1a81e7977f9898122273ae3222b598ea5fb19eb4eabc38308a5e32196603b2e500ffb79f5b886816611debc472fac45544070beb057c941378a6868af3b7a03d3f9880ec47d5e089b94fbde542aba9ae8d72c57088d7abf5b131f39098f7bc160f90536abc9492fd4e06f3ed7299d4b97bb03677207d95669f140cfbc20f2502818100a94b528b28f291599121d91952ffd1c7f21d7c1479d99d478885fb161870ee1218bf08472612dbe5497e8d9c650688e09c786961ae3e2c354dc48ae34514759c4c23c4588488961dc06b414e61c0e1e7fbbd2923d31532fe289f96da220711e58c14019808e00414276933bb07e4efb9b4a9b37656917205209f33f09515d7c10281803af0e72a933aef09ff2503df78bafed531c02ff1a2bc437c540cdcbd4ad35435cf511763596543480629b114ca7f780ff7efa32ea0cb6e000d6d9ea1f2ef71fd9cf9948422a165557e37e755edfe70d90b920502eb478bc98a63f788ce3a0f856d6ede7251a383bfa8fa480a81a925af7b3cc538c4bab8c9f7597ffb68011d8d0281802640fbfbcfefb163ee7a87b6483a66ee41f956d90fa8a7939bfc042ee0924b1b7993d0445f758d51933e85179c0320b0c968b48a91c38b5be923e1097c0c562f88d42294b6a2759bafa5428a74f1270874e45f6fcc60f21602de5eccd143cf31241f5921b5ad3983fb54ef17be3b285367e50c999c67247b552fe4bfce945f7b";
+    /// Wycheproof tcId 1 ciphertext. Empty message, empty label.
+    const WYCHEPROOF_TC1_CIPHERTEXT: &str = "6e62bf24d95aff6868afec2a92a445b6458f16f688c19fe1212f66a63137831653cedd359d8cff4dd485d77dfd55812c181373201f54aafd65730d2a304e623455d51125d891e65d97fce52341cae45fb64c38a384a1c621e2713ee6794633f029a9fd4d774f56551eac2176162e162640f25eab873a3451c475570f19228bcede4c67c370a75ed7fabccd538c9819eff182481b10d42f1a9f6a05373b8cf9b71818d467bd3b8ebacb619e8ad42916e600c043effceb3855bc48a629e60ae886f51b2a7876b0e623fb2ce68af4b039242f963adb0e4240aed0ed07f65f1ee7c0cc77d210d0c2d1dc10c81b881aa0c9c9e9499665cf2970d2ccfeeb3191531765";
+    /// Wycheproof tcId 8 ciphertext. Message 313233343030, label eight zero bytes.
+    const WYCHEPROOF_TC8_CIPHERTEXT: &str = "6583e2f176aa7e7f655d2c53497349c156c8851fb23325589e85fb83bfa857346caba222cdaa3234e71564154298c24dbb85e18822a1d5e7faa47863a64d76874a3cbc70f4d9f137426a344c473fac1dd7008a9973765e9f66c5b492535a647c273c4f78ceb5aa7ba963a2142f2ce4a81f804c002b9b2eabb3c75e80a3c6ceafe5384a544c672a5d28d32bb87115f43eb79775fd9b3f4a2f6e6a89368bdd95ef1d014877b60afdb1234acd57653a65459f01b2fbe381f22a739504b4897a7e6c33b6349b276db6083abad9c169405859b800c812237634b503de6ada43013c1d86697a135be78a9784576d796d62aa7819e2ea0e2d902ffdd9cfdd1ae66212ee";
+    /// Wycheproof tcId 12 ciphertext. Invalid OAEP padding, empty label.
+    const WYCHEPROOF_TC12_CIPHERTEXT: &str = "287d7108a1c6e7a18acb0045b20c57cdf2ac03456b44942764a7a9e9fdf3db481d7e202e4c8d733b56b9c1e93d71e791af8325c9363df789b252a5ed0eddc79e76fa41c2cb0a35618398217a390a5e6d99eed905d5554d19c1cf4e30bdf1c2fcc5148b641d71b3f1977b63d232648ddd935ec9499a53ac2fbcac55f462e91065adaa018a39c453ba759bd68b454074153421e2ce75cf149f748b5b84758df8a423d1c50c880af863f2a6df3cd465ca36aa2152b5771f3d507f4a4dd9f8006d80eca23537092287976f218a90df1e16d889fe31e79f7309f3224f613e9b52479fe73b7aad915319a3b62a5936649f7d015d7b09f7fa9f454f78a7c3dd4bf791e0";
+
+    /// NIST SP 800-38A Appendix F.2 CBC examples, with the RFC 5652 PKCS#7
+    /// block appended. The first ciphertext blocks are the published unpadded
+    /// NIST output. The final block is that padding block under the same key
+    /// and IV.
+    #[test]
+    fn aes_cbc_matches_nist_sp800_38a_pkcs7() -> Result<(), CryptoError> {
+        let iv = hex("000102030405060708090a0b0c0d0e0f")?;
+        let plaintext = hex(
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+        )?;
+        let cases = [
+            (
+                "2b7e151628aed2a6abf7158809cf4f3c",
+                "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a78cb82807230e1321d3fae00d18cc2012",
+            ),
+            (
+                "8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+                "4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145a571b242012fb7ae07fa9baac3df102e008b0e27988598881d920a9e64f5615cd612ccd79224b350935d45dd6a98f8176",
+            ),
+            (
+                "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+                "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b3f461796d6b0d6b2e0c2a72b4d80e644",
+            ),
+        ];
+        for (key_hex, ciphertext_hex) in cases {
+            let key = hex(key_hex)?;
+            let expected = hex(ciphertext_hex)?;
+            let encrypted = aes_cbc_encrypt(&key, &iv, &plaintext)?;
+            assert_eq!(encrypted, expected);
+            assert_eq!(aes_cbc_decrypt(&key, &iv, &encrypted)?, plaintext);
+        }
+
+        // NIST F.2.1 key and IV. Twenty leading plaintext bytes, so PKCS#7
+        // finishes the second block instead of adding a whole block.
+        let key = hex("2b7e151628aed2a6abf7158809cf4f3c")?;
+        let short_plain = hex("6bc1bee22e409f96e93d7e117393172aae2d8a57")?;
+        let short_cipher = hex("7649abac8119b246cee98e9b12e9197d2e013f890472d82217b17f45f6e7f539")?;
+        assert_eq!(aes_cbc_encrypt(&key, &iv, &short_plain)?, short_cipher);
+        assert_eq!(aes_cbc_decrypt(&key, &iv, &short_cipher)?, short_plain);
+
+        // Empty plaintext is one block of 0x10 under the same NIST F.2.1 key and IV.
+        let empty_cipher = hex("c84af0b613435d5d9182801a9bd9320b")?;
+        assert_eq!(aes_cbc_encrypt(&key, &iv, b"")?, empty_cipher);
+        assert_eq!(aes_cbc_decrypt(&key, &iv, &empty_cipher)?, b"");
+
+        assert!(matches!(
+            aes_cbc_encrypt(&key, &iv[..15], &plaintext),
+            Err(CryptoError::InvalidAesBlockIvLength { actual: 15 })
+        ));
+        assert!(matches!(
+            aes_cbc_encrypt(&key[..15], &iv, &plaintext),
+            Err(CryptoError::InvalidAesKeyLength { actual: 15 })
+        ));
+        assert!(matches!(
+            aes_cbc_decrypt(&key, &iv, b""),
+            Err(CryptoError::InvalidPkcs7Padding)
+        ));
+        assert!(matches!(
+            aes_cbc_decrypt(&key, &iv, &short_cipher[..15]),
+            Err(CryptoError::InvalidPkcs7Padding)
+        ));
+        // The published unpadded NIST ciphertext is not valid PKCS#7.
+        let unpadded = hex(
+            "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7",
+        )?;
+        assert!(matches!(
+            aes_cbc_decrypt(&key, &iv, &unpadded),
+            Err(CryptoError::InvalidPkcs7Padding)
+        ));
+        let mut tampered = short_cipher;
+        let last = tampered.last_mut().ok_or(CryptoError::Internal)?;
+        *last ^= 1;
+        assert!(matches!(
+            aes_cbc_decrypt(&key, &iv, &tampered),
+            Err(CryptoError::InvalidPkcs7Padding)
+        ));
+        Ok(())
+    }
+
+    /// NIST SP 800-38A Appendix F.5.1 is the 128-bit counter. The partial-length
+    /// vector increments only the rightmost 32 bits, so a counter whose low
+    /// 32 bits are all ones wraps those bits to zero and leaves the rest fixed.
+    #[test]
+    fn aes_ctr_matches_nist_and_rejects_repeated_counter() -> Result<(), CryptoError> {
+        let key = hex("2b7e151628aed2a6abf7158809cf4f3c")?;
+        let plaintext = hex(
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+        )?;
+        let counter = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?;
+        let expected = hex(
+            "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee",
+        )?;
+        let params = AesCtrParameters::new(&counter, 128);
+        assert_eq!(aes_ctr_encrypt(&key, params, &plaintext)?, expected);
+        assert_eq!(aes_ctr_decrypt(&key, params, &expected)?, plaintext);
+        assert_eq!(aes_ctr_encrypt(&key, params, b"")?, b"");
+
+        let partial_counter = hex("f0f1f2f3f4f5f6f7f8f9fafbffffffff")?;
+        let partial_plain =
+            hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?;
+        let partial_expected =
+            hex("5720de614e98a465919711117cf295e8e7091b04479b56b8804ca4af5f118836")?;
+        let full_width_ciphertext =
+            hex("5720de614e98a465919711117cf295e86e695ce7126f1b6a4d45402fc91bb33a")?;
+        let partial = AesCtrParameters::new(&partial_counter, 32);
+        let encrypted = aes_ctr_encrypt(&key, partial, &partial_plain)?;
+        assert_eq!(encrypted, partial_expected);
+        assert_ne!(encrypted, full_width_ciphertext);
+        assert_eq!(aes_ctr_decrypt(&key, partial, &encrypted)?, partial_plain);
+
+        // Low 8 bits wrap from 0xff to 0x00. Two blocks do not repeat a counter.
+        let wrapping = hex("00112233445566778899aabbccddeeff")?;
+        let wrapping_plain =
+            hex("000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f")?;
+        let wrapping_expected =
+            hex("8df5eba9c1c2513d2fd1da5edae9d84483e93aabd460a678bab3a34ed6424db1")?;
+        let length_8 = AesCtrParameters::new(&wrapping, 8);
+        assert_eq!(
+            aes_ctr_encrypt(&key, length_8, &wrapping_plain)?,
+            wrapping_expected
+        );
+
+        let exactly_one_cycle = vec![0x5a_u8; 256 * AES_BLOCK_BYTES];
+        let cycled = aes_ctr_encrypt(&key, length_8, &exactly_one_cycle)?;
+        assert_eq!(aes_ctr_decrypt(&key, length_8, &cycled)?, exactly_one_cycle);
+        let mut repeated = exactly_one_cycle;
+        repeated.push(0);
+        assert!(matches!(
+            aes_ctr_encrypt(&key, length_8, &repeated),
+            Err(CryptoError::AesCtrCounterRepeated)
+        ));
+        assert!(matches!(
+            aes_ctr_decrypt(&key, length_8, &repeated),
+            Err(CryptoError::AesCtrCounterRepeated)
+        ));
+        assert!(matches!(
+            aes_ctr_encrypt(&key, AesCtrParameters::new(&counter, 0), &plaintext),
+            Err(CryptoError::InvalidAesCtrLength { actual: 0 })
+        ));
+        assert!(matches!(
+            aes_ctr_encrypt(&key, AesCtrParameters::new(&counter, 129), &plaintext),
+            Err(CryptoError::InvalidAesCtrLength { actual: 129 })
+        ));
+        assert!(matches!(
+            aes_ctr_encrypt(&key, AesCtrParameters::new(&counter[..15], 128), &plaintext),
+            Err(CryptoError::InvalidAesBlockIvLength { actual: 15 })
+        ));
+        Ok(())
+    }
+
+    /// RFC 3394 §4.1, §4.2, and §4.3. Default IV A6A6A6A6A6A6A6A6.
+    #[test]
+    fn aes_kw_matches_rfc3394() -> Result<(), CryptoError> {
+        let key_data = hex("00112233445566778899aabbccddeeff")?;
+        let cases = [
+            (
+                "000102030405060708090a0b0c0d0e0f",
+                "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f1011121314151617",
+                "96778b25ae6ca435f92b5b97c050aed2468ab8a17ad84e5d",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "64e8c3f9ce0f5ba263e9777905818a2a93c8191e7d6e8ae7",
+            ),
+        ];
+        for (kek_hex, ciphertext_hex) in cases {
+            let kek = hex(kek_hex)?;
+            let expected = hex(ciphertext_hex)?;
+            assert_eq!(aes_kw_wrap(&kek, &key_data)?, expected);
+            assert_eq!(aes_kw_unwrap(&kek, &expected)?, key_data);
+        }
+
+        let kek = hex("000102030405060708090a0b0c0d0e0f")?;
+        let ciphertext = hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5")?;
+        assert!(matches!(
+            aes_kw_wrap(&kek, &key_data[..8]),
+            Err(CryptoError::InvalidAesKwDataLength { actual: 8 })
+        ));
+        assert!(matches!(
+            aes_kw_wrap(&kek, &key_data[..15]),
+            Err(CryptoError::InvalidAesKwDataLength { actual: 15 })
+        ));
+        assert!(matches!(
+            aes_kw_unwrap(&kek, &ciphertext[..16]),
+            Err(CryptoError::InvalidAesKwDataLength { actual: 16 })
+        ));
+        assert!(matches!(
+            aes_kw_wrap(&kek[..15], &key_data),
+            Err(CryptoError::InvalidAesKeyLength { actual: 15 })
+        ));
+        let mut tampered = ciphertext;
+        let first = tampered.first_mut().ok_or(CryptoError::Internal)?;
+        *first ^= 1;
+        assert!(matches!(
+            aes_kw_unwrap(&kek, &tampered),
+            Err(CryptoError::AesKwIntegrityFailed)
+        ));
+        Ok(())
+    }
+
+    /// RFC 6979 Appendix A.2.5, ECDSA P-256 with SHA-256, message "sample".
+    /// The signature is raw IEEE P1363 `r || s`, not the DER encoding.
+    #[test]
+    fn ecdsa_p256_verifies_rfc6979_p1363_signature() -> Result<(), CryptoError> {
+        let scalar = hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")?;
+        let mut public = vec![0x04];
+        public.extend(hex(
+            "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6",
+        )?);
+        public.extend(hex(
+            "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        )?);
+        let mut signature =
+            hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")?;
+        signature.extend(hex(
+            "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        )?);
+        let message = b"sample";
+        let key = EcdsaP256SigningKey::from_scalar_and_public(&scalar, &public)?;
+        assert!(ecdsa_p256_sha256_verify(&public, message, &signature));
+        let signed = key.sign(message)?;
+        assert!(ecdsa_p256_sha256_verify(&public, message, &signed));
+        assert!(!ecdsa_p256_sha256_verify(&public, b"test", &signature));
+
+        let mut tampered = signature.clone();
+        let byte = tampered.first_mut().ok_or(CryptoError::Internal)?;
+        *byte ^= 1;
+        assert!(!ecdsa_p256_sha256_verify(&public, message, &tampered));
+        assert!(!ecdsa_p256_sha256_verify(
+            &public,
+            message,
+            &signature[..63]
+        ));
+        // DER SEQUENCE of the same r and s. WebCrypto rejects this encoding.
+        let der = hex(
+            "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        )?;
+        assert!(!ecdsa_p256_sha256_verify(&public, message, &der));
+        let mut wrong_public = public.clone();
+        let coordinate = wrong_public.get_mut(1).ok_or(CryptoError::Internal)?;
+        *coordinate ^= 1;
+        assert!(!ecdsa_p256_sha256_verify(
+            &wrong_public,
+            message,
+            &signature
+        ));
+        assert!(matches!(
+            EcdsaP256SigningKey::from_scalar_and_public(&scalar[..31], &public),
+            Err(CryptoError::InvalidPrivateKey)
+        ));
+        assert!(matches!(
+            EcdsaP256SigningKey::from_scalar_and_public(&scalar, &wrong_public),
+            Err(CryptoError::InvalidPrivateKey)
+        ));
+        Ok(())
+    }
+
+    /// Wycheproof `rsa_oaep_2048_sha256_mgf1sha256` v1, group keySize 2048.
+    /// tcId 1 is an empty message and an empty label. tcId 8 uses a label.
+    /// tcId 12 is invalid OAEP padding and must be the same error as every
+    /// other decrypt failure.
+    #[test]
+    fn rsa_oaep_sha256_matches_wycheproof() -> Result<(), CryptoError> {
+        let private = RsaOaepSha256PrivateKey::from_pkcs8(&hex(WYCHEPROOF_RSA_OAEP_SHA256_PKCS8)?)?;
+        let public = private.public_key();
+        let empty_ciphertext = hex(WYCHEPROOF_TC1_CIPHERTEXT)?;
+        assert_eq!(private.decrypt(&empty_ciphertext, b"")?, b"");
+
+        let label = hex("0000000000000000")?;
+        let labeled_message = hex("313233343030")?;
+        let labeled_ciphertext = hex(WYCHEPROOF_TC8_CIPHERTEXT)?;
+        assert_eq!(
+            private.decrypt(&labeled_ciphertext, &label)?,
+            labeled_message
+        );
+        assert!(matches!(
+            private.decrypt(&labeled_ciphertext, b""),
+            Err(CryptoError::RsaOaepDecryptFailed)
+        ));
+
+        let invalid_padding = hex(WYCHEPROOF_TC12_CIPHERTEXT)?;
+        assert!(matches!(
+            private.decrypt(&invalid_padding, b""),
+            Err(CryptoError::RsaOaepDecryptFailed)
+        ));
+        let mut flipped = empty_ciphertext;
+        let byte = flipped.first_mut().ok_or(CryptoError::Internal)?;
+        *byte ^= 1;
+        assert!(matches!(
+            private.decrypt(&flipped, b""),
+            Err(CryptoError::RsaOaepDecryptFailed)
+        ));
+        assert!(matches!(
+            private.decrypt(&flipped[..flipped.len() - 1], b""),
+            Err(CryptoError::RsaOaepDecryptFailed)
+        ));
+
+        let message = b"oaep";
+        let encrypted = public.encrypt(message, &label)?;
+        assert_eq!(private.decrypt(&encrypted, &label)?, message);
+        assert!(matches!(
+            private.decrypt(&encrypted, b"other"),
+            Err(CryptoError::RsaOaepDecryptFailed)
+        ));
+        let too_long = vec![0_u8; public.max_plaintext_len() + 1];
+        assert!(matches!(
+            public.encrypt(&too_long, b""),
+            Err(CryptoError::RsaMessageTooLong { .. })
+        ));
+        assert!(matches!(
+            RsaOaepSha256PrivateKey::from_pkcs8(&hex(WYCHEPROOF_RSA_OAEP_SHA256_PKCS8)?[..16]),
+            Err(CryptoError::InvalidPrivateKey)
+        ));
+        assert!(matches!(
+            RsaOaepSha256PublicKey::from_spki(&[0x30, 0x00]),
+            Err(CryptoError::InvalidPublicKey)
+        ));
         Ok(())
     }
 }

@@ -277,12 +277,13 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
-    /// `Element.slot` getter (WHATWG HTML §4.4): the `slot` content attribute,
-    /// or the empty string when absent.
+    /// `Element.slot` getter (WHATWG HTML §4.4): the null-namespace `slot`
+    /// content attribute, or the empty string when absent. A namespaced
+    /// `slot` never assigns (it is not the content attribute).
     pub(crate) fn dom_slot(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_shadow_element(this)?;
         let slot = self
-            .dom_host_call(|host| host.get_attribute(element, "slot"))?
+            .dom_host_call(|host| host.get_attribute_ns(element, None, "slot"))?
             .unwrap_or_default();
         self.new_string(&slot)
     }
@@ -297,9 +298,9 @@ impl<'gc> Interp<'gc> {
         let element = self.dom_shadow_element(this)?;
         let slot = self.to_string(value)?;
         if slot.is_empty() {
-            self.dom_host_call(|host| host.remove_attribute(element, "slot"))?;
+            self.dom_host_call(|host| host.remove_attribute_ns(element, None, "slot"))?;
         } else {
-            self.dom_host_call(|host| host.set_attribute(element, "slot", &slot))?;
+            self.dom_host_call(|host| host.set_attribute_ns(element, None, "slot", &slot))?;
         }
         Ok(Val::undef())
     }

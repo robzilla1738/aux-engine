@@ -354,12 +354,186 @@ fn adjacent_text_nodes_coalesce() -> TestResult {
     Ok(())
 }
 
-/// Replaced elements, forced line breaks, and generated content are typed gaps.
+/// Used border box of the element with `id`.
+struct LaidBox {
+    kind: FragmentKind,
+    width: f64,
+    height: f64,
+    children: usize,
+}
+
+fn element_box(markup: &str, id: &str) -> Result<LaidBox, Box<dyn Error>> {
+    let (document, arena) = arena(markup)?;
+    let slot = document.get_element_by_id(id)?.ok_or_else(|| missing(id))?;
+    let result = arena.layout(&ConstraintSpace::horizontal(800.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let fragment = all
+        .into_iter()
+        .find(|fragment| fragment.node == Some(slot))
+        .ok_or_else(|| missing("no box"))?;
+    Ok(LaidBox {
+        kind: fragment.kind.clone(),
+        width: fragment.rect.width,
+        height: fragment.rect.height,
+        children: fragment.children.len(),
+    })
+}
+
+/// An HTML `canvas` is an atomic replaced box at its bitmap size.
+///
+/// The default bitmap is 300×150. A non-negative integer attribute sets that
+/// axis. An invalid attribute keeps the default. A definite CSS size wins.
+/// `display: inline` is atomic; `display: block` stays a block. Children of
+/// the box are the fallback content and are not generated.
+#[test]
+fn canvas_lays_out_at_its_bitmap_size() -> TestResult {
+    let cases = [
+        (
+            "<html><body><canvas id=c></canvas></body></html>",
+            300.0,
+            150.0,
+        ),
+        (
+            "<html><body><canvas id=c width=40 height=10></canvas></body></html>",
+            40.0,
+            10.0,
+        ),
+        (
+            "<html><body><canvas id=c width=\" 40 \"></canvas></body></html>",
+            40.0,
+            150.0,
+        ),
+        (
+            "<html><body><canvas id=c width=40.5 height=20></canvas></body></html>",
+            300.0,
+            20.0,
+        ),
+        (
+            "<html><body><canvas id=c width=nope height=10px></canvas></body></html>",
+            300.0,
+            150.0,
+        ),
+        (
+            "<html><body><canvas id=c width=0 height=0></canvas></body></html>",
+            0.0,
+            0.0,
+        ),
+        (
+            "<html><body><canvas id=c style=\"width: 192px; height: 64px\"></canvas></body></html>",
+            192.0,
+            64.0,
+        ),
+        (
+            "<html><body><canvas id=c width=40 style=\"width: 80px\"></canvas></body></html>",
+            80.0,
+            150.0,
+        ),
+        (
+            "<html><body><canvas id=c style=\"position: relative; width: 192px; height: 192px; opacity: 0.2\"></canvas></body></html>",
+            192.0,
+            192.0,
+        ),
+    ];
+    for (markup, width, height) in cases {
+        let laid = element_box(markup, "c")?;
+        assert!(
+            matches!(laid.kind, FragmentKind::InlineBlock),
+            "{markup} kind {:?}",
+            laid.kind
+        );
+        assert!(near(laid.width, width), "{markup} width {}", laid.width);
+        assert!(near(laid.height, height), "{markup} height {}", laid.height);
+        assert_eq!(laid.children, 0, "{markup}");
+    }
+
+    let block = element_box(
+        "<html><body><canvas id=c style=\"display: block; width: 20px; height: 10px\"></canvas></body></html>",
+        "c",
+    )?;
+    assert!(
+        matches!(block.kind, FragmentKind::Block),
+        "{:?}",
+        block.kind
+    );
+    assert!(near(block.width, 20.0), "block width {}", block.width);
+    assert!(near(block.height, 10.0), "block height {}", block.height);
+    Ok(())
+}
+
+/// Fallback content of a supported canvas is not in the box tree.
+#[test]
+fn canvas_fallback_content_generates_no_box() -> TestResult {
+    let (document, projected) = arena(
+        "<html><body><canvas id=c width=20 height=10><p id=fallback>hidden</p></canvas></body></html>",
+    )?;
+    assert_eq!(projected.element_count(), 3, "html, body, and canvas");
+    assert_eq!(projected.text_count(), 0, "fallback text is not copied");
+    let canvas = document
+        .get_element_by_id("c")?
+        .ok_or_else(|| missing("canvas"))?;
+    let fallback = document
+        .get_element_by_id("fallback")?
+        .ok_or_else(|| missing("fallback"))?;
+    assert_eq!(
+        document.parent(fallback)?,
+        Some(canvas),
+        "the child stays in the DOM"
+    );
+    assert!(projected.node_slots().contains(&canvas));
+    assert!(!projected.node_slots().contains(&fallback));
+
+    let result = projected.layout(&ConstraintSpace::horizontal(800.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let laid = all
+        .iter()
+        .find(|fragment| fragment.node == Some(canvas))
+        .ok_or_else(|| missing("canvas box"))?;
+    assert!(near(laid.rect.width, 20.0), "width {}", laid.rect.width);
+    assert!(near(laid.rect.height, 10.0), "height {}", laid.rect.height);
+    assert!(laid.children.is_empty(), "no fallback boxes");
+
+    let (_document, hidden) =
+        arena("<html><body><canvas style=\"display: none\"><p>x</p></canvas></body></html>")?;
+    assert_eq!(
+        hidden.element_count(),
+        2,
+        "a hidden canvas generates no box"
+    );
+    assert_eq!(hidden.text_count(), 0);
+    assert!(hidden.hidden_element_count() >= 1);
+    Ok(())
+}
+
+/// The canvas projection does not drop the other replaced-element refusals.
+#[test]
+fn replaced_elements_other_than_canvas_still_refuse() -> TestResult {
+    for name in [
+        "audio", "button", "embed", "iframe", "input", "object", "select", "textarea",
+    ] {
+        let markup = if name == "embed" || name == "input" {
+            format!("<html><body><{name}></body></html>")
+        } else {
+            format!("<html><body><{name}></{name}></body></html>")
+        };
+        match arena(&markup) {
+            Err(LayoutTreeError::Unsupported { property, value }) => {
+                assert_eq!(property, "element", "{name}");
+                assert_eq!(value, name, "{name}");
+            }
+            other => return Err(missing(&format!("{name}: {other:?}")).into()),
+        }
+    }
+    Ok(())
+}
+
+/// Replaced elements, soft wrap opportunities, and generated content are typed gaps.
 #[test]
 fn unsupported_boxes_are_reported() -> TestResult {
     for (markup, expected) in [
         ("<html><body><img src=x></body></html>", "img"),
-        ("<html><body><p>a<br>b</p></body></html>", "br"),
+        ("<html><body><p>a<wbr>b</p></body></html>", "wbr"),
     ] {
         match arena(markup) {
             Err(LayoutTreeError::Unsupported { property, value }) => {
@@ -384,6 +558,39 @@ fn unsupported_boxes_are_reported() -> TestResult {
         }
         other => return Err(missing(&format!("expected Unsupported content: {other:?}")).into()),
     }
+    Ok(())
+}
+
+/// A `br` ends the line it sits on. The next text starts on the following line.
+#[test]
+fn br_forces_the_following_text_onto_the_next_line() -> TestResult {
+    let (_document, arena) = arena("<html><body><p>a<br>b</p></body></html>")?;
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let lines: Vec<_> = all
+        .iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .collect();
+    assert_eq!(lines.len(), 2, "the break splits the paragraph");
+    assert!(
+        lines[1].rect.y >= lines[0].rect.y + lines[0].rect.height - 0.01,
+        "the second line starts at or below the first"
+    );
+    assert!(
+        lines[0]
+            .children
+            .iter()
+            .any(|child| matches!(child.kind, FragmentKind::Text) && child.glyphs.len() == 1),
+        "the first line carries 'a'"
+    );
+    assert!(
+        lines[1]
+            .children
+            .iter()
+            .any(|child| matches!(child.kind, FragmentKind::Text) && child.glyphs.len() == 1),
+        "the second line carries 'b'"
+    );
     Ok(())
 }
 

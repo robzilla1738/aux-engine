@@ -1,0 +1,530 @@
+//! `CSSStyleDeclaration` for an element's inline style (CSSOM §2.1).
+//!
+//! The declaration block is the element's `style` attribute. Reads parse it
+//! with `ae-css` and writes replace it with the serialization of the
+//! declarations the parser kept. Invalid values and priorities are a no-op:
+//! this object does not invent a property grammar the cascade would drop.
+//!
+//! Named properties are the declared CSS properties in IDL form, plus the raw
+//! name when it contains `-` or is `float`. Interface members (`cssText`,
+//! `setProperty`, `cssFloat`, and the rest) are not named properties, so their
+//! prototype accessors run. `[LegacyOverrideBuiltIns]` is not set.
+
+use ae_css::RawDeclaration;
+use ae_css::parser::{parse_declaration_list, serialize_component_values};
+use ae_gc::Gc;
+
+use super::exec_run::fail_gc;
+use super::{Fail, Interp, Val, host};
+use crate::cell::{JsCell, KIND_DOM_STYLE};
+use crate::native::{DOM_CACHE_ROOT, DOM_STYLE_PROTO_ROOT};
+use crate::value;
+
+/// Interface members. A named set of one of these names falls through to the
+/// prototype instead of becoming a CSS property.
+const INTERFACE_MEMBERS: [&str; 9] = [
+    "cssText",
+    "length",
+    "parentRule",
+    "cssFloat",
+    "item",
+    "getPropertyValue",
+    "getPropertyPriority",
+    "setProperty",
+    "removeProperty",
+];
+
+/// One declaration stored in document order.
+struct StyleDecl {
+    name: String,
+    value: String,
+    important: bool,
+}
+
+/// Whether `id` is a `CSSStyleDeclaration` or `HTMLElement.style` native.
+pub(crate) fn owns(id: u32) -> bool {
+    (crate::native::N_DOM_STYLE..=crate::native::N_STYLE_CSS_FLOAT).contains(&id)
+        || (crate::native::N_STYLE_PARENT_RULE..=crate::native::N_STYLE_GET_PROPERTY_PRIORITY)
+            .contains(&id)
+}
+
+/// Dispatches the style natives.
+pub(crate) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    this: Val<'gc>,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
+    match id {
+        crate::native::N_DOM_STYLE => vm.dom_element_style(this),
+        crate::native::N_DOM_STYLE_SET => vm.dom_element_set_style(this, arg(0)),
+        crate::native::N_STYLE_CSS_TEXT => vm.style_css_text(this),
+        crate::native::N_STYLE_CSS_TEXT_SET => vm.style_set_css_text(this, arg(0)),
+        crate::native::N_STYLE_LENGTH => vm.style_length(this),
+        crate::native::N_STYLE_ITEM => vm.style_item(this, arg(0)),
+        crate::native::N_STYLE_GET_PROPERTY_VALUE => vm.style_get_property_value(this, arg(0)),
+        crate::native::N_STYLE_SET_PROPERTY => {
+            vm.style_set_property(this, arg(0), arg(1), arg(2), args.len())
+        }
+        crate::native::N_STYLE_REMOVE_PROPERTY => vm.style_remove_property(this, arg(0)),
+        crate::native::N_STYLE_CSS_FLOAT => vm.style_css_float(this),
+        crate::native::N_STYLE_CSS_FLOAT_SET => vm.style_set_css_float(this, arg(0)),
+        crate::native::N_STYLE_PARENT_RULE => {
+            vm.style_cell(this)?;
+            Ok(Val::null())
+        }
+        crate::native::N_STYLE_GET_PROPERTY_PRIORITY => {
+            vm.style_get_property_priority(this, arg(0))
+        }
+        _ => Err(host(format!("unknown style native {id}"))),
+    }
+}
+
+/// The CSS property a JavaScript property name sets, or `None` for an
+/// interface member.
+fn js_name_to_css(name: &str) -> Option<String> {
+    if INTERFACE_MEMBERS.contains(&name) {
+        return None;
+    }
+    if name == "float" || name.starts_with("--") {
+        return Some(name.to_owned());
+    }
+    if name.contains('-') {
+        return Some(name.to_ascii_lowercase());
+    }
+    let mut property = String::with_capacity(name.len());
+    for unit in name.chars() {
+        if unit.is_ascii_uppercase() {
+            property.push('-');
+            property.push(unit.to_ascii_lowercase());
+        } else {
+            property.push(unit);
+        }
+    }
+    Some(property)
+}
+
+/// The IDL attribute name of a CSS property.
+///
+/// `float` and custom properties stay raw names. A result that collides with
+/// an interface member is omitted so the prototype member stays reachable.
+fn css_to_idl(property: &str) -> Option<String> {
+    if property == "float" || property.starts_with("--") {
+        return None;
+    }
+    let mut name = String::with_capacity(property.len());
+    let mut units = property.chars();
+    while let Some(unit) = units.next() {
+        if unit == '-' {
+            if let Some(next) = units.next() {
+                name.push(next.to_ascii_uppercase());
+            }
+        } else {
+            name.push(unit);
+        }
+    }
+    if name.is_empty() || INTERFACE_MEMBERS.contains(&name.as_str()) {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn canonical_property(name: &str) -> String {
+    if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    }
+}
+
+fn names_equal(stored: &str, property: &str) -> bool {
+    if stored.starts_with("--") || property.starts_with("--") {
+        stored == property
+    } else {
+        stored.eq_ignore_ascii_case(property)
+    }
+}
+
+fn push_unique(names: &mut Vec<String>, name: String) {
+    if !names.iter().any(|existing| existing == &name) {
+        names.push(name);
+    }
+}
+
+fn from_raw(decl: &RawDeclaration) -> StyleDecl {
+    StyleDecl {
+        name: canonical_property(&decl.name),
+        value: serialize_component_values(&decl.value).trim().to_owned(),
+        important: decl.important,
+    }
+}
+
+fn parse_block(text: &str) -> Vec<StyleDecl> {
+    parse_declaration_list(text).iter().map(from_raw).collect()
+}
+
+fn serialize_block(decls: &[StyleDecl]) -> String {
+    decls
+        .iter()
+        .map(|decl| {
+            if decl.important {
+                format!("{}: {} !important", decl.name, decl.value)
+            } else {
+                format!("{}: {}", decl.name, decl.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Priority is empty or ASCII-case-insensitive `important`. Anything else
+/// makes the set a no-op.
+fn priority_flag(priority: &str) -> Option<bool> {
+    if priority.is_empty() {
+        Some(false)
+    } else if priority.eq_ignore_ascii_case("important") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Applies one `setProperty`. `None` means the arguments were rejected and the
+/// list is unchanged.
+fn apply_set(
+    decls: &mut Vec<StyleDecl>,
+    property: &str,
+    value: &str,
+    priority: &str,
+) -> Option<()> {
+    let important = priority_flag(priority)?;
+    let property = canonical_property(property);
+    if value.is_empty() {
+        decls.retain(|decl| !names_equal(&decl.name, &property));
+        return Some(());
+    }
+    let mut source = format!("{property}: {value}");
+    if important {
+        source.push_str(" !important");
+    }
+    let parsed = parse_declaration_list(&source);
+    if parsed.len() != 1 {
+        return None;
+    }
+    let decl = &parsed[0];
+    if !names_equal(&decl.name, &property) || decl.important != important {
+        return None;
+    }
+    let next = from_raw(decl);
+    if let Some(existing) = decls
+        .iter_mut()
+        .find(|decl| names_equal(&decl.name, &property))
+    {
+        *existing = next;
+    } else {
+        decls.push(next);
+    }
+    Some(())
+}
+
+fn supported_names(decls: &[StyleDecl]) -> Vec<String> {
+    let mut names = Vec::new();
+    for decl in decls {
+        if let Some(idl) = css_to_idl(&decl.name) {
+            push_unique(&mut names, idl);
+        }
+        if decl.name.contains('-') || decl.name == "float" || decl.name.starts_with("--") {
+            push_unique(&mut names, decl.name.clone());
+        }
+    }
+    names
+}
+
+fn find_value<'a>(decls: &'a [StyleDecl], property: &str) -> Option<&'a str> {
+    decls
+        .iter()
+        .find(|decl| names_equal(&decl.name, property))
+        .map(|decl| decl.value.as_str())
+}
+
+impl<'gc> Interp<'gc> {
+    fn style_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? != KIND_DOM_STYLE {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(cell)
+    }
+
+    fn style_element(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+        let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+        text.parse::<u64>()
+            .map_err(|_| host("CSSStyleDeclaration holds a corrupt element handle"))
+    }
+
+    fn read_style(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<StyleDecl>, Fail<'gc>> {
+        let element = self.style_element(cell)?;
+        let text = self
+            .dom_host_call_raw(|host| host.get_attribute(element, "style"))?
+            .unwrap_or_default();
+        Ok(parse_block(&text))
+    }
+
+    fn write_style(&mut self, cell: Gc<'gc, JsCell>, decls: &[StyleDecl]) -> Result<(), Fail<'gc>> {
+        let element = self.style_element(cell)?;
+        let text = serialize_block(decls);
+        self.dom_host_call(|host| host.set_attribute(element, "style", &text))?;
+        Ok(())
+    }
+
+    fn dom_string(&mut self, value: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if self.is_null(value) || self.is_undefined(value) {
+            Ok(String::new())
+        } else {
+            self.to_string(value)
+        }
+    }
+
+    /// `[SameObject]` inline style for an element.
+    fn dom_element_style(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let cache = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("y{element}");
+        let cached = self.get_str(Val::from_cell(cache), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_STYLE_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_STYLE);
+            cell.proto = token.field(proto);
+            cell.text = element.to_string();
+            cell
+        })?;
+        let value = Val::from_cell(cell);
+        self.def_val(cache, &super::PKey::Str(key), value, true, false, true)?;
+        Ok(value)
+    }
+
+    /// `[PutForwards=cssText]`: assign the declaration's `cssText`.
+    fn dom_element_set_style(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let style = self.dom_element_style(this)?;
+        self.style_set_css_text(style, value)
+    }
+
+    fn style_css_text(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let decls = self.read_style(cell)?;
+        self.new_string(&serialize_block(&decls))
+    }
+
+    fn style_set_css_text(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let text = self.dom_string(value)?;
+        self.write_style(cell, &parse_block(&text))?;
+        Ok(Val::undef())
+    }
+
+    fn style_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let len = self.read_style(cell)?.len();
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        Ok(Val::number(f64::from(len)))
+    }
+
+    fn style_item(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let index = value::to_uint32(self.to_number(index)?);
+        let name = self
+            .read_style(cell)?
+            .get(usize::try_from(index).unwrap_or(usize::MAX))
+            .map(|decl| decl.name.clone())
+            .unwrap_or_default();
+        self.new_string(&name)
+    }
+
+    fn style_get_property_value(
+        &mut self,
+        this: Val<'gc>,
+        property: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let property = canonical_property(&self.to_string(property)?);
+        let decls = self.read_style(cell)?;
+        self.new_string(find_value(&decls, &property).unwrap_or(""))
+    }
+
+    fn style_get_property_priority(
+        &mut self,
+        this: Val<'gc>,
+        property: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let property = canonical_property(&self.to_string(property)?);
+        let decls = self.read_style(cell)?;
+        let priority = decls
+            .iter()
+            .find(|decl| names_equal(&decl.name, &property) && decl.important)
+            .map_or("", |_| "important");
+        self.new_string(priority)
+    }
+
+    fn style_set_property(
+        &mut self,
+        this: Val<'gc>,
+        property: Val<'gc>,
+        value: Val<'gc>,
+        priority: Val<'gc>,
+        argc: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let property = self.to_string(property)?;
+        let value = self.dom_string(value)?;
+        let priority = if argc >= 3 {
+            self.dom_string(priority)?
+        } else {
+            String::new()
+        };
+        let mut decls = self.read_style(cell)?;
+        if apply_set(&mut decls, &property, &value, &priority).is_some() {
+            self.write_style(cell, &decls)?;
+        }
+        Ok(Val::undef())
+    }
+
+    fn style_remove_property(
+        &mut self,
+        this: Val<'gc>,
+        property: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let property = canonical_property(&self.to_string(property)?);
+        let mut decls = self.read_style(cell)?;
+        let removed = decls
+            .iter()
+            .find(|decl| names_equal(&decl.name, &property))
+            .map(|decl| decl.value.clone())
+            .unwrap_or_default();
+        let before = decls.len();
+        decls.retain(|decl| !names_equal(&decl.name, &property));
+        if decls.len() != before {
+            self.write_style(cell, &decls)?;
+        }
+        self.new_string(&removed)
+    }
+
+    fn style_css_float(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let decls = self.read_style(cell)?;
+        self.new_string(find_value(&decls, "float").unwrap_or(""))
+    }
+
+    fn style_set_css_float(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.style_cell(this)?;
+        let value = self.dom_string(value)?;
+        let mut decls = self.read_style(cell)?;
+        if apply_set(&mut decls, "float", &value, "").is_some() {
+            self.write_style(cell, &decls)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// Declared property names exposed as Web IDL named properties.
+    pub(crate) fn style_supported_names(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Vec<String>, Fail<'gc>> {
+        let decls = self.read_style(cell)?;
+        Ok(supported_names(&decls))
+    }
+
+    /// The value of a visible named property, if this declaration has it.
+    pub(crate) fn style_named_value(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+    ) -> Result<Option<String>, Fail<'gc>> {
+        let Some(property) = js_name_to_css(name) else {
+            return Ok(None);
+        };
+        let decls = self.read_style(cell)?;
+        Ok(find_value(&decls, &property).map(str::to_owned))
+    }
+
+    /// Named property setter. `false` means `name` is an interface member and
+    /// the prototype setter must run. An invalid value is intercepted and
+    /// leaves the attribute unchanged.
+    pub(crate) fn style_assign(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+        value: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(property) = js_name_to_css(name) else {
+            return Ok(false);
+        };
+        let mut decls = self.read_style(cell)?;
+        if apply_set(&mut decls, &property, value, "").is_some() {
+            self.write_style(cell, &decls)?;
+        }
+        Ok(true)
+    }
+
+    /// Removes the declaration a visible named property reflects.
+    pub(crate) fn style_delete_named(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(property) = js_name_to_css(name) else {
+            return Ok(false);
+        };
+        let mut decls = self.read_style(cell)?;
+        let before = decls.len();
+        decls.retain(|decl| !names_equal(&decl.name, &property));
+        if decls.len() == before {
+            return Ok(false);
+        }
+        self.write_style(cell, &decls)?;
+        Ok(true)
+    }
+
+    pub(crate) fn style_len(&mut self, cell: Gc<'gc, JsCell>) -> Result<usize, Fail<'gc>> {
+        Ok(self.read_style(cell)?.len())
+    }
+
+    /// `item(index)`: the property name, or `None` past the end.
+    pub(crate) fn style_item_name(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<Option<String>, Fail<'gc>> {
+        let decls = self.read_style(cell)?;
+        Ok(usize::try_from(index)
+            .ok()
+            .and_then(|index| decls.get(index))
+            .map(|decl| decl.name.clone()))
+    }
+}

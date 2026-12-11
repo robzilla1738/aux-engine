@@ -24,6 +24,7 @@ mod emu;
 mod error;
 mod ir;
 mod lower;
+mod peak;
 mod program;
 mod regalloc;
 mod rewrite;
@@ -33,6 +34,7 @@ mod wx;
 pub use blind::random_blinding_key;
 pub use error::CodegenError;
 pub use ir::{Function, Opcode, Value, interpret, number_remainder};
+pub use peak::{PeakStats, SmtProof, optimize_peak, verify_smt};
 
 /// Knobs for [`compile`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -18,7 +18,7 @@ dimensions, text ink, decoration ink, blank margins, and probe colors.
 
 ## Determinism
 
-The encoder emits only `IHDR`, `IDAT`, and `IEND`, with stored DEFLATE blocks and checksums
+The encoder emits only `IHDR`, `IDAT`, and `IEND`, with one fixed-Huffman DEFLATE block and checksums
 derived from the pixels. No timestamp, generator, or other ancillary chunk carries host or
 run state, so equal pixels always produce equal bytes. The renderer is a scalar reference
 path; if its rounding ever changes intentionally, regenerate the goldens:

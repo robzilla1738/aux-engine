@@ -12,18 +12,22 @@
 //! shorthands resolve before explicit line names. A grid item with `subgrid`
 //! adopts the parent tracks it spans and passes its items into that sizing.
 //! A `subgrid` line list adds local names on those lines; parent names remain.
-//! `subgrid` on a box that is not a grid item computes to `none`. Items are
+//! `subgrid` on a box that is not a grid item computes to `none`. A text run
+//! becomes an anonymous grid item and is auto-placed (CSS Grid 1 §6 and §8.5);
+//! a run of only document white space is not rendered. Items are
 //! monolithic. `grid-auto-flow` packs sparsely by default and `dense` backfills
 //! holes; `column` flow adds implicit columns instead of rows. Implicit tracks
 //! cycle the `grid-auto-rows`/`grid-auto-columns` list. Explicit areas may
 //! overlap.
+
+use ae_base::NodeSlot;
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
 use crate::flex::{self, BaselineGroup};
 use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
 use crate::fragment::Fragment;
-use crate::tree::{ElementNode, LaidQueryContainer, Node};
+use crate::tree::{ElementNode, LaidQueryContainer};
 use crate::used::{self, Role, UsedMargin, UsedStyle, resolve, resolve_specified};
 use ae_css::{BlockKind, ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
@@ -74,6 +78,8 @@ pub(crate) fn layout(
 
 struct GridCtx<'a> {
     env: &'a BoxEnv<'a>,
+    /// Container slot copied onto anonymous text fragments.
+    node: Option<NodeSlot>,
     inherited: crate::used::Inherited,
     content_width: f64,
     content_height: Option<f64>,
@@ -197,6 +203,7 @@ impl<'a> GridCtx<'a> {
             area_line_names(&areas, &mut rows.lines, true);
         }
         Ok(Self {
+            node: element.node,
             inherited: env.ctx.inherited.child(style),
             columns: columns.tracks,
             auto_columns,
@@ -696,9 +703,30 @@ struct GridMargins {
     left: UsedMargin,
 }
 
+#[derive(Clone)]
+enum GridSource<'a> {
+    Element(&'a ElementNode<'a>),
+    Text(String),
+}
+
+impl<'a> GridSource<'a> {
+    fn element(&self) -> Option<&'a ElementNode<'a>> {
+        match self {
+            Self::Element(element) => Some(element),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+fn subgrid_axis(source: &GridSource<'_>, axis: &str) -> bool {
+    source
+        .element()
+        .is_some_and(|element| establishes_subgrid(element.style, axis))
+}
+
 struct Placed<'a> {
     index: usize,
-    element: &'a ElementNode<'a>,
+    source: GridSource<'a>,
     col: usize,
     row: usize,
     col_end: usize,
@@ -1502,10 +1530,10 @@ fn stretch_auto(sizes: &mut [f64], limits: &[TrackLimit], free: f64) {
 fn inline_spans(placed: &[Placed<'_>], ctx: &GridCtx<'_>) -> Result<Vec<ItemSpan>, LayoutError> {
     let mut spans = Vec::with_capacity(placed.len());
     for item in placed {
-        if establishes_subgrid(item.element.style, "grid-template-columns") {
+        if subgrid_axis(&item.source, "grid-template-columns") {
             spans.extend(subgrid_column_spans(item, ctx)?);
         } else {
-            let (min, max) = element_contribution(item.element, &ctx.inherited, ctx)?;
+            let (min, max) = source_contribution(&item.source, ctx.env.style, &ctx.inherited, ctx)?;
             spans.push(ItemSpan {
                 start: item.col,
                 end: item.col_end,
@@ -1515,6 +1543,24 @@ fn inline_spans(placed: &[Placed<'_>], ctx: &GridCtx<'_>) -> Result<Vec<ItemSpan
         }
     }
     Ok(spans)
+}
+
+/// Min- and max-content contributions of one grid item.
+///
+/// An anonymous text item has no margin, border, or padding (CSS Grid 1 §6).
+fn source_contribution(
+    source: &GridSource<'_>,
+    container: &UsedStyle,
+    inherited: &crate::used::Inherited,
+    ctx: &GridCtx<'_>,
+) -> Result<(f64, f64), LayoutError> {
+    match source {
+        GridSource::Element(element) => element_contribution(element, inherited, ctx),
+        GridSource::Text(text) => {
+            let (min, max) = crate::inline::measure_text(text, container, ctx.env.ctx.fonts)?;
+            Ok((min.max(0.0), max.max(min).max(0.0)))
+        }
+    }
 }
 
 fn element_contribution(
@@ -1541,15 +1587,18 @@ fn subgrid_column_spans(
     if count == 0 {
         return Ok(Vec::new());
     }
-    let used = resolve(item.element.style, &ctx.inherited)?;
+    let Some(element) = item.source.element() else {
+        return Ok(Vec::new());
+    };
+    let used = resolve(element.style, &ctx.inherited)?;
     let inherited = ctx.inherited.child(&used);
     let lines = merged_axis_lines(
-        item.element.style,
+        element.style,
         "grid-template-columns",
         &slice_lines(&ctx.column_lines, item.col, item.col_end),
     )?;
-    let places = place_children(item.element, &inherited, count, &lines, true)?;
-    let gutter = gutter_adjust(item.element.style, "column-gap", ctx.col_gap, &used)?;
+    let places = place_children(element, &inherited, count, &lines, true)?;
+    let gutter = gutter_adjust(element.style, "column-gap", ctx.col_gap, &used)?;
     let mut spans = Vec::new();
     for place in places {
         let lead = if place.col == 0 {
@@ -1564,10 +1613,10 @@ fn subgrid_column_spans(
         };
         let origin = item.col + place.col;
         let end = item.col + place.col_end;
-        if establishes_subgrid(place.element.style, "grid-template-columns") {
+        if subgrid_axis(&place.source, "grid-template-columns") {
             let nested = Placed {
                 index: place.index,
-                element: place.element,
+                source: place.source.clone(),
                 col: origin,
                 row: place.row,
                 col_end: end,
@@ -1587,7 +1636,7 @@ fn subgrid_column_spans(
                 spans.push(span);
             }
         } else {
-            let (min, max) = element_contribution(place.element, &inherited, ctx)?;
+            let (min, max) = source_contribution(&place.source, &used, &inherited, ctx)?;
             spans.push(ItemSpan {
                 start: origin,
                 end,
@@ -1608,41 +1657,52 @@ fn place_children<'a>(
 ) -> Result<Vec<Placed<'a>>, LayoutError> {
     let mut needed = columns;
     let mut specs = Vec::new();
-    for (index, child) in element.children.iter().enumerate() {
-        let Node::Element(child) = child else {
-            return Err(LayoutError::unsupported("display", "grid-text"));
-        };
-        let used = resolve(child.style, inherited)?;
-        if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
-            continue;
+    for child in crate::anonymous::flow_children(&element.children) {
+        match child {
+            crate::anonymous::Child::Text(run) => specs.push(Spec {
+                index: run.index,
+                order: 0,
+                source: GridSource::Text(run.source),
+                col: AxisPos::Auto(1),
+                row: AxisPos::Fixed(0, 1),
+            }),
+            crate::anonymous::Child::Element {
+                index,
+                element: child,
+            } => {
+                let used = resolve(child.style, inherited)?;
+                if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
+                    continue;
+                }
+                if used.float_side.is_some() {
+                    return Err(LayoutError::unsupported("float", "grid-item"));
+                }
+                let (start, end) = bind_lines(
+                    axis_lines(
+                        child.style,
+                        "grid-column",
+                        "grid-column-start",
+                        "grid-column-end",
+                    )?,
+                    column_lines,
+                )?;
+                let col = resolve_axis(
+                    start,
+                    end,
+                    columns,
+                    !lock_columns,
+                    lock_columns,
+                    &mut needed,
+                )?;
+                specs.push(Spec {
+                    index,
+                    order: used::integer_of(child.style, "order", 0)?,
+                    source: GridSource::Element(child),
+                    col,
+                    row: AxisPos::Fixed(0, 1),
+                });
+            }
         }
-        if used.float_side.is_some() {
-            return Err(LayoutError::unsupported("float", "grid-item"));
-        }
-        let (start, end) = bind_lines(
-            axis_lines(
-                child.style,
-                "grid-column",
-                "grid-column-start",
-                "grid-column-end",
-            )?,
-            column_lines,
-        )?;
-        let col = resolve_axis(
-            start,
-            end,
-            columns,
-            !lock_columns,
-            lock_columns,
-            &mut needed,
-        )?;
-        specs.push(Spec {
-            index,
-            order: used::integer_of(child.style, "order", 0)?,
-            element: child,
-            col,
-            row: AxisPos::Fixed(0, 1),
-        });
     }
     let width = if lock_columns {
         columns
@@ -1734,8 +1794,9 @@ fn adopted_grid(
     ctx: &GridCtx<'_>,
     tracks: &Tracks<'_>,
 ) -> Option<block::AdoptedGrid> {
-    let columns = establishes_subgrid(item.element.style, "grid-template-columns");
-    let rows = establishes_subgrid(item.element.style, "grid-template-rows");
+    let element = item.source.element()?;
+    let columns = establishes_subgrid(element.style, "grid-template-columns");
+    let rows = establishes_subgrid(element.style, "grid-template-rows");
     if !columns && !rows {
         return None;
     }
@@ -1767,7 +1828,8 @@ fn column_adopted(
     columns: &[f64],
     collapsed: &[bool],
 ) -> Option<block::AdoptedGrid> {
-    if !establishes_subgrid(item.element.style, "grid-template-columns") {
+    let element = item.source.element()?;
+    if !establishes_subgrid(element.style, "grid-template-columns") {
         return None;
     }
     let _ = collapsed;
@@ -1809,13 +1871,16 @@ fn subgrid_row_blocks(
     if count == 0 {
         return Ok(Vec::new());
     }
-    let used = resolve(item.element.style, &ctx.inherited)?;
+    let Some(element) = item.source.element() else {
+        return Ok(Vec::new());
+    };
+    let used = resolve(element.style, &ctx.inherited)?;
     let inherited = ctx.inherited.child(&used);
-    let local = if establishes_subgrid(item.element.style, "grid-template-columns") {
+    let local = if establishes_subgrid(element.style, "grid-template-columns") {
         None
     } else {
         Some(parse_tracks(&TrackParse {
-            style: item.element.style,
+            style: element.style,
             name: "grid-template-columns",
             basis: Some(span_size(
                 columns,
@@ -1839,18 +1904,18 @@ fn subgrid_row_blocks(
     let lines = if local.is_some() {
         local.map_or(parent_lines, |parsed| parsed.lines)
     } else {
-        merged_axis_lines(item.element.style, "grid-template-columns", &parent_lines)?
+        merged_axis_lines(element.style, "grid-template-columns", &parent_lines)?
     };
-    let places = place_children(item.element, &inherited, column_count.max(1), &lines, true)?;
-    let gutter = gutter_adjust(item.element.style, "row-gap", ctx.row_gap, &used)?;
+    let places = place_children(element, &inherited, column_count.max(1), &lines, true)?;
+    let gutter = gutter_adjust(element.style, "row-gap", ctx.row_gap, &used)?;
     let mut blocks = Vec::new();
     for place in places {
         let row_lines = merged_axis_lines(
-            item.element.style,
+            element.style,
             "grid-template-rows",
             &slice_lines(&ctx.row_lines, item.row, item.row_end),
         )?;
-        let (row, row_end) = subgrid_rows(place.element, &row_lines)?;
+        let (row, row_end) = subgrid_row_span(&place.source, &row_lines)?;
         let lead = if row == 0 {
             edge_extra(&used, true, true)
         } else {
@@ -1862,7 +1927,16 @@ fn subgrid_row_blocks(
             gutter
         };
         let width = subgrid_child_width(item, &place, ctx, columns, collapsed, &used)?;
-        let outer = block_outer(place.element, &inherited, ctx, width)? + lead + tail;
+        let content = match &place.source {
+            GridSource::Element(child) => block_outer(child, &inherited, ctx, width)?,
+            GridSource::Text(text) => {
+                layout_grid_text(text, ctx, &used, &inherited, Some(width), None)?
+                    .fragment
+                    .rect
+                    .height
+            }
+        };
+        let outer = content + lead + tail;
         blocks.push(BlockSpan {
             start: item.row + row,
             end: item.row + row_end,
@@ -1871,6 +1945,18 @@ fn subgrid_row_blocks(
         });
     }
     Ok(blocks)
+}
+
+/// Row span of one subgrid child. Text is an automatic single-row item.
+fn subgrid_row_span(
+    source: &GridSource<'_>,
+    lines: &[Vec<String>],
+) -> Result<(usize, usize), LayoutError> {
+    let Some(element) = source.element() else {
+        let count = lines.len().saturating_sub(1).max(1);
+        return Ok((0, 1.min(count)));
+    };
+    subgrid_rows(element, lines)
 }
 
 fn subgrid_rows(
@@ -1897,14 +1983,17 @@ fn subgrid_child_width(
     collapsed: &[bool],
     subgrid: &UsedStyle,
 ) -> Result<f64, LayoutError> {
-    if !establishes_subgrid(item.element.style, "grid-template-columns") {
+    let Some(element) = item.source.element() else {
+        return Ok(0.0);
+    };
+    if !establishes_subgrid(element.style, "grid-template-columns") {
         let area = span_size(columns, item.col, item.col_end, ctx.col_gap, collapsed);
         return Ok(area.max(0.0));
     }
     let start = item.col + place.col;
     let end = item.col + place.col_end;
     let span = span_size(columns, start, end, ctx.col_gap, collapsed);
-    let gutter = gutter_adjust(item.element.style, "column-gap", ctx.col_gap, subgrid)?;
+    let gutter = gutter_adjust(element.style, "column-gap", ctx.col_gap, subgrid)?;
     let count = item.col_end.saturating_sub(item.col);
     let lead = if place.col == 0 {
         edge_extra(subgrid, false, true)
@@ -2137,7 +2226,7 @@ fn flow_axes<'s>(spec: &'s Spec<'_>, flows_down: bool) -> (&'s AxisPos, &'s Axis
 struct Spec<'a> {
     index: usize,
     order: i32,
-    element: &'a ElementNode<'a>,
+    source: GridSource<'a>,
     col: AxisPos,
     row: AxisPos,
 }
@@ -2146,7 +2235,7 @@ impl<'a> Spec<'a> {
     fn placed(self, col: usize, col_end: usize, row: usize, row_end: usize) -> Placed<'a> {
         Placed {
             index: self.index,
-            element: self.element,
+            source: self.source,
             col,
             row,
             col_end,
@@ -2291,59 +2380,79 @@ fn collect<'a>(
 ) -> Result<(Vec<Spec<'a>>, usize), LayoutError> {
     let mut specs = Vec::new();
     let mut needed = columns;
-    for (index, child) in element.children.iter().enumerate() {
-        let Node::Element(child) = child else {
-            return Err(LayoutError::unsupported("display", "grid-text"));
-        };
-        let used = resolve(child.style, &ctx.inherited)?;
-        if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
-            continue;
+    for child in crate::anonymous::flow_children(&element.children) {
+        match child {
+            crate::anonymous::Child::Text(run) => {
+                // Anonymous items are auto-placed. A span of 1 can force the
+                // first implicit column when the explicit grid is empty.
+                needed = if ctx.column_sub.lock {
+                    needed.max(1.min(columns))
+                } else {
+                    needed.max(1)
+                };
+                specs.push(Spec {
+                    index: run.index,
+                    order: 0,
+                    source: GridSource::Text(run.source),
+                    col: AxisPos::Auto(1),
+                    row: AxisPos::Auto(1),
+                });
+            }
+            crate::anonymous::Child::Element {
+                index,
+                element: child,
+            } => {
+                let used = resolve(child.style, &ctx.inherited)?;
+                if used.display == crate::used::Display::None || used.position.is_out_of_flow() {
+                    continue;
+                }
+                if used.float_side.is_some() {
+                    return Err(LayoutError::unsupported("float", "grid-item"));
+                }
+                let (col_start, col_end) = bind_lines(
+                    axis_lines(
+                        child.style,
+                        "grid-column",
+                        "grid-column-start",
+                        "grid-column-end",
+                    )?,
+                    &ctx.column_lines,
+                )?;
+                let (row_start, row_end) = bind_lines(
+                    axis_lines(child.style, "grid-row", "grid-row-start", "grid-row-end")?,
+                    &ctx.row_lines,
+                )?;
+                let col = resolve_axis(
+                    col_start,
+                    col_end,
+                    columns,
+                    !ctx.column_sub.lock,
+                    ctx.column_sub.lock,
+                    &mut needed,
+                )?;
+                if let AxisPos::Auto(span) = col {
+                    needed = if ctx.column_sub.lock {
+                        needed.max(span.min(columns))
+                    } else {
+                        needed.max(span)
+                    };
+                }
+                specs.push(Spec {
+                    index,
+                    order: used::integer_of(child.style, "order", 0)?,
+                    source: GridSource::Element(child),
+                    col,
+                    row: resolve_axis(
+                        row_start,
+                        row_end,
+                        ctx.rows.len(),
+                        !ctx.row_sub.lock,
+                        ctx.row_sub.lock,
+                        row_count,
+                    )?,
+                });
+            }
         }
-        if used.float_side.is_some() {
-            return Err(LayoutError::unsupported("float", "grid-item"));
-        }
-        let (col_start, col_end) = bind_lines(
-            axis_lines(
-                child.style,
-                "grid-column",
-                "grid-column-start",
-                "grid-column-end",
-            )?,
-            &ctx.column_lines,
-        )?;
-        let (row_start, row_end) = bind_lines(
-            axis_lines(child.style, "grid-row", "grid-row-start", "grid-row-end")?,
-            &ctx.row_lines,
-        )?;
-        let col = resolve_axis(
-            col_start,
-            col_end,
-            columns,
-            !ctx.column_sub.lock,
-            ctx.column_sub.lock,
-            &mut needed,
-        )?;
-        if let AxisPos::Auto(span) = col {
-            needed = if ctx.column_sub.lock {
-                needed.max(span.min(columns))
-            } else {
-                needed.max(span)
-            };
-        }
-        specs.push(Spec {
-            index,
-            order: used::integer_of(child.style, "order", 0)?,
-            element: child,
-            col,
-            row: resolve_axis(
-                row_start,
-                row_end,
-                ctx.rows.len(),
-                !ctx.row_sub.lock,
-                ctx.row_sub.lock,
-                row_count,
-            )?,
-        });
     }
     Ok((specs, needed))
 }
@@ -2420,21 +2529,32 @@ fn measure(
 ) -> Result<Measured, LayoutError> {
     let mut blocks = Vec::with_capacity(items.len());
     for item in items {
-        if establishes_subgrid(item.element.style, "grid-template-rows") {
+        if subgrid_axis(&item.source, "grid-template-rows") {
             blocks.extend(subgrid_row_blocks(item, ctx, columns, col_collapsed)?);
             continue;
         }
         let area = span_size(columns, item.col, item.col_end, ctx.col_gap, col_collapsed);
-        let used = resolve(item.element.style, &ctx.inherited)?;
-        let margins = item_margins(&used, area);
-        let align = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
-        let width = force_width(item.element, &used, area, align, ctx, &margins)?;
-        let adopted = column_adopted(item, ctx, columns, col_collapsed);
-        let laid = layout_item(item, ctx, width, None, area, adopted)?;
+        let (laid, margins, align_h) = match &item.source {
+            GridSource::Element(element) => {
+                let used = resolve(element.style, &ctx.inherited)?;
+                let margins = item_margins(&used, area);
+                let align = self_alignment(element.style, "justify-self", ctx.items.inline)?;
+                let width = force_width(element, &used, area, align, ctx, &margins)?;
+                let adopted = column_adopted(item, ctx, columns, col_collapsed);
+                let laid = layout_item(element, ctx, width, None, area, adopted)?;
+                let align_h = self_alignment(element.style, "align-self", ctx.items.block)?;
+                (laid, margins, align_h)
+            }
+            GridSource::Text(text) => {
+                let margins = zero_margins();
+                let width = text_inline_size(text, area, ctx.items.inline, ctx)?;
+                let laid = layout_grid_text(text, ctx, ctx.env.style, &ctx.inherited, width, None)?;
+                (laid, margins, ctx.items.block)
+            }
+        };
         // Spec: CSS Grid 1 §10.2. Auto margins are zero while track sizes
         // are calculated; definite margins still contribute.
         let outer = laid.fragment.rect.height + margins.top.fixed + margins.bottom.fixed;
-        let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
         let baseline = row_baseline(item, align_h, &laid.fragment, &margins);
         blocks.push(BlockSpan {
             start: item.row,
@@ -2463,7 +2583,7 @@ fn row_baseline(
     }
     // A subgrid's own size comes from its adopted tracks; it has no single
     // border-box baseline to contribute here.
-    if establishes_subgrid(item.element.style, "grid-template-rows") {
+    if subgrid_axis(&item.source, "grid-template-rows") {
         return None;
     }
     let top = fragment.rect.y;
@@ -2584,7 +2704,6 @@ fn prepare_item(
     origin_x: f64,
     origin_y: f64,
 ) -> Result<PendingItem, LayoutError> {
-    let used = resolve(item.element.style, &ctx.inherited)?;
     let span_w = span_size(
         tracks.columns,
         item.col,
@@ -2599,7 +2718,6 @@ fn prepare_item(
         tracks.columns.len(),
     );
     let area_w = (span_w - lead_x - tail_x).max(0.0);
-    let margins = item_margins(&used, area_w);
     let span_h = span_size(
         tracks.rows,
         item.row,
@@ -2609,12 +2727,34 @@ fn prepare_item(
     );
     let (lead_y, tail_y) = axis_insets(&ctx.row_sub, item.row, item.row_end, tracks.rows.len());
     let area_h = (span_h - lead_y - tail_y).max(0.0);
-    let align_w = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
-    let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
-    let width = force_width(item.element, &used, area_w, align_w, ctx, &margins)?;
-    let height = force_height(item.element, &used, area_h, align_h, &margins, area_w);
-    let adopted = adopted_grid(item, ctx, tracks);
-    let laid = layout_item(item, ctx, width, height, area_w, adopted)?;
+    let (laid, margins, align_w, align_h) = match &item.source {
+        GridSource::Element(element) => {
+            let used = resolve(element.style, &ctx.inherited)?;
+            let margins = item_margins(&used, area_w);
+            let align_w = self_alignment(element.style, "justify-self", ctx.items.inline)?;
+            let align_h = self_alignment(element.style, "align-self", ctx.items.block)?;
+            let width = force_width(element, &used, area_w, align_w, ctx, &margins)?;
+            let height = force_height(element, &used, area_h, align_h, &margins, area_w);
+            let adopted = adopted_grid(item, ctx, tracks);
+            let laid = layout_item(element, ctx, width, height, area_w, adopted)?;
+            (laid, margins, align_w, align_h)
+        }
+        GridSource::Text(text) => {
+            // Spec: CSS Grid 1 §6. An anonymous item has no own box properties,
+            // so it uses the container's justify-items and align-items.
+            let margins = zero_margins();
+            let align_w = ctx.items.inline;
+            let align_h = ctx.items.block;
+            let width = text_inline_size(text, area_w, align_w, ctx)?;
+            let height = if align_h == ItemAlign::Stretch {
+                Some(area_h.max(0.0))
+            } else {
+                None
+            };
+            let laid = layout_grid_text(text, ctx, ctx.env.style, &ctx.inherited, width, height)?;
+            (laid, margins, align_w, align_h)
+        }
+    };
     let area_x = origin_x
         + track_offset(tracks.columns, item.col, ctx.col_gap, tracks.col_collapsed)
         + lead_x;
@@ -2702,7 +2842,7 @@ fn row_baseline_groups(pending: &[PendingItem], last: bool) -> Vec<Option<Baseli
 /// Spec: CSS Grid 1 §6.2 and §6.4. The grid area is the item's containing
 /// block, so its margin and padding percentages use the area's inline size.
 fn layout_item(
-    item: &Placed<'_>,
+    element: &ElementNode<'_>,
     ctx: &GridCtx<'_>,
     width: Option<f64>,
     height: Option<f64>,
@@ -2710,7 +2850,7 @@ fn layout_item(
     adopted: Option<block::AdoptedGrid>,
 ) -> Result<crate::block::LaidBox, LayoutError> {
     block::layout_in_context_adopted(
-        item.element,
+        element,
         ctx.env,
         &ctx.inherited,
         &block::ItemLayout {
@@ -2721,6 +2861,65 @@ fn layout_item(
             adopted,
         },
     )
+}
+
+/// Lays out one anonymous grid item's text.
+///
+/// Spec: CSS Grid 1 §6. The item is an anonymous block box with the
+/// container's inherited font and `white-space`, and zero margin, border,
+/// and padding.
+fn layout_grid_text(
+    text: &str,
+    ctx: &GridCtx<'_>,
+    used: &UsedStyle,
+    inherited: &crate::used::Inherited,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<crate::block::LaidBox, LayoutError> {
+    let fragment = crate::anonymous::layout_text(&crate::anonymous::TextLayout {
+        text,
+        used,
+        inherited,
+        fonts: ctx.env.ctx.fonts,
+        constraint: ctx.env.ctx.constraint,
+        width,
+        height,
+        node: ctx.node,
+    })?;
+    Ok(block::fragment_box(fragment))
+}
+
+fn zero_margins() -> GridMargins {
+    let edge = UsedMargin {
+        fixed: 0.0,
+        auto: false,
+    };
+    GridMargins {
+        top: edge,
+        right: edge,
+        bottom: edge,
+        left: edge,
+    }
+}
+
+/// Inline size of an anonymous text item inside a grid area.
+///
+/// Spec: CSS Grid 1 §6.2 and CSS Box Alignment 3 §6.1. `stretch` fills the
+/// area. Any other alignment uses the fit-content size, since the item has
+/// no definite width of its own.
+fn text_inline_size(
+    text: &str,
+    area: f64,
+    align: ItemAlign,
+    ctx: &GridCtx<'_>,
+) -> Result<Option<f64>, LayoutError> {
+    if align == ItemAlign::Stretch {
+        return Ok(Some(area.max(0.0)));
+    }
+    let (min, max) = crate::inline::measure_text(text, ctx.env.style, ctx.env.ctx.fonts)?;
+    let available = area.max(0.0);
+    let fit = min.max(available).min(max.max(min));
+    Ok(Some(fit.max(0.0)))
 }
 
 /// Resolves the automatic inline size of a grid item.

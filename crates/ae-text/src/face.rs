@@ -901,6 +901,14 @@ impl FontSet {
         Self { faces }
     }
 
+    /// Appends a face. Equal matches keep the earlier face.
+    ///
+    /// [`Self::match_family`] breaks ties by document order, so the user-agent
+    /// face stays first and an authored `@font-face` is appended after it.
+    pub fn push(&mut self, face: Face) {
+        self.faces.push(face);
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.faces.len()

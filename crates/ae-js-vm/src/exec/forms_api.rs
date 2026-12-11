@@ -136,13 +136,18 @@ impl<'gc> Interp<'gc> {
     }
 
     /// A reflected `DOMString` member over the `name` content attribute.
+    /// Reads a reflected `DOMString` member: the null-namespace content
+    /// attribute, or the empty string when absent (WHATWG HTML §2.4,
+    /// reflection reads the content attribute, and a namespaced attribute is
+    /// never the content attribute).
     fn form_reflected(&mut self, handle: u64, name: &str) -> Result<String, Fail<'gc>> {
         Ok(self
-            .dom_host_call(|host| host.get_attribute(handle, name))?
+            .dom_host_call(|host| host.get_attribute_ns(handle, None, name))?
             .unwrap_or_default())
     }
 
-    /// Sets a reflected `DOMString` member.
+    /// Sets a reflected `DOMString` member on the null-namespace content
+    /// attribute, leaving any same-named namespaced attribute untouched.
     fn set_form_reflected(
         &mut self,
         handle: u64,
@@ -150,7 +155,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let text = self.to_string(value)?;
-        self.dom_host_call(|host| host.set_attribute(handle, name, &text))?;
+        self.dom_host_call(|host| host.set_attribute_ns(handle, None, name, &text))?;
         Ok(Val::undef())
     }
 

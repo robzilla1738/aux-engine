@@ -78,6 +78,13 @@ fn assert_projections_agree(
             raw.shadow_roots_skipped()
         ));
     }
+    if cached.first_lines() != raw.first_lines() {
+        problems.push(format!(
+            "first-line styles {} vs {}",
+            cached.first_lines().len(),
+            raw.first_lines().len()
+        ));
+    }
     assert!(problems.is_empty(), "projections disagree: {problems:#?}");
 }
 

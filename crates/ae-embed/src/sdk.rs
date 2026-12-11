@@ -1,0 +1,485 @@
+//! Standalone embedding SDK: [`Engine`], [`StoragePartition`], [`WebView`].
+//!
+//! This is the canonical standalone embedding API from Aux Engine SPEC §21.
+//! An [`Engine`] owns kernel-level configuration, a [`StoragePartition`] is a
+//! lightweight cookie/storage/cache/extension partition (persistent or
+//! ephemeral), and a [`WebView`] renders one tab or frame tree into any
+//! host-owned or offscreen [`HostSurface`]. Every view evaluates JavaScript
+//! through the same [`Embed`](super::Embed) session the C ABI, Swift, Kotlin,
+//! Python, and TypeScript bindings all share, so headed shells, headless
+//! fleets, and every language binding observe identical engine behavior.
+//!
+//! Spec: Aux Engine SPEC §21 (`ae-embed` Rust API; `HostSurface` accepts
+//! macOS `CALayer`/`IOSurface`, Windows `HWND`/`DirectComposition`, Linux
+//! Wayland surfaces, Android surfaces, and headless GPU/CPU offscreen
+//! targets, all alpha-capable for translucent shells).
+
+use super::{Embed, EmbedError};
+
+/// A host-owned or offscreen surface a [`WebView`] renders into.
+///
+/// The Linux variant names the Wayland compositor socket; X11 has no variant
+/// on purpose (see [`ae_sandbox::DisplayServer`]: the shell must refuse X11
+/// loudly instead of mispainting). Every variant is alpha-capable for
+/// translucent shells.
+///
+/// Spec: Aux Engine SPEC §21 (`HostSurface`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSurface {
+    /// Headless CPU/GPU offscreen target at `width` by `height` CSS pixels.
+    Headless {
+        /// Viewport width in CSS pixels.
+        width: u32,
+        /// Viewport height in CSS pixels.
+        height: u32,
+    },
+    /// Linux Wayland surface.
+    Wayland {
+        /// Value of `WAYLAND_DISPLAY`, or `None` for the compositor default.
+        display: Option<String>,
+        /// Host compositor surface identifier.
+        surface_id: u64,
+    },
+    /// macOS `CALayer`/`IOSurface` host surface.
+    MacOS {
+        /// Host layer identifier.
+        layer_id: u64,
+    },
+    /// Windows `HWND`/`DirectComposition` host surface.
+    Windows {
+        /// Host window identifier.
+        window_id: u64,
+    },
+    /// Android host surface.
+    Android {
+        /// Host surface identifier.
+        surface_id: u64,
+    },
+    /// Headless GPU offscreen target at `width` by `height` device pixels.
+    OffscreenGpu {
+        /// Target width in device pixels.
+        width: u32,
+        /// Target height in device pixels.
+        height: u32,
+    },
+}
+
+impl HostSurface {
+    /// Reports whether this surface needs no display server.
+    #[must_use]
+    pub const fn is_headless(&self) -> bool {
+        match self {
+            Self::Headless { .. } | Self::OffscreenGpu { .. } => true,
+            Self::Wayland { .. }
+            | Self::MacOS { .. }
+            | Self::Windows { .. }
+            | Self::Android { .. } => false,
+        }
+    }
+
+    /// Picks the headed surface for this session, or a headless fallback.
+    ///
+    /// On Linux this returns [`HostSurface::Wayland`] when `WAYLAND_DISPLAY`
+    /// (or `WAYLAND_SOCKET`) is set and a headless surface otherwise; on
+    /// macOS it returns [`HostSurface::MacOS`] with layer `0` (the embedder
+    /// replaces the placeholder with its real layer). X11 is never picked:
+    /// it reports headless so the shell falls back to offscreen rendering
+    /// instead of painting into an unsupported protocol.
+    #[must_use]
+    pub fn detect_or_headless(width: u32, height: u32) -> Self {
+        match ae_sandbox::display_server() {
+            ae_sandbox::DisplayServer::Wayland { socket } => Self::Wayland {
+                display: socket,
+                surface_id: 0,
+            },
+            ae_sandbox::DisplayServer::MacOS => Self::MacOS { layer_id: 0 },
+            ae_sandbox::DisplayServer::X11 | ae_sandbox::DisplayServer::Headless => {
+                Self::Headless { width, height }
+            }
+        }
+    }
+}
+
+/// Engine-wide configuration shared by every partition and view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Renderer worker threads pooled across views.
+    pub worker_threads: usize,
+    /// Pre-warmed spare renderers kept for sub-5 ms site launch.
+    pub spare_renderers: usize,
+}
+
+impl EngineConfig {
+    /// Creates a configuration with explicit pool sizes.
+    #[must_use]
+    pub const fn new(worker_threads: usize, spare_renderers: usize) -> Self {
+        Self {
+            worker_threads,
+            spare_renderers,
+        }
+    }
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: 4,
+            spare_renderers: 1,
+        }
+    }
+}
+
+/// One host process's engine: owns configuration and mints partitions.
+///
+/// Spec: Aux Engine SPEC §21 (`Engine`; one per host process, owns kernel,
+/// process pool, spare renderers).
+#[derive(Debug)]
+pub struct Engine {
+    config: EngineConfig,
+    next_partition: u64,
+}
+
+impl Engine {
+    /// Creates an engine from `config`.
+    ///
+    /// # Errors
+    /// Rejects a configuration with zero worker threads.
+    pub fn new(config: EngineConfig) -> Result<Self, EmbedError> {
+        if config.worker_threads == 0 {
+            return Err(EmbedError::Response(
+                "engine needs at least one worker thread".to_owned(),
+            ));
+        }
+        Ok(Self {
+            config,
+            next_partition: 0,
+        })
+    }
+
+    /// Returns the configuration this engine was created with.
+    #[must_use]
+    pub const fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Mints a [`StoragePartition`] from `spec`.
+    pub fn partition(&mut self, spec: PartitionSpec) -> StoragePartition {
+        let id = self.next_partition;
+        self.next_partition = self.next_partition.saturating_add(1);
+        StoragePartition { spec, id }
+    }
+}
+
+/// Describes one cookie/storage/cache/extension partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    /// Human-readable partition name (for example a profile name).
+    pub name: String,
+    /// Whether the partition persists to disk.
+    pub persistent: bool,
+}
+
+impl PartitionSpec {
+    /// Creates an ephemeral (in-memory) partition spec.
+    #[must_use]
+    pub fn ephemeral(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            persistent: false,
+        }
+    }
+
+    /// Creates a persistent (on-disk) partition spec.
+    #[must_use]
+    pub fn persistent(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            persistent: true,
+        }
+    }
+}
+
+/// A lightweight storage partition minted by an [`Engine`].
+///
+/// Spec: Aux Engine SPEC §21 (`StoragePartition`; persistent or ephemeral).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoragePartition {
+    spec: PartitionSpec,
+    id: u64,
+}
+
+impl StoragePartition {
+    /// Returns the spec this partition was minted from.
+    #[must_use]
+    pub const fn spec(&self) -> &PartitionSpec {
+        &self.spec
+    }
+
+    /// Returns the engine-unique partition identifier.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Creates a [`WebView`] rendering into `surface` with `delegate`.
+    ///
+    /// # Errors
+    /// The backing JavaScript realm or runtime document could not be built.
+    pub fn create_view(
+        &self,
+        surface: HostSurface,
+        delegate: Box<dyn ViewDelegate>,
+    ) -> Result<WebView, EmbedError> {
+        Ok(WebView {
+            embed: Embed::empty()?,
+            surface,
+            delegate,
+            url: String::new(),
+        })
+    }
+}
+
+/// Whether a navigation proceeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationDecision {
+    /// Load the requested document.
+    Allow,
+    /// Stay on the current document.
+    Cancel,
+}
+
+/// Whether a permission request is granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    /// Grant the requested capability.
+    Granted,
+    /// Deny the requested capability.
+    Denied,
+}
+
+/// A navigation event delivered to the embedder before loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationEvent {
+    /// The requested URL.
+    pub url: String,
+}
+
+/// Embedder callbacks for one [`WebView`].
+///
+/// Every method has a permissive default so an embedder implements only what
+/// it gates. The reference shells log through these hooks.
+///
+/// Spec: Aux Engine SPEC §21 (`ViewDelegate`).
+pub trait ViewDelegate: std::fmt::Debug {
+    /// Decides whether `event.url` loads.
+    fn on_navigation(&self, event: &NavigationEvent) -> NavigationDecision {
+        let _ = event;
+        NavigationDecision::Allow
+    }
+
+    /// Decides whether `capability` (for example `"camera"`) is granted.
+    fn on_permission(&self, capability: &str) -> PermissionDecision {
+        let _ = capability;
+        PermissionDecision::Denied
+    }
+
+    /// Reports a page crash; the view keeps its last document.
+    fn on_crash(&self, info: &str) {
+        let _ = info;
+    }
+}
+
+/// A [`ViewDelegate`] that allows navigation and denies capabilities.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AllowAllDelegate;
+
+impl ViewDelegate for AllowAllDelegate {}
+
+/// One tab or frame tree rendering into a host-owned or offscreen surface.
+///
+/// JavaScript state and the document survive across [`WebView::evaluate`]
+/// calls; [`WebView::navigate_html`] replaces the document after asking the
+/// delegate.
+///
+/// Spec: Aux Engine SPEC §21 (`WebView`).
+#[derive(Debug)]
+pub struct WebView {
+    embed: Embed,
+    surface: HostSurface,
+    delegate: Box<dyn ViewDelegate>,
+    url: String,
+}
+
+impl WebView {
+    /// Navigates to `url` by parsing `html`, after asking the delegate.
+    ///
+    /// A [`NavigationDecision::Cancel`] leaves the current document in place
+    /// and reports the decision; [`NavigationDecision::Allow`] replaces the
+    /// document and records `url`.
+    ///
+    /// # Errors
+    /// The HTML document could not be installed in the live tree.
+    pub fn navigate_html(
+        &mut self,
+        url: &str,
+        html: &str,
+    ) -> Result<NavigationDecision, EmbedError> {
+        let decision = self.delegate.on_navigation(&NavigationEvent {
+            url: url.to_owned(),
+        });
+        if decision == NavigationDecision::Cancel {
+            return Ok(decision);
+        }
+        self.embed.load_html(html)?;
+        url.clone_into(&mut self.url);
+        Ok(decision)
+    }
+
+    /// Evaluates `expression` in the view's realm and returns the value.
+    ///
+    /// # Errors
+    /// The request was rejected, the expression threw, or the response was
+    /// not a successful evaluation.
+    pub fn evaluate(&mut self, expression: &str) -> Result<String, EmbedError> {
+        self.embed.eval_js(expression)
+    }
+
+    /// Answers one CDP JSON-RPC message from this view's session.
+    #[must_use]
+    pub fn cdp(&mut self, message: &str) -> String {
+        self.embed.cdp(message)
+    }
+
+    /// Accessible names of the live document, in tree order.
+    #[must_use]
+    pub fn accessible_names(&self) -> Vec<String> {
+        self.embed.accessible_names()
+    }
+
+    /// Returns the surface this view renders into.
+    #[must_use]
+    pub const fn surface(&self) -> &HostSurface {
+        &self.surface
+    }
+
+    /// Returns the last navigated URL, or empty before the first navigation.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AllowAllDelegate, Engine, EngineConfig, HostSurface, NavigationDecision, PartitionSpec,
+        ViewDelegate,
+    };
+
+    #[test]
+    fn engine_mints_partitions_with_unique_ids() -> Result<(), String> {
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|error| error.to_string())?;
+        let first = engine.partition(PartitionSpec::ephemeral("one"));
+        let second = engine.partition(PartitionSpec::persistent("two"));
+        if first.id() == second.id() {
+            return Err("partition ids must be unique".to_owned());
+        }
+        if first.spec().persistent || !second.spec().persistent {
+            return Err("partition specs must round-trip".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn engine_rejects_zero_workers() {
+        let result = Engine::new(EngineConfig::new(0, 0));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn view_navigates_evaluates_and_names() -> Result<(), String> {
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|error| error.to_string())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("test"));
+        let mut view = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 800,
+                    height: 600,
+                },
+                Box::new(AllowAllDelegate),
+            )
+            .map_err(|error| error.to_string())?;
+        let decision = view
+            .navigate_html(
+                "about:test",
+                "<!doctype html><html><body><button aria-label=\"Save\">Click</button></body></html>",
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(decision, NavigationDecision::Allow);
+        assert_eq!(view.url(), "about:test");
+        let sum = view.evaluate("1+2").map_err(|error| error.to_string())?;
+        assert_eq!(sum, "3");
+        assert!(view.accessible_names().contains(&"Save".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_navigation_keeps_the_document() -> Result<(), String> {
+        #[derive(Debug)]
+        struct CancelAll;
+        impl ViewDelegate for CancelAll {
+            fn on_navigation(&self, event: &super::NavigationEvent) -> NavigationDecision {
+                let _ = event;
+                NavigationDecision::Cancel
+            }
+        }
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|error| error.to_string())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("test"));
+        let mut view = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 800,
+                    height: 600,
+                },
+                Box::new(CancelAll),
+            )
+            .map_err(|error| error.to_string())?;
+        let decision = view
+            .navigate_html("about:blocked", "<!doctype html><html><body></body></html>")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(decision, NavigationDecision::Cancel);
+        assert_eq!(view.url(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn headless_detection_never_picks_x11() {
+        let surface = HostSurface::detect_or_headless(800, 600);
+        assert!(surface.is_headless() || !matches!(surface, HostSurface::Headless { .. }));
+        for headed in [
+            HostSurface::Wayland {
+                display: None,
+                surface_id: 1,
+            },
+            HostSurface::MacOS { layer_id: 1 },
+            HostSurface::Windows { window_id: 1 },
+            HostSurface::Android { surface_id: 1 },
+        ] {
+            assert!(!headed.is_headless(), "{headed:?}");
+        }
+        assert!(
+            HostSurface::Headless {
+                width: 1,
+                height: 1
+            }
+            .is_headless()
+        );
+        assert!(
+            HostSurface::OffscreenGpu {
+                width: 1,
+                height: 1
+            }
+            .is_headless()
+        );
+    }
+}

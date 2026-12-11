@@ -28,7 +28,7 @@ pub use geometry::{AffineTransform, Point, Rect, Size};
 pub use glyph::{FaceId, GlyphAtlas, GlyphKey, GlyphMask, OutlineSource, rasterize_outline};
 pub use gpu::HybridRasterizer;
 pub use path::{FillRule, LineSegment, Path, PathBuilder, PathCommand};
-pub use scene::{DisplayCommand, DisplayScene, GlyphPlacement, Image, LinearGradient};
+pub use scene::{DisplayCommand, DisplayScene, GlyphPlacement, Image, LayerFilter, LinearGradient};
 
 /// Errors returned by validation, path processing, CPU rasterization, or GPU execution.
 #[derive(Debug)]

@@ -604,6 +604,7 @@ const fn space_ident(space: InterpolationColorSpace) -> &'static str {
         InterpolationColorSpace::Srgb => "srgb",
         InterpolationColorSpace::SrgbLinear => "srgb-linear",
         InterpolationColorSpace::DisplayP3 => "display-p3",
+        InterpolationColorSpace::DisplayP3Linear => "display-p3-linear",
         InterpolationColorSpace::A98Rgb => "a98-rgb",
         InterpolationColorSpace::ProphotoRgb => "prophoto-rgb",
         InterpolationColorSpace::Rec2020 => "rec2020",

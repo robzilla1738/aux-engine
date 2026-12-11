@@ -54,20 +54,22 @@
 //!
 //! Every wrapper prototype is also a Web IDL interface object's `prototype`
 //! (WHATWG Web IDL §3.7.1). `Node`, `Element`, `HTMLElement`, the element-specific
-//! HTML interfaces, `CharacterData`, `Document`, `DocumentType`, `DOMTokenList`,
+//! HTML interfaces, `CharacterData`, `DocumentType`, `XMLDocument`, `DOMTokenList`,
 //! `DOMImplementation`, `NodeList`, `HTMLCollection`, `Attr`, and `NamedNodeMap`
 //! are globals whose call
 //! and construct operations throw `TypeError: Illegal constructor`; only the host
 //! creates an instance. `DocumentFragment`, `Text`, and `Comment` have Web IDL
 //! constructors and create detached nodes in the realm document.
 //!
-//! `Document` itself is not constructible: `new Document()` needs an origin and
-//! a URL that this realm does not model, so it keeps throwing `Illegal
-//! constructor`. Further documents come from `DOMParser.parseFromString` and
-//! `document.implementation.createHTMLDocument`
-//! ([`super::dom_parser`] and [`Interp::dom_implementation_create_html_document`]);
+//! `Document` is constructible: `new Document()` creates an empty XML document
+//! with no browsing context (WHATWG DOM §4.5). Further documents come from
+//! `DOMParser.parseFromString`, `document.implementation.createHTMLDocument`,
+//! and `document.implementation.createDocument`
+//! ([`super::dom_parser`], [`Interp::dom_implementation_create_html_document`],
+//! and [`Interp::dom_implementation_multi_document`]);
 //! their wrappers are the same `KIND_DOM_NODE` cells, and every creation or query
-//! member routes through the receiving document's handle.
+//! member routes through the receiving document's handle. Documents created by
+//! `createDocument` (and only those) wrap with the `XMLDocument` prototype.
 //!
 //! HTML forms (WHATWG HTML §4.10) are host state: `Document.forms`,
 //! `HTMLFormElement`, `HTMLFormControlsCollection`, the form control interfaces
@@ -94,6 +96,7 @@ use crate::native::{
     DOM_HTML_OPTION_PROTO_ROOT, DOM_HTML_SELECT_PROTO_ROOT, DOM_HTML_SPAN_PROTO_ROOT,
     DOM_HTML_TEXTAREA_PROTO_ROOT, DOM_IMPLEMENTATION_PROTO_ROOT, DOM_NODE_LIST_PROTO_ROOT,
     DOM_NODE_PROTO_ROOT, DOM_TEXT_PROTO_ROOT, DOM_TOKEN_LIST_CACHE_ROOT, DOM_TOKEN_LIST_PROTO_ROOT,
+    DOM_XML_DOCUMENT_PROTO_ROOT,
 };
 use crate::{DomHost, DomHostError};
 
@@ -125,6 +128,8 @@ pub(crate) const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
 /// The SVG namespace, WHATWG Infra §6. `Document.title` has a special case for an
 /// SVG `svg` document element (WHATWG HTML, `Document.title`).
 const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
+/// The MathML namespace, WHATWG Infra §6.
+const MATHML_NAMESPACE_URI: &str = "http://www.w3.org/1998/Math/MathML";
 
 /// The constructible DOM interfaces (WHATWG DOM §4.11, §4.12, §4.14).
 #[derive(Debug, Clone, Copy)]
@@ -349,7 +354,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let document = self.dom_document_handle(this)?;
         let name = self.to_string(name)?;
-        let handle = self.dom_host_call(|host| host.create_element_in(document, &name))?;
+        let is_html = self.dom_host_call(|host| host.document_is_html(document))?;
+        let handle = if is_html {
+            self.dom_host_call(|host| host.create_element_in(document, &name))?
+        } else {
+            self.dom_host_call(|host| host.create_element_xml_in(document, &name))?
+        };
         self.dom_wrap(handle)
     }
 
@@ -749,7 +759,9 @@ impl<'gc> Interp<'gc> {
 
     /// `HTMLCollection.prototype.namedItem`, WHATWG DOM §4.9: the first member
     /// whose ID is `name`, or, failing that, whose `name` attribute is `name`.
-    /// The empty string never matches.
+    /// The empty string never matches. An element's ID contributes regardless
+    /// of namespace; its `name` attribute contributes only for an
+    /// HTML-namespace element, matching the supported-names rule.
     pub(crate) fn dom_collection_named_item(
         &mut self,
         this: Val<'gc>,
@@ -768,6 +780,10 @@ impl<'gc> Interp<'gc> {
             }
         }
         for handle in &handles {
+            let namespace = self.dom_host_call(|host| host.namespace_uri(*handle))?;
+            if namespace.as_deref() != Some(HTML_NAMESPACE_URI) {
+                continue;
+            }
             let attribute = self.dom_host_call(|host| host.get_attribute(*handle, "name"))?;
             if attribute.as_deref() == Some(name.as_str()) {
                 return self.dom_wrap(*handle);
@@ -1011,7 +1027,13 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         node: Val<'gc>,
         child: Val<'gc>,
+        arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Web IDL: `child` is required (`Node?` without `optional`), so a
+        // missing second argument is a `TypeError`, not a null append.
+        if arg_count < 2 {
+            return Err(self.type_error("2 arguments required, but only 1 present"));
+        }
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
@@ -1028,7 +1050,12 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         node: Val<'gc>,
         child: Val<'gc>,
+        arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Web IDL: both arguments are required.
+        if arg_count < 2 {
+            return Err(self.type_error("2 arguments required, but only 1 present"));
+        }
         let parent = self.dom_handle(this)?;
         self.dom_reject_attribute_child(node)?;
         let node = self.dom_node_argument(node)?;
@@ -1133,6 +1160,10 @@ impl<'gc> Interp<'gc> {
         let name = self.to_string(name)?;
         let value = self.to_string(value)?;
         self.dom_host_call(|host| host.set_attribute(handle, &name, &value))?;
+        // WHATWG HTML §7.4.1: body/frameset event-handler content attributes
+        // forward to the window slot.
+        let lowered = name.to_ascii_lowercase();
+        self.dom_forward_body_handler(handle, &lowered, Some(&value))?;
         Ok(Val::undef())
     }
 
@@ -1167,6 +1198,11 @@ impl<'gc> Interp<'gc> {
         self.dom_host_call(|host| {
             host.set_attribute_ns(element, namespace.as_deref(), &name, &value)
         })?;
+        // WHATWG HTML §7.4.1: only a null-namespace content attribute
+        // forwards to the window slot.
+        if namespace.is_none() {
+            self.dom_forward_body_handler(element, &name, Some(&value))?;
+        }
         Ok(Val::undef())
     }
 
@@ -1222,6 +1258,9 @@ impl<'gc> Interp<'gc> {
         let namespace = self.dom_namespace_argument(namespace)?;
         let local_name = self.to_string(local_name)?;
         self.dom_remove_attribute_ns_with_wrappers(element, namespace.as_deref(), &local_name)?;
+        if namespace.is_none() {
+            self.dom_forward_body_handler(element, &local_name, None)?;
+        }
         Ok(Val::undef())
     }
 
@@ -1434,6 +1473,8 @@ impl<'gc> Interp<'gc> {
         let element = self.dom_element_handle(this)?;
         let name = self.to_string(name)?;
         self.dom_remove_attribute_with_wrappers(element, &name)?;
+        let lowered = name.to_ascii_lowercase();
+        self.dom_forward_body_handler(element, &lowered, None)?;
         Ok(Val::undef())
     }
 
@@ -2386,6 +2427,192 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// `HTMLDialogElement.open` getter (WHATWG HTML §4.11): whether the
+    /// null-namespace `open` content attribute is present. A namespaced
+    /// `open` never opens the dialog.
+    pub(crate) fn dom_dialog_open(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let open = self.dom_host_call(|host| host.has_attribute_ns(element, None, "open"))?;
+        Ok(Val::bool(open))
+    }
+
+    /// `HTMLDialogElement.open` setter: boolean reflection of the `open`
+    /// content attribute.
+    pub(crate) fn dom_set_dialog_open(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let open = self.to_boolean(value)?;
+        if open {
+            self.dom_host_call(|host| host.set_attribute_ns(element, None, "open", ""))?;
+        } else {
+            self.dom_host_call(|host| host.remove_attribute_ns(element, None, "open"))?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// `HTMLIFrameElement.src` getter (WHATWG HTML §4.8): the null-namespace
+    /// `src` content attribute, or the empty string when absent.
+    pub(crate) fn dom_iframe_src(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let src = self
+            .dom_host_call(|host| host.get_attribute_ns(element, None, "src"))?
+            .unwrap_or_default();
+        self.new_string(&src)
+    }
+
+    /// `HTMLIFrameElement.src` setter: reflects the `src` content attribute.
+    pub(crate) fn dom_set_iframe_src(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let src = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute_ns(element, None, "src", &src))?;
+        Ok(Val::undef())
+    }
+
+    /// Window-linked event handler content attributes shared by
+    /// `HTMLBodyElement`, `HTMLFrameSetElement`, and `Window` (WHATWG HTML
+    /// §7.4.1, body/frameset event handler content attributes forward to the
+    /// window). Only these six are modelled.
+    const BODY_HANDLER_ATTRS: [&'static str; 6] = [
+        "onblur", "onerror", "onfocus", "onload", "onscroll", "onresize",
+    ];
+
+    /// The hidden window slot holding one handler function, if any.
+    fn dom_handler_slot(index: usize) -> String {
+        format!("\0handler:{index}")
+    }
+
+    /// Brand-checks an event-handler receiver: the realm global or an element
+    /// wrapper (the accessors live on body/frameset prototypes and the
+    /// window itself).
+    fn dom_handler_receiver(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let window = self.window_object()?;
+        if self.same_value(this, window)? {
+            return Ok(());
+        }
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        if self.kind(cell)? == KIND_DOM_NODE {
+            return Ok(());
+        }
+        Err(self.type_error("Illegal invocation"))
+    }
+
+    /// Reads the window's handler slot: the stored function, else `null`.
+    fn dom_handler_get_at(&mut self, index: usize) -> Result<Val<'gc>, Fail<'gc>> {
+        let window = self.window_object()?;
+        let value = self.get_str(window, &Self::dom_handler_slot(index))?;
+        if self.is_undefined(value) || self.is_null(value) {
+            return Ok(Val::null());
+        }
+        Ok(value)
+    }
+
+    /// Stores `value` (or clears) in the window's handler slot.
+    fn dom_handler_store_at(&mut self, value: Val<'gc>, index: usize) -> Result<(), Fail<'gc>> {
+        let window = self.window_object()?;
+        let cell = window.cell.ok_or_else(|| host("window lost its global"))?;
+        self.def_val(
+            cell,
+            &PKey::Str(Self::dom_handler_slot(index)),
+            value,
+            true,
+            false,
+            true,
+        )
+    }
+
+    /// Compiles an event-handler body to `function(event){ body }` in global
+    /// scope, or `None` when it does not parse (a body that never compiles
+    /// leaves the handler `null`).
+    fn dom_compile_handler(&mut self, body: &str) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let window = self.window_object()?;
+        let eval_fn = self.get_str(window, "eval")?;
+        let source = format!("(function(event){{{body}}})");
+        let source = self.new_string(&source)?;
+        match self.call_eval(eval_fn, source, false) {
+            Ok(value) => {
+                if self.is_callable(value)? {
+                    Ok(Some(value))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(Fail::Throw(_)) => Ok(None),
+            Err(fail) => Err(fail),
+        }
+    }
+
+    /// `on*` getter for body/frameset/window (index into
+    /// [`Self::BODY_HANDLER_ATTRS`]).
+    pub(crate) fn dom_event_handler_get(
+        &mut self,
+        this: Val<'gc>,
+        index: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_handler_receiver(this)?;
+        self.dom_handler_get_at(index)
+    }
+
+    /// `on*` setter: a callable is stored on the window slot (shared by the
+    /// element and window views); anything else, including strings, clears
+    /// the slot without compiling.
+    pub(crate) fn dom_event_handler_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        index: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_handler_receiver(this)?;
+        if self.is_callable(value)? {
+            self.dom_handler_store_at(value, index)?;
+        } else {
+            self.dom_handler_store_at(Val::null(), index)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// Routes a `body`/`frameset` event-handler content-attribute write to the
+    /// window slot: compiling on set, clearing on remove. Only the six
+    /// modelled attributes in the HTML namespace forward; namespaced
+    /// lookalikes never do. Called from the `setAttribute`/`removeAttribute`
+    /// natives after the host write succeeds.
+    fn dom_forward_body_handler(
+        &mut self,
+        element: u64,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(index) = Self::BODY_HANDLER_ATTRS
+            .iter()
+            .position(|attr| *attr == name)
+        else {
+            return Ok(());
+        };
+        let local = self.dom_host_call(|host| host.local_name(element))?;
+        if local != "body" && local != "frameset" {
+            return Ok(());
+        }
+        let namespace = self.dom_host_call(|host| host.namespace_uri(element))?;
+        if namespace.as_deref() != Some(HTML_NAMESPACE_URI) {
+            return Ok(());
+        }
+        match value {
+            Some(body) => match self.dom_compile_handler(body)? {
+                Some(function) => self.dom_handler_store_at(function, index),
+                None => self.dom_handler_store_at(Val::null(), index),
+            },
+            None => self.dom_handler_store_at(Val::null(), index),
+        }
+    }
+
     /// `Element.classList`, and the associated `DOMTokenList` identity.
     ///
     /// Spec: WHATWG DOM §4.6 and §7.1. `classList` is `[SameObject]`, so the
@@ -2394,11 +2621,30 @@ impl<'gc> Interp<'gc> {
     /// attribute, so the object reflects tree mutations made through any path.
     pub(crate) fn dom_class_list(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_element_handle(this)?;
+        self.dom_token_list_for(element, 0)
+    }
+
+    /// A `[SameObject]` `DOMTokenList` for `element` over the content
+    /// attribute selected by `attr_index` (see [`Self::TOKEN_LIST_ATTRS`]).
+    ///
+    /// Spec: WHATWG DOM §7.1. The wrapper holds only the element handle and
+    /// the discriminant; every read is live, so the object reflects tree
+    /// mutations made through any path.
+    fn dom_token_list_for(
+        &mut self,
+        element: u64,
+        attr_index: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let attr = Self::TOKEN_LIST_ATTRS
+            .get(attr_index)
+            .copied()
+            .ok_or_else(|| host("unknown DOMTokenList attribute"))?;
+        let _ = attr;
         let cache = self
             .scope
             .handle_from_named_root::<JsCell>(DOM_TOKEN_LIST_CACHE_ROOT)
             .map_err(fail_gc)?;
-        let key = format!("t{element}");
+        let key = format!("t{element}:{attr_index}");
         let cached = self.get_str(Val::from_cell(cache), &key)?;
         if !self.is_undefined(cached) {
             return Ok(cached);
@@ -2411,11 +2657,81 @@ impl<'gc> Interp<'gc> {
             let mut cell = JsCell::blank(KIND_DOM_TOKEN_LIST);
             cell.proto = token.field(proto);
             cell.text = element.to_string();
+            cell.primitive_id = attr_index as u32;
             cell
         })?;
         let value = Val::from_cell(cell);
         self.def_val(cache, &PKey::Str(key), value, true, false, false)?;
         Ok(value)
+    }
+
+    /// The `(localName, namespace)` support rule for the `relList`/`sizes`/
+    /// `sandbox`/`htmlFor` reflections (WHATWG HTML §4.6): `relList` serves
+    /// `a`/`area`/`link` in the HTML namespace plus `a` in the SVG and MathML
+    /// namespaces; `htmlFor` serves `output`, `sandbox` serves `iframe`, and
+    /// `sizes` serves `link`, all in the HTML namespace only.
+    fn dom_token_list_supported(
+        &mut self,
+        element: u64,
+        attr_index: usize,
+    ) -> Result<bool, Fail<'gc>> {
+        let local_name = self.dom_host_call(|host| host.local_name(element))?;
+        let namespace = self.dom_host_call(|host| host.namespace_uri(element))?;
+        let is_html = namespace.as_deref() == Some(HTML_NAMESPACE_URI);
+        Ok(match attr_index {
+            1 => {
+                (local_name == "a"
+                    && matches!(
+                        namespace.as_deref(),
+                        Some(SVG_NAMESPACE_URI | MATHML_NAMESPACE_URI)
+                    ))
+                    || (is_html && matches!(local_name.as_str(), "a" | "area" | "link"))
+            }
+            2 => is_html && local_name == "link",
+            3 => is_html && local_name == "iframe",
+            4 => is_html && local_name == "output",
+            _ => true,
+        })
+    }
+
+    /// `Element.relList` (WHATWG HTML §4.6): the `rel` tokens, or `undefined`
+    /// outside the supported (namespace, local name) pairs.
+    pub(crate) fn dom_rel_list(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        if !self.dom_token_list_supported(element, 1)? {
+            return Ok(Val::undef());
+        }
+        self.dom_token_list_for(element, 1)
+    }
+
+    /// `Element.sizes` (WHATWG HTML §4.6): the `sizes` tokens of an HTML
+    /// `link`, else `undefined`.
+    pub(crate) fn dom_sizes(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        if !self.dom_token_list_supported(element, 2)? {
+            return Ok(Val::undef());
+        }
+        self.dom_token_list_for(element, 2)
+    }
+
+    /// `Element.sandbox` (WHATWG HTML §4.6): the `sandbox` tokens of an HTML
+    /// `iframe`, else `undefined`.
+    pub(crate) fn dom_sandbox(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        if !self.dom_token_list_supported(element, 3)? {
+            return Ok(Val::undef());
+        }
+        self.dom_token_list_for(element, 3)
+    }
+
+    /// `Element.htmlFor` (WHATWG HTML §4.6): the `for` tokens of an HTML
+    /// `output`, else `undefined`.
+    pub(crate) fn dom_html_for(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        if !self.dom_token_list_supported(element, 4)? {
+            return Ok(Val::undef());
+        }
+        self.dom_token_list_for(element, 4)
     }
 
     /// `Element.classList` assignment: `[PutForwards=value]`, so assigning the
@@ -2443,26 +2759,67 @@ impl<'gc> Interp<'gc> {
         self.dom_cell_handle(cell)
     }
 
-    /// The live token set: the `class` attribute split on ASCII whitespace, in
-    /// order and without duplicates (WHATWG DOM §7.1, "ordered set parser").
-    fn dom_live_token_set(&mut self, element: u64) -> Result<Vec<String>, Fail<'gc>> {
-        let value = self.dom_host_call(|host| host.class_name(element))?;
+    /// The live token set: the associated content attribute split on ASCII
+    /// whitespace, in order and without duplicates (WHATWG DOM §7.1, "ordered
+    /// set parser"). `classList` reads `class`; `relList`, `sizes`,
+    /// `sandbox`, and `htmlFor` read their own attribute.
+    pub(crate) fn dom_live_token_set(
+        &mut self,
+        element: u64,
+        attr: &str,
+    ) -> Result<Vec<String>, Fail<'gc>> {
+        let value = self
+            .dom_host_call(|host| host.get_attribute(element, attr))?
+            .unwrap_or_default();
         Ok(ascii_whitespace_tokens(&value))
     }
 
     /// The token list update steps (WHATWG DOM §7.1): serialize the ordered set
-    /// back to the `class` attribute, or leave an already-absent attribute alone
-    /// when the set is empty.
-    fn dom_update_token_set(&mut self, element: u64, tokens: &[String]) -> Result<(), Fail<'gc>> {
+    /// back to the associated content attribute, or leave an already-absent
+    /// attribute alone when the set is empty.
+    fn dom_update_token_set(
+        &mut self,
+        element: u64,
+        attr: &str,
+        tokens: &[String],
+    ) -> Result<(), Fail<'gc>> {
         let present = self
-            .dom_host_call(|host| host.get_attribute(element, "class"))?
+            .dom_host_call(|host| host.get_attribute(element, attr))?
             .is_some();
         if tokens.is_empty() && !present {
             return Ok(());
         }
         let value = tokens.join(" ");
-        self.dom_host_call(|host| host.set_class_name(element, &value))?;
+        self.dom_host_call(|host| host.set_attribute(element, attr, &value))?;
         Ok(())
+    }
+
+    /// Token-list content attributes by wrapper discriminant: `class` plus the
+    /// `relList`/`sizes`/`sandbox`/`htmlFor` attributes (WHATWG DOM §7.1,
+    /// WHATWG HTML §4.6). `htmlFor` reflects the `for` content attribute.
+    const TOKEN_LIST_ATTRS: [&'static str; 5] = ["class", "rel", "sizes", "sandbox", "for"];
+
+    /// The content attribute of a `DOMTokenList` receiver.
+    fn dom_token_list_attr(&mut self, this: Val<'gc>) -> Result<&'static str, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        self.dom_token_list_attr_cell(cell)
+    }
+
+    /// The content attribute of a `DOMTokenList` cell.
+    pub(crate) fn dom_token_list_attr_cell(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<&'static str, Fail<'gc>> {
+        if self.kind(cell)? != KIND_DOM_TOKEN_LIST {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let index = self.scope.get(cell).map_err(fail_gc)?.primitive_id as usize;
+        Self::TOKEN_LIST_ATTRS
+            .get(index)
+            .copied()
+            .ok_or_else(|| host("DOMTokenList holds a corrupt attribute"))
     }
 
     /// Validates one `DOMTokenList` token argument.
@@ -2486,7 +2843,8 @@ impl<'gc> Interp<'gc> {
     /// `DOMTokenList.length`.
     pub(crate) fn dom_token_list_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
-        let tokens = self.dom_live_token_set(element)?;
+        let attr = self.dom_token_list_attr(this)?;
+        let tokens = self.dom_live_token_set(element, attr)?;
         Ok(Val::number(f64::from(
             u32::try_from(tokens.len()).unwrap_or(u32::MAX),
         )))
@@ -2496,21 +2854,24 @@ impl<'gc> Interp<'gc> {
     /// an absent attribute answering the empty string.
     pub(crate) fn dom_token_list_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
-        match self.dom_host_call(|host| host.get_attribute(element, "class"))? {
+        let attr = self.dom_token_list_attr(this)?;
+        match self.dom_host_call(|host| host.get_attribute(element, attr))? {
             Some(value) => self.new_string(&value),
             None => self.new_string(""),
         }
     }
 
-    /// `DOMTokenList.value` setter: sets the `class` attribute verbatim.
+    /// `DOMTokenList.value` setter: sets the associated content attribute
+    /// verbatim.
     pub(crate) fn dom_set_token_list_value(
         &mut self,
         this: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let text = self.to_string(value)?;
-        self.dom_host_call(|host| host.set_class_name(element, &text))?;
+        self.dom_host_call(|host| host.set_attribute(element, attr, &text))?;
         Ok(Val::undef())
     }
 
@@ -2525,7 +2886,8 @@ impl<'gc> Interp<'gc> {
         index: u32,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let element = self.dom_cell_handle(cell)?;
-        let tokens = self.dom_live_token_set(element)?;
+        let attr = self.dom_token_list_attr_cell(cell)?;
+        let tokens = self.dom_live_token_set(element, attr)?;
         match usize::try_from(index).ok().and_then(|i| tokens.get(i)) {
             Some(token) => Ok(Some(self.new_string(token)?)),
             None => Ok(None),
@@ -2539,8 +2901,9 @@ impl<'gc> Interp<'gc> {
         index: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let index = self.dom_unsigned_long(index)?;
-        let tokens = self.dom_live_token_set(element)?;
+        let tokens = self.dom_live_token_set(element, attr)?;
         match usize::try_from(index).ok().and_then(|i| tokens.get(i)) {
             Some(token) => self.new_string(token),
             None => Ok(Val::null()),
@@ -2554,8 +2917,9 @@ impl<'gc> Interp<'gc> {
         token: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let token = self.to_string(token)?;
-        let tokens = self.dom_live_token_set(element)?;
+        let tokens = self.dom_live_token_set(element, attr)?;
         Ok(Val::bool(tokens.contains(&token)))
     }
 
@@ -2566,17 +2930,18 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let mut incoming = Vec::with_capacity(args.len());
         for value in args {
             incoming.push(self.dom_validate_token(*value)?);
         }
-        let mut tokens = self.dom_live_token_set(element)?;
+        let mut tokens = self.dom_live_token_set(element, attr)?;
         for token in incoming {
             if !tokens.contains(&token) {
                 tokens.push(token);
             }
         }
-        self.dom_update_token_set(element, &tokens)?;
+        self.dom_update_token_set(element, attr, &tokens)?;
         Ok(Val::undef())
     }
 
@@ -2587,13 +2952,14 @@ impl<'gc> Interp<'gc> {
         args: &[Val<'gc>],
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let mut remove = Vec::with_capacity(args.len());
         for value in args {
             remove.push(self.dom_validate_token(*value)?);
         }
-        let mut tokens = self.dom_live_token_set(element)?;
+        let mut tokens = self.dom_live_token_set(element, attr)?;
         tokens.retain(|token| !remove.iter().any(|removed| removed == token));
-        self.dom_update_token_set(element, &tokens)?;
+        self.dom_update_token_set(element, attr, &tokens)?;
         Ok(Val::undef())
     }
 
@@ -2609,6 +2975,7 @@ impl<'gc> Interp<'gc> {
         force: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let token = self.dom_validate_token(token)?;
         let force = if self.is_undefined(force) {
             None
@@ -2617,18 +2984,18 @@ impl<'gc> Interp<'gc> {
         } else {
             Some(self.to_boolean(force)?)
         };
-        let mut tokens = self.dom_live_token_set(element)?;
+        let mut tokens = self.dom_live_token_set(element, attr)?;
         let position = tokens.iter().position(|existing| *existing == token);
         match (position, force) {
             (Some(index), None | Some(false)) => {
                 tokens.remove(index);
-                self.dom_update_token_set(element, &tokens)?;
+                self.dom_update_token_set(element, attr, &tokens)?;
                 Ok(Val::bool(false))
             }
             (Some(_), Some(true)) => Ok(Val::bool(true)),
             (None, None | Some(true)) => {
                 tokens.push(token);
-                self.dom_update_token_set(element, &tokens)?;
+                self.dom_update_token_set(element, attr, &tokens)?;
                 Ok(Val::bool(true))
             }
             (None, Some(false)) => Ok(Val::bool(false)),
@@ -2647,6 +3014,7 @@ impl<'gc> Interp<'gc> {
         new_token: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         let token = self.to_string(token)?;
         let new_token = self.to_string(new_token)?;
         if token.is_empty() || new_token.is_empty() {
@@ -2658,7 +3026,7 @@ impl<'gc> Interp<'gc> {
                 "The token provided contains ASCII whitespace, which is not valid in tokens",
             ));
         }
-        let mut tokens = self.dom_live_token_set(element)?;
+        let mut tokens = self.dom_live_token_set(element, attr)?;
         // WHATWG DOM §7.1 step 3: a token that is not in the token set is a
         // no-op, even when the replacement is present.
         if !tokens.contains(&token) {
@@ -2680,7 +3048,7 @@ impl<'gc> Interp<'gc> {
             .count();
         tokens.retain(|existing| *existing != token && *existing != new_token);
         tokens.insert(before, new_token);
-        self.dom_update_token_set(element, &tokens)?;
+        self.dom_update_token_set(element, attr, &tokens)?;
         Ok(Val::bool(true))
     }
 
@@ -2692,10 +3060,11 @@ impl<'gc> Interp<'gc> {
         this_arg: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
+        let attr = self.dom_token_list_attr(this)?;
         if !self.is_callable(callback)? {
             return Err(self.type_error("DOMTokenList.forEach callback is not callable"));
         }
-        let tokens = self.dom_live_token_set(element)?;
+        let tokens = self.dom_live_token_set(element, attr)?;
         for (index, token) in tokens.iter().enumerate() {
             let value = self.new_string(token)?;
             let index = Val::number(f64::from(u32::try_from(index).unwrap_or(u32::MAX)));
@@ -2715,7 +3084,8 @@ impl<'gc> Interp<'gc> {
         method: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let element = self.dom_token_list_element(this)?;
-        let tokens = self.dom_live_token_set(element)?;
+        let attr = self.dom_token_list_attr(this)?;
+        let tokens = self.dom_live_token_set(element, attr)?;
         let snapshot = self.new_array()?;
         for (index, token) in tokens.iter().enumerate() {
             let value = self.new_string(token)?;
@@ -2805,30 +3175,79 @@ impl<'gc> Interp<'gc> {
         self.dom_wrap(handle)
     }
 
-    /// `DOMImplementation.createDocument(...)`.
+    /// `DOMImplementation.createDocument(namespace, qualifiedName, doctype)`.
     ///
-    /// Spec: WHATWG DOM §4.7. The created document would need a content type, an
-    /// XML parser context, and a doctype moved across documents; this tier parses
-    /// XML through `DOMParser` instead, so the member reports
-    /// `NotSupportedError`. Web IDL still checks required arguments first, so
-    /// `createDocument()` is a `TypeError` and not a `NotSupportedError`.
+    /// Spec: WHATWG DOM §4.5.1. `namespace` is nullable (`null`/`undefined`
+    /// mean the null namespace); `qualifiedName` is
+    /// `LegacyNullToEmptyString`; `doctype` is nullable and, when given, must
+    /// be a branded wrapper whose data the host recreates in the new
+    /// document. The result wraps with the `XMLDocument` prototype. Web IDL
+    /// still checks required arguments first, so fewer than two arguments is
+    /// a `TypeError`, not a host error.
     pub(crate) fn dom_implementation_multi_document(
         &mut self,
         this: Val<'gc>,
-        method: &str,
-        required: usize,
+        namespace: Val<'gc>,
+        qualified_name: Val<'gc>,
+        doctype: Val<'gc>,
         arg_count: usize,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         self.dom_implementation_cell(this)?;
-        if arg_count < required {
+        if arg_count < 2 {
             return Err(self.type_error(&format!(
-                "{required} arguments required, but only {arg_count} present"
+                "2 arguments required, but only {arg_count} present"
             )));
         }
-        Err(self.dom_exception(
-            "NotSupportedError",
-            &format!("{method} is not implemented in this realm; DOMParser parses XML documents"),
-        ))
+        let namespace = if self.is_null(namespace) || self.is_undefined(namespace) {
+            None
+        } else {
+            Some(self.to_string(namespace)?)
+        };
+        let qualified_name = if self.is_null(qualified_name) || self.is_undefined(qualified_name) {
+            String::new()
+        } else {
+            self.to_string(qualified_name)?
+        };
+        let doctype = if self.is_null(doctype) || self.is_undefined(doctype) {
+            None
+        } else {
+            Some(self.dom_node_argument(doctype)?)
+        };
+        let handle = self.dom_host_call(|host| {
+            host.create_document(namespace.as_deref(), &qualified_name, doctype)
+        })?;
+        self.dom_wrap_xml_document(handle)
+    }
+
+    /// Wraps `handle` with the `XMLDocument` prototype (WHATWG DOM §4.5,
+    /// `createDocument` results).
+    ///
+    /// The wrapper shares the node cache with [`Self::dom_wrap`]: the first
+    /// wrap of a handle wins, so `document === node.ownerDocument` keeps
+    /// holding inside documents created by `createDocument`.
+    fn dom_wrap_xml_document(&mut self, handle: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        let cache_cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("n{handle}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_XML_DOCUMENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_NODE);
+            cell.proto = token.field(proto);
+            cell.text = handle.to_string();
+            cell
+        })?;
+        let value = Val::from_cell(cell);
+        self.def_val(cache_cell, &PKey::Str(key), value, true, false, false)?;
+        Ok(value)
     }
 
     /// `DOMImplementation.createHTMLDocument(title)`.
@@ -2851,6 +3270,86 @@ impl<'gc> Interp<'gc> {
         };
         let handle = self.dom_host_call(|host| host.create_html_document(title.as_deref()))?;
         self.dom_wrap(handle)
+    }
+
+    /// `new Document()` (WHATWG DOM §4.5).
+    ///
+    /// Creates an empty XML document with no browsing context: no doctype, no
+    /// document element, `contentType` `"application/xml"`, and case-sensitive
+    /// `createElement` (the host records it as non-HTML).
+    pub(crate) fn dom_document_constructor(
+        &mut self,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("Constructor Document requires 'new'"));
+        }
+        let handle = self.dom_host_call(|host| host.create_document(None, "", None))?;
+        let document = self.dom_wrap(handle)?;
+        crate::native::apply_new_target(self, document, new_target)
+    }
+
+    /// `Document.URL` (WHATWG DOM §4.5). No URL is modelled, so documents
+    /// report `"about:blank"`.
+    pub(crate) fn dom_document_url(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        self.new_string("about:blank")
+    }
+
+    /// `Document.documentURI` (WHATWG DOM §4.5). Same answer as `URL`.
+    pub(crate) fn dom_document_uri(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_url(this)
+    }
+
+    /// `Document.compatMode` (WHATWG DOM §4.5). No quirks mode is modelled,
+    /// so every document reports `"CSS1Compat"`.
+    pub(crate) fn dom_document_compat_mode(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        self.new_string("CSS1Compat")
+    }
+
+    /// `Document.characterSet` (WHATWG DOM §4.5). The tier decodes everything
+    /// as UTF-8.
+    pub(crate) fn dom_document_character_set(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        self.new_string("UTF-8")
+    }
+
+    /// `Document.contentType` (WHATWG DOM §4.5). Answered from the host's
+    /// per-document metadata: `"text/html"` for the realm document,
+    /// `"application/xml"` for `new Document()`, and the namespace mapping
+    /// of §4.5.1 for `createDocument` results.
+    pub(crate) fn dom_document_content_type(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let document = self.dom_document_handle(this)?;
+        let content_type = self.dom_host_call(|host| host.document_content_type(document))?;
+        self.new_string(&content_type)
+    }
+
+    /// `Document.location` (WHATWG HTML §7.3). No browsing context exists, so
+    /// every document reports `null`.
+    pub(crate) fn dom_document_location(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        Ok(Val::null())
+    }
+
+    /// `Document.defaultView` (WHATWG HTML §7.3). No browsing context
+    /// exists, so every document reports `null`.
+    pub(crate) fn dom_document_default_view(
+        &mut self,
+        this: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_document_handle(this)?;
+        Ok(Val::null())
     }
 
     /// `Element.hasAttributes()` (WHATWG DOM §4.6).

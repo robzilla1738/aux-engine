@@ -10,7 +10,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
     KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_DOM_IMPLEMENTATION, KIND_DOM_NODE, KIND_ENV, KIND_ERROR,
-    KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
+    KIND_FUNCTION, KIND_NUMBER, KIND_ORDINARY, KIND_STRING, KIND_WEB_STORAGE, Key, Prop, Slot,
 };
 use crate::date;
 use crate::exec::dom_nodes_interfaces::HTML_INTERFACES;
@@ -391,6 +391,42 @@ pub(crate) const N_DOM_DOCUMENT_ELEMENT: u32 = 496;
 pub(crate) const N_DOM_BODY: u32 = 497;
 /// `Document.head` getter.
 pub(crate) const N_DOM_HEAD: u32 = 891;
+/// `new Document()` (WHATWG DOM §4.5): an empty XML document with no browsing
+/// context.
+pub(crate) const N_DOM_DOCUMENT_CTOR: u32 = 3160;
+/// `Document.URL` getter.
+pub(crate) const N_DOM_URL: u32 = 3161;
+/// `Document.documentURI` getter.
+pub(crate) const N_DOM_DOCUMENT_URI: u32 = 3162;
+/// `Document.compatMode` getter.
+pub(crate) const N_DOM_COMPAT_MODE: u32 = 3163;
+/// `Document.characterSet` getter (also `charset` and `inputEncoding`).
+pub(crate) const N_DOM_CHARACTER_SET: u32 = 3164;
+/// `Document.contentType` getter.
+pub(crate) const N_DOM_CONTENT_TYPE: u32 = 3165;
+/// `Document.location` getter (always null: no browsing context).
+pub(crate) const N_DOM_LOCATION: u32 = 3166;
+/// `Document.defaultView` getter (always null: no browsing context).
+pub(crate) const N_DOM_DEFAULT_VIEW: u32 = 3167;
+/// `Element.relList` getter (WHATWG HTML §4.6).
+pub(crate) const N_DOM_REL_LIST: u32 = 3170;
+/// `Element.sizes` getter (WHATWG HTML §4.6).
+pub(crate) const N_DOM_SIZES: u32 = 3171;
+/// `Element.sandbox` getter (WHATWG HTML §4.6).
+pub(crate) const N_DOM_SANDBOX: u32 = 3172;
+/// `Element.htmlFor` getter (WHATWG HTML §4.6).
+pub(crate) const N_DOM_HTML_FOR: u32 = 3173;
+/// `HTMLDialogElement.open` getter/setter (WHATWG HTML §4.11).
+pub(crate) const N_DOM_DIALOG_OPEN: u32 = 3174;
+pub(crate) const N_DOM_DIALOG_OPEN_SET: u32 = 3175;
+/// `HTMLIFrameElement.src` getter/setter (WHATWG HTML §4.8).
+pub(crate) const N_DOM_IFRAME_SRC: u32 = 3176;
+pub(crate) const N_DOM_IFRAME_SRC_SET: u32 = 3177;
+/// Window-linked `on*` getters/setters for body/frameset/window (WHATWG HTML
+/// §7.4.1), in [`BODY_HANDLER_ATTRS`] order: `onblur`, `onerror`,
+/// `onfocus`, `onload`, `onscroll`, `onresize` getters then setters.
+pub(crate) const N_EVENT_HANDLER_GET_BASE: u32 = 3220;
+pub(crate) const N_EVENT_HANDLER_SET_BASE: u32 = 3230;
 /// `Document.createDocumentFragment`.
 pub(crate) const N_DOM_CREATE_FRAGMENT: u32 = 930;
 /// `Document.createComment`.
@@ -1048,6 +1084,26 @@ pub(crate) const N_DOM_ATTR_MAP_REMOVE_NAMED_ITEM_NS: u32 = 2562;
 pub(crate) const N_DOM_DATASET: u32 = 2563;
 /// `getElementsByTagNameNS`.
 pub(crate) const N_DOM_GET_BY_TAG_NAME_NS: u32 = 2564;
+/// `HTMLElement.style` getter (CSSOM §2.1, `[SameObject]`).
+pub(crate) const N_DOM_STYLE: u32 = 2565;
+/// `HTMLElement.style` setter (`[PutForwards=cssText]`).
+pub(crate) const N_DOM_STYLE_SET: u32 = 2566;
+/// `CSSStyleDeclaration.cssText` getter.
+pub(crate) const N_STYLE_CSS_TEXT: u32 = 2567;
+/// `CSSStyleDeclaration.cssText` setter.
+pub(crate) const N_STYLE_CSS_TEXT_SET: u32 = 2568;
+/// `CSSStyleDeclaration.length`.
+pub(crate) const N_STYLE_LENGTH: u32 = 2569;
+/// `CSSStyleDeclaration.item(index)`.
+pub(crate) const N_STYLE_ITEM: u32 = 2570;
+/// `CSSStyleDeclaration.getPropertyValue(property)`.
+pub(crate) const N_STYLE_GET_PROPERTY_VALUE: u32 = 2571;
+/// `CSSStyleDeclaration.setProperty(property, value, priority)`.
+pub(crate) const N_STYLE_SET_PROPERTY: u32 = 2572;
+/// `CSSStyleDeclaration.removeProperty(property)`.
+pub(crate) const N_STYLE_REMOVE_PROPERTY: u32 = 2573;
+/// `CSSStyleDeclaration.cssFloat` getter. The attribute reflects `float`.
+pub(crate) const N_STYLE_CSS_FLOAT: u32 = 2574;
 /// `DOMParser` constructor (WHATWG DOM Parsing §3).
 pub(crate) const N_DOM_PARSER_CTOR: u32 = 2590;
 /// `DOMParser.parseFromString(str, type)`.
@@ -1124,6 +1180,108 @@ pub(crate) const N_EVENT_TARGET_ADD_LISTENER: u32 = 888;
 pub(crate) const N_EVENT_TARGET_REMOVE_LISTENER: u32 = 889;
 /// `EventTarget.prototype.dispatchEvent`.
 pub(crate) const N_EVENT_TARGET_DISPATCH_EVENT: u32 = 890;
+/// `UIEvent` constructor (UI Events §5.2). Reuses `KIND_DOM_EVENT`; the
+/// prototype chain selects the interface. Extra members live in hidden
+/// `\0`-prefixed own properties so prototype accessors stay authoritative.
+pub(crate) const N_UI_EVENT: u32 = 3100;
+/// `MouseEvent` constructor (UI Events §5.3).
+pub(crate) const N_MOUSE_EVENT: u32 = 3101;
+/// `KeyboardEvent` constructor (UI Events §5.4).
+pub(crate) const N_KEYBOARD_EVENT: u32 = 3102;
+/// `FocusEvent` constructor (UI Events §5.5).
+pub(crate) const N_FOCUS_EVENT: u32 = 3103;
+/// `WheelEvent` constructor (UI Events §5.6).
+pub(crate) const N_WHEEL_EVENT: u32 = 3104;
+/// `CompositionEvent` constructor (UI Events §5.7).
+pub(crate) const N_COMPOSITION_EVENT: u32 = 3105;
+/// `InputEvent` constructor (UI Events §5.8).
+pub(crate) const N_INPUT_EVENT: u32 = 3106;
+/// `ErrorEvent` constructor (HTML §7.5.2).
+pub(crate) const N_ERROR_EVENT: u32 = 3107;
+/// `TouchEvent` constructor (Touch Events §5.1, minimal `touches` surface).
+pub(crate) const N_TOUCH_EVENT: u32 = 3108;
+/// `UIEvent.view` getter.
+pub(crate) const N_UI_VIEW: u32 = 3110;
+/// `UIEvent.detail` getter.
+pub(crate) const N_UI_DETAIL: u32 = 3111;
+/// `FocusEvent.relatedTarget` getter.
+pub(crate) const N_FOCUS_RELATED: u32 = 3112;
+/// `MouseEvent.screenX` getter.
+pub(crate) const N_MOUSE_SCREEN_X: u32 = 3113;
+/// `MouseEvent.screenY` getter.
+pub(crate) const N_MOUSE_SCREEN_Y: u32 = 3114;
+/// `MouseEvent.clientX` getter.
+pub(crate) const N_MOUSE_CLIENT_X: u32 = 3115;
+/// `MouseEvent.clientY` getter.
+pub(crate) const N_MOUSE_CLIENT_Y: u32 = 3116;
+/// `MouseEvent.button` getter.
+pub(crate) const N_MOUSE_BUTTON: u32 = 3117;
+/// `MouseEvent.buttons` getter.
+pub(crate) const N_MOUSE_BUTTONS: u32 = 3118;
+/// `MouseEvent.relatedTarget` getter.
+pub(crate) const N_MOUSE_RELATED: u32 = 3119;
+/// `EventModifierInit.ctrlKey` getter (Mouse/Keyboard).
+pub(crate) const N_MOD_CTRL: u32 = 3120;
+/// `EventModifierInit.shiftKey` getter.
+pub(crate) const N_MOD_SHIFT: u32 = 3121;
+/// `EventModifierInit.altKey` getter.
+pub(crate) const N_MOD_ALT: u32 = 3122;
+/// `EventModifierInit.metaKey` getter.
+pub(crate) const N_MOD_META: u32 = 3123;
+/// `MouseEvent.getModifierState` / `KeyboardEvent.getModifierState`.
+pub(crate) const N_MOD_GET_STATE: u32 = 3124;
+/// `KeyboardEvent.key` getter.
+pub(crate) const N_KEY_KEY: u32 = 3125;
+/// `KeyboardEvent.code` getter.
+pub(crate) const N_KEY_CODE: u32 = 3126;
+/// `KeyboardEvent.location` getter.
+pub(crate) const N_KEY_LOCATION: u32 = 3127;
+/// `KeyboardEvent.repeat` getter.
+pub(crate) const N_KEY_REPEAT: u32 = 3128;
+/// `KeyboardEvent.isComposing` getter.
+pub(crate) const N_KEY_COMPOSING: u32 = 3129;
+/// `KeyboardEvent.keyCode` getter.
+pub(crate) const N_KEY_KEYCODE: u32 = 3130;
+/// `KeyboardEvent.charCode` getter.
+pub(crate) const N_KEY_CHARCODE: u32 = 3131;
+/// `KeyboardEvent.which` getter.
+pub(crate) const N_KEY_WHICH: u32 = 3132;
+/// `WheelEvent.deltaX` getter.
+pub(crate) const N_WHEEL_DELTAX: u32 = 3133;
+/// `WheelEvent.deltaY` getter.
+pub(crate) const N_WHEEL_DELTAY: u32 = 3134;
+/// `WheelEvent.deltaZ` getter.
+pub(crate) const N_WHEEL_DELTAZ: u32 = 3135;
+/// `WheelEvent.deltaMode` getter.
+pub(crate) const N_WHEEL_DELTAMODE: u32 = 3136;
+/// `CompositionEvent.data` getter.
+pub(crate) const N_COMP_DATA: u32 = 3137;
+/// `InputEvent.data` getter.
+pub(crate) const N_INPUT_DATA: u32 = 3138;
+/// `InputEvent.isComposing` getter.
+pub(crate) const N_INPUT_ISCOMPOSING: u32 = 3139;
+/// `InputEvent.inputType` getter.
+pub(crate) const N_INPUT_TYPE: u32 = 3140;
+/// `ErrorEvent.message` getter.
+pub(crate) const N_ERR_MESSAGE: u32 = 3141;
+/// `ErrorEvent.filename` getter.
+pub(crate) const N_ERR_FILENAME: u32 = 3142;
+/// `ErrorEvent.lineno` getter.
+pub(crate) const N_ERR_LINENO: u32 = 3143;
+/// `ErrorEvent.colno` getter.
+pub(crate) const N_ERR_COLNO: u32 = 3144;
+/// `ErrorEvent.error` getter.
+pub(crate) const N_ERR_ERROR: u32 = 3145;
+/// `UIEvent.initUIEvent` (legacy).
+pub(crate) const N_INIT_UI: u32 = 3146;
+/// `MouseEvent.initMouseEvent` (legacy).
+pub(crate) const N_INIT_MOUSE: u32 = 3147;
+/// `KeyboardEvent.initKeyboardEvent` (legacy).
+pub(crate) const N_INIT_KEYBOARD: u32 = 3148;
+/// `FocusEvent.initFocusEvent` (legacy).
+pub(crate) const N_INIT_FOCUS: u32 = 3149;
+/// `CompositionEvent.initCompositionEvent` (legacy).
+pub(crate) const N_INIT_COMPOSITION: u32 = 3150;
 /// `AbortController` constructor (WHATWG DOM §3.2.1).
 pub(crate) const N_ABORT_CONTROLLER_CTOR: u32 = 850;
 /// `AbortController.prototype.signal` getter.
@@ -1292,6 +1450,8 @@ pub(crate) const DOM_ATTR_PROTO_ROOT: &str = "web.dom.attr.proto";
 pub(crate) const DOM_NAMED_NODE_MAP_PROTO_ROOT: &str = "web.dom.namedNodeMap.proto";
 /// Hidden root of `DOMStringMap.prototype` (WHATWG HTML §3.2.6.5).
 pub(crate) const DOM_STRING_MAP_PROTO_ROOT: &str = "web.dom.stringMap.proto";
+/// Hidden root of `CSSStyleDeclaration.prototype` (CSSOM §2.1).
+pub(crate) const DOM_STYLE_PROTO_ROOT: &str = "web.dom.cssStyleDeclaration.proto";
 /// Hidden root of `Text.prototype`-shaped wrappers.
 pub(crate) const DOM_TEXT_PROTO_ROOT: &str = "web.dom.text.proto";
 /// Hidden root of `Document.prototype`-shaped wrappers.
@@ -1332,6 +1492,52 @@ pub(crate) const DOM_PARSER_PROTO_ROOT: &str = "web.dom.parser.proto";
 pub(crate) const DOM_EVENT_PROTO_ROOT: &str = "web.dom.event.proto";
 /// Hidden root of the `CustomEvent.prototype` object.
 pub(crate) const DOM_CUSTOM_EVENT_PROTO_ROOT: &str = "web.dom.customEvent.proto";
+/// Hidden root of the `UIEvent.prototype` object (UI Events §5.2).
+pub(crate) const DOM_UI_EVENT_PROTO_ROOT: &str = "web.dom.uiEvent.proto";
+/// Hidden root of the `FocusEvent.prototype` object (UI Events §5.5).
+pub(crate) const DOM_FOCUS_EVENT_PROTO_ROOT: &str = "web.dom.focusEvent.proto";
+/// Hidden root of the `MouseEvent.prototype` object (UI Events §5.3).
+pub(crate) const DOM_MOUSE_EVENT_PROTO_ROOT: &str = "web.dom.mouseEvent.proto";
+/// Hidden root of the `WheelEvent.prototype` object (UI Events §5.6).
+pub(crate) const DOM_WHEEL_EVENT_PROTO_ROOT: &str = "web.dom.wheelEvent.proto";
+/// Hidden root of the `KeyboardEvent.prototype` object (UI Events §5.4).
+pub(crate) const DOM_KEYBOARD_EVENT_PROTO_ROOT: &str = "web.dom.keyboardEvent.proto";
+/// Hidden root of the `CompositionEvent.prototype` object (UI Events §5.7).
+pub(crate) const DOM_COMPOSITION_EVENT_PROTO_ROOT: &str = "web.dom.compositionEvent.proto";
+/// Hidden root of the `InputEvent.prototype` object (UI Events §5.8).
+pub(crate) const DOM_INPUT_EVENT_PROTO_ROOT: &str = "web.dom.inputEvent.proto";
+/// Hidden root of the `ErrorEvent.prototype` object (HTML §7.5.2).
+pub(crate) const DOM_ERROR_EVENT_PROTO_ROOT: &str = "web.dom.errorEvent.proto";
+/// Hidden root of the `TouchEvent.prototype` object (Touch Events §5.1).
+pub(crate) const DOM_TOUCH_EVENT_PROTO_ROOT: &str = "web.dom.touchEvent.proto";
+/// Hidden root of the `BeforeUnloadEvent.prototype` object (HTML §7.5.1, legacy
+/// `createEvent` alias).
+pub(crate) const DOM_BEFORE_UNLOAD_PROTO_ROOT: &str = "web.dom.beforeUnload.proto";
+/// Hidden root of the `DragEvent.prototype` object (HTML drag-and-drop, legacy
+/// `createEvent` alias over `MouseEvent`).
+pub(crate) const DOM_DRAG_EVENT_PROTO_ROOT: &str = "web.dom.dragEvent.proto";
+/// Hidden root of the `HashChangeEvent.prototype` object (HTML §7.5.3, legacy
+/// `createEvent` alias).
+pub(crate) const DOM_HASH_CHANGE_PROTO_ROOT: &str = "web.dom.hashChange.proto";
+/// Hidden root of the `MessageEvent.prototype` object (HTML §9.4, legacy
+/// `createEvent` alias).
+pub(crate) const DOM_MESSAGE_EVENT_PROTO_ROOT: &str = "web.dom.messageEvent.proto";
+/// Hidden root of the `XMLDocument.prototype` object (WHATWG DOM §4.5,
+/// `createDocument` results). Inherits `Document.prototype`.
+pub(crate) const DOM_XML_DOCUMENT_PROTO_ROOT: &str = "web.dom.xmlDocument.proto";
+/// Hidden root of the legacy `StorageEvent` alias prototype (WHATWG HTML
+/// §12.2.4, `createEvent` table). The storage data lives in `ae-runtime`, so
+/// the alias carries no extra members.
+pub(crate) const DOM_STORAGE_EVENT_PROTO_ROOT: &str = "web.dom.storageEvent.proto";
+/// Hidden root of the `TextEvent.prototype` object (legacy `createEvent` alias
+/// over `UIEvent`).
+pub(crate) const DOM_TEXT_EVENT_PROTO_ROOT: &str = "web.dom.textEvent.proto";
+/// Hidden root of the `DeviceMotionEvent.prototype` object (legacy
+/// `createEvent` alias).
+pub(crate) const DOM_DEVICE_MOTION_PROTO_ROOT: &str = "web.dom.deviceMotion.proto";
+/// Hidden root of the `DeviceOrientationEvent.prototype` object (legacy
+/// `createEvent` alias).
+pub(crate) const DOM_DEVICE_ORIENTATION_PROTO_ROOT: &str = "web.dom.deviceOrientation.proto";
 /// Named root of `EventTarget.prototype` (WHATWG DOM §2.7).
 pub(crate) const DOM_EVENT_TARGET_PROTO_ROOT: &str = "web.dom.eventTarget.proto";
 /// Hidden root of the `DOMException.prototype` object (WHATWG Web IDL §4.4).
@@ -1709,6 +1915,12 @@ pub(crate) const N_CONSOLE_TIME: u32 = 2583;
 pub(crate) const N_CONSOLE_TIME_LOG: u32 = 2584;
 pub(crate) const N_CONSOLE_TIME_END: u32 = 2585;
 pub(crate) const N_CONSOLE_TRACE: u32 = 2586;
+/// `CSSStyleDeclaration.parentRule`. Inline style has none, so this is `null`.
+pub(crate) const N_STYLE_PARENT_RULE: u32 = 2587;
+/// `CSSStyleDeclaration.cssFloat` setter.
+pub(crate) const N_STYLE_CSS_FLOAT_SET: u32 = 2588;
+/// `CSSStyleDeclaration.getPropertyPriority(property)`.
+pub(crate) const N_STYLE_GET_PROPERTY_PRIORITY: u32 = 2589;
 // WHATWG HTML §8.6 timer globals. Both clear operations share one
 // implementation, but the two interfaces keep distinct ids so a future
 // Web IDL `[LegacyUnforgeable]` or throttling difference has a seam.
@@ -4683,6 +4895,7 @@ pub(crate) fn call<'gc>(
         id if crate::exec::text_codec::owns(id) => {
             crate::exec::text_codec::call(vm, id, this, args, new_target, construct)
         }
+        id if crate::exec::css_style::owns(id) => crate::exec::css_style::call(vm, id, this, args),
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
             id,
@@ -5587,11 +5800,11 @@ pub(crate) fn call<'gc>(
             vm.ce_after_mutation(value)
         }
         N_DOM_INSERT_BEFORE => {
-            let value = vm.dom_insert_before(this, arg(0), arg(1))?;
+            let value = vm.dom_insert_before(this, arg(0), arg(1), args.len())?;
             vm.ce_after_mutation(value)
         }
         N_DOM_REPLACE_CHILD => {
-            let value = vm.dom_replace_child(this, arg(0), arg(1))?;
+            let value = vm.dom_replace_child(this, arg(0), arg(1), args.len())?;
             vm.ce_after_mutation(value)
         }
         N_DOM_REMOVE_CHILD => {
@@ -5737,6 +5950,14 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
         N_DOM_BODY => vm.dom_body(this),
         N_DOM_HEAD => vm.dom_document_head(this),
+        N_DOM_DOCUMENT_CTOR => vm.dom_document_constructor(new_target, construct),
+        N_DOM_URL => vm.dom_document_url(this),
+        N_DOM_DOCUMENT_URI => vm.dom_document_uri(this),
+        N_DOM_COMPAT_MODE => vm.dom_document_compat_mode(this),
+        N_DOM_CHARACTER_SET => vm.dom_document_character_set(this),
+        N_DOM_CONTENT_TYPE => vm.dom_document_content_type(this),
+        N_DOM_LOCATION => vm.dom_document_location(this),
+        N_DOM_DEFAULT_VIEW => vm.dom_document_default_view(this),
         N_DOM_INNER_HTML => vm.dom_inner_html(this),
         N_DOM_INNER_HTML_SET => {
             let value = vm.dom_set_inner_html(this, arg(0))?;
@@ -5817,6 +6038,20 @@ pub(crate) fn call<'gc>(
         N_DOM_TOKEN_LIST_LENGTH => vm.dom_token_list_length(this),
         N_DOM_TOKEN_LIST_VALUE => vm.dom_token_list_value(this),
         N_DOM_TOKEN_LIST_VALUE_SET => vm.dom_set_token_list_value(this, arg(0)),
+        N_DOM_REL_LIST => vm.dom_rel_list(this),
+        N_DOM_SIZES => vm.dom_sizes(this),
+        N_DOM_SANDBOX => vm.dom_sandbox(this),
+        N_DOM_HTML_FOR => vm.dom_html_for(this),
+        N_DOM_DIALOG_OPEN => vm.dom_dialog_open(this),
+        N_DOM_DIALOG_OPEN_SET => vm.dom_set_dialog_open(this, arg(0)),
+        N_DOM_IFRAME_SRC => vm.dom_iframe_src(this),
+        N_DOM_IFRAME_SRC_SET => vm.dom_set_iframe_src(this, arg(0)),
+        id if (N_EVENT_HANDLER_GET_BASE..N_EVENT_HANDLER_GET_BASE + 6).contains(&id) => {
+            vm.dom_event_handler_get(this, (id - N_EVENT_HANDLER_GET_BASE) as usize)
+        }
+        id if (N_EVENT_HANDLER_SET_BASE..N_EVENT_HANDLER_SET_BASE + 6).contains(&id) => {
+            vm.dom_event_handler_set(this, arg(0), (id - N_EVENT_HANDLER_SET_BASE) as usize)
+        }
         N_DOM_TOKEN_LIST_ITEM => vm.dom_token_list_item(this, arg(0)),
         N_DOM_TOKEN_LIST_CONTAINS => vm.dom_token_list_contains(this, arg(0)),
         N_DOM_TOKEN_LIST_ADD => vm.dom_token_list_add(this, args),
@@ -5833,7 +6068,7 @@ pub(crate) fn call<'gc>(
             vm.dom_implementation_create_document_type(this, arg(0), arg(1), arg(2), args.len())
         }
         N_DOM_IMPL_CREATE_DOCUMENT => {
-            vm.dom_implementation_multi_document(this, "createDocument", 2, args.len())
+            vm.dom_implementation_multi_document(this, arg(0), arg(1), arg(2), args.len())
         }
         N_DOM_IMPL_CREATE_HTML_DOCUMENT => {
             vm.dom_implementation_create_html_document(this, arg(0), args.len())
@@ -5976,6 +6211,115 @@ pub(crate) fn call<'gc>(
         N_EVENT_CANCEL_BUBBLE_SET => vm.dom_event_set_cancel_bubble(this, arg(0)),
         N_EVENT_RETURN_VALUE => vm.dom_event_return_value(this),
         N_EVENT_RETURN_VALUE_SET => vm.dom_event_set_return_value(this, arg(0)),
+        N_UI_EVENT => {
+            vm.dom_ui_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_MOUSE_EVENT => {
+            vm.dom_mouse_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_KEYBOARD_EVENT => {
+            vm.dom_keyboard_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_FOCUS_EVENT => {
+            vm.dom_focus_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_WHEEL_EVENT => {
+            vm.dom_wheel_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_COMPOSITION_EVENT => {
+            vm.dom_composition_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_INPUT_EVENT => {
+            vm.dom_input_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_ERROR_EVENT => {
+            vm.dom_error_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_TOUCH_EVENT => {
+            vm.dom_touch_event_constructor(arg(0), arg(1), new_target, construct, args.len())
+        }
+        N_UI_VIEW => vm.dom_ui_view_value(this),
+        N_UI_DETAIL => vm.dom_ui_detail_value(this),
+        N_FOCUS_RELATED => vm.dom_focus_related_value(this),
+        N_MOUSE_SCREEN_X => vm.dom_mouse_screen_x(this),
+        N_MOUSE_SCREEN_Y => vm.dom_mouse_screen_y(this),
+        N_MOUSE_CLIENT_X => vm.dom_mouse_client_x(this),
+        N_MOUSE_CLIENT_Y => vm.dom_mouse_client_y(this),
+        N_MOUSE_BUTTON => vm.dom_mouse_button(this),
+        N_MOUSE_BUTTONS => vm.dom_mouse_buttons(this),
+        N_MOUSE_RELATED => vm.dom_mouse_related(this),
+        N_MOD_CTRL => vm.dom_mod_ctrl(this),
+        N_MOD_SHIFT => vm.dom_mod_shift(this),
+        N_MOD_ALT => vm.dom_mod_alt(this),
+        N_MOD_META => vm.dom_mod_meta(this),
+        N_MOD_GET_STATE => vm.dom_mod_get_state(this, arg(0)),
+        N_KEY_KEY => vm.dom_key_key(this),
+        N_KEY_CODE => vm.dom_key_code_name(this),
+        N_KEY_LOCATION => vm.dom_key_location(this),
+        N_KEY_REPEAT => vm.dom_key_repeat(this),
+        N_KEY_COMPOSING => vm.dom_key_composing(this),
+        N_KEY_KEYCODE => vm.dom_key_keycode(this),
+        N_KEY_CHARCODE => vm.dom_key_charcode(this),
+        N_KEY_WHICH => vm.dom_key_which(this),
+        N_WHEEL_DELTAX => vm.dom_wheel_delta_x(this),
+        N_WHEEL_DELTAY => vm.dom_wheel_delta_y(this),
+        N_WHEEL_DELTAZ => vm.dom_wheel_delta_z(this),
+        N_WHEEL_DELTAMODE => vm.dom_wheel_delta_mode(this),
+        N_COMP_DATA => vm.dom_comp_data(this),
+        N_INPUT_DATA => vm.dom_input_data(this),
+        N_INPUT_ISCOMPOSING => vm.dom_input_composing(this),
+        N_INPUT_TYPE => vm.dom_input_type(this),
+        N_ERR_MESSAGE => vm.dom_err_message(this),
+        N_ERR_FILENAME => vm.dom_err_filename(this),
+        N_ERR_LINENO => vm.dom_err_lineno(this),
+        N_ERR_COLNO => vm.dom_err_colno(this),
+        N_ERR_ERROR => vm.dom_err_error(this),
+        N_INIT_UI => vm.dom_ui_init_event(this, arg(0), arg(1), arg(2), arg(3), arg(4), args.len()),
+        N_INIT_MOUSE => vm.dom_mouse_init_event(
+            this,
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            arg(8),
+            arg(9),
+            arg(10),
+            arg(11),
+            arg(12),
+            arg(13),
+            arg(14),
+            args.len(),
+        ),
+        N_INIT_KEYBOARD => vm.dom_keyboard_init_event(
+            this,
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            arg(6),
+            arg(7),
+            arg(8),
+            args.len(),
+        ),
+        N_INIT_FOCUS => vm.dom_focus_init_event(
+            this,
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+            arg(4),
+            arg(5),
+            args.len(),
+        ),
+        N_INIT_COMPOSITION => {
+            vm.dom_composition_init_event(this, arg(0), arg(1), arg(2), arg(3), arg(4), args.len())
+        }
         N_ABORT_CONTROLLER_CTOR => vm.abort_controller_constructor(callee, new_target, construct),
         N_ABORT_CONTROLLER_SIGNAL => vm.abort_controller_signal(this),
         N_ABORT_CONTROLLER_ABORT => vm.abort_controller_abort(this, arg(0), args.len()),
@@ -13331,8 +13675,27 @@ pub(crate) struct InstalledDom {
     pub attr_proto: Root<JsCell>,
     pub named_node_map_proto: Root<JsCell>,
     pub string_map_proto: Root<JsCell>,
+    pub style_proto: Root<JsCell>,
     pub event_proto: Root<JsCell>,
     pub custom_event_proto: Root<JsCell>,
+    pub ui_event_proto: Root<JsCell>,
+    pub focus_event_proto: Root<JsCell>,
+    pub mouse_event_proto: Root<JsCell>,
+    pub wheel_event_proto: Root<JsCell>,
+    pub keyboard_event_proto: Root<JsCell>,
+    pub composition_event_proto: Root<JsCell>,
+    pub input_event_proto: Root<JsCell>,
+    pub error_event_proto: Root<JsCell>,
+    pub touch_event_proto: Root<JsCell>,
+    pub before_unload_proto: Root<JsCell>,
+    pub drag_event_proto: Root<JsCell>,
+    pub hash_change_proto: Root<JsCell>,
+    pub message_event_proto: Root<JsCell>,
+    pub storage_event_proto: Root<JsCell>,
+    pub text_event_proto: Root<JsCell>,
+    pub device_motion_proto: Root<JsCell>,
+    pub device_orientation_proto: Root<JsCell>,
+    pub xml_document_proto: Root<JsCell>,
     pub event_target_proto: Root<JsCell>,
     pub dom_exception_proto: Root<JsCell>,
     pub listeners: Root<JsCell>,
@@ -13385,6 +13748,89 @@ fn def_constructible_interface<'gc>(
     def_gc(scope, ctor, "prototype", proto, false, false, false)?;
     def_gc(scope, proto, "constructor", ctor, true, false, true)?;
     Ok(ctor)
+}
+
+/// Installs `CSSStyleDeclaration` (CSSOM §2.1).
+///
+/// The interface object is not constructible. Named CSS properties are not
+/// installed here: the interpreter serves them from the live `style` attribute.
+/// `cssFloat` is an interface member because the CSS property `float` is not a
+/// valid IDL identifier.
+fn install_css_style_declaration<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+    let style_proto = ordinary(scope)?;
+    set_proto(scope, style_proto, object_proto)?;
+    def_dom_accessor(
+        scope,
+        style_proto,
+        "cssText",
+        N_STYLE_CSS_TEXT,
+        Some(N_STYLE_CSS_TEXT_SET),
+        function_proto,
+    )?;
+    def_accessor(scope, style_proto, "length", N_STYLE_LENGTH, function_proto)?;
+    def_accessor(
+        scope,
+        style_proto,
+        "parentRule",
+        N_STYLE_PARENT_RULE,
+        function_proto,
+    )?;
+    def_dom_accessor(
+        scope,
+        style_proto,
+        "cssFloat",
+        N_STYLE_CSS_FLOAT,
+        Some(N_STYLE_CSS_FLOAT_SET),
+        function_proto,
+    )?;
+    install(
+        scope,
+        style_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "item",
+                id: N_STYLE_ITEM,
+                length: 1,
+            },
+            Method {
+                name: "getPropertyValue",
+                id: N_STYLE_GET_PROPERTY_VALUE,
+                length: 1,
+            },
+            Method {
+                name: "getPropertyPriority",
+                id: N_STYLE_GET_PROPERTY_PRIORITY,
+                length: 1,
+            },
+            Method {
+                name: "setProperty",
+                id: N_STYLE_SET_PROPERTY,
+                length: 2,
+            },
+            Method {
+                name: "removeProperty",
+                id: N_STYLE_REMOVE_PROPERTY,
+                length: 1,
+            },
+        ],
+    )?;
+    def_brand(scope, style_proto, string_proto, "CSSStyleDeclaration")?;
+    let style_ctor = def_interface(
+        scope,
+        "CSSStyleDeclaration",
+        style_proto,
+        function_proto,
+        None,
+    )?;
+    Ok((style_proto, style_ctor))
 }
 
 /// Installs the global `document`/interface objects, the wrapper prototypes, and
@@ -13684,6 +14130,17 @@ pub(crate) fn install_dom(
         html_element_proto,
         "dataset",
         N_DOM_DATASET,
+        function_proto,
+    )?;
+    // WHATWG HTML §3.2.6.5: `[SameObject, PutForwards=cssText] attribute
+    // CSSStyleDeclaration style`. The setter writes the declaration block; it
+    // does not replace the declaration object.
+    def_dom_accessor(
+        scope,
+        html_element_proto,
+        "style",
+        N_DOM_STYLE,
+        Some(N_DOM_STYLE_SET),
         function_proto,
     )?;
     let html_div_proto = ordinary(scope)?;
@@ -13990,15 +14447,113 @@ pub(crate) fn install_dom(
         Some(class_list_get),
         Some(class_list_set),
     )?;
+    // WHATWG HTML §4.6 token-list reflections. Installed on `Element.prototype`
+    // with rule-based getters so unsupported pairs answer `undefined` exactly
+    // where `DOMTokenList-coverage-for-attributes` requires it (`td.relList`,
+    // `output.sizes`, ...); SVG/MathML `a.relList` works because the rule
+    // checks the namespace, not the prototype.
+    for (key, id) in [
+        ("relList", N_DOM_REL_LIST),
+        ("sizes", N_DOM_SIZES),
+        ("sandbox", N_DOM_SANDBOX),
+        ("htmlFor", N_DOM_HTML_FOR),
+    ] {
+        def_accessor(scope, element_proto, key, id, function_proto)?;
+    }
+    // `HTMLDialogElement.open` (boolean reflection) and
+    // `HTMLIFrameElement.src` live on their own interface prototypes: only
+    // `dialog` and `iframe` answer them, and the getters read the
+    // null-namespace content attribute, so namespaced lookalikes never leak
+    // through.
+    for (index, interface) in HTML_INTERFACES.iter().enumerate() {
+        let proto = html_interface_protos[index];
+        if interface.name == "HTMLDialogElement" {
+            let getter = make_fn(
+                scope,
+                "get open",
+                0,
+                N_DOM_DIALOG_OPEN,
+                function_proto,
+                false,
+            )?;
+            let setter = make_fn(
+                scope,
+                "set open",
+                1,
+                N_DOM_DIALOG_OPEN_SET,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "open", Some(getter), Some(setter))?;
+        }
+        if interface.name == "HTMLIFrameElement" {
+            let getter = make_fn(scope, "get src", 0, N_DOM_IFRAME_SRC, function_proto, false)?;
+            let setter = make_fn(
+                scope,
+                "set src",
+                1,
+                N_DOM_IFRAME_SRC_SET,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "src", Some(getter), Some(setter))?;
+        }
+    }
+    // Window-linked `on*` handlers (WHATWG HTML §7.4.1): one getter/setter
+    // pair per attribute on `HTMLBodyElement.prototype`,
+    // `HTMLFrameSetElement.prototype`, and the window object itself. Getters
+    // and setters share the window slot, so `body.onblur = f` surfaces as
+    // `window.onblur` and a body content attribute compiles once for both.
+    for (index, name) in [
+        "onblur", "onerror", "onfocus", "onload", "onscroll", "onresize",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let key: &str = name;
+        let getter = make_fn(
+            scope,
+            &format!("get {name}"),
+            0,
+            N_EVENT_HANDLER_GET_BASE + index as u32,
+            function_proto,
+            false,
+        )?;
+        let setter = make_fn(
+            scope,
+            &format!("set {name}"),
+            1,
+            N_EVENT_HANDLER_SET_BASE + index as u32,
+            function_proto,
+            false,
+        )?;
+        for (position, interface) in HTML_INTERFACES.iter().enumerate() {
+            if interface.name != "HTMLBodyElement" && interface.name != "HTMLFrameSetElement" {
+                continue;
+            }
+            def_enumerable_accessor_pair(
+                scope,
+                html_interface_protos[position],
+                key,
+                Some(getter),
+                Some(setter),
+            )?;
+        }
+        def_enumerable_accessor_pair(scope, global, key, Some(getter), Some(setter))?;
+    }
 
     // `Document.prototype` (WHATWG DOM §4.5). The runtime document object is its
-    // only instance; `documentElement`/`body` stay own accessors because a host
-    // may not have them.
+    // primary instance; `documentElement`/`body` stay prototype accessors because
+    // a host may not have them. `new Document()` creates an empty XML document
+    // with no browsing context; metadata members (`URL`, `compatMode`,
+    // `contentType`, ...) answer from the receiver's own document.
     let document_proto = ordinary(scope)?;
     set_proto(scope, document_proto, node_proto)?;
-    let document_ctor = def_interface(
+    let document_ctor = def_constructible_interface(
         scope,
         "Document",
+        0,
+        N_DOM_DOCUMENT_CTOR,
         document_proto,
         function_proto,
         Some(node_ctor),
@@ -14443,21 +14998,6 @@ pub(crate) fn install_dom(
                 id: N_DOM_TOKEN_LIST_REPLACE,
                 length: 2,
             },
-            Method {
-                name: "forEach",
-                id: N_DOM_TOKEN_LIST_FOR_EACH,
-                length: 1,
-            },
-            Method {
-                name: "keys",
-                id: N_DOM_TOKEN_LIST_KEYS,
-                length: 0,
-            },
-            Method {
-                name: "entries",
-                id: N_DOM_TOKEN_LIST_ENTRIES,
-                length: 0,
-            },
             // `stringifier` (WHATWG DOM §7.1) is `toString` over `value`.
             Method {
                 name: "toString",
@@ -14496,25 +15036,32 @@ pub(crate) fn install_dom(
         Some(token_value_get),
         Some(token_value_set),
     )?;
-    // Web IDL §3.7.5: `@@iterator` is the same function object as `values`.
-    let token_values = make_fn(
-        scope,
-        "values",
-        0,
-        N_DOM_TOKEN_LIST_ITERATOR,
-        function_proto,
-        false,
-    )?;
-    def_gc(
-        scope,
-        token_list_proto,
-        "values",
-        token_values,
-        true,
-        false,
-        true,
-    )?;
-    def_sym(scope, token_list_proto, SYM_ITERATOR, token_values)?;
+    // Web IDL §3.4.5 iterable: `keys`, `values`, `entries`, `forEach`, and
+    // `@@iterator` are the very same function objects as `Array.prototype`'s,
+    // which `DOMTokenList-iteration` pins by identity. Array's generics read
+    // `length` plus indexed members, so they iterate the live token set.
+    let array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
+    let mut array_values = None;
+    for name in ["keys", "values", "entries", "forEach"] {
+        let slot = scope
+            .get(array_proto)?
+            .props
+            .iter()
+            .position(|prop| matches!(&prop.key, Key::Str(key) if key.as_str() == name));
+        if let Some(slot) = slot {
+            if let Some(shared) =
+                scope.read_field(array_proto, |cell| &cell.props[slot].value.edge)?
+            {
+                if name == "values" {
+                    array_values = Some(shared);
+                }
+                def_gc(scope, token_list_proto, name, shared, true, false, true)?;
+            }
+        }
+    }
+    if let Some(values) = array_values {
+        def_sym(scope, token_list_proto, SYM_ITERATOR, values)?;
+    }
     def_brand(scope, token_list_proto, string_proto, "DOMTokenList")?;
     let token_list_ctor = def_interface(
         scope,
@@ -15757,6 +16304,8 @@ pub(crate) fn install_dom(
         function_proto,
         None,
     )?;
+    let (style_proto, style_ctor) =
+        install_css_style_declaration(scope, object_proto, string_proto, function_proto)?;
     // `Event` / `CustomEvent` (WHATWG DOM §2.9, UI Events). Both wrappers brand
     // as `KIND_DOM_EVENT`; the prototype chain distinguishes them.
     let event_proto = ordinary(scope)?;
@@ -15908,6 +16457,415 @@ pub(crate) fn install_dom(
         false,
         false,
     )?;
+
+    // UI Events (§5.2–§5.8), `ErrorEvent` (HTML §7.5.2), and the minimal
+    // `TouchEvent` (§5.1). Every wrapper brands as `KIND_DOM_EVENT`; the
+    // prototype chain selects the interface and hidden `\0`-prefixed own
+    // properties carry the members so prototype accessors stay authoritative.
+    let ui_event_proto = ordinary(scope)?;
+    set_proto(scope, ui_event_proto, event_proto)?;
+    for (key, id) in [("view", N_UI_VIEW), ("detail", N_UI_DETAIL)] {
+        def_accessor(scope, ui_event_proto, key, id, function_proto)?;
+    }
+    install(
+        scope,
+        ui_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "initUIEvent",
+            id: N_INIT_UI,
+            length: 5,
+        }],
+    )?;
+    def_brand(scope, ui_event_proto, string_proto, "UIEvent")?;
+    let ui_event_ctor = def_constructible_interface(
+        scope,
+        "UIEvent",
+        1,
+        N_UI_EVENT,
+        ui_event_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+
+    let focus_event_proto = ordinary(scope)?;
+    set_proto(scope, focus_event_proto, ui_event_proto)?;
+    def_accessor(
+        scope,
+        focus_event_proto,
+        "relatedTarget",
+        N_FOCUS_RELATED,
+        function_proto,
+    )?;
+    install(
+        scope,
+        focus_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "initFocusEvent",
+            id: N_INIT_FOCUS,
+            length: 6,
+        }],
+    )?;
+    def_brand(scope, focus_event_proto, string_proto, "FocusEvent")?;
+    let focus_event_ctor = def_constructible_interface(
+        scope,
+        "FocusEvent",
+        1,
+        N_FOCUS_EVENT,
+        focus_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
+    let mouse_event_proto = ordinary(scope)?;
+    set_proto(scope, mouse_event_proto, ui_event_proto)?;
+    for (key, id) in [
+        ("screenX", N_MOUSE_SCREEN_X),
+        ("screenY", N_MOUSE_SCREEN_Y),
+        ("clientX", N_MOUSE_CLIENT_X),
+        ("clientY", N_MOUSE_CLIENT_Y),
+        ("button", N_MOUSE_BUTTON),
+        ("buttons", N_MOUSE_BUTTONS),
+        ("relatedTarget", N_MOUSE_RELATED),
+        ("ctrlKey", N_MOD_CTRL),
+        ("shiftKey", N_MOD_SHIFT),
+        ("altKey", N_MOD_ALT),
+        ("metaKey", N_MOD_META),
+    ] {
+        def_accessor(scope, mouse_event_proto, key, id, function_proto)?;
+    }
+    install(
+        scope,
+        mouse_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "initMouseEvent",
+                id: N_INIT_MOUSE,
+                length: 15,
+            },
+            Method {
+                name: "getModifierState",
+                id: N_MOD_GET_STATE,
+                length: 1,
+            },
+        ],
+    )?;
+    def_brand(scope, mouse_event_proto, string_proto, "MouseEvent")?;
+    let mouse_event_ctor = def_constructible_interface(
+        scope,
+        "MouseEvent",
+        1,
+        N_MOUSE_EVENT,
+        mouse_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
+    let wheel_event_proto = ordinary(scope)?;
+    set_proto(scope, wheel_event_proto, mouse_event_proto)?;
+    for (key, id) in [
+        ("deltaX", N_WHEEL_DELTAX),
+        ("deltaY", N_WHEEL_DELTAY),
+        ("deltaZ", N_WHEEL_DELTAZ),
+        ("deltaMode", N_WHEEL_DELTAMODE),
+    ] {
+        def_accessor(scope, wheel_event_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, wheel_event_proto, string_proto, "WheelEvent")?;
+    let wheel_event_ctor = def_constructible_interface(
+        scope,
+        "WheelEvent",
+        1,
+        N_WHEEL_EVENT,
+        wheel_event_proto,
+        function_proto,
+        Some(mouse_event_ctor),
+    )?;
+
+    let keyboard_event_proto = ordinary(scope)?;
+    set_proto(scope, keyboard_event_proto, ui_event_proto)?;
+    for (key, id) in [
+        ("key", N_KEY_KEY),
+        ("code", N_KEY_CODE),
+        ("location", N_KEY_LOCATION),
+        ("repeat", N_KEY_REPEAT),
+        ("isComposing", N_KEY_COMPOSING),
+        ("ctrlKey", N_MOD_CTRL),
+        ("shiftKey", N_MOD_SHIFT),
+        ("altKey", N_MOD_ALT),
+        ("metaKey", N_MOD_META),
+        ("keyCode", N_KEY_KEYCODE),
+        ("charCode", N_KEY_CHARCODE),
+        ("which", N_KEY_WHICH),
+    ] {
+        def_accessor(scope, keyboard_event_proto, key, id, function_proto)?;
+    }
+    install(
+        scope,
+        keyboard_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "initKeyboardEvent",
+                id: N_INIT_KEYBOARD,
+                length: 9,
+            },
+            Method {
+                name: "getModifierState",
+                id: N_MOD_GET_STATE,
+                length: 1,
+            },
+        ],
+    )?;
+    def_brand(scope, keyboard_event_proto, string_proto, "KeyboardEvent")?;
+    let keyboard_event_ctor = def_constructible_interface(
+        scope,
+        "KeyboardEvent",
+        1,
+        N_KEYBOARD_EVENT,
+        keyboard_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
+    let composition_event_proto = ordinary(scope)?;
+    set_proto(scope, composition_event_proto, ui_event_proto)?;
+    def_accessor(
+        scope,
+        composition_event_proto,
+        "data",
+        N_COMP_DATA,
+        function_proto,
+    )?;
+    install(
+        scope,
+        composition_event_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "initCompositionEvent",
+            id: N_INIT_COMPOSITION,
+            length: 5,
+        }],
+    )?;
+    def_brand(
+        scope,
+        composition_event_proto,
+        string_proto,
+        "CompositionEvent",
+    )?;
+    let composition_event_ctor = def_constructible_interface(
+        scope,
+        "CompositionEvent",
+        1,
+        N_COMPOSITION_EVENT,
+        composition_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
+    let input_event_proto = ordinary(scope)?;
+    set_proto(scope, input_event_proto, ui_event_proto)?;
+    for (key, id) in [
+        ("data", N_INPUT_DATA),
+        ("isComposing", N_INPUT_ISCOMPOSING),
+        ("inputType", N_INPUT_TYPE),
+    ] {
+        def_accessor(scope, input_event_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, input_event_proto, string_proto, "InputEvent")?;
+    let input_event_ctor = def_constructible_interface(
+        scope,
+        "InputEvent",
+        1,
+        N_INPUT_EVENT,
+        input_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
+    let error_event_proto = ordinary(scope)?;
+    set_proto(scope, error_event_proto, event_proto)?;
+    for (key, id) in [
+        ("message", N_ERR_MESSAGE),
+        ("filename", N_ERR_FILENAME),
+        ("lineno", N_ERR_LINENO),
+        ("colno", N_ERR_COLNO),
+        ("error", N_ERR_ERROR),
+    ] {
+        def_accessor(scope, error_event_proto, key, id, function_proto)?;
+    }
+    def_brand(scope, error_event_proto, string_proto, "ErrorEvent")?;
+    let error_event_ctor = def_constructible_interface(
+        scope,
+        "ErrorEvent",
+        1,
+        N_ERROR_EVENT,
+        error_event_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+
+    let touch_event_proto = ordinary(scope)?;
+    set_proto(scope, touch_event_proto, ui_event_proto)?;
+    def_brand(scope, touch_event_proto, string_proto, "TouchEvent")?;
+    let touch_event_ctor = def_constructible_interface(
+        scope,
+        "TouchEvent",
+        1,
+        N_TOUCH_EVENT,
+        touch_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+
+    // Legacy `document.createEvent` aliases that name real event interfaces.
+    // Each reuses the plain `Event` cell with the aliased prototype; only the
+    // interfaces installed above carry extra members. `WheelEvent` is
+    // intentionally absent: WHATWG DOM §4.5 keeps it a `NotSupportedError`.
+    let before_unload_proto = ordinary(scope)?;
+    set_proto(scope, before_unload_proto, event_proto)?;
+    def_brand(
+        scope,
+        before_unload_proto,
+        string_proto,
+        "BeforeUnloadEvent",
+    )?;
+    let before_unload_ctor = def_constructible_interface(
+        scope,
+        "BeforeUnloadEvent",
+        1,
+        N_DOM_EVENT,
+        before_unload_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+    let drag_event_proto = ordinary(scope)?;
+    set_proto(scope, drag_event_proto, mouse_event_proto)?;
+    def_brand(scope, drag_event_proto, string_proto, "DragEvent")?;
+    let drag_event_ctor = def_constructible_interface(
+        scope,
+        "DragEvent",
+        1,
+        N_MOUSE_EVENT,
+        drag_event_proto,
+        function_proto,
+        Some(mouse_event_ctor),
+    )?;
+    let hash_change_proto = ordinary(scope)?;
+    set_proto(scope, hash_change_proto, event_proto)?;
+    def_brand(scope, hash_change_proto, string_proto, "HashChangeEvent")?;
+    let hash_change_ctor = def_constructible_interface(
+        scope,
+        "HashChangeEvent",
+        1,
+        N_DOM_EVENT,
+        hash_change_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+    let message_event_proto = ordinary(scope)?;
+    set_proto(scope, message_event_proto, event_proto)?;
+    def_brand(scope, message_event_proto, string_proto, "MessageEvent")?;
+    let message_event_ctor = def_constructible_interface(
+        scope,
+        "MessageEvent",
+        1,
+        N_DOM_EVENT,
+        message_event_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+    let storage_event_proto = ordinary(scope)?;
+    set_proto(scope, storage_event_proto, event_proto)?;
+    def_brand(scope, storage_event_proto, string_proto, "StorageEvent")?;
+    let storage_event_ctor = def_constructible_interface(
+        scope,
+        "StorageEvent",
+        1,
+        N_DOM_EVENT,
+        storage_event_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+    let text_event_proto = ordinary(scope)?;
+    set_proto(scope, text_event_proto, ui_event_proto)?;
+    def_brand(scope, text_event_proto, string_proto, "TextEvent")?;
+    let text_event_ctor = def_constructible_interface(
+        scope,
+        "TextEvent",
+        1,
+        N_UI_EVENT,
+        text_event_proto,
+        function_proto,
+        Some(ui_event_ctor),
+    )?;
+    let device_motion_proto = ordinary(scope)?;
+    set_proto(scope, device_motion_proto, event_proto)?;
+    def_brand(
+        scope,
+        device_motion_proto,
+        string_proto,
+        "DeviceMotionEvent",
+    )?;
+    let device_motion_ctor = def_constructible_interface(
+        scope,
+        "DeviceMotionEvent",
+        1,
+        N_DOM_EVENT,
+        device_motion_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+    let device_orientation_proto = ordinary(scope)?;
+    set_proto(scope, device_orientation_proto, event_proto)?;
+    def_brand(
+        scope,
+        device_orientation_proto,
+        string_proto,
+        "DeviceOrientationEvent",
+    )?;
+    let device_orientation_ctor = def_constructible_interface(
+        scope,
+        "DeviceOrientationEvent",
+        1,
+        N_DOM_EVENT,
+        device_orientation_proto,
+        function_proto,
+        Some(event_ctor),
+    )?;
+    for (name, ctor) in [
+        ("UIEvent", ui_event_ctor),
+        ("FocusEvent", focus_event_ctor),
+        ("MouseEvent", mouse_event_ctor),
+        ("WheelEvent", wheel_event_ctor),
+        ("KeyboardEvent", keyboard_event_ctor),
+        ("CompositionEvent", composition_event_ctor),
+        ("InputEvent", input_event_ctor),
+        ("ErrorEvent", error_event_ctor),
+        ("TouchEvent", touch_event_ctor),
+        ("BeforeUnloadEvent", before_unload_ctor),
+        ("DragEvent", drag_event_ctor),
+        ("HashChangeEvent", hash_change_ctor),
+        ("MessageEvent", message_event_ctor),
+        ("StorageEvent", storage_event_ctor),
+        ("TextEvent", text_event_ctor),
+        ("DeviceMotionEvent", device_motion_ctor),
+        ("DeviceOrientationEvent", device_orientation_ctor),
+    ] {
+        def_gc(scope, global, name, ctor, true, false, true)?;
+    }
 
     let array_proto = scope.handle_from_named_root::<JsCell>("array.proto")?;
     let listeners = scope.alloc_with(|token| {
@@ -16166,6 +17124,37 @@ pub(crate) fn install_dom(
     // `Document.head` answers from the receiver's own tree, so a second
     // document (`DOMParser`, `createHTMLDocument`) reports its own head.
     def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
+    // WHATWG DOM §4.5 metadata and browsing-context members. `URL` and
+    // `documentURI` are `"about:blank"` (no URL is modelled), `compatMode`
+    // is always `"CSS1Compat"`, `characterSet`/`charset`/`inputEncoding`
+    // are `"UTF-8"`, and `location`/`defaultView` are `null` (no browsing
+    // context). `contentType` answers from the host's per-document metadata.
+    for (key, id) in [
+        ("URL", N_DOM_URL),
+        ("documentURI", N_DOM_DOCUMENT_URI),
+        ("compatMode", N_DOM_COMPAT_MODE),
+        ("characterSet", N_DOM_CHARACTER_SET),
+        ("charset", N_DOM_CHARACTER_SET),
+        ("inputEncoding", N_DOM_CHARACTER_SET),
+        ("contentType", N_DOM_CONTENT_TYPE),
+        ("location", N_DOM_LOCATION),
+        ("defaultView", N_DOM_DEFAULT_VIEW),
+    ] {
+        def_accessor(scope, document_proto, key, id, function_proto)?;
+    }
+    // `XMLDocument.prototype` (WHATWG DOM §4.5): the interface of
+    // `createDocument` results. Inherits `Document.prototype`; only the host
+    // creates instances, so the constructor stays illegal.
+    let xml_document_proto = ordinary(scope)?;
+    set_proto(scope, xml_document_proto, document_proto)?;
+    def_brand(scope, xml_document_proto, string_proto, "XMLDocument")?;
+    let xml_document_ctor = def_interface(
+        scope,
+        "XMLDocument",
+        xml_document_proto,
+        function_proto,
+        Some(document_ctor),
+    )?;
     def_gc_key(
         scope,
         cache,
@@ -16182,6 +17171,17 @@ pub(crate) fn install_dom(
     // conventional aliases point at it directly (WHATWG HTML §7.3).
     def_gc(scope, global, "window", global, false, true, false)?;
     def_gc(scope, global, "self", global, false, true, false)?;
+    // `window.event` (WHATWG HTML §7.3, `[Replaceable] readonly any event`):
+    // an own data property, initially `undefined`, replaced by author script
+    // and refreshed only from `undefined` by `dom_dispatch_path`.
+    scope.mutate_cell(global, |cell, _token| {
+        let mut prop = Prop::data(Key::Str("event".to_owned()), Slot::undef().imm);
+        prop.accessor = false;
+        prop.writable = true;
+        prop.enumerable = true;
+        prop.configurable = true;
+        cell.props.push(prop);
+    })?;
     // `Window` is an `EventTarget` (WHATWG HTML §7.3, WHATWG DOM §2.7). The
     // global has no host handle, so these register in the shared listener
     // registry under `window_event::WINDOW_TARGET_KEY`.
@@ -16244,6 +17244,7 @@ pub(crate) fn install_dom(
         ("Text", text_ctor),
         ("Comment", comment_ctor),
         ("Document", document_ctor),
+        ("XMLDocument", xml_document_ctor),
         ("DocumentFragment", fragment_ctor),
         ("ShadowRoot", shadow_root_ctor),
         ("DocumentType", doctype_ctor),
@@ -16271,6 +17272,7 @@ pub(crate) fn install_dom(
         ("Attr", attr_ctor),
         ("NamedNodeMap", named_node_map_ctor),
         ("DOMStringMap", string_map_ctor),
+        ("CSSStyleDeclaration", style_ctor),
     ] {
         def_gc(scope, global, name, ctor, true, false, true)?;
     }
@@ -16321,8 +17323,27 @@ pub(crate) fn install_dom(
         attr_proto: scope.root(attr_proto)?,
         named_node_map_proto: scope.root(named_node_map_proto)?,
         string_map_proto: scope.root(string_map_proto)?,
+        style_proto: scope.root(style_proto)?,
         event_proto: scope.root(event_proto)?,
         custom_event_proto: scope.root(custom_event_proto)?,
+        ui_event_proto: scope.root(ui_event_proto)?,
+        focus_event_proto: scope.root(focus_event_proto)?,
+        mouse_event_proto: scope.root(mouse_event_proto)?,
+        wheel_event_proto: scope.root(wheel_event_proto)?,
+        keyboard_event_proto: scope.root(keyboard_event_proto)?,
+        composition_event_proto: scope.root(composition_event_proto)?,
+        input_event_proto: scope.root(input_event_proto)?,
+        error_event_proto: scope.root(error_event_proto)?,
+        touch_event_proto: scope.root(touch_event_proto)?,
+        before_unload_proto: scope.root(before_unload_proto)?,
+        drag_event_proto: scope.root(drag_event_proto)?,
+        hash_change_proto: scope.root(hash_change_proto)?,
+        message_event_proto: scope.root(message_event_proto)?,
+        storage_event_proto: scope.root(storage_event_proto)?,
+        text_event_proto: scope.root(text_event_proto)?,
+        device_motion_proto: scope.root(device_motion_proto)?,
+        device_orientation_proto: scope.root(device_orientation_proto)?,
+        xml_document_proto: scope.root(xml_document_proto)?,
         event_target_proto: scope.root(event_target_proto)?,
         dom_exception_proto: scope.root(dom_exception_proto)?,
         listeners: scope.root(listeners)?,
@@ -18532,6 +19553,18 @@ pub(crate) fn def_accessor_pair<'gc>(
     def_accessor_pair_key(scope, obj, Key::Str(key.to_owned()), getter, setter)
 }
 
+/// [`def_accessor_pair`] with enumerable accessors, for the window-linked
+/// event handlers enumerated by `Body-FrameSet-Event-Handlers`.
+fn def_enumerable_accessor_pair<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+) -> Result<(), GcError> {
+    def_accessor_pair_key_enumerable(scope, obj, Key::Str(key.to_owned()), getter, setter, true)
+}
+
 fn def_accessor_pair_key<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
@@ -18539,11 +19572,26 @@ fn def_accessor_pair_key<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
+    def_accessor_pair_key_enumerable(scope, obj, key, getter, setter, false)
+}
+
+/// [`def_accessor_pair_key`] with an enumerable flag. Web IDL interface
+/// members are enumerable, but this tier keeps historical non-enumerable
+/// accessors everywhere except the window-linked event handlers, whose
+/// enumeration `Body-FrameSet-Event-Handlers` pins.
+fn def_accessor_pair_key_enumerable<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: Key,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+    enumerable: bool,
+) -> Result<(), GcError> {
     scope.mutate_cell(obj, |cell, token| {
         let mut prop = Prop::data(key, value::undef());
         prop.accessor = true;
         prop.writable = false;
-        prop.enumerable = false;
+        prop.enumerable = enumerable;
         prop.configurable = true;
         if let Some(getter) = getter {
             prop.getter = token.field(getter);

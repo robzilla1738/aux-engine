@@ -1,0 +1,12 @@
+
+thread 'concurrent_satb_p99_stw_pause_is_below_half_millisecond' (35876188) panicked at crates/ae-gc/tests/satb_latency.rs:122:5:
+measured SATB p99 17.435125ms exceeds 0.5 ms (p50 1.33325ms, max 174.660833ms)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    concurrent_satb_p99_stw_pause_is_below_half_millisecond
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
+
+error: test failed, to rerun pass `-p ae-gc --test satb_latency`

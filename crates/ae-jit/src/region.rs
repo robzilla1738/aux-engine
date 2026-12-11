@@ -286,6 +286,39 @@ pub(crate) fn plan(
             }
         }
     }
+    // Phase 2: mid-function value regions. Phase 1 found nothing anywhere
+    // in this function, so no existing plan is shadowed: a pure run of value
+    // ops with a single live-out is computed by the leaf while Tier 0
+    // continues at the op after the run. This covers the corpus-dominant
+    // shape of a call's inline-computed arguments (`assert.sameValue(a + b, c)`),
+    // where the call itself must stay interpreted but its argument values are
+    // exact integers. A phase-2 failure keeps the phase-1 refusal verbatim,
+    // so unavailable messages are stable unless coverage was actually added.
+    // Among the candidates the fewest-guard plan wins (a guard-free run
+    // always completes, while a guard may bail), then the later start: it
+    // skips fewer ops and never duplicates a binding read Tier 0 just
+    // performed.
+    if let Some(live) = value_live_in(func) {
+        let mut best: Option<RegionPlan> = None;
+        for start in 0..func.ops.len() {
+            if let Ok(plan) = value_region(function, func, constants, start, &live) {
+                // The longest run from one start already won inside
+                // `value_region`; across starts prefer fewer guards, and
+                // among those the later start.
+                let better = best.as_ref().is_none_or(|current: &RegionPlan| {
+                    plan.region.guards.len() < current.region.guards.len()
+                        || (plan.region.guards.len() == current.region.guards.len()
+                            && plan.region.start_pc > current.region.start_pc)
+                });
+                if better {
+                    best = Some(plan);
+                }
+            }
+        }
+        if let Some(plan) = best {
+            return Ok(plan);
+        }
+    }
     Err(first.unwrap_or(UnsupportedReason::NoRegion))
 }
 
@@ -1097,6 +1130,804 @@ fn prefix_write(op: &Op) -> Option<u32> {
     }
 }
 
+/// Register footprint of one op for value-region liveness.
+///
+/// `reads` must name every register the op may observe: a missed read is a
+/// soundness hole (a skipped write Tier 0 would re-read as stale). `writes`
+/// may under-approximate: an unlisted write only keeps a register live, which
+/// refuses more candidates, never fewer. `include` is whether a value region
+/// may skip the op: pure value computations and guarded reads only.
+struct Footprint {
+    reads: Vec<u32>,
+    writes: Vec<u32>,
+    include: bool,
+}
+
+/// Classifies `op` for value-region planning. Total: every opcode has a
+/// footprint, so liveness never misses a register a skipped write could
+/// poison. `DynamicImport::options` may be the `u32::MAX` absent sentinel,
+/// which is not a register and is filtered by the caller.
+#[allow(clippy::too_many_lines)]
+fn footprint(op: &Op, constants: &[Constant]) -> Footprint {
+    let mut footprint = Footprint {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        include: false,
+    };
+    match *op {
+        Op::Nop => footprint.include = true,
+        Op::LoadConst { dst, idx } => {
+            footprint.writes.push(dst);
+            footprint.include = matches!(
+                constants.get(usize::try_from(idx).unwrap_or(usize::MAX)),
+                Some(Constant::Number(_) | Constant::String(_))
+            );
+        }
+        Op::LoadArg { dst, .. }
+        | Op::LoadUndef { dst }
+        | Op::LoadNull { dst }
+        | Op::LoadBool { dst, .. }
+        | Op::LoadThis { dst }
+        | Op::LoadNewTarget { dst }
+        | Op::LoadImportMeta { dst }
+        | Op::ArgsRest { dst, .. }
+        | Op::MakeArguments { dst }
+        | Op::LoadException { dst }
+        | Op::LoadCompletion { dst }
+        | Op::FreshPrivate { dst }
+        | Op::ResolveNameRef { dst, .. }
+        | Op::TemplateObject { dst, .. }
+        | Op::Object { dst }
+        | Op::Array { dst }
+        | Op::CallName { dst, .. }
+        | Op::Closure { dst, .. }
+        | Op::SuperCall { dst }
+        | Op::RegExp { dst, .. }
+        | Op::Callee { dst }
+        | Op::TypeofName { dst, .. }
+        | Op::DeleteName { dst, .. }
+        | Op::GetName { dst, .. } => {
+            footprint.writes.push(dst);
+            footprint.include = matches!(op, Op::LoadArg { .. } | Op::GetName { .. });
+        }
+        Op::SetCompletion { src }
+        | Op::SetName { src, .. }
+        | Op::SetVarName { src, .. }
+        | Op::InitName { src, .. }
+        | Op::CheckStaticKey { key: src }
+        | Op::RequireCoercible { src }
+        | Op::Arg { src }
+        | Op::SpreadArg { src }
+        | Op::SpreadDirect { src }
+        | Op::JumpIf { src, .. }
+        | Op::Return { src }
+        | Op::Throw { src } => {
+            footprint.reads.push(src);
+        }
+        Op::Move { dst, src } | Op::Un { dst, src, .. } => {
+            footprint.reads.push(src);
+            footprint.writes.push(dst);
+            footprint.include = true;
+        }
+        Op::Bin {
+            dst, left, right, ..
+        } => {
+            footprint.reads.push(left);
+            footprint.reads.push(right);
+            footprint.writes.push(dst);
+            footprint.include = true;
+        }
+        Op::GetNameRef { dst, ref_obj, .. } => {
+            footprint.reads.push(ref_obj);
+            footprint.writes.push(dst);
+        }
+        Op::SetNameRef { ref_obj, src, .. } => {
+            footprint.reads.push(ref_obj);
+            footprint.reads.push(src);
+        }
+        Op::GetPropMemo { dst, obj, key, ck } => {
+            footprint.reads.push(obj);
+            footprint.reads.push(key);
+            footprint.writes.push(dst);
+            footprint.writes.push(ck);
+        }
+        Op::ToPropKey { dst, src }
+        | Op::UsingAcquire { dst, src }
+        | Op::UsingAcquireAsync { dst, src }
+        | Op::GetAsyncIterator { dst, src }
+        | Op::Await { dst, src }
+        | Op::Yield { dst, src, .. } => {
+            footprint.reads.push(src);
+            footprint.writes.push(dst);
+        }
+        Op::GetProp { dst, obj, .. } => {
+            // The key register is not a value read: the region carries the
+            // key as compile-time text (like the suffix planner), so Tier 0
+            // never observes it. Only the base must be live at entry.
+            footprint.reads.push(obj);
+            footprint.writes.push(dst);
+            footprint.include = true;
+        }
+        Op::SetProp { obj, key, src }
+        | Op::DefGetter { obj, key, src, .. }
+        | Op::DefSetter { obj, key, src, .. }
+        | Op::DefMethod { obj, key, src, .. } => {
+            footprint.reads.push(obj);
+            footprint.reads.push(key);
+            footprint.reads.push(src);
+        }
+        Op::SetProto { obj, proto } => {
+            footprint.reads.push(obj);
+            footprint.reads.push(proto);
+        }
+        Op::DelProp { dst, obj, key } => {
+            footprint.reads.push(obj);
+            footprint.reads.push(key);
+            footprint.writes.push(dst);
+        }
+        Op::ArrayElem { arr, src } | Op::SpreadArr { arr, src } => {
+            footprint.reads.push(arr);
+            footprint.reads.push(src);
+        }
+        Op::ArrayHole { arr } | Op::EnterWith { obj: arr } => {
+            footprint.reads.push(arr);
+        }
+        Op::SpreadObj { obj, src } => {
+            footprint.reads.push(obj);
+            footprint.reads.push(src);
+        }
+        Op::Call {
+            dst,
+            callee,
+            this_reg,
+            ..
+        } => {
+            footprint.reads.push(callee);
+            footprint.reads.push(this_reg);
+            footprint.writes.push(dst);
+        }
+        Op::SetHome { func, home } => {
+            footprint.reads.push(func);
+            footprint.reads.push(home);
+        }
+        Op::Dispose { method, value } => {
+            footprint.reads.push(method);
+            footprint.reads.push(value);
+        }
+        // Decorator initializers call user code and discard the results.
+        // The reads stay live; the op itself is never a pure value skip.
+        Op::RunInitializers { arr, this_reg } => {
+            footprint.reads.push(arr);
+            footprint.reads.push(this_reg);
+        }
+        Op::ForInNext { dst, iter, .. } => {
+            footprint.reads.push(iter);
+            footprint.writes.push(dst);
+        }
+        Op::GetIterator { dst, next, src } => {
+            footprint.reads.push(next);
+            footprint.reads.push(src);
+            footprint.writes.push(dst);
+        }
+        Op::IterStep {
+            dst, iter, next, ..
+        } => {
+            footprint.reads.push(iter);
+            footprint.reads.push(next);
+            footprint.writes.push(dst);
+        }
+        Op::IterClose { iter } => {
+            footprint.reads.push(iter);
+        }
+        Op::ForIn { dst, obj } => {
+            footprint.reads.push(obj);
+            footprint.writes.push(dst);
+        }
+        Op::DisposeAsync {
+            method,
+            value,
+            scratch,
+        } => {
+            footprint.reads.push(method);
+            footprint.reads.push(value);
+            footprint.writes.push(scratch);
+        }
+        Op::GetSuper { dst, key } => {
+            footprint.reads.push(key);
+            footprint.writes.push(dst);
+        }
+        Op::SetSuper { key, src } => {
+            footprint.reads.push(key);
+            footprint.reads.push(src);
+        }
+        Op::GetSuperMemo { dst, key, ck } => {
+            footprint.reads.push(key);
+            footprint.writes.push(dst);
+            footprint.writes.push(ck);
+        }
+        Op::SetSuperMemo { key, ck, src } => {
+            footprint.reads.push(key);
+            footprint.reads.push(ck);
+            footprint.reads.push(src);
+        }
+        Op::RestObj { dst, src, keys } => {
+            footprint.reads.push(src);
+            footprint.reads.push(keys);
+            footprint.writes.push(dst);
+        }
+        Op::DynamicImport {
+            dst, src, options, ..
+        } => {
+            footprint.reads.push(src);
+            // `u32::MAX` means the options expression was absent: it names
+            // no register and is filtered by the caller.
+            footprint.reads.push(options);
+            footprint.writes.push(dst);
+        }
+        Op::ClassHeritage { dst, super_reg } => {
+            footprint.reads.push(super_reg);
+            footprint.writes.push(dst);
+        }
+        // No register operands, or never part of a value run.
+        Op::Jump { .. }
+        | Op::ArgMark
+        | Op::Unwind { .. }
+        | Op::Try { .. }
+        | Op::TryEnd
+        | Op::FinallyEnd
+        | Op::RaiseSuperDelete
+        | Op::RaiseAssignTarget
+        | Op::EnterEnv
+        | Op::EnterVarEnv
+        | Op::LeaveEnv
+        | Op::Declare { .. }
+        | Op::Debugger
+        | Op::GeneratorStart => {}
+    }
+    footprint
+}
+
+/// Live-in registers at every `pc`: a register whose value at `pc` may be
+/// read later. `None` refuses value regions for the whole function: a `try`
+/// family op (handlers observe registers outside linear flow), an async or
+/// generator body (the frame suspends), or liveness that does not settle.
+///
+/// Over-approximating liveness only refuses candidates; under-approximating
+/// would let Tier 0 re-read a stale skipped write, so every successor edge
+/// (jumps, iterator exits, `try` is refused above) joins with a union.
+fn value_live_in(func: &ByteFunc) -> Option<Vec<Vec<bool>>> {
+    if func.is_async || func.is_generator {
+        return None;
+    }
+    if func.ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::Try { .. } | Op::TryEnd | Op::FinallyEnd | Op::Unwind { .. }
+        )
+    }) {
+        return None;
+    }
+    let len = func.ops.len();
+    // Size the sets by the largest register index any footprint names. Real
+    // frames are dense in the opcode stream, so this stays small; an index
+    // the footprints never name can never be a live-out or a guard input.
+    let mut registers = 0_usize;
+    for op in &func.ops {
+        let print = footprint(op, &[]);
+        for register in print.reads.into_iter().chain(print.writes) {
+            registers = registers.max(usize::try_from(register).unwrap_or(0).saturating_add(1));
+        }
+    }
+    let mut live_in = vec![vec![false; registers]; len.saturating_add(1)];
+    // Successors of every op: fallthrough plus every explicit target.
+    let successor = |pc: usize| -> Vec<usize> {
+        let Some(op) = func.ops.get(pc) else {
+            return Vec::new();
+        };
+        let mut successors = Vec::new();
+        let fallthrough = matches!(
+            op,
+            Op::Return { .. } | Op::Throw { .. } | Op::Jump { .. } | Op::Unwind { .. }
+        );
+        if !fallthrough && pc < len {
+            successors.push(pc + 1);
+        }
+        let mut target = |pc: u32| {
+            if let Ok(target) = usize::try_from(pc)
+                && target <= len
+            {
+                successors.push(target);
+            }
+        };
+        match *op {
+            Op::Jump { pc } | Op::JumpIf { pc, .. } => target(pc),
+            Op::ForInNext { done_pc, .. } | Op::IterStep { done_pc, .. } => target(done_pc),
+            _ => {}
+        }
+        successors
+    };
+    // Backward dataflow to a fixpoint. Straight-line code settles in one
+    // pass; loops iterate until no set changes. The cap only bounds
+    // pathological functions; hitting it refuses value regions, never an
+    // unsound plan.
+    for _ in 0..=len {
+        let mut changed = false;
+        for pc in (0..len).rev() {
+            let Some(op) = func.ops.get(pc) else {
+                continue;
+            };
+            // Liveness needs only the register footprint, which never
+            // depends on the constant pool; `include` is ignored here.
+            let print = footprint(op, &[]);
+            let mut live = vec![false; registers];
+            for next in successor(pc) {
+                if let Some(set) = live_in.get(next) {
+                    for (slot, live) in live.iter_mut().zip(set.iter()) {
+                        *slot |= *live;
+                    }
+                }
+            }
+            for write in print.writes {
+                if let Some(slot) = usize::try_from(write)
+                    .ok()
+                    .and_then(|index| live.get_mut(index))
+                {
+                    *slot = false;
+                }
+            }
+            for read in print.reads {
+                if let Some(slot) = usize::try_from(read)
+                    .ok()
+                    .and_then(|index| live.get_mut(index))
+                {
+                    *slot = true;
+                }
+            }
+            if live_in[pc] != live {
+                live_in[pc] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some(live_in);
+        }
+    }
+    None
+}
+
+/// Plans a mid-function value region starting at `start`: a run of pure value
+/// ops whose single live-out the leaf computes while Tier 0 continues at the
+/// op after the run (`live` is [`value_live_in`] for the function).
+///
+/// Every guard is anchored at the region entry with an empty safepoint, so a
+/// failure replays the whole run in Tier 0: no skipped op has run yet, and
+/// the skipped ops are pure (arithmetic over guarded registers and guarded
+/// declarative reads), so replaying them observes exactly the values the
+/// guards proved. A `GetName` reads only a frame-local declarative binding
+/// (every outer scope, `with` base, uninitialized binding, or module alias
+/// bails typed, like the suffix planner's property guards); a `GetProp` is
+/// the same own-int32-data-property inline cache the suffix planner proves.
+///
+/// The single-live-out rule is what makes resuming sound: every register the
+/// run wrote that Tier 0 may later read is exactly the register the leaf
+/// returns, and Tier 0 writes it before continuing. All other skipped writes
+/// are dead at the resume point. In particular a run ending at an `ArgMark`
+/// resumes with Tier 0 re-pushing exactly the computed register, and a run
+/// ending at a binding write resumes with Tier 0 performing that write.
+#[allow(clippy::too_many_lines)]
+fn value_region(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+    start: usize,
+    live: &[Vec<bool>],
+) -> Result<RegionPlan, UnsupportedReason> {
+    let bound = func.ops.len();
+    // Extend the pure run. The first op must be includable, and the run must
+    // contain a value the leaf replaces (arithmetic, a guarded read, or a
+    // guarded property read): a run of bare loads computes nothing.
+    let mut end = start;
+    while end < bound {
+        let Some(op) = func.ops.get(end) else {
+            break;
+        };
+        if !footprint(op, constants).include {
+            break;
+        }
+        end += 1;
+    }
+    if end == start {
+        return Err(UnsupportedReason::NoRegion);
+    }
+    // Longest valid resume first: every register the run wrote that is live
+    // at the resume point must be exactly one register, the live-out. A
+    // shorter resume is attempted when a longer one fails to lower, so an
+    // inexact operation later in the run does not hide an exact prefix.
+    let mut best: Option<UnsupportedReason> = None;
+    for resume in (start + 1..=end).rev() {
+        if resume >= bound {
+            continue;
+        }
+        let Some(live_at) = live.get(resume) else {
+            continue;
+        };
+        let mut live_out = None;
+        let mut multiple = false;
+        for (register, live) in live_at.iter().enumerate() {
+            if !live {
+                continue;
+            }
+            let register = u32::try_from(register).unwrap_or(u32::MAX);
+            if !written_in(func, constants, start, resume, register) {
+                continue;
+            }
+            if live_out.is_some() {
+                multiple = true;
+                break;
+            }
+            live_out = Some(register);
+        }
+        // Zero live-outs computes nothing observable; several need a leaf
+        // result each, which the single-value ABI cannot carry. A shorter
+        // resume may still be valid, so keep scanning.
+        if multiple {
+            continue;
+        }
+        let Some(return_register) = live_out else {
+            continue;
+        };
+        match lower_value_region(function, func, constants, start, resume, return_register) {
+            Ok(plan) => return Ok(plan),
+            Err(reason) => {
+                best.get_or_insert(reason);
+            }
+        }
+    }
+    Err(best.unwrap_or(UnsupportedReason::NoRegion))
+}
+
+/// Whether `register` is written anywhere in `[start, resume)`.
+///
+/// This reuses [`footprint`]'s write sets, so a write the classifier names is
+/// a write this test sees: the two cannot disagree about what the run wrote.
+fn written_in(
+    func: &ByteFunc,
+    constants: &[Constant],
+    start: usize,
+    resume: usize,
+    register: u32,
+) -> bool {
+    func.ops.get(start..resume).is_some_and(|ops| {
+        ops.iter()
+            .any(|op| footprint(op, constants).writes.contains(&register))
+    })
+}
+
+/// Guards a live-in register read: a register the run has not defined is an
+/// `Int32` guard input anchored at the region entry. A register the run
+/// already defined needs no guard; its symbolic value is in the shape.
+#[allow(clippy::too_many_arguments)]
+fn guard_live_register(
+    register: u32,
+    pc: u32,
+    entry: u32,
+    bound: usize,
+    defined: &[bool],
+    value_arg: &mut [Option<u32>],
+    guards: &mut Vec<GuardSite>,
+    next_arg: &mut u32,
+) -> Result<(), UnsupportedReason> {
+    if !in_bounds(register, bound) {
+        return Err(UnsupportedReason::RegisterOutOfRange { pc, register });
+    }
+    let slot = usize::try_from(register).unwrap_or(usize::MAX);
+    if defined.get(slot).copied().unwrap_or(true) {
+        return Ok(());
+    }
+    if value_arg.get(slot).copied().flatten().is_none() {
+        let arg = u8::try_from(*next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
+        *next_arg = next_arg
+            .checked_add(1)
+            .ok_or(UnsupportedReason::TooManyArguments)?;
+        if let Some(cell) = value_arg.get_mut(slot) {
+            *cell = Some(u32::from(arg));
+        }
+        guards.push(GuardSite {
+            pc: entry,
+            guard: Guard::Int32 {
+                source: ValueSource::Register(register),
+                arg: u32::from(arg),
+            },
+            slots: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+/// Lowers the pure run `[start, resume)` to a leaf computing `return_register`.
+///
+/// Guard placement mirrors the prefix planner, widened to bindings and
+/// properties: a register read before the run defines it is an `Int32`
+/// register guard, a `LoadArg` an argument guard, a `GetName` a binding
+/// guard, and a `GetProp` an own-int32-property guard whose key is the
+/// in-run string load (exactly the suffix planner's key rule). Every guard
+/// is anchored at the region entry with an empty safepoint: the run is pure,
+/// so replaying it from the entry observes the guarded values.
+#[allow(clippy::too_many_lines)]
+fn lower_value_region(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+    start: usize,
+    resume: usize,
+    return_register: u32,
+) -> Result<RegionPlan, UnsupportedReason> {
+    let bound = func.ops.len();
+    let Some(ops) = func.ops.get(start..resume) else {
+        return Err(UnsupportedReason::NoRegion);
+    };
+    // The lowered range must replace a value Tier 0 would compute
+    // (arithmetic, a guarded read, or a guarded property read): a run of
+    // bare loads guards without compiling, and the tier must never report
+    // compilation for every function.
+    if !ops
+        .iter()
+        .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. } | Op::GetProp { .. }))
+    {
+        return Err(UnsupportedReason::NoRegion);
+    }
+    let entry = pc_of(start);
+    let mut guards = Vec::new();
+    let mut value_arg: Vec<Option<u32>> = vec![None; bound];
+    let mut property_reads: Vec<(usize, u32)> = Vec::new();
+    let mut argument_reads: Vec<(usize, u32)> = Vec::new();
+    let mut name_reads: Vec<(usize, u32, u32)> = Vec::new();
+    let mut defined = vec![false; bound];
+    let mut strings: Vec<Option<String>> = vec![None; bound];
+    let mut string_pc: Vec<Option<usize>> = vec![None; bound];
+    let mut used_key_load: Vec<usize> = Vec::new();
+    let mut next_arg = 0_u32;
+    // A read of a register the run has not written is a guard input. The
+    // base of a `GetProp` must be such a live-in: the leaf carries integers
+    // only, so an object value never crosses the ABI.
+    for (offset, op) in ops.iter().enumerate() {
+        let index = start + offset;
+        let pc = pc_of(index);
+        match op {
+            Op::Nop => {}
+            Op::LoadConst { dst, idx } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                match constants.get(usize::try_from(*idx).unwrap_or(usize::MAX)) {
+                    Some(Constant::Number(_)) => {
+                        // A redefined register drops its stale string key:
+                        // the key the region resolves must be the string
+                        // this run loaded, never a value the compiler left
+                        // behind. Registers are monotonically allocated, so
+                        // this only fires on compiler reuse, but the rule is
+                        // free and exact.
+                        strings[slot] = None;
+                        string_pc[slot] = None;
+                    }
+                    Some(Constant::String(text)) => {
+                        strings[slot] = Some(text.clone());
+                        string_pc[slot] = Some(index);
+                    }
+                    _ => return Err(UnsupportedReason::NonNumericConstant { pc }),
+                }
+                defined[slot] = true;
+            }
+            Op::LoadArg {
+                dst,
+                index: frame_index,
+            } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                let arg =
+                    u8::try_from(next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
+                next_arg = next_arg
+                    .checked_add(1)
+                    .ok_or(UnsupportedReason::TooManyArguments)?;
+                guards.push(GuardSite {
+                    pc: entry,
+                    guard: Guard::Int32 {
+                        source: ValueSource::Argument(*frame_index),
+                        arg: u32::from(arg),
+                    },
+                    slots: Vec::new(),
+                });
+                argument_reads.push((index, u32::from(arg)));
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                defined[slot] = true;
+            }
+            Op::GetName { dst, name } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                let arg =
+                    u8::try_from(next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
+                next_arg = next_arg
+                    .checked_add(1)
+                    .ok_or(UnsupportedReason::TooManyArguments)?;
+                guards.push(GuardSite {
+                    pc: entry,
+                    guard: Guard::Int32 {
+                        source: ValueSource::Name(*name),
+                        arg: u32::from(arg),
+                    },
+                    slots: Vec::new(),
+                });
+                name_reads.push((index, *dst, u32::from(arg)));
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                defined[slot] = true;
+            }
+            Op::GetProp { dst, obj, key } => {
+                if !in_bounds(*obj, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *obj });
+                }
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                if defined[usize::try_from(*obj).unwrap_or(usize::MAX)] {
+                    return Err(UnsupportedReason::Lowering { pc });
+                }
+                let text = constant_key(*key, &strings, &string_pc, &mut used_key_load, bound, pc)?;
+                let arg =
+                    u8::try_from(next_arg).map_err(|_| UnsupportedReason::TooManyArguments)?;
+                next_arg = next_arg
+                    .checked_add(1)
+                    .ok_or(UnsupportedReason::TooManyArguments)?;
+                guards.push(GuardSite {
+                    pc: entry,
+                    guard: Guard::OwnInt32Property {
+                        source: ValueSource::Register(*obj),
+                        key: text,
+                        arg: u32::from(arg),
+                    },
+                    slots: Vec::new(),
+                });
+                property_reads.push((index, u32::from(arg)));
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                defined[slot] = true;
+            }
+            Op::Move { dst, src } | Op::Un { dst, src, .. } => {
+                guard_live_register(
+                    *src,
+                    pc,
+                    entry,
+                    bound,
+                    &defined,
+                    &mut value_arg,
+                    &mut guards,
+                    &mut next_arg,
+                )?;
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                // A redefined register drops its stale string key: the key
+                // the suffix planner resolves must be the string this run
+                // loaded, never a value an earlier iteration left behind.
+                // Registers are monotonically allocated, so this only fires
+                // on compiler reuse, but the rule is free and exact.
+                strings[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
+                string_pc[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
+                defined[usize::try_from(*dst).unwrap_or(usize::MAX)] = true;
+            }
+            Op::Bin {
+                dst, left, right, ..
+            } => {
+                guard_live_register(
+                    *left,
+                    pc,
+                    entry,
+                    bound,
+                    &defined,
+                    &mut value_arg,
+                    &mut guards,
+                    &mut next_arg,
+                )?;
+                guard_live_register(
+                    *right,
+                    pc,
+                    entry,
+                    bound,
+                    &defined,
+                    &mut value_arg,
+                    &mut guards,
+                    &mut next_arg,
+                )?;
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                strings[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
+                string_pc[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
+                defined[usize::try_from(*dst).unwrap_or(usize::MAX)] = true;
+            }
+            _ => {
+                return Err(UnsupportedReason::Opcode {
+                    pc,
+                    op: format!("{op:?}")
+                        .chars()
+                        .take_while(|ch| *ch != ' ')
+                        .collect(),
+                });
+            }
+        }
+    }
+    // Lower the run with guard inputs seeded as leaf arguments.
+    let mut cells = vec![None; bound];
+    for (register, arg) in value_arg.iter().enumerate() {
+        if let Some(arg) = *arg {
+            let Ok(arg) = u8::try_from(arg) else {
+                return Err(UnsupportedReason::TooManyArguments);
+            };
+            cells[register] = Some(Sym::Arg(arg));
+        }
+    }
+    let mut shape = Shape::region(bound, cells, property_reads, argument_reads);
+    for (offset, op) in ops.iter().enumerate() {
+        let index = start + offset;
+        let pc = pc_of(index);
+        if let Some((_, dst, arg)) = name_reads.iter().find(|(read, _, _)| *read == index) {
+            let Ok(arg) = u8::try_from(*arg) else {
+                return Err(UnsupportedReason::TooManyArguments);
+            };
+            if !shape.write(*dst, Sym::Arg(arg)) {
+                return Err(UnsupportedReason::Lowering { pc });
+            }
+            continue;
+        }
+        if let Op::LoadConst { idx, .. } = op {
+            let constant = constants.get(usize::try_from(*idx).unwrap_or(usize::MAX));
+            if matches!(constant, Some(Constant::String(_))) {
+                if used_key_load.contains(&index) {
+                    continue;
+                }
+                return Err(UnsupportedReason::NonNumericConstant { pc });
+            }
+        }
+        // `LoadArg` and `GetProp` seed their leaf arguments through
+        // `argument_reads`/`property_reads` inside `record_region`; only
+        // `GetName` (which the shared lowering does not model) is written
+        // directly above.
+        if !shape.record_region(index, op, constants) {
+            return Err(lowering_refusal(pc, op));
+        }
+    }
+    let Some(symbol) = shape.read(return_register) else {
+        return Err(UnsupportedReason::Lowering { pc: entry });
+    };
+    if shape.is_boolean(symbol) {
+        return Err(UnsupportedReason::BooleanResult { pc: entry });
+    }
+    let Some(leaf) = shape.build(symbol) else {
+        return Err(UnsupportedReason::Lowering { pc: entry });
+    };
+    let result = shape.result_kind(symbol);
+    Ok(RegionPlan {
+        region: Tier1Region {
+            function,
+            start_pc: entry,
+            return_pc: pc_of(resume),
+            return_register,
+            result,
+            args: u32::from(leaf.func.arg_count()),
+            guards,
+            stores: Vec::new(),
+        },
+        leaf,
+    })
+}
+
 fn index_of(target: u32, pc: usize) -> Result<usize, UnsupportedReason> {
     usize::try_from(target).map_err(|_| UnsupportedReason::ControlFlow { pc: pc_of(pc) })
 }
@@ -1688,11 +2519,14 @@ pub(crate) fn compile(plan: &RegionPlan) -> Result<ae_codegen::CompiledCode, Uns
 
 #[cfg(test)]
 mod tests {
-    use super::{UnsupportedReason, compile, extent, plan, suffix_branch};
+    use super::{
+        UnsupportedReason, compile, extent, plan, suffix_branch, value_live_in, value_region,
+    };
+    use crate::{Tier1Options, Tier1Path};
     use ae_js_bytecode::{
         BIN_ADD, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_REM,
-        BIN_SEQ, BIN_SHL, BIN_SNE, BIN_SUB, ByteFunc, Constant, Op, UN_MINUS, WHEN_FALSY,
-        WHEN_TRUTHY,
+        BIN_SEQ, BIN_SHL, BIN_SNE, BIN_SUB, ByteFunc, CALL_METHOD, Constant, Op, UN_MINUS,
+        WHEN_FALSY, WHEN_TRUTHY,
     };
     use ae_js_vm::jit::{Guard, ValueSource};
 
@@ -2302,6 +3136,256 @@ mod tests {
             suffix_branch(0, &func, &constants, 0, start),
             Err(UnsupportedReason::IntegerRange { pc: 4 })
         ));
+        Ok(())
+    }
+
+    /// A method call's inline-computed argument: the call stays interpreted,
+    /// but the leaf computes the argument while Tier 0 pushes it.
+    fn method_call_tail() -> (ByteFunc, [Constant; 3]) {
+        let func = make_func(
+            vec![
+                Op::ArgMark,
+                Op::LoadConst { dst: 1, idx: 0 },
+                Op::LoadConst { dst: 2, idx: 1 },
+                Op::Bin {
+                    dst: 3,
+                    op: BIN_ADD,
+                    left: 1,
+                    right: 2,
+                },
+                Op::Arg { src: 3 },
+                Op::LoadConst { dst: 4, idx: 2 },
+                Op::Arg { src: 4 },
+                Op::Call {
+                    dst: 5,
+                    callee: 0,
+                    this_reg: 6,
+                    mode: CALL_METHOD,
+                },
+                Op::Return { src: 5 },
+            ],
+            7,
+            0,
+        );
+        let constants = [
+            Constant::Number(1.0),
+            Constant::Number(2.0),
+            Constant::Number(3.0),
+        ];
+        (func, constants)
+    }
+
+    #[test]
+    fn value_region_plans_a_computed_call_argument() -> Result<(), Box<dyn std::error::Error>> {
+        // Phase 1 cannot plan: the method call is not inlinable and the
+        // straight-line suffix refuses it. Phase 2 computes `1 + 2` with no
+        // guards and resumes at the `Arg` that pushes it.
+        let (func, constants) = method_call_tail();
+        let planned = plan(0, &func, &constants)?;
+        assert_eq!(planned.region.start_pc, 1);
+        assert_eq!(planned.region.return_pc, 4);
+        assert_eq!(planned.region.return_register, 3);
+        assert!(
+            planned.region.guards.is_empty(),
+            "computed call arguments need no guards"
+        );
+        assert!(
+            planned.region.stores.is_empty(),
+            "a value region defers no stores"
+        );
+        assert_eq!(planned.region.args, 0);
+        let code = compile(&planned)?;
+        assert_eq!(ae_codegen::execute(&code, &[])?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn value_region_guards_a_binding_argument() -> Result<(), Box<dyn std::error::Error>> {
+        // `x + 1` where `x` is a binding: starting at the `GetName` guards
+        // the binding itself at entry. `plan` prefers the later start whose
+        // register guard reads the value Tier 0 just loaded, so the
+        // binding-guard shape is asserted through `value_region` directly.
+        let func = make_func(
+            vec![
+                Op::ArgMark,
+                Op::GetName { dst: 1, name: 0 },
+                Op::LoadConst { dst: 2, idx: 0 },
+                Op::Bin {
+                    dst: 3,
+                    op: BIN_ADD,
+                    left: 1,
+                    right: 2,
+                },
+                Op::Arg { src: 3 },
+                Op::Call {
+                    dst: 4,
+                    callee: 0,
+                    this_reg: 5,
+                    mode: CALL_METHOD,
+                },
+                Op::Return { src: 4 },
+            ],
+            6,
+            0,
+        );
+        let Some(live) = value_live_in(&func) else {
+            return Err("a straight-line function settles liveness".into());
+        };
+        let planned = value_region(0, &func, &[Constant::Number(1.0)], 1, &live)?;
+        assert_eq!(planned.region.start_pc, 1);
+        assert_eq!(planned.region.return_pc, 4);
+        assert_eq!(planned.region.return_register, 3);
+        assert_eq!(planned.region.guards.len(), 1);
+        assert!(matches!(
+            planned.region.guards[0].guard,
+            Guard::Int32 {
+                source: ValueSource::Name(0),
+                ..
+            }
+        ));
+        // Every guard is anchored at the entry with an empty safepoint: a
+        // failure replays the pure run from its start.
+        assert_eq!(planned.region.guards[0].pc, 1);
+        assert!(
+            planned.region.guards[0].slots.is_empty(),
+            "entry-anchored guards carry no safepoint"
+        );
+        // Across starts `plan` takes the later one: its register guard reads
+        // the value Tier 0 just loaded instead of re-reading the binding.
+        let planned = plan(0, &func, &[Constant::Number(1.0)])?;
+        assert_eq!(planned.region.start_pc, 2);
+        assert!(matches!(
+            planned.region.guards[0].guard,
+            Guard::Int32 {
+                source: ValueSource::Register(1),
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn value_region_refuses_a_boolean_live_out() -> Result<(), Box<dyn std::error::Error>> {
+        // `1 === 2` consumed by the call is a boolean the leaf cannot carry
+        // in `x0`: the region must refuse instead of publishing `0`/`1`.
+        let (mut func, constants) = method_call_tail();
+        if let Some(Op::Bin { op, .. }) = func.ops.get_mut(3) {
+            *op = BIN_SEQ;
+        }
+        let Some(live) = value_live_in(&func) else {
+            return Err("a straight-line function settles liveness".into());
+        };
+        let reason = value_region(0, &func, &constants, 1, &live);
+        assert!(
+            matches!(reason, Err(UnsupportedReason::BooleanResult { .. })),
+            "{reason:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn value_region_degrades_to_a_shorter_run() -> Result<(), Box<dyn std::error::Error>> {
+        // Two independent computed values both live after the run: no single
+        // resume carries both, so the planner takes the shorter run whose
+        // one live-out Tier 0 still needs.
+        let func = make_func(
+            vec![
+                Op::ArgMark,
+                Op::LoadConst { dst: 1, idx: 0 },
+                Op::LoadConst { dst: 2, idx: 1 },
+                Op::Bin {
+                    dst: 3,
+                    op: BIN_ADD,
+                    left: 1,
+                    right: 2,
+                },
+                Op::LoadConst { dst: 4, idx: 2 },
+                Op::Bin {
+                    dst: 5,
+                    op: BIN_MUL,
+                    left: 3,
+                    right: 4,
+                },
+                Op::Arg { src: 3 },
+                Op::Arg { src: 5 },
+                Op::Call {
+                    dst: 6,
+                    callee: 0,
+                    this_reg: 7,
+                    mode: CALL_METHOD,
+                },
+                Op::Return { src: 6 },
+            ],
+            8,
+            0,
+        );
+        let constants = [
+            Constant::Number(1.0),
+            Constant::Number(2.0),
+            Constant::Number(10.0),
+        ];
+        let planned = plan(0, &func, &constants)?;
+        // `(1 + 2)` is the live-out at the second load; Tier 0 computes
+        // `(r3 * 10)` itself after the resume.
+        assert_eq!(planned.region.start_pc, 1);
+        assert_eq!(planned.region.return_pc, 4);
+        assert_eq!(planned.region.return_register, 3);
+        let code = compile(&planned)?;
+        assert_eq!(ae_codegen::execute(&code, &[])?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn value_region_needs_a_value_op() -> Result<(), Box<dyn std::error::Error>> {
+        // A run of bare loads computes nothing Tier 0 needs: no region.
+        let func = make_func(
+            vec![
+                Op::ArgMark,
+                Op::LoadConst { dst: 1, idx: 0 },
+                Op::Arg { src: 1 },
+                Op::Call {
+                    dst: 2,
+                    callee: 0,
+                    this_reg: 3,
+                    mode: CALL_METHOD,
+                },
+                Op::Return { src: 2 },
+            ],
+            4,
+            0,
+        );
+        let Some(live) = value_live_in(&func) else {
+            return Err("a straight-line function settles liveness".into());
+        };
+        for start in 0..func.ops.len() {
+            assert!(
+                matches!(
+                    value_region(0, &func, &[Constant::Number(1.0)], start, &live),
+                    Err(UnsupportedReason::NoRegion)
+                ),
+                "start {start} planned"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn value_region_computed_arguments_agree_with_the_interpreter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // End to end through the Tier 1 gate: the leaf computes both call
+        // arguments' values where they are inline constants, Tier 0 performs
+        // the method calls, and the completion is exactly the interpreter's.
+        let harness = "var assert = { sameValue: function (a, b) { if (a !== b) { throw new Error('mismatch ' + a + ' ' + b); } } };\n";
+        for (tail, value) in [
+            ("assert.sameValue(1 + 2, 3);", "undefined"),
+            ("var x = 40; assert.sameValue(x + 2, 42);", "undefined"),
+        ] {
+            let source = format!("{harness}{tail}");
+            let run = crate::run(&source, Tier1Options::default())?;
+            assert_eq!(run.path, Tier1Path::Compiled, "{source}");
+            assert!(run.bailouts.is_empty(), "{source}: {:?}", run.bailouts);
+            assert_eq!(run.outcome.value, value, "{source}");
+        }
         Ok(())
     }
 }

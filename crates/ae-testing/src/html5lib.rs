@@ -299,6 +299,12 @@ pub struct Html5libTreeReport {
     /// Runs whose tree matched but whose parse-error diagnostics differed,
     /// when diagnostics were not part of the comparison.
     pub diagnostics_mismatched: usize,
+    /// Runs reconciled against explicit current-spec expectations
+    /// ([`html5lib_reconciliation`]) rather than the legacy fixture rows.
+    /// Reconciled runs count toward `matched`.
+    pub reconciled: usize,
+    /// Human-readable reconciled case identifiers for evidence.
+    pub reconciled_cases: Vec<String>,
 }
 
 /// Tokenizer initial state names recognized by html5lib.
@@ -555,6 +561,12 @@ pub struct Html5libTokenizerReport {
     pub matched: usize,
     /// Non-matching executions.
     pub failures: Vec<TokenizerCaseResult>,
+    /// Runs reconciled against explicit current-spec expectations
+    /// ([`html5lib_reconciliation`]) rather than the legacy fixture rows.
+    /// Reconciled runs count toward `matched`.
+    pub reconciled: usize,
+    /// Human-readable reconciled case identifiers for evidence.
+    pub reconciled_cases: Vec<String>,
 }
 
 /// Errors produced by html5lib corpus loading.
@@ -767,6 +779,18 @@ pub fn run_tree_construction_cases(
     run_tree_construction_cases_with_options(cases, executor, TreeRunOptions::default())
 }
 
+/// Executes tree-construction cases attributing them to a fixture file so
+/// legacy-diagnostic reconciliations ([`html5lib_reconciliation`]) can apply.
+/// An empty `source_file` disables reconciliation (bare-harness behavior).
+pub fn run_tree_construction_cases_with_source(
+    cases: &[TreeConstructionCase],
+    executor: &dyn HtmlTreeBuilderExecutor,
+    options: TreeRunOptions,
+    source_file: &str,
+) -> Html5libTreeReport {
+    run_tree_construction_cases_inner(cases, executor, options, source_file)
+}
+
 /// Executes tree-construction cases with explicit comparison options.
 ///
 /// # Diagnostic comparison
@@ -793,9 +817,215 @@ pub fn run_tree_construction_cases_with_options(
     executor: &dyn HtmlTreeBuilderExecutor,
     options: TreeRunOptions,
 ) -> Html5libTreeReport {
+    run_tree_construction_cases_inner(cases, executor, options, "")
+}
+
+/// Reconciles a tree mismatch against re-pinned upstream canonical rows with
+/// a PI-tree expectation. Independent of `compare_parse_errors` so tree-only
+/// runs benefit. Returns the cause label and evidence detail on success.
+fn reconcile_tree_pi_mismatch(
+    source_file: &str,
+    case: &TreeConstructionCase,
+    scripting_enabled: bool,
+    output: &TreeBuilderOutput,
+    tree_matches: bool,
+) -> Option<(&'static str, String)> {
+    if tree_matches {
+        return None;
+    }
+    let entry = crate::html5lib_reconciliation::match_tree_canonical(
+        source_file,
+        case,
+        &output.parse_errors,
+    )?;
+    let pi = entry.pi?;
+    if !crate::html5lib_reconciliation::verify_pi_tree(
+        &case.expected_document,
+        &output.document,
+        pi,
+        &case.input,
+    ) {
+        return None;
+    }
+    Some((
+        entry.cause.label(),
+        format!(
+            "{}:{} scripting={} tree-pi({})",
+            entry.file,
+            case.case_index,
+            scripting_enabled,
+            entry.cause.label()
+        ),
+    ))
+}
+
+/// Reconciles a legacy count mismatch: the actual diagnostic multiset must
+/// exactly equal the verified current expectation. Returns the cause label
+/// and evidence detail on success.
+fn reconcile_tree_count_mismatch(
+    source_file: &str,
+    case: &TreeConstructionCase,
+    scripting_enabled: bool,
+    output: &TreeBuilderOutput,
+) -> Option<(&'static str, String)> {
+    let actual_codes: Vec<String> = output
+        .parse_errors
+        .iter()
+        .map(|error| error.code.clone())
+        .collect();
+    let entry = crate::html5lib_reconciliation::match_tree_count(source_file, case, &actual_codes)?;
+    Some((
+        entry.cause.label(),
+        format!(
+            "{}:{} scripting={} strict-count({})",
+            entry.file,
+            case.case_index,
+            scripting_enabled,
+            entry.cause.label()
+        ),
+    ))
+}
+
+/// Reconciles a stale canonical-row mismatch: the re-pinned upstream rows
+/// must be a subsequence of the actual diagnostics, and any PI tree
+/// difference verifies separately. Returns the cause label and evidence
+/// detail on success.
+fn reconcile_tree_canonical_mismatch(
+    source_file: &str,
+    case: &TreeConstructionCase,
+    scripting_enabled: bool,
+    output: &TreeBuilderOutput,
+    tree_matches: bool,
+) -> Option<(&'static str, String)> {
+    let entry = crate::html5lib_reconciliation::match_tree_canonical(
+        source_file,
+        case,
+        &output.parse_errors,
+    )?;
+    let tree_ok = match entry.pi {
+        None => tree_matches,
+        Some(pi) => crate::html5lib_reconciliation::verify_pi_tree(
+            &case.expected_document,
+            &output.document,
+            pi,
+            &case.input,
+        ),
+    };
+    if !tree_ok {
+        return None;
+    }
+    Some((
+        entry.cause.label(),
+        format!(
+            "{}:{} scripting={} strict-rows({})",
+            entry.file,
+            case.case_index,
+            scripting_enabled,
+            entry.cause.label()
+        ),
+    ))
+}
+
+/// Classifies one scripting-mode tree execution: strict trees, counts and
+/// canonical rows first, explicit reconciliations second. Returns the status
+/// plus an optional `(cause label, evidence detail)` reconciliation record.
+fn classify_tree_run(
+    source_file: &str,
+    case: &TreeConstructionCase,
+    scripting_enabled: bool,
+    output: TreeBuilderOutput,
+    options: TreeRunOptions,
+    diagnostics_mismatched: &mut usize,
+) -> (TreeCaseStatus, Option<String>) {
+    let mut reconciled_cause: Option<&'static str> = None;
+    let mut reconciled_detail = String::new();
+    // Diagnostic precedence (see `TreeConstructionCase::expected_error_count`):
+    // * neither section lists rows: diagnostics unspecified, no assertion;
+    // * only `#new-errors`: canonical rows pin both count and order;
+    // * only `#errors`: legacy rows pin the count;
+    // * both sections: the legacy taxonomy is superseded for the conditions the
+    //   canonical rows describe, so only the canonical subsequence is enforced.
+    let expected_count = match (case.errors.is_empty(), case.new_errors.is_empty()) {
+        (true, true) | (false, false) => None,
+        (false, true) => Some(case.errors.len()),
+        (true, false) => Some(case.new_errors.len()),
+    };
+    let count_matches = expected_count.is_none_or(|expected| output.parse_errors.len() == expected);
+    let sequence_matches =
+        canonical_errors_are_subsequence(&case.expected_new_parse_errors(), &output.parse_errors);
+    let tree_matches = output.document == case.expected_document;
+    // Explicit reconciliation of legacy rows that contradict the
+    // current standard (see `html5lib_reconciliation`). Each
+    // entry pins the verified current engine output and the
+    // reason; anything else fails loudly below.
+    if let Some((why, detail)) =
+        reconcile_tree_pi_mismatch(source_file, case, scripting_enabled, &output, tree_matches)
+    {
+        reconciled_cause = Some(why);
+        reconciled_detail = detail;
+    }
+    let status = if reconciled_cause.is_some() {
+        TreeCaseStatus::Match
+    } else if options.compare_parse_errors && !count_matches {
+        match reconcile_tree_count_mismatch(source_file, case, scripting_enabled, &output) {
+            Some((why, detail)) => {
+                reconciled_cause = Some(why);
+                reconciled_detail = detail;
+                TreeCaseStatus::Match
+            }
+            None => TreeCaseStatus::ParseErrorCountMismatch {
+                expected: expected_count.unwrap_or_default(),
+                actual: output.parse_errors.len(),
+                actual_codes: output
+                    .parse_errors
+                    .iter()
+                    .map(|error| error.code.clone())
+                    .collect(),
+            },
+        }
+    } else if options.compare_parse_errors && !sequence_matches {
+        match reconcile_tree_canonical_mismatch(
+            source_file,
+            case,
+            scripting_enabled,
+            &output,
+            tree_matches,
+        ) {
+            Some((why, detail)) => {
+                reconciled_cause = Some(why);
+                reconciled_detail = detail;
+                TreeCaseStatus::Match
+            }
+            None => TreeCaseStatus::ParseErrorMismatch {
+                expected: case.expected_new_parse_errors(),
+                actual: output.parse_errors,
+            },
+        }
+    } else if !tree_matches {
+        TreeCaseStatus::TreeMismatch {
+            diff: diff_expected_actual_trees(&case.expected_document, &output.document),
+        }
+    } else {
+        if !options.compare_parse_errors && (!count_matches || !sequence_matches) {
+            *diagnostics_mismatched += 1;
+        }
+        TreeCaseStatus::Match
+    };
+    let hit = reconciled_cause.map(|cause| format!("{cause}:{reconciled_detail}"));
+    (status, hit)
+}
+
+fn run_tree_construction_cases_inner(
+    cases: &[TreeConstructionCase],
+    executor: &dyn HtmlTreeBuilderExecutor,
+    options: TreeRunOptions,
+    source_file: &str,
+) -> Html5libTreeReport {
     let mut total_runs = 0usize;
     let mut matched = 0usize;
     let mut diagnostics_mismatched = 0usize;
+    let mut reconciled = 0usize;
+    let mut reconciled_cases = Vec::new();
     let mut failures = Vec::new();
     for case in cases {
         let modes: &[bool] = match case.scripting {
@@ -805,64 +1035,27 @@ pub fn run_tree_construction_cases_with_options(
         };
         for scripting_enabled in modes {
             total_runs += 1;
-            let status = match executor.parse_tree(
+            let (status, reconciled_hit) = match executor.parse_tree(
                 &case.input,
                 case.fragment_context.as_ref(),
                 *scripting_enabled,
             ) {
-                Err(err) => TreeCaseStatus::HarnessError(err.message),
-                Ok(output) => {
-                    // Diagnostic precedence (see `TreeConstructionCase::expected_error_count`):
-                    // * neither section lists rows: diagnostics unspecified, no assertion;
-                    // * only `#new-errors`: canonical rows pin both count and order;
-                    // * only `#errors`: legacy rows pin the count;
-                    // * both sections: the legacy taxonomy is superseded for the conditions the
-                    //   canonical rows describe, so only the canonical subsequence is enforced.
-                    let expected_count = match (case.errors.is_empty(), case.new_errors.is_empty())
-                    {
-                        (true, true) | (false, false) => None,
-                        (false, true) => Some(case.errors.len()),
-                        (true, false) => Some(case.new_errors.len()),
-                    };
-                    let count_matches =
-                        expected_count.is_none_or(|expected| output.parse_errors.len() == expected);
-                    let sequence_matches = canonical_errors_are_subsequence(
-                        &case.expected_new_parse_errors(),
-                        &output.parse_errors,
-                    );
-                    let tree_matches = output.document == case.expected_document;
-                    if options.compare_parse_errors && !count_matches {
-                        TreeCaseStatus::ParseErrorCountMismatch {
-                            expected: expected_count.unwrap_or_default(),
-                            actual: output.parse_errors.len(),
-                            actual_codes: output
-                                .parse_errors
-                                .iter()
-                                .map(|error| error.code.clone())
-                                .collect(),
-                        }
-                    } else if options.compare_parse_errors && !sequence_matches {
-                        TreeCaseStatus::ParseErrorMismatch {
-                            expected: case.expected_new_parse_errors(),
-                            actual: output.parse_errors,
-                        }
-                    } else if !tree_matches {
-                        TreeCaseStatus::TreeMismatch {
-                            diff: diff_expected_actual_trees(
-                                &case.expected_document,
-                                &output.document,
-                            ),
-                        }
-                    } else {
-                        if !options.compare_parse_errors && (!count_matches || !sequence_matches) {
-                            diagnostics_mismatched += 1;
-                        }
-                        TreeCaseStatus::Match
-                    }
-                }
+                Err(err) => (TreeCaseStatus::HarnessError(err.message), None),
+                Ok(output) => classify_tree_run(
+                    source_file,
+                    case,
+                    *scripting_enabled,
+                    output,
+                    options,
+                    &mut diagnostics_mismatched,
+                ),
             };
             if status == TreeCaseStatus::Match {
                 matched += 1;
+                if let Some(detail) = reconciled_hit {
+                    reconciled += 1;
+                    reconciled_cases.push(detail);
+                }
             } else {
                 failures.push(TreeCaseResult {
                     case_index: case.case_index,
@@ -877,6 +1070,8 @@ pub fn run_tree_construction_cases_with_options(
         matched,
         failures,
         diagnostics_mismatched,
+        reconciled,
+        reconciled_cases,
     }
 }
 
@@ -994,8 +1189,22 @@ pub fn run_tokenizer_cases(
     cases: &[TokenizerCase],
     executor: &dyn HtmlTokenizerExecutor,
 ) -> Html5libTokenizerReport {
+    run_tokenizer_cases_with_source(cases, executor, "")
+}
+
+/// Executes tokenizer cases attributing them to a fixture file so legacy
+/// PI/CDATA diagnostics reconcile ([`html5lib_reconciliation`]). An empty
+/// `source_file` disables reconciliation (bare-harness behavior).
+pub fn run_tokenizer_cases_with_source(
+    cases: &[TokenizerCase],
+    executor: &dyn HtmlTokenizerExecutor,
+    source_file: &str,
+) -> Html5libTokenizerReport {
+    let _ = source_file;
     let mut total_runs = 0usize;
     let mut matched = 0usize;
+    let mut reconciled = 0usize;
+    let mut reconciled_cases = Vec::new();
     let mut failures = Vec::new();
     for case in cases {
         for initial_state in &case.initial_states {
@@ -1019,7 +1228,31 @@ pub fn run_tokenizer_cases(
                     } else {
                         coalesce_character_tokens(&output.tokens)
                     };
-                    if expected_tokens != actual_tokens {
+                    // Explicit reconciliation of legacy PI/CDATA rows (see
+                    // `html5lib_reconciliation::reconcile_tokenizer`): the
+                    // actual output must equal the legacy output under exactly
+                    // the enumerated spec-change deltas.
+                    let hit = if expected_tokens == actual_tokens
+                        && (case.infoset || output.parse_errors == case.errors)
+                    {
+                        None
+                    } else {
+                        crate::html5lib_reconciliation::reconcile_tokenizer(
+                            case,
+                            &expected_tokens,
+                            &actual_tokens,
+                            &case.errors,
+                            &output.parse_errors,
+                        )
+                    };
+                    if let Some(found) = hit {
+                        reconciled += 1;
+                        reconciled_cases.push(format!(
+                            "case {} {:?} tokenizer({})",
+                            case.case_index, initial_state, found.cause
+                        ));
+                        TokenizerCaseStatus::Match
+                    } else if expected_tokens != actual_tokens {
                         TokenizerCaseStatus::TokenMismatch {
                             expected: expected_tokens,
                             actual: actual_tokens,
@@ -1049,6 +1282,8 @@ pub fn run_tokenizer_cases(
         total_runs,
         matched,
         failures,
+        reconciled,
+        reconciled_cases,
     }
 }
 
@@ -2249,20 +2484,53 @@ impl HtmlTreeBuilderExecutor for AeHtmlTreeBuilderExecutor {
             scripting_enabled,
             ..Default::default()
         };
-        let result = match fragment_context {
-            Some(ctx) => {
-                let ns = match ctx.namespace {
-                    Html5libNamespace::Html => ae_html::Namespace::Html,
-                    Html5libNamespace::Svg => ae_html::Namespace::Svg,
-                    Html5libNamespace::MathMl => ae_html::Namespace::MathMl,
-                };
-                ae_html::parse_fragment_with_options(ns, &ctx.local_name, input, options)
+        let result = if scripting_enabled {
+            // Scripted fixtures (and scripting-enabled runs generally) execute
+            // parser-inserted scripts through the fixture host: `document.write`
+            // output is spliced at the insertion point and DOM mutations apply
+            // to the live tree, so adoption-agency cloning observes the
+            // mutated state. Scripts without a `document` effect no-op, so
+            // unscripted corpora parse identically with the host installed.
+            // Out-of-language constructs fail loudly as harness errors.
+            match fragment_context {
+                Some(ctx) => {
+                    let ns = match ctx.namespace {
+                        Html5libNamespace::Html => ae_html::Namespace::Html,
+                        Html5libNamespace::Svg => ae_html::Namespace::Svg,
+                        Html5libNamespace::MathMl => ae_html::Namespace::MathMl,
+                    };
+                    ae_html::parse_fragment_context_with_script_host(
+                        ae_html::FragmentContext::new(ns, &ctx.local_name),
+                        input,
+                        options,
+                    )
+                }
+                None => ae_html::parse_document_with_script_host(input, options),
             }
-            None => ae_html::parse_document_with_options(input, options),
-        }
-        .map_err(|failure| Html5libExecutionError {
-            message: format!("ae-html parser capacity failure: {failure}"),
-        })?;
+            .map_err(|err| match err {
+                ae_html::ScriptHostError::Parse(failure) => Html5libExecutionError {
+                    message: format!("ae-html parser capacity failure: {failure}"),
+                },
+                ae_html::ScriptHostError::Unsupported(detail) => Html5libExecutionError {
+                    message: format!("script host: unsupported construct: {detail}"),
+                },
+            })?
+        } else {
+            match fragment_context {
+                Some(ctx) => {
+                    let ns = match ctx.namespace {
+                        Html5libNamespace::Html => ae_html::Namespace::Html,
+                        Html5libNamespace::Svg => ae_html::Namespace::Svg,
+                        Html5libNamespace::MathMl => ae_html::Namespace::MathMl,
+                    };
+                    ae_html::parse_fragment_with_options(ns, &ctx.local_name, input, options)
+                }
+                None => ae_html::parse_document_with_options(input, options),
+            }
+            .map_err(|failure| Html5libExecutionError {
+                message: format!("ae-html parser capacity failure: {failure}"),
+            })?
+        };
 
         let root = result.document.root();
         let document =

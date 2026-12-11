@@ -91,7 +91,25 @@ pub fn matches_complex<E: Element>(
     if selector.compounds.is_empty() {
         return false;
     }
+    // Selectors 4 §3.6.4: a selector matches a pseudo-element only when its
+    // subject is that pseudo-element. Ancestor compounds stay ordinary element
+    // tests, so `div span::first-line` still requires a `div` ancestor.
+    if let Some(pseudo) = ctx.pseudo
+        && !subject_selects_pseudo(selector, pseudo)
+    {
+        return false;
+    }
     matches_at(selector, selector.compounds.len() - 1, element, ctx)
+}
+
+/// Whether the subject compound contains `pseudo` itself, not inside a functional argument.
+fn subject_selects_pseudo(selector: &ComplexSelector, pseudo: &PseudoElement) -> bool {
+    selector.subject().is_some_and(|compound| {
+        compound
+            .simples
+            .iter()
+            .any(|simple| matches!(simple, SimpleSelector::PseudoElement(found) if found == pseudo))
+    })
 }
 
 fn matches_at<E: Element>(
@@ -727,8 +745,8 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
     selector.compounds.iter().all(|compound| {
         compound.simples.iter().all(|simple| match simple {
             SimpleSelector::PseudoClass(pseudo) => pseudo_class_is_supported(pseudo),
-            // Pseudo-elements parse but are not yet resolved as styleable boxes; support
-            // claims are limited to what the matching context can evaluate.
+            // `::first-line` is cascaded onto the first line box. The other
+            // pseudo-elements match a pseudo context but are not boxes yet.
             SimpleSelector::PseudoElement(pe) => matches!(
                 pe,
                 PseudoElement::Before
@@ -1322,5 +1340,35 @@ mod tests {
         assert!(!matches("div:has(+ .a + .missing)", &el, &ns));
         // The leading combinator still requires the immediate sibling.
         assert!(!matches("div:has(+ .b)", &el, &ns));
+    }
+
+    #[test]
+    fn pseudo_element_context_matches_only_the_subject_pseudo() {
+        let (tree, ns) = setup();
+        let div_idx = tree.add("div", None);
+        let span_idx = tree.add("span", Some(div_idx));
+        let div = tree.element(div_idx);
+        let span = tree.element(span_idx);
+        let first_line = PseudoElement::FirstLine;
+        let before = PseudoElement::Before;
+
+        let matches_as = |sel: &str, el: &TestElement, pseudo: &PseudoElement| {
+            let Ok(list) = parse_selector_list_str(sel) else {
+                return false;
+            };
+            let context = MatchingContext {
+                pseudo: Some(pseudo),
+                ..MatchingContext::unscoped(&ns)
+            };
+            matches_selector_list(&list, el, &context)
+        };
+
+        assert!(!matches_as("div", &div, &first_line));
+        assert!(matches_as("div::first-line", &div, &first_line));
+        assert!(!matches_as("div::before", &div, &first_line));
+        assert!(matches_as("div::before", &div, &before));
+        assert!(matches_as("div span::first-line", &span, &first_line));
+        assert!(!matches_as("div span::first-line", &div, &first_line));
+        assert!(!matches("div::first-line", &div, &ns));
     }
 }

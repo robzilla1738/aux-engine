@@ -42,9 +42,11 @@ impl<'gc> Interp<'gc> {
     ///
     /// Only the realm global is a `Window`; a node or a plain object is an
     /// `Illegal invocation`, matching the brand checks the wrapper methods use.
+    /// A nullish receiver is the sloppy-mode bare call (`addEventListener(...)`)
+    /// whose `this` is the global, so it resolves to the global too.
     fn window_receiver(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let global = self.window_object()?;
-        if self.same_value(this, global)? {
+        if self.is_nullish(this) || self.same_value(this, global)? {
             Ok(global)
         } else {
             Err(self.type_error("Illegal invocation"))

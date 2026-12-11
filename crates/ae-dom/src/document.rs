@@ -421,6 +421,23 @@ impl Document {
         self.insert_element(known, namespace_uri, prefix, &local)
     }
 
+    /// Creates an element in an XML document. The name keeps its case and the
+    /// namespace is null.
+    ///
+    /// Spec: WHATWG DOM `createElement` when the context object is not an
+    /// HTML document: the same name check as [`Self::create_element`] with no
+    /// ASCII folding and a null namespace.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] when `name` is not a valid element local name,
+    /// or a table allocation error.
+    pub fn create_element_xml(&mut self, name: &str) -> Result<NodeSlot, DomError> {
+        if !crate::name::valid_element_local_name(name) {
+            return Err(DomError::InvalidCharacter);
+        }
+        self.insert_element(None, None, None, name)
+    }
+
     /// Creates one element row from already-validated parts.
     fn insert_element(
         &mut self,
@@ -505,7 +522,9 @@ impl Document {
 
     /// Creates an immutable document type with `name`, `public_id`, and `system_id`.
     ///
-    /// Spec: WHATWG DOM §4.6, create a `DocumentType` node. The identifiers are stored
+    /// Spec: WHATWG DOM §4.6, create a `DocumentType` node, and §4.5.1
+    /// `DOMImplementation.createDocumentType` (§1.4 valid doctype name).
+    /// The identifiers are stored
     /// as given; an absent identifier is the empty string, which is what
     /// `DocumentType.publicId` and `DocumentType.systemId` report. A doctype can only
     /// be inserted into a document, at most once, and before the root element
@@ -513,13 +532,17 @@ impl Document {
     /// call.
     ///
     /// # Errors
-    /// Returns a table allocation error.
+    /// Returns [`DomError::InvalidCharacter`] when `name` contains ASCII
+    /// whitespace, U+0000 NULL, or U+003E (>), or a table allocation error.
     pub fn create_document_type(
         &mut self,
         name: &str,
         public_id: &str,
         system_id: &str,
     ) -> Result<NodeSlot, DomError> {
+        if !crate::name::valid_doctype_name(name) {
+            return Err(DomError::InvalidCharacter);
+        }
         let slot = self.create_node(NodeKind::DocumentType)?;
         let index = self.must(slot)?;
         self.columns.doctype[index] = Some(DocumentTypeData {
@@ -1158,14 +1181,14 @@ impl Document {
             ),
             None => (None, stored),
         };
-        if old.as_deref() == Some(value) {
-            return Ok(());
-        }
         match located {
             Some((position, _)) => value.clone_into(&mut self.attrs[position].value),
             None => self.write_attribute(index, &local_name, value)?,
         }
-        self.queue_attribute(element, &local_name, old.clone());
+        // Spec: WHATWG DOM §4.9 "set an attribute value" always changes the
+        // attribute, even when the value is identical, so a record is queued
+        // unconditionally (a same-value `classList.replace` still mutates).
+        self.queue_attribute(element, &local_name, None, old.clone());
         self.note_attribute(element, &local_name, old.clone(), Some(value.to_owned()));
         self.forms_attribute_changed(element, &local_name, old.as_deref(), Some(value))?;
         if local_name == "popover" {
@@ -1206,9 +1229,6 @@ impl Document {
         let old = self
             .attribute_ns_at(index, namespace.as_deref(), &attribute.local_name)
             .map(str::to_owned);
-        if old.as_deref() == Some(value) {
-            return Ok(());
-        }
         self.write_attribute_ns(
             index,
             namespace.clone(),
@@ -1216,9 +1236,14 @@ impl Document {
             &attribute.local_name,
             value,
         )?;
-        // Spec: WHATWG DOM §4.9, an attribute mutation record carries the
-        // attribute's local name, not its qualified name.
-        self.queue_attribute(element, &attribute.local_name, old.clone());
+        // Spec: WHATWG DOM §4.9 "set an attribute value" always changes the
+        // attribute, even when the value is identical.
+        self.queue_attribute(
+            element,
+            &attribute.local_name,
+            namespace.as_deref(),
+            old.clone(),
+        );
         self.note_attribute(
             element,
             &attribute.local_name,
@@ -1270,7 +1295,7 @@ impl Document {
         let Some(old) = self.take_attribute(index, &stored)? else {
             return Ok(());
         };
-        self.queue_attribute(element, &stored, Some(old.clone()));
+        self.queue_attribute(element, &stored, None, Some(old.clone()));
         self.note_attribute(element, &stored, Some(old.clone()), None);
         self.forms_attribute_changed(element, &stored, Some(&old), None)?;
         if stored == "popover" {
@@ -1306,7 +1331,9 @@ impl Document {
         let Some(old) = self.take_attribute_ns(index, namespace, local_name)? else {
             return Ok(());
         };
-        self.queue_attribute(element, local_name, Some(old.clone()));
+        // Spec: WHATWG DOM §4.9, a removal record carries the local name and
+        // the (possibly null) namespace.
+        self.queue_attribute(element, local_name, namespace, Some(old.clone()));
         self.note_attribute(element, local_name, Some(old.clone()), None);
         if namespace.is_none() {
             self.forms_attribute_changed(element, local_name, Some(&old), None)?;
@@ -1389,6 +1416,27 @@ impl Document {
         let (namespace, prefix, local_name) =
             validate_qualified_name(uri, qualified_name, QualifiedNameContext::Attribute)?;
         Ok(Attr::new(namespace, prefix, local_name, value.to_owned()).snapshot())
+    }
+
+    /// Validates a non-namespaced attribute without attaching it.
+    ///
+    /// Spec: WHATWG DOM §4.9 `createAttribute(localName)`. Unlike
+    /// `createAttributeNS`, the name is used whole as both the qualified and
+    /// local name with a null namespace and prefix: `"a:0"`, `":"`, and
+    /// `"~"` are all accepted and only a name that is not a valid attribute
+    /// local name (empty, whitespace, `/`, `=`, `>`, NUL) throws
+    /// `InvalidCharacterError`. Case folding for HTML documents happens in the
+    /// caller. `Attr` wrappers are not part of this data layer, so the result
+    /// is a value rather than a node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidCharacter`] when `name` is not a valid
+    /// attribute local name.
+    pub fn create_attribute(&self, name: &str, value: &str) -> Result<AttributeValue, DomError> {
+        if !crate::name::valid_attribute_local_name(name) {
+            return Err(DomError::InvalidCharacter);
+        }
+        Ok(Attr::new(None, None, name.to_owned(), value.to_owned()).snapshot())
     }
 
     /// Ordered attribute names for an element, as stored.

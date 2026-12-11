@@ -1,0 +1,70 @@
+name: Perf Lab
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Nightly pinned-lab sweep (04:15 UTC, serialized per runner)
+    - cron: "15 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # One benchmark at a time per runner: never share the host during capture.
+  group: perf-lab-${{ github.workflow }}-${{ matrix.name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  perf-lab:
+    name: Pinned lab (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+          - name: Linux x86-64
+            os: ubuntu-24.04
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release lab binaries
+        run: cargo build --release -p ae-testing --bin perf_lab -p ae-shell-headless
+
+      - name: Run deterministic lab (noisy-neighbor-free, single job)
+        run: ./target/release/perf_lab --out target/perf-lab-report.json --enforce
+
+      - name: Ratchet local workload against committed baseline
+        run: |
+          cargo run --release -p ae-testing --bin perf_harness \
+            --out target/perf-local.json \
+            --baseline evidence/perf-lab-local-baseline.json \
+            --ratchet-out target/perf-local-ratchet.json
+
+      - name: Upload lab evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-lab-evidence-${{ matrix.name }}
+          path: |
+            target/perf-lab-report.json
+            target/perf-local.json
+            target/perf-local-ratchet.json
+          retention-days: 90

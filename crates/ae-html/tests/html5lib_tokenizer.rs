@@ -375,6 +375,206 @@ fn expected_errors(value: Option<&Value>) -> Result<Vec<ObservedError>, String> 
     Ok(errors)
 }
 
+fn sort_errors(errors: &mut [ObservedError]) {
+    errors.sort_by(|a, b| (&a.code, a.line, a.col).cmp(&(&b.code, b.line, b.col)));
+}
+
+/// Strict per-run verification with explicit reconciliation of legacy rows
+/// that contradict current WHATWG tokenization.
+///
+/// Returns `Ok(None)` for an exact match, `Ok(Some(cause))` for a positively
+/// re-verified legacy divergence (CDATA-NULL, PI tokenization, or the PI
+/// error-code substitution with legacy input-stream error ordering), and
+/// `Err(detail)` for any other difference.
+#[allow(clippy::too_many_lines)]
+fn reconcile_run(
+    expected: &[ExpectedToken],
+    actual: &[ExpectedToken],
+    input: &[u16],
+    fixture_errors: Option<&Value>,
+    actual_errors: &[ObservedError],
+    unpaired: bool,
+    state: TokenizerState,
+) -> Result<Option<&'static str>, String> {
+    let wanted = expected_errors(fixture_errors)?;
+    if actual != expected {
+        return reconcile_token_mismatch(expected, actual, input, &wanted, actual_errors, unpaired);
+    }
+    reconcile_error_mismatch(&wanted, actual_errors, input, unpaired, state)
+}
+
+/// Reconciles runs whose token streams differ: only the legacy PI shapes
+/// (complete PI, unterminated PI at EOF) verify; anything else fails loudly.
+fn reconcile_token_mismatch(
+    expected: &[ExpectedToken],
+    actual: &[ExpectedToken],
+    input: &[u16],
+    wanted: &[ObservedError],
+    actual_errors: &[ObservedError],
+    unpaired: bool,
+) -> Result<Option<&'static str>, String> {
+    if unpaired {
+        return Err(format!(
+            "expected tokens: {expected:?}\nactual tokens:   {actual:?}"
+        ));
+    }
+    // Complete PI: the legacy bogus comment is a real PI token and no
+    // diagnostic remains (WHATWG §13.2.5.72–76).
+    if let ([ExpectedToken::Comment(body)], [ExpectedToken::ProcessingInstruction { target, data }]) =
+        (expected, actual)
+        && wanted.len() == 1
+        && actual_errors.is_empty()
+        && pi_shape_matches(body, target, data, input)
+    {
+        return Ok(Some("processing-instruction"));
+    }
+    // Unterminated PI at EOF: no token, exactly one `eof-in-PI` error at
+    // the end of input.
+    if let ([ExpectedToken::Comment(body)], []) = (expected, actual) {
+        let body_matches = input
+            .strip_prefix(&[u16::from(b'<'), u16::from(b'?')])
+            .is_some_and(|tail| !tail.contains(&u16::from(b'>')))
+            && *body == [vec![u16::from(b'?')], input[2..].to_vec()].concat();
+        let errors_match = wanted.len() == 1
+            && actual_errors.len() == 1
+            && actual_errors[0].code == "eof-in-processing-instruction"
+            && actual_errors[0].line == 1
+            && actual_errors[0].col == input.len() as u64 + 1;
+        if body_matches && errors_match {
+            return Ok(Some("processing-instruction"));
+        }
+    }
+    Err(format!(
+        "expected tokens: {expected:?}\nactual tokens:   {actual:?}"
+    ))
+}
+
+/// Reconciles runs whose token streams already match: unpaired-surrogate rows
+/// stay exact, the shared CDATA-NULL residual re-pins its single mandated
+/// diagnostic, legacy PI error rows map to the current PI-state error
+/// (multiset compare preserves legacy input-stream error ordering), and
+/// everything else must be exactly equal.
+fn reconcile_error_mismatch(
+    wanted: &[ObservedError],
+    actual_errors: &[ObservedError],
+    input: &[u16],
+    unpaired: bool,
+    state: TokenizerState,
+) -> Result<Option<&'static str>, String> {
+    if unpaired {
+        // An unpaired surrogate is the one input condition whose diagnostics
+        // the units path owns: require the fixture's exact positions.
+        if *actual_errors == *wanted {
+            return Ok(None);
+        }
+        return Err(format!(
+            "expected errors: {wanted:?}\nactual errors:   {actual_errors:?}"
+        ));
+    }
+    // Shared CDATA-NULL residual: the fixture expects silence while the
+    // spec mandates exactly one `unexpected-null-character` diagnostic.
+    if state == TokenizerState::CdataSection && input.contains(&0) && wanted.is_empty() {
+        let reconciled = [ObservedError {
+            code: "unexpected-null-character".to_owned(),
+            line: 1,
+            col: 1,
+        }];
+        if actual_errors == reconciled {
+            return Ok(Some("cdata-null"));
+        }
+        return Err(format!(
+            "expected errors: {wanted:?}\nactual errors:   {actual_errors:?}"
+        ));
+    }
+    // Legacy PI error rows: the single `unexpected-question-mark…` row is
+    // re-pinned to the current PI-state error; input-stream errors keep
+    // stream-scan order ahead of tokenizer errors (multiset compare).
+    if wanted
+        .iter()
+        .filter(|error| {
+            error.code == "unexpected-question-mark-instead-of-tag-name"
+                && error.line == 1
+                && error.col == 2
+        })
+        .count()
+        == 1
+    {
+        let mut mapped: Vec<ObservedError> = Vec::with_capacity(wanted.len());
+        let mut replaced = false;
+        for error in wanted {
+            if !replaced
+                && error.code == "unexpected-question-mark-instead-of-tag-name"
+                && error.line == 1
+                && error.col == 2
+            {
+                replaced = true;
+                mapped.push(ObservedError {
+                    code: "invalid-first-character-of-processing-instruction-target".to_owned(),
+                    line: 1,
+                    col: 3,
+                });
+            } else {
+                mapped.push(error.clone());
+            }
+        }
+        let mut mapped_sorted = mapped;
+        sort_errors(&mut mapped_sorted);
+        let mut actual_sorted = actual_errors.to_vec();
+        sort_errors(&mut actual_sorted);
+        if mapped_sorted == actual_sorted {
+            return Ok(Some("processing-instruction"));
+        }
+        return Err(format!(
+            "expected errors: {wanted:?}\nactual errors:   {actual_errors:?}"
+        ));
+    }
+    if *actual_errors == *wanted {
+        return Ok(None);
+    }
+    Err(format!(
+        "expected errors: {wanted:?}\nactual errors:   {actual_errors:?}"
+    ))
+}
+
+/// Verifies that a legacy bogus-comment body is exactly the `?`-prefixed
+/// verbatim inner text of a complete PI, and that the actual PI target/data
+/// is consistent with that inner text.
+fn pi_shape_matches(body: &[u16], target: &[u16], data: &[u16], input: &[u16]) -> bool {
+    let Some(inner) = input
+        .strip_prefix([u16::from(b'<'), u16::from(b'?')].as_slice())
+        .and_then(|rest| rest.strip_suffix(&[u16::from(b'>')]))
+    else {
+        return false;
+    };
+    let mut want = Vec::with_capacity(inner.len() + 1);
+    want.push(u16::from(b'?'));
+    want.extend_from_slice(inner);
+    if body != want.as_slice() {
+        return false;
+    }
+    let Some(rest) = inner.strip_prefix(target) else {
+        return false;
+    };
+    if data.is_empty() {
+        // Only a whitespace gap and the optional `?` PI closer may follow.
+        let gap: Vec<u16> = rest
+            .iter()
+            .copied()
+            .skip_while(|unit| matches!(unit, 0x0009 | 0x000A | 0x000C | 0x0020))
+            .collect();
+        return gap.is_empty() || gap == [u16::from(b'?')];
+    }
+    let core: Vec<u16> = rest
+        .iter()
+        .copied()
+        .skip_while(|unit| matches!(unit, 0x0009 | 0x000A | 0x000C | 0x0020))
+        .collect();
+    if let Some(tail) = core.strip_prefix(data) {
+        return tail.is_empty() || tail == [u16::from(b'?')];
+    }
+    false
+}
+
 #[test]
 fn html5lib_tokenizer_corpus() -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html5lib/tokenizer");
@@ -384,7 +584,7 @@ fn html5lib_tokenizer_corpus() -> Result<(), String> {
     assert_ne!(files, [] as [std::path::PathBuf; 0]);
 
     let mut failures = Vec::new();
-    let mut superseded_pi = 0usize;
+    let mut reconciled = 0usize;
     let mut executed = 0usize;
     let mut surrogate_runs = 0usize;
     for file in files {
@@ -432,31 +632,34 @@ fn html5lib_tokenizer_corpus() -> Result<(), String> {
                 // independent externally selectable initial state.
                 executed += 1;
                 let (actual, errors) = actual_tokens(&input, state, last_start, infoset);
-                let legacy_pi = matches!(expected.as_slice(), [ExpectedToken::Comment(data)] if data.starts_with(&[u16::from(b'?')]))
-                    && (matches!(
-                        actual.as_slice(),
-                        [ExpectedToken::ProcessingInstruction { .. }]
-                    ) || (actual.is_empty()
-                        && input.starts_with(&[u16::from(b'<'), u16::from(b'?')])
-                        && !input.contains(&u16::from(b'>'))));
-                if legacy_pi {
-                    superseded_pi += 1;
-                } else if actual != expected {
-                    failures.push(format!(
-                        "{} :: {description} :: {state:?}\ninput: {input:?}\nexpected: {expected:?}\nactual:   {actual:?}",
-                        file.display()
-                    ));
-                } else if unpaired {
-                    // An unpaired surrogate is the one input condition whose
-                    // diagnostics the units path owns: require the fixture's
-                    // exact `surrogate-in-input-stream` positions.
-                    let wanted = expected_errors(test.get("errors"))?;
-                    if errors != wanted {
+                if infoset {
+                    // The xmlViolationTests corpus pins the XML-infoset coercion
+                    // of the token stream; diagnostics are unspecified there.
+                    if actual != expected {
                         failures.push(format!(
-                            "{} :: {description} :: {state:?}\ninput: {input:?}\nexpected errors: {wanted:?}\nactual errors:   {errors:?}",
+                            "{} :: {description} :: {state:?}\ninput: {input:?}\nexpected: {expected:?}\nactual:   {actual:?}",
                             file.display()
                         ));
                     }
+                    continue;
+                }
+                match reconcile_run(
+                    &expected,
+                    &actual,
+                    &input,
+                    test.get("errors"),
+                    &errors,
+                    unpaired,
+                    state,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(_cause)) => {
+                        reconciled += 1;
+                    }
+                    Err(detail) => failures.push(format!(
+                        "{} :: {description} :: {state:?}\ninput: {input:?}\n{detail}",
+                        file.display()
+                    )),
                 }
             }
         }
@@ -478,7 +681,7 @@ fn html5lib_tokenizer_corpus() -> Result<(), String> {
         .collect::<Vec<_>>()
         .join("\n\n");
     Err(format!(
-        "{} html5lib tokenizer mismatches out of {executed} runs ({superseded_pi} legacy PI expectations superseded by current WHATWG PI tokenization); first failures:\n{shown}",
+        "{} html5lib tokenizer mismatches out of {executed} runs ({reconciled} legacy rows reconciled against current WHATWG tokenization with exact re-verification); first failures:\n{shown}",
         failures.len()
     ))
 }

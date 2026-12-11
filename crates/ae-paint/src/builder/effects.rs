@@ -56,8 +56,9 @@
 //!   properties** are absent from the `ae-style` property registry, so the cascade drops such a
 //!   declaration before paint sees it. `filter` and `backdrop-filter` are registered;
 //!   `mix-blend-mode` is gated here for when the registry adds it.
-//! - **Group compositing** (an opacity group holding more than one item) is rejected later by
-//!   [`crate::lower_display_list`]; this module only builds the tree.
+//! - **Group compositing** is applied when the display list is lowered. A multi-item
+//!   opacity group, and an `invert()` filter, become an offscreen layer. `blur()` is
+//!   stored here and rejected at lowering. This module only builds the tree.
 //!
 //! Spec: Aux Engine SPEC §13 (`PaintNG` property trees).
 
@@ -705,7 +706,8 @@ fn set_once(slot: &mut Option<f32>, value: f32) -> Option<()> {
 /// Resolves `opacity` and `filter` into one group plan.
 ///
 /// Spec: CSS Color 3 §3.2 (`opacity`, clamped to `[0, 1]`), Compositing and Blending 1 §5
-/// (element opacity applies to the group), CSS Filter Effects 1 §8 (`blur()`).
+/// (element opacity applies to the group), CSS Filter Effects 1 §6 (`invert()`) and §8
+/// (`blur()`).
 #[allow(clippy::float_cmp)]
 fn effect_plan(style: &ComputedStyle, diagnostics: &mut PropertyDiagnostics) -> EffectPlan {
     let Some(opacity) = opacity_value(style) else {
@@ -756,18 +758,42 @@ fn filter_value(style: &ComputedStyle) -> Option<FilterEffect> {
             let [ComponentValue::Function { name, value }] = functions[..] else {
                 return None;
             };
-            if !name.eq_ignore_ascii_case("blur") {
-                return None;
+            if name.eq_ignore_ascii_case("blur") {
+                return parse_blur(value);
             }
-            let arguments = argument_values(value)?;
-            let [radius] = arguments[..] else {
-                return None;
-            };
-            let radius = absolute_length(radius)?;
-            (radius >= 0.0).then_some(FilterEffect::Blur { radius })
+            if name.eq_ignore_ascii_case("invert") {
+                return parse_invert(value);
+            }
+            None
         }
         Some(_) => None,
     }
+}
+
+fn parse_blur(values: &[ComponentValue]) -> Option<FilterEffect> {
+    let arguments = argument_values(values)?;
+    let [radius] = arguments[..] else {
+        return None;
+    };
+    let radius = absolute_length(radius)?;
+    (radius >= 0.0).then_some(FilterEffect::Blur { radius })
+}
+
+/// `invert()` defaults to `1`. A list of filters is not one function and stays unsupported.
+fn parse_invert(values: &[ComponentValue]) -> Option<FilterEffect> {
+    if values
+        .iter()
+        .all(|value| matches!(value, ComponentValue::PreservedToken(Token::Whitespace)))
+    {
+        return Some(FilterEffect::Invert { amount: 1.0 });
+    }
+    let arguments = argument_values(values)?;
+    let [amount] = arguments[..] else {
+        return None;
+    };
+    Some(FilterEffect::Invert {
+        amount: scale_factor(amount)?,
+    })
 }
 
 /// Whether a non-`none` `backdrop-filter` is present.
@@ -1100,6 +1126,7 @@ mod tests {
             properties,
             custom_properties: HashMap::new(),
             had_invalid_var: false,
+            ..ComputedStyle::default()
         }
     }
 
@@ -1726,6 +1753,36 @@ mod tests {
         assert_eq!(builder.property_diagnostics().effect_nodes, 1);
         let error = lower_display_list(200, 100, LinearColor::BLACK, &list, builder.properties());
         assert!(matches!(error, Err(PaintError::Unsupported(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn invert_filter_parses_one_function() -> TestResult {
+        let full = styles(&[("filter", "invert(100%)")]);
+        if super::filter_value(&full) != Some(FilterEffect::Invert { amount: 1.0 }) {
+            return Err(format!(
+                "invert(100%) parsed as {:?}",
+                super::filter_value(&full)
+            ));
+        }
+        let bare = styles(&[("filter", "invert()")]);
+        if super::filter_value(&bare) != Some(FilterEffect::Invert { amount: 1.0 }) {
+            return Err(format!(
+                "invert() parsed as {:?}",
+                super::filter_value(&bare)
+            ));
+        }
+        let quarter = styles(&[("filter", "invert(0.25)")]);
+        if super::filter_value(&quarter) != Some(FilterEffect::Invert { amount: 0.25 }) {
+            return Err(format!(
+                "invert(0.25) parsed as {:?}",
+                super::filter_value(&quarter)
+            ));
+        }
+        let listed = styles(&[("filter", "invert(100%) blur(1px)")]);
+        if super::filter_value(&listed).is_some() {
+            return Err("a filter list is not one effect slot".into());
+        }
         Ok(())
     }
 

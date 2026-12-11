@@ -177,7 +177,21 @@ struct NamedRootEntry {
 
 #[derive(Debug)]
 struct PendingMajorSweep {
-    dead_ptrs: BTreeSet<CompressedPtr>,
+    dead_ptrs: Vec<CompressedPtr>,
+}
+
+/// Reusable Final Remark scratch buffers.
+///
+/// Spec: SPEC.md §9 (brief final remark). Every container below retains its capacity
+/// across major cycles so the STW remark performs zero heap allocation in the steady
+/// state: no allocator lock touch, no page faults, minimal preemption exposure.
+#[derive(Debug, Default)]
+struct RemarkScratch {
+    roots: Vec<CompressedPtr>,
+    queue: VecDeque<CompressedPtr>,
+    repair_queue: VecDeque<CompressedPtr>,
+    children: Vec<CompressedPtr>,
+    dead: Vec<CompressedPtr>,
 }
 
 /// Unified moving garbage-collected heap inside one 32 GiB compressed-pointer cage.
@@ -203,6 +217,7 @@ pub struct GcHeap {
     satb_mutated_owners: BTreeSet<CompressedPtr>,
     pause_stats: PauseStats,
     pending_major_sweep: Option<PendingMajorSweep>,
+    remark_scratch: RemarkScratch,
     nursery_semi_space_bytes: usize,
     tenure_age: u8,
     minor_collections: u64,
@@ -299,6 +314,7 @@ impl GcHeap {
             satb_mutated_owners: BTreeSet::new(),
             pause_stats: PauseStats::new(),
             pending_major_sweep: None,
+            remark_scratch: RemarkScratch::default(),
             nursery_semi_space_bytes: config.nursery_semi_space_bytes,
             tenure_age: config.tenure_age,
             minor_collections: 0,
@@ -667,55 +683,63 @@ impl GcHeap {
         }
         let epoch = self.satb.current_epoch();
         let pause_start = Instant::now();
+        // Steady-state zero-allocation remark: all scratch containers are reused across
+        // cycles (capacity retained) so the STW window never touches the allocator.
+        let mut scratch = std::mem::take(&mut self.remark_scratch);
         let (remaining, satb_entries) = self.satb.drain_remaining_for_remark();
-        let mut queue = VecDeque::from(remaining);
+        scratch.queue.extend(remaining);
         for ptr in satb_entries {
             if self.trusted.try_mark_gray(ptr, epoch) {
-                queue.push_back(ptr);
+                scratch.queue.push_back(ptr);
             }
         }
         // Rescan every persistent root, named root, and FinalizationRegistry strong held value
         // during Final Remark so objects rooted or registered while SATB marking was active can
         // never remain White and be swept.
-        let mut remark_roots = Vec::new();
         {
-            let registry = self.roots.lock().map_err(|_| GcError::LockPoisoned)?;
-            registry.collect_live_ptrs(&mut remark_roots);
+            let registry = self.roots.lock();
+            let Ok(registry) = registry else {
+                self.remark_scratch = scratch;
+                return Err(GcError::LockPoisoned);
+            };
+            registry.collect_live_ptrs(&mut scratch.roots);
         }
         for entry in self.named_roots.values() {
-            remark_roots.push(entry.ptr);
+            scratch.roots.push(entry.ptr);
         }
-        self.finalization.collect_held_roots(&mut remark_roots);
-        for ptr in remark_roots {
+        self.finalization.collect_held_roots(&mut scratch.roots);
+        for ptr in scratch.roots.drain(..) {
             if self.trusted.try_mark_gray(ptr, epoch) {
-                queue.push_back(ptr);
+                scratch.queue.push_back(ptr);
             }
         }
-        let mut remark_traced = self.drain_mark_queue(queue, epoch);
+        let mut remark_traced =
+            self.drain_mark_queue(&mut scratch.queue, epoch, &mut scratch.children);
 
         // Final Remark repairs insertion-edge mutations recorded by unforgeable barrier
         // transactions. `GcField` edge construction is capability-gated, raw compressed integers
         // are non-capabilities, and unsafe `Trace` implementations are forbidden from moving edge
         // slots outside those transactions. Only dirty owners need re-reading here; SATB pre-write
         // queues and allocation-edge capture cover deletion and initialization paths.
-        let dirty_owners: Vec<CompressedPtr> = self.satb_mutated_owners.iter().copied().collect();
-        let mut repair_queue = VecDeque::new();
-        let mut children = Vec::with_capacity(16);
-        for owner in dirty_owners {
+        // (`satb_mutated_owners` is a set; drain it through the scratch queue so the repair
+        // works entirely within reused buffers.)
+        for owner in std::mem::take(&mut self.satb_mutated_owners) {
             if self.trusted.get_cell(owner).is_none() {
                 continue;
             }
-            self.trace_children_into(owner, &mut children);
-            for &child in &children {
+            self.trace_children_into(owner, &mut scratch.children);
+            for &child in &scratch.children {
                 if self.trusted.try_mark_gray(child, epoch) {
-                    repair_queue.push_back(child);
+                    scratch.repair_queue.push_back(child);
                 }
             }
         }
-        remark_traced += self.drain_mark_queue(repair_queue, epoch);
+        remark_traced +=
+            self.drain_mark_queue(&mut scratch.repair_queue, epoch, &mut scratch.children);
 
         // Ephemeron iterative fixpoint: values become reachable exactly when their key is
         // already marked, and newly marked values may in turn be keys for later entries.
+        // (Only allocates when an entry actually becomes newly reachable.)
         let mut ephemeron_values_marked = 0;
         loop {
             let newly = self.ephemerons.collect_newly_reachable_values(|ptr| {
@@ -734,17 +758,18 @@ impl GcHeap {
             if fixpoint_queue.is_empty() {
                 break;
             }
-            self.drain_mark_queue(fixpoint_queue, epoch);
+            self.drain_mark_queue(&mut fixpoint_queue, epoch, &mut scratch.children);
         }
 
-        let dead_ptrs: BTreeSet<CompressedPtr> = self
-            .trusted
-            .cells_iter()
-            .filter(|record| self.trusted.color_of(record.ptr, epoch) == MarkColor::White)
-            .map(|record| record.ptr)
-            .collect();
-
-        self.trusted.mark_pending_death(dead_ptrs.iter().copied());
+        // Single-pass white collection over the dense live list with direct mark-word
+        // reads and inline pending-death stamping (no per-cell map re-probes and no
+        // second lookup pass), keeping the STW remark proportional to live cells.
+        // The dead buffer is recycled through the pending sweep (see `sweep_major`).
+        scratch.dead.clear();
+        let dead_len = {
+            let dead = self.trusted.collect_white_into(epoch, &mut scratch.dead);
+            dead.len()
+        };
         let is_live = |ptr: CompressedPtr| {
             self.trusted.get_cell(ptr).is_some()
                 && self.trusted.color_of(ptr, epoch) != MarkColor::White
@@ -759,9 +784,13 @@ impl GcHeap {
             weak_refs_cleared,
             ephemeron_entries_cleared,
             finalizations_queued,
-            dead_objects_pending_sweep: dead_ptrs.len(),
+            dead_objects_pending_sweep: dead_len,
             pause_ns: u64::try_from(pause_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
         };
+        // The dead buffer moves into the pending sweep and is recycled on sweep
+        // completion; every other scratch buffer is restored with capacity intact.
+        let dead_ptrs = std::mem::take(&mut scratch.dead);
+        self.remark_scratch = scratch;
         self.pending_major_sweep = Some(PendingMajorSweep { dead_ptrs });
         self.satb.finish_cycle();
         self.pause_stats.record(pause_start.elapsed());
@@ -777,14 +806,14 @@ impl GcHeap {
     /// Propagates cage decommit/commit errors and internal lock poisoning.
     pub fn sweep_major(&mut self) -> Result<MajorSweepStats, GcError> {
         self.flush_orphaned_dom_slots();
-        let Some(pending) = self.pending_major_sweep.take() else {
+        let Some(mut pending) = self.pending_major_sweep.take() else {
             return Ok(MajorSweepStats::default());
         };
         let start = Instant::now();
         let mut stats = MajorSweepStats::default();
 
         let mut first_destructor_panic: Option<Box<dyn Any + Send>> = None;
-        for ptr in pending.dead_ptrs {
+        for ptr in pending.dead_ptrs.drain(..) {
             let before = self.cage.committed_bytes();
             let (swept, destructor_panic) = self.sweep_dead_cell(ptr)?;
             if first_destructor_panic.is_none() {
@@ -828,6 +857,9 @@ impl GcHeap {
 
         stats.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.major_collections = self.major_collections.saturating_add(1);
+        // Recycle the dead-set buffer into the remark scratch so the next STW remark
+        // reuses its capacity instead of reallocating (sweep itself is not a STW pause).
+        self.remark_scratch.dead = std::mem::take(&mut pending.dead_ptrs);
         if let Some(payload) = first_destructor_panic {
             resume_unwind(payload);
         }
@@ -849,6 +881,95 @@ impl GcHeap {
         let remark = self.finish_major_remark()?;
         let sweep = self.sweep_major()?;
         Ok((remark, sweep))
+    }
+
+    /// Runs one copying minor scavenge at an explicit safepoint.
+    ///
+    /// Spec: SPEC.md §9 (bump nursery, copying scavenger, forwarding, remembered sets).
+    /// The collector performs discovery before moving so allocation failure aborts before any
+    /// object bytes or Trusted Space records are relocated.
+    ///
+    /// Host-driven in-eval safepoint: `stack_roots` are live interpreter-stack
+    /// capabilities (registers, environments, argument stacks) that are not
+    /// otherwise rooted. They participate in young-generation discovery exactly
+    /// like named roots and are rewritten in place through the evacuation
+    /// forwarding table, so the interpreter resumes with valid handles.
+    ///
+    /// # Errors
+    /// Propagates allocation, commit, and internal synchronization errors. If destination
+    /// preflight fails, no object has been relocated and existing handles/roots remain valid.
+    pub fn collect_minor_with_stack_roots(
+        &mut self,
+        stack_roots: &mut [CompressedPtr],
+    ) -> Result<MinorGcStats, GcError> {
+        self.flush_orphaned_dom_slots();
+        if self.pending_major_sweep.is_some() {
+            self.sweep_major()?;
+        }
+        let stw_start = Instant::now();
+        let pause_guard = self.satb.pause_guard();
+        if self.satb.is_active() {
+            self.drain_satb_nursery_before_minor();
+        }
+        let discovery = self.discover_minor_live_with_stack(stack_roots);
+        let live_young = discovery.live_young;
+        let live_young_ptrs: BTreeSet<CompressedPtr> = live_young.keys().copied().collect();
+        let plans = self.prepare_minor_evacuation_plans(&live_young)?;
+        let evacuation = match self.execute_minor_evacuation(plans) {
+            Ok(evacuation) => evacuation,
+            Err(err) => {
+                self.nursery.reset_to_space_after_aborted_scavenge();
+                return Err(err);
+            }
+        };
+        let forwarding = evacuation.forwarding;
+        let promoted = evacuation.promoted;
+        if !forwarding.is_empty() {
+            for slot in stack_roots.iter_mut() {
+                if let Some(&moved) = forwarding.get(slot) {
+                    *slot = moved;
+                }
+            }
+        }
+        let dead_young: Vec<CompressedPtr> = self
+            .trusted
+            .cells_iter()
+            .filter(|record| {
+                self.nursery.in_from_space(record.ptr) && !live_young_ptrs.contains(&record.ptr)
+            })
+            .map(|record| record.ptr)
+            .collect();
+        let dead_young_set: HashSet<CompressedPtr> = dead_young.iter().copied().collect();
+        self.update_all_object_pointers(&forwarding, Some(&dead_young_set));
+        self.apply_forwarding_everywhere(&forwarding)?;
+        let mut swept = 0usize;
+        let mut first_destructor_panic: Option<Box<dyn Any + Send>> = None;
+        for ptr in dead_young {
+            let (cell_swept, destructor_panic) = self.sweep_dead_cell(ptr)?;
+            if first_destructor_panic.is_none() {
+                first_destructor_panic = destructor_panic;
+            }
+            if cell_swept {
+                swept += 1;
+            }
+        }
+        self.nursery.finish_scavenge(&mut self.cage, true)?;
+        let remembered_count = self.rebuild_remembered_set(promoted);
+        self.process_weakness_after_collection();
+        let elapsed = stw_start.elapsed();
+        self.pause_stats.record(elapsed);
+        self.minor_collections = self.minor_collections.saturating_add(1);
+        drop(pause_guard);
+        if let Some(payload) = first_destructor_panic {
+            resume_unwind(payload);
+        }
+        Ok(MinorGcStats {
+            survivors_copied: evacuation.survivors,
+            objects_promoted: evacuation.promoted_count,
+            dead_objects_swept: swept,
+            remembered_owners: remembered_count,
+            duration_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        })
     }
 
     /// Runs one copying minor scavenge at an explicit safepoint.
@@ -2129,15 +2250,19 @@ impl GcHeap {
         out
     }
 
-    fn drain_mark_queue(&self, mut queue: VecDeque<CompressedPtr>, epoch: u32) -> usize {
+    fn drain_mark_queue(
+        &self,
+        queue: &mut VecDeque<CompressedPtr>,
+        epoch: u32,
+        children: &mut Vec<CompressedPtr>,
+    ) -> usize {
         let mut traced = 0;
-        let mut children = Vec::with_capacity(16);
         while let Some(ptr) = queue.pop_front() {
             if self.trusted.color_of(ptr, epoch) != MarkColor::Gray {
                 continue;
             }
-            self.trace_children_into(ptr, &mut children);
-            for &child in &children {
+            self.trace_children_into(ptr, children);
+            for &child in &*children {
                 if self.trusted.try_mark_gray(child, epoch) {
                     queue.push_back(child);
                 }
@@ -2376,6 +2501,10 @@ impl GcHeap {
     }
 
     fn discover_minor_live(&self) -> MinorDiscovery {
+        self.discover_minor_live_with_stack(&[])
+    }
+
+    fn discover_minor_live_with_stack(&self, stack_roots: &[CompressedPtr]) -> MinorDiscovery {
         let mut discovery = MinorDiscovery::default();
         let mut seeds = Vec::new();
         if let Ok(registry) = self.roots.lock() {
@@ -2383,6 +2512,13 @@ impl GcHeap {
         }
         self.finalization.collect_held_roots(&mut seeds);
         for ptr in seeds {
+            discovery.scan_root(ptr, self);
+        }
+        // Host-driven in-eval safepoint: interpreter-stack capabilities are
+        // live roots for this scavenge. They are not otherwise registered,
+        // so each one seeds young-generation discovery exactly like a named
+        // root. SPEC.md §9 (precise rooting at safepoints).
+        for ptr in stack_roots.iter().copied() {
             discovery.scan_root(ptr, self);
         }
         // Generational correctness must never depend on the mutator having perfectly intercepted
@@ -2686,6 +2822,33 @@ pub struct GcScope<'gc> {
 }
 
 impl<'gc> GcScope<'gc> {
+    /// Whether the nursery has crossed its minor-collection trigger.
+    ///
+    /// Spec: SPEC.md §9 (host-driven safepoints). The interpreter polls this
+    /// at loop backedges; a `true` value means the next safepoint should
+    /// scavenge before further allocation.
+    #[must_use]
+    pub fn should_collect_minor(&self) -> bool {
+        self.heap.should_collect_minor()
+    }
+
+    /// Host-driven minor safepoint with explicit interpreter-stack roots.
+    ///
+    /// Spec: SPEC.md §9 (precise rooting at safepoints). `stack_roots` holds
+    /// every live interpreter-stack capability; the collector treats them as
+    /// roots for young-generation discovery and rewrites them in place
+    /// through evacuation forwarding, so the interpreter resumes with valid
+    /// handles and cached value words refreshed by the caller.
+    ///
+    /// # Errors
+    /// Propagates collection, commit, and synchronization errors.
+    pub fn collect_minor_with_stack_roots(
+        &mut self,
+        stack_roots: &mut [CompressedPtr],
+    ) -> Result<MinorGcStats, GcError> {
+        self.heap.collect_minor_with_stack_roots(stack_roots)
+    }
+
     /// Allocates a `Trace + Sync` object in the unified heap.
     ///
     /// Small objects use nursery bump allocation; medium objects use Immix; large objects use

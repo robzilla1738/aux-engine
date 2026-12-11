@@ -58,6 +58,7 @@ impl ViewTransitionName {
                 _ => Err(InvalidViewTransitionName),
             },
             PropertyValue::Color(_)
+            | PropertyValue::DynamicColor(_)
             | PropertyValue::LengthPercentage(_)
             | PropertyValue::Number(_)
             | PropertyValue::Percentage(_) => Err(InvalidViewTransitionName),

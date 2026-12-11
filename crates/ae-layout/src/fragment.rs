@@ -81,6 +81,23 @@ pub enum FragmentKind {
     Math,
     /// A fraction bar or radical rule inside a `MathML` box.
     MathRule,
+    /// A column rule drawn in the gap between column boxes.
+    ///
+    /// The rule takes no space and may be wider than the gap. It is a child of
+    /// the multicol container, inserted before that segment's column content so
+    /// the columns paint over it (CSS Multicol 1 §4).
+    ColumnRule,
+    /// An inline that establishes an opacity or filter group around an
+    /// out-of-flow descendant.
+    ///
+    /// The inline generates no box. Layout keeps the float in the block
+    /// formatting context and records the ancestor here so paint can install
+    /// the ancestor's effect without painting a box decoration.
+    ///
+    /// Spec: CSS Color 3 §3.2. Opacity applies to the element and its
+    /// descendants, including a float whose containing block is an ancestor
+    /// of the inline.
+    Effect,
 }
 
 /// One box, line, or text run. Children are in the same coordinate space.
@@ -97,11 +114,11 @@ pub struct Fragment {
     /// Originating DOM element, or `None` for a fragment with no governing
     /// element.
     ///
-    /// Set on the box an element generates and on the text runs shaped from its
+    /// Set on the box an element generates, on the text runs shaped from its
     /// own character data (so a run names the inline element whose style shaped
-    /// it, not an ancestor). Line boxes, anonymous blocks, and `MathML` rules are
-    /// layout-generated and stay `None`. A split box keeps the same slot in every
-    /// fragment it produces.
+    /// it, not an ancestor), and on a column rule (the multicol container).
+    /// Line boxes, anonymous blocks, and `MathML` rules stay `None`. A split box
+    /// keeps the same slot in every fragment it produces.
     pub node: Option<NodeSlot>,
     /// Resolved sticky insets, when this box is `position: sticky`.
     pub(crate) sticky: Option<StickyInsets>,
@@ -109,6 +126,14 @@ pub struct Fragment {
     pub(crate) border: SideEdges,
     /// `overflow` other than `visible` on a non-root box. It is the sticky scrollport.
     pub(crate) scrollport: bool,
+    /// Containing block whose clip this out-of-flow box keeps.
+    ///
+    /// Set when the box is parented under an opacity or filter ancestor so it
+    /// stays in that group. Paint drops clips between the box and this element:
+    /// those clips do not apply when the containing block is an ancestor of the
+    /// clip (CSS 2.2 §11.1.1). `None` keeps the clip inherited from the parent
+    /// fragment.
+    pub clip_from: Option<NodeSlot>,
 }
 
 /// Physical border widths. Zero is the initial value.
@@ -144,6 +169,7 @@ impl Fragment {
             sticky: None,
             border: SideEdges::default(),
             scrollport: false,
+            clip_from: None,
         }
     }
 

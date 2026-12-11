@@ -4,11 +4,14 @@
 //!
 //! Without a subcommand, one JavaScript expression is evaluated through
 //! [`ae_embed::Embed`]. `render <file.html> <out.png>` runs the offline render pipeline
-//! and writes a PNG. Embed and render errors exit non-zero. An RPC server is not
-//! implemented.
+//! and writes a PNG. `serve` runs a line-delimited JSON-RPC evaluation server
+//! on stdin/stdout for CI, WPT/Test262 runners, and agent fleets: each input
+//! line `{"id":<n>,"expression":"..."}` answers one output line
+//! `{"id":<n>,"result":"..."}` or `{"id":<n>,"error":"..."}`.
+//! Embed and render errors exit non-zero.
 
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,7 +19,8 @@ use ae_embed::Embed;
 use ae_shell_headless::render::{RenderOptions, render_html};
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html> <out.png> [--width <css-px>]";
+                     ae-shell-headless render <file.html> <out.png> [--width <css-px>] | \
+                     ae-shell-headless serve";
 
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1)) {
@@ -43,6 +47,9 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
         .map_err(|_| "argument is not utf-8".to_owned())?;
     if first == "render" {
         return render_command(args);
+    }
+    if first == "serve" {
+        return serve_command(args);
     }
     let expression = one_expression(std::iter::once(OsString::from(first)).chain(args))?;
     let mut embed = Embed::empty().map_err(|error| error.to_string())?;
@@ -88,11 +95,15 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
     let output = output.ok_or_else(|| USAGE.to_owned())?;
     let html = std::fs::read_to_string(&input)
         .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
-    let mut options = RenderOptions::default();
+    let mut options = RenderOptions::with_resource_dirs(
+        RenderOptions::default().viewport_width,
+        input.parent().map(std::path::Path::to_path_buf),
+        None,
+    );
     if let Some(width) = width {
         options.viewport_width = width;
     }
-    let page = render_html(&html, options).map_err(|error| error.to_string())?;
+    let page = render_html(&html, &options).map_err(|error| error.to_string())?;
     std::fs::write(&output, &page.png)
         .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     Ok(format!(
@@ -113,6 +124,180 @@ fn parse_width(value: &str) -> Result<f64, String> {
         return Err(format!("--width must be positive and finite, got {value}"));
     }
     Ok(width)
+}
+
+/// `serve`: a line-delimited JSON-RPC evaluation server on stdin/stdout.
+///
+/// Each input line must be `{"id":<number>,"expression":"..."}`. Each
+/// answers one output line `{"id":<n>,"result":"..."}` or
+/// `{"id":<n>,"error":"..."}`. One [`Embed`](ae_embed::Embed) session
+/// serves every line, so bindings and documents survive across requests. The
+/// command returns after EOF with the number of served requests.
+fn serve_command(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+    if args.into_iter().next().is_some() {
+        return Err(format!("serve takes no arguments\n{USAGE}"));
+    }
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+    let mut served: u64 = 0;
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|error| format!("cannot read stdin: {error}"))?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (id, expression) = parse_request(line)?;
+        match embed.eval_js(&expression) {
+            Ok(value) => {
+                writeln!(stdout, "{{\"id\":{id},\"result\":{}}}", json_string(&value))
+            }
+            Err(error) => writeln!(
+                stdout,
+                "{{\"id\":{id},\"error\":{}}}",
+                json_string(&error.to_string()),
+            ),
+        }
+        .map_err(|error| format!("cannot write stdout: {error}"))?;
+        served = served.saturating_add(1);
+    }
+    Ok(format!("served {served} requests"))
+}
+
+/// Parses one `{"id":<number>,"expression":"..."}` request line.
+fn parse_request(line: &str) -> Result<(String, String), String> {
+    let id = parse_id(line)?;
+    let expression = parse_expression(line)?;
+    Ok((id, expression))
+}
+
+/// Reads the raw `<number>` token after the `"id"` key.
+fn parse_id(line: &str) -> Result<String, String> {
+    let key = line
+        .find("\"id\"")
+        .ok_or_else(|| format!("request is missing its id: {line}"))?;
+    let mut rest = line.get(key + 4..).unwrap_or("").trim_start();
+    rest = rest
+        .strip_prefix(':')
+        .ok_or_else(|| format!("request id has no value: {line}"))?
+        .trim_start();
+    let end = rest
+        .find(|character: char| !character.is_ascii_digit() && character != '-')
+        .unwrap_or(rest.len());
+    let (token, _) = rest.split_at(end);
+    if token.is_empty() || token == "-" {
+        return Err(format!("request id is not a number: {line}"));
+    }
+    Ok(token.to_owned())
+}
+
+/// Reads the string after the `"expression"` key with JSON escapes.
+fn parse_expression(line: &str) -> Result<String, String> {
+    let key = line
+        .find("\"expression\"")
+        .ok_or_else(|| format!("request is missing its expression: {line}"))?;
+    let mut chars = line.get(key + 12..).unwrap_or("").chars();
+    for character in chars.by_ref() {
+        if character == ':' {
+            break;
+        }
+        if !character.is_whitespace() {
+            return Err(format!("request expression has no value: {line}"));
+        }
+    }
+    for character in chars.by_ref() {
+        if character == '"' {
+            break;
+        }
+        if !character.is_whitespace() {
+            return Err(format!("request expression is not a string: {line}"));
+        }
+    }
+    let mut out = String::new();
+    let mut chars = chars.peekable();
+    loop {
+        let Some(character) = chars.next() else {
+            return Err(format!("request expression is unterminated: {line}"));
+        };
+        match character {
+            '"' => return Ok(out),
+            '\\' => {
+                let Some(escape) = chars.next() else {
+                    return Err(format!("request expression has a trailing escape: {line}"));
+                };
+                match escape {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let Some(decoded) = parse_hex_char(&mut chars) else {
+                            return Err(format!("request expression has a bad escape: {line}"));
+                        };
+                        out.push(decoded);
+                    }
+                    _ => return Err(format!("request expression has a bad escape: {line}")),
+                }
+            }
+            character if character.is_control() => {
+                return Err(format!("request expression has a raw control: {line}"));
+            }
+            character => out.push(character),
+        }
+    }
+}
+
+/// Parses four hex digits (plus a low surrogate) into one character.
+fn parse_hex_char(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let mut unit: u32 = 0;
+    for _ in 0..4 {
+        let digit = chars.next()?;
+        unit = unit.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
+    }
+    let mut value = char::from_u32(unit)?;
+    if (0xD800..0xDC00).contains(&unit) && chars.peek() == Some(&'\\') {
+        let mut clone = chars.clone();
+        clone.next();
+        if clone.next() == Some('u') {
+            let mut low: u32 = 0;
+            for _ in 0..4 {
+                low = low
+                    .checked_mul(16)?
+                    .checked_add(clone.next()?.to_digit(16)?)?;
+            }
+            if (0xDC00..0xE000).contains(&low) {
+                value = char::from_u32(0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00))?;
+                *chars = clone;
+            }
+        }
+    }
+    Some(value)
+}
+
+/// Encodes `text` as a JSON string literal.
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if character.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", u32::from(character));
+            }
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn one_expression(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
@@ -141,7 +326,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::run;
+    use super::{json_string, run};
 
     fn temp_path(extension: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +378,32 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
         assert_ne!(png.len(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn serve_rejects_extra_arguments() {
+        let extra = run([OsString::from("serve"), OsString::from("--port")]);
+        assert!(extra.is_err(), "serve takes no arguments");
+    }
+
+    #[test]
+    fn request_parsing_reads_ids_and_escapes() -> Result<(), String> {
+        let (id, expression) = super::parse_request(r#"{"id":7,"expression":"1+2"}"#)?;
+        assert_eq!(id, "7");
+        assert_eq!(expression, "1+2");
+        let (quoted_id, quoted) = super::parse_request(r#"{"expression": "a\"b\n", "id": 42}"#)?;
+        assert_eq!(quoted_id, "42");
+        assert_eq!(quoted, "a\"b\n");
+        assert!(super::parse_request(r#"{"id":1}"#).is_err());
+        assert!(super::parse_request(r#"{"expression":"x"}"#).is_err());
+        assert!(super::parse_request(r#"{"id":"x","expression":"y"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn json_strings_escape_controls() {
+        assert_eq!(json_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+        assert_eq!(json_string("ok"), "\"ok\"");
     }
 
     #[test]

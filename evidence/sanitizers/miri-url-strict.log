@@ -1,0 +1,8 @@
+
+running 3 tests
+test model_port_normalization_never_keeps_default ... ok
+test model_reconsume_rank_strictly_decreases ... ok
+test model_scheme_tables_agree_with_implementation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 220.42s
+

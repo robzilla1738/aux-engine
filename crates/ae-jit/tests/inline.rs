@@ -352,19 +352,29 @@ fn an_immutable_named_callee_is_inlined() -> Test {
     assert_eq!(run.outcome.value, "21");
     assert_eq!(run.outcome, tier0(source)?);
 
-    // A method call is an `Op::Call` with `CALL_METHOD`, whose receiver this tier
-    // does not model: a typed refusal, never a wrong value.
+    // A method call is an `Op::Call` with `CALL_METHOD`, whose receiver frame
+    // elision does not model: the call itself is never elided. A pure
+    // setup/argument run may still plan as a value region; either way Tier 0
+    // performs the call and the completion agrees with the interpreter.
     let source = "var o = { m(x) { return x + 1 } }; o.m(20);";
-    let Err(unsupported) = ae_jit::tier1(source)? else {
-        return Err("a method call was planned as a frame-elision region".into());
-    };
-    assert!(
-        matches!(
-            unsupported,
-            ae_jit::UnsupportedReason::CallNotInlined { .. }
+    match ae_jit::tier1(source)? {
+        Err(unsupported) => assert!(
+            matches!(
+                unsupported,
+                ae_jit::UnsupportedReason::CallNotInlined { .. }
+            ),
+            "{unsupported:?}"
         ),
-        "{unsupported:?}"
-    );
+        Ok(program) => assert!(
+            !program
+                .plan()
+                .guards
+                .iter()
+                .any(|site| matches!(site.guard, Guard::Function { .. })),
+            "a method call was frame-elided: {:?}",
+            program.plan()
+        ),
+    }
     assert_eq!(with(source)?.outcome, tier0(source)?);
     Ok(())
 }

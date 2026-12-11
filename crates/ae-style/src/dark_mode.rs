@@ -68,10 +68,24 @@ pub fn apply_auto_dark(style: &mut ComputedStyle, policy: DarkModePolicy) -> usi
         return 0;
     }
     let mut remapped = 0_usize;
+    let current = style.current_color();
     for name in COLOR_PROPS {
-        if let Some(PropertyValue::Color(color)) = style.properties.get_mut(name) {
-            *color = invert_color_perceptually(*color);
-            remapped += 1;
+        let Some(slot) = style.properties.get_mut(name) else {
+            continue;
+        };
+        match slot {
+            PropertyValue::Color(color) => {
+                *color = invert_color_perceptually(*color);
+                remapped += 1;
+            }
+            // Live dynamics resolve against the element's own color before
+            // remapping, matching the paint-time resolution.
+            PropertyValue::DynamicColor(dynamic) => {
+                let resolved = dynamic.resolve(current, false);
+                *slot = PropertyValue::Color(invert_color_perceptually(resolved));
+                remapped += 1;
+            }
+            _ => {}
         }
     }
     remapped

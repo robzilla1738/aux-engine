@@ -1,0 +1,11 @@
+Miri strict-provenance run: ae-url Verus model-conformance tests
+Command: cargo +nightly miri test -p ae-url --test verus_model_conformance model_
+Date (UTC): 2026-12-10. Toolchain: nightly-aarch64-apple-darwin.
+Flags: default Miri provenance checks (no int-to-ptr casts in Tier 0 code).
+
+running 3 tests
+test model_port_normalization_never_keeps_default ... ok
+test model_reconsume_rank_strictly_decreases ... ok
+test model_scheme_tables_agree_with_implementation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 220.42s

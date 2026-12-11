@@ -34,6 +34,7 @@ fn styles(pairs: &[(&str, &str)]) -> ComputedStyle {
         properties,
         custom_properties: HashMap::new(),
         had_invalid_var: false,
+        ..ComputedStyle::default()
     }
 }
 
@@ -307,6 +308,10 @@ fn unresolved_background_value_is_counted_not_approximated() -> TestResult {
             unsupported_radius_borders: 0,
             collapsed_table_borders: 0,
             unresolved_outlines: 0,
+            image_items: 0,
+            unresolved_images: 0,
+            column_rule_items: 0,
+            unresolved_column_rules: 0,
         }
     );
     assert!(matches!(
@@ -661,5 +666,48 @@ fn node_slot_identity_is_generation_zero_preorder_index() -> TestResult {
 
     assert_eq!(list.items.len(), 1);
     assert_eq!(list.items[0].node, NodeSlot::new(1, 0));
+    Ok(())
+}
+
+#[test]
+fn solid_column_rule_paints_in_the_gap() -> TestResult {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("width", "180px"),
+        ("padding", "0px"),
+        ("column-count", "2"),
+        ("column-gap", "20px"),
+        ("column-rule-style", "solid"),
+        ("column-rule-width", "10px"),
+    ]);
+    let child = styles(&[("display", "block"), ("height", "30px")]);
+    let tree = layout_document(
+        &root_style,
+        vec![
+            Node::Element(element(&child, Vec::new())),
+            Node::Element(element(&child, Vec::new())),
+        ],
+    )?;
+    let all = fragments(&tree);
+    let rule_index = all
+        .iter()
+        .position(|fragment| matches!(fragment.kind, FragmentKind::ColumnRule))
+        .ok_or("missing column rule")?;
+    let map = style_map(&all, |index, _| {
+        (index == rule_index).then(|| styles(&[("column-rule-color", "red"), ("color", "black")]))
+    })?;
+    let mut builder = DisplayListBuilder::new(&tree, &map);
+    let list = builder.build();
+
+    assert_eq!(list.items.len(), 1);
+    let (rect, color) = solid(&list.items[0])?;
+    assert_eq!(*color, linear(Rgba::from_u8(255, 0, 0, 255))?);
+    let rule = all[rule_index];
+    let expected = expected_rect(rule)?;
+    assert_eq!(*rect, expected);
+    assert!((rule.rect.x - 85.0).abs() <= 0.01, "x {}", rule.rect.x);
+    assert!((rule.rect.width - 10.0).abs() <= 0.01);
+    assert_eq!(builder.diagnostics().column_rule_items, 1);
+    assert_eq!(builder.diagnostics().unresolved_column_rules, 0);
     Ok(())
 }

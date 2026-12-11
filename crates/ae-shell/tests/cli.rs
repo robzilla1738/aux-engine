@@ -1,6 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn binary() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|error| error.to_string())?;
@@ -21,6 +22,30 @@ fn binary() -> Result<PathBuf, String> {
     ))
 }
 
+fn temp_html(body: &str) -> Result<PathBuf, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!("ae-shell-cli-{}_{id}.html", std::process::id()));
+    std::fs::write(
+        &path,
+        format!("<!doctype html><html><body>{body}</body></html>"),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+fn run(args: &[&str]) -> Result<String, String> {
+    let output = Command::new(binary()?)
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("status {}: {stderr}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[test]
 fn binary_prints_version_and_name() -> Result<(), String> {
     let output = Command::new(binary()?)
@@ -33,6 +58,34 @@ fn binary_prints_version_and_name() -> Result<(), String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     if stdout.trim_end() != "1\nSave" {
         return Err(stdout.into_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn binary_opens_a_file_through_the_address_bar() -> Result<(), String> {
+    let path = temp_html("<button aria-label=\"Save\">Click</button>")?;
+    let text = run(&["open", &path.to_string_lossy(), "--headless"]);
+    let _ = std::fs::remove_file(&path);
+    let text = text?;
+    if !text.contains("surface=headless") || !text.contains("tab=0") || !text.contains("Save") {
+        return Err(text);
+    }
+    Ok(())
+}
+
+#[test]
+fn binary_evaluates_and_snapshots() -> Result<(), String> {
+    let value = run(&["eval", "1+2"])?;
+    if value.trim_end() != "3" {
+        return Err(value);
+    }
+    let path = temp_html("<button aria-label=\"Go\">x</button>")?;
+    let names = run(&["snapshot", &path.to_string_lossy()]);
+    let _ = std::fs::remove_file(&path);
+    let names = names?;
+    if names.trim_end() != "Go" {
+        return Err(names);
     }
     Ok(())
 }

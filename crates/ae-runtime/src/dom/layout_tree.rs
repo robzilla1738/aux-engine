@@ -21,10 +21,12 @@
 //! values and the line-breaking state. Wrapping text in an arena-side anonymous block would
 //! double-wrap it and lose the originating `display` of the inline children.
 //!
-//! Replaced elements, forced line breaks, and generated content are reported as
-//! [`LayoutTreeError::Unsupported`] instead of being approximated. They belong to the
-//! replaced-element formatter, the inline break item, and the generated-content pass, none
-//! of which exists in this milestone.
+//! Replaced elements other than an HTML `canvas` and a decoded `img`, soft wrap
+//! opportunities, and generated content are reported as [`LayoutTreeError::Unsupported`]
+//! instead of being approximated. They belong to the replaced-element formatter, the `wbr`
+//! break opportunity, and the generated-content pass, none of which exists in this
+//! milestone. A `br` is a forced line break and is laid out. An HTML `canvas` is an atomic
+//! replaced box at its bitmap size; this projection does not paint the bitmap.
 //!
 //! # Node identity
 //!
@@ -45,12 +47,13 @@
 //!
 //! # Known gaps, stated rather than approximated
 //!
-//! - Replaced elements (`img`, form controls, `video`, `canvas`, `iframe`, `embed`,
-//!   `object`, `audio`, and `svg`) return `Unsupported`. `svg` is rejected because inline
-//!   SVG formatting lives in [`ae_layout::layout_svg`] and is not wired into block flow.
-//! - `br` and `wbr` return `Unsupported`: `ae_layout` has no forced-break or break-
-//!   opportunity inline item, so keeping them as empty inline boxes would silently drop
-//!   the break.
+//! - Other HTML replaced elements (`img` without a decoded resource, form controls,
+//!   `iframe`, `embed`, `object`, and `audio`) return `Unsupported`. An SVG-namespace
+//!   `svg` is not in that list: inline SVG formatting lives in [`ae_layout::layout_svg`]
+//!   and is not wired into block flow, so the element is projected as an ordinary box.
+//! - `wbr` returns `Unsupported`: `ae_layout` has no soft wrap opportunity, so keeping
+//!   it as an empty inline would silently drop the opportunity. `br` is a forced line
+//!   break and is projected.
 //! - Non-`normal`/`none` `content` on an element returns `Unsupported`; CSS Content 3 §1
 //!   says such a value replaces the element's contents with generated boxes.
 //! - An element with an open shadow root returns `Unsupported`. A closed shadow root is not
@@ -58,8 +61,9 @@
 //!   the shadow milestone owns both cases.
 //! - `<template>` contents live in a separate document fragment and are never traversed,
 //!   matching [`ae_render_tree::StyleMap`], which does not style them.
-//! - `display: list-item` and `display: contents` reach `ae_layout`, which reports them as
-//!   unsupported itself; the arena does not pre-judge supported `display` values.
+//! - `display: list-item` reaches `ae_layout` as a block principal box. The marker
+//!   box is not generated. `display: contents` is reported unsupported by `ae_layout`.
+//!   The arena does not pre-judge supported `display` values.
 //!
 //! Spec: CSS Content 3 §1 (`content` on elements), WHATWG DOM §4.8 (shadow trees),
 //! WHATWG HTML §4.12 (the `template` element).
@@ -68,6 +72,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
+use ae_css::values::{LengthPercentage, LengthUnit};
 use ae_dom::{Document, DomError};
 use ae_layout::{ConstraintSpace, ElementNode, LayoutError, LayoutResult, Node};
 use ae_render_tree::StyleMap;
@@ -75,20 +80,25 @@ use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 use ae_text::FontSet;
 
-/// HTML replaced elements. Spec: WHATWG HTML §14.4 and §15.3.4.
+/// HTML replaced elements this projection still refuses. Spec: WHATWG HTML §14.4 and §15.3.4.
 ///
-/// `svg` is included because an inline `<svg>` is a replaced element whose content is
-/// formatted by [`ae_layout::layout_svg`], not by the CSS box model.
-const REPLACED_ELEMENTS: [&str; 11] = [
-    "audio", "button", "canvas", "embed", "iframe", "img", "input", "object", "select", "svg",
-    "textarea",
+/// An HTML `canvas` is not in this list: it is projected as an atomic box at its bitmap
+/// size. `svg` names an HTML-namespace element only. A real `<svg>` is in the SVG
+/// namespace, so this list does not see it.
+const REPLACED_ELEMENTS: [&str; 10] = [
+    "audio", "button", "embed", "iframe", "img", "input", "object", "select", "svg", "textarea",
 ];
 
-/// Elements that force a line break or a break opportunity.
+/// Default canvas bitmap width, in CSS pixels. WHATWG HTML, the `canvas` element.
+const CANVAS_INTRINSIC_WIDTH: f64 = 300.0;
+/// Default canvas bitmap height, in CSS pixels. WHATWG HTML, the `canvas` element.
+const CANVAS_INTRINSIC_HEIGHT: f64 = 150.0;
+
+/// A soft wrap opportunity this formatter does not represent yet.
 ///
-/// Spec: WHATWG HTML §4.5 (the `br` and `wbr` elements). `ae_layout` has no inline item
-/// for either, so a document that uses one is reported instead of losing the break.
-const FORCED_BREAK_ELEMENTS: [&str; 2] = ["br", "wbr"];
+/// Spec: WHATWG HTML (the `wbr` element). `br` is a forced break and is laid out.
+/// Keeping `wbr` as an empty inline would silently drop the opportunity.
+const SOFT_BREAK_ELEMENTS: [&str; 1] = ["wbr"];
 
 /// Why a document could not be projected onto a layout arena, or laid out from one.
 #[derive(Debug)]
@@ -240,10 +250,28 @@ impl LayoutArena {
         styles: &StyleMap,
         fonts: Arc<FontSet>,
     ) -> Result<Self, LayoutTreeError> {
+        Self::build_with_images(document, styles, fonts, &std::collections::HashMap::new())
+    }
+
+    /// Projects with pre-decoded `img` intrinsic sizes (keyed by DOM slot).
+    ///
+    /// An `img` with an entry renders as an atomic inline-block at its
+    /// intrinsic size; without one it keeps the typed refusal, exactly like
+    /// [`Self::build`].
+    ///
+    /// # Errors
+    /// Same as [`Self::build`].
+    pub fn build_with_images(
+        document: &Document,
+        styles: &StyleMap,
+        fonts: Arc<FontSet>,
+        images: &std::collections::HashMap<NodeSlot, (u32, u32)>,
+    ) -> Result<Self, LayoutTreeError> {
         let root_slot = document_element(document)?;
         let mut builder = Builder {
             document,
             styles,
+            images,
             slots: Vec::new(),
             texts: 0,
             hidden: 0,
@@ -325,6 +353,8 @@ impl LayoutArena {
 struct Builder<'a> {
     document: &'a Document,
     styles: &'a StyleMap,
+    /// Intrinsic sizes of decoded `img` resources, keyed by DOM slot.
+    images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
     slots: Vec<NodeSlot>,
     texts: usize,
     hidden: usize,
@@ -348,6 +378,18 @@ impl Builder<'_> {
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
         reject_shadow_root(self.document, slot, &name)?;
+        if html
+            && name == "img"
+            && let Some(replaced) = self.replaced_image(slot, &style)
+        {
+            self.slots.push(slot);
+            return Ok(replaced);
+        }
+        if html && name == "canvas" {
+            let replaced = self.replaced_canvas(slot, &style)?;
+            self.slots.push(slot);
+            return Ok(replaced);
+        }
         if html {
             reject_unsupported_element(&name)?;
         }
@@ -356,12 +398,51 @@ impl Builder<'_> {
         }
         self.slots.push(slot);
         let children = self.children(slot)?;
-        Ok(OwnedElement {
+        let mut element = OwnedElement {
             name,
             style,
             node: slot,
             children,
-        })
+        };
+        wrap_flex_grid_text(&mut element);
+        Ok(element)
+    }
+
+    /// Projects a decoded `img` as an atomic inline-block with its intrinsic size.
+    ///
+    /// Spec: WHATWG HTML §4.8.4 (`img` is a replaced element), CSS 2.2 §9.2.1
+    /// (atomic inline-level boxes). The intrinsic size comes from the decoded
+    /// pixels the host pre-loaded; cascaded definite sizes win over it, and a
+    /// single definite axis keeps the intrinsic size on the other axis
+    /// (aspect-ratio preservation for one-sided constraints is layout's own
+    /// constraint layer and stays out of this projection). An `img` without a
+    /// decoded resource keeps the typed refusal (`None` here, `Unsupported`
+    /// from the caller).
+    fn replaced_image(&self, slot: NodeSlot, style: &Arc<ComputedStyle>) -> Option<OwnedElement> {
+        let &(width, height) = self.images.get(&slot)?;
+        Some(atomic_replaced(
+            "img",
+            slot,
+            style,
+            f64::from(width),
+            f64::from(height),
+        ))
+    }
+
+    /// Projects an HTML `canvas` as an atomic replaced box at its bitmap size.
+    ///
+    /// Spec: WHATWG HTML, the `canvas` element. The `width` and `height` content
+    /// attributes are the bitmap dimensions when they are non-negative integers;
+    /// a missing or invalid attribute uses 300 and 150. That bitmap is the
+    /// intrinsic size. Fallback content is not rendered.
+    fn replaced_canvas(
+        &self,
+        slot: NodeSlot,
+        style: &Arc<ComputedStyle>,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        let width = canvas_bitmap_px(self.document, slot, "width", CANVAS_INTRINSIC_WIDTH)?;
+        let height = canvas_bitmap_px(self.document, slot, "height", CANVAS_INTRINSIC_HEIGHT)?;
+        Ok(atomic_replaced("canvas", slot, style, width, height))
     }
 
     /// Builds every rendered child of `parent`, coalescing adjacent text nodes.
@@ -420,6 +501,172 @@ impl Builder<'_> {
             data: data.to_owned(),
         }));
         Ok(())
+    }
+}
+
+/// Wraps contiguous text runs inside flex and grid containers in anonymous
+/// block boxes (CSS Flexbox §4, CSS Grid §5.1).
+///
+/// Each in-flow child of a flex/grid container becomes a flex/grid item, and
+/// a run of text becomes one anonymous block-level item that inherits from
+/// the container. The wrapper carries a fresh style with only inherited
+/// properties (plus `display: block`), so container margins and sizing never
+/// leak onto the item; its DOM slot is the container's, keeping fragment
+/// identity and slot accounting unchanged. Containers without direct text
+/// children are untouched.
+fn wrap_flex_grid_text(element: &mut OwnedElement) {
+    if !is_flex_or_grid_container(&element.style) {
+        return;
+    }
+    if !element
+        .children
+        .iter()
+        .any(|child| matches!(child, OwnedNode::Text(_)))
+    {
+        return;
+    }
+    let mut wrapped: Vec<OwnedNode> = Vec::with_capacity(element.children.len());
+    let mut run: Vec<OwnedNode> = Vec::new();
+    for child in std::mem::take(&mut element.children) {
+        if matches!(child, OwnedNode::Text(_)) {
+            run.push(child);
+            continue;
+        }
+        if !run.is_empty() {
+            wrapped.push(anonymous_item(
+                &element.style,
+                element.node,
+                std::mem::take(&mut run),
+            ));
+        }
+        wrapped.push(child);
+    }
+    if !run.is_empty() {
+        wrapped.push(anonymous_item(&element.style, element.node, run));
+    }
+    element.children = wrapped;
+}
+
+/// Whether the computed `display` establishes a flex or grid formatting context.
+fn is_flex_or_grid_container(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("display"),
+        Some(PropertyValue::Keyword(keyword))
+            if matches!(
+                keyword.as_str(),
+                "flex" | "inline-flex" | "grid" | "inline-grid"
+            )
+    )
+}
+
+/// One anonymous block item inheriting from its flex/grid container.
+fn anonymous_item(
+    container: &Arc<ComputedStyle>,
+    node: NodeSlot,
+    children: Vec<OwnedNode>,
+) -> OwnedNode {
+    use ae_style::computed::is_inherited_property;
+    let mut properties = std::collections::HashMap::new();
+    properties.insert(
+        "display".to_owned(),
+        PropertyValue::Keyword("block".to_owned()),
+    );
+    for (name, value) in &container.properties {
+        if is_inherited_property(name) {
+            properties.insert(name.clone(), value.clone());
+        }
+    }
+    OwnedNode::Element(OwnedElement {
+        name: String::new(),
+        style: Arc::new(ComputedStyle {
+            properties,
+            custom_properties: container.custom_properties.clone(),
+            had_invalid_var: container.had_invalid_var,
+            ..ComputedStyle::default()
+        }),
+        node,
+        children,
+    })
+}
+
+/// An atomic replaced box with no children.
+///
+/// `inline` (the initial and UA value for `img` and `canvas`) becomes
+/// `inline-block` so the box takes a size. Every other `display` is left to
+/// layout. A cascaded size that is not `auto` wins; an `auto` axis takes the
+/// intrinsic size.
+fn atomic_replaced(
+    name: &str,
+    slot: NodeSlot,
+    style: &Arc<ComputedStyle>,
+    width: f64,
+    height: f64,
+) -> OwnedElement {
+    let mut owned = (**style).clone();
+    // The initial `display` is `inline` and is often absent from the computed map.
+    // A replaced box with that value is atomic: the UA `img` rule stores the keyword,
+    // and a `canvas` with no author `display` does not.
+    if is_initial_inline(owned.properties.get("display")) {
+        owned.properties.insert(
+            "display".to_owned(),
+            PropertyValue::Keyword("inline-block".to_owned()),
+        );
+    }
+    if is_auto_size(owned.properties.get("width")) {
+        owned.properties.insert(
+            "width".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(width, LengthUnit::Px)),
+        );
+    }
+    if is_auto_size(owned.properties.get("height")) {
+        owned.properties.insert(
+            "height".to_owned(),
+            PropertyValue::LengthPercentage(LengthPercentage::Length(height, LengthUnit::Px)),
+        );
+    }
+    OwnedElement {
+        name: name.to_owned(),
+        style: Arc::new(owned),
+        node: slot,
+        children: Vec::new(),
+    }
+}
+
+/// One canvas bitmap axis, in CSS pixels.
+///
+/// Spec: WHATWG HTML, the `canvas` element. Parsing uses the same non-negative
+/// integer rules as an `img` dimension attribute. An invalid value uses
+/// `default_px` rather than contributing nothing.
+fn canvas_bitmap_px(
+    document: &Document,
+    slot: NodeSlot,
+    name: &str,
+    default_px: f64,
+) -> Result<f64, LayoutTreeError> {
+    Ok(document
+        .attribute(slot, name)?
+        .and_then(super::replaced::parse_dimension_attribute)
+        .unwrap_or(default_px))
+}
+
+/// Whether `display` is the initial value `inline`, including when the map omits it.
+fn is_initial_inline(value: Option<&PropertyValue>) -> bool {
+    match value {
+        None => true,
+        Some(PropertyValue::Keyword(keyword)) => keyword == "inline",
+        Some(_) => false,
+    }
+}
+
+/// Whether a computed `width`/`height` value behaves as `auto` (missing, the
+/// `auto` keyword, or a `calc()` the cascade could not reduce — layout
+/// recomputes the latter against the real constraint, so only the first two
+/// take the intrinsic size here).
+fn is_auto_size(value: Option<&PropertyValue>) -> bool {
+    match value {
+        None => true,
+        Some(PropertyValue::Keyword(keyword)) => keyword.eq_ignore_ascii_case("auto"),
+        _ => false,
     }
 }
 
@@ -488,7 +735,7 @@ fn reject_unsupported_element(name: &str) -> Result<(), LayoutTreeError> {
     if REPLACED_ELEMENTS.contains(&name) {
         return Err(unsupported("element", name));
     }
-    if FORCED_BREAK_ELEMENTS.contains(&name) {
+    if SOFT_BREAK_ELEMENTS.contains(&name) {
         return Err(unsupported("element", name));
     }
     Ok(())

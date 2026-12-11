@@ -86,9 +86,53 @@ export function isEvalStatus(code: number): code is EvalStatus {
 export function encodeExpression(expression: string): Uint8Array {
   return new TextEncoder().encode(expression);
 }
-
 function failure(status: Exclude<EvalStatus, typeof AUX_ENGINE_OK>): EvalFailure {
   return { status };
+}
+
+/** A native eval entry point injected by the host (Node `ctypes`, Bun `ffi`, Deno `dlopen`). */
+export type NativeEval = (expression: string) => EvalOutcome;
+
+/** A failed evaluation carrying its C status code. */
+export class EvalError extends Error {
+  readonly status: Exclude<EvalStatus, typeof AUX_ENGINE_OK>;
+
+  constructor(status: Exclude<EvalStatus, typeof AUX_ENGINE_OK>, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Evaluates one expression through an injected native binding. */
+export function evaluateWithNative(native: NativeEval, expression: string): EvalOutcome {
+  return native(expression);
+}
+
+/** Returns the value of a successful outcome or throws an `EvalError`. */
+export function evaluateOrThrow(outcome: EvalOutcome): string {
+  if (outcome.status === AUX_ENGINE_OK) {
+    return outcome.value;
+  }
+  throw new EvalError(outcome.status, `evaluation failed with status ${outcome.status}`);
+}
+
+/** One embedder session over an injected native binding. */
+export class AuxEngine {
+  private readonly native: NativeEval;
+
+  constructor(native: NativeEval) {
+    this.native = native;
+  }
+
+  /** Evaluates one JavaScript expression and returns its outcome. */
+  evaluate(expression: string): EvalOutcome {
+    return this.native(expression);
+  }
+
+  /** Evaluates one expression and returns its value or throws an `EvalError`. */
+  evaluateOrThrow(expression: string): string {
+    return evaluateOrThrow(this.evaluate(expression));
+  }
 }
 
 export function finishEval(status: EvalStatus, output: EvalBytes): EvalOutcome {

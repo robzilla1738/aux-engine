@@ -191,13 +191,29 @@ pub fn compute_starting_style(
         style
             .properties
             .insert("color".to_owned(), PropertyValue::Color(color));
+    } else if let Some(PropertyValue::DynamicColor(dynamic)) = style.get("color").cloned() {
+        // A dynamic `color` property itself resolves against the inherited
+        // color (CSS Color 4 §4.4 treats `currentcolor` there as `inherit`).
+        let inherited = parent_after_change
+            .and_then(|parent| match parent.get("color") {
+                Some(PropertyValue::Color(color)) => Some(*color),
+                _ => None,
+            })
+            .unwrap_or_else(|| Rgba::from_u8(0, 0, 0, 255));
+        style.properties.insert(
+            "color".to_owned(),
+            PropertyValue::Color(dynamic.resolve(inherited, false)),
+        );
     }
-    let current = style.current_color();
+    // Used-value model (see resolver Pass 4): only the `color` property
+    // itself freezes here; other dynamics stay live for the paint-time
+    // resolution against each element's own color. A bare `currentcolor`
+    // keyword becomes an explicit dynamic for uniform handling downstream.
     for (name, value) in &mut style.properties {
         if name != "color"
             && matches!(value, PropertyValue::Keyword(keyword) if keyword == "currentcolor")
         {
-            *value = PropertyValue::Color(current);
+            *value = PropertyValue::DynamicColor(ae_css::color::CssColor::CurrentColor);
         }
     }
 
@@ -504,6 +520,9 @@ fn resolve_currentcolor(value: PropertyValue, current: Rgba) -> PropertyValue {
     match value {
         PropertyValue::Keyword(keyword) if keyword == "currentcolor" => {
             PropertyValue::Color(current)
+        }
+        PropertyValue::DynamicColor(dynamic) => {
+            PropertyValue::Color(dynamic.resolve(current, false))
         }
         other => other,
     }

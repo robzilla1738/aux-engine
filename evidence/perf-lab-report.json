@@ -1,0 +1,149 @@
+{
+  "cold_start": {
+    "boot_ns": 2009375,
+    "budget_ns": 150000000,
+    "first_eval_ns": 817458,
+    "first_paint_ns": 6951875,
+    "pass": true,
+    "total_ns": 9778708
+  },
+  "energy": [
+    {
+      "active_tabs": 1,
+      "cpu_ms_per_s": 17.25,
+      "occluded_tabs": 9,
+      "throttled": true,
+      "wakeups_per_s": 69
+    },
+    {
+      "active_tabs": 2,
+      "cpu_ms_per_s": 42,
+      "occluded_tabs": 48,
+      "throttled": true,
+      "wakeups_per_s": 168
+    },
+    {
+      "active_tabs": 1,
+      "cpu_ms_per_s": 64.75,
+      "occluded_tabs": 199,
+      "throttled": true,
+      "wakeups_per_s": 259
+    }
+  ],
+  "enforce": true,
+  "frames": [
+    {
+      "dropped": 0,
+      "frames": 240,
+      "hz": 60,
+      "max_step_ns": 16666667,
+      "mean_missing_tiles": 41.825,
+      "p50_step_ns": 16666667,
+      "p99_step_ns": 16666667,
+      "zero_drops": true
+    },
+    {
+      "dropped": 0,
+      "frames": 240,
+      "hz": 120,
+      "max_step_ns": 8333334,
+      "mean_missing_tiles": 41.825,
+      "p50_step_ns": 8333333,
+      "p99_step_ns": 8333334,
+      "zero_drops": true
+    },
+    {
+      "dropped": 0,
+      "frames": 240,
+      "hz": 240,
+      "max_step_ns": 4166667,
+      "mean_missing_tiles": 41.825,
+      "p50_step_ns": 4166667,
+      "p99_step_ns": 4166667,
+      "zero_drops": true
+    }
+  ],
+  "gates": {
+    "cold_start_lt_150ms": "pass",
+    "energy_background_throttle": "pass",
+    "frames_zero_drops_60_120_240hz": "pass",
+    "memory_linear_scaling": "pass",
+    "memory_rss_le_70pct": {
+      "detail": "needs pinned-lab RSS for aux and reference on the same host",
+      "result": "pending_lab"
+    },
+    "spare_assign_lt_5ms": "pass"
+  },
+  "host": {
+    "arch": "aarch64",
+    "os": "macos"
+  },
+  "memory": [
+    {
+      "bytes_per_tab": 2390,
+      "html_bytes": 23900,
+      "rss_pages_after": null,
+      "rss_pages_before": null,
+      "tabs": 10
+    },
+    {
+      "bytes_per_tab": 2410,
+      "html_bytes": 120500,
+      "rss_pages_after": null,
+      "rss_pages_before": null,
+      "tabs": 50
+    },
+    {
+      "bytes_per_tab": 2426,
+      "html_bytes": 485250,
+      "rss_pages_after": null,
+      "rss_pages_before": null,
+      "tabs": 200
+    }
+  ],
+  "schema": "aux-engine-perf-lab/1",
+  "spare": {
+    "assign_ns": 107750,
+    "budget_ns": 5000000,
+    "measured": true,
+    "pass": true,
+    "spawn_ns": 40704084
+  },
+  "workload": {
+    "iterations": 7,
+    "scenarios": [
+      {
+        "name": "dom-create",
+        "operations_per_iteration": 1299,
+        "ops_per_sec": 30893.96871247209,
+        "p50_ns": 42047042,
+        "p99_ns": 86745351.97999999
+      },
+      {
+        "name": "dom-update",
+        "operations_per_iteration": 2308,
+        "ops_per_sec": 29765.42638683125,
+        "p50_ns": 77539625,
+        "p99_ns": 126534643.55999997
+      },
+      {
+        "name": "dom-query",
+        "operations_per_iteration": 503,
+        "ops_per_sec": 4049.2986574473825,
+        "p50_ns": 124219042,
+        "p99_ns": 226959574.95999998
+      },
+      {
+        "name": "dom-events",
+        "operations_per_iteration": 525,
+        "ops_per_sec": 12885.253747461298,
+        "p50_ns": 40744250,
+        "p99_ns": 69075873.03999999
+      }
+    ],
+    "totals_ops_per_sec": 15504.955846719547,
+    "totals_p50_ns": 286202875,
+    "totals_p99_ns": 509242228.4799999,
+    "workload": "speedometer-local"
+  }
+}

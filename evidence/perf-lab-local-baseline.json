@@ -1,0 +1,83 @@
+{
+  "iterations": 7,
+  "scenarios": [
+    {
+      "iterations": 7,
+      "latency_ns": [
+        120194250,
+        263335834,
+        436530458,
+        411837541,
+        524315709,
+        451707833,
+        689816500
+      ],
+      "name": "dom-create",
+      "operations_per_iteration": 1299,
+      "ops_per_sec": 2975.737376840724,
+      "p50_ns": 436530458,
+      "p99_ns": 679886452.54
+    },
+    {
+      "iterations": 7,
+      "latency_ns": [
+        39316708,
+        468353167,
+        352527875,
+        556559667,
+        533235083,
+        709103917,
+        845385250
+      ],
+      "name": "dom-update",
+      "operations_per_iteration": 2308,
+      "ops_per_sec": 4328.297356233779,
+      "p50_ns": 533235083,
+      "p99_ns": 837208370.02
+    },
+    {
+      "iterations": 7,
+      "latency_ns": [
+        669517000,
+        557318875,
+        803166375,
+        738356750,
+        920236958,
+        1176140917,
+        1120839084
+      ],
+      "name": "dom-query",
+      "operations_per_iteration": 503,
+      "ops_per_sec": 626.271238010929,
+      "p50_ns": 803166375,
+      "p99_ns": 1172822807.02
+    },
+    {
+      "iterations": 7,
+      "latency_ns": [
+        281167375,
+        269897458,
+        270437917,
+        298162875,
+        206751083,
+        37253708,
+        421502458
+      ],
+      "name": "dom-events",
+      "operations_per_iteration": 525,
+      "ops_per_sec": 1941.2958279811037,
+      "p50_ns": 270437917,
+      "p99_ns": 414102083.0199999
+    }
+  ],
+  "schema": "aux-engine-perf/1",
+  "totals": {
+    "iterations": 7,
+    "operations": 32445,
+    "ops_per_sec": 2289.216949423678,
+    "p50_ns": 2004916833,
+    "p99_ns": 3035343076.9799995
+  },
+  "warmup": 2,
+  "workload": "speedometer-local"
+}

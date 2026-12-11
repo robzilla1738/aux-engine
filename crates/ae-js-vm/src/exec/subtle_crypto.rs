@@ -1,23 +1,31 @@
-//! `crypto.subtle.digest` (Web Cryptography API Level 2 §32.3.1).
+//! `crypto` and `crypto.subtle` (Web Cryptography API Level 2 §10 and §14).
 //!
-//! The first slice of `SubtleCrypto`: one-shot SHA-1, SHA-256, SHA-384, and
-//! SHA-512 over a `BufferSource`. The bytes are hashed by
-//! [`ae_storage::crypto::digest_bytes`]. Key import, signatures, and the
-//! remaining algorithms stay out of this module until they have the same
-//! kind of vector test.
+//! `SubtleCrypto.digest` hashes a `BufferSource` with SHA-1, SHA-256, SHA-384,
+//! or SHA-512 via [`ae_storage::crypto::digest_bytes`]. HMAC `importKey`,
+//! `sign`, and `verify` call [`ae_storage::crypto::hmac_sign`] and
+//! [`ae_storage::crypto::hmac_verify`]. `getRandomValues` and `randomUUID`
+//! draw from the operating-system random source.
 //!
-//! `Crypto` and `SubtleCrypto` are ordinary objects branded through
-//! `primitive_id`, the same slot `TextEncoder` uses. A method call whose
-//! receiver does not carry the `SubtleCrypto` brand throws `TypeError`
-//! before a promise exists. Algorithm and data failures reject the returned
-//! promise.
+//! `Crypto`, `SubtleCrypto`, and `CryptoKey` are ordinary objects branded
+//! through `primitive_id`, the same slot `TextEncoder` uses. A method call
+//! whose receiver does not carry the right brand throws `TypeError` before a
+//! promise exists. Algorithm and data failures reject the returned promise.
+//!
+//! An HMAC key's raw bytes live in the cell's `text` field as lowercase hex.
+//! That field is not a JavaScript property, so a non-extractable key does not
+//! expose key material, and the bytes travel with the cell instead of an
+//! external handle the buffer finalizer would not recognize.
+
+use std::io::Read;
 
 use ae_gc::external_table::ExternalTypeTag;
 use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
-use ae_storage::crypto::{DigestAlgorithm, digest_bytes};
+use ae_storage::crypto::{
+    DigestAlgorithm, SecureHashAlgorithm, digest_bytes, hmac_sign, hmac_verify,
+};
 
 use super::exec_run::fail_gc;
-use super::{Fail, Interp, Val, host};
+use super::{Fail, Interp, PKey, Val, host};
 use crate::cell::{
     JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ORDINARY, KIND_SHARED_ARRAY_BUFFER,
     KIND_TYPED_ARRAY, Key,
@@ -27,18 +35,41 @@ use crate::native::{SYM_TO_STRING_TAG, def_gc, def_gc_key, make_fn};
 /// `SubtleCrypto.digest`. The 3180 block sits in the unused gap before the
 /// event-handler bases at 3220.
 pub(crate) const N_SUBTLE_DIGEST: u32 = 3180;
+/// `Crypto.getRandomValues`.
+pub(crate) const N_CRYPTO_GET_RANDOM_VALUES: u32 = 3181;
+/// `Crypto.randomUUID`.
+pub(crate) const N_CRYPTO_RANDOM_UUID: u32 = 3182;
+/// `SubtleCrypto.importKey`.
+pub(crate) const N_SUBTLE_IMPORT_KEY: u32 = 3183;
+/// `SubtleCrypto.sign`.
+pub(crate) const N_SUBTLE_SIGN: u32 = 3184;
+/// `SubtleCrypto.verify`.
+pub(crate) const N_SUBTLE_VERIFY: u32 = 3185;
 
 /// `primitive_id` brand of the realm's `crypto` object.
 const CRYPTO_BRAND: u32 = 0x4352_5950;
 /// `primitive_id` brand of the realm's `crypto.subtle` object.
 const SUBTLE_BRAND: u32 = 0x5355_4254;
+/// `primitive_id` brand of an HMAC `CryptoKey`.
+const KEY_BRAND: u32 = 0x4B45_5901;
+
+const HASH_SHA_256: u32 = 1;
+const HASH_SHA_384: u32 = 2;
+const HASH_SHA_512: u32 = 3;
+const USE_SIGN: u32 = 1;
+const USE_VERIFY: u32 = 2;
+
+/// `getRandomValues` refuses views larger than this many bytes.
+///
+/// Spec: Web Cryptography API Level 2 §10.1.1 step 3.
+const RANDOM_QUOTA: usize = 65_536;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
-    id == N_SUBTLE_DIGEST
+    (N_SUBTLE_DIGEST..=N_SUBTLE_VERIFY).contains(&id)
 }
 
-/// Dispatches `SubtleCrypto` natives.
+/// Dispatches `Crypto` and `SubtleCrypto` natives.
 pub(crate) fn call<'gc>(
     vm: &mut Interp<'gc>,
     id: u32,
@@ -49,6 +80,13 @@ pub(crate) fn call<'gc>(
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
         N_SUBTLE_DIGEST => digest(vm, this, arg(0), arg(1), construct),
+        N_CRYPTO_GET_RANDOM_VALUES => get_random_values(vm, this, arg(0), construct),
+        N_CRYPTO_RANDOM_UUID => random_uuid(vm, this, construct),
+        N_SUBTLE_IMPORT_KEY => {
+            import_key(vm, this, arg(0), arg(1), arg(2), arg(3), arg(4), construct)
+        }
+        N_SUBTLE_SIGN => sign(vm, this, arg(0), arg(1), arg(2), construct),
+        N_SUBTLE_VERIFY => verify(vm, this, arg(0), arg(1), arg(2), arg(3), construct),
         _ => Err(host("unknown subtle crypto native")),
     }
 }
@@ -70,6 +108,46 @@ pub(crate) fn install<'gc>(
     def_tag(scope, subtle, string_proto, "SubtleCrypto")?;
     let digest = make_fn(scope, "digest", 2, N_SUBTLE_DIGEST, function_proto, false)?;
     def_gc(scope, subtle, "digest", digest, true, true, true)?;
+    let import_key = make_fn(
+        scope,
+        "importKey",
+        5,
+        N_SUBTLE_IMPORT_KEY,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, subtle, "importKey", import_key, true, true, true)?;
+    let sign = make_fn(scope, "sign", 3, N_SUBTLE_SIGN, function_proto, false)?;
+    def_gc(scope, subtle, "sign", sign, true, true, true)?;
+    let verify = make_fn(scope, "verify", 4, N_SUBTLE_VERIFY, function_proto, false)?;
+    def_gc(scope, subtle, "verify", verify, true, true, true)?;
+
+    let random_values = make_fn(
+        scope,
+        "getRandomValues",
+        1,
+        N_CRYPTO_GET_RANDOM_VALUES,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        crypto,
+        "getRandomValues",
+        random_values,
+        true,
+        true,
+        true,
+    )?;
+    let random_uuid = make_fn(
+        scope,
+        "randomUUID",
+        0,
+        N_CRYPTO_RANDOM_UUID,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, crypto, "randomUUID", random_uuid, true, true, true)?;
     def_gc(scope, crypto, "subtle", subtle, true, true, true)?;
     def_gc(scope, global, "crypto", crypto, true, true, true)?;
     Ok(())
@@ -77,7 +155,7 @@ pub(crate) fn install<'gc>(
 
 /// `SubtleCrypto.digest(algorithm, data)`.
 ///
-/// Spec: Web Cryptography API Level 2 §14.2 and §32.3.1. The brand check is
+/// Spec: Web Cryptography API Level 2 §14.3.5 and §32.3.1. The brand check is
 /// the Web IDL `this` conversion and throws. The operation itself returns a
 /// promise: an unknown algorithm rejects with `NotSupportedError`, and a
 /// value that is not a `BufferSource` rejects with `TypeError`.
@@ -97,11 +175,9 @@ fn digest<'gc>(
     promise_of(vm, |vm| {
         let name = algorithm_name(vm, algorithm)?;
         let Some(normalized) = normalize_digest(&name) else {
-            let reason =
-                vm.dom_exception_value("NotSupportedError", "Unrecognized digest algorithm")?;
-            return Err(Fail::Throw(reason));
+            return reject_named(vm, "NotSupportedError", "Unrecognized digest algorithm");
         };
-        let Some(bytes) = buffer_source(vm, data)? else {
+        let Some(bytes) = buffer_source(vm, data, "digest")? else {
             return Err(vm.type_error("SubtleCrypto.digest requires a BufferSource"));
         };
         let hashed = digest_bytes(normalized, &bytes);
@@ -110,15 +186,202 @@ fn digest<'gc>(
     })
 }
 
+/// `Crypto.getRandomValues(typedArray)`.
+///
+/// Spec: Web Cryptography API Level 2 §10.1.1. Integer typed arrays are filled
+/// in place. A float view, `DataView`, or any other value is `TypeError`. A
+/// view longer than 65536 bytes is `QuotaExceededError`.
+fn get_random_values<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    array: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("Crypto.getRandomValues is not a constructor"));
+    }
+    if !is_crypto(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    let span = integer_typed_span(vm, array)?;
+    let byte_len = span.end.saturating_sub(span.start);
+    if byte_len > RANDOM_QUOTA {
+        return Err(Fail::Throw(vm.dom_exception_value(
+            "QuotaExceededError",
+            "getRandomValues byte length is greater than 65536",
+        )?));
+    }
+    if byte_len > 0 {
+        let mut bytes = vec![0_u8; byte_len];
+        fill_os_random(&mut bytes).map_err(host)?;
+        write_bytes(vm, span.buffer, span.start, &bytes)?;
+    }
+    Ok(array)
+}
+
+/// `Crypto.randomUUID()`.
+///
+/// Spec: Web Cryptography API Level 2 §10.1.2. The result is a version-4 UUID
+/// in the RFC 4122 layout, with lowercase hex digits.
+fn random_uuid<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("Crypto.randomUUID is not a constructor"));
+    }
+    if !is_crypto(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    let mut bytes = [0_u8; 16];
+    fill_os_random(&mut bytes).map_err(host)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    vm.new_string(&format_uuid(&bytes))
+}
+
+/// `SubtleCrypto.importKey(format, keyData, algorithm, extractable, keyUsages)`.
+///
+/// The implemented path is raw HMAC with SHA-256, SHA-384, or SHA-512. The
+/// returned key is a non-extractable object when `extractable` is false.
+fn import_key<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    format: Val<'gc>,
+    key_data: Val<'gc>,
+    algorithm: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.importKey is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        let name = algorithm_name(vm, algorithm)?;
+        if !name.eq_ignore_ascii_case("HMAC") {
+            return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
+        }
+        let hash = hmac_import_hash(vm, algorithm)?;
+        let requested = optional_hmac_length(vm, algorithm)?;
+        let format = key_format(vm, format)?;
+        if format != KeyFormat::Raw {
+            return reject_named(
+                vm,
+                "NotSupportedError",
+                "HMAC import only supports raw keys",
+            );
+        }
+        let Some(data) = buffer_source(vm, key_data, "import")? else {
+            return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
+        };
+        let (bytes, bits) = match take_key_material(&data, requested) {
+            Ok(taken) => taken,
+            Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
+            Err(_) => {
+                return reject_named(vm, "DataError", "HMAC key length is not valid");
+            }
+        };
+        let uses = hmac_usages(vm, usages)?;
+        let extractable = vm.to_boolean(extractable)?;
+        new_hmac_key(vm, &bytes, hash, bits, extractable, &uses)
+    })
+}
+
+/// `SubtleCrypto.sign(algorithm, key, data)`.
+fn sign<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.sign is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        require_hmac_operation(vm, algorithm)?;
+        let loaded = load_hmac_key(vm, key)?;
+        if !loaded.sign {
+            return reject_named(
+                vm,
+                "InvalidAccessError",
+                "CryptoKey usages do not include sign",
+            );
+        }
+        let Some(bytes) = buffer_source(vm, data, "sign")? else {
+            return Err(vm.type_error("SubtleCrypto.sign requires a BufferSource"));
+        };
+        let tag = hmac_sign(loaded.hash, &loaded.bytes, &bytes);
+        let buffer = new_array_buffer(vm, tag.as_bytes().to_vec())?;
+        Ok(Val::from_cell(buffer))
+    })
+}
+
+/// `SubtleCrypto.verify(algorithm, key, signature, data)`.
+///
+/// A signature that does not match resolves to `false`. It does not reject.
+fn verify<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    signature: Val<'gc>,
+    data: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.verify is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        require_hmac_operation(vm, algorithm)?;
+        let loaded = load_hmac_key(vm, key)?;
+        if !loaded.verify {
+            return reject_named(
+                vm,
+                "InvalidAccessError",
+                "CryptoKey usages do not include verify",
+            );
+        }
+        let Some(signature) = buffer_source(vm, signature, "verify")? else {
+            return Err(vm.type_error("SubtleCrypto.verify requires a signature BufferSource"));
+        };
+        let Some(bytes) = buffer_source(vm, data, "verify")? else {
+            return Err(vm.type_error("SubtleCrypto.verify requires a BufferSource"));
+        };
+        let matches = hmac_verify(loaded.hash, &loaded.bytes, &bytes, &signature).is_ok();
+        Ok(Val::bool(matches))
+    })
+}
+
 fn is_subtle<'gc>(vm: &Interp<'gc>, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
+    branded(vm, this, SUBTLE_BRAND)
+}
+
+fn is_crypto<'gc>(vm: &Interp<'gc>, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
+    branded(vm, this, CRYPTO_BRAND)
+}
+
+fn branded<'gc>(vm: &Interp<'gc>, this: Val<'gc>, brand: u32) -> Result<bool, Fail<'gc>> {
     let Some(cell) = this.cell() else {
         return Ok(false);
     };
     if vm.kind(cell)? != KIND_ORDINARY {
         return Ok(false);
     }
-    let brand = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
-    Ok(brand == SUBTLE_BRAND)
+    let stored = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
+    Ok(stored == brand)
 }
 
 /// Algorithm name from a DOMString or an algorithm dictionary's `name`.
@@ -146,6 +409,322 @@ fn normalize_digest(name: &str) -> Option<DigestAlgorithm> {
         "sha-512" => Some(DigestAlgorithm::Sha512),
         _ => None,
     }
+}
+
+fn require_hmac_operation<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<(), Fail<'gc>> {
+    let name = algorithm_name(vm, algorithm)?;
+    if name.eq_ignore_ascii_case("HMAC") {
+        Ok(())
+    } else {
+        reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm")
+    }
+}
+
+fn hmac_import_hash<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<SecureHashAlgorithm, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error("HmacImportParams is missing a hash"));
+    }
+    let hash = vm.get_str(algorithm, "hash")?;
+    if vm.is_undefined(hash) {
+        return Err(vm.type_error("HmacImportParams is missing a hash"));
+    }
+    let name = algorithm_name(vm, hash)?;
+    match name.to_ascii_lowercase().as_str() {
+        "sha-256" => Ok(SecureHashAlgorithm::Sha256),
+        "sha-384" => Ok(SecureHashAlgorithm::Sha384),
+        "sha-512" => Ok(SecureHashAlgorithm::Sha512),
+        _ => reject_named(vm, "NotSupportedError", "Unrecognized HMAC hash"),
+    }
+}
+
+fn optional_hmac_length<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<Option<u32>, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Ok(None);
+    }
+    let value = vm.get_str(algorithm, "length")?;
+    if vm.is_undefined(value) {
+        return Ok(None);
+    }
+    // Web IDL `[EnforceRange] unsigned long`: non-finite values throw, and
+    // every other value is truncated toward zero before the range check.
+    let number = vm.to_number(value)?;
+    if !number.is_finite() {
+        return Err(vm.type_error("HMAC length is out of range"));
+    }
+    let truncated = number.trunc();
+    if truncated < 0.0 || truncated > f64::from(u32::MAX) {
+        return Err(vm.type_error("HMAC length is out of range"));
+    }
+    Ok(Some(truncated as u32))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyFormat {
+    Raw,
+    Other,
+}
+
+fn key_format<'gc>(vm: &mut Interp<'gc>, format: Val<'gc>) -> Result<KeyFormat, Fail<'gc>> {
+    if !vm.is_string(format)? {
+        return Err(vm.type_error("Key format must be a string"));
+    }
+    match vm.to_string(format)?.as_str() {
+        "raw" => Ok(KeyFormat::Raw),
+        "pkcs8" | "spki" | "jwk" => Ok(KeyFormat::Other),
+        _ => Err(vm.type_error("Key format is not one of raw, pkcs8, spki, or jwk")),
+    }
+}
+
+struct HmacUsages {
+    sign: bool,
+    verify: bool,
+    names: Vec<&'static str>,
+}
+
+fn hmac_usages<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<HmacUsages, Fail<'gc>> {
+    if !vm.is_object(usages)? {
+        return Err(vm.type_error("keyUsages must be a sequence"));
+    }
+    let length_value = vm.get_str(usages, "length")?;
+    let length = vm.to_number(length_value)?;
+    let count = crate::value::to_uint32(length);
+    let mut parsed = HmacUsages {
+        sign: false,
+        verify: false,
+        names: Vec::new(),
+    };
+    for index in 0..count {
+        let item = vm.get_index(usages, index)?;
+        let usage = vm.to_string(item)?;
+        match usage.as_str() {
+            "sign" if parsed.sign => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "sign" => {
+                parsed.sign = true;
+                parsed.names.push("sign");
+            }
+            "verify" if parsed.verify => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "verify" => {
+                parsed.verify = true;
+                parsed.names.push("verify");
+            }
+            "encrypt" | "decrypt" | "deriveKey" | "deriveBits" | "wrapKey" | "unwrapKey" => {
+                return reject_named(vm, "SyntaxError", "HMAC key usage must be sign or verify");
+            }
+            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
+        }
+    }
+    if !parsed.sign && !parsed.verify {
+        return reject_named(vm, "SyntaxError", "HMAC key usages must not be empty");
+    }
+    Ok(parsed)
+}
+
+enum KeyCut {
+    Empty,
+    TooLong,
+    TruncatedAway,
+    Overflow,
+}
+
+/// Keeps the first `requested` bits, or the whole key when `requested` is absent.
+///
+/// Spec: Web Cryptography API Level 2 §31.6.4 steps 6–8. A requested length
+/// inside the final byte masks the unused low bits to zero.
+fn take_key_material(data: &[u8], requested: Option<u32>) -> Result<(Vec<u8>, u32), KeyCut> {
+    let Some(bit_len) = data.len().checked_mul(8) else {
+        return Err(KeyCut::Overflow);
+    };
+    let Some(bits) = requested else {
+        if data.is_empty() {
+            return Err(KeyCut::Empty);
+        }
+        let bits_u32 = u32::try_from(bit_len).map_err(|_| KeyCut::Overflow)?;
+        return Ok((data.to_vec(), bits_u32));
+    };
+    if bits == 0 || data.is_empty() {
+        return Err(KeyCut::Empty);
+    }
+    let bits_usize = usize::try_from(bits).map_err(|_| KeyCut::Overflow)?;
+    if bits_usize > bit_len {
+        return Err(KeyCut::TooLong);
+    }
+    if let Some(limit) = bit_len.checked_sub(8)
+        && bits_usize <= limit
+    {
+        return Err(KeyCut::TruncatedAway);
+    }
+    let byte_len = bits_usize.div_ceil(8);
+    if byte_len > data.len() {
+        return Err(KeyCut::TooLong);
+    }
+    let mut out = data[..byte_len].to_vec();
+    let spare = byte_len * 8 - bits_usize;
+    if spare > 0 {
+        let shift = u32::try_from(spare).map_err(|_| KeyCut::Overflow)?;
+        let Some(last) = out.last_mut() else {
+            return Err(KeyCut::Empty);
+        };
+        let Some(mask) = 0xff_u8.checked_shl(shift) else {
+            return Err(KeyCut::Overflow);
+        };
+        *last &= mask;
+    }
+    Ok((out, bits))
+}
+
+struct LoadedHmac {
+    hash: SecureHashAlgorithm,
+    bytes: Vec<u8>,
+    sign: bool,
+    verify: bool,
+}
+
+fn new_hmac_key<'gc>(
+    vm: &mut Interp<'gc>,
+    bytes: &[u8],
+    hash: SecureHashAlgorithm,
+    bits: u32,
+    extractable: bool,
+    usages: &HmacUsages,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let object = vm.new_object()?;
+    let Some(cell) = object.cell() else {
+        return Err(host("CryptoKey allocation returned no cell"));
+    };
+    let encoded = encode_hex(bytes);
+    let hash_id = match hash {
+        SecureHashAlgorithm::Sha256 => HASH_SHA_256,
+        SecureHashAlgorithm::Sha384 => HASH_SHA_384,
+        SecureHashAlgorithm::Sha512 => HASH_SHA_512,
+    };
+    let mut usage_bits = 0_u32;
+    if usages.sign {
+        usage_bits |= USE_SIGN;
+    }
+    if usages.verify {
+        usage_bits |= USE_VERIFY;
+    }
+    vm.scope
+        .mutate_cell(cell, |object, _| {
+            object.primitive_id = KEY_BRAND;
+            object.func_id = hash_id;
+            object.iter_index = usage_bits;
+            object.name = "HMAC".to_owned();
+            object.text = encoded;
+        })
+        .map_err(fail_gc)?;
+
+    let type_name = vm.new_string("secret")?;
+    vm.def_val(
+        cell,
+        &PKey::Str("type".to_owned()),
+        type_name,
+        false,
+        true,
+        true,
+    )?;
+    vm.def_val(
+        cell,
+        &PKey::Str("extractable".to_owned()),
+        Val::bool(extractable),
+        false,
+        true,
+        true,
+    )?;
+
+    let algorithm = vm.new_object()?;
+    let hmac_name = vm.new_string("HMAC")?;
+    vm.create_data_str(algorithm, "name", hmac_name)?;
+    vm.create_data_str(algorithm, "length", Val::number(f64::from(bits)))?;
+    let hash_object = vm.new_object()?;
+    let hash_name = vm.new_string(hash_label(hash))?;
+    vm.create_data_str(hash_object, "name", hash_name)?;
+    vm.create_data_str(algorithm, "hash", hash_object)?;
+    vm.def_val(
+        cell,
+        &PKey::Str("algorithm".to_owned()),
+        algorithm,
+        false,
+        true,
+        true,
+    )?;
+
+    let list = vm.new_array()?;
+    for (index, name) in usages.names.iter().enumerate() {
+        let index = u32::try_from(index).map_err(|_| host("too many key usages"))?;
+        let usage_name = vm.new_string(name)?;
+        vm.create_data_index(list, index, usage_name)?;
+    }
+    vm.def_val(
+        cell,
+        &PKey::Str("usages".to_owned()),
+        list,
+        false,
+        true,
+        true,
+    )?;
+    let tag = vm.new_string("CryptoKey")?;
+    vm.def_val(cell, &PKey::Sym(SYM_TO_STRING_TAG), tag, false, false, true)?;
+    Ok(object)
+}
+
+fn hash_label(hash: SecureHashAlgorithm) -> &'static str {
+    match hash {
+        SecureHashAlgorithm::Sha256 => "SHA-256",
+        SecureHashAlgorithm::Sha384 => "SHA-384",
+        SecureHashAlgorithm::Sha512 => "SHA-512",
+    }
+}
+
+fn load_hmac_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedHmac, Fail<'gc>> {
+    let Some(cell) = key.cell() else {
+        return Err(vm.type_error("CryptoKey is required"));
+    };
+    if vm.kind(cell)? != KIND_ORDINARY {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    let (brand, name, hash_id, usages, text) = {
+        let object = vm.scope.get(cell).map_err(fail_gc)?;
+        (
+            object.primitive_id,
+            object.name.clone(),
+            object.func_id,
+            object.iter_index,
+            object.text.clone(),
+        )
+    };
+    if brand != KEY_BRAND {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    if name != "HMAC" {
+        return reject_named(vm, "InvalidAccessError", "CryptoKey algorithm is not HMAC");
+    }
+    let hash = match hash_id {
+        HASH_SHA_256 => SecureHashAlgorithm::Sha256,
+        HASH_SHA_384 => SecureHashAlgorithm::Sha384,
+        HASH_SHA_512 => SecureHashAlgorithm::Sha512,
+        _ => return Err(host("HMAC key hash is corrupt")),
+    };
+    Ok(LoadedHmac {
+        hash,
+        bytes: decode_hex(&text).map_err(host)?,
+        sign: usages & USE_SIGN != 0,
+        verify: usages & USE_VERIFY != 0,
+    })
+}
+
+fn reject_named<'gc, T>(vm: &mut Interp<'gc>, name: &str, message: &str) -> Result<T, Fail<'gc>> {
+    Err(Fail::Throw(vm.dom_exception_value(name, message)?))
 }
 
 fn promise_of<'gc>(
@@ -237,8 +816,13 @@ fn array_buffer_bytes<'gc>(vm: &Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Ve
 
 /// Bytes of a Web IDL `BufferSource`, or `None` when `value` is not one.
 ///
-/// A detached buffer or an out-of-range view is a `TypeError`.
-fn buffer_source<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Vec<u8>>, Fail<'gc>> {
+/// A detached buffer or an out-of-range view is a `TypeError`. `what` is the
+/// verb in that message (`digest`, `sign`, `import`).
+fn buffer_source<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+    what: &str,
+) -> Result<Option<Vec<u8>>, Fail<'gc>> {
     let Some(cell) = value.cell() else {
         return Ok(None);
     };
@@ -247,7 +831,7 @@ fn buffer_source<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Ve
         KIND_ARRAY_BUFFER | KIND_SHARED_ARRAY_BUFFER => {
             let handle = vm.scope.get(cell).map_err(fail_gc)?.primitive_id;
             if handle == 0 {
-                return Err(vm.type_error("Cannot digest a detached ArrayBuffer"));
+                return Err(vm.type_error(&format!("Cannot {what} a detached ArrayBuffer")));
             }
             Ok(Some(array_buffer_bytes(vm, cell)?))
         }
@@ -257,11 +841,11 @@ fn buffer_source<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Ve
                 .read_field(cell, |object| &object.target)
                 .map_err(fail_gc)?;
             let Some(buffer) = target else {
-                return Err(vm.type_error("Cannot digest a detached view"));
+                return Err(vm.type_error(&format!("Cannot {what} a detached view")));
             };
             let handle = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id;
             if handle == 0 {
-                return Err(vm.type_error("Cannot digest a detached view"));
+                return Err(vm.type_error(&format!("Cannot {what} a detached view")));
             }
             let bytes = array_buffer_bytes(vm, buffer)?;
             let (offset, length) = if kind == KIND_DATA_VIEW {
@@ -283,11 +867,122 @@ fn buffer_source<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Ve
             let start = to_offset(offset);
             let end = to_offset(offset + length);
             if start > end || end > bytes.len() {
-                return Err(vm.type_error("Cannot digest an out-of-range view"));
+                return Err(vm.type_error(&format!("Cannot {what} an out-of-range view")));
             }
             Ok(Some(bytes[start..end].to_vec()))
         }
         _ => Ok(None),
+    }
+}
+
+struct ByteSpan<'gc> {
+    buffer: Gc<'gc, JsCell>,
+    start: usize,
+    end: usize,
+}
+
+fn integer_element(kind: u32) -> bool {
+    matches!(
+        kind,
+        crate::buffer::EL_INT8
+            | crate::buffer::EL_UINT8
+            | crate::buffer::EL_UINT8_CLAMPED
+            | crate::buffer::EL_INT16
+            | crate::buffer::EL_UINT16
+            | crate::buffer::EL_INT32
+            | crate::buffer::EL_UINT32
+            | crate::buffer::EL_BIGINT64
+            | crate::buffer::EL_BIGUINT64
+    )
+}
+
+fn integer_typed_span<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+) -> Result<ByteSpan<'gc>, Fail<'gc>> {
+    let Some(cell) = value.cell() else {
+        return Err(vm.type_error("getRandomValues requires an integer TypedArray"));
+    };
+    if vm.kind(cell)? != KIND_TYPED_ARRAY {
+        return Err(vm.type_error("getRandomValues requires an integer TypedArray"));
+    }
+    let (offset, element, count) = {
+        let view = vm.scope.get(cell).map_err(fail_gc)?;
+        (view.number, view.primitive_id, view.length)
+    };
+    if !integer_element(element) {
+        return Err(vm.type_error("getRandomValues requires an integer TypedArray"));
+    }
+    let target = vm
+        .scope
+        .read_field(cell, |object| &object.target)
+        .map_err(fail_gc)?;
+    let Some(buffer) = target else {
+        return Err(vm.type_error("getRandomValues cannot fill a detached TypedArray"));
+    };
+    let (handle_raw, immutable) = {
+        let object = vm.scope.get(buffer).map_err(fail_gc)?;
+        (object.primitive_id, object.immutable)
+    };
+    if handle_raw == 0 {
+        return Err(vm.type_error("getRandomValues cannot fill a detached TypedArray"));
+    }
+    if immutable {
+        return Err(vm.type_error("getRandomValues cannot fill an immutable TypedArray"));
+    }
+    let buf_len = vm
+        .scope
+        .external::<Vec<u8>>(
+            ExternalHandle::from_raw(handle_raw),
+            ExternalTypeTag::BACKING_STORE,
+        )
+        .map_err(fail_gc)?
+        .len();
+    let size = crate::buffer::element_size(element) as f64;
+    let count = if count.is_nan() {
+        (buf_len as f64 - offset) / size
+    } else {
+        count
+    };
+    let length = count * size;
+    let start = to_offset(offset);
+    let end = to_offset(offset + length);
+    if start > end || end > buf_len {
+        return Err(vm.type_error("getRandomValues view is out of range"));
+    }
+    Ok(ByteSpan { buffer, start, end })
+}
+
+fn write_bytes<'gc>(
+    vm: &mut Interp<'gc>,
+    buffer: Gc<'gc, JsCell>,
+    start: usize,
+    bytes: &[u8],
+) -> Result<(), Fail<'gc>> {
+    let handle_raw = vm.scope.get(buffer).map_err(fail_gc)?.primitive_id;
+    if handle_raw == 0 {
+        return Err(vm.type_error("getRandomValues cannot fill a detached TypedArray"));
+    }
+    let wrote = {
+        let store = vm
+            .scope
+            .external_mut::<Vec<u8>>(
+                ExternalHandle::from_raw(handle_raw),
+                ExternalTypeTag::BACKING_STORE,
+            )
+            .map_err(fail_gc)?;
+        let end = start.saturating_add(bytes.len());
+        if start > store.len() || end > store.len() {
+            false
+        } else {
+            store[start..end].copy_from_slice(bytes);
+            true
+        }
+    };
+    if wrote {
+        Ok(())
+    } else {
+        Err(vm.type_error("getRandomValues view is out of range"))
     }
 }
 
@@ -299,12 +994,95 @@ fn to_offset(value: f64) -> usize {
     }
 }
 
+fn fill_os_random(bytes: &mut [u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut source = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("cryptographic random source is unavailable: {error}"))?;
+    source
+        .read_exact(bytes)
+        .map_err(|error| format!("cryptographic random source failed: {error}"))
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        push_hex(&mut out, *byte);
+    }
+    out
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        push_hex(&mut out, *byte);
+    }
+    out
+}
+
+fn push_hex(out: &mut String, byte: u8) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+    out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("HMAC key encoding is corrupt");
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let Some(hi) = hex_nibble(pair[0]) else {
+            return Err("HMAC key encoding is corrupt");
+        };
+        let Some(lo) = hex_nibble(pair[1]) else {
+            return Err("HMAC key encoding is corrupt");
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use ae_storage::crypto::{SecureHashAlgorithm, hmac_sign};
+
     use crate::{Realm, VmError};
 
     fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
         Ok(realm.eval(source)?.value)
+    }
+
+    fn uuid_v4(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+        for (index, byte) in bytes.iter().enumerate() {
+            let ok = match index {
+                8 | 13 | 18 | 23 => *byte == b'-',
+                14 => *byte == b'4',
+                19 => matches!(*byte, b'8' | b'9' | b'a' | b'b'),
+                _ => byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     #[test]
@@ -362,6 +1140,191 @@ mod tests {
                 "try { crypto.subtle.digest.call({}, 'SHA-256', new Uint8Array([1])); 'none'; } catch (error) { error.name; }"
             )?,
             "TypeError"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn get_random_values_fills_integer_views_and_rejects_the_rest() -> Result<(), VmError> {
+        let mut realm = Realm::new()?;
+        eval(
+            &mut realm,
+            r"
+            var filled = new Uint8Array(32);
+            var same = crypto.getRandomValues(filled) === filled;
+            var first = filled.join(',');
+            crypto.getRandomValues(filled);
+            var second = filled.join(',');
+            var distinct = first !== second;
+            if (!distinct) {
+              crypto.getRandomValues(filled);
+              second = filled.join(',');
+              distinct = first !== second;
+            }
+            var int8 = new Int8Array(4);
+            var int8Same = crypto.getRandomValues(int8) === int8;
+            var edge = new Uint8Array(65536);
+            var edgeOk = crypto.getRandomValues(edge) === edge;
+            function thrown(run) {
+              try { run(); return 'none'; } catch (error) { return error.name; }
+            }
+            var float32 = thrown(function () { crypto.getRandomValues(new Float32Array(4)); });
+            var float64 = thrown(function () { crypto.getRandomValues(new Float64Array(2)); });
+            var missing = thrown(function () { crypto.getRandomValues(); });
+            var dataView = thrown(function () { crypto.getRandomValues(new DataView(new ArrayBuffer(8))); });
+            var quota = thrown(function () { crypto.getRandomValues(new Uint8Array(65537)); });
+            var wrongThis = thrown(function () { crypto.getRandomValues.call({}, new Uint8Array(4)); });
+            ",
+        )?;
+        assert_eq!(eval(&mut realm, "same")?, "true");
+        assert_eq!(eval(&mut realm, "distinct")?, "true");
+        assert_eq!(eval(&mut realm, "int8Same")?, "true");
+        assert_eq!(eval(&mut realm, "edgeOk")?, "true");
+        assert_eq!(eval(&mut realm, "float32")?, "TypeError");
+        assert_eq!(eval(&mut realm, "float64")?, "TypeError");
+        assert_eq!(eval(&mut realm, "missing")?, "TypeError");
+        assert_eq!(eval(&mut realm, "dataView")?, "TypeError");
+        assert_eq!(eval(&mut realm, "quota")?, "QuotaExceededError");
+        assert_eq!(eval(&mut realm, "wrongThis")?, "TypeError");
+        assert_eq!(eval(&mut realm, "crypto.getRandomValues.length")?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn random_uuid_matches_rfc4122_version_4() -> Result<(), VmError> {
+        let mut realm = Realm::new()?;
+        let first = eval(&mut realm, "crypto.randomUUID()")?;
+        let mut second = eval(&mut realm, "crypto.randomUUID()")?;
+        if first == second {
+            second = eval(&mut realm, "crypto.randomUUID()")?;
+        }
+        assert!(uuid_v4(&first), "{first}");
+        assert!(uuid_v4(&second), "{second}");
+        assert_ne!(first, second);
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.randomUUID.call({}); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(eval(&mut realm, "crypto.randomUUID.length")?, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn hmac_sign_matches_storage_and_rfc4231_case_2() -> Result<(), VmError> {
+        let mut realm = Realm::new()?;
+        eval(
+            &mut realm,
+            r"
+            function hex(buffer) {
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }
+              return parts.join('');
+            }
+            var hexSig = 'pending';
+            var hexHi = 'pending';
+            var verified = 'pending';
+            var flipped = 'pending';
+            var shape = 'pending';
+            var unknownSign = 'pending';
+            var unknownImport = 'pending';
+            var keyBytes = new Uint8Array([74, 101, 102, 101]);
+            var data = new Uint8Array([
+              119, 104, 97, 116, 32, 100, 111, 32, 121, 97, 32,
+              119, 97, 110, 116, 32, 102, 111, 114, 32,
+              110, 111, 116, 104, 105, 110, 103, 63
+            ]);
+            var hiKey = new Uint8Array(20);
+            for (var i = 0; i < 20; i++) hiKey[i] = 11;
+            var hiData = new Uint8Array([72, 105, 32, 84, 104, 101, 114, 101]);
+            crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']).then(
+              function (key) {
+                shape = String(key.extractable === false && key.type === 'secret' && key.algorithm.name === 'HMAC' && key.algorithm.hash.name === 'SHA-256' && key.algorithm.length === 32 && key.usages[0] === 'sign' && key.usages[1] === 'verify');
+                return crypto.subtle.sign('HMAC', key, data).then(function (sig) {
+                  hexSig = hex(sig) + ':' + sig.byteLength;
+                  return crypto.subtle.verify('HMAC', key, sig, data).then(function (ok) {
+                    verified = String(ok);
+                    var copy = new Uint8Array(sig.byteLength);
+                    copy.set(new Uint8Array(sig));
+                    copy[0] ^= 1;
+                    return crypto.subtle.verify('HMAC', key, copy, data).then(function (ok2) {
+                      flipped = String(ok2);
+                    });
+                  });
+                });
+              },
+              function (error) { shape = 'err:' + error.name; }
+            );
+            crypto.subtle.importKey('raw', hiKey, { name: 'HMAC', hash: { name: 'SHA-256' } }, false, ['sign']).then(
+              function (key) {
+                return crypto.subtle.sign({ name: 'HMAC' }, key, hiData).then(
+                  function (sig) { hexHi = hex(sig); },
+                  function (error) { hexHi = 'err:' + error.name; }
+                );
+              },
+              function (error) { hexHi = 'err:' + error.name; }
+            );
+            crypto.subtle.sign('nope', {}, new Uint8Array([1])).then(
+              function () { unknownSign = 'ok'; },
+              function (error) { unknownSign = error.name; }
+            );
+            crypto.subtle.importKey('raw', new Uint8Array([1]), { name: 'nope' }, false, ['sign']).then(
+              function () { unknownImport = 'ok'; },
+              function (error) { unknownImport = error.name; }
+            );
+            ",
+        )?;
+        let rfc = hmac_sign(
+            SecureHashAlgorithm::Sha256,
+            b"Jefe",
+            b"what do ya want for nothing?",
+        );
+        let rfc_hex = super::encode_hex(rfc.as_bytes());
+        assert_eq!(
+            rfc_hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(eval(&mut realm, "hexSig")?, format!("{rfc_hex}:32"));
+        let hi = hmac_sign(SecureHashAlgorithm::Sha256, &[0x0b; 20], b"Hi There");
+        assert_eq!(eval(&mut realm, "hexHi")?, super::encode_hex(hi.as_bytes()));
+        assert_eq!(eval(&mut realm, "verified")?, "true");
+        assert_eq!(eval(&mut realm, "flipped")?, "false");
+        assert_eq!(eval(&mut realm, "shape")?, "true");
+        assert_eq!(eval(&mut realm, "unknownSign")?, "NotSupportedError");
+        assert_eq!(eval(&mut realm, "unknownImport")?, "NotSupportedError");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.subtle.sign.call({}, 'HMAC', {}, new Uint8Array([1])); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.subtle.verify.call({}, 'HMAC', {}, new Uint8Array([1]), new Uint8Array([1])); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { crypto.subtle.importKey.call({}, 'raw', new Uint8Array([1]), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); 'none'; } catch (error) { error.name; }"
+            )?,
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "[crypto.subtle.importKey.length, crypto.subtle.sign.length, crypto.subtle.verify.length].join(',')"
+            )?,
+            "5,3,4"
         );
         Ok(())
     }

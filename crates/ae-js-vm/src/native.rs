@@ -4533,8 +4533,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto,
         array_proto,
     )?;
-    // Spec: Web Cryptography API Level 2 §10 and §14.2. The first slice is
-    // `crypto.subtle.digest` for the four SHA algorithms.
+    // Spec: Web Cryptography API Level 2 §10 and §14. `crypto.getRandomValues`,
+    // `crypto.randomUUID`, and `crypto.subtle` digest plus HMAC import/sign/verify.
     crate::exec::subtle_crypto::install(scope, global, object_proto, function_proto, string_proto)?;
     // Spec: WHATWG HTML §8.6 (`WindowOrWorkerGlobalScope` timers). Timers are
     // deterministic by construction: the host owns the clock and pumps

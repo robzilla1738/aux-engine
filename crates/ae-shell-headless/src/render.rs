@@ -73,6 +73,7 @@
 //! Spec: WHATWG HTML §13.2 (parsing), CSS Cascade 5 §6 (cascade), CSS 2.2 §9–§10 (box
 //! generation and layout), Aux Engine SPEC §13 (`PaintNG` display lists and raster).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -684,6 +685,9 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
+    builder.set_selected_fragments(
+        selected_text_slots(&laid.fragment_tree.root, document).map_err(RenderError::Html)?,
+    );
     let display_list = builder.build();
     let mut text = GlyphText::new(Arc::clone(&fonts));
     let scene = ae_paint::lower_display_list_with_text(
@@ -1028,6 +1032,94 @@ struct KeyCtx<'a> {
     styles: &'a mut ae_paint::StyleMap,
     keying: &'a mut StyleKeying,
     index: &'a mut u32,
+}
+
+/// WHATWG DOM node type of a `Text` node.
+const TEXT_NODE: u16 = 3;
+
+/// Fragment slots of text runs that lie inside the document selection.
+///
+/// # Errors
+/// Returns a boundary error when the stored selection or a fragment node is
+/// not a point in `document`.
+fn selected_text_slots(
+    root: &Fragment,
+    document: &Document,
+) -> Result<HashSet<NodeSlot>, DomError> {
+    let mut selected = HashSet::new();
+    collect_selected_text(root, document, &mut 0, &mut selected)?;
+    Ok(selected)
+}
+
+/// Records text-fragment slots whose characters lie inside the document selection.
+///
+/// The walk uses the same pre-order index as [`ae_paint::fragment_slot`] and the
+/// display-list recorder, so a slot names the fragment paint is about to draw.
+/// Geometry is that fragment's border box: layout already stored the line-box
+/// slice of the shaped run (`x` at the run's start pen, width the advances,
+/// height the line box). A run is selected when its governing element, an
+/// ancestor of that element, or every non-empty direct text child is fully
+/// contained in the range [`Document::set_selection`] stored. A partial
+/// code-unit range inside one text node does not mark the run.
+///
+/// Spec: CSS Pseudo-Elements 4 §3.2 (highlight overlay) and §4 (highlight
+/// bounds may cover the line box). WHATWG DOM §5.6 (range containment).
+///
+/// # Errors
+/// Returns a boundary error when the stored selection or a fragment's node is
+/// not a point in `document`.
+fn collect_selected_text(
+    fragment: &Fragment,
+    document: &Document,
+    index: &mut u32,
+    selected: &mut HashSet<NodeSlot>,
+) -> Result<(), DomError> {
+    let slot = ae_paint::fragment_slot(*index);
+    *index = index.saturating_add(1);
+    if matches!(fragment.kind, FragmentKind::Text)
+        && let Some(node) = fragment.node
+        && text_run_is_selected(document, node)?
+    {
+        let _inserted = selected.insert(slot);
+    }
+    for child in &fragment.children {
+        collect_selected_text(child, document, index, selected)?;
+    }
+    Ok(())
+}
+
+/// Whether the text shaped for `node` is entirely inside the document selection.
+///
+/// `node` is the element whose character data the run belongs to.
+///
+/// # Errors
+/// Returns a boundary error when `node` or the stored selection is not in the tree.
+fn text_run_is_selected(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
+    if document.selection().range().is_none() {
+        return Ok(false);
+    }
+    let mut current = Some(node);
+    while let Some(slot) = current {
+        if document.selection_contains_node(slot)? {
+            return Ok(true);
+        }
+        current = document.parent(slot)?;
+    }
+    let mut child = document.first_child(node)?;
+    let mut saw_text = false;
+    while let Some(slot) = child {
+        if document.node_type(slot)? == TEXT_NODE {
+            let data = document.character_data(slot)?;
+            if !data.is_empty() {
+                saw_text = true;
+                if !document.selection_contains_node(slot)? {
+                    return Ok(false);
+                }
+            }
+        }
+        child = document.next_sibling(slot)?;
+    }
+    Ok(saw_text)
 }
 
 /// Builds the paint style side table keyed by fragment pre-order slot.

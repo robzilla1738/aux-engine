@@ -74,7 +74,7 @@
 //! order), CSS Backgrounds 3 §3.1 (`background-color`), CSS 2.2 §11.2
 //! (`visibility`), Aux Engine SPEC §13 (`PaintNG` property trees).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
@@ -171,6 +171,8 @@ pub struct DisplayListBuilder<'a> {
     properties: PaintPropertyTrees,
     property_diagnostics: effects::PropertyDiagnostics,
     text: text::TextDiagnostics,
+    /// Fragment pre-order slots whose text is inside the document selection.
+    selection: HashSet<NodeSlot>,
 }
 
 impl<'a> DisplayListBuilder<'a> {
@@ -185,6 +187,7 @@ impl<'a> DisplayListBuilder<'a> {
             properties: PaintPropertyTrees::new(),
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
+            selection: HashSet::new(),
         }
     }
 
@@ -207,8 +210,20 @@ impl<'a> DisplayListBuilder<'a> {
             properties: PaintPropertyTrees::new(),
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
+            selection: HashSet::new(),
         }
     }
+
+    /// Marks text fragments whose governing element is inside the document selection.
+    ///
+    /// `slots` are [`fragment_slot`] keys. A selected run paints `Highlight` behind
+    /// glyphs drawn in `HighlightText`. An empty set paints no highlight. The set
+    /// survives [`Self::build`].
+    pub fn set_selected_fragments(&mut self, slots: impl IntoIterator<Item = NodeSlot>) {
+        self.selection.clear();
+        self.selection.extend(slots);
+    }
+
     ///
     /// Calling this again restarts from the beginning of the tree and rebuilds both the
     /// diagnostics counters and the property trees from scratch.
@@ -224,6 +239,7 @@ impl<'a> DisplayListBuilder<'a> {
             items: Vec::new(),
             index: 0,
             clips_at: HashMap::new(),
+            selection: self.selection.clone(),
         };
         recorder.walk(
             &self.fragments.root,
@@ -299,6 +315,9 @@ struct Recorder<'a> {
     /// entered. An out-of-flow descendant whose containing block is an ancestor
     /// of a clip reads the containing block's clip back (CSS 2.2 §11.1.1).
     clips_at: HashMap<NodeSlot, Option<ClipNodeId>>,
+    /// Fragment slots that paint the selection highlight. See
+    /// [`DisplayListBuilder::set_selected_fragments`].
+    selection: HashSet<NodeSlot>,
 }
 
 impl Recorder<'_> {
@@ -410,6 +429,7 @@ impl Recorder<'_> {
                     slot,
                     style.map(Arc::as_ref),
                     in_math,
+                    self.selection.contains(&slot),
                     &mut self.text,
                     &mut self.items,
                 );

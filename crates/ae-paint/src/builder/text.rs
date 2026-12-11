@@ -66,6 +66,11 @@
 //! `scriptlevel`/large-operator factors that the fragment does not record, so the
 //! computed `font-size` is not the size the glyphs were shaped at. Blink is
 //! ignored, as conforming user agents may do (CSS Text Decoration 4 §2.1).
+//! A run whose fragment slot is marked selected paints the `Highlight` system
+//! color across the fragment box and draws its glyphs in `HighlightText`.
+//! Both colors come from [`ae_css::color::lookup_system_color`], the same
+//! function the CSS keywords use. Partial code-unit ranges inside one text
+//! node are not split here: the caller marks a whole run or none of it.
 //! Text-range and glyph-ink hit testing are not part of this phase.
 //!
 //! Spec: CSS 2.2 §16.3.1 (text decoration), CSS Text Decoration 4 §2.1–§2.5,
@@ -246,6 +251,7 @@ pub(super) fn emit_text(
     slot: NodeSlot,
     style: Option<&ComputedStyle>,
     in_math: bool,
+    selected: bool,
     diagnostics: &mut TextDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
@@ -266,10 +272,17 @@ pub(super) fn emit_text(
         diagnostics.unresolved_faces += 1;
         return;
     };
-    let Ok(color) = text_color(style) else {
+    let Ok(mut color) = text_color(style) else {
         diagnostics.unresolved_colors += 1;
         return;
     };
+    // CSS Pseudo-Elements 4 §3.2 and §4. The highlight overlays the selected
+    // run. Colors are the system colors the `Highlight` and `HighlightText`
+    // keywords resolve to, not a second palette.
+    let highlight = if selected { highlight_colors() } else { None };
+    if let Some((_, foreground)) = highlight {
+        color = foreground;
+    }
     let Some(bounds) = super::paint_rect(fragment.rect) else {
         diagnostics.invalid_geometry += 1;
         return;
@@ -297,6 +310,19 @@ pub(super) fn emit_text(
         Vec::new()
     };
     diagnostics.decoration_lines += decorations.len();
+    if let Some((background, _)) = highlight {
+        items.push(DisplayItem {
+            node: slot,
+            kind: DisplayItemKind::SolidRect {
+                rect: bounds,
+                color: background,
+            },
+            transform: TransformNodeId::ROOT,
+            clip: None,
+            effect: EffectNodeId::ROOT,
+            scroll: ScrollNodeId::ROOT,
+        });
+    }
     items.push(DisplayItem {
         node: slot,
         kind: DisplayItemKind::GlyphRun(GlyphRun {
@@ -687,6 +713,17 @@ fn shaped_glyph(glyph: &PositionedGlyph) -> Option<ShapedGlyph> {
         advance: finite(narrow(glyph.advance)?)?,
         missing: glyph.missing,
     })
+}
+
+/// `Highlight` background and `HighlightText` foreground, or `None` when either
+/// name is absent from the system-color table.
+fn highlight_colors() -> Option<(LinearColor, LinearColor)> {
+    Some((system_linear("highlight")?, system_linear("highlighttext")?))
+}
+
+/// One system color in the paint color space.
+fn system_linear(name: &str) -> Option<LinearColor> {
+    linear(ae_css::color::lookup_system_color(name)?).ok()
 }
 
 /// Converts a computed sRGB color into the paint color space.

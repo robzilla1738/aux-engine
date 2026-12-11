@@ -193,6 +193,26 @@ impl Document {
         self.selection
     }
 
+    /// Whether `node` lies entirely inside the document selection.
+    ///
+    /// Spec: WHATWG DOM §5.6 (contained: `(node, 0)` is after the range start
+    /// and `(node, length)` is before the range end). An empty or collapsed
+    /// selection contains nothing. CSS Pseudo-Elements 4 §3.2 paints the
+    /// highlight over that contained range.
+    ///
+    /// # Errors
+    /// Returns a boundary error when the stored range or `node` is not a point
+    /// in this tree.
+    pub fn selection_contains_node(&self, node: NodeSlot) -> Result<bool, DomError> {
+        let Some(range) = self.selection.range else {
+            return Ok(false);
+        };
+        if range.is_collapsed() {
+            return Ok(false);
+        }
+        contained(self, range.start(), range.end(), node)
+    }
+
     /// Dissociates the selection from its range.
     ///
     /// Spec: Selection API §Selection interface (`removeAllRanges` and its

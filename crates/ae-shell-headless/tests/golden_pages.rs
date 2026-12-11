@@ -150,16 +150,20 @@ const FIXTURES: [Fixture; 3] = [
     },
     Fixture {
         stem: "inline",
-        height: 200,
+        // Title 24 + margin 4 + five 22 px lines + three decoration blocks of
+        // margin 6 + line 22. The builtin face advances 1 em (16 px), so
+        // "the quick brown fox jumps over the lazy dog" wraps to five lines.
+        height: 222,
         min_backgrounds: 0,
         min_borders: 0,
         probes: &[ColorProbe {
+            // Auto overline of "overline", at the top of its line box.
             x: 0,
-            y: 153,
+            y: 175,
             rgb: [0x00, 0x00, 0x00],
         }],
         text_ink: &[
-            // Title and the 180 px-wide paragraph, which wraps past three lines.
+            // Title and the 180 px-wide paragraph.
             Band {
                 x0: 0,
                 y0: 0,
@@ -170,30 +174,30 @@ const FIXTURES: [Fixture; 3] = [
                 x0: 0,
                 y0: 24,
                 x1: 180,
-                y1: 116,
+                y1: 138,
             },
         ],
         line_ink: &[
             // Auto underline of the 9-character run: 144 px wide at line bottom.
             Band {
                 x0: 0,
-                y0: 139,
+                y0: 161,
                 x1: 144,
-                y1: 141,
+                y1: 163,
             },
             // Auto overline of the 8-character run: 128 px wide at line top.
             Band {
                 x0: 0,
-                y0: 153,
+                y0: 175,
                 x1: 128,
-                y1: 154,
+                y1: 176,
             },
-            // Auto line-through of the 6-character run: 96 px wide near mid-line.
+            // Auto line-through of the 6-character run: 96 px wide through the glyphs.
             Band {
                 x0: 0,
-                y0: 187,
+                y0: 209,
                 x1: 96,
-                y1: 189,
+                y1: 211,
             },
         ],
         blank: &[
@@ -202,21 +206,21 @@ const FIXTURES: [Fixture; 3] = [
                 x0: 180,
                 y0: 24,
                 x1: 240,
-                y1: 116,
+                y1: 138,
             },
             // The underline ends at 144 px.
             Band {
                 x0: 144,
-                y0: 120,
+                y0: 144,
                 x1: 240,
-                y1: 145,
+                y1: 166,
             },
-            // Nothing paints below the line-through paragraph.
+            // The line-through run ends at 96 px.
             Band {
-                x0: 0,
-                y0: 196,
+                x0: 96,
+                y0: 194,
                 x1: 240,
-                y1: 200,
+                y1: 222,
             },
         ],
     },

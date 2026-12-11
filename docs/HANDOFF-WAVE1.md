@@ -8,9 +8,10 @@ This is the operational handoff for the next model/integrator. Read it before to
 
 Read these first, in order:
 
-1. [`SPEC.md`](../SPEC.md) — locked architecture/specification contract.
-2. [`docs/ROADMAP-EXECUTION-GRAPH.md`](ROADMAP-EXECUTION-GRAPH.md) — dependency graph, ownership boundaries, shared-resource reservations, acceptance gates.
-3. [`AGENTS.md`](../AGENTS.md) — hard repository invariants.
+1. [`STATUS.md`](STATUS.md) — what local `main` does today. It wins over every later section of this file.
+2. [`SPEC.md`](../SPEC.md) — locked architecture/specification contract.
+3. [`docs/ROADMAP-EXECUTION-GRAPH.md`](ROADMAP-EXECUTION-GRAPH.md) — dependency graph and acceptance gates. Dated evidence sections are historical.
+4. [`AGENTS.md`](../AGENTS.md) — hard repository invariants.
 
 Non-negotiables from the original orchestration brief:
 
@@ -28,7 +29,11 @@ Non-negotiables from the original orchestration brief:
 
 - Merge gate: `cargo xtask verify` on the exact merge candidate, then again on `main` after every merge.
 
-## 2. Absolute current-state summary
+## 2. Wave 1 snapshot (2026-11-30, historical)
+
+**This section is not the current tree.** On 2026-11-30 nothing from Wave 1
+had been merged, and no node was verified or accepted beyond N00. That is
+no longer true. See [STATUS.md](STATUS.md).
 
 **Nothing has been merged into `main` from any Wave 1 lane. Nothing has been pushed. No node is verified or accepted beyond N00.**
 
@@ -619,9 +624,15 @@ for the transfer checkout is `baseline-data/continuation-state.md`.
 
 ## 17. Wrap-up for a fresh agent (2026-12-11)
 
+Superseded. This section describes `013eccd78` and a css-color result of
+258/267, and it says `crypto.subtle` does not exist. Local `main` is
+`ffceabc403`. css-color is 267/267. `crypto.subtle` has digest, HMAC,
+AES-GCM, AES-CBC, AES-CTR, `generateKey`, and raw `exportKey`. Read
+[STATUS.md](STATUS.md). The paragraphs below are the note as it was written.
+
 Sections 15 and 16 are history. Where they say a lane is unmerged, that
 the integration head is `15e17d117`, or that the three `ae-jit` tests are
-still failing, use this section instead.
+still failing, use STATUS.md instead.
 
 Aux chat `SUd33uo4WEqkDiOo` died while pausing. The code it had already
 committed is on `aux/integrate-frozen-n21-lanes-piO4kq` at `013eccd78`

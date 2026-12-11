@@ -1,19 +1,27 @@
 # Current integration status
 
-This file is the status of local `main`. Older notes in
-[ROADMAP-EXECUTION-GRAPH.md](ROADMAP-EXECUTION-GRAPH.md),
-[HANDOFF-WAVE1.md](HANDOFF-WAVE1.md), and `evidence/render/RESULTS.md` keep
-their original dates. When they disagree with this file, this file is the
-later measurement.
+This file is the status of local `aux-engine` `main`. Read it before the
+roadmap, [HANDOFF-WAVE1.md](HANDOFF-WAVE1.md),
+`baseline-data/continuation-state.md`, or `README-HANDOFF.md`. Those files
+keep older measurements. When they disagree with this file, this file is
+later.
 
-Local `main` is ahead of `origin/main` and has not been pushed. Commit as
-`robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`. Do not push
-unless asked.
+## Where the code is
 
-## Verification
+| Checkout | Branch | Behavior HEAD | Remote |
+| --- | --- | --- | --- |
+| `aux-engine/` | `main` | `ffceabc403`, plus this status note | ahead of origin, not pushed |
+| transfer snapshot | `transfer-snapshot` | copies `aux-engine` | ahead of origin, not pushed |
 
-`cargo xtask verify` exited 0 on `6a43654316` (2026-12-11, Darwin arm64,
+The nested `aux-engine` repo is the source of truth. The parent
+`transfer-snapshot` commit copies that tree so the workspace root matches.
+Commit as `robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`.
+Do not push unless asked. Do not commit `goal-worktrees/`, `worktrees/`, or
+`*.bundle`.
+
+`cargo xtask verify` exited 0 on `ffceabc403` (2026-12-11, Darwin arm64,
 Rust 1.99.0). The log ends with `All Aux Engine verification gates passed.`
+The same gate also passed on `8bb6f19df6` and `6a43654316`.
 
 ## Node states
 
@@ -24,32 +32,36 @@ N20 is Verus models (GC 4 verified, URL 8 verified). Those models are not
 proofs extracted from `ae-gc` or `ae-url`. Kani, Lean, Miri, CHERI, SMT,
 PGO, BOLT, an energy run, a pinned perf lab, a Linux daily-driver, a 72-hour
 fuzz run, and an external red team have not been run. Do not start N21
-certification, and do not treat an old certification matrix in the roadmap
-as evidence for this commit.
+certification. Do not treat a certification matrix dated 2026-12-09 or
+earlier as evidence for this commit.
 
-## Measured on this tree
+## Measured rendering
 
 Reftests use `target/debug/wpt_reftest_runner` at 800×600 with a zero channel
 threshold and a zero pixel budget. The runner exits 0 even when pixels
-differ; the summary line is the result.
+differ. Read the summary line.
 
-| Suite | Result | Commit measured |
+| Suite | Result | Measured |
 | --- | --- | --- |
 | `css/css-color` | 267 pass, 0 fail, 0 error, of 267 | `6a43654316` |
 | `css/css-nesting` | 12 pass, 0 fail, 5 error, of 17 | `6a43654316` |
 
-The five nesting errors are `host-nesting-001.html` through
-`host-nesting-005.html`: layout refuses `shadow-root`. `nesting-basic.html`
-and `has-nesting.html` pass. A string `content` on `::before` and `::after`,
-including `""`, generates a child box, and paint uses that pseudo's style.
-Nesting substitution that places `:has()` inside `:has()` drops the rule.
+Commits after `6a43654316` do not change the CSS parser, cascade, or paint
+of those two suites. The five nesting errors are `host-nesting-001.html`
+through `host-nesting-005.html`: layout refuses `shadow-root`.
+`nesting-basic.html` and `has-nesting.html` pass. A string `content` on
+`::before` and `::after`, including `""`, generates a child box, and paint
+uses that pseudo's style. Nesting substitution that places `:has()` inside
+`:has()` drops the rule.
 
-The committed receipt `evidence/wpt-reftest-css-color.json` is an older
-174/267 baseline. It is not the live result.
+`evidence/wpt-reftest-css-color.json` and the 174/267 table in
+`evidence/render/RESULTS.md` are the older committed receipt. They are not
+the live result. Notes that say css-color is 258/267 are also older.
 
 ## WebCrypto on `crypto.subtle`
 
-Landed and covered by `ae-js-vm` tests that call `ae-storage`:
+Covered by `ae-js-vm` tests that call the real `ae-storage` primitives, or
+that round-trip bytes the primitive produced:
 
 - `digest` for SHA-1, SHA-256, SHA-384, and SHA-512
 - `crypto.getRandomValues` and `crypto.randomUUID` (RFC 4122 version 4)
@@ -62,20 +74,29 @@ Landed and covered by `ae-js-vm` tests that call `ae-storage`:
 - `generateKey` for AES-GCM, AES-CBC, and AES-CTR (128, 192, or 256 bits)
 - `exportKey('raw')` for extractable HMAC and AES secret keys. A
   non-extractable key rejects with `InvalidAccessError`. `pkcs8`, `spki`,
-  and `jwk` reject with `NotSupportedError`.
+  and `jwk` reject with `NotSupportedError`. Any other format string is a
+  `TypeError`.
 
-Not on the JS surface: AES-KW, `wrapKey`, `unwrapKey`, HKDF,
-PBKDF2, Ed25519, X25519, RSA, and ECDSA. The matching primitives for several
-of those already exist in `ae-storage`.
+Not on the JS surface: AES-KW, `wrapKey`, `unwrapKey`, HKDF, PBKDF2,
+Ed25519, X25519, RSA, and ECDSA. Several of those primitives already exist
+in `ae-storage`. A 2026-12-02 roadmap sentence that says there is no
+WebCrypto JS surface describes that date, not this commit.
 
-`Document.elementFromPoint` and `Element.getBoundingClientRect` use the
-laid-out border box. The topmost box wins. A point outside the 1024×768
-viewport is `null`. `pointer-events: none` is not a hit. There is no scroll
-offset in this tier.
+## Hit testing
+
+`Document.elementFromPoint` and `Element.getBoundingClientRect` are on
+`main` (`8bb6f19df6`). They use the laid-out border box. The topmost box
+wins. A point outside the 1024×768 viewport is `null`.
+`pointer-events: none` is not a hit. There is no scroll offset in this
+tier. The classic-script test expects `(30, 30)` to hit the later absolute
+box and the first box to be `40×40` at the origin.
+
+`goal/batch-hittest` (`415c55ef00`) is the older branch those methods were
+taken from. Do not merge that commit again.
 
 ## Other landed slices
 
-These are on `main` and are not a reason to mark a roadmap node accepted:
+These are on `main`. They do not accept a roadmap node:
 
 - Positioned boxes paint in DOM tree order. `z-index` other than `auto` is
   not reordered. Floats are not reordered.
@@ -92,12 +113,15 @@ These are on `main` and are not a reason to mark a roadmap node accepted:
   conversion is abrupt.
 - `Iterator.zip` longest-mode padding stays reachable across a minor GC.
   `test/built-ins/Iterator` tier 0 was 684/684 on `4d6e60eed0`. The full
-  52,341-file Test262 corpus has not been re-run on this commit. Tier 2 still
-  deoptimizes most calls (`call at pc N is not inlinable`). Tier 3 is not a
-  substitute for tier 0.
+  52,341-file Test262 corpus has not been re-run on this commit. Tier 2
+  still deoptimizes most calls (`call at pc N is not inlinable`). Tier 3 is
+  not a substitute for tier 0.
 
-## Do not merge
+## Leave alone
 
-`goal/batch-color` (`95fb736c20`) switches color resolution in a way that
-disagrees with the WPT literals. Leave it. `goal/batch-transition` and
-`goal/batch-hittest` are not on `main`.
+- `goal/batch-color` (`95fb736c20`) resolves color in a way that disagrees
+  with the WPT literals.
+- `goal/batch-transition` is not on `main`.
+- Do not lower reftest thresholds or widen `wpt-exclusions.toml` to make a
+  suite green.
+- Do not mark N20 or N21 accepted from a green `cargo xtask verify`.

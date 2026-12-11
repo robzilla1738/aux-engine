@@ -1,8 +1,9 @@
 # Lane E2 — render slice, measured
 
 The css-color table in section 2 is the committed 174/267 receipt, not the
-live suite. [docs/STATUS.md](../../docs/STATUS.md) records the later run:
-267 pass, 0 fail, 0 error, of 267, on `6a43654316`.
+live suite. [docs/STATUS.md](../../docs/STATUS.md) is the current record:
+267 pass, 0 fail, 0 error, of 267, measured on `6a43654316`. Later commits
+through `ffceabc403` do not change that suite.
 
 
 

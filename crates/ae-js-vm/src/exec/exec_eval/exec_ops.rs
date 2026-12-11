@@ -5322,18 +5322,29 @@ impl<'gc> Interp<'gc> {
         self.write_index(state, 7, padding)?;
         if mode == "longest" && !self.is_undefined(padding) {
             let pair_count = self.length_of(pairs)? as u32;
-            match self.zip_drain_padding(padding, pair_count) {
+            // A minor safepoint inside the padding generator moves the helper.
+            // The pin is the copy the collector rewrites; `state` above is not.
+            let helper_pin = self.resume_pins.len();
+            self.resume_pins.push(cell);
+            let drained = self.zip_drain_padding(padding, pair_count);
+            let cell = self.resume_pins[helper_pin];
+            self.resume_pins.truncate(helper_pin);
+            match drained {
                 Ok(drained) => {
+                    let (_, _, _, _, _, state) = self.iter_helper_state(cell)?;
                     self.write_index(state, 10, drained)?;
                 }
                 Err(fail) => {
                     // Construction failure closes every input already
                     // resolved, in reverse order; close errors are ignored
                     // in favour of the original (iterator-zip proposal).
+                    let (_, _, _, _, _, state) = self.iter_helper_state(cell)?;
+                    let pairs = self.read_index(state, 3)?;
                     let _ = self.zip_close_reverse(pairs, pair_count, 0);
                     return Err(fail);
                 }
             }
+            return Ok(Val::from_cell(cell));
         }
         Ok(helper)
     }
@@ -5344,35 +5355,81 @@ impl<'gc> Interp<'gc> {
     /// which case the unexhausted padding iterator is closed, or it exhausts
     /// naturally first.
     fn zip_drain_padding(&mut self, padding: Val<'gc>, count: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(padding_cell) = padding.cell else {
+            return Err(self.type_error("Iterator.zip padding must be an object"));
+        };
+        // The padding generator's yield backedge scavenges. Locals copied
+        // before that safepoint keep the pre-move pointer.
+        let pad_pin = self.resume_pins.len();
+        self.resume_pins.push(padding_cell);
+        let outcome = self.zip_drain_padding_pinned(pad_pin, count);
+        self.resume_pins.truncate(pad_pin);
+        outcome
+    }
+
+    fn zip_drain_padding_pinned(
+        &mut self,
+        pad_pin: usize,
+        count: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let padding = self.resume_pin_val(pad_pin);
         let method = self.get(padding, PKey::Sym(SYM_ITERATOR), padding)?;
         if !self.is_callable(method)? {
             return Err(self.type_error("Iterator.zip padding must be iterable"));
         }
+        let padding = self.resume_pin_val(pad_pin);
         let piter = self.call_value(method, padding, &[], CallMode::Call)?;
         if !self.is_object(piter)? {
             return Err(self.type_error("Iterator.zip padding iterator is not an object"));
         }
+        let Some(piter_cell) = piter.cell else {
+            return Err(self.type_error("Iterator.zip padding iterator is not an object"));
+        };
         let pnext = self.get_str(piter, "next")?;
         if !self.is_callable(pnext)? {
             return Err(self.type_error("Iterator.zip padding next is not a function"));
         }
+        let Some(pnext_cell) = pnext.cell else {
+            return Err(self.type_error("Iterator.zip padding next is not a function"));
+        };
         let values = self.new_array()?;
+        let Some(values_cell) = values.cell else {
+            return Err(self.type_error("Iterator.zip padding values are not an array"));
+        };
+        let base = self.resume_pins.len();
+        self.resume_pins.push(piter_cell);
+        self.resume_pins.push(pnext_cell);
+        self.resume_pins.push(values_cell);
+        let outcome = self.zip_pull_padding(base, count);
+        self.resume_pins.truncate(base);
+        outcome
+    }
+
+    fn zip_pull_padding(&mut self, base: usize, count: u32) -> Result<Val<'gc>, Fail<'gc>> {
         let mut pulled = 0u32;
         let mut exhausted = false;
         while pulled < count {
+            let pnext = self.resume_pin_val(base + 1);
+            let piter = self.resume_pin_val(base);
             let result = self.call_value(pnext, piter, &[], CallMode::Call)?;
             let (done, value) = self.iterator_result_pair(result)?;
             if done {
                 exhausted = true;
                 break;
             }
+            let values = self.resume_pin_val(base + 2);
             self.array_push_val(values, value)?;
             pulled += 1;
         }
         if !exhausted {
+            let piter = self.resume_pin_val(base);
             self.iter_close(piter)?;
         }
-        Ok(values)
+        Ok(self.resume_pin_val(base + 2))
+    }
+
+    fn resume_pin_val(&self, index: usize) -> Val<'gc> {
+        Val::from_cell(self.resume_pins[index])
     }
 
     /// `Iterator.zipKeyed(iterables, options)` — the keyed zip variant:
@@ -14185,6 +14242,38 @@ mod tests {
 
     fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
         Ok(realm.eval(source)?.value)
+    }
+
+    /// Longest-mode padding is an iterator drained once per input. An infinite
+    /// generator's yield backedge scavenges; the drained values and the later
+    /// steps must still be the moved objects.
+    #[test]
+    fn iterator_zip_longest_infinite_padding_survives_minor_gc() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            r#"
+            var numbers = {
+              *[Symbol.iterator]() {
+                var i = 0;
+                while (true) yield 100 + i++;
+              }
+            };
+            var it = Iterator.zip([[1, 2, 3, 4], [5], [6, 7]], {
+              mode: "longest",
+              padding: numbers
+            });
+            var steps = [];
+            var step;
+            do {
+              step = it.next();
+              steps.push(step.done ? "done" : step.value.join(","));
+            } while (!step.done);
+            steps.join("|");
+            "#,
+        )?;
+        assert_eq!(value, "1,5,6|2,101,7|3,101,102|4,101,102|done");
+        Ok(())
     }
 
     /// `Object.groupBy` keys through `ToPropertyKey` and closes the source

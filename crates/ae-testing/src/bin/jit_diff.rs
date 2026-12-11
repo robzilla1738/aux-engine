@@ -1293,15 +1293,16 @@ mod tests {
         assert_eq!(tier1.deoptimized, 1, "the harness call deopts");
         assert_eq!(tier1.diverged, 0);
         assert_eq!(tier1.tier_errors, 0);
-        // Tier 2 is now a real guarded-region engine: the arithmetic case
-        // compiles, the harness call is a typed unavailable cell.
+        // Tier 2 compiles both cases. The harness call's inline `1 + 2` is a
+        // guarded value region; Tier 0 still performs the call. That cell
+        // agrees with the interpreter rather than staying unavailable.
         let tier2 = report.tier_summaries[&TIER2];
         assert_eq!(tier2.total, 2);
         assert_eq!(
-            tier2.agreed, 1,
-            "the guarded region matches the interpreter"
+            tier2.agreed, 2,
+            "both guarded regions match the interpreter"
         );
-        assert_eq!(tier2.unavailable, 1, "the harness call has no region");
+        assert_eq!(tier2.unavailable, 0, "the harness call has a value region");
         assert!(tier2.available());
         assert_eq!(tier2.diverged, 0);
         // Tier 3 is now a real peak engine: the arithmetic case compiles

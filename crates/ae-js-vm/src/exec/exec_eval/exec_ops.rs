@@ -5502,10 +5502,14 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Object.groupBy` / `Map.groupBy` (array-grouping proposal,
-    /// ECMA-262 §20.1.2.10/§24.1.2.2): iterate the items, key each element
+    /// ECMA-262 §7.3.35 `GroupBy`): iterate the items, key each element
     /// through the callback, and collect same-key elements into arrays.
-    /// The Object variant coerces keys with ToPropertyKey semantics and
-    /// builds a null-prototype object; the Map variant keeps keys exact.
+    /// The Object variant coerces keys with `ToPropertyKey` (a symbol stays
+    /// a symbol) and builds a null-prototype object; the Map variant keeps
+    /// keys exact aside from `-0` canonicalization. A throw from the
+    /// callback or from that coercion closes the iterator; a throw from
+    /// `IteratorStepValue` does not, because that operation already marks
+    /// the record done.
     pub(crate) fn group_by(
         &mut self,
         items: Val<'gc>,
@@ -5535,12 +5539,17 @@ impl<'gc> Interp<'gc> {
                 break;
             }
             let index_val = self.num_val(f64::from(index));
-            let key = self.call_value(
+            // IfAbruptCloseIterator: the callback throw is not an iterator
+            // protocol failure, so `return` still runs (ECMA-262 §7.3.35).
+            let key = match self.call_value(
                 callback,
                 Val::undef(),
                 &[element, index_val],
                 CallMode::Call,
-            )?;
+            ) {
+                Ok(key) => key,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
             if use_map {
                 let group = self.map_get(result, key)?;
                 if self.is_undefined(group) {
@@ -5551,8 +5560,12 @@ impl<'gc> Interp<'gc> {
                     self.array_push_val(group, element)?;
                 }
             } else {
-                let key_text = self.to_string(key)?;
-                let group_key = parse_key(&key_text);
+                // `ToPropertyKey` keeps a symbol; `ToString` would throw
+                // (ECMA-262 §7.1.19, GroupBy keyCoercion `property`).
+                let group_key = match self.to_property_key(key) {
+                    Ok(group_key) => group_key,
+                    Err(fail) => return Err(self.close_on_fail(iter, fail)),
+                };
                 let existing = self.get(result, group_key.clone(), result)?;
                 if self.is_undefined(existing) {
                     let arr = self.new_array()?;
@@ -14160,4 +14173,93 @@ fn canonical_scan_key(text: &str) -> Option<u64> {
         return None;
     }
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Realm, VmError, test_config};
+
+    fn realm() -> Result<Realm, VmError> {
+        Realm::with_config(test_config())
+    }
+
+    fn eval(realm: &mut Realm, source: &str) -> Result<String, VmError> {
+        Ok(realm.eval(source)?.value)
+    }
+
+    /// `Object.groupBy` keys through `ToPropertyKey` and closes the source
+    /// iterator only for abrupt callback or key-coercion completions
+    /// (ECMA-262 §7.3.35).
+    #[test]
+    fn object_group_by_keeps_symbol_keys_and_closes_on_abrupt_key() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let value = eval(
+            &mut realm,
+            r#"
+            var s = Symbol("k");
+            var grouped = Object.groupBy([10, 20, 30], function (value) {
+              return value === 30 ? "30" : s;
+            });
+            var symbolGroup = grouped[s].join(",");
+            var stringGroup = grouped["30"].join(",");
+            var own = Reflect.ownKeys(grouped);
+            var symbolKey = own.length === 2 && (own[0] === s || own[1] === s);
+            var nullProto = Object.getPrototypeOf(grouped) === null;
+            var primitive = Object.groupBy([3], function () {
+              return { [Symbol.toPrimitive]() { return s; } };
+            });
+            var primitiveHit = primitive[s][0] === 3;
+            var numeric = Object.groupBy([1, 2], function (value, index) {
+              return index === 0 ? 7 : "7";
+            });
+            var numericSame = numeric[7].join(",") === "1,2";
+            var mapHit = Map.groupBy([1], function () { return s; }).get(s)[0] === 1;
+            function source(flag) {
+              return {
+                [Symbol.iterator]() {
+                  var n = 0;
+                  return {
+                    next() {
+                      if (flag === "next") throw new TypeError("next");
+                      n += 1;
+                      return { value: n, done: n > 1 };
+                    },
+                    return() {
+                      if (flag === "throw") closedOnThrow = true;
+                      if (flag === "key") closedOnKey = true;
+                      if (flag === "done") closedOnDone = true;
+                      if (flag === "next") closedOnNext = true;
+                      return { done: true };
+                    }
+                  };
+                }
+              };
+            }
+            var closedOnThrow = false, threw = false;
+            try { Object.groupBy(source("throw"), function () { throw new TypeError("cb"); }); }
+            catch (e) { threw = e instanceof TypeError; }
+            var closedOnKey = false, keyThrew = false;
+            try {
+              Object.groupBy(source("key"), function () {
+                return { toString() { throw new TypeError("key"); }, valueOf() { throw new TypeError("key"); } };
+              });
+            } catch (e) { keyThrew = e instanceof TypeError; }
+            var closedOnDone = false;
+            Object.groupBy(source("done"), function () { return "a"; });
+            var closedOnNext = false, nextThrew = false;
+            try { Object.groupBy(source("next"), function () { return "a"; }); }
+            catch (e) { nextThrew = e instanceof TypeError; }
+            [
+              symbolGroup, stringGroup, symbolKey, nullProto, primitiveHit,
+              numericSame, mapHit, closedOnThrow, threw, closedOnKey, keyThrew,
+              closedOnDone, closedOnNext, nextThrew
+            ].join("|")
+            "#,
+        )?;
+        assert_eq!(
+            value,
+            "10,20|30|true|true|true|true|true|true|true|true|true|false|false|true"
+        );
+        Ok(())
+    }
 }

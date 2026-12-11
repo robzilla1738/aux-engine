@@ -40,6 +40,32 @@ fn canvas_fill_paints_green_over_red() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+#[test]
+fn bare_canvas_id_fills_green() -> Result<(), Box<dyn std::error::Error>> {
+    let html = "<!doctype html>\
+        <style>html,body{margin:0}</style>\
+        <div style=\"position:absolute;top:0;left:0;width:100px;height:100px;background:red\"></div>\
+        <canvas id=\"canvas\" width=\"100\" height=\"100\" \
+            style=\"position:absolute;top:0;left:0;width:100px;height:100px\"></canvas>\
+        <script>\
+        const g=canvas.getContext('2d');\
+        g.fillStyle='green';\
+        g.fillRect(0,0,canvas.width,canvas.height);\
+        </script>";
+    let page = render_html(html, &RenderOptions::new(100.0))?;
+    let image = decode_png(&page.png)?;
+    let pixel = rgba_at(&image, image.width() / 2, image.height() / 2)?;
+    assert_eq!(
+        (
+            page.diagnostics.scripts_executed,
+            page.diagnostics.script_errors,
+            pixel
+        ),
+        (1, 0, [0, 128, 0, 255])
+    );
+    Ok(())
+}
+
 fn rgba_at(image: &Image, x: u32, y: u32) -> Result<[u8; 4], String> {
     let width = usize::try_from(image.width()).map_err(|error| error.to_string())?;
     let px = usize::try_from(x).map_err(|error| error.to_string())?;

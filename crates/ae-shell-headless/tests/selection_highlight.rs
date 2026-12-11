@@ -68,8 +68,9 @@ fn options_for(path: &Path) -> Result<RenderOptions, Box<dyn std::error::Error>>
         .parent()
         .ok_or("html path has no directory")?
         .to_path_buf();
-    let mut options = RenderOptions::new(800.0);
-    options.document_dir = Some(dir);
+    let mut options = RenderOptions::with_resource_dirs(800.0, Some(dir), None);
+    options.viewport_height = 600.0;
+    options.canvas_covers_viewport = true;
     Ok(options)
 }
 
@@ -92,8 +93,9 @@ fn selected_text_matches_highlight_reference() -> TestResult {
     let highlight = system_rgba("highlight")?;
     let highlight_text = system_rgba("highlighttext")?;
     let test_path = corpus_file("css/css-color/system-color-hightlights-vs-getSelection-001.html");
-    let reference_path =
-        corpus_file("css/css-color/reference/system-color-hightlights-vs-getSelection-001-ref.html");
+    let reference_path = corpus_file(
+        "css/css-color/reference/system-color-hightlights-vs-getSelection-001-ref.html",
+    );
     let test = render_file(&test_path)?;
     let reference = render_file(&reference_path)?;
     if test.width != reference.width {

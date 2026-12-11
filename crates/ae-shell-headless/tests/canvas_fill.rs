@@ -66,6 +66,39 @@ fn bare_canvas_id_fills_green() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[test]
+fn relative_canvas_paints_above_an_earlier_absolute() -> Result<(), Box<dyn std::error::Error>> {
+    let html = "<!doctype html>\
+        <style>html,body{margin:0}</style>\
+        <div style=\"position:absolute;top:0;left:0;width:80px;height:80px;background:red\"></div>\
+        <canvas id=\"canvas\" width=\"80\" height=\"80\" \
+            style=\"position:relative;width:80px;height:80px\"></canvas>\
+        <script>\
+        const g=canvas.getContext('2d');\
+        g.fillStyle='#008000';\
+        g.fillRect(0,0,canvas.width,canvas.height);\
+        </script>";
+    let page = render_html(html, &RenderOptions::new(80.0))?;
+    assert_eq!(page.diagnostics.script_errors, 0);
+    let image = decode_png(&page.png)?;
+    let pixel = rgba_at(&image, 20, 20)?;
+    assert_eq!(pixel, [0, 128, 0, 255], "center was {pixel:?}");
+    Ok(())
+}
+
+#[test]
+fn absolute_covers_a_later_static_box() -> Result<(), Box<dyn std::error::Error>> {
+    let html = "<!doctype html>\
+        <style>html,body{margin:0}</style>\
+        <div style=\"position:absolute;top:0;left:0;width:80px;height:80px;background:red\"></div>\
+        <div style=\"width:80px;height:80px;background:#008000\"></div>";
+    let page = render_html(html, &RenderOptions::new(80.0))?;
+    let image = decode_png(&page.png)?;
+    let pixel = rgba_at(&image, 20, 20)?;
+    assert_eq!(pixel, [255, 0, 0, 255], "center was {pixel:?}");
+    Ok(())
+}
+
 fn rgba_at(image: &Image, x: u32, y: u32) -> Result<[u8; 4], String> {
     let width = usize::try_from(image.width()).map_err(|error| error.to_string())?;
     let px = usize::try_from(x).map_err(|error| error.to_string())?;

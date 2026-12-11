@@ -25,13 +25,11 @@
 //! # Paint order
 //!
 //! Fragments are visited in tree pre-order, so every box paints its background
-//! before its descendants paint theirs. That matches CSS 2.2 Appendix E for the
-//! in-flow, non-positioned, non-floating subset this phase covers. A text
-//! fragment's glyph run paints at the fragment's own pre-order position: after
-//! its ancestors' backgrounds and before its next sibling's. Stacking contexts,
-//! positioned descendants, float and inline paint phases, and fragmentation
-//! resumption are not reordered or approximated here; those phases extend this
-//! traversal instead of bypassing it.
+//! before its descendants paint theirs. After that walk, positioned boxes
+//! (`relative`, `absolute`, `fixed`, `sticky`) and the descendants painted
+//! inside them move after non-positioned items, keeping document order. A text
+//! fragment's glyph run still paints after its ancestors' backgrounds. Floats,
+//! `z-index`, and fragmentation are not reordered.
 //!
 //! # Paint property trees
 //!
@@ -66,9 +64,11 @@
 //! only; canvas propagation
 //! (CSS 2.2 §14.2) is not implemented in this phase.
 //!
-//! Stacking contexts and `z-index` ordering are **not** implemented: items stay in fragment
-//! pre-order regardless of `z-index`, `position`, or `float`. That is a documented gap of this
-//! phase, not a silent approximation of Appendix E's full paint phases.
+//! `z-index` and float paint order are **not** implemented. `position: relative`,
+//! `absolute`, `fixed`, and `sticky` boxes, with the descendants they contain, paint
+//! after non-positioned content and in document order among themselves. That puts a
+//! later relative canvas above an earlier absolute without lifting a following static
+//! box above that absolute.
 //!
 //! Spec: CSS 2.2 §14.2 (background painting area) and Appendix E (painting
 //! order), CSS Backgrounds 3 §3.1 (`background-color`), CSS 2.2 §11.2
@@ -237,6 +237,8 @@ impl<'a> DisplayListBuilder<'a> {
             property_diagnostics: effects::PropertyDiagnostics::default(),
             text: text::TextDiagnostics::default(),
             items: Vec::new(),
+            paint_groups: Vec::new(),
+            paint_group: None,
             index: 0,
             clips_at: HashMap::new(),
             selection: self.selection.clone(),
@@ -247,6 +249,7 @@ impl<'a> DisplayListBuilder<'a> {
             false,
             false,
         );
+        recorder.order_positioned_items();
         self.properties = recorder.properties;
         self.diagnostics = recorder.diagnostics;
         self.property_diagnostics = recorder.property_diagnostics;
@@ -310,6 +313,11 @@ struct Recorder<'a> {
     property_diagnostics: effects::PropertyDiagnostics,
     text: text::TextDiagnostics,
     items: Vec<DisplayItem>,
+    /// Parallel to `items`. `Some(dom index)` is a positioned box or one of its
+    /// descendants. `None` is non-positioned content and paints first.
+    paint_groups: Vec<Option<u32>>,
+    /// Positioned ancestor currently being painted, if any.
+    paint_group: Option<u32>,
     index: u32,
     /// Children-clip of each element, saved when that element's fragment is
     /// entered. An out-of-flow descendant whose containing block is an ancestor
@@ -346,6 +354,7 @@ impl Recorder<'_> {
 
         let styles = self.styles;
         let style = styles.get(&slot);
+        let saved_group = self.enter_paint_group(style, fragment.node);
         if style.is_some() {
             self.diagnostics.styled_fragments += 1;
         } else {
@@ -408,40 +417,12 @@ impl Recorder<'_> {
                         item.effect = installed.own.effect;
                         item.scroll = installed.own.scroll;
                     }
+                    self.note_paint_group(start);
                 }
             }
         }
 
-        // A text fragment paints its shaped glyphs; it never contributes a box
-        // background and it does not install a property node of its own. It still
-        // paints inside the ancestor group: opacity, transform, clip, and scroll
-        // established by an element box apply to that element's text.
-        //
-        // Spec: CSS Color 3 §3.2 (opacity applies to the element as one group);
-        // CSS Transforms 1 §2 (a transform applies to the element and its descendants).
-        if matches!(fragment.kind, FragmentKind::Text) {
-            if suppressed {
-                self.text.hidden_text_fragments += 1;
-            } else {
-                let start = self.items.len();
-                text::emit_text(
-                    fragment,
-                    slot,
-                    style.map(Arc::as_ref),
-                    in_math,
-                    self.selection.contains(&slot),
-                    &mut self.text,
-                    &mut self.items,
-                );
-                for item in &mut self.items[start..] {
-                    item.transform = context.transform;
-                    item.clip = context.clip;
-                    item.effect = context.effect;
-                    item.scroll = context.scroll;
-                }
-            }
-        }
-
+        self.paint_text_fragment(fragment, slot, style, context, suppressed, in_math);
         self.paint_column_rule(fragment, slot, style, context, suppressed);
 
         if let Some(node) = fragment.node {
@@ -451,6 +432,96 @@ impl Recorder<'_> {
         let child_in_math = in_math || matches!(fragment.kind, FragmentKind::Math);
         for child in &fragment.children {
             self.walk(child, children_context, children_suppressed, child_in_math);
+        }
+        self.paint_group = saved_group;
+    }
+
+    /// Sets the paint group when this fragment is positioned, and returns the previous group.
+    fn enter_paint_group(
+        &mut self,
+        style: Option<&Arc<ComputedStyle>>,
+        node: Option<NodeSlot>,
+    ) -> Option<u32> {
+        let saved = self.paint_group;
+        if let Some(index) = positioned_dom_index(style.map(Arc::as_ref), node) {
+            self.paint_group = Some(index);
+        }
+        saved
+    }
+
+    /// Paints a text run inside the current ancestor group.
+    ///
+    /// Spec: CSS Color 3 §3.2 (opacity applies to the element as one group);
+    /// CSS Transforms 1 §2 (a transform applies to the element and its descendants).
+    fn paint_text_fragment(
+        &mut self,
+        fragment: &Fragment,
+        slot: NodeSlot,
+        style: Option<&Arc<ComputedStyle>>,
+        context: effects::PropertyContext,
+        suppressed: bool,
+        in_math: bool,
+    ) {
+        if !matches!(fragment.kind, FragmentKind::Text) {
+            return;
+        }
+        if suppressed {
+            self.text.hidden_text_fragments += 1;
+            return;
+        }
+        let start = self.items.len();
+        text::emit_text(
+            fragment,
+            slot,
+            style.map(Arc::as_ref),
+            in_math,
+            self.selection.contains(&slot),
+            &mut self.text,
+            &mut self.items,
+        );
+        for item in &mut self.items[start..] {
+            item.transform = context.transform;
+            item.clip = context.clip;
+            item.effect = context.effect;
+            item.scroll = context.scroll;
+        }
+        self.note_paint_group(start);
+    }
+
+    /// Records the paint group of items emitted since `start`.
+    fn note_paint_group(&mut self, start: usize) {
+        if self.paint_groups.len() < start {
+            self.paint_groups.resize(start, None);
+        }
+        self.paint_groups.resize(self.items.len(), self.paint_group);
+    }
+
+    /// Paints non-positioned items first, then positioned groups in document order.
+    ///
+    /// Spec: CSS 2.2 Appendix E. Within one stacking context, in-flow
+    /// non-positioned content paints before `z-index: auto` positioned
+    /// descendants, and those descendants paint in tree order. `z-index` other
+    /// than `auto` is still not reordered.
+    fn order_positioned_items(&mut self) {
+        if self.paint_groups.len() < self.items.len() {
+            self.paint_groups.resize(self.items.len(), None);
+        }
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        order.sort_by(|&left, &right| {
+            let left_group = self.paint_groups.get(left).copied().flatten();
+            let right_group = self.paint_groups.get(right).copied().flatten();
+            let left_layer = u8::from(left_group.is_some());
+            let right_layer = u8::from(right_group.is_some());
+            left_layer
+                .cmp(&right_layer)
+                .then(left_group.unwrap_or(0).cmp(&right_group.unwrap_or(0)))
+                .then(left.cmp(&right))
+        });
+        let mut items: Vec<Option<DisplayItem>> = self.items.drain(..).map(Some).collect();
+        for index in order {
+            if let Some(item) = items.get_mut(index).and_then(Option::take) {
+                self.items.push(item);
+            }
         }
     }
 
@@ -488,6 +559,23 @@ impl Recorder<'_> {
             item.effect = context.effect;
             item.scroll = context.scroll;
         }
+        self.note_paint_group(start);
+    }
+}
+
+/// DOM index of a positioned box, or `None` when `position` is `static` or absent.
+///
+/// The index is the element's document order, so a later relative canvas sorts
+/// after an earlier absolute.
+fn positioned_dom_index(style: Option<&ComputedStyle>, node: Option<NodeSlot>) -> Option<u32> {
+    let style = style?;
+    let node = node?;
+    let PropertyValue::Keyword(keyword) = style.get("position")? else {
+        return None;
+    };
+    match keyword.to_ascii_lowercase().as_str() {
+        "relative" | "absolute" | "fixed" | "sticky" => Some(node.raw_index()),
+        _ => None,
     }
 }
 

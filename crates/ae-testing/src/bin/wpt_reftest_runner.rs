@@ -39,6 +39,10 @@
 //! * `--pixel-budget N` (default 0): maximum number of pixels allowed to differ
 //!   at all (any channel delta greater than zero). A test passes only when both
 //!   limits hold and the two canvases are the same size.
+//! * A test or reference `<meta name="fuzzy" content="maxDifference=0-1;totalPixels=0-N">`
+//!   raises that pair's limits to the high end of each range. Absent metadata
+//!   leaves the command-line limits, which default to exact. A size mismatch
+//!   still fails.
 //!
 //! Pixels outside a shorter canvas are compared against transparent black, and a
 //! size mismatch fails even when those pixels happen to agree.
@@ -775,6 +779,134 @@ fn compare_images(actual: &Image, expected: &Image) -> Comparison {
     }
 }
 
+/// High ends of a WPT reftest `meta name="fuzzy"` content string.
+///
+/// `maxDifference=0-1` and `maxDifference=1` both allow a channel delta of 1.
+/// A missing key does not loosen that limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FuzzyAllowance {
+    max_difference: Option<u8>,
+    total_pixels: Option<u64>,
+}
+
+fn parse_fuzzy_content(content: &str) -> FuzzyAllowance {
+    let mut allowance = FuzzyAllowance::default();
+    for part in content.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let high = fuzzy_range_high(value);
+        match key.trim() {
+            "maxDifference" => {
+                if let Some(high) = high {
+                    allowance.max_difference = Some(u8::try_from(high.min(255)).unwrap_or(255));
+                }
+            }
+            "totalPixels" => allowance.total_pixels = high,
+            _ => {}
+        }
+    }
+    allowance
+}
+
+fn fuzzy_range_high(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if let Some((low, high)) = value.split_once('-') {
+        let low_ok = low.trim().parse::<u64>().is_ok();
+        let high = high.trim().parse::<u64>().ok()?;
+        if !low_ok {
+            return None;
+        }
+        Some(high)
+    } else {
+        value.parse().ok()
+    }
+}
+
+fn fuzzy_in_html(html: &str) -> FuzzyAllowance {
+    let mut allowance = FuzzyAllowance::default();
+    let mut rest = html;
+    while let Some(start) = find_ascii_case(rest, "<meta") {
+        let tag = &rest[start..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        let tag = &tag[..end];
+        if attr_equals(tag, "name", "fuzzy")
+            && let Some(content) = attr_raw(tag, "content")
+        {
+            let parsed = parse_fuzzy_content(content);
+            allowance.max_difference = allowance.max_difference.max(parsed.max_difference);
+            allowance.total_pixels = allowance.total_pixels.max(parsed.total_pixels);
+        }
+        rest = &rest[start + 1..];
+    }
+    allowance
+}
+
+fn find_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn attr_equals(tag: &str, name: &str, expected: &str) -> bool {
+    attr_raw(tag, name).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+}
+
+fn attr_raw<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(found) = find_ascii_case(&tag[index..], name) {
+            let at = index + found;
+            let after = at + name.len();
+            let boundary_before = at == 0
+                || !bytes[at - 1].is_ascii_alphanumeric()
+                    && bytes[at - 1] != b'-'
+                    && bytes[at - 1] != b'_';
+            if boundary_before && tag[after..].trim_start().starts_with('=') {
+                let value = tag[after..]
+                    .trim_start()
+                    .trim_start_matches('=')
+                    .trim_start();
+                return Some(unquote(value));
+            }
+            index = after;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else if let Some(rest) = value.strip_prefix('\'') {
+        rest.split('\'').next().unwrap_or(rest)
+    } else {
+        value.split_whitespace().next().unwrap_or(value)
+    }
+}
+
+fn effective_limits(
+    channel_threshold: u8,
+    pixel_budget: u64,
+    test_html: &str,
+    reference_html: &str,
+) -> (u8, u64) {
+    let test = fuzzy_in_html(test_html);
+    let reference = fuzzy_in_html(reference_html);
+    let threshold = channel_threshold
+        .max(test.max_difference.unwrap_or(0))
+        .max(reference.max_difference.unwrap_or(0));
+    let budget = pixel_budget
+        .max(test.total_pixels.unwrap_or(0))
+        .max(reference.total_pixels.unwrap_or(0));
+    (threshold, budget)
+}
+
 fn verdict(actual: &Image, expected: &Image, threshold: u8, budget: u64) -> (Status, String) {
     let comparison = compare_images(actual, expected);
     if !comparison.same_size {
@@ -1006,6 +1138,14 @@ fn run_suite(options: &SuiteOptions) -> Result<Report, String> {
 }
 
 fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, String> {
+    let test_html = read_text(&pair.test).unwrap_or_default();
+    let reference_html = read_text(&pair.reference).unwrap_or_default();
+    let (threshold, pixel_budget) = effective_limits(
+        options.channel_threshold,
+        options.pixel_budget,
+        &test_html,
+        &reference_html,
+    );
     let actual = render_path(&pair.test, &options.corpus_root)?;
     let expected = render_path(&pair.reference, &options.corpus_root)?;
     let mut artifacts = Vec::new();
@@ -1037,8 +1177,8 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
     let mut case = CaseResult {
         name: pair.name.clone(),
         status: Status::Error,
-        threshold: options.channel_threshold,
-        pixel_budget: options.pixel_budget,
+        threshold,
+        pixel_budget,
         max_channel_delta: None,
         differing_pixels: None,
         actual_size,
@@ -1055,12 +1195,7 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
             },
         ) => {
             let comparison = compare_images(&actual, &expected);
-            let (status, reason) = verdict(
-                &actual,
-                &expected,
-                options.channel_threshold,
-                options.pixel_budget,
-            );
+            let (status, reason) = verdict(&actual, &expected, threshold, pixel_budget);
             case.status = status;
             case.max_channel_delta = Some(comparison.max_channel_delta);
             case.differing_pixels = Some(comparison.differing_pixels);
@@ -1509,6 +1644,38 @@ mod tests {
         let (status, reason) = verdict(&actual, &expected, 0, 2);
         assert_eq!(status, Status::Fail);
         assert!(reason.contains("channel delta 1 exceeds threshold 0"));
+    }
+
+    #[test]
+    fn fuzzy_metadata_allows_its_own_range_and_does_not_change_the_default() {
+        let actual = solid(1, 1, [128, 0, 0, 255]);
+        let expected = solid(1, 1, [127, 0, 0, 255]);
+        let html = r#"<meta name="fuzzy" content="maxDifference=0-1;totalPixels=0-10">"#;
+        let (threshold, budget) = effective_limits(0, 0, html, "");
+        assert_eq!((threshold, budget), (1, 10));
+        assert_eq!(
+            verdict(&actual, &expected, threshold, budget).0,
+            Status::Pass
+        );
+        let strict = r#"<meta name="fuzzy" content="maxDifference=0-0;totalPixels=0-10">"#;
+        let (threshold, budget) = effective_limits(0, 0, strict, "");
+        assert_eq!(
+            verdict(&actual, &expected, threshold, budget).0,
+            Status::Fail
+        );
+        let (threshold, budget) = effective_limits(0, 0, "<meta name=viewport>", "");
+        assert_eq!((threshold, budget), (0, 0));
+        assert_eq!(
+            verdict(&actual, &expected, threshold, budget).0,
+            Status::Fail
+        );
+        let reference = r#"<meta name='fuzzy' content='maxDifference=2;totalPixels=4'>"#;
+        assert_eq!(effective_limits(0, 0, "", reference), (2, 4));
+        assert_eq!(
+            effective_limits(5, 1, html, reference),
+            (5, 10),
+            "an explicit command-line limit stays when it is already looser"
+        );
     }
 
     #[test]

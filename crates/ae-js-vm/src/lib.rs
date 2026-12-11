@@ -9189,16 +9189,30 @@ mod dom_tests {
 
         fn create_document(
             &mut self,
-            _namespace: Option<&str>,
-            _qualified_name: &str,
+            namespace: Option<&str>,
+            qualified_name: &str,
             _doctype: Option<u64>,
         ) -> Result<u64, DomHostError> {
-            // This host owns one document. `createDocument` is a multi-document
-            // factory, so it reports the same `NotSupportedError` as the
-            // default `createHTMLDocument`.
-            Err(DomHostError::NotSupported(
-                "this host cannot create another document".to_owned(),
-            ))
+            // `new Document()` asks for an empty XML document. A namespaced or
+            // named `createDocument` is a second document this host does not
+            // support, matching `createHTMLDocument`.
+            if namespace.is_some() || !qualified_name.is_empty() {
+                return Err(DomHostError::NotSupported(
+                    "this host cannot create another document".to_owned(),
+                ));
+            }
+            Ok(self.allocate(TestNode {
+                kind: 9,
+                name: "#document".to_owned(),
+                namespace: None,
+                prefix: None,
+                text: String::new(),
+                public_id: String::new(),
+                system_id: String::new(),
+                attrs: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            }))
         }
 
         fn get_attribute(

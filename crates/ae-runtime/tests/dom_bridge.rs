@@ -979,7 +979,7 @@ fn interface_objects_and_collections_are_visible_to_script() -> TestResult {
 }
 
 /// The broader `dom/nodes` surface over a seeded runtime document:
-/// constructible `DocumentFragment`/`Text`/`Comment`, the `CharacterData`
+/// constructible `Document`/`DocumentFragment`/`Text`/`Comment`, the `CharacterData`
 /// members, `ChildNode` insertion, `Element.classList`, `document.implementation`,
 /// `hasAttributes`, `insertAdjacent*`, and `DocumentFragment.getElementById`.
 ///
@@ -1009,8 +1009,9 @@ fn javascript_dom_nodes_breadth_over_a_seeded_document() -> TestResult {
          var comment = new Comment('note');
          host.appendChild(comment);
 
-         // The three constructible interfaces create detached nodes in the
-         // current document; every other DOM interface stays host-only.
+         // DocumentFragment, Text, and Comment create detached nodes in the
+         // current document. Document() creates a separate XML document.
+         // The remaining interface objects stay illegal constructors.
          var loose = new DocumentFragment();
          var looseText = new Text();
          var looseComment = new Comment(7);
@@ -1032,7 +1033,20 @@ fn javascript_dom_nodes_breadth_over_a_seeded_document() -> TestResult {
         "throwsType(function () { new Element(); })",
         "throwsType(function () { new CharacterData(); })",
         "throwsType(function () { new DocumentType(); })",
-        "throwsType(function () { new Document(); })",
+        "(function () {
+           var xml = new Document();
+           var created = xml.createElement('DIV');
+           return xml instanceof Document
+             && xml !== document
+             && xml.nodeType === 9
+             && xml.nodeName === '#document'
+             && xml.documentElement === null
+             && xml.contentType === 'application/xml'
+             && xml.defaultView === null
+             && created.localName === 'DIV'
+             && created.ownerDocument === xml;
+         })()",
+        "throwsType(function () { Document(); })",
         "throwsType(function () { new HTMLElement(); })",
         // classList is one live DOMTokenList per element.
         "host.classList instanceof DOMTokenList",
@@ -1067,7 +1081,20 @@ fn javascript_dom_nodes_breadth_over_a_seeded_document() -> TestResult {
            return doctype.name === 'html' && doctype.publicId === 'pub'
              && doctype.systemId === 'sys' && doctype.ownerDocument === document;
          })()",
-        "errorName(function () { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); }) === 'NotSupportedError'",
+        "(function () {
+           var created = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html');
+           var empty = document.implementation.createDocument(null, '');
+           return created instanceof XMLDocument
+             && created !== document
+             && created.contentType === 'application/xhtml+xml'
+             && created.documentElement.localName === 'html'
+             && created.documentElement.namespaceURI === 'http://www.w3.org/1999/xhtml'
+             && created.documentElement.ownerDocument === created
+             && empty instanceof XMLDocument
+             && empty.documentElement === null
+             && empty.contentType === 'application/xml';
+         })()",
+        "throwsType(function () { document.implementation.createDocument(); })",
         "(function () {
            var second = document.implementation.createHTMLDocument('x');
            return second !== document

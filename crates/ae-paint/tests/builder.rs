@@ -373,7 +373,7 @@ fn zero_area_background_is_counted_not_emitted() -> TestResult {
 }
 
 #[test]
-fn line_and_text_fragments_consume_indices_and_paint_no_backgrounds() -> TestResult {
+fn line_box_paints_nothing_and_an_inline_run_paints_its_background() -> TestResult {
     let root_style = styles(&[("padding", "0px")]);
     let text_style = styles(&[("color", "black")]);
     let tree = layout_document(
@@ -385,22 +385,30 @@ fn line_and_text_fragments_consume_indices_and_paint_no_backgrounds() -> TestRes
     assert!(present.contains(&FragmentKind::Line));
     assert!(present.contains(&FragmentKind::Text));
 
-    // Give every fragment — including line and text — a background. Only the
-    // root block may paint a rect; the text fragment paints a glyph run.
+    // Give every fragment — including line and text — a background. The root
+    // block paints its border box. A text run with no `display` is an inline,
+    // so it paints that background on the run. A line box still paints nothing.
     let map = style_map(&all, |_, _| {
         Some(styles(&[("background-color", "rgb(1, 2, 3)")]))
     })?;
     let mut builder = DisplayListBuilder::new(&tree, &map);
     let list = builder.build();
 
+    let text_index = all
+        .iter()
+        .position(|fragment| fragment.kind == FragmentKind::Text)
+        .ok_or("missing text fragment")?;
     let rects: Vec<&DisplayItem> = list
         .items
         .iter()
         .filter(|item| matches!(&item.kind, DisplayItemKind::SolidRect { .. }))
         .collect();
-    assert_eq!(rects.len(), 1);
+    assert_eq!(rects.len(), 2);
     assert_eq!(rects[0].node, fragment_slot(0));
     assert_eq!(*solid(rects[0])?.0, expected_rect(&tree.root)?);
+    let text_slot = u32::try_from(text_index).map_err(|err| err.to_string())?;
+    assert_eq!(rects[1].node, fragment_slot(text_slot));
+    assert_eq!(*solid(rects[1])?.0, expected_rect(all[text_index])?);
     assert_eq!(builder.diagnostics().styled_fragments, all.len());
     assert_eq!(builder.diagnostics().background_items, 1);
     assert_eq!(
@@ -443,8 +451,9 @@ fn table_row_and_cell_backgrounds_follow_preorder_and_fragment_rects() -> TestRe
     })?;
     let list = build_display_list(&tree, &map);
 
-    // Root block, table wrapper, row, and cell paint rects; the inner line and
-    // text do not add background items even though they carry style entries.
+    // Root block, table wrapper, row, and cell paint rects. The inner text run
+    // is an inline, so it paints one more rect on its own fragment. The line
+    // box still paints nothing.
     let painted: Vec<(usize, &Fragment)> = all
         .iter()
         .enumerate()
@@ -464,12 +473,20 @@ fn table_row_and_cell_backgrounds_follow_preorder_and_fragment_rects() -> TestRe
         .iter()
         .filter(|item| matches!(&item.kind, DisplayItemKind::SolidRect { .. }))
         .collect();
-    assert_eq!(rects.len(), painted.len());
+    let text_index = all
+        .iter()
+        .position(|fragment| fragment.kind == FragmentKind::Text)
+        .ok_or("missing text fragment")?;
+    assert_eq!(rects.len(), painted.len() + 1);
     for (item, (index, fragment)) in rects.iter().copied().zip(&painted) {
         let index = u32::try_from(*index).map_err(|err| err.to_string())?;
         assert_eq!(item.node, fragment_slot(index));
         assert_eq!(*solid(item)?.0, expected_rect(fragment)?);
     }
+    let text_item = rects[painted.len()];
+    let text_slot = u32::try_from(text_index).map_err(|err| err.to_string())?;
+    assert_eq!(text_item.node, fragment_slot(text_slot));
+    assert_eq!(*solid(text_item)?.0, expected_rect(all[text_index])?);
     Ok(())
 }
 

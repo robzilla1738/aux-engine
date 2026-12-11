@@ -62,6 +62,7 @@ dependencies = [
  "ae-dom",
  "ae-js-vm",
  "ae-runtime",
+ "ae-sandbox",
 ]
 
 [[package]]
@@ -140,6 +141,7 @@ dependencies = [
 name = "ae-js-vm"
 version = "0.1.0"
 dependencies = [
+ "ae-css",
  "ae-encoding",
  "ae-gc",
  "ae-jit-masm",
@@ -280,6 +282,7 @@ name = "ae-shell-headless"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-codec",
  "ae-css",
  "ae-dom",
  "ae-embed",
@@ -288,6 +291,7 @@ dependencies = [
  "ae-raster",
  "ae-render-tree",
  "ae-runtime",
+ "ae-style",
  "ae-text",
 ]
 

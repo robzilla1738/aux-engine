@@ -1789,6 +1789,11 @@ impl<'gc> Interp<'gc> {
                     .unwrap_or(Val::undef());
                 self.write_reg(dst, callee)
             }
+            Op::RunInitializers { arr, this_reg } => {
+                let arr_val = self.read_reg(arr)?;
+                let this_val = self.read_reg(this_reg)?;
+                self.run_initializer_list(arr_val, this_val)
+            }
         }
     }
 }

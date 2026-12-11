@@ -12691,6 +12691,28 @@ impl<'gc> Interp<'gc> {
         self.alloc_ordinary(proto)
     }
 
+    /// Spec: proposal-decorators `addInitializer` timing. Every entry of `arr`
+    /// runs with `this` and no arguments, in ascending index order. Return
+    /// values are discarded; the first throw aborts the sequence.
+    pub(crate) fn run_initializer_list(
+        &mut self,
+        arr: Val<'gc>,
+        this: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let len_val = self.get_str(arr, "length")?;
+        let len = self.to_length(len_val)?;
+        let mut index: u64 = 0;
+        while (index as f64) < len {
+            let func = self.get_index64(arr, index)?;
+            if !self.is_callable(func)? {
+                return Err(self.type_error("decorator initializer must be callable"));
+            }
+            let _ = self.call_value(func, this, &[], CallMode::Call)?;
+            index += 1;
+        }
+        Ok(())
+    }
+
     fn run_inits(
         &mut self,
         ids: &[u32],

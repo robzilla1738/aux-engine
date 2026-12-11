@@ -6313,6 +6313,94 @@ probe(function() {
         assert_eq!(value.value, "1:object:object:true");
         Ok(())
     }
+
+    /// Spec: proposal-decorators context objects and `addInitializer` timing.
+    ///
+    /// Static method initializers run after every static method is assigned and
+    /// before static fields. Instance method initializers run at construction
+    /// before fields. Field initializers returned by decorators chain
+    /// closest-first, then that field's extra initializers run. Class extra
+    /// initializers run after static fields, with `this` set to the class.
+    #[test]
+    fn decorator_add_initializer_timing() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let log = realm.eval(
+            r#"
+            var log = [];
+            function cls(value, ctx) {
+              log.push("cls:" + ctx.kind + ":" + ctx.name + ":" + (ctx.static === undefined));
+              ctx.addInitializer(function () { log.push("cls-init:" + this.name + ":" + this.y); });
+            }
+            function meth(value, ctx) {
+              log.push("meth:" + ctx.kind + ":" + ctx.name + ":" + ctx.static + ":" + ctx.private);
+              ctx.addInitializer(function () { log.push("meth-init:" + ctx.name); });
+              return function () { return value.call(this) + 1; };
+            }
+            function fld(value, ctx) {
+              log.push("fld:" + ctx.kind + ":" + ctx.name + ":" + ctx.static);
+              ctx.addInitializer(function () { log.push("fld-extra:" + ctx.name); });
+              return function (init) { log.push("fld-wrap:" + ctx.name + ":" + init); return init + 10; };
+            }
+            function late(value, ctx) {
+              var add = ctx.addInitializer;
+              return function (init) {
+                this.fire = function () { add(function () {}); };
+                return init;
+              };
+            }
+            function add1(value, ctx) { return function (v) { return v + 1; }; }
+            function mul2(value, ctx) { return function (v) { return v * 2; }; }
+            @cls
+            class C {
+              @fld static y = (log.push("y-expr"), 2);
+              @meth static s() { return 1; }
+              @meth m() { return 3; }
+              @fld x = (log.push("x-expr"), 4);
+              @late z = 0;
+              @add1 @mul2 w = 3;
+            }
+            log.push("defined:" + C.y + ":" + C.s());
+            var c = new C();
+            log.push("made:" + c.x + ":" + c.m() + ":" + c.w);
+            var threw = false;
+            try { c.fire(); } catch (e) { threw = e instanceof TypeError; }
+            log.push("late:" + threw);
+            log.join("|")
+            "#,
+        )?
+        .value;
+        assert_eq!(
+            log,
+            "meth:method:s:true:false|\
+meth:method:m:false:false|\
+fld:field:y:true|\
+meth-init:s|\
+y-expr|\
+fld-wrap:y:2|\
+fld-extra:y|\
+fld:field:x:false|\
+cls:class:C:true|\
+cls-init:C:12|\
+defined:12:2|\
+meth-init:m|\
+x-expr|\
+fld-wrap:x:4|\
+fld-extra:x|\
+made:14:4:7|\
+late:true"
+        );
+        let bad = realm.eval("function bad(v, ctx) { return 1; } class B { @bad m() {} }");
+        match bad {
+            Err(VmError::Exception { name, .. }) if name == "TypeError" => {}
+            other => {
+                return Err(VmError::Host(format!(
+                    "expected TypeError from a method decorator, got {other:?}"
+                )));
+            }
+        }
+        assert_eq!(realm.eval("class D { x = 1 } new D().x")?.value, "1");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

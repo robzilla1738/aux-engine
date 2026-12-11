@@ -918,6 +918,17 @@ pub enum Op {
         /// Attributes: bit0 writable, bit1 enumerable, bit2 configurable.
         attrs: u32,
     },
+    /// Run decorator extra initializers collected in an array.
+    ///
+    /// Spec: proposal-decorators `addInitializer` timing. Each element of `arr`
+    /// must be callable; every entry runs with `this` from `this_reg` and no
+    /// arguments. Return values are discarded; a throw aborts the sequence.
+    RunInitializers {
+        /// Register holding the initializer array.
+        arr: u32,
+        /// Register holding the `this` value for every initializer.
+        this_reg: u32,
+    },
 }
 
 impl Program {
@@ -1404,6 +1415,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
             src,
             attrs,
         } => words.extend([65, obj, key, src, attrs]),
+        Op::RunInitializers { arr, this_reg } => words.extend([92, arr, this_reg]),
     }
 }
 
@@ -1806,6 +1818,10 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             let _pad = take(words, i)?;
             Op::FreshPrivate { dst }
         }
+        92 => Op::RunInitializers {
+            arr: take(words, i)?,
+            this_reg: take(words, i)?,
+        },
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),

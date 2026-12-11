@@ -9193,20 +9193,12 @@ mod dom_tests {
             _qualified_name: &str,
             _doctype: Option<u64>,
         ) -> Result<u64, DomHostError> {
-            // A fresh document node in the test arena; only the handle
-            // identity matters to the wrapper cache.
-            Ok(self.allocate(TestNode {
-                kind: 9,
-                name: "#document".to_owned(),
-                namespace: None,
-                prefix: None,
-                text: String::new(),
-                public_id: String::new(),
-                system_id: String::new(),
-                attrs: Vec::new(),
-                parent: None,
-                children: Vec::new(),
-            }))
+            // This host owns one document. `createDocument` is a multi-document
+            // factory, so it reports the same `NotSupportedError` as the
+            // default `createHTMLDocument`.
+            Err(DomHostError::NotSupported(
+                "this host cannot create another document".to_owned(),
+            ))
         }
 
         fn get_attribute(

@@ -154,10 +154,7 @@ fn run_model(mutator_payloads: &[&[u32]], worker_steps: usize, initial: &[u32]) 
             1,
             "idle reported exactly once after full drain"
         );
-        assert!(
-            lock(&shared.satb_buffer).is_empty(),
-            "buffer fully drained"
-        );
+        assert!(lock(&shared.satb_buffer).is_empty(), "buffer fully drained");
     });
 }
 

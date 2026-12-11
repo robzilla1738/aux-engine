@@ -674,14 +674,15 @@ impl CssColor {
         }
     }
 
-    /// Resolves this CSS color to an sRGB [`Rgba`] (gamut-mapped if wide-gamut).
+    /// Resolves this CSS color to a used sRGB [`Rgba`].
     #[must_use]
     pub fn resolve(&self, current_color: Rgba, is_dark: bool) -> Rgba {
         match self {
             // In-gamut sRGB (hex, named, system, clamped `rgb()`) clamps
-            // trivially. Extended sRGB from unclamped `hsl()`/`hwb()` takes the
-            // same Oklch gamut-mapping path as every other space, so both
-            // sides of a reftest converge bit-exactly.
+            // trivially. Out-of-gamut colors with Oklch lightness at 0 or 1
+            // become black or white. Every other out-of-gamut color
+            // channel-clips, which is the literal the css-color reftests paint
+            // on the reference side.
             Self::Srgb(rgba) if in_srgb_gamut(*rgba) => rgba.clamp(),
             Self::CurrentColor => current_color.clamp(),
             Self::ContrastColor { .. } => {
@@ -708,19 +709,25 @@ impl CssColor {
             }
             Self::Space { .. } | Self::ColorMix { .. } | Self::Relative { .. } | Self::Srgb(_) => {
                 let (xyz, alpha) = self.to_xyz_d65(current_color, is_dark);
+                let alpha = f64_to_f32(alpha.clamp(0.0, 1.0));
+                let [l, _, _] = xyz_d65_to_oklab(xyz);
+                // CSS Color 4 gamut mapping: Oklch L of 0 or 1 has no chroma to
+                // keep, so the used color is black or white (WPT `lch-009`,
+                // `lch-010`, `oklch-009`, `oklch-010`).
+                if l <= 1e-6 {
+                    return Rgba::new(0.0, 0.0, 0.0, alpha);
+                }
+                if l >= 1.0 - 1e-6 {
+                    return Rgba::new(1.0, 1.0, 1.0, alpha);
+                }
                 let lin = xyz_d65_to_linear_srgb(xyz);
-                let raw = Rgba::new(
+                Rgba::new(
                     f64_to_f32(linear_to_srgb(lin[0])),
                     f64_to_f32(linear_to_srgb(lin[1])),
                     f64_to_f32(linear_to_srgb(lin[2])),
-                    f64_to_f32(alpha.clamp(0.0, 1.0)),
-                );
-                if in_srgb_gamut(raw) {
-                    raw.clamp()
-                } else {
-                    let [l, a, b] = xyz_d65_to_oklab(xyz);
-                    Oklab { l, a, b, alpha }.to_srgb_gamut_mapped()
-                }
+                    alpha,
+                )
+                .clamp()
             }
         }
     }
@@ -2857,9 +2864,9 @@ mod tests {
 
         let p3 = parse_color("color(display-p3 1 0 0)")?;
         let p3_srgb = p3.resolve(Rgba::BLACK, false).to_u8_rgba();
-        // Display P3 red has Oklch L ~= 0.65 (lighter than sRGB #ff0000 at L ~= 0.63), so
-        // perceptual Oklch gamut mapping keeps R high and lifts G slightly to preserve L & hue.
-        assert!(p3_srgb[0] > 235 && p3_srgb[1] < 80 && p3_srgb[2] < 60 && p3_srgb[3] == 255);
+        // Used sRGB channel-clips. Display P3 red is outside sRGB, so the
+        // negative channels become 0 and the red channel stays saturated.
+        assert_eq!(p3_srgb, [255, 0, 0, 255]);
         Ok(())
     }
 
@@ -2878,6 +2885,60 @@ mod tests {
             .resolve(Rgba::BLACK, false);
         assert!(oklch_mix.a > 0.99);
         assert!(oklch_mix.r > 0.3 && oklch_mix.b > 0.3);
+        Ok(())
+    }
+
+    #[test]
+    fn xyz_d50_green_matches_the_wpt_srgb_literal() -> Result<(), ColorParseError> {
+        // WPT `xyz-d50-004` paints these two declarations on adjacent squares.
+        // Both clip to pure green.
+        let xyz = parse_color("color(xyz-d50 0 1 0)")?
+            .resolve(Rgba::BLACK, false)
+            .to_u8_rgba();
+        let literal = parse_color("color(srgb -1.20716 1.3163 -0.489014)")?
+            .resolve(Rgba::BLACK, false)
+            .to_u8_rgba();
+        assert_eq!(xyz, literal);
+        assert_eq!(xyz, [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn lightness_endpoints_map_to_black_and_white() -> Result<(), ColorParseError> {
+        for expr in ["lch(100% 110 60)", "oklch(100% 110 60)"] {
+            assert_eq!(
+                parse_color(expr)?.resolve(Rgba::BLACK, false).to_u8_rgba(),
+                [255, 255, 255, 255],
+                "{expr}"
+            );
+        }
+        for expr in ["lch(0% 110 60)", "oklch(0% 1.1 60)"] {
+            assert_eq!(
+                parse_color(expr)?.resolve(Rgba::BLACK, false).to_u8_rgba(),
+                [0, 0, 0, 255],
+                "{expr}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn color_mix_non_srgb_matches_the_wpt_literals() -> Result<(), ColorParseError> {
+        let cases = [
+            ("color-mix(in xyz, red, green)", [188, 92, 0, 255]),
+            ("color-mix(in lab, red, green)", [161, 108, 0, 255]),
+            ("color-mix(in lch, red, green)", [145, 116, 0, 255]),
+            ("color-mix(in xyz, red, green 90%)", [89, 122, 0, 255]),
+            ("color-mix(in lab, red, green 90%)", [65, 126, 0, 255]),
+            ("color-mix(in lch, red, green 90%)", [49, 128, 0, 255]),
+            ("color-mix(in xyz, red 90%, green)", [243, 40, 0, 255]),
+            ("color-mix(in lab, red 90%, green)", [237, 55, 0, 255]),
+            ("color-mix(in lch, red 90%, green)", [235, 59, 0, 255]),
+        ];
+        for (expr, expected) in cases {
+            let got = parse_color(expr)?.resolve(Rgba::BLACK, false).to_u8_rgba();
+            assert_eq!(got, expected, "{expr}");
+        }
         Ok(())
     }
 }

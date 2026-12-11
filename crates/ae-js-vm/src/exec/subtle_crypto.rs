@@ -3,9 +3,9 @@
 //! `SubtleCrypto.digest` hashes a `BufferSource` with SHA-1, SHA-256, SHA-384,
 //! or SHA-512 via [`ae_storage::crypto::digest_bytes`]. HMAC `importKey`,
 //! `sign`, and `verify` call [`ae_storage::crypto::hmac_sign`] and
-//! [`ae_storage::crypto::hmac_verify`]. AES-GCM `importKey`, `encrypt`, and
-//! `decrypt` call [`ae_storage::crypto::aes_gcm_encrypt`] and
-//! [`ae_storage::crypto::aes_gcm_decrypt`]. `getRandomValues` and `randomUUID`
+//! [`ae_storage::crypto::hmac_verify`]. AES-GCM and AES-CBC `importKey`,
+//! `encrypt`, and `decrypt` call the matching `ae_storage::crypto` primitives.
+//! `getRandomValues` and `randomUUID`
 //! draw from the operating-system random source.
 //!
 //! `Crypto`, `SubtleCrypto`, and `CryptoKey` are ordinary objects branded
@@ -24,7 +24,8 @@ use ae_gc::external_table::ExternalTypeTag;
 use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_storage::crypto::{
     AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm, SecureHashAlgorithm,
-    aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, hmac_sign, hmac_verify,
+    aes_cbc_decrypt, aes_cbc_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, hmac_sign,
+    hmac_verify,
 };
 
 use super::exec_run::fail_gc;
@@ -279,7 +280,26 @@ fn import_key<'gc>(
     promise_of(vm, |vm| {
         let name = algorithm_name(vm, algorithm)?;
         if name.eq_ignore_ascii_case("AES-GCM") {
-            return import_aes_gcm(vm, format, key_data, algorithm, extractable, usages);
+            return import_aes(
+                vm,
+                format,
+                key_data,
+                algorithm,
+                extractable,
+                usages,
+                "AES-GCM",
+            );
+        }
+        if name.eq_ignore_ascii_case("AES-CBC") {
+            return import_aes(
+                vm,
+                format,
+                key_data,
+                algorithm,
+                extractable,
+                usages,
+                "AES-CBC",
+            );
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
@@ -759,7 +779,7 @@ fn encrypt<'gc>(
     if !is_subtle(vm, this)? {
         return Err(vm.type_error("Illegal invocation"));
     }
-    promise_of(vm, |vm| aes_gcm_operation(vm, algorithm, key, data, true))
+    promise_of(vm, |vm| aes_cipher(vm, algorithm, key, data, true))
 }
 
 /// `SubtleCrypto.decrypt` for AES-GCM.
@@ -780,7 +800,24 @@ fn decrypt<'gc>(
     if !is_subtle(vm, this)? {
         return Err(vm.type_error("Illegal invocation"));
     }
-    promise_of(vm, |vm| aes_gcm_operation(vm, algorithm, key, data, false))
+    promise_of(vm, |vm| aes_cipher(vm, algorithm, key, data, false))
+}
+
+fn aes_cipher<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    encrypting: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let name = algorithm_name(vm, algorithm)?;
+    if name.eq_ignore_ascii_case("AES-GCM") {
+        return aes_gcm_operation(vm, algorithm, key, data, encrypting);
+    }
+    if name.eq_ignore_ascii_case("AES-CBC") {
+        return aes_cbc_operation(vm, algorithm, key, data, encrypting);
+    }
+    reject_named(vm, "NotSupportedError", "Unrecognized cipher algorithm")
 }
 
 fn aes_gcm_operation<'gc>(
@@ -794,7 +831,7 @@ fn aes_gcm_operation<'gc>(
     if !name.eq_ignore_ascii_case("AES-GCM") {
         return reject_named(vm, "NotSupportedError", "Unrecognized cipher algorithm");
     }
-    let loaded = load_aes_key(vm, key)?;
+    let loaded = load_aes_key(vm, key, "AES-GCM")?;
     if encrypting && !loaded.encrypt {
         return reject_named(
             vm,
@@ -891,46 +928,110 @@ fn aes_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
     }
 }
 
-/// Raw AES-GCM `importKey`.
+/// Raw AES `importKey` for `AES-GCM` and `AES-CBC`.
 ///
-/// Spec: Web Cryptography API Level 2 §29.4.4. The key is 128, 192, or 256
-/// bits. A dictionary `length` must match those bits. Usages are `encrypt`
-/// and `decrypt`.
-fn import_aes_gcm<'gc>(
+/// Spec: Web Cryptography API Level 2 §28.4.4 and §29.4.4. The key is 128,
+/// 192, or 256 bits. A dictionary `length` must match those bits. Usages are
+/// `encrypt` and `decrypt`.
+fn import_aes<'gc>(
     vm: &mut Interp<'gc>,
     format: Val<'gc>,
     key_data: Val<'gc>,
     algorithm: Val<'gc>,
     extractable: Val<'gc>,
     usages: Val<'gc>,
+    name: &'static str,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let format = key_format(vm, format)?;
     if format != KeyFormat::Raw {
         return reject_named(
             vm,
             "NotSupportedError",
-            "AES-GCM import only supports raw keys",
+            &format!("{name} import only supports raw keys"),
         );
     }
     let Some(data) = buffer_source(vm, key_data, "import")? else {
         return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
     };
-    let (bytes, bits) = aes_key_material(vm, &data)?;
+    let (bytes, bits) = aes_key_material(vm, &data, name)?;
     if vm.is_object(algorithm)? {
         let length_value = vm.get_str(algorithm, "length")?;
         if !vm.is_undefined(length_value) {
             let number = vm.to_number(length_value)?;
             if number != f64::from(bits) {
-                return reject_named(vm, "DataError", "AES-GCM length does not match the key");
+                return reject_named(
+                    vm,
+                    "DataError",
+                    &format!("{name} length does not match the key"),
+                );
             }
         }
     }
-    let uses = aes_usages(vm, usages)?;
+    let uses = aes_usages(vm, usages, name)?;
     let extractable = vm.to_boolean(extractable)?;
-    new_aes_key(vm, &bytes, bits, extractable, &uses)
+    new_aes_key(vm, &bytes, bits, extractable, &uses, name)
 }
 
-fn aes_key_material<'gc>(vm: &mut Interp<'gc>, data: &[u8]) -> Result<(Vec<u8>, u32), Fail<'gc>> {
+/// `SubtleCrypto` AES-CBC encrypt or decrypt.
+///
+/// Spec: Web Cryptography API Level 2 §28.4. The `iv` is 16 bytes. Padding
+/// failure rejects with `OperationError`.
+fn aes_cbc_operation<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+    encrypting: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let loaded = load_aes_key(vm, key, "AES-CBC")?;
+    if encrypting && !loaded.encrypt {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include encrypt",
+        );
+    }
+    if !encrypting && !loaded.decrypt {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include decrypt",
+        );
+    }
+    let iv = aes_cbc_iv(vm, algorithm)?;
+    let verb = if encrypting { "encrypt" } else { "decrypt" };
+    let Some(bytes) = buffer_source(vm, data, verb)? else {
+        return Err(vm.type_error("SubtleCrypto cipher data must be a BufferSource"));
+    };
+    let output = if encrypting {
+        aes_cbc_encrypt(&loaded.bytes, &iv, &bytes)
+    } else {
+        aes_cbc_decrypt(&loaded.bytes, &iv, &bytes)
+    };
+    let output = output.map_err(|error| aes_failure(vm, error))?;
+    let buffer = new_array_buffer(vm, output)?;
+    Ok(Val::from_cell(buffer))
+}
+
+fn aes_cbc_iv<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<Vec<u8>, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error("AES-CBC parameters require an iv"));
+    }
+    let iv_value = vm.get_str(algorithm, "iv")?;
+    if vm.is_undefined(iv_value) {
+        return Err(vm.type_error("AES-CBC parameters require an iv"));
+    }
+    let Some(iv) = buffer_source(vm, iv_value, "AES-CBC")? else {
+        return Err(vm.type_error("AES-CBC iv must be a BufferSource"));
+    };
+    Ok(iv)
+}
+
+fn aes_key_material<'gc>(
+    vm: &mut Interp<'gc>,
+    data: &[u8],
+    name: &str,
+) -> Result<(Vec<u8>, u32), Fail<'gc>> {
     let bits = match data.len() {
         16 => 128,
         24 => 192,
@@ -939,7 +1040,7 @@ fn aes_key_material<'gc>(vm: &mut Interp<'gc>, data: &[u8]) -> Result<(Vec<u8>, 
             return reject_named(
                 vm,
                 "DataError",
-                "AES-GCM key length is not 128, 192, or 256 bits",
+                &format!("{name} key length is not 128, 192, or 256 bits"),
             );
         }
     };
@@ -958,7 +1059,11 @@ struct LoadedAes {
     decrypt: bool,
 }
 
-fn aes_usages<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<AesUsages, Fail<'gc>> {
+fn aes_usages<'gc>(
+    vm: &mut Interp<'gc>,
+    usages: Val<'gc>,
+    name: &str,
+) -> Result<AesUsages, Fail<'gc>> {
     if !vm.is_object(usages)? {
         return Err(vm.type_error("keyUsages must be a sequence"));
     }
@@ -992,21 +1097,25 @@ fn aes_usages<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<AesUsages, 
                 return reject_named(
                     vm,
                     "NotSupportedError",
-                    "AES-GCM wrapKey is not implemented",
+                    &format!("{name} wrapKey is not implemented"),
                 );
             }
             "sign" | "verify" | "deriveKey" | "deriveBits" => {
                 return reject_named(
                     vm,
                     "SyntaxError",
-                    "AES-GCM key usage must be encrypt or decrypt",
+                    &format!("{name} key usage must be encrypt or decrypt"),
                 );
             }
             _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
         }
     }
     if !parsed.encrypt && !parsed.decrypt {
-        return reject_named(vm, "SyntaxError", "AES-GCM key usages must not be empty");
+        return reject_named(
+            vm,
+            "SyntaxError",
+            &format!("{name} key usages must not be empty"),
+        );
     }
     Ok(parsed)
 }
@@ -1017,6 +1126,7 @@ fn new_aes_key<'gc>(
     bits: u32,
     extractable: bool,
     usages: &AesUsages,
+    name: &str,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let object = vm.new_object()?;
     let Some(cell) = object.cell() else {
@@ -1034,7 +1144,7 @@ fn new_aes_key<'gc>(
         .mutate_cell(cell, |object, _| {
             object.primitive_id = KEY_BRAND;
             object.iter_index = usage_bits;
-            "AES-GCM".clone_into(&mut object.name);
+            name.clone_into(&mut object.name);
             object.text = encoded;
         })
         .map_err(fail_gc)?;
@@ -1056,7 +1166,7 @@ fn new_aes_key<'gc>(
         true,
     )?;
     let algorithm = vm.new_object()?;
-    let aes_name = vm.new_string("AES-GCM")?;
+    let aes_name = vm.new_string(name)?;
     vm.create_data_str(algorithm, "name", aes_name)?;
     vm.create_data_str(algorithm, "length", Val::number(f64::from(bits)))?;
     vm.def_val(
@@ -1086,7 +1196,11 @@ fn new_aes_key<'gc>(
     Ok(object)
 }
 
-fn load_aes_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedAes, Fail<'gc>> {
+fn load_aes_key<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+    expected: &str,
+) -> Result<LoadedAes, Fail<'gc>> {
     let Some(cell) = key.cell() else {
         return Err(vm.type_error("CryptoKey is required"));
     };
@@ -1105,11 +1219,11 @@ fn load_aes_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedAes, F
     if brand != KEY_BRAND {
         return Err(vm.type_error("CryptoKey is required"));
     }
-    if name != "AES-GCM" {
+    if name != expected {
         return reject_named(
             vm,
             "InvalidAccessError",
-            "CryptoKey algorithm is not AES-GCM",
+            &format!("CryptoKey algorithm is not {expected}"),
         );
     }
     Ok(LoadedAes {
@@ -1455,7 +1569,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use ae_storage::crypto::{
-        AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_gcm_encrypt, hmac_sign,
+        AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_cbc_encrypt, aes_gcm_encrypt,
+        hmac_sign,
     };
 
     use crate::{Realm, VmError};
@@ -1842,6 +1957,95 @@ mod tests {
             )?,
             "3,3"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn aes_cbc_round_trip_matches_storage_nist_vector() -> Result<(), VmError> {
+        let key = hex_bytes("2b7e151628aed2a6abf7158809cf4f3c")?;
+        let iv = hex_bytes("000102030405060708090a0b0c0d0e0f")?;
+        let plaintext = hex_bytes("6bc1bee22e409f96e93d7e117393172aae2d8a57")?;
+        let sealed = aes_cbc_encrypt(&key, &iv, &plaintext)
+            .map_err(|error| VmError::Host(error.to_string()))?;
+        let sealed_hex = super::encode_hex(&sealed);
+        assert_eq!(
+            sealed_hex,
+            "7649abac8119b246cee98e9b12e9197d2e013f890472d82217b17f45f6e7f539"
+        );
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var shape = 'pending';
+            var sealed = 'pending';
+            var opened = 'pending';
+            var shortIv = 'pending';
+            var noEncrypt = 'pending';
+            var wrongAlg = 'pending';
+            var key = {key};
+            var iv = {iv};
+            var plaintext = {plaintext};
+            crypto.subtle.importKey('raw', key, {{ name: 'AES-CBC', length: 128 }}, false, ['encrypt', 'decrypt']).then(
+              function (cryptoKey) {{
+                shape = String(cryptoKey.algorithm.name === 'AES-CBC' && cryptoKey.algorithm.length === 128);
+                return crypto.subtle.encrypt({{ name: 'AES-CBC', iv: iv }}, cryptoKey, plaintext).then(
+                  function (buffer) {{
+                    sealed = hex(buffer);
+                    return crypto.subtle.decrypt({{ name: 'AES-CBC', iv: iv }}, cryptoKey, buffer).then(
+                      function (plain) {{ opened = hex(plain); }},
+                      function (error) {{ opened = error.name; }}
+                    );
+                  }},
+                  function (error) {{ sealed = error.name; }}
+                );
+              }},
+              function (error) {{ shape = 'err:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['encrypt']).then(
+              function (cryptoKey) {{
+                var bad = new Uint8Array(15);
+                return crypto.subtle.encrypt({{ name: 'AES-CBC', iv: bad }}, cryptoKey, plaintext).then(
+                  function () {{ shortIv = 'ok'; }},
+                  function (error) {{ shortIv = error.name; }}
+                );
+              }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt({{ name: 'AES-CBC', iv: iv }}, cryptoKey, plaintext).then(
+                  function () {{ noEncrypt = 'ok'; }},
+                  function (error) {{ noEncrypt = error.name; }}
+                );
+              }}
+            );
+            crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']).then(
+              function (cryptoKey) {{
+                return crypto.subtle.encrypt({{ name: 'AES-CBC', iv: iv }}, cryptoKey, plaintext).then(
+                  function () {{ wrongAlg = 'ok'; }},
+                  function (error) {{ wrongAlg = error.name; }}
+                );
+              }}
+            );
+            ",
+            key = js_bytes(&key),
+            iv = js_bytes(&iv),
+            plaintext = js_bytes(&plaintext),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "shape")?, "true");
+        assert_eq!(eval(&mut realm, "sealed")?, sealed_hex);
+        assert_eq!(eval(&mut realm, "opened")?, super::encode_hex(&plaintext));
+        assert_eq!(eval(&mut realm, "shortIv")?, "OperationError");
+        assert_eq!(eval(&mut realm, "noEncrypt")?, "InvalidAccessError");
+        assert_eq!(eval(&mut realm, "wrongAlg")?, "InvalidAccessError");
         Ok(())
     }
 

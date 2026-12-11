@@ -2036,6 +2036,7 @@ pub(crate) mod subtle_crypto;
 pub(crate) mod text_codec;
 mod timers;
 pub(crate) mod wasm_api;
+pub(crate) mod web_animation;
 mod web_storage;
 pub(crate) mod web_url;
 mod window_event;

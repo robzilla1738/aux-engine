@@ -1112,6 +1112,20 @@ pub(crate) const N_DOM_PARSER_PARSE: u32 = 2591;
 pub(crate) const N_RAF_REQUEST: u32 = 2710;
 /// `Window.cancelAnimationFrame(handle)`.
 pub(crate) const N_RAF_CANCEL: u32 = 2711;
+/// `Element.animate(keyframes, options)` for a `backgroundColor` pair.
+pub(crate) const N_WAAPI_ANIMATE: u32 = 3040;
+/// `Animation.pause()`.
+pub(crate) const N_WAAPI_PAUSE: u32 = 3041;
+/// `Animation.cancel()`.
+pub(crate) const N_WAAPI_CANCEL: u32 = 3042;
+/// `Animation.currentTime` getter, milliseconds.
+pub(crate) const N_WAAPI_CURRENT_TIME: u32 = 3043;
+/// `Animation.currentTime` setter, milliseconds.
+pub(crate) const N_WAAPI_CURRENT_TIME_SET: u32 = 3044;
+/// `Window.getComputedStyle(element)`.
+pub(crate) const N_WAAPI_GET_COMPUTED_STYLE: u32 = 3045;
+/// Computed-style `backgroundColor` getter.
+pub(crate) const N_WAAPI_BACKGROUND_COLOR: u32 = 3046;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -4902,6 +4916,9 @@ pub(crate) fn call<'gc>(
             crate::exec::subtle_crypto::call(vm, id, this, args, construct)
         }
         id if crate::exec::css_style::owns(id) => crate::exec::css_style::call(vm, id, this, args),
+        id if crate::exec::web_animation::owns(id) => {
+            crate::exec::web_animation::call(vm, id, this, args)
+        }
         id if crate::exec::wasm_api::owns(id) => crate::exec::wasm_api::call(
             vm,
             id,
@@ -14386,6 +14403,12 @@ pub(crate) fn install_dom(
                 id: N_DOM_REPLACE_WITH,
                 length: 0,
             },
+            // Web Animations: `backgroundColor` keyframe pair only.
+            Method {
+                name: "animate",
+                id: N_WAAPI_ANIMATE,
+                length: 2,
+            },
         ],
     )?;
     let id_getter = make_fn(scope, "get id", 0, N_DOM_ID, function_proto, false)?;
@@ -16944,6 +16967,7 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    crate::exec::web_animation::install_prototypes(scope, cache, object_proto, function_proto)?;
 
     // `EventTarget` (WHATWG DOM §2.7). An author-created target has no tree
     // position, so it dispatches on a one-entry path; its listener records live
@@ -17230,6 +17254,23 @@ pub(crate) fn install_dom(
         global,
         "getSelection",
         window_get_selection,
+        true,
+        false,
+        true,
+    )?;
+    let get_computed_style = make_fn(
+        scope,
+        "getComputedStyle",
+        1,
+        N_WAAPI_GET_COMPUTED_STYLE,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        global,
+        "getComputedStyle",
+        get_computed_style,
         true,
         false,
         true,

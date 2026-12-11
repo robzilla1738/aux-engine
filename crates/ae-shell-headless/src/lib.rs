@@ -7,3 +7,6 @@
 //! process boundary.
 
 pub mod render;
+
+#[cfg(test)]
+mod web_animation_paint;

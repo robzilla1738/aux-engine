@@ -1,0 +1,2972 @@
+{
+  "directories": {
+    ".": {
+      "error": 1,
+      "fail": 160,
+      "files": 56,
+      "pass": 3,
+      "subtests": 212,
+      "unsupported": 48
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "css-scoping-shadow-dynamic-remove-style-detached.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "async test did not settle before the runner finished; a pending step needs a host event",
+          "name": "Invalidation of style data while ShadowRoot is disconnected.",
+          "status": "FAIL"
+        },
+        {
+          "message": "AssertionError: assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "<script #3 line 10>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face applies in the shadow tree",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-002.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face from the document applies in the shadow tree",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-003.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face from document applies to :host",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-004.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face from document applies to a slotted element",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-005.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face should not leak out of shadow tree.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-006.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_greater_than: expected a number greater than 160 but got 94",
+          "name": "@font-face from document applies to to :host::before/::after.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-007.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face from shadow applies to :host",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-008.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected 160 but got 0",
+          "name": "@font-face from shadow applies to a slotted element",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "font-face-009.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_greater_than: expected a number greater than 160 but got 94",
+          "name": "@font-face from shadow applies to to :host::before/::after.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 5
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-changing-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "empty node is blue",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "setting innerHTML to whitespace invalidates and becomes green, then empty string becomes blue",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "calling replaceChildren invalidates and becomes green, emptying with replaceChildren becomes blue",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "calling append invalidates and becomes green",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "calling replaceChildren(textnode) invalidates and becomes green",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 3
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-changing-002.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "empty node is blue",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "manually assigning a text node is green, emptying assignment is blue",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: styles is not defined",
+          "name": "manually assigning a Element is green, emptying assignment is blue",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-flattened-changing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initially empty: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": ":has-slotted invalidates across two nested shadow roots without reading assignedNodes()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initially empty: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": ":has-slotted invalidates when nested slot fallback content changes",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: unmatched named child leaves inner :has-slotted false: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": ":has-slotted invalidates when nested slot is renamed",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initially empty: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": ":has-slotted invalidates across three nested shadow roots",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-functional-changing-001.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-functional-changing-002.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-functional-changing-003.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        },
+        {
+          "ordinal": 5,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-functional-changing-004.tentative.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 4
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-manual-assignment.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does not match or querySelector with no manual assigned nodes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does not match or querySelector with no manual assigned nodes - 2",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does match when a child is manually assigned",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted no longer matches when no children become manually assigned",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 8
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "has-slotted-query-selector.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does not match or querySelector when there are no assigned nodes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted must match/querySelector when an element is assigned",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does not when child nodes are replaced",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted must match/querySelector when a text node is assigned",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does not match or querySelector when there are no assigned nodes (flattened)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted must match/querySelector when an element is assigned (flattened)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted does not when child nodes are replaced (flattened)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": ":has-slotted must match/querySelector when a text node is assigned (flattened)",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 5,
+        "PASS": 0,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/parsing-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/parsing-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-context-parsing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\":host-context(.a)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\":host-context(div.a)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host-context\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host-context\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host-context()\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host-context()\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host-context(.a, .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host-context(.a, .b)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host-context(.a + .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host-context(.a + .b)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host-context(.a + .b, #c > #d)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host-context(.a + .b, #c > #d)\" should be an invalid selector",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-descendant-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-dom-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: :host should match from within the shadow tree: expected true got false",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-functional-descendant-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-in-host-context-selector.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-in-host-selector.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-is-featureless.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 3
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/parsing-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/parsing-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "host-parsing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\":host\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\":host(.a)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\":host(div.a)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host()\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host()\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host(.a, .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host(.a, .b)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host(.a + .b)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host(.a + .b)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \":host(.a + .b, #c > #d)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\":host(.a + .b, #c > #d)\" should be an invalid selector",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "HARNESS",
+          "url": "/resources/testdriver.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/testdriver-actions.js",
+          "status": "LOADED",
+          "url": "/resources/testdriver-actions.js"
+        },
+        {
+          "ordinal": 5,
+          "status": "HARNESS",
+          "url": "/resources/testdriver-vendor.js"
+        }
+      ],
+      "notes": [],
+      "path": "hover-invalidates-slotted-descendant.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: content is red before any hover: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Ancestor :hover invalidates a descendant slotted into a shadow tree",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "status": "MISSING",
+          "url": "/resources/WebIDLParser.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "resources/idlharness.js",
+          "status": "LOADED",
+          "url": "/resources/idlharness.js"
+        }
+      ],
+      "notes": [
+        "external-missing: /resources/WebIDLParser.js"
+      ],
+      "path": "idlharness.html",
+      "skipped_external": [
+        "/resources/WebIDLParser.js"
+      ],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: fetch is not defined",
+          "name": "idl_test setup",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyframes-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "@keyframes applies in the shadow tree",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyframes-002.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "@keyframes from the document should apply in the shadow tree",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyframes-003.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "@keyframes applies to the shadow host",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyframes-004.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "@keyframes in shadow tree applies to the slotted element",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 1
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyframes-005.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "@keyframes should not leak out of the shadow tree.",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "keyframes-006.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "@keyframes applies to the shadow host",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 5,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nth-child-of-invalidation-across-slots.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "light DOM siblings (control)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "host children in one slot (control)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "later sibling in another slot, with flush",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: 3rd of .sel initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "later sibling in another slot, without flush",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: 3rd of .sel after the class change: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "later sibling in another slot, class removed, with flush",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "scope-pseudo-in-shadow.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": ":scope does not match in shadow root",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 64,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-cascade-order-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A1. document vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A1. document vs ::slotted, document rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A2. document vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A2. document vs :host, document rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A3. document vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A3. document vs inline, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A4. ::slotted vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A4. ::slotted vs :host, earlier in tree-of-trees rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A5. ::slotted vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A5. ::slotted vs inline, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A6. :host vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A6. :host vs inline, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B1. document with !important vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B1. document with !important vs ::slotted, document rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B2. document with !important vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B2. document with !important vs :host, document rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B3. document vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B3. document vs inline with !important, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B5. ::slotted vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B5. ::slotted vs inline with !important, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B6. :host vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B6. :host vs inline with !important, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C1. document vs ::slotted with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C1. document vs ::slotted with !important, ::slotted rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C2. document vs :host with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C2. document vs :host with !important, :host rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C3. document with !important vs inline, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C3. document with !important vs inline, document rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C4. ::slotted vs :host with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C4. ::slotted vs :host with !important, later in tree-of-trees rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C5. ::slotted with !important vs inline, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C5. ::slotted with !important vs inline, ::slotted rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C6. :host with !important vs inline, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C6. :host with !important vs inline, :host rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D1. document vs ::slotted both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D1. document vs ::slotted both with !important, ::slotted rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D2. document vs :host both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D2. document vs :host both with !important, :host rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D3. document vs inline both with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D3. document vs inline both with !important, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D5. ::slotted vs inline both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D5. ::slotted vs inline both with !important, ::slotted rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D6. :host vs inline both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D6. :host vs inline both with !important, :host rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: E1. all style applied, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "E1. all style applied, inline rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: E2. all styles with !important applied, rule in the last tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "E2. all styles with !important applied, rule in the last tree-of-trees should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A1. document vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A1. document vs ::slotted, document rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A2. document vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A2. document vs :host, document rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A3. document vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A3. document vs inline, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A4. ::slotted vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A4. ::slotted vs :host, earlier in tree-of-trees rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A5. ::slotted vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A5. ::slotted vs inline, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: A6. :host vs inline, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "A6. :host vs inline, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B1. document with !important vs ::slotted, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B1. document with !important vs ::slotted, document rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B2. document with !important vs :host, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B2. document with !important vs :host, document rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B3. document vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B3. document vs inline with !important, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B4. ::slotted  with !important vs :host, earlier in tree-of-trees rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B5. ::slotted vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B5. ::slotted vs inline with !important, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: B6. :host vs inline with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "B6. :host vs inline with !important, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C1. document vs ::slotted with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C1. document vs ::slotted with !important, ::slotted rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C2. document vs :host with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C2. document vs :host with !important, :host rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C3. document with !important vs inline, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C3. document with !important vs inline, document rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C4. ::slotted vs :host with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C4. ::slotted vs :host with !important, later in tree-of-trees rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C5. ::slotted with !important vs inline, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C5. ::slotted with !important vs inline, ::slotted rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: C6. :host with !important vs inline, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "C6. :host with !important vs inline, :host rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D1. document vs ::slotted both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D1. document vs ::slotted both with !important, ::slotted rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D2. document vs :host both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D2. document vs :host both with !important, :host rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D3. document vs inline both with !important, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D3. document vs inline both with !important, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D4. ::slotted vs :host both with !important, later in tree-of-trees rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D5. ::slotted vs inline both with !important, ::slotted rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D5. ::slotted vs inline both with !important, ::slotted rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: D6. :host vs inline both with !important, :host rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "D6. :host vs inline both with !important, :host rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: E1. all style applied, inline rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "E1. all style applied, inline rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: E2. all styles with !important applied, rule in the last tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "E2. all styles with !important applied, rule in the last tree-of-trees should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F1. document vs others, document (the first rule in tree-of-trees order) rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F1. document vs others, document (the first rule in tree-of-trees order) rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F2. document with !important vs others, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F2. document with !important vs others, document rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F3. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F3. document vs ::slotted with !important, important rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F4. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F4. document vs ::slotted with !important, important rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F5. document vs :host with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F5. document vs :host with !important, important rule should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F6. all rules with !important, the last rule in tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F6. all rules with !important, the last rule in tree-of-trees should win for open mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F1. document vs others, document (the first rule in tree-of-trees order) rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F1. document vs others, document (the first rule in tree-of-trees order) rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F2. document with !important vs others, document rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F2. document with !important vs others, document rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F3. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F3. document vs ::slotted with !important, important rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F4. document vs ::slotted with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F4. document vs ::slotted with !important, important rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F5. document vs :host with !important, important rule should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F5. document vs :host with !important, important rule should win for closed mode.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: F6. all rules with !important, the last rule in tree-of-trees should win: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "F6. all rules with !important, the last rule in tree-of-trees should win for closed mode.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-host-removal-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": ":host rules are properly invalidated when stylesheets are removed",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 6,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-host-style-sharing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Different CascadeData must block sharing despite being same element type",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Same :host rules but different inherited styles",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": ":host with class selector should not share across different classes",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": ":host with attribute selector should not share across different attributes",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Same CascadeData but different inline styles should not share",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Same :host rules but different CascadeData should prevent sharing",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-multiple-links.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Multiple stylesheets with the same href in a ShadowRoot should not assert or crash",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-reassign-dynamic-003.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "Initial computed color.",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Computed color after re-slotting.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "shadow-shared-style-cache-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Common style should apply to helper: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 13,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "sibling-invalidation-across-slots.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a different slot",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Next sibling in a different slot",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a slot deeper in the shadow tree",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of subsequent sibling, with an element in a third slot in between",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a different slot, via :has()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Next sibling in a different slot, via :has()",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a different slot, with other pending style changes outside the host",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a different slot, with other pending style changes in the same slot",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green initially: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Next sibling in the same slot, via :has(), removing the :has() subject",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Next sibling in the same slot, via :has() with a sibling in a different slot",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Next sibling in a different slot, without a layout flush",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a different slot, through nested slots, with other pending style changes in the same slot",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Green after invalidation: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Descendant of next sibling in a different slot, with other pending style changes in the shadow tree",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slot-non-html-display-value.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: expected true got false",
+          "name": "Non-HTML slot elements shouldn't be display: contents by default.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-details-content-ruleset-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initial ::slotted(details)::details-content style applies: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Stylesheet rule mutation invalidates ::slotted(details)::details-content",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-details-content-slot-reassignment-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initial ::slotted(details)::details-content style applies: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Reassigning a slotted <details> invalidates ::slotted(details)::details-content",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-link.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Unvisited link should be green.: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Check that we match :link and not :visited for slotted anchor.",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-matches.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "::slotted() doesn't reveal the presence of shadow DOM via matches()",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-nested-slot-reassignment-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initial nested ::slotted(*) style applies: expected \"rgb(255, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Reassigning an intermediate <slot> invalidates ::slotted() on its assigned element",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-nested.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Slotted matches rules against the slot in the right tree",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "Style invalidation works correctly for nested slots",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 29,
+        "PASS": 0,
+        "UNSUPPORTED": 10
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/parsing-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/parsing-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-parsing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted()\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted()\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*).class\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*).class\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)#id {}\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)#id {}\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)[attr]\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)[attr]\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*):host\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*):host\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*):host(div)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*):host(div)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*):has(span)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*):has(span)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*):hover\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*):hover\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*):read-only\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*):read-only\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)::slotted(*)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)::slotted(*)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)::before::slotted(*)\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)::before::slotted(*)\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*) span\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*) span\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(div)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted([attr]:hover)\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(:not(.a))\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):is()\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):is(:hover)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):is(#id)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):where()\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):where(:hover)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):where(#id)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*):where(::before)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)::before\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)::after\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)::details-content\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)::file-selector-button\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)::placeholder\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "\"::slotted(*)::marker\" should be a valid selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(select)::picker(select)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*)::picker-icon\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*)::scroll-marker-group\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*)::scroll-marker\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "SyntaxError",
+          "message": "SyntaxError: the selector is not a valid selector list",
+          "name": "\"::slotted(*)::scroll-button(up)\" should be a valid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)::first-line\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)::first-line\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)::first-letter\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)::first-letter\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(*)::selection\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(*)::selection\" should be an invalid selector",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: \"::slotted(select)::picker\" should throw in insertRule: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "\"::slotted(select)::picker\" should be an invalid selector",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-slot.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Check that ::slotted does not match slot elements",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "slotted-user-agent-part-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: initial ::slotted(details)::details-content style applies: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "stylesheet-title-002.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Sheet outside of the document generates no setter: expected (\"object\") null but got (\"undefined\") undefined",
+          "name": "Title attribute in stylesheets not in the document tree is ignored",
+          "status": "FAIL"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [
+    {
+      "files": [
+        "idlharness.html"
+      ],
+      "name": "fetch",
+      "occurrences": 1
+    },
+    {
+      "files": [
+        "has-slotted-changing-002.html"
+      ],
+      "name": "styles",
+      "occurrences": 1
+    }
+  ],
+  "schema": 1,
+  "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-shadow",
+  "totals": {
+    "error": 1,
+    "fail": 160,
+    "files_executed": 56,
+    "files_selected": 56,
+    "files_with_subtests": 56,
+    "pass": 3,
+    "skipped_by_extension": 2,
+    "subtests": 212,
+    "unresolved_unsupported": 46,
+    "unsupported": 48
+  }
+}

@@ -105,6 +105,44 @@ pub(crate) fn plan_for(
     Err(first.unwrap_or(CallRefusal::NoCall))
 }
 
+/// Plans all non-overlapping frame-elision sites in `func` matching `goal`.
+pub(crate) fn plan_all_for(
+    function: u32,
+    func: &ByteFunc,
+    functions: &[ByteFunc],
+    constants: &[Constant],
+    goal: Goal,
+) -> Vec<RegionPlan> {
+    let mut plans = Vec::new();
+    let mut next_available_pc = 0_u32;
+    for (index, op) in func.ops.iter().enumerate() {
+        let dst = match op {
+            Op::Call { dst, .. } | Op::CallName { dst, .. } => *dst,
+            _ => continue,
+        };
+        let Some(resume) = call_resume(&func.ops, index, dst, goal) else {
+            continue;
+        };
+        let callee = match op {
+            Op::Call { callee, mode, .. } => {
+                if *mode != CALL {
+                    continue;
+                }
+                ValueSource::Register(*callee)
+            }
+            Op::CallName { name, .. } => ValueSource::Name(*name),
+            _ => continue,
+        };
+        if let Ok(plan) = site(function, func, functions, constants, index, resume, callee)
+            && plan.region.start_pc >= next_available_pc
+        {
+            next_available_pc = plan.region.return_pc;
+            plans.push(plan);
+        }
+    }
+    plans
+}
+
 #[derive(Clone, Copy)]
 struct CallResume {
     pc: u32,

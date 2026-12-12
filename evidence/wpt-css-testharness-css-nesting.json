@@ -1,0 +1,1269 @@
+{
+  "directories": {
+    ".": {
+      "error": 1,
+      "fail": 43,
+      "files": 24,
+      "pass": 2,
+      "subtests": 95,
+      "unsupported": 49
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "block-skipping.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 10
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "cssom.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSSStyleRule is not defined",
+          "name": "CSSStyleRule is a CSSGroupingRule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: expected \"IndexSizeError\" but got \"TypeError\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: expected \"IndexSizeError\" but got \"TypeError\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: expected \"IndexSizeError\" but got \"TypeError\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_throws_dom: expected \"SyntaxError\" but got \"TypeError\"",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: outer is not defined",
+          "name": "Mutating the selectorText of outer rule invalidates inner rules",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: outer is not defined",
+          "name": "Manipulation of nested declarations through CSSOM",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 2,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "implicit-nesting-ident-recovery.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Unknown declaration does not consume subsequent declaration",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Unknown declaration with blocks does not consume subsequent declaration",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "implicit-nesting-ident.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Nested rule starting with tag",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 2
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "invalid-inner-rules.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<unnamed test>",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "invalidation-001.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "invalidation-002.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "invalidation-003.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "invalidation-004.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "mixed-declarations-rules.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Nested declarations and rules should be handled correctly",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-declarations-cssom-whitespace.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Empty CSSNestedDeclarations do not affect outer serialization",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Empty CSSNestedDeclarations do not affect outer serialization (nested grouping rule)",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 12,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-declarations-cssom.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Trailing declarations",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Mixed declarations",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "CSSNestedDeclarations.style",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Nested group rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Nested @scope rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Inner rule starting with an ident",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Inserting a CSSNestedDeclaration rule into style rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Inserting a CSSNestedDeclaration rule into nested group rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Attempting to insert a CSSNestedDeclaration rule into top-level @media rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Attempting to insert a CSSNestedDeclaration rule into a stylesheet",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Attempting to insert a CSSNestedDeclaration rule, empty block",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Illegal constructor",
+          "name": "Attempting to insert a CSSNestedDeclaration rule, all invalid declarations",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 10
+      },
+      "executed_externals": 0,
+      "executed_scripts": 11,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-declarations-matching.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Trailing declarations apply after any preceding rules",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Trailing declarations apply after any preceding rules (no leading)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Trailing declarations apply after any preceding rules (multiple)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Nested declarations rule has same specificity as outer selector",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Nested declarations rule has top-level specificity behavior",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Nested declarations rule has top-level specificity behavior (max matching)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Bare declartaion in nested grouping rule can match pseudo-element",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Nested group rules have top-level specificity behavior",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Nested @scope rules behave like :where(:scope)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Nested @scope rules behave like :where(:scope) (trailing)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Nested declarations rule responds to parent selector text change",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-error-recovery.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"0\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"2\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"5\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-media-in-layer.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(255, 0, 0)\" but got (\"undefined\") undefined",
+          "name": "Nested @media in @layer with CSS Nesting parses correctly",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-rule-cssom-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "Nested rule responds to parent selector text change",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 8
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nesting-braces-in-strings.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with } in string value preserves declarations",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with } in string followed by more declarations in parent",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with { in string value preserves declarations",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with { in string followed by more declarations in parent",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with {} pair in string value preserves declarations",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Multiple declarations after string containing } are all preserved",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with } in string: trailing custom properties do not corrupt the rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Nested rule with } in string as only child of parent rule",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nesting-layer.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "@layer can be nested",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 4
+      },
+      "executed_externals": 0,
+      "executed_scripts": 4,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nesting-revert-rule.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "The revert-rule keyword can revert to a nested rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "The revert-rule keyword can revert to a CSSNestedDeclarationsRule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "The revert-rule keyword can revert from a CSSNestedDeclarationsRule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "The revert-rule keyword can revert to scoped declarations",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "parsing.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "<script #3 line 10>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 15
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "serialize-group-rules-with-decls.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Declarations are serialized on one line, rules on two.",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Mixed declarations/rules are on two lines.",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit rule is serialized",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit rule not removed",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit + empty hover rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit like rule not in first position",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Two implicit-like rules",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit like rule after decls",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit like rule after decls, missing closing braces",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit like rule with other selectors",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Implicit-like rule in style rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Empty conditional rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Empty style rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Empty conditional inside style rule",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Cannot read properties of null or undefined",
+          "name": "Empty style inside conditional",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 7,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "set-selector-text.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner style rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner @media rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner @supports rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner @layer rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner @container rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner @scope rule",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: z-index of \"ax\" element before selectorText mutation: expected (\"string\") \"1\" but got (\"undefined\") undefined",
+          "name": "Outer selectorText text mutation with inner nested decl. rule",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "top-level-is-scope.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "& as direct ancestor",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "& matches scoped element only, not everything",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "top-level-parent-pseudo-specificity.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "<unnamed test>",
+          "status": "FAIL"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [
+    {
+      "files": [
+        "nesting-revert-rule.html"
+      ],
+      "name": "CSS",
+      "occurrences": 4
+    },
+    {
+      "files": [
+        "cssom.html"
+      ],
+      "name": "CSSStyleRule",
+      "occurrences": 1
+    },
+    {
+      "files": [
+        "cssom.html"
+      ],
+      "name": "outer",
+      "occurrences": 2
+    }
+  ],
+  "schema": 1,
+  "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-nesting",
+  "totals": {
+    "error": 1,
+    "fail": 43,
+    "files_executed": 24,
+    "files_selected": 24,
+    "files_with_subtests": 24,
+    "pass": 2,
+    "skipped_by_extension": 3,
+    "subtests": 95,
+    "unresolved_unsupported": 42,
+    "unsupported": 49
+  }
+}

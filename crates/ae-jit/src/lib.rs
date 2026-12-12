@@ -508,6 +508,7 @@ pub fn tier2(source: &str) -> Result<Result<Tier1Program, UnsupportedReason>, Ba
 pub fn tier2_regions(
     source: &str,
 ) -> Result<(Vec<Tier1Program>, Vec<FunctionRefusal>), BaselineError> {
+    const MAX_REGIONS_PER_FUNCTION: usize = 24;
     let program = bytecode(source)?;
     let mut programs = Vec::new();
     let mut refusals = Vec::new();
@@ -519,37 +520,97 @@ pub fn tier2_regions(
         } else {
             plan_tier2_helper(&program, function)?
         };
+        let mut func_spans: Vec<(u32, u32)> = Vec::new();
+        let mut func_starts: Vec<u32> = Vec::new();
+        let mut primary_reaches_return = false;
         match planned {
             Ok(primary) => {
-                let primary_start = primary.plan.start_pc;
+                primary_reaches_return = function != program.main
+                    && usize::try_from(primary.plan.return_pc)
+                        .ok()
+                        .and_then(|pc| func.ops.get(pc))
+                        .is_some_and(|op| {
+                            matches!(op, Op::Return { src } if *src == primary.plan.return_register)
+                        });
+                func_spans.push((primary.plan.start_pc, primary.plan.return_pc));
+                func_starts.push(primary.plan.start_pc);
                 programs.push(primary);
-                if function != program.main
-                    && let Some(fallback) =
-                        region::baseline_return(function, func, &program.constants)
-                    && fallback.region.start_pc > primary_start
-                    && let Ok(code) = region::compile(&fallback)
-                {
-                    programs.push(Tier1Program {
-                        plan: fallback.region,
-                        code,
-                    });
-                }
             }
             Err(reason) => {
-                if function != program.main
-                    && let Some(fallback) =
-                        region::baseline_return(function, func, &program.constants)
-                    && let Ok(code) = region::compile(&fallback)
-                {
-                    programs.push(Tier1Program {
-                        plan: fallback.region,
-                        code,
-                    });
-                } else {
+                let mut installed_fallback = false;
+                if function != program.main {
+                    for fallback in region::baseline_returns_all(function, func, &program.constants)
+                    {
+                        if func_starts.contains(&fallback.region.start_pc) {
+                            continue;
+                        }
+                        if let Ok(code) = region::compile(&fallback) {
+                            func_spans.push((fallback.region.start_pc, fallback.region.return_pc));
+                            func_starts.push(fallback.region.start_pc);
+                            programs.push(Tier1Program {
+                                plan: fallback.region,
+                                code,
+                            });
+                            installed_fallback = true;
+                            primary_reaches_return = true;
+                        }
+                    }
+                }
+                if !installed_fallback {
                     refusals.push(FunctionRefusal {
                         function,
                         function_name: func.name.clone(),
                         reason,
+                    });
+                    continue;
+                }
+            }
+        }
+        if !primary_reaches_return {
+            for extra in inline::plan_all_for(
+                function,
+                func,
+                &program.functions,
+                &program.constants,
+                region::Goal::AnyResume,
+            )
+            .into_iter()
+            .chain(region::plan_additional_for(
+                function,
+                func,
+                &program.constants,
+                &func_spans,
+            )) {
+                if func_starts.len() >= MAX_REGIONS_PER_FUNCTION {
+                    break;
+                }
+                let start = extra.region.start_pc;
+                let end = extra.region.return_pc;
+                if func_starts.contains(&start)
+                    || func_spans.iter().any(|&(s, e)| start < e && end > s)
+                {
+                    continue;
+                }
+                if let Ok(code) = region::compile(&extra) {
+                    func_spans.push((start, end));
+                    func_starts.push(start);
+                    programs.push(Tier1Program {
+                        plan: extra.region,
+                        code,
+                    });
+                }
+            }
+        }
+        if function != program.main {
+            for fallback in region::baseline_returns_all(function, func, &program.constants) {
+                if func_starts.contains(&fallback.region.start_pc) {
+                    continue;
+                }
+                if let Ok(code) = region::compile(&fallback) {
+                    func_starts.push(fallback.region.start_pc);
+                    programs.push(Tier1Program {
+                        plan: fallback.region,
+                        code,
                     });
                 }
             }
@@ -620,12 +681,15 @@ pub fn tier1_returns(
         if function == program.main {
             continue;
         }
-        if let Some(plan) = region::baseline_return(function, func, &program.constants) {
-            let code = publish(&plan.leaf)?;
-            programs.push(Tier1Program {
-                plan: plan.region,
-                code,
-            });
+        let templates = region::baseline_returns_all(function, func, &program.constants);
+        if !templates.is_empty() {
+            for plan in templates {
+                let code = publish(&plan.leaf)?;
+                programs.push(Tier1Program {
+                    plan: plan.region,
+                    code,
+                });
+            }
         } else {
             let reason = region::plan_for(
                 function,
@@ -1439,13 +1503,28 @@ impl Shape {
 
     /// Only this comparison may consume the key arguments. Never place them
     /// in the register map, where arithmetic could assume an int32 range.
-    fn key_equality(&mut self, dst: u32, left: u8, right: u8, negated: bool) -> bool {
+    pub(crate) fn key_equality(&mut self, dst: u32, left: u8, right: u8, negated: bool) -> bool {
         self.push_node(
             dst,
             Node {
                 op: Arith::Compare(if negated { CmpOp::Ne } else { CmpOp::Eq }),
                 left: Sym::Arg(left),
                 right: Sym::Arg(right),
+                third: Sym::Undef,
+                fact: Fact::Bool(None),
+                range: Some((0, 1)),
+            },
+        )
+    }
+
+    /// Spec: ECMA-262 §13.5.7 (`!`) over an already `ToBoolean`-converted `0`/`1` leaf argument.
+    pub(crate) fn boolean_not_arg(&mut self, dst: u32, arg: u8) -> bool {
+        self.push_node(
+            dst,
+            Node {
+                op: Arith::Compare(CmpOp::Eq),
+                left: Sym::Arg(arg),
+                right: Sym::Imm(0),
                 third: Sym::Undef,
                 fact: Fact::Bool(None),
                 range: Some((0, 1)),

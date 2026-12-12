@@ -20,7 +20,7 @@ use ae_text::FontSet;
 
 use super::dom_host_error;
 use super::layout_tree::LayoutArena;
-use super::stylesheets::{NoLoader, collect_stylesheets};
+use super::stylesheets::{FileLoader, NoLoader, StylesheetLoader, collect_stylesheets};
 
 /// Layout viewport width, in CSS pixels.
 ///
@@ -61,6 +61,28 @@ impl std::fmt::Debug for dyn DocumentView {
 /// The default runtime has no external resource loader.
 #[derive(Debug)]
 pub struct OfflineView;
+
+/// Offline [`DocumentView`] backed by a sandboxed [`FileLoader`] so
+/// `<link rel="stylesheet">`, `@import`, and `@color-profile` resolve within
+/// the configured document and server roots.
+#[derive(Debug, Clone)]
+pub struct FileDocumentView {
+    /// Filesystem loader bounded by the document directory and corpus root.
+    pub loader: FileLoader,
+}
+
+impl FileDocumentView {
+    /// Creates a filesystem-backed view with optional document and server roots.
+    #[must_use]
+    pub fn new(
+        document_dir: Option<std::path::PathBuf>,
+        server_root: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            loader: FileLoader::new(document_dir, server_root),
+        }
+    }
+}
 
 /// The element whose border box is the topmost hit at `(x, y)`, if any.
 ///
@@ -221,6 +243,41 @@ fn in_viewport((width, height): (f64, f64), x: f64, y: f64) -> bool {
     x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 && x <= width && y <= height
 }
 
+fn styles_with_loader(
+    document: &Document,
+    loader: &mut dyn StylesheetLoader,
+    color_profile_fetch: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+) -> Result<StyleMap, DomHostError> {
+    let mut collected = collect_stylesheets(document, loader).map_err(dom_host_error)?;
+    if let Some(fetch) = color_profile_fetch {
+        collected.apply_color_profiles(fetch);
+    }
+    let media = MediaEnvironment {
+        width: VIEWPORT_WIDTH,
+        height: VIEWPORT_HEIGHT,
+        device_width: VIEWPORT_WIDTH,
+        device_height: VIEWPORT_HEIGHT,
+        ..MediaEnvironment::default()
+    };
+    let sheets = collected.sheets_matching(&media);
+    let shadow_sheets = collected.shadow_sheets_matching(&media);
+    RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media).map_err(dom_host_error)
+}
+
+fn layout_with_styles(
+    styles: StyleMap,
+    document: &Document,
+) -> Result<(StyleMap, Fragment), DomHostError> {
+    let fonts =
+        Arc::new(FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?);
+    let arena = LayoutArena::build(document, &styles, fonts)
+        .map_err(|error| DomHostError::Host(error.to_string()))?;
+    let laid = arena
+        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
+        .map_err(|error| DomHostError::Host(error.to_string()))?;
+    Ok((styles, laid.fragment_tree.root))
+}
+
 impl DocumentView for OfflineView {
     fn viewport(&self) -> (f64, f64) {
         (VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
@@ -228,29 +285,33 @@ impl DocumentView for OfflineView {
 
     fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
         let mut loader = NoLoader;
-        let collected = collect_stylesheets(document, &mut loader).map_err(dom_host_error)?;
-        let media = MediaEnvironment {
-            width: VIEWPORT_WIDTH,
-            height: VIEWPORT_HEIGHT,
-            device_width: VIEWPORT_WIDTH,
-            device_height: VIEWPORT_HEIGHT,
-            ..MediaEnvironment::default()
-        };
-        let sheets = collected.sheets_matching(&media);
-        let shadow_sheets = collected.shadow_sheets_matching(&media);
-        RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media).map_err(dom_host_error)
+        styles_with_loader(document, &mut loader, None)
     }
 
     fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
         let styles = self.styles(document)?;
-        let fonts =
-            Arc::new(FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?);
-        let arena = LayoutArena::build(document, &styles, fonts)
-            .map_err(|error| DomHostError::Host(error.to_string()))?;
-        let laid = arena
-            .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
-            .map_err(|error| DomHostError::Host(error.to_string()))?;
-        Ok((styles, laid.fragment_tree.root))
+        layout_with_styles(styles, document)
+    }
+}
+
+impl DocumentView for FileDocumentView {
+    fn viewport(&self) -> (f64, f64) {
+        (VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+    }
+
+    fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        let mut loader = self.loader.clone();
+        let profile_loader = self.loader.clone();
+        styles_with_loader(
+            document,
+            &mut loader,
+            Some(&|href| profile_loader.read_bytes(href)),
+        )
+    }
+
+    fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
+        let styles = self.styles(document)?;
+        layout_with_styles(styles, document)
     }
 }
 

@@ -1,0 +1,1770 @@
+{
+  "directories": {
+    ".": {
+      "error": 2,
+      "fail": 59,
+      "files": 22,
+      "pass": 12,
+      "subtests": 184,
+      "unsupported": 111
+    }
+  },
+  "files": [
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 17
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "canvas-display-p3-gamut-mapping.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "control: in-gamut color(display-p3 0.8 0.4 0.2) is unchanged on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.3 240) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(60% 0.35 60) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.35 30) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.35 300) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(50% 0.35 60) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(80% 0.35 300) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(80% 0.35 30) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(30% 0.35 210) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(30% 0.3 90) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(30% 0.35 240) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(80% 0.35 0) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(50% 0.35 210) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.25 60) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.3 60) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.35 270) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(40% 0.35 90) painted on a display-p3 canvas",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 20
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "canvas-srgb-gamut-mapping.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "control: in-gamut rgb(200 100 50) is unchanged on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.35 0) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(80% 0.35 30) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(80% 0.35 0) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(80% 0.35 300) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.3 240) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.3 0) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(40% 0.35 210) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(60% 0.35 60) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(40% 0.35 90) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(50% 0.35 210) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(50% 0.3 60) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.3 300) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(90% 0.2 240) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(1.54% 0.90 275.02) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(3.08% 0.30 48.8) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(0.0001220703125 0.4 19.75) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(0.9999999999990905 0.4 105.5) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(0.99999994 0.05 0) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "oklch(0.99999994 0.05 240) painted on an sRGB canvas",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 2,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "color-initial-canvastext.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Check that the resolved value for the initial color on the root element matches canvastext.",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "Check that the resolved value of an explicit color:initial matches canvastext.",
+          "status": "PASS"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "color-mix-currentcolor-parent-change.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"color(srgb 0.5 0.5 0.5)\" but got (\"undefined\") undefined",
+          "name": "color-mix() with currentcolor is recomputed when the parent's color changes",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/computed-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/computed-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "color-mix-currentcolor-visited-getcomputedstyle.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: background-color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property background-color value 'color-mix(in srgb, currentcolor, white)' should not leak :visited for computed style",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 3,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/computed-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/computed-testcommon.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "css/support/color-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/color-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "color-mix-missing-components.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property color value 'color-mix(in srgb, oklch(0 none none), white)'",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property color value 'color-mix(in srgb, rgb(0 255 0 / 0.5), rgb(0 255 0 / none))'",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property color value 'color-mix(in srgb, rgb(0 255 0 / none), rgb(0 255 0 / 0.5))'",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 9,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/color-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/color-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "color-mix-variadic-computed-integration.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.333333 0.333333 0.333333).\nTypeError: Cannot read properties of null or undefined",
+          "name": "A var() can provide several colors",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.333333 0.333333 0.333333).\nTypeError: Cannot read properties of null or undefined",
+          "name": "A var() can provide the interpolation method and several colors",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.5 0.25 0.25).\nTypeError: Cannot read properties of null or undefined",
+          "name": "A var() can provide the percentage of one of three colors",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.333333 0.333333 0.333333 / 0.5).\nTypeError: Cannot read properties of null or undefined",
+          "name": "color-mix() with three colors as the origin color of a relative color",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.666667 0.666667 0.666667).\nTypeError: Cannot read properties of null or undefined",
+          "name": "color-mix() with three colors inside color-mix() with two colors",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.5 0.5 0.5).\nTypeError: Cannot read properties of null or undefined",
+          "name": "color-mix() with two colors inside color-mix() with three colors",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.333333 0.333333 0.333333).\nTypeError: Cannot read properties of null or undefined",
+          "name": "color-mix() with one color inside color-mix() with three colors",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.333333 0.333333 0.333333).\nTypeError: Cannot read properties of null or undefined",
+          "name": "light-dark() inside color-mix() with three colors, with a light color-scheme",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.666667 0.666667 0.666667).\nTypeError: Cannot read properties of null or undefined",
+          "name": "light-dark() inside color-mix() with three colors, with a dark color-scheme",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 5,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/color-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/color-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "color-mix-variadic-invalidation.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0.333333 0.333333 0.333333).\nTypeError: Cannot read properties of null or undefined",
+          "name": "color-mix() with three colors and currentcolor is recomputed when the parent's color changes",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   undefined\nExpected: color(srgb 0 0 0).\nTypeError: Cannot read properties of null or undefined",
+          "name": "color-mix() with one color and currentcolor is recomputed when the parent's color changes",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   rgba(0, 0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 3, got 4",
+          "name": "color-mix() with three colors and currentcolor in background-color is recomputed when the color property changes",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   rgba(0, 0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 3, got 4",
+          "name": "color-mix() with three colors is recomputed when a custom property it uses changes",
+          "status": "FAIL"
+        },
+        {
+          "message": "Colors do not match.\nActual:   rgba(0, 0, 0, 0)\nExpected: color(srgb 0.333333 0.333333 0.333333).\nAssertionError: assert_array_approx_equals: Numeric parameters are approximately equal.: lengths differ: expected 3, got 4",
+          "name": "color-mix() with three colors is recomputed when the color-scheme of a light-dark() color changes",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 9,
+        "PASS": 1,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "computed-color.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "",
+          "name": "Inital colors",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgb(255, 255, 255)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Inherited colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Named colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Hex colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgba(0, 128, 0, 0.5)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Hex-alpha colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "RGB colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgb(0, 128, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "HSL colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"color(srgb 0 0.5 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Color function colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"color(srgb 0 0.5 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Mixed colors",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: background: expected \"rgb(0, 0, 0)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Current colors",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "contrast-color-currentcolor-inherited.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: white is contrast to black: expected \"rgb(255, 255, 255)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "currentcolor inside contrast-color() computes to the keyword",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 4,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/inheritance-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/inheritance-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "inheritance.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property color has initial value rgb(0, 0, 0)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property color inherits",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: opacity doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property opacity has initial value 1",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: expected true got false",
+          "name": "Property opacity does not inherit",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "light-dark-basic.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "ReferenceError: matchMedia is not defined",
+          "name": "<script #3 line 10>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "light-dark-currentcolor-in-color.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected (\"string\") \"rgb(0, 128, 0)\" but got (\"undefined\") undefined",
+          "name": "curentColor in light-dark() refers to parent color",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 8,
+        "PASS": 0,
+        "UNSUPPORTED": 27
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "light-dark-image.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(url('light.png'), url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(none, url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(url('light.png'), none)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(none, none)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(linear-gradient(red, blue), linear-gradient(green, yellow))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(radial-gradient(red, blue), radial-gradient(green, yellow))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(conic-gradient(red, blue), conic-gradient(green, yellow))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(repeating-linear-gradient(red, blue 50px), repeating-linear-gradient(green, yellow 50px))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(url('light.png'), linear-gradient(red, blue))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(linear-gradient(red, blue), url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(none, linear-gradient(red, blue))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(linear-gradient(red, blue), none)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "list-style-image: light-dark(url('light.png'), url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "list-style-image: light-dark(none, url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "list-style-image: light-dark(url('light.png'), none)",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "border-image-source: light-dark(url('light.png'), url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "border-image-source: light-dark(linear-gradient(red, blue), linear-gradient(green, yellow))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "content: light-dark(url('light.png'), url('dark.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(light-dark(url('a.png'), url('b.png')), url('c.png'))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "background-image: light-dark(url('a.png'), light-dark(url('b.png'), url('c.png')))",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "background-image: light-dark() inside image-set()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "background-image: image-set() inside light-dark()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "background-image: light-dark() inside -webkit-cross-fade()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "ReferenceError",
+          "message": "ReferenceError: CSS is not defined",
+          "name": "background-image: light-dark() inside -webkit-cross-fade() inside image-set()",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Serialization round-trip for light-dark() image",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited light-dark() image resolves with parent's color-scheme",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "light-dark() image responds to dynamic color-scheme changes",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(): expected \"initial\" but got \"light-dark()\"",
+          "name": "background-image: light-dark() (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(url(a.png)): expected \"initial\" but got \"light-dark(url(a.png))\"",
+          "name": "background-image: light-dark(url(a.png)) (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(url(a.png) url(b.png)): expected \"initial\" but got \"light-dark(url(a.png) url(b.png))\"",
+          "name": "background-image: light-dark(url(a.png) url(b.png)) (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(url(a.png),,url(b.png)): expected \"initial\" but got \"light-dark(url(a.png),,url(b.png))\"",
+          "name": "background-image: light-dark(url(a.png),,url(b.png)) (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(red, green): expected \"initial\" but got \"light-dark(red, green)\"",
+          "name": "background-image: light-dark(red, green) (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(red, url(a.png)): expected \"initial\" but got \"light-dark(red, url(a.png))\"",
+          "name": "background-image: light-dark(red, url(a.png)) (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(url(a.png), red): expected \"initial\" but got \"light-dark(url(a.png), red)\"",
+          "name": "background-image: light-dark(url(a.png), red) (invalid)",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: Should not parse: light-dark(url(a.png), url(b.png), url(c.png)): expected \"initial\" but got \"light-dark(url(a.png), url(b.png), url(c.png))\"",
+          "name": "background-image: light-dark(url(a.png), url(b.png), url(c.png)) (invalid)",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 2,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "nested-color-mix-with-currentcolor.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"lch(0 0 none)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Nested color-mix function with inner currentColor should inherit unresolved",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_equals: expected \"color(srgb 0.25 0.25 0.25)\" but got \"rgba(0, 0, 0, 0)\"",
+          "name": "Nested color-mix function with inner currentColor should inherit unresolved in srgb",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 18
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "none-components-treated-as-zero.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'lab(50 50 none)' paints the same as 'lab(50 50 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'lab(50 none 50)' paints the same as 'lab(50 0 50)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'lab(none 50 50)' paints the same as 'lab(0 50 50)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'oklab(0.5 0.1 none)' paints the same as 'oklab(0.5 0.1 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'oklab(0.5 none 0.1)' paints the same as 'oklab(0.5 0 0.1)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'lch(50 50 none)' paints the same as 'lch(50 50 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'lch(50 none 180)' paints the same as 'lch(50 0 180)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'oklch(0.7 0.15 none)' paints the same as 'oklch(0.7 0.15 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'oklch(0.7 none 180)' paints the same as 'oklch(0.7 0 180)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(display-p3 1 none 0)' paints the same as 'color(display-p3 1 0 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(display-p3 none 1 0)' paints the same as 'color(display-p3 0 1 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(rec2020 1 none 0)' paints the same as 'color(rec2020 1 0 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(a98-rgb 1 none 0)' paints the same as 'color(a98-rgb 1 0 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(prophoto-rgb 1 none 0)' paints the same as 'color(prophoto-rgb 1 0 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(xyz 0.3 none 0.3)' paints the same as 'color(xyz 0.3 0 0.3)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'color(srgb-linear 1 none 0)' paints the same as 'color(srgb-linear 1 0 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'lab(50 50 50 / none)' paints the same as 'lab(50 50 50 / 0)'",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "'oklch(0.7 0.15 180 / none)' paints the same as 'oklch(0.7 0.15 180 / 0)'",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 3
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "relative-color-with-system-color.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "light-dark color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "light-dark + sibling-index()",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 2,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/numeric-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/numeric-testcommon.js"
+        },
+        {
+          "ordinal": 4,
+          "path": "css/support/computed-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/computed-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "relative-color-with-zoom.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: oklch(from oklch(calc(0.54 + 0.01) 0.04 257) calc(0.994 + 0.001) calc(0.001 + 0.004) calc(h / alpha)) isn't valid in 'color'; got the default value instead.: got disallowed value undefined",
+          "name": "oklch(from oklch(calc(0.54 + 0.01) 0.04 257) calc(0.994 + 0.001) calc(0.001 + 0.004) calc(h / alpha)) should be used-value-equivalent to oklch(0.995 0.005 257)",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/computed-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/computed-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "relative-currentcolor-visited-getcomputedstyle.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_true: background-color doesn't seem to be supported in the computed style: expected true got false",
+          "name": "Property background-color value 'rgb(from currentcolor r g b)' should not leak :visited for computed style",
+          "status": "FAIL"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 1,
+        "PASS": 0,
+        "UNSUPPORTED": 26
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "system-color-compute.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: got disallowed value \"rgba(0, 0, 0, 0)\"",
+          "name": "color-scheme property affects Menu system color keyword",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on background-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on background-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on box-shadow",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on box-shadow",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on text-shadow",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on text-shadow",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on border-left-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on border-left-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on border-top-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on border-top-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on border-right-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on border-right-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on border-bottom-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on border-bottom-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on column-rule-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on column-rule-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on outline-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on outline-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on caret-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on caret-color",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on fill",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on fill",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "System color doesn't compute to itself on stroke",
+          "status": "UNSUPPORTED"
+        },
+        {
+          "error_name": "TypeError",
+          "message": "TypeError: Value is not a function",
+          "name": "Inherited system color keyword is observable on stroke",
+          "status": "UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 1,
+        "FAIL": 0,
+        "PASS": 0,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 1,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        },
+        {
+          "ordinal": 3,
+          "path": "css/support/computed-testcommon.js",
+          "status": "LOADED",
+          "url": "/css/support/computed-testcommon.js"
+        }
+      ],
+      "notes": [],
+      "path": "system-color-consistency.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "message": "TypeError: Value is not a function",
+          "name": "<script #4 line 30>",
+          "status": "ERROR"
+        }
+      ]
+    },
+    {
+      "counts": {
+        "ERROR": 0,
+        "FAIL": 12,
+        "PASS": 9,
+        "UNSUPPORTED": 0
+      },
+      "executed_externals": 0,
+      "executed_scripts": 1,
+      "externals": [
+        {
+          "ordinal": 1,
+          "status": "HARNESS",
+          "url": "/resources/testharness.js"
+        },
+        {
+          "ordinal": 2,
+          "status": "HARNESS",
+          "url": "/resources/testharnessreport.js"
+        }
+      ],
+      "notes": [],
+      "path": "system-color-support.html",
+      "skipped_external": [],
+      "subtests": [
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: Canvas should react to color-scheme: got disallowed value \"Canvas\"",
+          "name": "System color Canvas works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: CanvasText should react to color-scheme: got disallowed value \"CanvasText\"",
+          "name": "System color CanvasText works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: LinkText should react to color-scheme: got disallowed value \"LinkText\"",
+          "name": "System color LinkText works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: VisitedText should react to color-scheme: got disallowed value \"VisitedText\"",
+          "name": "System color VisitedText works",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "System color ActiveText works",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: ButtonFace should react to color-scheme: got disallowed value \"ButtonFace\"",
+          "name": "System color ButtonFace works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: ButtonText should react to color-scheme: got disallowed value \"ButtonText\"",
+          "name": "System color ButtonText works",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "System color ButtonBorder works",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: Field should react to color-scheme: got disallowed value \"Field\"",
+          "name": "System color Field works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: FieldText should react to color-scheme: got disallowed value \"FieldText\"",
+          "name": "System color FieldText works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: Highlight should react to color-scheme: got disallowed value \"Highlight\"",
+          "name": "System color Highlight works",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "System color HighlightText works",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: SelectedItem should react to color-scheme: got disallowed value \"SelectedItem\"",
+          "name": "System color SelectedItem works",
+          "status": "FAIL"
+        },
+        {
+          "message": "",
+          "name": "System color SelectedItemText works",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "System color Mark works",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "System color MarkText works",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "System color GrayText works",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "System color AccentColor works",
+          "status": "PASS"
+        },
+        {
+          "message": "",
+          "name": "System color AccentColorText works",
+          "status": "PASS"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: AppWorkspace should react to color-scheme: got disallowed value \"AppWorkspace\"",
+          "name": "System color AppWorkspace works",
+          "status": "FAIL"
+        },
+        {
+          "error_name": "AssertionError",
+          "message": "assert_not_equals: Scrollbar should react to color-scheme: got disallowed value \"Scrollbar\"",
+          "name": "System color Scrollbar works",
+          "status": "FAIL"
+        }
+      ]
+    }
+  ],
+  "filter": null,
+  "harness": "aux-engine/wpt-dom-testharness",
+  "limit": null,
+  "missing_apis": [
+    {
+      "files": [
+        "light-dark-image.html"
+      ],
+      "name": "CSS",
+      "occurrences": 4
+    }
+  ],
+  "schema": 1,
+  "tests": "/Users/robert/Code/aux-engine-transfer/corpora/wpt/css/css-color",
+  "totals": {
+    "error": 2,
+    "fail": 59,
+    "files_executed": 22,
+    "files_selected": 22,
+    "files_with_subtests": 22,
+    "pass": 12,
+    "skipped_by_extension": 60,
+    "subtests": 184,
+    "unresolved_unsupported": 107,
+    "unsupported": 111
+  }
+}

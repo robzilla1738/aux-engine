@@ -673,6 +673,169 @@
     });
   }
 
+  function assert_approx_equals(actual, expected, epsilon, description) {
+    assert(
+      typeof actual === "number",
+      "assert_approx_equals",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    if (isFinite(actual) || isFinite(expected)) {
+      assert(
+        Math.abs(actual - expected) <= epsilon,
+        "assert_approx_equals",
+        description,
+        "expected ${expected} +/- ${epsilon} but got ${actual}",
+        { expected: expected, epsilon: epsilon, actual: actual }
+      );
+    } else {
+      assert_equals(actual, expected, description);
+    }
+  }
+
+  function assert_array_approx_equals(actual, expected, epsilon, description) {
+    assert(
+      typeof actual === "object" && actual !== null && "length" in actual,
+      "assert_array_approx_equals",
+      description,
+      "value is ${actual}, expected array",
+      { actual: actual }
+    );
+    assert(
+      actual.length === expected.length,
+      "assert_array_approx_equals",
+      description,
+      "lengths differ: expected ${expected_length}, got ${actual_length}",
+      { expected_length: expected.length, actual_length: actual.length }
+    );
+    var index = 0;
+    while (index < actual.length) {
+      assert(
+        Object.prototype.hasOwnProperty.call(actual, index) ===
+          Object.prototype.hasOwnProperty.call(expected, index),
+        "assert_array_approx_equals",
+        description,
+        "property ${index} presence differs",
+        { index: index }
+      );
+      assert_approx_equals(actual[index], expected[index], epsilon, description);
+      index += 1;
+    }
+  }
+
+  function assert_greater_than(actual, expected, description) {
+    assert(
+      typeof actual === "number",
+      "assert_greater_than",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    assert(
+      actual > expected,
+      "assert_greater_than",
+      description,
+      "expected a number greater than ${expected} but got ${actual}",
+      { expected: expected, actual: actual }
+    );
+  }
+
+  function assert_less_than(actual, expected, description) {
+    assert(
+      typeof actual === "number",
+      "assert_less_than",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    assert(
+      actual < expected,
+      "assert_less_than",
+      description,
+      "expected a number less than ${expected} but got ${actual}",
+      { expected: expected, actual: actual }
+    );
+  }
+
+  function assert_greater_than_equal(actual, expected, description) {
+    assert(
+      typeof actual === "number",
+      "assert_greater_than_equal",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    assert(
+      actual >= expected,
+      "assert_greater_than_equal",
+      description,
+      "expected a number greater than or equal to ${expected} but got ${actual}",
+      { expected: expected, actual: actual }
+    );
+  }
+
+  function assert_less_than_equal(actual, expected, description) {
+    assert(
+      typeof actual === "number",
+      "assert_less_than_equal",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    assert(
+      actual <= expected,
+      "assert_less_than_equal",
+      description,
+      "expected a number less than or equal to ${expected} but got ${actual}",
+      { expected: expected, actual: actual }
+    );
+  }
+
+  function assert_between_inclusive(actual, lower, upper, description) {
+    assert(
+      typeof actual === "number",
+      "assert_between_inclusive",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    assert(
+      actual >= lower && actual <= upper,
+      "assert_between_inclusive",
+      description,
+      "expected a number between ${lower} and ${upper} (inclusive) but got ${actual}",
+      { lower: lower, upper: upper, actual: actual }
+    );
+  }
+
+  function assert_between_exclusive(actual, lower, upper, description) {
+    assert(
+      typeof actual === "number",
+      "assert_between_exclusive",
+      description,
+      "expected a number but got a ${type_actual}",
+      { type_actual: typeof actual }
+    );
+    assert(
+      actual > lower && actual < upper,
+      "assert_between_exclusive",
+      description,
+      "expected a number between ${lower} and ${upper} (exclusive) but got ${actual}",
+      { lower: lower, upper: upper, actual: actual }
+    );
+  }
+
+  function assert_regexp_match(actual, expected, description) {
+    assert(
+      expected.test(actual),
+      "assert_regexp_match",
+      description,
+      "expected ${expected} but got ${actual}",
+      { expected: expected, actual: actual }
+    );
+  }
+
   function assert_own_property(object, property_name, description) {
     assert(
       Object.prototype.hasOwnProperty.call(object, property_name),
@@ -1113,6 +1276,9 @@
     },
     get_computed_role: function (element) {
       return test_driver_call("get_computed_role", [element]);
+    },
+    action_sequence: function (actions, context) {
+      return test_driver_call("action_sequence", [actions, context]);
     }
   };
 
@@ -1220,6 +1386,15 @@
   window.assert_not_equals = assert_not_equals;
   window.assert_array_equals = assert_array_equals;
   window.assert_in_array = assert_in_array;
+  window.assert_approx_equals = assert_approx_equals;
+  window.assert_array_approx_equals = assert_array_approx_equals;
+  window.assert_greater_than = assert_greater_than;
+  window.assert_less_than = assert_less_than;
+  window.assert_greater_than_equal = assert_greater_than_equal;
+  window.assert_less_than_equal = assert_less_than_equal;
+  window.assert_between_inclusive = assert_between_inclusive;
+  window.assert_between_exclusive = assert_between_exclusive;
+  window.assert_regexp_match = assert_regexp_match;
   window.assert_own_property = assert_own_property;
   window.assert_not_own_property = assert_not_own_property;
   window.assert_class_string = assert_class_string;

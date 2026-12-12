@@ -23,6 +23,7 @@ fn run_fixtures(filter: Option<&str>, limit: Option<usize>) -> TestResult<RunRep
         tests: fixtures(),
         filter: filter.map(ToOwned::to_owned),
         limit,
+        ..RunOptions::default()
     })?)
 }
 
@@ -152,8 +153,7 @@ fn filter_and_limit_select_files_without_changing_rows() -> TestResult {
 fn a_single_file_path_is_executed() -> TestResult {
     let report = run(&RunOptions {
         tests: fixtures().join("parent-node-append.any.js"),
-        filter: None,
-        limit: None,
+        ..RunOptions::default()
     })?;
     assert_eq!(report.totals.files_selected, 1);
     assert_eq!(report.files[0].path, "parent-node-append.any.js");

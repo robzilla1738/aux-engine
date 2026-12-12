@@ -190,6 +190,7 @@ fn repeat_wpt(selection: &WptSelection, repeat: usize) -> Result<RepeatabilityRe
             tests: selection.tests.clone(),
             filter: selection.filter.clone(),
             limit: selection.limit,
+            ..RunOptions::default()
         })
         .map_err(|error| error.to_string())?;
         maps.push(wpt_status_map(&report));

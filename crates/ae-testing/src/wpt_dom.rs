@@ -405,14 +405,22 @@ pub struct RunReport {
 }
 
 /// Options for [`run`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
     /// Directory or single file to execute.
     pub tests: PathBuf,
+    /// Optional WPT corpus root used to resolve `/`-leading helper scripts and
+    /// stylesheets when `tests` selects a subdirectory such as `css/css-color`.
+    pub corpus_root: Option<PathBuf>,
     /// Only run paths containing this substring.
     pub filter: Option<String>,
     /// Maximum number of files to execute after filtering.
     pub limit: Option<usize>,
+    /// Only collect candidate files directly inside `tests` (do not recurse).
+    pub top_level_only: bool,
+    /// Only run `.any.js` files and HTML files that include `testharness.js`
+    /// (skipping reftests, reference files, and manual/visual/crash HTML files).
+    pub testharness_only: bool,
 }
 
 /// Loader or usage failure. Conformance outcomes never produce an error.
@@ -934,7 +942,7 @@ fn is_remote_reference(path: &str) -> bool {
 fn is_harness_resource(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
-        Some("testharness.js" | "testharnessreport.js")
+        Some("testharness.js" | "testharnessreport.js" | "testdriver.js" | "testdriver-vendor.js")
     )
 }
 
@@ -989,6 +997,49 @@ fn corpus_root(tests: &Path) -> PathBuf {
     tests.to_path_buf()
 }
 
+fn resolve_corpus_root(tests: &Path, explicit: Option<&Path>) -> Result<PathBuf, WptDomError> {
+    let Some(explicit) = explicit else {
+        return Ok(corpus_root(tests));
+    };
+    let root = fs::canonicalize(explicit).unwrap_or_else(|_| explicit.to_path_buf());
+    if !root.is_dir() {
+        return Err(WptDomError::Usage(format!(
+            "--corpus-root {} is not a directory",
+            root.display()
+        )));
+    }
+    if normalize_under(&root, tests).is_none() {
+        return Err(WptDomError::Usage(format!(
+            "--tests {} is outside --corpus-root {}",
+            tests.display(),
+            root.display()
+        )));
+    }
+    Ok(root)
+}
+
+/// Whether `path` is a runnable `testharness.js` test file (`.any.js`, or an
+/// HTML document that includes `testharness.js`).
+fn is_testharness_candidate(path: &Path) -> bool {
+    if is_any_js(path) {
+        return true;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let source = String::from_utf8_lossy(&bytes);
+    extract_html_scripts(&source)
+        .externals
+        .iter()
+        .filter_map(|reference| script_url_path(&reference.url))
+        .any(|url_path| {
+            Path::new(url_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some("testharness.js")
+        })
+}
+
 /// Executes every selected test file and aggregates the report.
 ///
 /// # Errors
@@ -999,15 +1050,18 @@ pub fn run(options: &RunOptions) -> Result<RunReport, WptDomError> {
     // path and a symlinked corpus resolve against the same baseline, so an
     // include can never be judged against a different spelling of the root.
     let tests = fs::canonicalize(&options.tests).unwrap_or_else(|_| options.tests.clone());
-    let (mut files, skipped_by_extension) = collect_test_files(&tests)?;
+    let root = resolve_corpus_root(&tests, options.corpus_root.as_deref())?;
+    let (mut files, skipped_by_extension) = collect_test_files(&tests, options.top_level_only)?;
     files.sort();
-    let root = corpus_root(&tests);
     let mut selected: Vec<(PathBuf, String)> = Vec::new();
     for file in files {
         let label = relative_label(&tests, &file);
         if let Some(filter) = &options.filter
             && !label.contains(filter.as_str())
         {
+            continue;
+        }
+        if options.testharness_only && !is_testharness_candidate(&file) {
             continue;
         }
         selected.push((file, label));
@@ -1073,7 +1127,10 @@ fn relative_label(root: &Path, file: &Path) -> String {
         .join("/")
 }
 
-fn collect_test_files(root: &Path) -> Result<(Vec<PathBuf>, usize), WptDomError> {
+fn collect_test_files(
+    root: &Path,
+    top_level_only: bool,
+) -> Result<(Vec<PathBuf>, usize), WptDomError> {
     if root.is_file() {
         return Ok((vec![root.to_path_buf()], 0));
     }
@@ -1095,7 +1152,9 @@ fn collect_test_files(root: &Path) -> Result<(Vec<PathBuf>, usize), WptDomError>
             })?;
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                if !top_level_only {
+                    stack.push(path);
+                }
             } else if is_supported_test(&path) {
                 tests.push(path);
             } else {
@@ -1134,7 +1193,7 @@ fn run_file(path: &Path, label: &str, root: &Path) -> FileResult {
     if extracted.blocks.is_empty() && !includes.iter().any(ResolvedInclude::is_loaded) {
         return result;
     }
-    let Some(mut window) = open_window(&mut result) else {
+    let Some(mut window) = open_window(&mut result, test_dir, root) else {
         return result;
     };
     if !is_any_js(path) {
@@ -1207,7 +1266,7 @@ fn record_extraction(
     }
 }
 
-fn open_window(result: &mut FileResult) -> Option<WindowProxy> {
+fn open_window(result: &mut FileResult, test_dir: &Path, root: &Path) -> Option<WindowProxy> {
     let Ok(mut window) = WindowProxy::with_config(GcConfig::default()) else {
         result.subtests.push(harness_row(
             "<realm>",
@@ -1217,7 +1276,11 @@ fn open_window(result: &mut FileResult) -> Option<WindowProxy> {
         return None;
     };
     window.set_instruction_fuel(INSTRUCTION_FUEL);
-    if let Err(error) = window.install_dom() {
+    let view = std::rc::Rc::new(ae_runtime::dom::FileDocumentView::new(
+        Some(test_dir.to_path_buf()),
+        Some(root.to_path_buf()),
+    ));
+    if let Err(error) = window.install_dom_with_view(view) {
         result.subtests.push(harness_row(
             "<realm>",
             SubtestStatus::Error,
@@ -2438,6 +2501,12 @@ test(function () { assert_true(true); }, "upper case tag");
         assert!(is_harness_resource(Path::new(
             "/corpus/resources/testharnessreport.js"
         )));
+        assert!(is_harness_resource(Path::new(
+            "/corpus/resources/testdriver.js"
+        )));
+        assert!(is_harness_resource(Path::new(
+            "/corpus/resources/testdriver-vendor.js"
+        )));
         assert!(!is_harness_resource(Path::new(
             "/corpus/resources/helpers.js"
         )));
@@ -3044,8 +3113,7 @@ test(function () { assert_true(true); }, "upper case tag");
     fn external_scripts_load_from_the_corpus() -> Result<(), Box<dyn std::error::Error>> {
         let report = run(&RunOptions {
             tests: fixtures_root()?,
-            filter: None,
-            limit: None,
+            ..RunOptions::default()
         })?;
         let totals = &report.totals;
         assert_eq!(totals.files_selected, 7, "fixture files");
@@ -3114,8 +3182,7 @@ test(function () { assert_true(true); }, "upper case tag");
     -> Result<(), Box<dyn std::error::Error>> {
         let report = run(&RunOptions {
             tests: fixtures_root()?,
-            filter: None,
-            limit: None,
+            ..RunOptions::default()
         })?;
 
         // Refused includes are recorded with their reason and never executed.
@@ -3159,8 +3226,7 @@ test(function () { assert_true(true); }, "upper case tag");
         // A run repeats byte-for-byte.
         let repeat = run(&RunOptions {
             tests: fixtures_root()?,
-            filter: None,
-            limit: None,
+            ..RunOptions::default()
         })?;
         assert_eq!(report_json(&report), report_json(&repeat));
 
@@ -3168,8 +3234,7 @@ test(function () { assert_true(true); }, "upper case tag");
         // same document-order plan.
         let relative = run(&RunOptions {
             tests: PathBuf::from("tests/fixtures/wpt-dom-external"),
-            filter: None,
-            limit: None,
+            ..RunOptions::default()
         })?;
         assert_eq!(relative.files, report.files);
         assert_eq!(relative.totals, report.totals);

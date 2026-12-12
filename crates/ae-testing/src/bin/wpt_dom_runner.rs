@@ -35,11 +35,15 @@ fn main() {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RunnerArgs {
     tests: PathBuf,
+    corpus_root: Option<PathBuf>,
     out: PathBuf,
     filter: Option<String>,
     limit: Option<usize>,
+    top_level_only: bool,
+    testharness_only: bool,
     baseline_out: Option<PathBuf>,
     baseline: Option<PathBuf>,
     ratchet_out: Option<PathBuf>,
@@ -47,9 +51,12 @@ struct RunnerArgs {
 
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut tests = None;
+    let mut corpus_root = None;
     let mut out = None;
     let mut filter = None;
     let mut limit = None;
+    let mut top_level_only = false;
+    let mut testharness_only = false;
     let mut baseline_out = None;
     let mut baseline = None;
     let mut ratchet_out = None;
@@ -60,6 +67,12 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                 index += 1;
                 tests = Some(PathBuf::from(
                     args.get(index).ok_or("missing --tests value")?,
+                ));
+            }
+            "--corpus-root" => {
+                index += 1;
+                corpus_root = Some(PathBuf::from(
+                    args.get(index).ok_or("missing --corpus-root value")?,
                 ));
             }
             "--out" => {
@@ -78,6 +91,12 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                         .parse::<usize>()
                         .map_err(|_| "--limit must be a non-negative integer")?,
                 );
+            }
+            "--top-level-only" => {
+                top_level_only = true;
+            }
+            "--testharness-only" => {
+                testharness_only = true;
             }
             "--baseline-out" => {
                 index += 1;
@@ -112,9 +131,12 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     }
     Ok(RunnerArgs {
         tests: tests.ok_or("missing --tests")?,
+        corpus_root,
         out: out.ok_or("missing --out")?,
         filter,
         limit,
+        top_level_only,
+        testharness_only,
         baseline_out,
         baseline,
         ratchet_out,
@@ -134,8 +156,11 @@ fn execute() -> Result<(), String> {
     let parsed = parse_args(&args)?;
     let report = run(&RunOptions {
         tests: parsed.tests,
+        corpus_root: parsed.corpus_root,
         filter: parsed.filter,
         limit: parsed.limit,
+        top_level_only: parsed.top_level_only,
+        testharness_only: parsed.testharness_only,
     })
     .map_err(|error| error.to_string())?;
     write_json(&parsed.out, &report_json(&report))?;

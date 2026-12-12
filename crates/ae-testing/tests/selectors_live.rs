@@ -44,8 +44,7 @@ fn wpt_matches_scripts_execute_all_literal_expectations() -> TestResult {
     for (path, source) in fixtures {
         let report = run(&RunOptions {
             tests: path.clone(),
-            filter: None,
-            limit: None,
+            ..RunOptions::default()
         })?;
         let [file] = report.files.as_slice() else {
             return Err(format!("expected one result for {}", path.display()).into());

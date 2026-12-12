@@ -61,13 +61,15 @@ use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
 use crate::cell::{
-    BIND_IMPORT, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_FUNCTION, KIND_STRING, Key,
+    BIND_IMPORT, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_FUNCTION, KIND_ORDINARY, KIND_PROXY,
+    KIND_STRING, Key,
 };
 use crate::exec::exec_run::{canonical_index, fail_gc, write_slot};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
 };
 use crate::frame::Registers;
+use crate::native::{N_BOUND, N_FN_HAS_INSTANCE, SYM_HAS_INSTANCE};
 use crate::value;
 
 use super::JitState;
@@ -190,6 +192,29 @@ pub enum Guard {
         source: ValueSource,
         /// Program-local bytecode function index, rebased with the region.
         function: u32,
+    },
+    /// Spec: ECMA-262 §7.1.2 (`ToBoolean`).
+    /// Converts `source` to its exact `0`/`1` boolean truthiness without
+    /// executing script, running getters, or allocating.
+    ToBoolean {
+        /// The value the guard inspects.
+        source: ValueSource,
+        /// Leaf argument position fed by this guard.
+        arg: u32,
+    },
+    /// Spec: ECMA-262 §13.10.2 (`InstanceofOperator`), §20.2.3.6
+    /// (`Function.prototype[@@hasInstance]`), and §7.3.22 (`OrdinaryHasInstance`).
+    /// Verifies `target` is an ordinary non-bound function resolving
+    /// `@@hasInstance` to `%Function.prototype[@@hasInstance]%` (or `undefined`),
+    /// resolves `target.prototype` without accessors or proxies, and walks
+    /// `object`'s non-proxy `[[Prototype]]` chain to supply equal/unequal keys.
+    OrdinaryHasInstance {
+        /// Left-hand `instanceof` operand.
+        object: ValueSource,
+        /// Right-hand constructor operand.
+        target: ValueSource,
+        /// First of two consecutive key arguments fed to the leaf.
+        first_arg: u32,
     },
 }
 
@@ -331,6 +356,12 @@ pub enum BailoutReason {
         /// The value that requires full interpreter semantics.
         source: ValueSource,
     },
+    /// An `instanceof` check encountered a non-ordinary target, proxy, bound
+    /// function, custom `@@hasInstance`, accessor, or invalid `prototype`.
+    UnsupportedInstanceof {
+        /// The constructor operand that requires full interpreter semantics.
+        target: ValueSource,
+    },
     /// A live-in register was not an exact int32.
     RegisterNotInt32 {
         /// Frame register.
@@ -427,6 +458,9 @@ impl fmt::Display for BailoutReason {
             Self::SourceUnavailable => write!(formatter, "source unavailable"),
             Self::UnsupportedEqualityOperand { source } => {
                 write!(formatter, "unsupported strict-equality operand ({source})")
+            }
+            Self::UnsupportedInstanceof { target } => {
+                write!(formatter, "unsupported instanceof target ({target})")
             }
             Self::RegisterNotInt32 { register } => {
                 write!(formatter, "r{register} is not an int32")
@@ -1069,10 +1103,15 @@ impl Tier1Region {
             let source = match &mut site.guard {
                 Guard::Int32 { source, .. }
                 | Guard::OwnInt32Property { source, .. }
-                | Guard::Function { source, .. } => source,
+                | Guard::Function { source, .. }
+                | Guard::ToBoolean { source, .. } => source,
                 Guard::StrictEquality { left, right, .. } => {
                     *right = right.rebase(constant_base)?;
                     left
+                }
+                Guard::OrdinaryHasInstance { object, target, .. } => {
+                    *target = target.rebase(constant_base)?;
+                    object
                 }
                 Guard::WritableOwnProperty { source, key } => {
                     *key = key.rebase(constant_base)?;
@@ -1198,16 +1237,28 @@ impl<'gc> Interp<'gc> {
             let Some(cache) = caches.get_mut(index) else {
                 return Err(host("tier-1 property site has no inline cache"));
             };
-            let (value, integer) = match self.evaluate_guard(&site.guard, cache, &mut equality) {
+            let (value, written) = match self.evaluate_guard(&site.guard, cache, &mut equality) {
                 Ok(Ok(guarded)) => guarded,
                 Ok(Err(reason)) => {
                     return self.bail_region(site.pc, reason, &site.slots, &results);
                 }
                 Err(fail) => return Err(fail),
             };
-            if let Some(index) = guard_arg(&site.guard) {
-                if let Some(slot) = args.get_mut(usize::try_from(index).unwrap_or(usize::MAX)) {
-                    *slot = integer.cast_unsigned();
+            match written {
+                GuardArgs::None => {}
+                GuardArgs::One(index, word) => {
+                    if let Some(slot) = args.get_mut(usize::try_from(index).unwrap_or(usize::MAX)) {
+                        *slot = word;
+                    }
+                }
+                GuardArgs::Pair(first, left, right) => {
+                    let first = usize::try_from(first).unwrap_or(usize::MAX);
+                    if let Some(slot) = args.get_mut(first) {
+                        *slot = left;
+                    }
+                    if let Some(slot) = args.get_mut(first.saturating_add(1)) {
+                        *slot = right;
+                    }
                 }
             }
             results.push(value);
@@ -1364,7 +1415,7 @@ impl<'gc> Interp<'gc> {
         guard: &Guard,
         cache: &mut PropertyCache,
         equality: &mut Option<GuardedEquality<'gc>>,
-    ) -> Result<Result<(Val<'gc>, i64), BailoutReason>, Fail<'gc>> {
+    ) -> Result<Result<(Val<'gc>, GuardArgs), BailoutReason>, Fail<'gc>> {
         match guard {
             Guard::StrictEquality {
                 left,
@@ -1389,9 +1440,27 @@ impl<'gc> Interp<'gc> {
                     first_arg: *first_arg,
                     negated: *negated,
                 });
-                Ok(Ok((value, 0)))
+                Ok(Ok((value, GuardArgs::None)))
             }
-            Guard::Int32 { source, .. } => {
+            Guard::ToBoolean { source, arg } => {
+                let value = match self.guard_value(*source)? {
+                    Ok(value) => value,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                if value.cell.is_none()
+                    && value::tag_of(value.raw_bits()) == Some(value::TAG_UNINIT)
+                {
+                    return Ok(Err(BailoutReason::SourceUnavailable));
+                }
+                let bit = self.to_boolean(value)?;
+                Ok(Ok((value, GuardArgs::One(*arg, u64::from(bit)))))
+            }
+            Guard::OrdinaryHasInstance {
+                object,
+                target,
+                first_arg,
+            } => self.evaluate_ordinary_has_instance(*object, *target, *first_arg),
+            Guard::Int32 { source, arg } => {
                 let value = match self.guard_value(*source)? {
                     Ok(value) => value,
                     Err(reason) => return Ok(Err(reason)),
@@ -1409,9 +1478,12 @@ impl<'gc> Interp<'gc> {
                 let Some(integer) = exact_i32(number) else {
                     return Ok(Err(not_integer));
                 };
-                Ok(Ok((value, i64::from(integer))))
+                Ok(Ok((
+                    value,
+                    GuardArgs::One(*arg, i64::from(integer).cast_unsigned()),
+                )))
             }
-            Guard::OwnInt32Property { source, key, .. } => {
+            Guard::OwnInt32Property { source, key, arg } => {
                 let object = match self.guard_value(*source)? {
                     Ok(value) => value,
                     Err(reason) => return Ok(Err(reason)),
@@ -1435,7 +1507,10 @@ impl<'gc> Interp<'gc> {
                 let Some(integer) = exact_i32(number) else {
                     return Ok(Err(BailoutReason::PropertyNotInt32 { key: key.clone() }));
                 };
-                Ok(Ok((value, i64::from(integer))))
+                Ok(Ok((
+                    value,
+                    GuardArgs::One(*arg, i64::from(integer).cast_unsigned()),
+                )))
             }
             Guard::WritableOwnProperty { source, key } => {
                 let Some(object) = self.source_value(*source) else {
@@ -1456,7 +1531,7 @@ impl<'gc> Interp<'gc> {
                 match self.probe_property(cache, cell, &text, PropertySiteKind::Store) {
                     // A store guard feeds no leaf argument; the value it returns
                     // is the receiver, which no safepoint slot references.
-                    Ok(Ok(_)) => Ok(Ok((object, 0))),
+                    Ok(Ok(_)) => Ok(Ok((object, GuardArgs::None))),
                     Ok(Err(reason)) => Ok(Err(reason)),
                     Err(fail) => Err(fail),
                 }
@@ -1473,9 +1548,174 @@ impl<'gc> Interp<'gc> {
                 if view.kind != KIND_FUNCTION || view.native_id != 0 || view.func_id != *function {
                     return Ok(Err(BailoutReason::CalleeMismatch { source: *source }));
                 }
-                Ok(Ok((value, 0)))
+                Ok(Ok((value, GuardArgs::None)))
             }
         }
+    }
+
+    /// Spec: ECMA-262 §13.10.2 (`InstanceofOperator`), §20.2.3.6
+    /// (`Function.prototype[@@hasInstance]`), and §7.3.22 (`OrdinaryHasInstance`).
+    /// Evaluates ordinary `instanceof` without running getters, proxies, or script.
+    fn evaluate_ordinary_has_instance(
+        &mut self,
+        object: ValueSource,
+        target: ValueSource,
+        first_arg: u32,
+    ) -> Result<Result<(Val<'gc>, GuardArgs), BailoutReason>, Fail<'gc>> {
+        let object_val = match self.guard_value(object)? {
+            Ok(value) => value,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if object_val.cell.is_none()
+            && value::tag_of(object_val.raw_bits()) == Some(value::TAG_UNINIT)
+        {
+            return Ok(Err(BailoutReason::SourceUnavailable));
+        }
+        let target_val = match self.guard_value(target)? {
+            Ok(value) => value,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if target_val.cell.is_none()
+            && value::tag_of(target_val.raw_bits()) == Some(value::TAG_UNINIT)
+        {
+            return Ok(Err(BailoutReason::SourceUnavailable));
+        }
+        if !self.is_object(target_val)? {
+            return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+        }
+        let Some(target_cell) = target_val.cell else {
+            return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+        };
+        {
+            let view = self.scope.get(target_cell).map_err(fail_gc)?;
+            if view.kind != KIND_FUNCTION || view.native_id == N_BOUND {
+                return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+            }
+        }
+        let mut seen = Vec::new();
+        let mut cursor = Some(target_cell);
+        while let Some(at) = cursor {
+            let raw = at.compressed().raw();
+            if seen.contains(&raw) || seen.len() >= 128 {
+                return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+            }
+            seen.push(raw);
+            let (kind, sym_hit) = {
+                let view = self.scope.get(at).map_err(fail_gc)?;
+                let hit = view
+                    .props
+                    .iter()
+                    .enumerate()
+                    .find(|(_, prop)| matches!(prop.key, Key::Sym(id) if id == SYM_HAS_INSTANCE))
+                    .map(|(idx, prop)| {
+                        (
+                            idx,
+                            prop.accessor,
+                            prop.value.imm,
+                            prop.value.edge.raw().raw(),
+                        )
+                    });
+                (view.kind, hit)
+            };
+            if kind == KIND_PROXY {
+                return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+            }
+            if let Some((idx, accessor, imm, edge)) = sym_hit {
+                if accessor {
+                    return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+                }
+                let method_val = self.prop_slot_value(at, idx, imm, edge)?;
+                if !self.is_undefined(method_val) {
+                    let Some(method_cell) = method_val.cell else {
+                        return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+                    };
+                    let mview = self.scope.get(method_cell).map_err(fail_gc)?;
+                    if mview.kind != KIND_FUNCTION || mview.native_id != N_FN_HAS_INSTANCE {
+                        return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+                    }
+                }
+                break;
+            }
+            cursor = self.proto_of(at)?;
+        }
+        // ECMA-262 §7.3.22 step 3: non-object left-hand operands return false
+        // before reading `target.prototype`.
+        if !self.is_object(object_val)? {
+            return Ok(Ok((object_val, GuardArgs::Pair(first_arg, 0, 1))));
+        }
+        let Some(obj_cell) = object_val.cell else {
+            return Ok(Ok((object_val, GuardArgs::Pair(first_arg, 0, 1))));
+        };
+        seen.clear();
+        let mut proto_cell = None;
+        cursor = Some(target_cell);
+        while let Some(at) = cursor {
+            let raw = at.compressed().raw();
+            if seen.contains(&raw) || seen.len() >= 128 {
+                return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+            }
+            seen.push(raw);
+            let (kind, prop_hit) = {
+                let view = self.scope.get(at).map_err(fail_gc)?;
+                let hit = view
+                    .props
+                    .iter()
+                    .enumerate()
+                    .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == "prototype"))
+                    .map(|(idx, prop)| {
+                        (
+                            idx,
+                            prop.accessor,
+                            prop.value.imm,
+                            prop.value.edge.raw().raw(),
+                        )
+                    });
+                (view.kind, hit)
+            };
+            if !matches!(kind, KIND_FUNCTION | KIND_ORDINARY) {
+                return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+            }
+            if let Some((idx, accessor, imm, edge)) = prop_hit {
+                if accessor {
+                    return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+                }
+                let proto_val = self.prop_slot_value(at, idx, imm, edge)?;
+                if !self.is_object(proto_val)? {
+                    return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+                }
+                proto_cell = proto_val.cell;
+                break;
+            }
+            cursor = self.proto_of(at)?;
+        }
+        let Some(proto_cell) = proto_cell else {
+            return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+        };
+        let proto_raw = proto_cell.compressed().raw();
+        let proto_key = value::heap_bits(proto_raw);
+        seen.clear();
+        cursor = Some(obj_cell);
+        while let Some(at) = cursor {
+            let raw = at.compressed().raw();
+            if seen.contains(&raw) || seen.len() >= 128 {
+                return Ok(Ok((object_val, GuardArgs::Pair(first_arg, 0, proto_key))));
+            }
+            seen.push(raw);
+            if self.kind(at)? == KIND_PROXY {
+                return Ok(Err(BailoutReason::UnsupportedInstanceof { target }));
+            }
+            let Some(parent) = self.proto_of(at)? else {
+                return Ok(Ok((object_val, GuardArgs::Pair(first_arg, 0, proto_key))));
+            };
+            if parent.compressed().raw() == proto_raw {
+                return Ok(Ok((
+                    object_val,
+                    GuardArgs::Pair(first_arg, proto_key, proto_key),
+                )));
+            }
+            cursor = Some(parent);
+        }
+        Ok(Ok((object_val, GuardArgs::Pair(first_arg, 0, proto_key))))
     }
 
     /// Spec: ECMA-262 §7.2.15, IsStrictlyEqual. No coercion, wrapper
@@ -1798,13 +2038,23 @@ impl<'gc> Interp<'gc> {
     }
 }
 
+enum GuardArgs {
+    None,
+    One(u32, u64),
+    Pair(u32, u64, u64),
+}
+
 /// The site kind of a property guard, and its statically known name when the
 /// plan has one.
 fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
     match guard {
         Guard::OwnInt32Property { key, .. } => Some((PropertySiteKind::Load, Some(key.as_str()))),
         Guard::WritableOwnProperty { .. } => Some((PropertySiteKind::Store, None)),
-        Guard::Int32 { .. } | Guard::StrictEquality { .. } | Guard::Function { .. } => None,
+        Guard::Int32 { .. }
+        | Guard::StrictEquality { .. }
+        | Guard::Function { .. }
+        | Guard::ToBoolean { .. }
+        | Guard::OrdinaryHasInstance { .. } => None,
     }
 }
 
@@ -1818,15 +2068,5 @@ fn property_bailout(miss: CacheMiss, key: &str) -> BailoutReason {
         CacheMiss::StoreUnsupported => BailoutReason::StoreUnsupported { key },
         CacheMiss::NotPlainObject => BailoutReason::NotPlainObject { key },
         CacheMiss::Megamorphic => BailoutReason::MegamorphicProperty { key },
-    }
-}
-
-/// Leaf argument fed by a guard, when it produces one.
-const fn guard_arg(guard: &Guard) -> Option<u32> {
-    match guard {
-        Guard::Int32 { arg, .. } | Guard::OwnInt32Property { arg, .. } => Some(*arg),
-        Guard::WritableOwnProperty { .. }
-        | Guard::StrictEquality { .. }
-        | Guard::Function { .. } => None,
     }
 }

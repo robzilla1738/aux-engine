@@ -63,7 +63,7 @@ use ae_js_vm::{
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 mod hit_test;
-pub use hit_test::{DocumentView, OfflineView};
+pub use hit_test::{DocumentView, FileDocumentView, OfflineView};
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;

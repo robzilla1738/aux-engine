@@ -319,3 +319,107 @@ fn moving_gc_pressure_and_mid_stream_bailout_never_repeat_side_effects() -> Test
     assert_eq!(outcome.value, "2:96:11:target-value");
     Ok(())
 }
+
+#[test]
+fn ordinary_has_instance_and_to_boolean_guards_execute_across_all_tiers() -> TestResult {
+    let source = "
+        function Base() {}
+        function Sub() {}
+        Sub.prototype = Object.create(Base.prototype);
+        function isBase(v) { return v instanceof Base; }
+        function notBase(v) { return !(v instanceof Base); }
+        function invert(v) { return !v; }
+
+        var samples = [
+            new Sub(),
+            new Base(),
+            {},
+            null,
+            undefined,
+            0,
+            -0,
+            NaN,
+            '',
+            'ok',
+            0n,
+            3n,
+            false,
+            true
+        ];
+        var a = samples.map(isBase).join(',');
+        var b = samples.map(notBase).join(',');
+        var c = samples.map(invert).join(',');
+
+        var customCalls = 0;
+        function Custom() {}
+        Object.defineProperty(Custom, Symbol.hasInstance, {
+            value: function(v) { customCalls += 1; return v === 42; }
+        });
+        function isCustom(v) { return v instanceof Custom; }
+        var bound = Base.bind(null);
+        function isBound(v) { return v instanceof bound; }
+        var d = [42, 7].map(isCustom).join(',') + ':' + customCalls;
+        var e = [new Sub(), {}].map(isBound).join(',');
+        [a, b, c, d, e].join('|');
+    ";
+    let outcome = assert_all_tiers_match_tier0(source, 36, 36, 36)?;
+    assert!(
+        outcome.value.starts_with("true,true,false,false,false,false,false,false,false,false,false,false,false,false|false,false,true"),
+        "unexpected instanceof/not summary: {}",
+        outcome.value
+    );
+    assert!(outcome.value.ends_with("|true,false:2|true,false"));
+    Ok(())
+}
+
+#[test]
+fn try_blocks_and_multi_region_void_scripts_execute_without_callee_getprop_bailouts() -> TestResult
+{
+    let source = "
+        var assert = {
+            sameValue: function(a, b) {
+                if (a !== b) throw new Error('mismatch ' + a + ' vs ' + b);
+            }
+        };
+        function testcase() {
+            var caught = null;
+            try {
+                throw new TypeError('expected');
+            } catch (e) {
+                caught = e;
+            }
+            if ((caught instanceof TypeError) !== true) {
+                throw new Error('wrong error');
+            }
+            assert.sameValue(10 % 3, 1);
+            assert.sameValue(40 + 2, 42);
+        }
+        testcase();
+        'ok';
+    ";
+    let expected = Realm::new()?.eval(source)?;
+    assert_eq!(expected.value, "ok");
+
+    let (t2_programs, _) = tier2_regions(source)?;
+    let t2 = eval_tier1_programs_report(
+        t2_programs,
+        &mut Realm::new()?,
+        source,
+        Tier1Options::default(),
+    );
+    assert_eq!(t2.outcome?, expected);
+    assert!(
+        t2.completed >= 3,
+        "expected multi-region execution inside try/catch testcase, got {:?}",
+        t2.regions
+    );
+    assert!(
+        !t2.bailouts.iter().any(|b| matches!(
+            b.reason,
+            BailoutReason::PropertyNotInt32 { ref key } if key == "sameValue"
+        )),
+        "false-positive callee GetProp bailout remained: {:?}",
+        t2.bailouts
+    );
+    Ok(())
+}

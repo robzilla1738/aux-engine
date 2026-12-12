@@ -269,36 +269,52 @@ pub(crate) fn baseline_return(
     func: &ByteFunc,
     constants: &[Constant],
 ) -> Option<RegionPlan> {
+    baseline_returns_all(function, func, constants)
+        .into_iter()
+        .next()
+}
+
+/// Every single-operator baseline return template in `func`, in bytecode order.
+pub(crate) fn baseline_returns_all(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+) -> Vec<RegionPlan> {
+    let mut plans = Vec::new();
     for (pc, pair) in func.ops.windows(2).enumerate() {
         if let [Op::Bin { dst, .. } | Op::Un { dst, .. }, Op::Return { src }] = pair
             && dst == src
             && let Some(plan) = strict_return(function, func, pc)
+                .or_else(|| instanceof_return(function, func, pc))
+                .or_else(|| not_return(function, func, pc))
                 .or_else(|| suffix_linear(function, func, constants, pc).ok())
         {
-            return Some(plan);
+            plans.push(plan);
         }
     }
-    None
+    plans
 }
 
-/// Spec: ECMA-262 §13.11.1. The two operands are already live at the
-/// comparison. Keep the VM's original reads (including any getters) and
-/// resume at the operator if either register is outside the guard domain.
-fn strict_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
-    let [
-        Op::Bin {
-            dst,
-            op,
-            left,
-            right,
-        },
-        Op::Return { src },
-        ..,
-    ] = func.ops.get(pc..)?
+/// Spec: ECMA-262 §13.11.1 (`===` / `!==`). The two operands are already live
+/// in registers at `pc`; resumes at `return_pc` writing `return_register`.
+fn strict_op_plan(
+    function: u32,
+    func: &ByteFunc,
+    pc: usize,
+    return_pc: u32,
+    expected_dst: u32,
+    return_register: u32,
+) -> Option<RegionPlan> {
+    let Some(Op::Bin {
+        dst,
+        op,
+        left,
+        right,
+    }) = func.ops.get(pc)
     else {
         return None;
     };
-    if dst != src {
+    if *dst != expected_dst {
         return None;
     }
     let negated = match *op {
@@ -315,8 +331,8 @@ fn strict_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan
     let region = Tier1Region {
         function,
         start_pc: pc_of(pc),
-        return_pc: pc_of(pc + 1),
-        return_register: *dst,
+        return_pc,
+        return_register,
         result: shape.result_kind(result),
         args: u32::from(leaf.func.arg_count()),
         guards: vec![GuardSite {
@@ -332,6 +348,150 @@ fn strict_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan
         stores: Vec::new(),
     };
     Some(RegionPlan { region, leaf })
+}
+
+/// Spec: ECMA-262 §13.10.2 (`instanceof`) & §7.3.22 (`OrdinaryHasInstance`).
+fn instanceof_op_plan(
+    function: u32,
+    func: &ByteFunc,
+    pc: usize,
+    return_pc: u32,
+    expected_dst: u32,
+    return_register: u32,
+    negated: bool,
+) -> Option<RegionPlan> {
+    let Some(Op::Bin {
+        dst,
+        op,
+        left,
+        right,
+    }) = func.ops.get(pc)
+    else {
+        return None;
+    };
+    if *dst != expected_dst || *op != ae_js_bytecode::BIN_INSTANCEOF {
+        return None;
+    }
+    let mut shape = Shape::region(1, vec![None], Vec::new(), Vec::new());
+    if !shape.key_equality(0, 0, 1, negated) {
+        return None;
+    }
+    let result = shape.read(0)?;
+    let leaf = shape.build(result)?;
+    let region = Tier1Region {
+        function,
+        start_pc: pc_of(pc),
+        return_pc,
+        return_register,
+        result: shape.result_kind(result),
+        args: u32::from(leaf.func.arg_count()),
+        guards: vec![GuardSite {
+            pc: pc_of(pc),
+            guard: Guard::OrdinaryHasInstance {
+                object: ValueSource::Register(*left),
+                target: ValueSource::Register(*right),
+                first_arg: 0,
+            },
+            slots: Vec::new(),
+        }],
+        stores: Vec::new(),
+    };
+    Some(RegionPlan { region, leaf })
+}
+
+/// Spec: ECMA-262 §13.5.7 (`!`) and §7.1.2 (`ToBoolean`).
+fn not_op_plan(
+    function: u32,
+    func: &ByteFunc,
+    pc: usize,
+    return_pc: u32,
+    expected_dst: u32,
+    return_register: u32,
+) -> Option<RegionPlan> {
+    let Some(Op::Un { dst, op, src }) = func.ops.get(pc) else {
+        return None;
+    };
+    if *dst != expected_dst || *op != ae_js_bytecode::UN_NOT {
+        return None;
+    }
+    let mut shape = Shape::region(1, vec![None], Vec::new(), Vec::new());
+    if !shape.boolean_not_arg(0, 0) {
+        return None;
+    }
+    let result = shape.read(0)?;
+    let leaf = shape.build(result)?;
+    let region = Tier1Region {
+        function,
+        start_pc: pc_of(pc),
+        return_pc,
+        return_register,
+        result: shape.result_kind(result),
+        args: u32::from(leaf.func.arg_count()),
+        guards: vec![GuardSite {
+            pc: pc_of(pc),
+            guard: Guard::ToBoolean {
+                source: ValueSource::Register(*src),
+                arg: 0,
+            },
+            slots: Vec::new(),
+        }],
+        stores: Vec::new(),
+    };
+    Some(RegionPlan { region, leaf })
+}
+
+fn strict_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
+    let Some(Op::Return { src }) = func.ops.get(pc + 1) else {
+        return None;
+    };
+    strict_op_plan(function, func, pc, pc_of(pc + 1), *src, *src)
+}
+
+fn instanceof_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
+    let Some(Op::Return { src }) = func.ops.get(pc + 1) else {
+        return None;
+    };
+    instanceof_op_plan(function, func, pc, pc_of(pc + 1), *src, *src, false)
+}
+
+fn negated_instanceof_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
+    let [
+        Op::Bin { dst: inst_dst, .. },
+        Op::Un {
+            dst: not_dst,
+            op,
+            src: not_src,
+        },
+        Op::Return { src: ret_src },
+        ..,
+    ] = func.ops.get(pc..)?
+    else {
+        return None;
+    };
+    if *op != ae_js_bytecode::UN_NOT || inst_dst != not_src || not_dst != ret_src {
+        return None;
+    }
+    instanceof_op_plan(function, func, pc, pc_of(pc + 2), *inst_dst, *ret_src, true)
+}
+
+fn not_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
+    let Some(Op::Return { src }) = func.ops.get(pc + 1) else {
+        return None;
+    };
+    not_op_plan(function, func, pc, pc_of(pc + 1), *src, *src)
+}
+
+fn plan_has_compute_op(func: &ByteFunc, plan: &RegionPlan) -> bool {
+    let Ok(start) = usize::try_from(plan.region.start_pc) else {
+        return false;
+    };
+    let Ok(end) = usize::try_from(plan.region.return_pc) else {
+        return false;
+    };
+    func.ops.get(start..end).is_some_and(|ops| {
+        ops.iter()
+            .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. }))
+    })
 }
 
 /// Search for the earliest suffix or eligible prefix, then try value regions.
@@ -362,23 +522,12 @@ pub(crate) fn plan_for(
             first = Some(reason);
         }
     }
-    // Phase 2: mid-function value regions. Phase 1 found nothing anywhere
-    // in this function, so no existing plan is shadowed: a pure run of value
-    // ops with a single live-out is computed by the leaf while Tier 0
-    // continues at the op after the run. This covers the corpus-dominant
-    // shape of a call's inline-computed arguments (`assert.sameValue(a + b, c)`),
-    // where the call itself must stay interpreted but its argument values are
-    // exact integers. A phase-2 failure keeps the phase-1 refusal verbatim,
-    // so unavailable messages are stable unless coverage was actually added.
-    // Among the candidates the fewest-guard plan wins (a guard-free run
-    // always completes, while a guard may bail), then the later start: it
-    // skips fewer ops and never duplicates a binding read Tier 0 just
-    // performed.
     if let Some(live) = value_live_in(func, goal)
         && let Some(plan) = (0..func.ops.len())
             .filter_map(|start| value_region(function, func, constants, start, &live).ok())
             .min_by_key(|plan| {
                 (
+                    !plan_has_compute_op(func, plan),
                     plan.region.guards.len(),
                     std::cmp::Reverse(plan.region.start_pc),
                 )
@@ -387,6 +536,53 @@ pub(crate) fn plan_for(
         return Ok(plan);
     }
     Err(first.unwrap_or(UnsupportedReason::NoRegion))
+}
+
+/// Collects additional non-overlapping Tier 2 regions across `func` outside
+/// `occupied` `[start_pc, return_pc)` intervals.
+pub(crate) fn plan_additional_for(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+    occupied: &[(u32, u32)],
+) -> Vec<RegionPlan> {
+    let mut spans = occupied.to_vec();
+    let mut plans = Vec::new();
+    let overlaps =
+        |spans: &[(u32, u32)], s: u32, e: u32| spans.iter().any(|&(os, oe)| s < oe && e > os);
+    for start in 0..func.ops.len() {
+        let candidate = suffix(function, func, constants, start, Goal::AnyResume)
+            .or_else(|_| prefix(function, func, constants, start));
+        if let Ok(plan) = candidate {
+            let s = plan.region.start_pc;
+            let e = plan.region.return_pc;
+            if !overlaps(&spans, s, e) {
+                spans.push((s, e));
+                plans.push(plan);
+            }
+        }
+    }
+    if let Some(live) = value_live_in(func, Goal::AnyResume) {
+        let mut candidates: Vec<RegionPlan> = (0..func.ops.len())
+            .filter_map(|start| value_region(function, func, constants, start, &live).ok())
+            .collect();
+        candidates.sort_by_key(|plan| {
+            (
+                !plan_has_compute_op(func, plan),
+                plan.region.guards.len(),
+                plan.region.start_pc,
+            )
+        });
+        for plan in candidates {
+            let s = plan.region.start_pc;
+            let e = plan.region.return_pc;
+            if !overlaps(&spans, s, e) {
+                spans.push((s, e));
+                plans.push(plan);
+            }
+        }
+    }
+    plans
 }
 
 /// How much a refusal says about the region the function almost had.
@@ -639,25 +835,36 @@ fn suffix(
     // live-in as int32. For e.g. `call() === false` that guard misses the
     // very type being tested. Let Tier 0 finish the loads and compare the
     // actual tagged operands at the operator. Keep arithmetic regions intact.
-    if goal == Goal::FunctionReturn
-        && let Some(comparison) = end.checked_sub(1)
-        && func.ops.get(start..comparison).is_some_and(|loads| {
-            loads.iter().all(|op| {
-                matches!(
-                    op,
-                    Op::Move { .. }
-                        | Op::LoadArg { .. }
-                        | Op::GetName { .. }
-                        | Op::LoadConst { .. }
-                        | Op::LoadBool { .. }
-                        | Op::LoadNull { .. }
-                        | Op::LoadUndef { .. }
-                )
-            })
+    let is_load_only = |ops: &[Op]| {
+        ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Move { .. }
+                    | Op::LoadArg { .. }
+                    | Op::GetName { .. }
+                    | Op::LoadConst { .. }
+                    | Op::LoadBool { .. }
+                    | Op::LoadNull { .. }
+                    | Op::LoadUndef { .. }
+            )
         })
-        && let Some(plan) = strict_return(function, func, comparison)
-    {
-        return Ok(plan);
+    };
+    if goal == Goal::FunctionReturn {
+        if let Some(inst_pc) = end.checked_sub(2)
+            && start <= inst_pc
+            && func.ops.get(start..inst_pc).is_some_and(is_load_only)
+            && let Some(plan) = negated_instanceof_return(function, func, inst_pc)
+        {
+            return Ok(plan);
+        }
+        if let Some(comparison) = end.checked_sub(1)
+            && func.ops.get(start..comparison).is_some_and(is_load_only)
+            && let Some(plan) = strict_return(function, func, comparison)
+                .or_else(|| instanceof_return(function, func, comparison))
+                .or_else(|| not_return(function, func, comparison))
+        {
+            return Ok(plan);
+        }
     }
     match suffix_linear(function, func, constants, start) {
         Ok(plan) => Ok(plan),
@@ -1544,18 +1751,38 @@ fn value_live_in(func: &ByteFunc, goal: Goal) -> Option<LiveOut> {
     if func.is_async || func.is_generator {
         return None;
     }
-    if func.ops.iter().any(|op| {
-        matches!(
-            op,
-            Op::Try { .. } | Op::TryEnd | Op::FinallyEnd | Op::Unwind { .. }
-        )
-    }) {
-        return None;
-    }
     if goal == Goal::FunctionReturn {
+        if func.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Try { .. } | Op::TryEnd | Op::FinallyEnd | Op::Unwind { .. }
+            )
+        }) {
+            return None;
+        }
         return Some(LiveOut::Return);
     }
     let len = func.ops.len();
+    let mut try_spans: Vec<(usize, usize, Option<usize>, Option<usize>)> = Vec::new();
+    for (pc, op) in func.ops.iter().enumerate() {
+        if let Op::Try {
+            catch_pc,
+            finally_pc,
+            end_pc,
+        } = *op
+        {
+            let try_end = usize::try_from(end_pc).unwrap_or(len).min(len);
+            let catch_target = (catch_pc != u32::MAX)
+                .then(|| usize::try_from(catch_pc).ok())
+                .flatten()
+                .filter(|&target| target <= len);
+            let finally_target = (finally_pc != u32::MAX)
+                .then(|| usize::try_from(finally_pc).ok())
+                .flatten()
+                .filter(|&target| target <= len);
+            try_spans.push((pc, try_end, catch_target, finally_target));
+        }
+    }
     // Size the sets by the largest register index any footprint names. Real
     // frames are dense in the opcode stream, so this stays small; an index
     // the footprints never name can never be a live-out or a guard input.
@@ -1567,7 +1794,8 @@ fn value_live_in(func: &ByteFunc, goal: Goal) -> Option<LiveOut> {
         }
     }
     let mut live_in = vec![vec![false; registers]; len.saturating_add(1)];
-    // Successors of every op: fallthrough plus every explicit target.
+    // Successors of every op: fallthrough, explicit branch targets, and
+    // conservative exception/finally handler edges for enclosing `Try` spans.
     let successor = |pc: usize| -> Vec<usize> {
         let Some(op) = func.ops.get(pc) else {
             return Vec::new();
@@ -1590,7 +1818,35 @@ fn value_live_in(func: &ByteFunc, goal: Goal) -> Option<LiveOut> {
         match *op {
             Op::Jump { pc } | Op::JumpIf { pc, .. } => target(pc),
             Op::ForInNext { done_pc, .. } | Op::IterStep { done_pc, .. } => target(done_pc),
+            Op::Unwind { pc: dest, .. } => {
+                target(dest);
+                for &(_, try_end, _, finally_target) in &try_spans {
+                    successors.push(try_end);
+                    if let Some(finally_pc) = finally_target {
+                        successors.push(finally_pc);
+                    }
+                }
+            }
+            Op::TryEnd | Op::FinallyEnd => {
+                for &(_, try_end, _, finally_target) in &try_spans {
+                    successors.push(try_end);
+                    if let Some(finally_pc) = finally_target {
+                        successors.push(finally_pc);
+                    }
+                }
+            }
             _ => {}
+        }
+        for &(try_start, try_end, catch_target, finally_target) in &try_spans {
+            if pc >= try_start && pc <= try_end {
+                successors.push(try_end);
+                if let Some(catch_pc) = catch_target {
+                    successors.push(catch_pc);
+                }
+                if let Some(finally_pc) = finally_target {
+                    successors.push(finally_pc);
+                }
+            }
         }
         successors
     };
@@ -1734,6 +1990,63 @@ fn value_region(
         let Some(return_register) = live_out else {
             continue;
         };
+        if resume == start + 1
+            && let Some(plan) = strict_op_plan(
+                function,
+                func,
+                start,
+                pc_of(resume),
+                return_register,
+                return_register,
+            )
+            .or_else(|| {
+                instanceof_op_plan(
+                    function,
+                    func,
+                    start,
+                    pc_of(resume),
+                    return_register,
+                    return_register,
+                    false,
+                )
+            })
+            .or_else(|| {
+                not_op_plan(
+                    function,
+                    func,
+                    start,
+                    pc_of(resume),
+                    return_register,
+                    return_register,
+                )
+            })
+        {
+            return Ok(plan);
+        }
+        if resume == start + 2
+            && let [
+                Op::Bin { dst: inst_dst, .. },
+                Op::Un {
+                    dst: not_dst,
+                    op,
+                    src: not_src,
+                },
+            ] = &func.ops[start..resume]
+            && *op == ae_js_bytecode::UN_NOT
+            && inst_dst == not_src
+            && *not_dst == return_register
+            && let Some(plan) = instanceof_op_plan(
+                function,
+                func,
+                start,
+                pc_of(resume),
+                *inst_dst,
+                return_register,
+                true,
+            )
+        {
+            return Ok(plan);
+        }
         match lower_value_region(function, func, constants, start, resume, return_register) {
             Ok(plan) => return Ok(plan),
             Err(reason) => {
@@ -1825,6 +2138,16 @@ fn lower_value_region(
         return Err(UnsupportedReason::NoRegion);
     };
     if !computed_output(ops, return_register) {
+        return Err(UnsupportedReason::NoRegion);
+    }
+    if !ops
+        .iter()
+        .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. }))
+        && func
+            .ops
+            .get(resume..)
+            .is_some_and(|tail| bare_property_feeds_object_consumer(tail, return_register))
+    {
         return Err(UnsupportedReason::NoRegion);
     }
     let entry = pc_of(start);
@@ -2078,6 +2401,63 @@ fn lower_value_region(
         },
         leaf,
     })
+}
+
+/// Rejects bare-`GetProp` value regions whose live-out is immediately used as
+/// a call target (`assert.sameValue`), method receiver (`Array.prototype.map`),
+/// property base (`Array.prototype`), or `instanceof` constructor, where an
+/// `OwnInt32Property` guard cannot succeed.
+fn bare_property_feeds_object_consumer(tail: &[Op], register: u32) -> bool {
+    let mut aliases = vec![register];
+    for op in tail {
+        match *op {
+            Op::Call { callee, .. } if aliases.contains(&callee) => return true,
+            Op::Call { this_reg, mode, .. }
+                if mode == ae_js_bytecode::CALL_METHOD && aliases.contains(&this_reg) =>
+            {
+                return true;
+            }
+            Op::GetProp { obj, .. }
+            | Op::GetPropMemo { obj, .. }
+            | Op::SetProp { obj, .. }
+            | Op::DelProp { obj, .. }
+            | Op::DefMethod { obj, .. }
+            | Op::DefGetter { obj, .. }
+            | Op::DefSetter { obj, .. }
+                if aliases.contains(&obj) =>
+            {
+                return true;
+            }
+            Op::Bin {
+                op: bin_op, right, ..
+            } if bin_op == ae_js_bytecode::BIN_INSTANCEOF && aliases.contains(&right) => {
+                return true;
+            }
+            _ => {}
+        }
+        if let Op::Move { dst, src } = *op {
+            if aliases.contains(&src) {
+                if !aliases.contains(&dst) {
+                    aliases.push(dst);
+                }
+            } else {
+                aliases.retain(|&reg| reg != dst);
+            }
+        } else {
+            for written in footprint(op, &[]).writes {
+                aliases.retain(|&reg| reg != written);
+            }
+        }
+        if aliases.is_empty()
+            || matches!(
+                op,
+                Op::Return { .. } | Op::Throw { .. } | Op::Jump { .. } | Op::JumpIf { .. }
+            )
+        {
+            break;
+        }
+    }
+    false
 }
 
 fn index_of(target: u32, pc: usize) -> Result<usize, UnsupportedReason> {

@@ -293,25 +293,33 @@ pub fn tier3_regions(
             .map_err(|_| BaselineError::Bytecode("function index overflows".to_owned()))?;
         match plan_function_peak(&program, function)? {
             Ok(primary) => {
-                let primary_start = primary.plan.start_pc;
+                let mut starts = vec![primary.plan.start_pc];
                 programs.push(primary);
-                if function != program.main
-                    && let Some(fallback) =
-                        region::baseline_return(function, func, &program.constants)
-                    && fallback.region.start_pc > primary_start
-                    && let Ok(compiled) = build_peak_program(fallback)
-                {
-                    programs.push(compiled);
+                if function != program.main {
+                    for fallback in region::baseline_returns_all(function, func, &program.constants)
+                    {
+                        if starts.contains(&fallback.region.start_pc) {
+                            continue;
+                        }
+                        if let Ok(compiled) = build_peak_program(fallback) {
+                            starts.push(compiled.plan.start_pc);
+                            programs.push(compiled);
+                        }
+                    }
                 }
             }
             Err(reason) => {
-                if function != program.main
-                    && let Some(fallback) =
-                        region::baseline_return(function, func, &program.constants)
-                    && let Ok(compiled) = build_peak_program(fallback)
-                {
-                    programs.push(compiled);
-                } else {
+                let mut installed = false;
+                if function != program.main {
+                    for fallback in region::baseline_returns_all(function, func, &program.constants)
+                    {
+                        if let Ok(compiled) = build_peak_program(fallback) {
+                            programs.push(compiled);
+                            installed = true;
+                        }
+                    }
+                }
+                if !installed {
                     refusals.push(crate::FunctionRefusal {
                         function,
                         function_name: func.name.clone(),

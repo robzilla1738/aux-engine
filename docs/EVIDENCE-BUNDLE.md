@@ -153,6 +153,13 @@ ran natively. `osr` credits compiled loop execution in Tier 1 or Tier 3.
 cells for expectation mismatches and execution errors. An unavailable tier
 can put a case in `divergent_cases` even when the executed tiers agree.
 
+To investigate a case, look up `variant_traces[tier][filename]` and
+compare the entries by `strict`. Check the selected function, `start_pc`
+and `return_pc` against native entries and completed returns. A refusal
+explains why compilation stopped. A guard exit identifies where execution
+returned to the interpreter. A compiled region can also go unentered.
+Count each file once across tiers when reporting [distinct native cases](STATUS.md#javascript-call-optimization).
+
 In 18 local Apple Silicon diagnostic fixtures, including three deliberately
 wrong expectations, nine cells passed via OSR. The reports recorded 20
 compiled loops, 480 native entries, 480 native iterations and zero emulated

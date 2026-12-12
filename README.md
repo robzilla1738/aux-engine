@@ -8,7 +8,7 @@ machine-transfer archive and is unnecessary for development.
 The headless shell evaluates JavaScript and renders local HTML or HTTP(S)
 pages to PNG. The reference shell supports tabs, navigation, and multi-surface
 interactive replay (`macos`, `wayland`, `headless`) over [`ae-embed`](crates/ae-embed/)
-and [`ae-agent`](crates/ae-agent/) primitives, while native OS window loops remain open.
+and [`ae-agent`](crates/ae-agent/) primitives.
 See [current status](docs/STATUS.md) for feature coverage,
 test results, and open work. The [roadmap queue](docs/ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next implementation tasks and the evidence needed for each.
@@ -20,8 +20,8 @@ followed by Linux on x86-64 and arm64.
 Use rustup with the [pinned Rust toolchain](rust-toolchain.toml) (1.99.0),
 Python 3.10 or newer, Node.js 26, and [pnpm 11.28.12](package.json). Install
 `cargo-deny` for the dependency audit. Run these commands from the repo root.
-If your shell finds rustup but cannot find Cargo, use
-`rustup run 1.99.0 cargo` in place of `cargo` for this session.
+If fish finds rustup but cannot find Cargo or rustc, add the pinned
+toolchain to the current shell with `set -gx PATH (dirname (rustup which cargo)) $PATH`.
 
 ```fish
 pnpm install --frozen-lockfile
@@ -34,6 +34,19 @@ The expression prints `42`. A successful `cmp` prints nothing. The
 [fixture guide](crates/ae-shell-headless/tests/pages/README.md) explains
 what each page tests. The same render command accepts an HTTP(S) URL in
 place of the input path.
+
+## Replay a browser session
+
+Run the eight-step journey with an IPC worker and inspect the JSON trace.
+
+```fish
+cargo run -p ae-shell -- replay --surface headless --ipc-worker --json
+```
+
+Check for `steps_completed` equal to 8, process and state isolation, a
+successful back/forward cache round trip and clean crash recovery. The
+`macos` and `wayland` options exercise the corresponding surface adapters.
+Native window event loops and Linux host verification remain open.
 
 ## Verify changes
 

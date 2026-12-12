@@ -1,7 +1,7 @@
 # Current integration status
 
 This page covers the 2026-12-12 integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
-following `6de4db404`. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
+at [`c5fca18b7`](https://github.com/robzilla1738/aux-engine/commit/c5fca18b78cda584399dd9c2de44c1dc9907b55d). The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next tasks, dependencies and completion checks.
 Its dated measurements and the [Wave 1 handoff](HANDOFF-WAVE1.md) describe
 earlier builds.
@@ -20,13 +20,19 @@ The [pinned corpora](../corpus-pins.toml) live in `.corpora/` by default.
 WPT revision `791182be1d23` matches the test directories from the transfer
 archive. The old pin lacked two CSS Syntax fixtures and additional URL rows.
 
-On 2026-12-11 the local changes passed `cargo xtask verify` on macOS
-arm64 with Rust 1.99.0. The workspace reported 3,760 passed (including
+On 2026-12-12 [`2a568cc7f`](https://github.com/robzilla1738/aux-engine/commit/2a568cc7f9d36b9413409202a754fd8c18dfc343) passed `cargo xtask verify` on macOS
+arm64 with Rust 1.99.0. The workspace reported 3,812 passed (including
 eight documentation tests), 0 failed and 6 ignored. Dependency and
 unsafe-code audits passed. The ignored tests include a known specificity
 issue where relative selectors gain `:scope` specificity, a 32 GiB sweep, two timing
 runs, golden image regeneration and a documentation example.
-Separate checks passed for the evidence tools (104 tests), offline
+The headless CLI tests now check successful `min-content` rendering and
+reject a canvas wider than the device limit without writing a partial PNG.
+The headless IPC replay completed eight steps. All 13 saved rendering and
+Test262 reports passed the per-case regression checks against `6de4db404`.
+The roadmap consistency check and its 12 tests passed.
+
+On 2026-12-11 separate checks passed for the evidence tools (104 tests), offline
 provisioning (3) and the roadmap (12).
 The headless block render matched its golden PNG byte for byte.
 A JavaScript smoke case agreed with both V8 and JavaScriptCore.
@@ -36,7 +42,7 @@ publication layers now target all three primary platforms:
 publication across macOS `arm64` (`MAP_JIT` + `pthread_jit_write_protect_np` +
 `__clear_cache`), Linux `arm64` (`PROT_READ | PROT_WRITE` -> `mprotect(PROT_READ | PROT_EXEC)` +
 `__clear_cache`), and Linux `x86-64` (`PROT_READ | PROT_WRITE` -> `mprotect(PROT_READ | PROT_EXEC)`)
-without increasing the 9-block unsafe ledger, alongside a complete `x86-64`
+without increasing the 9-block unsafe ledger, alongside an `x86-64`
 ISLE instruction selector, System V AMD64 calling convention (`rdi, rsi, rdx,
 rcx, r8, r9` + caller stack `[rsp + frame + 8/16]` -> `rax`), 16-byte aligned
 `rsp` spill frames, constant blinding, Spectre `lfence` masking, SSE2/SSE4.1
@@ -307,9 +313,26 @@ in every required variant. See the [reproduction guide](EVIDENCE-BUNDLE.md#check
 | [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 52 | 93 | 78 | 146 |
 | **Total** | **1,328/1,328** | **336** | **619** | **406** | **713** |
 
-Each report emits `"variant_traces"` recording the selected functions, `start_pc`, `return_pc`, native entries, completed returns, guard exits (`function`, `pc`, `BailoutReason`), and per-function refusals for each strictness variant. By variant, Tier 1 recorded 335 non-strict and 334 strict native passes, Tier 2 recorded 616 non-strict and 612 strict native passes, and Tier 3 recorded 404 non-strict and 404 strict native passes. Multi-region installation prevents dormant helpers and bailed prefixes from shadowing active callbacks or fallback returns, and `Guard::OwnInt32Property` probes `Array` (`length` and non-hole indices) and `arguments` (mapped parameter links and own elements) without invoking getters or repeating side effects on bailout.
+The three native columns overlap. Of the 1,328 cases, 336 ran native code
+in all three tiers, 70 in Tiers 2 and 3 only, and 213 in Tier 2 only.
+That gives **619 distinct cases with native execution** and 709 without.
+A compiled helper or callback counts even when the enclosing script runs
+in the interpreter.
 
-The tier columns overlap. Across the original five directories, distinct cases with native execution rose from 147 to 267 of 602. The four added directories contribute 352 more. Overall, 619 cases executed native code in at least one compiler tier (up from 472), 336 in all three (up from six) and 709 in none (down from 856). Differential `jit_diff` runs across all nine directories recorded zero divergences, zero unverified emissions, and zero tier errors against Tier 0, and [multi-region differential tests](../crates/ae-jit/tests/multi_region_differential.rs) verify callback exceptions, nursery collection under pressure, and single-side-effect bailouts. Every reported divergence in the parity matrix involved an unavailable tier. These counts include compiled helpers or callbacks inside interpreted scripts. They cannot establish that an entire built-in or the operation named by the test ran natively.
+Counting variants separately, the traces show 335 non-strict and 334
+strict native passes in Tier 1, 616 and 612 in Tier 2, and 404 and 404
+in Tier 3. Multi-region installation lets active callbacks and fallback
+returns run even when another region goes unused or bails out.
+`Guard::OwnInt32Property` checks array lengths, populated indices and
+arguments elements without invoking getters.
+
+The 713 cases flagged by the parity matrix each had an unavailable tier.
+Separate `jit_diff` runs reported zero differences in executed results
+against Tier 0, zero unverified emissions and zero tier errors.
+[Multi-region tests](../crates/ae-jit/tests/multi_region_differential.rs)
+cover callback exceptions, collection under pressure and side effects
+during bailout. The [variant traces](EVIDENCE-BUNDLE.md#read-the-execution-states)
+show which functions actually ran.
 
 For the 709 cases without native execution, the Tier 3 variant traces break down as follows.
 
@@ -493,6 +516,8 @@ taken from. Do not merge that commit again.
 
 ## Interactive shell and multi-surface replay
 
+[Run the replay locally](../README.md#replay-a-browser-session) to inspect the trace.
+
 [`ae-shell`](../crates/ae-shell/src/lib.rs) (`ae-shell replay --surface
 macos|wayland|headless [--ipc-worker] [--json]`) replays a canonical eight-step
 interactive journey across `macos:layer-0`, `wayland:surface-0`, and
@@ -510,7 +535,7 @@ and Linux host CI runs remain open.
 
 [`ae-agent`](../crates/ae-agent/src/lib.rs) (Tier 0 `#![forbid(unsafe_code)]`,
 `13/13` tests) and [`ae_embed::sdk::WebView`](../crates/ae-embed/src/sdk.rs)
-implement the `SPEC.md §21–§22` agent surface:
+provide the following features from [SPEC §22](../SPEC.md#22-agent-native-engine-features-ae-agent).
 
 - Generation-stamped `NodeRef` (`g<gen>:n<id>`) handles, budgeted outlines, and
   viewport-partitioned structural diffs (`diff_by_viewport` separating
@@ -527,7 +552,7 @@ implement the `SPEC.md §21–§22` agent surface:
 - Occlusion-aware hit-target verification (`verify_hit_target`) and single-frame
   `AtomicSnapshot` capture with compositor-style Set-of-Mark (`SoM`) RGBA8 1px
   bounding borders and 3×5 numeric badges.
-- Native W3C `WebMCP` structured tool discovery and JSON Schema argument
+- `WebMCP` tool discovery and JSON Schema argument
   validation (`WebMcpRegistry`) from `<script type="application/webmcp+json">`
   manifests and declarative `data-webmcp-tool` forms.
 - Ephemeral Copy-on-Write store forking (`AgentStore::fork_ephemeral`),
@@ -541,7 +566,7 @@ runs remain open.
 
 ## Other landed slices
 
-These changes are in the local checkout. Node acceptance remains separate.
+These changes are on `main`. Node acceptance remains separate.
 
 - Positioned boxes paint in DOM tree order. `z-index` other than `auto` is
   not reordered. Floats are not reordered.

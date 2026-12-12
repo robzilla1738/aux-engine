@@ -369,8 +369,8 @@ mod tests {
         std::fs::write(
             &input,
             "<!doctype html><html><head><style>html, body { margin: 0 }\
-             div { width: 24px; height: 12px; background-color: #112233 }\
-             </style></head><body><div></div></body></html>",
+             div { width: min-content; height: 12px; background-color: #112233 }\
+             </style></head><body><div>a</div></body></html>",
         )?;
 
         let message = run([
@@ -420,12 +420,11 @@ mod tests {
     fn render_subcommand_reports_a_typed_stage_error() -> Result<(), Box<dyn std::error::Error>> {
         let input = temp_path("html");
         let output = temp_path("png");
-        // `width: min-content` is still a typed unsupported layout value. The
-        // command must fail with that message and must not write a partial PNG.
-        // A `<br>` is no longer the probe: the formatter lays it out.
+        // Exceed the canvas edge limit before rasterization, independent of CSS support.
+        let width = u64::from(u32::MAX) + 1;
         std::fs::write(
             &input,
-            "<!doctype html><html><body><div style=\"width: min-content\">a</div></body></html>",
+            format!(r#"<!doctype html><html style="width:{width}px"><body></body></html>"#),
         )?;
 
         let result = run([
@@ -438,7 +437,8 @@ mod tests {
         let _ = std::fs::remove_file(&output);
 
         let message = result.err().ok_or("render should have failed")?;
-        assert!(message.contains("layout failed"), "{message}");
+        assert!(message.contains("png encoding failed"), "{message}");
+        assert!(message.contains("exceeds the device limit"), "{message}");
         assert!(!wrote_output, "a failed render must not write a PNG");
         Ok(())
     }

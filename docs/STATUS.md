@@ -10,7 +10,7 @@ later.
 
 | Checkout | Branch | Behavior HEAD | Remote |
 | --- | --- | --- | --- |
-| `aux-engine/` | `main` | `455c293c29`, plus this status note | ahead of origin, not pushed |
+| `aux-engine/` | `main` | `d918d4b967`, plus this status note | ahead of origin, not pushed |
 | transfer snapshot | `transfer-snapshot` | copies `aux-engine` | ahead of origin, not pushed |
 
 The nested `aux-engine` repo is the source of truth. The parent
@@ -19,10 +19,10 @@ Commit as `robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`.
 Do not push unless asked. Do not commit `goal-worktrees/`, `worktrees/`, or
 `*.bundle`.
 
-`cargo xtask verify` exited 0 on `455c293c29` (2026-12-11, Darwin arm64,
+`cargo xtask verify` exited 0 on `d918d4b967` (2026-12-11, Darwin arm64,
 Rust 1.99.0). The log ends with `All Aux Engine verification gates passed.`
-The same gate also passed on `819bf2e46d`, `ffceabc403`, `8bb6f19df6`, and
-`6a43654316`.
+The same gate also passed on `455c293c29`, `819bf2e46d`, `ffceabc403`,
+`8bb6f19df6`, and `6a43654316`.
 
 ## Node states
 
@@ -81,11 +81,19 @@ that round-trip bytes the primitive produced:
   The key being wrapped must be extractable. Integrity failure on unwrap is
   `OperationError`. `generateKey` also accepts AES-KW at 128, 192, or 256
   bits with `wrapKey` and `unwrapKey`.
+- HKDF and PBKDF2 `importKey` and `deriveBits` for SHA-256, SHA-384, and
+  SHA-512. The HKDF test is RFC 5869 A.1. The PBKDF2 test is one iteration
+  of SHA-256 with password `password` and salt `salt`. `length` must be a
+  multiple of 8. SHA-1 derivation and `deriveKey` are not on this surface.
+- Ed25519 `importKey('raw')`, `sign`, and `verify`. A 32-byte seed with
+  `sign` is the private key. A 32-byte public key with `verify` is the
+  public key. The empty-message test is RFC 8032. A bad signature resolves
+  to `false`.
 
-Not on the JS surface: HKDF, PBKDF2, Ed25519, X25519, RSA, and ECDSA.
-Ed25519, X25519, RSA, and ECDSA. Several of those primitives already exist
-in `ae-storage`. A 2026-12-02 roadmap sentence that says there is no
-WebCrypto JS surface describes that date, not this commit.
+Not on the JS surface: X25519, RSA, ECDSA, and `deriveKey`. Several of
+those primitives already exist in `ae-storage`. A 2026-12-02 roadmap
+sentence that says there is no WebCrypto JS surface describes that date,
+not this commit.
 
 ## Network render
 

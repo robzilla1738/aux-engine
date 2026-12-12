@@ -64,10 +64,17 @@
 //! interoperability. SHA-1 HMAC and SHA-1 password/key derivation are not part
 //! of this service-layer batch.
 
+mod ec;
 mod key_info;
 mod okp;
+mod rsa;
 
+pub use ec::{
+    EcCurve, EcSigningKey, EcdhPrivateKey, ec_public_point_from_raw, ec_public_point_from_spki,
+    ec_public_spki, ecdsa_verify,
+};
 pub use okp::OkpAlgorithm;
+pub use rsa::{RsaPrivateComponents, RsaPrivateKey, RsaPublicComponents, RsaPublicKey};
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -181,6 +188,13 @@ pub enum CryptoError {
     },
     /// RSA-OAEP decryption failed. Padding, label, and ciphertext failures are not distinguished.
     RsaOaepDecryptFailed,
+    /// RSA-PSS `saltLength` exceeds the modulus and hash capacity.
+    InvalidRsaPssSaltLength {
+        /// Salt length in bytes requested by the caller.
+        actual: u32,
+        /// Maximum salt length in bytes permitted for this key and hash.
+        maximum: u32,
+    },
     /// The underlying implementation rejected a request whose inputs had already
     /// been validated. This is not used for normal authentication failures.
     Internal,
@@ -250,6 +264,10 @@ impl fmt::Display for CryptoError {
                 "RSA-OAEP plaintext length {actual} exceeds maximum {maximum} bytes"
             ),
             Self::RsaOaepDecryptFailed => formatter.write_str("RSA-OAEP decryption failed"),
+            Self::InvalidRsaPssSaltLength { actual, maximum } => write!(
+                formatter,
+                "RSA-PSS salt length {actual} exceeds maximum {maximum} bytes"
+            ),
             Self::Internal => formatter.write_str("crypto implementation failed"),
         }
     }

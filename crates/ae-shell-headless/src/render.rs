@@ -442,6 +442,7 @@ fn load_page_images(
             by_slot,
             resolve_url: loader.map(PageLoader::url_resolver),
             canvas,
+            frames: std::collections::HashMap::new(),
             svg: std::collections::HashMap::new(),
         },
     })
@@ -541,6 +542,7 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
     let view = Rc::new(PageView {
         options: base.clone(),
         opened: RefCell::new(open_loader(base)?),
+        frames: RefCell::new(HashMap::new()),
     });
     render_html_with(html, base, &view)
 }
@@ -577,6 +579,14 @@ impl OpenedLoader {
             Self::None => None,
         }
     }
+
+    fn as_page_ref(&self) -> Option<&dyn PageLoader> {
+        match self {
+            Self::Net(loader) => Some(loader.as_ref()),
+            Self::File(loader) => Some(loader),
+            Self::None => None,
+        }
+    }
 }
 
 fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
@@ -592,11 +602,24 @@ fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
     Ok(OpenedLoader::None)
 }
 
+const MAX_FRAME_DEPTH: usize = 8;
+const FRAME_INTRINSIC_WIDTH: u32 = 300;
+const FRAME_INTRINSIC_HEIGHT: u32 = 150;
+
+#[derive(Clone)]
+struct LoadedFrame {
+    document_dir: Option<PathBuf>,
+    document_url: Option<String>,
+    document: ae_runtime::dom::DocumentRef,
+    nested_frames: HashMap<NodeSlot, LoadedFrame>,
+}
+
 /// CSSOM and paint share one loader. A classic script releases the loader
 /// before executing, so a synchronous layout can resolve the same resources.
 struct PageView {
     options: RenderOptions,
     opened: RefCell<OpenedLoader>,
+    frames: RefCell<HashMap<NodeSlot, LoadedFrame>>,
 }
 
 impl DocumentView for PageView {
@@ -619,17 +642,22 @@ impl DocumentView for PageView {
             .opened
             .try_borrow_mut()
             .map_err(|error| DomHostError::Host(error.to_string()))?;
-        layout_page(document, &self.options, opened.as_page())
+        let frames = self
+            .frames
+            .try_borrow()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_page_with_frames(document, &self.options, opened.as_page(), &frames)
             .map(|page| (page.cascade.styles, page.laid.fragment_tree.root))
             .map_err(|error| DomHostError::Host(error.to_string()))
     }
 }
 
-fn render_html_with(
+fn prepare_document_loop(
     html: &str,
     base: &RenderOptions,
     view: &Rc<PageView>,
-) -> Result<RenderedPage, RenderError> {
+    depth: usize,
+) -> Result<(ae_runtime::EventLoop, ae_runtime::ClassicScriptReport), RenderError> {
     let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
     event_loop
         .window()
@@ -639,12 +667,18 @@ fn render_html_with(
         .window()
         .set_document_html(html)
         .map_err(document_load_error)?;
+    let initial_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
     // Named access has to precede the script that reads the bare name, and
     // again after scripts and `load` so a frame callback sees an id they added.
     let mut early_errors = Vec::new();
     publish_window_named_elements(event_loop.window(), &mut early_errors);
     let mut scripts = run_scripts(&mut event_loop, &view.opened, &mut early_errors)?;
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
+    let script_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
+    fire_frame_loads(&mut event_loop, initial_frames, &mut scripts.errors);
+    fire_frame_loads(&mut event_loop, script_frames, &mut scripts.errors);
+    let post_load_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
+    fire_frame_loads(&mut event_loop, post_load_frames, &mut scripts.errors);
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     if let Err(error) = event_loop.window().eval(WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
@@ -653,11 +687,124 @@ fn render_html_with(
     event_loop
         .pump(RENDER_ANIMATION_STEPS)
         .map_err(RenderError::Script)?;
+    let settled_frames = sync_nested_frames(event_loop.window(), base, view, depth)?;
+    fire_frame_loads(&mut event_loop, settled_frames, &mut scripts.errors);
     settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
+    Ok((event_loop, scripts))
+}
+
+fn fire_frame_loads(
+    event_loop: &mut ae_runtime::EventLoop,
+    slots: Vec<NodeSlot>,
+    errors: &mut Vec<String>,
+) {
+    for slot in slots {
+        let connected = event_loop
+            .window()
+            .document()
+            .is_some_and(|doc| doc.is_connected(slot).unwrap_or(false));
+        if !connected {
+            continue;
+        }
+        publish_window_named_elements(event_loop.window(), errors);
+        if let Err(error) = event_loop.window().fire_element_load(slot) {
+            errors.push(error.to_string());
+        }
+    }
+}
+
+/// Discovers connected HTML `iframe[src]` and `object[data]` elements and attaches
+/// their parsed child documents without reloading an unchanged source URL.
+fn sync_nested_frames(
+    window: &mut ae_runtime::WindowProxy,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+    depth: usize,
+) -> Result<Vec<NodeSlot>, RenderError> {
+    if depth >= MAX_FRAME_DEPTH {
+        return Ok(Vec::new());
+    }
+    let candidates = {
+        let Some(document) = window.document() else {
+            return Ok(Vec::new());
+        };
+        let mut list = Vec::new();
+        document
+            .visit_shadow_including_elements(|slot, _| {
+                if document.element_namespace_uri(slot)? != Some("http://www.w3.org/1999/xhtml") {
+                    return Ok(());
+                }
+                let raw = match document.element_local_name(slot)? {
+                    "iframe" => document.attribute(slot, "src")?,
+                    "object" => document.attribute(slot, "data")?,
+                    _ => None,
+                };
+                if let Some(attr) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                    list.push((slot, attr.to_owned()));
+                }
+                Ok(())
+            })
+            .map_err(RenderError::Html)?;
+        list
+    };
+    let mut newly_loaded = Vec::new();
+    for (slot, source) in candidates {
+        if window.has_nested_source(slot, &source) {
+            continue;
+        }
+        let sub = view
+            .opened
+            .borrow()
+            .as_page_ref()
+            .and_then(|loader| loader.read_subdocument(&source));
+        let Some(sub) = sub else {
+            continue;
+        };
+        let mut child_base = base.clone();
+        child_base.document_dir.clone_from(&sub.document_dir);
+        child_base.document_url.clone_from(&sub.document_url);
+        let child_view = Rc::new(PageView {
+            options: child_base.clone(),
+            opened: RefCell::new(open_loader(&child_base)?),
+            frames: RefCell::new(HashMap::new()),
+        });
+        let (mut child_loop, _) =
+            prepare_document_loop(&sub.html, &child_base, &child_view, depth + 1)?;
+        let Some(child_doc) = child_loop.window().document_ref() else {
+            continue;
+        };
+        let (_, loaded) = window
+            .attach_nested_document(slot, &source, Rc::clone(&child_doc))
+            .map_err(RenderError::Script)?;
+        let nested_frames = child_view.frames.borrow().clone();
+        view.frames.borrow_mut().insert(
+            slot,
+            LoadedFrame {
+                document_dir: sub.document_dir,
+                document_url: sub.document_url,
+                document: child_doc,
+                nested_frames,
+            },
+        );
+        if loaded {
+            newly_loaded.push(slot);
+        }
+    }
+    Ok(newly_loaded)
+}
+
+fn render_html_with(
+    html: &str,
+    base: &RenderOptions,
+    view: &Rc<PageView>,
+) -> Result<RenderedPage, RenderError> {
+    let (mut event_loop, scripts) = prepare_document_loop(html, base, view, 0)?;
     let document = event_loop.window().document().ok_or(RenderError::Script(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
-    let mut page = render_document(&document, base, view.opened.borrow_mut().as_page())?;
+    let frames = view.frames.borrow().clone();
+    let mut page =
+        render_document_with_frames(&document, base, view.opened.borrow_mut().as_page(), &frames)?;
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     Ok(page)
@@ -878,10 +1025,11 @@ struct PageLayout {
     laid: ae_layout::LayoutResult,
 }
 
-fn layout_page(
+fn layout_page_with_frames(
     document: &Document,
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
 ) -> Result<PageLayout, RenderError> {
     if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
         return Err(RenderError::Encode(format!(
@@ -903,8 +1051,17 @@ fn layout_page(
     // Raster images are decoded once up front (applying any ICC profile):
     // layout takes intrinsic sizes, paint takes shared pixels, and anything
     // unloadable keeps the typed refusal it always produced.
-    let image_store =
+    let mut image_store =
         load_page_images(document, &cascade.styles, page_loader).map_err(RenderError::Html)?;
+    for &slot in frames.keys() {
+        if document.is_connected(slot).unwrap_or(false)
+            && !image_store.intrinsic.contains_key(&slot)
+        {
+            image_store
+                .intrinsic
+                .insert(slot, (FRAME_INTRINSIC_WIDTH, FRAME_INTRINSIC_HEIGHT));
+        }
+    }
     let arena = LayoutArena::build_with_images(
         document,
         &cascade.styles,
@@ -951,8 +1108,94 @@ fn first_html_body(document: &Document, root: NodeSlot) -> Result<Option<NodeSlo
 fn render_document(
     document: &Document,
     base: &RenderOptions,
-    mut loader: Option<&mut dyn PageLoader>,
+    loader: Option<&mut dyn PageLoader>,
 ) -> Result<RenderedPage, RenderError> {
+    render_document_with_frames(document, base, loader, &HashMap::new())
+}
+
+fn collect_frame_viewports(
+    fragment: &Fragment,
+    styles: &StyleMap,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+    out: &mut Vec<(NodeSlot, f64, f64)>,
+) {
+    if let Some(slot) = fragment.node
+        && frames.contains_key(&slot)
+    {
+        let pad = |prop: &str| match styles.style(slot).and_then(|s| s.get(prop)) {
+            Some(PropertyValue::LengthPercentage(ae_css::values::LengthPercentage::Length(
+                val,
+                unit,
+            ))) => unit.to_px_absolute(*val).unwrap_or(0.0).max(0.0),
+            _ => 0.0,
+        };
+        let w = (fragment.rect.width
+            - fragment.border.left
+            - fragment.border.right
+            - pad("padding-left")
+            - pad("padding-right"))
+        .max(0.0);
+        let h = (fragment.rect.height
+            - fragment.border.top
+            - fragment.border.bottom
+            - pad("padding-top")
+            - pad("padding-bottom"))
+        .max(0.0);
+        out.push((slot, w, h));
+    }
+    for child in &fragment.children {
+        collect_frame_viewports(child, styles, frames, out);
+    }
+}
+
+fn rasterize_nested_frames(
+    root: &Fragment,
+    styles: &StyleMap,
+    base: &RenderOptions,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+) -> Result<HashMap<NodeSlot, Arc<ae_raster::scene::Image>>, RenderError> {
+    if frames.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut viewports = Vec::new();
+    collect_frame_viewports(root, styles, frames, &mut viewports);
+    let mut out = HashMap::new();
+    for (slot, content_w, content_h) in viewports {
+        if content_w < 1.0 || content_h < 1.0 {
+            continue;
+        }
+        let Some(frame) = frames.get(&slot) else {
+            continue;
+        };
+        let mut child_options = base.clone();
+        child_options.viewport_width = content_w;
+        child_options.viewport_height = content_h;
+        child_options.canvas_covers_viewport = true;
+        child_options.background = LinearColor::TRANSPARENT;
+        child_options.document_dir.clone_from(&frame.document_dir);
+        child_options.document_url.clone_from(&frame.document_url);
+        let mut child_loader = open_loader(&child_options)?;
+        let child_doc = frame
+            .document
+            .try_borrow()
+            .map_err(|_| RenderError::Html(DomError::InvalidState))?;
+        let (image, _, _) = rasterize_document_image(
+            &child_doc,
+            &child_options,
+            child_loader.as_page(),
+            &frame.nested_frames,
+        )?;
+        out.insert(slot, Arc::new(image));
+    }
+    Ok(out)
+}
+
+fn rasterize_document_image(
+    document: &Document,
+    base: &RenderOptions,
+    mut loader: Option<&mut dyn PageLoader>,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+) -> Result<(ae_raster::Image, PhysicalRect, RenderDiagnostics), RenderError> {
     let PageLayout {
         cascade,
         fonts,
@@ -960,12 +1203,13 @@ fn render_document(
         font_faces_skipped,
         mut image_store,
         laid,
-    } = layout_page(
+    } = layout_page_with_frames(
         document,
         base,
         loader
             .as_mut()
             .map(|loader| &mut **loader as &mut dyn PageLoader),
+        frames,
     )?;
     let Cascade {
         styles,
@@ -978,6 +1222,8 @@ fn render_document(
         ae_runtime::dom::svg::layout_viewports(document, &styles, &laid.fragment_tree, &fonts)
             .map_err(RenderError::Layout)?;
     image_store.paint.svg = svg.fills;
+    image_store.paint.frames =
+        rasterize_nested_frames(&laid.fragment_tree.root, &styles, base, frames)?;
     let layout_root = laid.fragment_tree.root.rect;
     let (width, height) = canvas_size(layout_root, base)?;
 
@@ -1011,9 +1257,8 @@ fn render_document(
     let image = CpuRasterizer::new()
         .rasterize(&scene)
         .map_err(RenderError::Raster)?;
-    let png = encode_rgba_png(image.width, image.height, &image.pixels)?;
 
-    let mut diagnostics = RenderDiagnostics {
+    let diagnostics = RenderDiagnostics {
         stylesheets: sheet_count,
         inert_stylesheets,
         inline_styles,
@@ -1039,6 +1284,24 @@ fn render_document(
         paint: *builder.diagnostics(),
         resource_failures: 0,
     };
+    Ok((image, layout_root, diagnostics))
+}
+
+fn render_document_with_frames(
+    document: &Document,
+    base: &RenderOptions,
+    mut loader: Option<&mut dyn PageLoader>,
+    frames: &HashMap<NodeSlot, LoadedFrame>,
+) -> Result<RenderedPage, RenderError> {
+    let (image, layout_root, mut diagnostics) = rasterize_document_image(
+        document,
+        base,
+        loader
+            .as_mut()
+            .map(|loader| &mut **loader as &mut dyn PageLoader),
+        frames,
+    )?;
+    let png = encode_rgba_png(image.width, image.height, &image.pixels)?;
     let resource_errors = loader
         .as_deref()
         .map(PageLoader::failures)
@@ -1047,8 +1310,8 @@ fn render_document(
 
     Ok(RenderedPage {
         png,
-        width,
-        height,
+        width: image.width,
+        height: image.height,
         layout_root,
         diagnostics,
         resource_errors,

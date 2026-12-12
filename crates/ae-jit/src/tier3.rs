@@ -273,6 +273,89 @@ pub fn tier3(source: &str) -> Result<Result<Tier3Program, Tier3Reason>, Baseline
     ))))
 }
 
+/// Plans peak-compiled return regions across all linked functions in `source`.
+///
+/// Every compilable function receives its peak region, and functions whose
+/// primary region begins before a baseline return template also receive a
+/// peak-compiled fallback at that return operator so a prefix guard bailout
+/// still executes the final return natively.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+pub fn tier3_regions(
+    source: &str,
+) -> Result<(Vec<Tier3Program>, Vec<crate::FunctionRefusal<Tier3Reason>>), BaselineError> {
+    let program = bytecode(source)?;
+    let mut programs = Vec::new();
+    let mut refusals = Vec::new();
+    for (index, func) in program.functions.iter().enumerate() {
+        let function = u32::try_from(index)
+            .map_err(|_| BaselineError::Bytecode("function index overflows".to_owned()))?;
+        match plan_function_peak(&program, function)? {
+            Ok(primary) => {
+                let primary_start = primary.plan.start_pc;
+                programs.push(primary);
+                if function != program.main
+                    && let Some(fallback) =
+                        region::baseline_return(function, func, &program.constants)
+                    && fallback.region.start_pc > primary_start
+                    && let Ok(compiled) = build_peak_program(fallback)
+                {
+                    programs.push(compiled);
+                }
+            }
+            Err(reason) => {
+                if function != program.main
+                    && let Some(fallback) =
+                        region::baseline_return(function, func, &program.constants)
+                    && let Ok(compiled) = build_peak_program(fallback)
+                {
+                    programs.push(compiled);
+                } else {
+                    refusals.push(crate::FunctionRefusal {
+                        function,
+                        function_name: func.name.clone(),
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    Ok((programs, refusals))
+}
+
+/// Installs and evaluates a set of [`Tier3Program`] regions simultaneously,
+/// retaining per-region telemetry across normal or abrupt completion.
+#[must_use]
+pub fn eval_tier3_programs_report(
+    programs: Vec<Tier3Program>,
+    realm: &mut Realm,
+    source: &str,
+    options: Tier1Options,
+) -> ae_js_vm::jit::Tier1Execution<Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>> {
+    let installed = programs
+        .into_iter()
+        .map(|program| (program.plan, crate::install(program.code)))
+        .collect();
+    realm.eval_tier1_regions_report(source, installed, options)
+}
+
+fn build_peak_program(mut plan: region::RegionPlan) -> Result<Tier3Program, Tier3Reason> {
+    let domjit_inlines = count_domjit_inlines(&plan.region);
+    let peak = ae_codegen::optimize_peak(&mut plan.leaf.func);
+    let smt = ae_codegen::verify_smt(&plan.leaf.func);
+    let code = compile_peak(&plan.leaf)?;
+    Ok(Tier3Program {
+        plan: plan.region,
+        code,
+        stats: Tier3Stats {
+            peak,
+            smt,
+            domjit_inlines,
+        },
+    })
+}
+
 /// Plans the peak region of function `function` in `source`.
 ///
 /// # Errors
@@ -390,7 +473,9 @@ fn execute_peak(
             Tier1Execution {
                 outcome: realm.eval(source).map_err(BaselineError::Interpreter)?,
                 bailouts: Vec::new(),
+                entries: 0,
                 completed: 0,
+                regions: Vec::new(),
                 property_caches: Vec::new(),
                 max_frames: 0,
             },

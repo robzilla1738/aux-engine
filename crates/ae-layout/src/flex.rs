@@ -46,23 +46,72 @@ pub(crate) fn layout(
         line_cross: &line_cross.sizes,
         line_baselines: &line_cross.baselines,
     };
+    let origin_y = state.cursor;
     let mut fragments = Vec::new();
     let mut containers = Vec::new();
     place_lines(
         &ctx,
         &packed,
-        state.cursor,
+        origin_y,
         &mut FlexOut {
             fragments: &mut fragments,
             containers: &mut containers,
+            state,
         },
     )?;
     let block_size = block_size(&ctx, &items, &lines, &flexed, &line_cross.sizes);
+    record_out_of_flow_static_positions(element, &ctx, origin_y, block_size, state)?;
     state.children = fragments;
     state.containers = containers;
     state.cursor += block_size;
     state.placed_in_flow = !items.is_empty();
     state.pending = flow::Collapse::zero();
+    Ok(())
+}
+
+/// Records the hypothetical static position of each out-of-flow child of a flex container.
+///
+/// Spec: CSS Flexbox Level 1 §4.1 (Absolutely-Positioned Flex Children). The static position
+/// is determined as if the child were the sole flex item in the container, sized 0x0, aligned
+/// by the container's `justify-content` and the child's `align-self`/`align-items`.
+fn record_out_of_flow_static_positions(
+    element: &ElementNode<'_>,
+    ctx: &FlexCtx<'_>,
+    origin_y: f64,
+    block_size: f64,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    let origin_x = ctx.env.style.border.left + ctx.env.metrics.padding.left;
+    let (main_extent, cross_extent) = if ctx.direction.row {
+        (ctx.env.metrics.solved.content, block_size)
+    } else {
+        (block_size, ctx.env.metrics.solved.content)
+    };
+    let (main_logical, _) = ctx.justify.distribute(main_extent, 1);
+    let main_at = ctx.main_axis.physical(main_extent, main_logical, 0.0);
+    let ltr = ctx.env.style.direction == BaseDirection::Ltr;
+    for (index, child) in element.children.iter().enumerate() {
+        let crate::tree::Node::Element(node) = child else {
+            continue;
+        };
+        let used = resolve(node.style, &ctx.inherited)?;
+        if used.display == Display::None || !used.position.is_out_of_flow() {
+            continue;
+        }
+        let align = self_align(node.style, ctx.align)?.in_direction(ctx.direction.row);
+        let cross_logical = match align {
+            Align::Start | Align::Stretch | Align::FirstBaseline => 0.0,
+            Align::End | Align::LastBaseline => cross_extent,
+            Align::Center => cross_extent / 2.0,
+        };
+        let cross_at = ctx.cross_axis.physical(cross_extent, cross_logical, 0.0);
+        let (x, y) = if ctx.direction.row {
+            (origin_x + main_at, origin_y + cross_at)
+        } else {
+            (origin_x + cross_at, origin_y + main_at)
+        };
+        state.record_static_anchor(vec![index], x, y, ltr);
+    }
     Ok(())
 }
 
@@ -1271,6 +1320,7 @@ struct Packed<'a> {
 struct FlexOut<'a> {
     fragments: &'a mut Vec<Fragment>,
     containers: &'a mut Vec<LaidQueryContainer>,
+    state: &'a mut FlowState,
 }
 
 fn place_lines(
@@ -1387,6 +1437,8 @@ fn place_line(
             )
         };
         let mut laid = layout_item(item, ctx, forced_width, forced_height)?;
+        out.state
+            .adopt_laid_static_anchors(item.index, &mut laid, x, y);
         shift_fragment(&mut laid.fragment, x, y);
         for container in &mut laid.containers {
             container.path.insert(0, item.index);

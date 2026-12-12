@@ -204,7 +204,7 @@ fn layout_block_contents(
         (0.0, 0.0)
     } else {
         (
-            ctx.constraint.bfc_inline_offset,
+            ctx.constraint.bfc_inline_offset + box_metrics.solved.margin_left,
             ctx.constraint.bfc_block_offset,
         )
     };
@@ -826,6 +826,25 @@ impl FlowState {
     pub(crate) fn record_row_bound(&mut self, path: Vec<usize>, rect: PhysicalRect) {
         self.row_bounds.insert(path, rect);
     }
+
+    pub(crate) fn record_static_anchor(&mut self, path: Vec<usize>, x: f64, y: f64, ltr: bool) {
+        self.static_anchors.insert(path, StaticAnchor { x, y, ltr });
+    }
+
+    pub(crate) fn adopt_laid_static_anchors(
+        &mut self,
+        prefix: usize,
+        laid: &mut LaidBox,
+        dx: f64,
+        dy: f64,
+    ) {
+        for (mut path, mut anchor) in std::mem::take(&mut laid.static_anchors) {
+            path.insert(0, prefix);
+            anchor.x += dx;
+            anchor.y += dy;
+            self.static_anchors.insert(path, anchor);
+        }
+    }
 }
 
 fn solve_box(
@@ -843,28 +862,65 @@ fn solve_box(
         left: padding_px(&style.padding.left, font, root, basis),
     };
     let extra = style.border.horizontal() + padding.horizontal();
+    let margin_left = margin_px(&style.margin.left, font, root, basis);
+    let margin_right = margin_px(&style.margin.right, font, root, basis);
     let specified = resolve_specified(&style.width, font, root, Some(basis));
-    let width = content_width_spec(specified, style.box_sizing, extra);
+    let mut width = content_width_spec(specified, style.box_sizing, extra);
+    let needs_intrinsic = |spec: &Specified| {
+        matches!(
+            spec,
+            Specified::MinContent | Specified::MaxContent | Specified::FitContent
+        )
+    };
     // Table shrink-to-fit is owned by `table::assign_auto_width`, not float intrinsics.
     let shrinks = matches!(ctx.role, Role::Float | Role::Atomic);
     let shrink = shrinks && width.is_none() && style.display != Display::Table;
-    let (min_content, max_content) = if shrink {
-        // CSS Sizing 3 §5.1 and Flexbox §9.9.1. The solver adds the outer
+    let (min_content, max_content) = if shrink
+        || needs_intrinsic(&style.width)
+        || needs_intrinsic(&style.min_width)
+        || needs_intrinsic(&style.max_width)
+    {
+        // CSS Sizing 3 §4.1, §5.1 and Flexbox §9.9.1. The solver adds the outer
         // border and padding separately. Count each in-flow item exactly once.
         crate::flex::inline_intrinsic(element, ctx.fonts, &ctx.inherited)?
     } else {
         (0.0, 0.0)
     };
-    let min_width = match resolve_specified(&style.min_width, font, root, Some(basis)) {
-        SpecifiedPx::Px(value) => value.max(0.0),
-        SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
+    let available_intrinsic = (ctx.constraint.available_inline
+        - margin_left.unwrap_or(0.0)
+        - margin_right.unwrap_or(0.0)
+        - extra)
+        .max(0.0);
+    let resolve_intrinsic = |spec: &Specified| -> Option<f64> {
+        match spec {
+            Specified::MinContent => Some(min_content.max(0.0)),
+            Specified::MaxContent => Some(max_content.max(0.0)),
+            Specified::FitContent => Some(
+                min_content
+                    .max(available_intrinsic)
+                    .min(max_content.max(min_content))
+                    .max(0.0),
+            ),
+            _ => None,
+        }
     };
-    let max_width = resolve_specified(&style.max_width, font, root, Some(basis)).px();
+    if width.is_none() {
+        width = resolve_intrinsic(&style.width);
+    }
+    let min_width =
+        resolve_intrinsic(&style.min_width).unwrap_or_else(|| {
+            match resolve_specified(&style.min_width, font, root, Some(basis)) {
+                SpecifiedPx::Px(value) => value.max(0.0),
+                SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
+            }
+        });
+    let max_width = resolve_intrinsic(&style.max_width)
+        .or_else(|| resolve_specified(&style.max_width, font, root, Some(basis)).px());
     let mut solved = solve_inline(&InlineSolve {
         containing: ctx.constraint.available_inline,
         width,
-        margin_left: margin_px(&style.margin.left, font, root, basis),
-        margin_right: margin_px(&style.margin.right, font, root, basis),
+        margin_left,
+        margin_right,
         extra,
         min_width,
         max_width,
@@ -1115,6 +1171,8 @@ fn layout_run(
     let metrics = env.metrics;
     let line_constraint = ConstraintSpace {
         percentage_block_basis: env.child_height_basis(),
+        bfc_inline_offset: env.bfc_origin.0,
+        bfc_block_offset: env.bfc_origin.1,
         ..*ctx.constraint
     };
     let line_ctx = LineContext {
@@ -1310,7 +1368,10 @@ fn layout_grouped(
                 // blocks splits around them: leading/trailing inline content
                 // joins the open line run while each block child flushes the
                 // run and places as a block sibling.
-                if inline_contains_block(node, &ctx.inherited)? {
+                let node_used = resolve(node.style, &ctx.inherited)?;
+                if node_used.display == Display::Inline
+                    && inline_contains_block(node, &ctx.inherited.child(&node_used))?
+                {
                     push_mixed_inline(
                         node,
                         index,
@@ -1998,26 +2059,18 @@ fn place_block_child(
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     let ctx = env.ctx;
-    let style = env.style;
-    let child_inherited = ctx.inherited.child(style);
+    let child_inherited = ctx.inherited.child(env.style);
     let used = resolve(element.style, &child_inherited)?;
     if should_break_before(element, &child_inherited, state, ctx, &used)? {
         break_before(state, index, None);
         return Ok(());
     }
-    let inner = if resume_index(ctx.resume) == index {
-        inner_resume(ctx.resume)
-    } else {
-        None
-    };
+    let inner = (resume_index(ctx.resume) == index)
+        .then(|| inner_resume(ctx.resume))
+        .flatten();
     let snapshot = exclusions.clone();
-    let mut laid = layout_child(element, env, exclusions, state, None, inner)?;
-    if inner.is_some() {
-        // Spec: CSS Fragmentation 3 §5.2 and §5.4. A continuation is sliced at the
-        // break: the margin above the break is truncated instead of repeating at
-        // the top of the new fragmentainer.
-        laid.margin_top = Collapse::zero();
-    }
+    let (mut laid, bfc_override) =
+        layout_block_child_box(element, &used, env, exclusions, state, inner)?;
     let at_start = !state.placed_in_flow && state.children.is_empty();
     if laid.break_token.is_some() {
         match fragmentation_plan(&laid, &used, at_start) {
@@ -2058,41 +2111,185 @@ fn place_block_child(
             return Ok(());
         }
     }
-    if let Some(token) = laid.break_token.clone() {
-        // A forced break at the end of the child's own content belongs after the
-        // child, so the parent resumes with the child's next sibling.
-        //
-        // Spec: CSS Fragmentation 3 §3.1 and §3.1.1 (child to parent propagation).
-        let at_content_end = matches!(
-            &token,
-            BreakToken::Block {
-                child_index,
-                inner: None,
-            } if *child_index >= element.children.len()
-        );
-        adopt_child(laid, path_index, used.clear, env, exclusions, state);
-        state.break_token = Some(if at_content_end {
-            BreakToken::Block {
-                child_index: index.saturating_add(1),
-                inner: None,
-            }
-        } else {
-            BreakToken::Block {
-                child_index: index,
-                inner: Some(Box::new(token)),
-            }
-        });
-        return Ok(());
-    }
-    adopt_child(laid, path_index, used.clear, env, exclusions, state);
-    // CSS Break 3: a forced break-after ends this fragmentainer after the box.
-    if used.break_after == BreakMode::Forced && ctx.constraint.fragmentainer_block_size.is_some() {
+    let child_token = laid.break_token.clone();
+    adopt_child_at(
+        laid,
+        path_index,
+        used.clear,
+        env,
+        exclusions,
+        state,
+        bfc_override,
+    );
+    if let Some(token) = child_token {
+        state.break_token = Some(propagate_child_break_token(
+            token,
+            element.children.len(),
+            index,
+        ));
+    } else if used.break_after == BreakMode::Forced
+        && ctx.constraint.fragmentainer_block_size.is_some()
+    {
+        // CSS Break 3: a forced break-after ends this fragmentainer after the box.
         state.break_token = Some(BreakToken::Block {
             child_index: index.saturating_add(1),
             inner: None,
         });
     }
     Ok(())
+}
+
+fn layout_block_child_box(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    env: &BoxEnv<'_>,
+    exclusions: &mut ExclusionSpace,
+    state: &FlowState,
+    inner: Option<&BreakToken>,
+) -> Result<(LaidBox, Option<(f64, f64)>), LayoutError> {
+    let (mut laid, bfc_override) = if !exclusions.is_empty()
+        && establishes_bfc(used, Role::InFlow)
+        && inner.is_none()
+        && env.ctx.constraint.fragmentainer_block_size.is_none()
+    {
+        layout_bfc_avoiding_floats(element, used, env, exclusions, state)?
+    } else {
+        (
+            layout_child(element, env, exclusions, state, None, inner)?,
+            None,
+        )
+    };
+    if inner.is_some() {
+        // Spec: CSS Fragmentation 3 §5.2 and §5.4. A continuation is sliced at the
+        // break: the margin above the break is truncated instead of repeating at
+        // the top of the new fragmentainer.
+        laid.margin_top = Collapse::zero();
+    }
+    Ok((laid, bfc_override))
+}
+
+/// Spec: CSS Fragmentation 3 §3.1 and §3.1.1 (child to parent propagation).
+/// A forced break at the end of the child's own content belongs after the
+/// child, so the parent resumes with the child's next sibling.
+fn propagate_child_break_token(token: BreakToken, child_count: usize, index: usize) -> BreakToken {
+    let at_content_end = matches!(
+        &token,
+        BreakToken::Block {
+            child_index,
+            inner: None,
+        } if *child_index >= child_count
+    );
+    if at_content_end {
+        BreakToken::Block {
+            child_index: index.saturating_add(1),
+            inner: None,
+        }
+    } else {
+        BreakToken::Block {
+            child_index: index,
+            inner: Some(Box::new(token)),
+        }
+    }
+}
+
+/// Spec: CSS 2.2 §9.5. An in-flow box that establishes a new block formatting
+/// context must not overlap the margin box of any float in the enclosing BFC.
+/// Narrow the box to fit beside floats when space permits, or move it down
+/// below floats until its border box fits without overlap.
+fn layout_bfc_avoiding_floats(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    env: &BoxEnv<'_>,
+    exclusions: &ExclusionSpace,
+    state: &FlowState,
+) -> Result<(LaidBox, Option<(f64, f64)>), LayoutError> {
+    let ctx = env.ctx;
+    let style = env.style;
+    let metrics = env.metrics;
+    let bfc_origin = env.bfc_origin;
+    let content_left = bfc_origin.0 + style.border.left + metrics.padding.left;
+    let content_right = content_left + metrics.solved.content;
+    let own_margin_top = Collapse::from_margin(
+        margin_px(
+            &used.margin.top,
+            used.font_size,
+            used.root_font_size,
+            metrics.solved.content,
+        )
+        .unwrap_or(0.0),
+    );
+    let collapse_top =
+        !establishes_bfc(style, ctx.role) && style.border.top <= EPS && metrics.padding.top <= EPS;
+    let hypothetical = state.cursor + state.pending.adjoin(own_margin_top).size();
+    let clear_limit = exclusions.clear_limit(used.clear);
+    let separated = used.clear != Clear::None
+        && clear_limit > EPS
+        && bfc_origin.1 + hypothetical + EPS < clear_limit;
+    let initial_border_y = if !state.placed_in_flow && collapse_top && !separated {
+        state.cursor
+    } else if separated {
+        (state.cursor + state.pending.size() + own_margin_top.size())
+            .max(clear_limit - bfc_origin.1)
+    } else {
+        hypothetical
+    };
+    let mut y_bfc = bfc_origin.1 + initial_border_y;
+    let max_steps = exclusions.len().saturating_add(2);
+    for _ in 0..max_steps {
+        let (band_left, band_right) =
+            exclusions.band_unclamped(y_bfc, 1.0, content_left, content_right);
+        if band_left > band_right + EPS {
+            if let Some(next) = exclusions.next_bottom(y_bfc) {
+                y_bfc = next;
+                continue;
+            }
+            break;
+        }
+        let avail_inline = (band_right - band_left).max(0.0);
+        let constraint = ConstraintSpace {
+            available_inline: avail_inline,
+            available_block: metrics.content_height,
+            percentage_inline_basis: metrics.solved.content,
+            percentage_block_basis: env.child_height_basis(),
+            bfc_inline_offset: band_left,
+            bfc_block_offset: y_bfc,
+            fragmentainer_block_size: None,
+            scroll_inline: 0.0,
+            scroll_block: 0.0,
+        };
+        let mut child_ctx = BlockContext::new(
+            ctx.fonts,
+            &constraint,
+            Role::InFlow,
+            None,
+            ctx.inherited.child(style),
+        );
+        child_ctx.forced_content_height = state.fieldset_content_height;
+        let mut fresh = ExclusionSpace::new();
+        let laid = layout_block(element, &child_ctx, &mut fresh)?;
+        let box_w = laid.fragment.rect.width;
+        let box_h = laid.fragment.rect.height;
+        let (full_left, full_right) =
+            exclusions.band_unclamped(y_bfc, box_h.max(1.0), content_left, content_right);
+        let fits = full_left <= full_right + EPS && full_right - full_left >= box_w - EPS;
+        if fits {
+            let x_in_content = (full_left - content_left) + laid.margin_left;
+            let y_in_parent = y_bfc - bfc_origin.1;
+            return Ok((laid, Some((x_in_content, y_in_parent))));
+        }
+        if let Some(next) = exclusions.next_bottom(y_bfc) {
+            y_bfc = next;
+        } else {
+            let x_in_content = (full_left - content_left).max(0.0) + laid.margin_left;
+            let y_in_parent = y_bfc - bfc_origin.1;
+            return Ok((laid, Some((x_in_content, y_in_parent))));
+        }
+    }
+    let mut fresh = ExclusionSpace::new();
+    let laid = layout_child(element, env, &mut fresh, state, None, None)?;
+    let margin_left = laid.margin_left;
+    let y_in_parent = y_bfc - bfc_origin.1;
+    Ok((laid, Some((margin_left, y_in_parent))))
 }
 
 /// Ends the current fragment before `child_index`.
@@ -2293,13 +2490,37 @@ fn layout_child_in(
     let style = env.style;
     let metrics = env.metrics;
     let bfc_origin = env.bfc_origin;
+    let child_inherited = ctx.inherited.child(style);
+    let child_used = if run.is_none() {
+        Some(resolve(element.style, &child_inherited)?)
+    } else {
+        None
+    };
+    let collapse_top =
+        !establishes_bfc(style, ctx.role) && style.border.top <= EPS && metrics.padding.top <= EPS;
+    let own_top = child_used.as_ref().map_or(Collapse::zero(), |used| {
+        Collapse::from_margin(
+            margin_px(
+                &used.margin.top,
+                used.font_size,
+                used.root_font_size,
+                metrics.solved.content,
+            )
+            .unwrap_or(0.0),
+        )
+    });
+    let bfc_block_y = if !state.placed_in_flow && collapse_top {
+        state.cursor
+    } else {
+        state.cursor + state.pending.adjoin(own_top).size()
+    };
     let constraint = ConstraintSpace {
         available_inline: metrics.solved.content,
         available_block: metrics.content_height,
         percentage_inline_basis: metrics.solved.content,
         percentage_block_basis: env.child_height_basis(),
         bfc_inline_offset: bfc_origin.0 + style.border.left + metrics.padding.left,
-        bfc_block_offset: bfc_origin.1 + state.cursor,
+        bfc_block_offset: bfc_origin.1 + bfc_block_y,
         fragmentainer_block_size: fragmentainer,
         scroll_inline: 0.0,
         scroll_block: 0.0,
@@ -2309,18 +2530,11 @@ fn layout_child_in(
     } else {
         Role::InFlow
     };
-    let mut child_ctx = BlockContext::new(
-        ctx.fonts,
-        &constraint,
-        role,
-        resume,
-        ctx.inherited.child(style),
-    );
+    let mut child_ctx = BlockContext::new(ctx.fonts, &constraint, role, resume, child_inherited);
     child_ctx.forced_content_height = state.fieldset_content_height;
-    if let Some(items) = run {
-        return layout_block_contents(element, &child_ctx, exclusions, Some(items));
-    }
-    let used = resolve(element.style, &child_ctx.inherited)?;
+    let Some(used) = child_used else {
+        return layout_block_contents(element, &child_ctx, exclusions, run);
+    };
     if establishes_bfc(&used, Role::InFlow) {
         let mut fresh = ExclusionSpace::new();
         layout_block(element, &child_ctx, &mut fresh)
@@ -2330,12 +2544,24 @@ fn layout_child_in(
 }
 
 fn adopt_child(
+    laid: LaidBox,
+    child_index: Option<usize>,
+    clear: crate::exclusion::Clear,
+    env: &BoxEnv<'_>,
+    exclusions: &ExclusionSpace,
+    state: &mut FlowState,
+) {
+    adopt_child_at(laid, child_index, clear, env, exclusions, state, None);
+}
+
+fn adopt_child_at(
     mut laid: LaidBox,
     child_index: Option<usize>,
     clear: crate::exclusion::Clear,
     env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &mut FlowState,
+    bfc_override: Option<(f64, f64)>,
 ) {
     if let Some(index) = child_index {
         for container in &mut laid.containers {
@@ -2349,8 +2575,15 @@ fn adopt_child(
     let bfc_y = env.bfc_origin.1;
     let collapse_top =
         !establishes_bfc(style, role) && style.border.top <= EPS && metrics.padding.top <= EPS;
-    let border_y = flow_border_y(state, &laid, clear, collapse_top, style, bfc_y, exclusions);
-    let x = style.border.left + metrics.padding.left + laid.margin_left;
+    let mut border_y = flow_border_y(state, &laid, clear, collapse_top, style, bfc_y, exclusions);
+    let mut x = style.border.left + metrics.padding.left + laid.margin_left;
+    if let Some((x_in_content, min_y)) = bfc_override {
+        x = style.border.left + metrics.padding.left + x_in_content;
+        if min_y > border_y + EPS {
+            border_y = min_y;
+            state.cursor = border_y + laid.fragment.rect.height;
+        }
+    }
     if let Some(index) = child_index {
         for (mut path, mut anchor) in laid.static_anchors {
             path.insert(0, index);
@@ -3681,7 +3914,11 @@ enum IntrinsicPx {
 /// A specified length with no percentage basis, for the block intrinsic.
 fn definite_intrinsic(spec: &Specified, used: &UsedStyle) -> IntrinsicPx {
     match spec {
-        Specified::Auto | Specified::None => IntrinsicPx::Auto,
+        Specified::Auto
+        | Specified::None
+        | Specified::MinContent
+        | Specified::MaxContent
+        | Specified::FitContent => IntrinsicPx::Auto,
         Specified::Length(length) => {
             match resolve_length(length, used.font_size, used.root_font_size, None) {
                 Some(px) => IntrinsicPx::Px(px),
@@ -4027,6 +4264,145 @@ pub(crate) fn layout_in_context_adopted(
     layout_block(element, &ctx, &mut exclusions)
 }
 
+/// Accumulates min-content and max-content across consecutive inline runs and
+/// non-atomic inline descendants while threading CSS Text 3 §4.1.1 white-space
+/// collapsing state.
+struct InlineIntrinsicAcc {
+    collapse: inline::CollapseState,
+    min_content: f64,
+    line_max: f64,
+    best_max: f64,
+    pending_space: f64,
+    block_min: f64,
+    block_max: f64,
+    saw_block: bool,
+}
+
+impl InlineIntrinsicAcc {
+    fn new() -> Self {
+        Self {
+            collapse: inline::CollapseState::new(),
+            min_content: 0.0,
+            line_max: 0.0,
+            best_max: 0.0,
+            pending_space: 0.0,
+            block_min: 0.0,
+            block_max: 0.0,
+            saw_block: false,
+        }
+    }
+
+    fn push_text(
+        &mut self,
+        text: &str,
+        style: &UsedStyle,
+        fonts: &FontSet,
+    ) -> Result<(), LayoutError> {
+        let measured = inline::measure_text_in_context(text, style, fonts, &mut self.collapse)?;
+        if !measured.emitted {
+            return Ok(());
+        }
+        let body = (measured.max_content - measured.trailing_space).max(0.0);
+        if body <= EPS {
+            self.pending_space += measured.trailing_space;
+        } else {
+            self.line_max += self.pending_space + body;
+            self.pending_space = measured.trailing_space;
+            self.min_content = self.min_content.max(measured.min_content);
+        }
+        Ok(())
+    }
+
+    fn push_atomic(&mut self, min: f64, max: f64) {
+        self.line_max += self.pending_space + max;
+        self.pending_space = 0.0;
+        self.min_content = self.min_content.max(min);
+        self.collapse.note_content();
+    }
+
+    fn push_inline_edge(&mut self, px: f64) {
+        if px > EPS {
+            self.line_max += self.pending_space + px;
+            self.pending_space = 0.0;
+            self.collapse.note_content();
+        }
+    }
+
+    fn note_block(&mut self, min: f64, max: f64) {
+        self.saw_block = true;
+        self.block_min = self.block_min.max(min);
+        self.block_max = self.block_max.max(max);
+    }
+
+    fn flush_line(&mut self) {
+        self.best_max = self.best_max.max(self.line_max);
+        self.line_max = 0.0;
+        self.pending_space = 0.0;
+        self.collapse.note_break();
+    }
+
+    fn finish(mut self) -> (f64, f64) {
+        self.flush_line();
+        let inline_min = self.min_content;
+        let inline_max = self.best_max.max(self.min_content);
+        if self.saw_block {
+            (
+                self.block_min.max(inline_min),
+                self.block_max.max(inline_max),
+            )
+        } else {
+            (inline_min, inline_max)
+        }
+    }
+}
+
+fn collect_inline_intrinsic(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+    acc: &mut InlineIntrinsicAcc,
+) -> Result<(), LayoutError> {
+    let next = inherited.child(used);
+    for child in &element.children {
+        match child {
+            Node::Text(text) => acc.push_text(text, used, fonts)?,
+            Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &next)?;
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
+                    continue;
+                }
+                if nested_used.float_side.is_none() && is_block_level(nested_used.display) {
+                    acc.flush_line();
+                    let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                    acc.note_block(min, max);
+                } else if nested_used.float_side.is_none() && nested_used.display == Display::Inline
+                {
+                    if nested.name.eq_ignore_ascii_case("br") {
+                        acc.flush_line();
+                        continue;
+                    }
+                    let font = nested_used.font_size;
+                    let root = nested_used.root_font_size;
+                    let lead = nested_used.border.left
+                        + padding_px(&nested_used.padding.left, font, root, 0.0)
+                        + margin_px(&nested_used.margin.left, font, root, 0.0).unwrap_or(0.0);
+                    let tail = nested_used.border.right
+                        + padding_px(&nested_used.padding.right, font, root, 0.0)
+                        + margin_px(&nested_used.margin.right, font, root, 0.0).unwrap_or(0.0);
+                    acc.push_inline_edge(lead);
+                    collect_inline_intrinsic(nested, &nested_used, fonts, &next, acc)?;
+                    acc.push_inline_edge(tail);
+                } else {
+                    let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                    acc.push_atomic(min, max);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn content_intrinsic(
     element: &ElementNode<'_>,
     fonts: &FontSet,
@@ -4036,41 +4412,9 @@ pub(crate) fn content_intrinsic(
         return Ok((0.0, 0.0));
     }
     let used = resolve(element.style, inherited)?;
-    let next = inherited.child(&used);
-    let mut block_min = 0.0_f64;
-    let mut block_max = 0.0_f64;
-    let mut inline_min = 0.0_f64;
-    let mut inline_max = 0.0_f64;
-    let mut saw_block = false;
-    for child in &element.children {
-        match child {
-            Node::Text(text) => {
-                let (min, max) = inline::measure_text(text, &used, fonts)?;
-                inline_min = inline_min.max(min);
-                inline_max += max;
-            }
-            Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &next)?;
-                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
-                    continue;
-                }
-                let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
-                if nested_used.float_side.is_none() && is_block_level(nested_used.display) {
-                    saw_block = true;
-                    block_min = block_min.max(min);
-                    block_max = block_max.max(max);
-                } else {
-                    inline_min = inline_min.max(min);
-                    inline_max += max;
-                }
-            }
-        }
-    }
-    if saw_block {
-        Ok((block_min.max(inline_min), block_max.max(inline_max)))
-    } else {
-        Ok((inline_min, inline_max))
-    }
+    let mut acc = InlineIntrinsicAcc::new();
+    collect_inline_intrinsic(element, &used, fonts, inherited, &mut acc)?;
+    Ok(acc.finish())
 }
 
 pub(crate) fn margin_box_intrinsic(

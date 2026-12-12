@@ -63,13 +63,7 @@ pub(super) fn paint(
     } else {
         rect.x0 - em / 2.0 - size
     };
-    let center = fragment
-        .children
-        .iter()
-        .find(|child| matches!(child.kind, FragmentKind::Line))
-        .map_or(rect.y0 + em / 2.0, |line| {
-            line.rect.y + line.rect.height / 2.0
-        });
+    let center = first_line_center(fragment).unwrap_or(rect.y0 + em / 2.0);
     let bounds = BoxRect {
         x0: left,
         x1: left + size,
@@ -93,4 +87,24 @@ pub(super) fn paint(
         return;
     }
     items.push(fill_item(slot, path.finish(), ink));
+}
+
+/// Vertical midpoint of the first in-flow line box inside a list item.
+///
+/// Spec: CSS Lists 3 §3.1 / CSS 2.2 §12.5.1. An outside marker aligns with
+/// the first line box of its principal box, descending through in-flow block
+/// children when the list item starts with a block rather than a direct line.
+fn first_line_center(fragment: &Fragment) -> Option<f64> {
+    for child in &fragment.children {
+        match child.kind {
+            FragmentKind::Line => return Some(child.rect.y + child.rect.height / 2.0),
+            FragmentKind::Block | FragmentKind::AnonymousBlock => {
+                if let Some(center) = first_line_center(child) {
+                    return Some(center);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

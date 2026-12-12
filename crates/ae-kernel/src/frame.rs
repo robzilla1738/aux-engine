@@ -73,6 +73,18 @@ impl FrameBox {
         self.y
     }
 
+    /// Width in CSS pixels.
+    #[must_use]
+    pub const fn width(self) -> f32 {
+        self.width
+    }
+
+    /// Height in CSS pixels.
+    #[must_use]
+    pub const fn height(self) -> f32 {
+        self.height
+    }
+
     /// Whether `point` lies in the half-open box.
     #[must_use]
     pub fn contains(self, x: f32, y: f32) -> bool {
@@ -215,6 +227,66 @@ impl FrameTree {
     /// Returns [`FrameError::MissingFrame`] when `frame` is unknown.
     pub fn cluster(&self, frame: FrameId) -> Result<&AgentClusterKey, FrameError> {
         Ok(&self.frame(frame)?.cluster)
+    }
+
+    /// Box of `frame` in its parent's content coordinates.
+    ///
+    /// # Errors
+    /// Returns [`FrameError::MissingFrame`] when `frame` is unknown.
+    pub fn frame_box(&self, frame: FrameId) -> Result<FrameBox, FrameError> {
+        Ok(self.frame(frame)?.box_in_parent)
+    }
+
+    /// Rebinds `frame` to a newly navigated `(process_id, cluster)` document,
+    /// detaching any descendant subframes from the superseded document.
+    ///
+    /// # Errors
+    /// Returns [`FrameError::MissingFrame`] when `frame` is unknown.
+    pub fn rebind_frame(
+        &mut self,
+        frame: FrameId,
+        process_id: ProcessId,
+        cluster: AgentClusterKey,
+    ) -> Result<Vec<FrameId>, FrameError> {
+        let _ = self.frame(frame)?;
+        let detached = self.detach_descendants(frame);
+        let record = self.frame_mut(frame)?;
+        record.process_id = process_id;
+        record.cluster = cluster;
+        record.scroll_x = 0.0;
+        record.scroll_y = 0.0;
+        record.focusables.clear();
+        if self.focused.frame_id == frame || detached.contains(&self.focused.frame_id) {
+            self.focused = FocusTarget {
+                frame_id: frame,
+                process_id,
+                local_id: 0,
+            };
+        }
+        Ok(detached)
+    }
+
+    /// Replaces `old_process_id` with `new_process_id` across every frame owned
+    /// by a crashed renderer without disturbing parent or sibling processes.
+    pub fn replace_process(
+        &mut self,
+        old_process_id: ProcessId,
+        new_process_id: ProcessId,
+    ) -> Vec<FrameId> {
+        let mut updated = Vec::new();
+        for (&frame_id, record) in &mut self.frames {
+            if record.process_id == old_process_id {
+                record.process_id = new_process_id;
+                record.focusables.clear();
+                updated.push(frame_id);
+            }
+        }
+        updated.sort();
+        if self.focused.process_id == old_process_id {
+            self.focused.process_id = new_process_id;
+            self.focused.local_id = 0;
+        }
+        updated
     }
 
     /// Attaches a child frame. The child keeps its own process id.
@@ -517,6 +589,24 @@ impl FrameTree {
     fn frame_mut(&mut self, id: FrameId) -> Result<&mut FrameRecord, FrameError> {
         self.frames.get_mut(&id).ok_or(FrameError::MissingFrame)
     }
+
+    fn detach_descendants(&mut self, parent: FrameId) -> Vec<FrameId> {
+        let mut removed = Vec::new();
+        let Some(direct) = self.children.remove(&parent) else {
+            return removed;
+        };
+        let mut stack = direct;
+        while let Some(id) = stack.pop() {
+            if let Some(grandchildren) = self.children.remove(&id) {
+                stack.extend(grandchildren);
+            }
+            if self.frames.remove(&id).is_some() {
+                removed.push(id);
+            }
+        }
+        removed.sort();
+        removed
+    }
 }
 
 fn finite(x: f32, y: f32) -> Result<(), FrameError> {
@@ -617,6 +707,37 @@ mod tests {
         assert!(frames.set_scroll(FrameId::new(1), f32::NAN, 0.0).is_err());
         assert!(bits_eq(frames.hit_test(0.0, 0.0)?.content_y, before));
         assert!(FrameBox::new(0.0, 0.0, 0.0, 10.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replace_process_and_rebind_frame_preserve_survivors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut frames = tree()?;
+        let child_box = frames.frame_box(FrameId::new(2))?;
+        assert!(bits_eq(child_box.width(), 100.0));
+        assert!(bits_eq(child_box.height(), 50.0));
+
+        frames.set_focusables(FrameId::new(2), &[11])?;
+        let focused = frames.focus_next()?;
+        assert_eq!(focused.frame_id, FrameId::new(2));
+        assert_eq!(focused.process_id, ProcessId::new(2));
+
+        let updated = frames.replace_process(ProcessId::new(2), ProcessId::new(9));
+        assert_eq!(updated, vec![FrameId::new(2)]);
+        assert_eq!(frames.process_id(FrameId::new(1))?, ProcessId::new(1));
+        assert_eq!(frames.process_id(FrameId::new(2))?, ProcessId::new(9));
+        assert_eq!(frames.process_id(FrameId::new(3))?, ProcessId::new(3));
+        assert_eq!(frames.focused().process_id, ProcessId::new(9));
+        assert_eq!(frames.focused().local_id, 0);
+
+        let detached =
+            frames.rebind_frame(FrameId::new(1), ProcessId::new(4), site_key("next.test")?)?;
+        assert_eq!(detached, vec![FrameId::new(2), FrameId::new(3)]);
+        assert!(frames.process_id(FrameId::new(2)).is_err());
+        assert_eq!(frames.hit_test(15.0, 25.0)?.process_id, ProcessId::new(4));
+        assert_eq!(frames.focused().frame_id, FrameId::new(1));
+        assert_eq!(frames.focused().process_id, ProcessId::new(4));
         Ok(())
     }
 }

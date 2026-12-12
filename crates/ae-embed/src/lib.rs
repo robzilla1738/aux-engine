@@ -17,11 +17,13 @@ mod json;
 pub mod sdk;
 
 use std::cell::Ref;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ae_a11y::{
     AccessibleNode, Attribute, Snapshot, SnapshotError, SnapshotNode, accessibility_tree,
 };
+use ae_base::NodeSlot;
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
 pub use ae_devtools::{GcConfig, GcHeapStats};
 use ae_dom::{Document, DomError};
@@ -162,28 +164,41 @@ impl Embed {
         self.document.as_ref().map(|document| document.borrow())
     }
 
+    /// Applies an embedder interaction (focus, form input, editing, or
+    /// selection) to the live document and re-syncs the accessibility snapshot.
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the session has no document, the document is
+    /// borrowed elsewhere, `mutate` fails, or the rebuilt snapshot is rejected.
+    pub fn with_document_mut<T>(
+        &mut self,
+        mutate: impl FnOnce(&mut Document) -> Result<T, DomError>,
+    ) -> Result<T, EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Err(EmbedError::Response("embed has no document".to_owned()));
+        };
+        let value = {
+            let mut borrowed = document
+                .try_borrow_mut()
+                .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+            mutate(&mut borrowed).map_err(EmbedError::Document)?
+        };
+        self.sync_snapshot_from_document()?;
+        Ok(value)
+    }
+
     /// Replaces the live document by parsing `html` (WHATWG HTML §13.2).
     ///
     /// JavaScript state in the session realm survives; the DOM tree is
     /// replaced and the accessibility snapshot re-syncs, so
     /// [`accessible_names`](Self::accessible_names) follows the new document.
-    /// Used by [`sdk::WebView::navigate_html`]..
+    /// Used by [`sdk::WebView::navigate_html`].
     ///
     /// # Errors
     /// The session has no document, the document is borrowed elsewhere, or
     /// the HTML tree could not be installed.
     pub fn load_html(&mut self, html: &str) -> Result<(), EmbedError> {
-        let Some(document) = self.document.as_ref() else {
-            return Err(EmbedError::Response("embed has no document".to_owned()));
-        };
-        let mut borrowed = document
-            .try_borrow_mut()
-            .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
-        borrowed
-            .set_document_html(html)
-            .map_err(EmbedError::Document)?;
-        drop(borrowed);
-        self.sync_snapshot_from_document()
+        self.with_document_mut(|document| document.set_document_html(html))
     }
 
     /// Rebuilds the accessibility snapshot from the live document.
@@ -205,10 +220,43 @@ impl Embed {
         let borrowed = document
             .try_borrow()
             .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
-        let nodes = snapshot_nodes(&borrowed).map_err(EmbedError::Document)?;
+        let (nodes, _) = snapshot_nodes_with_slots(&borrowed).map_err(EmbedError::Document)?;
         drop(borrowed);
         self.snapshot = Snapshot::new(nodes).map_err(EmbedError::Snapshot)?;
         Ok(())
+    }
+
+    /// Current accessibility [`Snapshot`] synchronized from the live document.
+    #[must_use]
+    pub const fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Full [`AccessibleNode`] hierarchy computed from the current snapshot.
+    #[must_use]
+    pub fn accessibility_tree(&self) -> Vec<AccessibleNode> {
+        accessibility_tree(&self.snapshot)
+    }
+
+    /// Recomputes the [`AccessibleNode`] tree alongside the 1-to-1 mapping from
+    /// snapshot node id (`AccessibleNode::id`) to the live DOM [`NodeSlot`].
+    ///
+    /// # Errors
+    /// Returns [`EmbedError`] when the session has no document, the document is
+    /// busy, or snapshot construction fails.
+    pub fn accessibility_tree_with_slots(
+        &self,
+    ) -> Result<(Vec<AccessibleNode>, BTreeMap<u32, NodeSlot>), EmbedError> {
+        let Some(document) = self.document.as_ref() else {
+            return Err(EmbedError::Response("embed has no document".to_owned()));
+        };
+        let borrowed = document
+            .try_borrow()
+            .map_err(|_| EmbedError::Response("document is busy".to_owned()))?;
+        let (nodes, slots) = snapshot_nodes_with_slots(&borrowed).map_err(EmbedError::Document)?;
+        drop(borrowed);
+        let snapshot = Snapshot::new(nodes).map_err(EmbedError::Snapshot)?;
+        Ok((accessibility_tree(&snapshot), slots))
     }
 
     /// Accessible names from [`accessibility_tree`], in tree order.
@@ -395,14 +443,18 @@ fn exception_text(details: &Json) -> String {
         .to_owned()
 }
 
-/// Walks `document` and records one snapshot node per element and text node.
+/// Walks `document` and records one snapshot node per element and text node,
+/// together with the 1-to-1 [`NodeSlot`] map.
 ///
 /// Elements keep their local name and every attribute; text nodes keep their
 /// character data under `#text`. All other node types only forward their
 /// parent link to their children. Ids start at 1 (0 is reserved) in
 /// document order, so every parent precedes its children.
-fn snapshot_nodes(document: &Document) -> Result<Vec<SnapshotNode>, DomError> {
+fn snapshot_nodes_with_slots(
+    document: &Document,
+) -> Result<(Vec<SnapshotNode>, BTreeMap<u32, NodeSlot>), DomError> {
     let mut nodes = Vec::new();
+    let mut slots = BTreeMap::new();
     let mut stack = vec![(document.root(), None)];
     let mut next_id: u32 = 1;
     while let Some((slot, parent)) = stack.pop() {
@@ -424,6 +476,7 @@ fn snapshot_nodes(document: &Document) -> Result<Vec<SnapshotNode>, DomError> {
                         value: attribute.value,
                     });
                 }
+                slots.insert(id, slot);
                 nodes.push(SnapshotNode {
                     id,
                     parent,
@@ -436,6 +489,7 @@ fn snapshot_nodes(document: &Document) -> Result<Vec<SnapshotNode>, DomError> {
                 }
             }
             3 => {
+                slots.insert(id, slot);
                 nodes.push(SnapshotNode {
                     id,
                     parent,
@@ -451,7 +505,7 @@ fn snapshot_nodes(document: &Document) -> Result<Vec<SnapshotNode>, DomError> {
             }
         }
     }
-    Ok(nodes)
+    Ok((nodes, slots))
 }
 
 fn description_text(remote: &Json) -> String {
@@ -708,6 +762,29 @@ mod tests {
     fn accessible_names_use_aria_label() -> Result<(), String> {
         let embed = button_snapshot("Save").map_err(|error| error.to_string())?;
         assert_eq!(embed.accessible_names(), vec!["Save".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn accessibility_tree_with_slots_maps_live_nodes() -> Result<(), String> {
+        let mut embed = Embed::empty().map_err(|error| error.to_string())?;
+        embed
+            .load_html("<!doctype html><html><body><button id=\"save\">Save</button></body></html>")
+            .map_err(|error| error.to_string())?;
+        let (tree, slots) = embed
+            .accessibility_tree_with_slots()
+            .map_err(|error| error.to_string())?;
+        assert_ne!(tree.len(), 0);
+        let doc = embed.document().ok_or("no document")?;
+        let root_a11y = &tree[0];
+        let slot = slots
+            .get(&root_a11y.id)
+            .copied()
+            .ok_or("missing root slot")?;
+        assert_eq!(
+            doc.element_local_name(slot).map_err(|e| e.to_string())?,
+            "html"
+        );
         Ok(())
     }
 }

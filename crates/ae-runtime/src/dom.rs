@@ -123,12 +123,21 @@ impl DocumentMeta {
 /// Cloning shares the same documents: an embedder can install one handle in a
 /// realm and keep another for devtools bridges. Document 0 is the realm's
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
-#[derive(Clone, Debug)]
-pub struct RuntimeDomHost {
-    pub(crate) view: Rc<dyn DocumentView>,
+#[derive(Debug)]
+pub(crate) struct SharedDocuments {
     documents: Vec<Rc<RefCell<Document>>>,
     /// Per-document [`DocumentMeta`], index-aligned with `documents`.
     meta: Vec<DocumentMeta>,
+    /// Nested browsing contexts (`iframe`, `object`): `(parent_doc, host_slot) -> (source, child_doc)`.
+    nested: std::collections::HashMap<(usize, NodeSlot), (String, usize)>,
+}
+
+pub(crate) type SharedDocumentsRef = Rc<RefCell<SharedDocuments>>;
+
+#[derive(Clone, Debug)]
+pub struct RuntimeDomHost {
+    pub(crate) view: Rc<dyn DocumentView>,
+    shared: SharedDocumentsRef,
     /// The primary document's focused element, `None` while focus rests on the
     /// viewport.
     ///
@@ -171,11 +180,15 @@ impl RuntimeDomHost {
         let body = document.create_element("body")?;
         document.append_child(html, body)?;
         let document = Rc::new(RefCell::new(document));
+        let shared = Rc::new(RefCell::new(SharedDocuments {
+            documents: vec![Rc::clone(&document)],
+            meta: vec![DocumentMeta::html()],
+            nested: std::collections::HashMap::new(),
+        }));
         Ok((
             Self {
                 view: Rc::new(OfflineView),
-                documents: vec![Rc::clone(&document)],
-                meta: vec![DocumentMeta::html()],
+                shared,
                 focused: None,
                 selection_backwards: false,
                 observers: Vec::new(),
@@ -184,30 +197,87 @@ impl RuntimeDomHost {
         ))
     }
 
+    pub(crate) fn shared_documents(&self) -> SharedDocumentsRef {
+        Rc::clone(&self.shared)
+    }
+}
+
+pub(crate) fn pack_primary(slot: NodeSlot) -> u64 {
+    pack(slot)
+}
+
+impl SharedDocuments {
+    pub(crate) fn clear_primary_nested(&mut self) {
+        self.nested.retain(|&(parent_doc, _), _| parent_doc != 0);
+    }
+
+    pub(crate) fn has_nested_source(&self, host_slot: NodeSlot, source: &str) -> bool {
+        self.nested
+            .get(&(0, host_slot))
+            .is_some_and(|(existing, _)| existing == source)
+    }
+
+    pub(crate) fn attach_nested_document(
+        &mut self,
+        host_slot: NodeSlot,
+        source: &str,
+        child_ref: DocumentRef,
+    ) -> Result<(DocumentRef, bool), DomError> {
+        if let Some((existing_source, child_idx)) = self.nested.get(&(0, host_slot))
+            && existing_source == source
+            && let Some(doc) = self.documents.get(*child_idx)
+        {
+            return Ok((Rc::clone(doc), false));
+        }
+        if self.documents.len() >= MAX_DOCUMENTS {
+            return Err(DomError::InvalidState);
+        }
+        let child_idx = self.documents.len();
+        self.documents.push(Rc::clone(&child_ref));
+        self.meta.push(DocumentMeta::html());
+        self.nested
+            .insert((0, host_slot), (source.to_owned(), child_idx));
+        Ok((child_ref, true))
+    }
+}
+
+impl RuntimeDomHost {
     /// Appends `document` and returns its document-node handle.
     fn push(&mut self, document: Document, meta: DocumentMeta) -> Result<u64, DomHostError> {
-        if self.documents.len() >= MAX_DOCUMENTS {
+        let mut shared = self
+            .shared
+            .try_borrow_mut()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        if shared.documents.len() >= MAX_DOCUMENTS {
             return Err(DomHostError::Host(
                 "this realm already owns the maximum number of documents".to_owned(),
             ));
         }
-        let index = self.documents.len();
+        let index = shared.documents.len();
         let root = document.root();
-        self.documents.push(Rc::new(RefCell::new(document)));
-        self.meta.push(meta);
+        shared.documents.push(Rc::new(RefCell::new(document)));
+        shared.meta.push(meta);
         Ok(pack_in(index, root))
     }
 
     /// Metadata for the document at `index`, or `NotFoundError`.
-    fn meta_at(&self, index: usize) -> Result<&DocumentMeta, DomHostError> {
-        self.meta.get(index).ok_or_else(|| {
+    fn meta_at(&self, index: usize) -> Result<DocumentMeta, DomHostError> {
+        let shared = self
+            .shared
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        shared.meta.get(index).cloned().ok_or_else(|| {
             DomHostError::NotFound("node handle names an unknown document".to_owned())
         })
     }
 
     /// The document at `index`, or `NotFoundError` for a forged handle.
-    fn document_at(&self, index: usize) -> Result<&DocumentRef, DomHostError> {
-        self.documents.get(index).ok_or_else(|| {
+    fn document_at(&self, index: usize) -> Result<DocumentRef, DomHostError> {
+        let shared = self
+            .shared
+            .try_borrow()
+            .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+        shared.documents.get(index).cloned().ok_or_else(|| {
             DomHostError::NotFound("node handle names an unknown document".to_owned())
         })
     }
@@ -846,6 +916,26 @@ impl DomHost for RuntimeDomHost {
             .map(|contents| contents.map(|fragment| pack_in(index, fragment)))
     }
 
+    fn content_document(&mut self, element: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(element);
+        let connected = self.read_at(index, |document| document.is_connected(slot))?;
+        if !connected {
+            return Ok(None);
+        }
+        let child_index = {
+            let shared = self
+                .shared
+                .try_borrow()
+                .map_err(|_| DomHostError::Host("document table is busy".to_owned()))?;
+            shared.nested.get(&(index, slot)).map(|(_, child)| *child)
+        };
+        let Some(child_index) = child_index else {
+            return Ok(None);
+        };
+        let root = self.read_at(child_index, |document| Ok(document.root()))?;
+        Ok(Some(pack_in(child_index, root)))
+    }
+
     fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
         self.read(Document::doctype).map(|found| found.map(pack))
     }
@@ -1224,7 +1314,7 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn handle_of_document(&mut self) -> u64 {
-        let root = self.documents[0].borrow().root();
+        let root = self.shared.borrow().documents[0].borrow().root();
         pack(root)
     }
 
@@ -1272,7 +1362,12 @@ impl DomHost for RuntimeDomHost {
     }
 
     fn set_focused_element(&mut self, handle: Option<u64>) -> Result<(), DomHostError> {
-        self.focused = handle.map(slot_of);
+        let slot = handle.map(slot_of);
+        self.focused = slot;
+        self.with(|document| {
+            document.set_focused_element(slot);
+            Ok(())
+        })?;
         Ok(())
     }
 

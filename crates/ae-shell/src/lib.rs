@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+
+//! Standalone headed reference browser library surface (`ae-shell`).
+//!
+//! Pairs [`ae_embed::sdk`] (`Engine`, `StoragePartition`, `WebView`,
+//! `HostSurface`, `ViewDelegate`) with [`ae_kernel`] (`IsolatedSession`,
+//! `FrameTree`, `SessionHistory`, `PartitionRegistry`), [`ae_compositor`]
+//! (`FrameSchedule`, `TileGrid`, Metal offscreen presentation), [`ae_a11y`]
+//! (OOPIF-stitched accessibility tree with layout bounds), and [`ae_dom`]
+//! (focus, form input, `contenteditable`, selection, and clipboard) so the
+//! same interactive browser journey replays deterministically across macOS,
+//! Linux Wayland, and headless targets.
+
+pub mod interactive;
+
+pub use interactive::{
+    A11yBounds, A11yLandmarkSummary, CrashRecoveryReceipt, DomHit, FrameRenderReceipt,
+    HitTargetSummary, InteractionDigest, InteractionError, InteractionStep, InteractionTelemetry,
+    InteractionTrace, InteractiveBrowser, IsolationVerdicts, MemorySnapshot,
+    PartitionIsolationReceipt, ProcessLauncher, SelectionOutcome, StitchedA11yNode,
+    locate_renderer_binary, replay_canonical_journey,
+};

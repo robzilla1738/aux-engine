@@ -54,12 +54,16 @@
 //! locals and the expression stack, so the snapshot is a register file plus
 //! the program counter. There is no separate operand stack to reconstruct.
 
+use std::fmt;
+
 use ae_gc::{Gc, GcField};
 use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
-use crate::cell::{JsCell, KIND_FUNCTION, KIND_STRING};
-use crate::exec::exec_run::{fail_gc, write_slot};
+use crate::cell::{
+    BIND_IMPORT, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_FUNCTION, KIND_STRING, Key,
+};
+use crate::exec::exec_run::{canonical_index, fail_gc, write_slot};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
 };
@@ -85,6 +89,16 @@ pub enum ValueSource {
     /// Constant-pool identifier. Guarded resolution accepts declarative
     /// bindings and own global data properties without running script.
     Name(u32),
+}
+
+impl fmt::Display for ValueSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Register(reg) => write!(formatter, "r{reg}"),
+            Self::Argument(index) => write!(formatter, "arg{index}"),
+            Self::Name(name) => write!(formatter, "name#{name}"),
+        }
+    }
 }
 
 impl ValueSource {
@@ -407,6 +421,52 @@ pub enum BailoutReason {
     Forced,
 }
 
+impl fmt::Display for BailoutReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SourceUnavailable => write!(formatter, "source unavailable"),
+            Self::UnsupportedEqualityOperand { source } => {
+                write!(formatter, "unsupported strict-equality operand ({source})")
+            }
+            Self::RegisterNotInt32 { register } => {
+                write!(formatter, "r{register} is not an int32")
+            }
+            Self::ArgumentNotInt32 { index } => write!(formatter, "arg{index} is not an int32"),
+            Self::NameNotInt32 { name } => write!(formatter, "{name} is not an int32"),
+            Self::NotAnObject => write!(formatter, "receiver is not an object"),
+            Self::MissingOwnProperty { key } => {
+                write!(formatter, "missing own property {key:?}")
+            }
+            Self::AccessorProperty { key } => write!(formatter, "accessor property {key:?}"),
+            Self::PropertyNotInt32 { key } => {
+                write!(formatter, "property {key:?} is not an int32")
+            }
+            Self::PropertyNotWritable { key } => {
+                write!(formatter, "property {key:?} is not writable")
+            }
+            Self::StoreUnsupported { key } => {
+                write!(formatter, "unsupported store target {key:?}")
+            }
+            Self::NotPlainObject { key } => {
+                write!(formatter, "non-plain receiver for property {key:?}")
+            }
+            Self::StoreKeyNotString => write!(formatter, "store key is not a string"),
+            Self::MegamorphicProperty { key } => {
+                write!(formatter, "megamorphic property {key:?}")
+            }
+            Self::CalleeMismatch { source } => write!(formatter, "callee mismatch ({source})"),
+            Self::UnresolvedName { name } => write!(formatter, "unresolved name {name:?}"),
+            Self::ObjectEnvironment { name } => {
+                write!(formatter, "object environment lookup {name:?}")
+            }
+            Self::BindingUnavailable { name } => {
+                write!(formatter, "binding {name:?} unavailable")
+            }
+            Self::Forced => write!(formatter, "forced safepoint bailout"),
+        }
+    }
+}
+
 /// One observed deopt, in execution order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bailout {
@@ -416,6 +476,37 @@ pub struct Bailout {
     pub pc: u32,
     /// Typed reason.
     pub reason: BailoutReason,
+}
+
+impl fmt::Display for Bailout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "fn#{}@pc {}: {}",
+            self.function, self.pc, self.reason
+        )
+    }
+}
+
+/// Per-region execution telemetry from one guarded evaluation epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionExecutionReport {
+    /// Program-local function index inside the compiled script.
+    pub local_function: u32,
+    /// Linked function index inside the realm program.
+    pub linked_function: u32,
+    /// Source-level function name (`None` for the top-level script or anonymous closures).
+    pub function_name: Option<String>,
+    /// First bytecode `pc` replaced by this region.
+    pub start_pc: u32,
+    /// Bytecode `pc` resumed upon region completion.
+    pub return_pc: u32,
+    /// Times execution arrived at `(linked_function, start_pc)` while this region was active.
+    pub entries: u32,
+    /// Entries that passed all guards and ran the compiled leaf to completion.
+    pub completed: u32,
+    /// Guard bailouts observed on this region, in execution order.
+    pub bailouts: Vec<Bailout>,
 }
 
 /// A compiled region the interpreter may call.
@@ -436,13 +527,17 @@ pub trait Tier1Executor {
 pub struct Tier1Execution<T = EvalOutcome> {
     /// Completion or result from this evaluation only.
     pub outcome: T,
-    /// Every deopt observed, in order.
+    /// Every deopt observed across installed regions, in execution order.
     pub bailouts: Vec<Bailout>,
+    /// Total region entry attempts across all installed regions.
+    pub entries: u32,
     /// Number of region entries that ran to completion.
     pub completed: u32,
+    /// Per-region execution telemetry, in installation order.
+    pub regions: Vec<RegionExecutionReport>,
     /// Per property site, in plan order: what its inline cache observed.
     pub property_caches: Vec<PropertyCacheReport>,
-    /// Peak interpreter frame depth observed while the region was installed.
+    /// Peak interpreter frame depth observed while any region was installed.
     ///
     /// This is the frame-growth observable: a frame-elision region replaces a
     /// `Call` with a leaf call, so the depth stays at the caller's while elided
@@ -710,6 +805,8 @@ impl<'gc> GuardedEquality<'gc> {
 
 /// One installed guarded region and its report inside an epoch's [`JitState`].
 pub(crate) struct RegionState {
+    local_function: u32,
+    function_name: Option<String>,
     /// Linked function index whose frame may enter the region.
     function: u32,
     plan: Tier1Region,
@@ -722,69 +819,97 @@ pub(crate) struct RegionState {
     caches: Vec<PropertyCache>,
     /// Consecutive deopts at this site.
     attempts: u32,
+    entries: u32,
     completed: u32,
-    max_frames: u32,
     bailouts: Vec<Bailout>,
     disabled: bool,
 }
 
+pub(crate) type InstalledRegion = (u32, Option<String>, Tier1Region, Box<dyn Tier1Executor>);
+
 impl JitState {
-    /// Installs the region for the next evaluation epoch. One region is active
-    /// at a time; a later install replaces it.
-    pub(crate) fn install_region(
+    /// Installs guarded regions for the next evaluation epoch.
+    pub(crate) fn install_regions(
         &mut self,
-        function: u32,
-        plan: Tier1Region,
-        executor: Box<dyn Tier1Executor>,
+        installed: Vec<InstalledRegion>,
         options: Tier1Options,
     ) {
-        // The caches live for one epoch: a new evaluation starts with empty
-        // sites, so a shape recorded for one realm's objects is never reused.
-        let caches = vec![PropertyCache::new(); plan.guards.len()];
-        self.region = Some(RegionState {
-            function,
-            plan,
-            executor: Some(executor),
-            options,
-            caches,
-            attempts: 0,
-            completed: 0,
-            max_frames: 0,
-            bailouts: Vec::new(),
-            disabled: false,
-        });
+        self.regions.clear();
+        self.region_bailouts.clear();
+        self.region_max_frames = 0;
+        for (local_function, function_name, plan, executor) in installed {
+            // The caches live for one epoch: a new evaluation starts with empty
+            // sites, so a shape recorded for one realm's objects is never reused.
+            let caches = vec![PropertyCache::new(); plan.guards.len()];
+            let function = plan.function;
+            self.regions.push(RegionState {
+                local_function,
+                function_name,
+                function,
+                plan,
+                executor: Some(executor),
+                options,
+                caches,
+                attempts: 0,
+                entries: 0,
+                completed: 0,
+                bailouts: Vec::new(),
+                disabled: false,
+            });
+        }
     }
 
-    /// Removes the region and returns what it observed. The next evaluation
-    /// starts with no guarded entry.
+    /// Removes every installed region and returns what the epoch observed.
     fn take_region_report<T>(&mut self, outcome: T) -> Tier1Execution<T> {
-        let Some(region) = self.region.take() else {
-            // Preparation failed before the interpreter installed a region.
+        if self.regions.is_empty() {
+            self.region_bailouts.clear();
+            self.region_max_frames = 0;
             return Tier1Execution {
                 outcome,
                 bailouts: Vec::new(),
+                entries: 0,
                 completed: 0,
+                regions: Vec::new(),
                 property_caches: Vec::new(),
                 max_frames: 0,
             };
-        };
-        let property_caches = region
-            .plan
-            .guards
-            .iter()
-            .enumerate()
-            .filter_map(|(index, site)| {
-                let (kind, name) = property_site(&site.guard)?;
-                let cache = region.caches.get(index)?;
-                Some(cache.report(site.pc, kind, name))
-            })
-            .collect();
+        }
+        let installed = std::mem::take(&mut self.regions);
+        let bailouts = std::mem::take(&mut self.region_bailouts);
+        let max_frames = std::mem::take(&mut self.region_max_frames);
+        let mut entries = 0_u32;
+        let mut completed = 0_u32;
+        let mut regions = Vec::with_capacity(installed.len());
+        let mut property_caches = Vec::new();
+        for region in installed {
+            entries = entries.saturating_add(region.entries);
+            completed = completed.saturating_add(region.completed);
+            for (index, site) in region.plan.guards.iter().enumerate() {
+                if let Some((kind, name)) = property_site(&site.guard)
+                    && let Some(cache) = region.caches.get(index)
+                {
+                    property_caches.push(cache.report(site.pc, kind, name));
+                }
+            }
+            regions.push(RegionExecutionReport {
+                local_function: region.local_function,
+                linked_function: region.function,
+                function_name: region.function_name,
+                start_pc: region.plan.start_pc,
+                return_pc: region.plan.return_pc,
+                entries: region.entries,
+                completed: region.completed,
+                bailouts: region.bailouts,
+            });
+        }
         Tier1Execution {
             outcome,
-            bailouts: region.bailouts,
-            completed: region.completed,
+            bailouts,
+            entries,
+            completed,
+            regions,
             property_caches,
-            max_frames: region.max_frames,
+            max_frames,
         }
     }
 }
@@ -826,14 +951,7 @@ impl Realm {
         executor: Box<dyn Tier1Executor>,
         options: Tier1Options,
     ) -> Result<Tier1Execution, VmError> {
-        let report = self.eval_tier1_report(source, region, executor, options);
-        Ok(Tier1Execution {
-            outcome: report.outcome?,
-            bailouts: report.bailouts,
-            completed: report.completed,
-            property_caches: report.property_caches,
-            max_frames: report.max_frames,
-        })
+        self.eval_tier1_regions(source, vec![(region.clone(), executor)], options)
     }
 
     /// Runs the same region as [`Realm::eval_tier1`] and retains its counters
@@ -848,28 +966,72 @@ impl Realm {
         executor: Box<dyn Tier1Executor>,
         options: Tier1Options,
     ) -> Tier1Execution<Result<EvalOutcome, VmError>> {
-        let outcome = self.run_tier1(source, region, executor, options);
+        self.eval_tier1_regions_report(source, vec![(region.clone(), executor)], options)
+    }
+
+    /// Evaluates `source` with multiple guarded regions installed simultaneously.
+    ///
+    /// Each `(region, executor)` pair targets a `(function, start_pc)` site in
+    /// `source`. Dormant helpers and bailed prefixes never shadow other
+    /// functions or later fallback return regions.
+    ///
+    /// # Errors
+    /// Returns [`VmError`] for a parse, compile, link, host, or interpreter
+    /// failure.
+    pub fn eval_tier1_regions(
+        &mut self,
+        source: &str,
+        regions: Vec<(Tier1Region, Box<dyn Tier1Executor>)>,
+        options: Tier1Options,
+    ) -> Result<Tier1Execution, VmError> {
+        let report = self.eval_tier1_regions_report(source, regions, options);
+        Ok(Tier1Execution {
+            outcome: report.outcome?,
+            bailouts: report.bailouts,
+            entries: report.entries,
+            completed: report.completed,
+            regions: report.regions,
+            property_caches: report.property_caches,
+            max_frames: report.max_frames,
+        })
+    }
+
+    /// Evaluates `source` with multiple guarded regions installed and retains
+    /// per-region telemetry even if script execution completes abruptly.
+    #[must_use]
+    pub fn eval_tier1_regions_report(
+        &mut self,
+        source: &str,
+        regions: Vec<(Tier1Region, Box<dyn Tier1Executor>)>,
+        options: Tier1Options,
+    ) -> Tier1Execution<Result<EvalOutcome, VmError>> {
+        let outcome = self.run_tier1_regions(source, regions, options);
         // with_interp restores the epoch's JIT state even on a VM error.
-        // Always consume the installed region before the next evaluation.
+        // Always consume installed regions before the next evaluation.
         self.jit.take_region_report(outcome)
     }
 
-    fn run_tier1(
+    fn run_tier1_regions(
         &mut self,
         source: &str,
-        region: &Tier1Region,
-        executor: Box<dyn Tier1Executor>,
+        regions: Vec<(Tier1Region, Box<dyn Tier1Executor>)>,
         options: Tier1Options,
     ) -> Result<EvalOutcome, VmError> {
         let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
         let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
-        if usize::try_from(region.function).map_or(true, |index| index >= compiled.functions.len())
-        {
-            return Err(VmError::Host(format!(
-                "tier-1 region targets function {} of {}",
-                region.function,
-                compiled.functions.len()
-            )));
+        let mut metadata = Vec::with_capacity(regions.len());
+        for (region, _) in &regions {
+            let Some(func) = usize::try_from(region.function)
+                .ok()
+                .and_then(|index| compiled.functions.get(index))
+            else {
+                return Err(VmError::Host(format!(
+                    "tier-1 region targets function {} of {}",
+                    region.function,
+                    compiled.functions.len()
+                )));
+            };
+            metadata.push((region.function, func.name.clone()));
         }
         let compiled_main = compiled.main;
         let constant_base = u32::try_from(self.program.constants.len())
@@ -878,11 +1040,15 @@ impl Realm {
         let base = entry
             .checked_sub(compiled_main)
             .ok_or_else(|| VmError::Host("linked function base underflow".to_owned()))?;
-        let mut plan = region.clone();
-        plan.rebase(base, constant_base)?;
-        let function = plan.function;
+        let mut installed = Vec::with_capacity(regions.len());
+        for ((mut plan, executor), (local_function, function_name)) in
+            regions.into_iter().zip(metadata)
+        {
+            plan.rebase(base, constant_base)?;
+            installed.push((local_function, function_name, plan, executor));
+        }
         self.with_interp(move |vm| {
-            vm.jit.install_region(function, plan, executor, options);
+            vm.jit.install_regions(installed, options);
             vm.run(entry)
         })
     }
@@ -927,37 +1093,39 @@ impl Tier1Region {
 impl<'gc> Interp<'gc> {
     /// The guarded-region half of the one interpreter JIT gate.
     ///
-    /// `Ok(None)` means the region is not applicable here (no region, a
+    /// `Ok(None)` means no installed region is applicable here (no region, a
     /// different function or `pc`, or the site is disabled), so
     /// [`Interp::jit_try_enter`] may try loop OSR. `Ok(Some(true))` means the
-    /// leaf completed and the frame sits on its `Return`; `Ok(Some(false))`
+    /// leaf completed and the frame sits on its `return_pc`; `Ok(Some(false))`
     /// means the frame was rebuilt and Tier 0 resumes at the protected `pc`.
     pub(crate) fn jit_try_region(&mut self) -> Result<Option<bool>, Fail<'gc>> {
-        let depth = u32::try_from(self.frames.len()).unwrap_or(u32::MAX);
-        if let Some(region) = self.jit.region.as_mut() {
-            // Sampled before the region runs, on every step of the evaluation,
-            // so the peak depth is the frame growth the caller can observe.
-            region.max_frames = region.max_frames.max(depth);
+        if self.jit.regions.is_empty() {
+            return Ok(None);
         }
+        let depth = u32::try_from(self.frames.len()).unwrap_or(u32::MAX);
+        // Sampled before any region runs, on every step of the evaluation,
+        // so the peak depth is the frame growth the caller can observe.
+        self.jit.region_max_frames = self.jit.region_max_frames.max(depth);
         let (function, pc) = match self.frames.last() {
             Some(frame) => (frame.func, u32::try_from(frame.pc).unwrap_or(u32::MAX)),
             None => return Ok(None),
         };
+        let Some(region_index) = self.jit.regions.iter().position(|region| {
+            !region.disabled
+                && region.function == function
+                && region.plan.start_pc == pc
+                && region.attempts < region.options.attempts
+                && region.executor.is_some()
+        }) else {
+            return Ok(None);
+        };
         let (plan, options, mut executor, mut caches) = {
-            let Some(region) = self.jit.region.as_mut() else {
-                return Ok(None);
-            };
-            if region.disabled
-                || region.function != function
-                || region.plan.start_pc != pc
-                || region.attempts >= region.options.attempts
-            {
-                return Ok(None);
-            }
+            let region = &mut self.jit.regions[region_index];
             let Some(executor) = region.executor.take() else {
                 return Ok(None);
             };
             region.attempts = region.attempts.saturating_add(1);
+            region.entries = region.entries.saturating_add(1);
             (
                 region.plan.clone(),
                 region.options,
@@ -969,29 +1137,31 @@ impl<'gc> Interp<'gc> {
             )
         };
         let entered = self.jit_enter_region(&plan, options, executor.as_mut(), &mut caches);
-        if let Some(region) = self.jit.region.as_mut() {
+        if let Some(region) = self.jit.regions.get_mut(region_index) {
             region.executor = Some(executor);
             region.caches = caches;
         }
         match entered {
             Ok(RegionEntry::Completed) => {
-                if let Some(region) = self.jit.region.as_mut() {
+                if let Some(region) = self.jit.regions.get_mut(region_index) {
                     region.completed = region.completed.saturating_add(1);
                     region.attempts = 0;
                 }
                 Ok(Some(true))
             }
             Ok(RegionEntry::Bailed { pc, reason }) => {
-                if let Some(region) = self.jit.region.as_mut() {
-                    region.bailouts.push(Bailout {
-                        function,
-                        pc,
-                        reason,
-                    });
+                let bailout = Bailout {
+                    function,
+                    pc,
+                    reason,
+                };
+                if let Some(region) = self.jit.regions.get_mut(region_index) {
+                    region.bailouts.push(bailout.clone());
                     if region.attempts >= region.options.attempts {
                         region.disabled = true;
                     }
                 }
+                self.jit.region_bailouts.push(bailout);
                 Ok(Some(false))
             }
             Err(fail) => Err(fail),
@@ -1249,10 +1419,15 @@ impl<'gc> Interp<'gc> {
                 let Some(cell) = self.receiver(object)? else {
                     return Ok(Err(BailoutReason::NotAnObject));
                 };
-                let value = match self.probe_property(cache, cell, key, PropertySiteKind::Load) {
-                    Ok(Ok((_, value))) => value,
-                    Ok(Err(reason)) => return Ok(Err(reason)),
-                    Err(fail) => return Err(fail),
+                let kind = self.kind(cell)?;
+                let value = match self.probe_exotic_own_property(cell, kind, key)? {
+                    Some(Ok(value)) => value,
+                    Some(Err(reason)) => return Ok(Err(reason)),
+                    None => match self.probe_property(cache, cell, key, PropertySiteKind::Load) {
+                        Ok(Ok((_, value))) => value,
+                        Ok(Err(reason)) => return Ok(Err(reason)),
+                        Err(fail) => return Err(fail),
+                    },
                 };
                 let Some(number) = self.as_number(value) else {
                     return Ok(Err(BailoutReason::PropertyNotInt32 { key: key.clone() }));
@@ -1383,10 +1558,20 @@ impl<'gc> Interp<'gc> {
     /// non-zero edge is re-verified against the heap before it becomes a
     /// capability.
     fn slot_value(&self, cell: Gc<'gc, JsCell>, slot: OwnSlot) -> Result<Val<'gc>, Fail<'gc>> {
-        if slot.edge == 0 {
-            return Ok(Val::bits(slot.imm));
-        }
         let index = usize::try_from(slot.index).unwrap_or(usize::MAX);
+        self.prop_slot_value(cell, index, slot.imm, slot.edge)
+    }
+
+    fn prop_slot_value(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        index: usize,
+        imm: u64,
+        edge: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if edge == 0 {
+            return Ok(Val::bits(imm));
+        }
         let field = self
             .scope
             .read_field(cell, move |object| {
@@ -1396,7 +1581,162 @@ impl<'gc> Interp<'gc> {
                     .map_or(&ABSENT_SLOT_EDGE, |prop| &prop.value.edge)
             })
             .map_err(fail_gc)?;
-        Ok(field.map_or_else(|| Val::bits(slot.imm), Val::from_cell))
+        Ok(field.map_or_else(|| Val::bits(imm), Val::from_cell))
+    }
+
+    fn element_slot_value(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+        imm: u64,
+        edge: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if edge == 0 {
+            return Ok(Val::bits(imm));
+        }
+        let field = self
+            .scope
+            .read_field(cell, move |object| {
+                object
+                    .elements
+                    .get(&index)
+                    .map_or(&ABSENT_SLOT_EDGE, |elem| &elem.slot.edge)
+            })
+            .map_err(fail_gc)?;
+        Ok(field.map_or_else(|| Val::bits(imm), Val::from_cell))
+    }
+
+    /// Spec: ECMA-262 §10.4.2 (Array exotic own `length` and indexed elements) and
+    /// §10.4.4.1 / §10.4.4.3 (Arguments exotic parameter map and own data properties).
+    /// Reads own data properties without running getters, coercions, or prototype walks.
+    fn probe_exotic_own_property(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        kind: u8,
+        key: &str,
+    ) -> Result<Option<Result<Val<'gc>, BailoutReason>>, Fail<'gc>> {
+        if kind == KIND_ARRAY {
+            if key == "length" {
+                let len = self.scope.get(cell).map_err(fail_gc)?.length;
+                return Ok(Some(Ok(Val::number(len))));
+            }
+            let Some(index) = canonical_index(key) else {
+                return Ok(None);
+            };
+            let (prop_hit, elem_hit) = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                let prop_hit = object
+                    .props
+                    .iter()
+                    .enumerate()
+                    .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
+                    .map(|(idx, prop)| {
+                        (
+                            idx,
+                            prop.accessor,
+                            prop.value.imm,
+                            prop.value.edge.raw().raw(),
+                        )
+                    });
+                let elem_hit = object
+                    .elements
+                    .get(&index)
+                    .map(|elem| (elem.slot.imm, elem.slot.edge.raw().raw()));
+                (prop_hit, elem_hit)
+            };
+            if let Some((idx, accessor, imm, edge)) = prop_hit {
+                if accessor {
+                    return Ok(Some(Err(BailoutReason::AccessorProperty {
+                        key: key.to_owned(),
+                    })));
+                }
+                return Ok(Some(Ok(self.prop_slot_value(cell, idx, imm, edge)?)));
+            }
+            if let Some((imm, edge)) = elem_hit {
+                return Ok(Some(Ok(self.element_slot_value(cell, index, imm, edge)?)));
+            }
+            return Ok(Some(Err(BailoutReason::MissingOwnProperty {
+                key: key.to_owned(),
+            })));
+        }
+        if kind == KIND_ARGUMENTS {
+            let index = canonical_index(key);
+            if let Some(index) = index {
+                let env = self
+                    .scope
+                    .read_field(cell, |object| &object.target)
+                    .map_err(fail_gc)?;
+                let mapped_name = self
+                    .scope
+                    .get(cell)
+                    .map_err(fail_gc)?
+                    .keys
+                    .get(value::u32_as_usize(index))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(env) = env
+                    && !mapped_name.is_empty()
+                {
+                    let env_view = self.scope.get(env).map_err(fail_gc)?;
+                    if let Some(binding) = env_view
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.name == mapped_name)
+                    {
+                        if !binding.initialized || binding.kind == BIND_IMPORT {
+                            return Ok(Some(Err(BailoutReason::BindingUnavailable {
+                                name: mapped_name,
+                            })));
+                        }
+                        let resolved = self
+                            .scope
+                            .resolve_field(&binding.slot.edge)
+                            .map_err(fail_gc)?;
+                        let val =
+                            resolved.map_or_else(|| Val::bits(binding.slot.imm), Val::from_cell);
+                        return Ok(Some(Ok(val)));
+                    }
+                }
+            }
+            let (prop_hit, elem_hit) = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                let prop_hit = object
+                    .props
+                    .iter()
+                    .enumerate()
+                    .find(|(_, prop)| matches!(&prop.key, Key::Str(text) if text == key))
+                    .map(|(idx, prop)| {
+                        (
+                            idx,
+                            prop.accessor,
+                            prop.value.imm,
+                            prop.value.edge.raw().raw(),
+                        )
+                    });
+                let elem_hit = index.and_then(|idx| {
+                    object
+                        .elements
+                        .get(&idx)
+                        .map(|elem| (idx, elem.slot.imm, elem.slot.edge.raw().raw()))
+                });
+                (prop_hit, elem_hit)
+            };
+            if let Some((idx, accessor, imm, edge)) = prop_hit {
+                if accessor {
+                    return Ok(Some(Err(BailoutReason::AccessorProperty {
+                        key: key.to_owned(),
+                    })));
+                }
+                return Ok(Some(Ok(self.prop_slot_value(cell, idx, imm, edge)?)));
+            }
+            if let Some((idx, imm, edge)) = elem_hit {
+                return Ok(Some(Ok(self.element_slot_value(cell, idx, imm, edge)?)));
+            }
+            return Ok(Some(Err(BailoutReason::MissingOwnProperty {
+                key: key.to_owned(),
+            })));
+        }
+        Ok(None)
     }
 
     /// The live value a guard inspects, or `None` when the frame does not have

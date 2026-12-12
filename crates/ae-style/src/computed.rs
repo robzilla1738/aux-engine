@@ -293,6 +293,8 @@ pub enum BoxPseudo {
     Before,
     /// `::after`
     After,
+    /// `::first-letter`
+    FirstLetter,
     /// `::details-content`
     DetailsContent,
     /// `::placeholder`
@@ -350,6 +352,20 @@ impl RegisteredColors {
     }
 }
 
+/// Origin of a text run's inline formatting box.
+///
+/// Spec: CSS Display 3 §2.5 and CSS Inline 3 §3 — text inherited through a
+/// boxless `display: contents` ancestor carries inherited properties without
+/// generating an inline box or stretching the enclosing line box.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TextBoxOrigin {
+    /// Ordinary principal or generated box.
+    #[default]
+    Principal,
+    /// Inherited through a boxless `display: contents` ancestor or pseudo-element.
+    BoxlessContents,
+}
+
 /// Computed style for one element (or pseudo-element).
 ///
 /// Spec: CSS Cascade Level 4 §5 — computed values are absolute-keyword/length reduced as far
@@ -358,6 +374,8 @@ impl RegisteredColors {
 pub struct ComputedStyle {
     /// Origin of a tree-abiding pseudo box, if any.
     pub box_pseudo: Option<BoxPseudo>,
+    /// Whether this text run was projected through a boxless `display: contents` ancestor.
+    pub text_box: TextBoxOrigin,
     /// Longhand properties keyed by lowercase property name.
     pub properties: HashMap<String, PropertyValue>,
     /// Custom properties after substitution (inherited or registered-initial values included).
@@ -905,6 +923,24 @@ fn display_keyword(values: &[ComponentValue]) -> Option<String> {
         "inline ruby" | "ruby inline" => "ruby",
         "math block" => "block math",
         "math inline" => "inline math",
+        "block list-item"
+        | "list-item block"
+        | "flow list-item"
+        | "list-item flow"
+        | "block flow list-item"
+        | "block list-item flow"
+        | "flow block list-item"
+        | "flow list-item block"
+        | "list-item block flow"
+        | "list-item flow block" => "list-item",
+        "flow-root list-item"
+        | "list-item flow-root"
+        | "block flow-root list-item"
+        | "block list-item flow-root"
+        | "flow-root block list-item"
+        | "flow-root list-item block"
+        | "list-item block flow-root"
+        | "list-item flow-root block" => "flow-root list-item",
         _ => return Some(keyword),
     };
     Some(canonical.to_owned())

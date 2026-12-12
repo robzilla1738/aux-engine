@@ -1,22 +1,46 @@
-//! Strict W^X publication of a finished leaf.
+//! Strict W^X publication of finished native leaves across macOS `arm64`,
+//! Linux `arm64`, and Linux `x86-64`.
 //!
-//! On Apple Silicon the mapping is `MAP_JIT`. This thread may write the page
-//! only while `pthread_jit_write_protect_np(0)` is in effect, and may execute
-//! it only after the instruction cache is invalidated and write protection is
-//! restored. Other hosts return [`CodegenError::JitUnavailable`].
+//! - On macOS `arm64`, the mapping uses `MAP_JIT`; this thread writes only
+//!   while `pthread_jit_write_protect_np(0)` is active, flushes the instruction
+//!   cache via `__clear_cache`, and restores `pthread_jit_write_protect_np(1)`
+//!   before entering the page.
+//! - On Linux `arm64` and Linux `x86-64`, the mapping is allocated with
+//!   `PROT_READ | PROT_WRITE` (never `PROT_WRITE | PROT_EXEC` simultaneously),
+//!   populated, flushed via `__clear_cache` on `aarch64`, and transitioned to
+//!   `PROT_READ | PROT_EXEC` via `mprotect`.
+//! - Other hosts or cross-compiled foreign-ISA buffers return
+//!   [`CodegenError::JitUnavailable`].
 
 use crate::error::CodegenError;
-use crate::{CompiledCode, check_args};
+use crate::{CompiledCode, TargetArch, check_args};
+
+/// Padding byte placed between `x86-64` leaves (`INT3`) so fallthrough traps
+/// and every subsequent entry point is 16-byte aligned.
+const X86_64_INT3: u8 = 0xCC;
 
 /// A set of straight-line leaves that share a calling convention and inputs.
 ///
 /// Spec: Aux Engine §4 and §14. All leaves are published in one W^X
-/// transition. Only compiler-produced code is accepted, and no executable
-/// address escapes the owner. A loop retains this handle across backedges.
+/// transition. Only compiler-produced code for the host ISA is accepted, and no
+/// executable address escapes the owner. A loop retains this handle across
+/// backedges.
 pub struct PublishedLeaves {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    page: macos::Page,
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    page: unix::Page,
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    )))]
     unavailable: std::convert::Infallible,
     offsets: Vec<usize>,
     arg_count: u8,
@@ -35,29 +59,54 @@ impl PublishedLeaves {
     /// Publishes the complete batch or returns an error without exposing any leaf.
     ///
     /// # Errors
-    /// Rejects empty or misaligned code, inconsistent arities and unavailable JIT mappings.
+    /// Rejects empty or misaligned code, inconsistent arities, foreign-ISA code,
+    /// and unavailable JIT mappings.
     pub fn publish(leaves: &[CompiledCode]) -> Result<Self, CodegenError> {
         let first = leaves.first().ok_or(CodegenError::TruncatedCode)?;
+        let target = first.target();
         let mut offsets = Vec::with_capacity(leaves.len());
         let mut bytes = Vec::new();
         for leaf in leaves {
+            if leaf.target() != target {
+                return Err(CodegenError::JitUnavailable);
+            }
             check_args(first.arg_count(), usize::from(leaf.arg_count()))?;
-            if leaf.bytes().is_empty() || !leaf.bytes().len().is_multiple_of(4) {
-                return Err(CodegenError::TruncatedCode);
+            validate_leaf_bytes(target, leaf.bytes())?;
+            if target == TargetArch::X86_64 && !bytes.is_empty() {
+                let pad = (16 - (bytes.len() % 16)) % 16;
+                bytes.resize(bytes.len() + pad, X86_64_INT3);
             }
             offsets.push(bytes.len());
             bytes.extend_from_slice(leaf.bytes());
         }
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if Some(target) != TargetArch::HOST {
+            return Err(CodegenError::JitUnavailable);
+        }
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ))]
         {
             Ok(Self {
-                page: macos::Page::from_code(&bytes)?,
+                page: unix::Page::from_code(target, &bytes)?,
                 offsets,
                 arg_count: first.arg_count(),
             })
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-        Err(CodegenError::JitUnavailable)
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        )))]
+        {
+            let _ = (offsets, bytes);
+            Err(CodegenError::JitUnavailable)
+        }
     }
 
     /// Calls each leaf in publication order, reusing the immutable mapping.
@@ -66,7 +115,13 @@ impl PublishedLeaves {
     /// Rejects a mismatched argument count before calling any leaf.
     pub fn execute(&self, args: &[u64]) -> Result<Vec<u64>, CodegenError> {
         check_args(self.arg_count, args.len())?;
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ))]
         {
             Ok(self
                 .offsets
@@ -74,22 +129,39 @@ impl PublishedLeaves {
                 .map(|&offset| self.page.invoke(offset, args))
                 .collect())
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        )))]
         match self.unavailable {}
     }
 
-    /// Calls the first leaf without allocating a result vector. A published
-    /// batch is nonempty, and its first instruction is always at offset zero.
+    /// Calls the first leaf without allocating a result vector.
     ///
     /// # Errors
     /// Rejects a mismatched argument count before entering executable memory.
     pub fn execute_first(&self, args: &[u64]) -> Result<u64, CodegenError> {
         check_args(self.arg_count, args.len())?;
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ))]
         {
             Ok(self.page.invoke(0, args))
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        )))]
         match self.unavailable {}
     }
 
@@ -100,32 +172,63 @@ impl PublishedLeaves {
     }
 }
 
-/// Runs `bytes` on the host when a JIT page can be published.
-pub(crate) fn execute(bytes: &[u8], args: &[u64]) -> Result<u64, CodegenError> {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    {
-        Ok(macos::Page::from_code(bytes)?.invoke(0, args))
+pub(crate) fn validate_leaf_bytes(target: TargetArch, bytes: &[u8]) -> Result<(), CodegenError> {
+    if bytes.is_empty() {
+        return Err(CodegenError::TruncatedCode);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    if target == TargetArch::Arm64 && !bytes.len().is_multiple_of(4) {
+        return Err(CodegenError::TruncatedCode);
+    }
+    Ok(())
+}
+
+/// Runs `bytes` for `target` on the host when a strict W^X JIT page can be published.
+pub(crate) fn execute(target: TargetArch, bytes: &[u8], args: &[u64]) -> Result<u64, CodegenError> {
+    validate_leaf_bytes(target, bytes)?;
+    if Some(target) != TargetArch::HOST {
+        return Err(CodegenError::JitUnavailable);
+    }
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
     {
-        let _ = (bytes, args);
+        Ok(unix::Page::from_code(target, bytes)?.invoke(0, args))
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    )))]
+    {
+        let _ = args;
         Err(CodegenError::JitUnavailable)
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-mod macos {
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+mod unix {
     use std::ffi::c_void;
     use std::ptr::NonNull;
+    #[cfg(target_os = "macos")]
     use std::sync::{Mutex, PoisonError};
 
-    use super::CodegenError;
+    use super::{CodegenError, TargetArch, validate_leaf_bytes};
 
-    // SAFETY: libSystem on Apple Silicon exports these symbols. `sysconf` reports
-    // the page size. `mmap` with `MAP_JIT` is the anonymous mapping the kernel will
-    // let this process execute. `pthread_jit_write_protect_np` toggles this thread
-    // between writing and executing that mapping. `sys_icache_invalidate` publishes
-    // the written instruction bytes. `munmap` releases the same region.
+    // SAFETY: The host C runtime (`libSystem` on macOS, `libc` + `libgcc`/`compiler_rt`
+    // on Linux) exports these POSIX virtual-memory and cache-maintenance functions
+    // with the exact C signatures below.
     #[allow(unsafe_code)]
     unsafe extern "C" {
         fn sysconf(name: i32) -> i64;
@@ -138,22 +241,39 @@ mod macos {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
+        #[cfg(target_os = "macos")]
         fn pthread_jit_write_protect_np(enabled: i32);
-        fn sys_icache_invalidate(start: *mut c_void, len: usize);
+        #[cfg(target_os = "linux")]
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        #[cfg(target_arch = "aarch64")]
+        fn __clear_cache(start: *mut c_void, end: *mut c_void);
     }
 
+    #[cfg(target_os = "macos")]
     const SC_PAGESIZE: i32 = 29;
-    const MAP_PRIVATE: i32 = 0x0002;
-    const MAP_ANON: i32 = 0x1000;
-    const MAP_JIT: i32 = 0x0800;
+    #[cfg(target_os = "linux")]
+    const SC_PAGESIZE: i32 = 30;
+
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const PROT_EXEC: i32 = 4;
+    const MAP_PRIVATE: i32 = 0x0002;
+
+    #[cfg(target_os = "macos")]
+    const MAP_ANON_FLAGS: i32 = MAP_PRIVATE | 0x1000 | 0x0800;
+    #[cfg(target_os = "macos")]
+    const INIT_PROT: i32 = PROT_READ | PROT_WRITE | PROT_EXEC;
+
+    #[cfg(target_os = "linux")]
+    const MAP_ANON_FLAGS: i32 = MAP_PRIVATE | 0x0020;
+    #[cfg(target_os = "linux")]
+    const INIT_PROT: i32 = PROT_READ | PROT_WRITE;
 
     type Leaf = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
     const _: () = assert!(std::mem::size_of::<Leaf>() == std::mem::size_of::<*mut u8>());
 
+    #[cfg(target_os = "macos")]
     static JIT_LOCK: Mutex<()> = Mutex::new(());
 
     pub(super) struct Page {
@@ -162,35 +282,25 @@ mod macos {
     }
 
     impl Page {
-        pub(super) fn from_code(bytes: &[u8]) -> Result<Self, CodegenError> {
-            if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-                return Err(CodegenError::TruncatedCode);
-            }
+        pub(super) fn from_code(target: TargetArch, bytes: &[u8]) -> Result<Self, CodegenError> {
+            validate_leaf_bytes(target, bytes)?;
+            #[cfg(target_os = "macos")]
             let _lock = JIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             let mut page = Self::map(bytes.len())?;
-            page.publish(bytes);
+            page.publish(bytes)?;
             Ok(page)
         }
 
         fn map(code_len: usize) -> Result<Self, CodegenError> {
             let page = page_size()?;
             let len = align_len(code_len, page)?;
-            // SAFETY: The hint is null, the length is a positive multiple of the
-            // host page size, and the flags request a private anonymous MAP_JIT
-            // region. The file descriptor is -1 and the offset is 0, which is the
-            // anonymous-mapping contract. On success this pointer and length are
-            // owned by `Page` and released exactly once in `Drop`.
+            // SAFETY: The address hint is null, `len` is a positive page-aligned
+            // byte count, `fd` is `-1`, and `offset` is `0` for an anonymous
+            // private mapping. On Linux `INIT_PROT` is `PROT_READ | PROT_WRITE`
+            // (never simultaneously writable and executable); on macOS `MAP_JIT`
+            // enforces per-thread W^X. `Drop` unmaps `(ptr, len)` exactly once.
             #[allow(unsafe_code)]
-            let raw = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    PROT_READ | PROT_WRITE | PROT_EXEC,
-                    MAP_PRIVATE | MAP_ANON | MAP_JIT,
-                    -1,
-                    0,
-                )
-            };
+            let raw = unsafe { mmap(std::ptr::null_mut(), len, INIT_PROT, MAP_ANON_FLAGS, -1, 0) };
             if map_failed(raw) {
                 return Err(CodegenError::Jit {
                     op: "mmap",
@@ -206,9 +316,23 @@ mod macos {
             Ok(Self { ptr, len })
         }
 
-        fn publish(&mut self, bytes: &[u8]) {
-            let writer = WriteGuard::open(self);
-            writer.store(bytes);
+        #[cfg_attr(target_os = "macos", allow(clippy::unnecessary_wraps))]
+        fn publish(&mut self, bytes: &[u8]) -> Result<(), CodegenError> {
+            let dest = self.ptr.as_ptr();
+            #[cfg(target_os = "macos")]
+            {
+                let _guard = MacWriteGuard::open();
+                copy_bytes(bytes, dest);
+                flush_icache(dest, bytes.len());
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                copy_bytes(bytes, dest);
+                #[cfg(target_arch = "aarch64")]
+                flush_icache(dest, bytes.len());
+                make_rx(dest, self.len)
+            }
         }
 
         pub(super) fn invoke(&self, offset: usize, args: &[u64]) -> u64 {
@@ -224,16 +348,12 @@ mod macos {
 
         fn leaf(&self, offset: usize) -> Leaf {
             let entry = self.ptr.as_ptr().wrapping_add(offset);
-            // SAFETY: Only the first byte of a complete emitted leaf can be
-            // selected. Offsets are private, aligned, and recorded immediately
-            // before appending each nonempty leaf to the published buffer.
-            // The page is thread-local and borrowed throughout the call. Write
-            // protection is back on, so the page is executable and not writable on
-            // this thread, and the instruction cache was invalidated for the copied
-            // prefix. The emitter produces a straight-line AAPCS64 leaf that uses
-            // only x0–x15, sp, and caller-saved doubles d30–d31, and ends in `ret`.
-            // It does not clobber callee-saved x19–x28 or d8–d15. The integer
-            // result is in x0, which matches `Leaf`.
+            // SAFETY: `offset` points to the start of a validated, compiler-emitted
+            // host-ISA leaf (`AAPCS64` on `aarch64`, System V AMD64 on `x86_64`)
+            // inside an immutable `PROT_READ | PROT_EXEC` mapping whose instruction
+            // cache has been synchronized. All callee-saved registers and stack
+            // invariants are preserved by the emitter, and the `u64` return value
+            // sits in `x0` / `rax`, matching `Leaf`.
             #[allow(unsafe_code)]
             unsafe {
                 std::mem::transmute::<*mut u8, Leaf>(entry)
@@ -243,9 +363,8 @@ mod macos {
 
     impl Drop for Page {
         fn drop(&mut self) {
-            // SAFETY: `ptr` and `len` are the exact pair returned by the `mmap` in
-            // `Page::map`. `Drop` runs once. The page is neither Send nor Sync,
-            // callers borrow it, and no function pointer escapes `invoke`.
+            // SAFETY: `ptr` and `len` are the exact region returned by `mmap` in
+            // `Page::map`. `Drop` executes once and no function pointer escapes `invoke`.
             #[allow(unsafe_code)]
             unsafe {
                 let _ = munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);
@@ -253,57 +372,74 @@ mod macos {
         }
     }
 
-    struct WriteGuard<'a> {
-        page: &'a mut Page,
-    }
-
-    impl<'a> WriteGuard<'a> {
-        fn open(page: &'a mut Page) -> Self {
-            // SAFETY: The caller holds `JIT_LOCK`, so this thread is the only one
-            // toggling JIT write protection. Disabling it makes the current MAP_JIT
-            // page writable and not executable until `Drop` turns protection back on.
-            #[allow(unsafe_code)]
-            unsafe {
-                pthread_jit_write_protect_np(0);
-            }
-            Self { page }
-        }
-
-        fn store(&self, bytes: &[u8]) {
-            let dest = self.page.ptr.as_ptr();
-            // SAFETY: `dest` points at the mapped page, whose length is at least
-            // `bytes.len()`, and write protection is off. `bytes` is a live Rust
-            // slice in a different allocation, so the ranges do not overlap.
-            #[allow(unsafe_code)]
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
-            }
-            // SAFETY: `dest` and `bytes.len()` describe the prefix just written.
-            // Invalidating that range publishes those instruction bytes before
-            // execution is re-enabled.
-            #[allow(unsafe_code)]
-            unsafe {
-                sys_icache_invalidate(dest.cast::<c_void>(), bytes.len());
-            }
+    fn copy_bytes(bytes: &[u8], dest: *mut u8) {
+        // SAFETY: `dest` points into the writable mapped `Page` of length
+        // `>= bytes.len()`, and `bytes` is a disjoint Rust slice.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
         }
     }
 
-    impl Drop for WriteGuard<'_> {
+    #[cfg(target_arch = "aarch64")]
+    fn flush_icache(dest: *mut u8, len: usize) {
+        let start = dest.cast::<c_void>();
+        let end = dest.wrapping_add(len).cast::<c_void>();
+        // SAFETY: `[start, end)` lies within the mapped `Page` and covers the
+        // instruction bytes just written, synchronizing I-cache with D-cache on arm64.
+        #[allow(unsafe_code)]
+        unsafe {
+            __clear_cache(start, end);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_macos_write_protect(enabled: i32) {
+        // SAFETY: Caller holds `JIT_LOCK` on macOS `aarch64`, toggling this
+        // thread's `MAP_JIT` permission between write (`0`) and execute (`1`).
+        #[allow(unsafe_code)]
+        unsafe {
+            pthread_jit_write_protect_np(enabled);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct MacWriteGuard;
+
+    #[cfg(target_os = "macos")]
+    impl MacWriteGuard {
+        fn open() -> Self {
+            set_macos_write_protect(0);
+            Self
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for MacWriteGuard {
         fn drop(&mut self) {
-            // SAFETY: This pairs with the matching disable in `open` on the same
-            // thread and the same MAP_JIT page, which is still mapped. Restoring
-            // protection makes the page executable and rejects further stores
-            // before any instruction is fetched.
-            #[allow(unsafe_code)]
-            unsafe {
-                pthread_jit_write_protect_np(1);
-            }
+            set_macos_write_protect(1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_rx(dest: *mut u8, len: usize) -> Result<(), CodegenError> {
+        // SAFETY: `dest` is page-aligned and `len` is the exact page-aligned
+        // mapping size returned by `Page::map`. Transitioning from `RW` to `RX`
+        // enforces strict W^X before any instruction fetch.
+        #[allow(unsafe_code)]
+        let rc = unsafe { mprotect(dest.cast::<c_void>(), len, PROT_READ | PROT_EXEC) };
+        if rc != 0 {
+            return Err(CodegenError::Jit {
+                op: "mprotect",
+                errno: errno(),
+            });
+        }
+        Ok(())
     }
 
     fn page_size() -> Result<usize, CodegenError> {
-        // SAFETY: `_SC_PAGESIZE` takes no pointer and returns a process-wide
-        // constant. The result is checked before it is used as an allocation size.
+        // SAFETY: `sysconf(SC_PAGESIZE)` takes no pointers and queries the
+        // kernel page size constant; non-positive results are rejected below.
         #[allow(unsafe_code)]
         let raw = unsafe { sysconf(SC_PAGESIZE) };
         if raw <= 0 {
@@ -346,10 +482,13 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CodegenError, CompileOptions, Function, Opcode, PublishedLeaves, compile};
+    use crate::{
+        CodegenError, CompileOptions, Function, Opcode, PublishedLeaves, TargetArch, compile,
+        compile_for,
+    };
 
     #[test]
-    fn rejects_empty_and_mixed_arity_batches() -> Result<(), CodegenError> {
+    fn rejects_empty_mixed_arity_and_foreign_isa_batches() -> Result<(), CodegenError> {
         assert!(matches!(
             PublishedLeaves::publish(&[]),
             Err(CodegenError::TruncatedCode)
@@ -367,6 +506,18 @@ mod tests {
                 actual: 2
             })
         ));
+
+        let foreign = match TargetArch::HOST {
+            Some(TargetArch::Arm64) => TargetArch::X86_64,
+            _ => TargetArch::Arm64,
+        };
+        let mut f = Function::new(1)?;
+        f.set_return(f.arg(0)?)?;
+        let foreign_leaf = compile_for(foreign, &f, &CompileOptions::default())?;
+        assert_eq!(
+            PublishedLeaves::publish(&[foreign_leaf]).err(),
+            Some(CodegenError::JitUnavailable)
+        );
         Ok(())
     }
 
@@ -380,9 +531,7 @@ mod tests {
             functions.push(compile(&func, &CompileOptions::default())?);
         }
         let code = match PublishedLeaves::publish(&functions) {
-            Err(CodegenError::JitUnavailable)
-                if !cfg!(all(target_arch = "aarch64", target_os = "macos")) =>
-            {
+            Err(CodegenError::JitUnavailable) if !TargetArch::host_can_publish_wx() => {
                 return Ok(());
             }
             result => result?,
@@ -407,9 +556,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[test]
     fn multi_page_offsets_survive_an_independent_mapping_drop() -> Result<(), CodegenError> {
+        if !TargetArch::host_can_publish_wx() {
+            return Ok(());
+        }
         let mut identity = Function::new(1)?;
         identity.set_return(identity.arg(0)?)?;
         let mut double = Function::new(1)?;
@@ -417,8 +568,6 @@ mod tests {
         let sum = double.binary(Opcode::Add, input, input)?;
         double.set_return(sum)?;
 
-        // Even a one-instruction leaf needs four bytes. Alternating sizes
-        // forces the offsets across multiple 16 KiB Apple Silicon pages.
         let leaves = [
             compile(&identity, &CompileOptions::default())?,
             compile(&double, &CompileOptions::default())?,
@@ -443,9 +592,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
     #[test]
-    fn cpu_executes_emitted_add() -> Result<(), crate::error::CodegenError> {
+    fn cpu_executes_emitted_add_arm64() -> Result<(), crate::error::CodegenError> {
         use crate::arm64::{PInst, encode};
         let bytes = encode(&[
             PInst::AddReg {
@@ -455,7 +604,23 @@ mod tests {
             },
             PInst::Ret,
         ])?;
-        assert_eq!(super::execute(&bytes, &[20, 22])?, 42);
+        assert_eq!(super::execute(TargetArch::Arm64, &bytes, &[20, 22])?, 42);
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn cpu_executes_emitted_add_x86_64() -> Result<(), crate::error::CodegenError> {
+        use crate::x86_64::{RAX, RDI, RSI, XInst, encode};
+        let bytes = encode(&[
+            XInst::MovRR { dst: RAX, src: RDI },
+            XInst::AddRR {
+                dst: RAX,
+                right: RSI,
+            },
+            XInst::Ret,
+        ])?;
+        assert_eq!(super::execute(TargetArch::X86_64, &bytes, &[20, 22])?, 42);
         Ok(())
     }
 }

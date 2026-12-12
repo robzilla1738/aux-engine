@@ -267,7 +267,7 @@ impl<'a> DisplayListBuilder<'a> {
             text: text::TextDiagnostics::default(),
             items: Vec::new(),
             paint_groups: Vec::new(),
-            paint_group: None,
+            paint_group: PaintGroup::Normal,
             index: 0,
             clips_at: HashMap::new(),
             selection: self.selection.clone(),
@@ -345,11 +345,11 @@ struct Recorder<'a> {
     property_diagnostics: effects::PropertyDiagnostics,
     text: text::TextDiagnostics,
     items: Vec<DisplayItem>,
-    /// Parallel to `items`. `Some(dom index)` is a positioned box or one of its
-    /// descendants. `None` is non-positioned content and paints first.
-    paint_groups: Vec<Option<u32>>,
-    /// Positioned ancestor currently being painted, if any.
-    paint_group: Option<u32>,
+    /// Parallel to `items`. Records each item's painting layer (canvas,
+    /// normal flow, or positioned with its `z-index` and DOM order).
+    paint_groups: Vec<PaintGroup>,
+    /// Active paint group for the fragment currently being walked.
+    paint_group: PaintGroup,
     index: u32,
     /// Children-clip of each element, saved when that element's fragment is
     /// entered. An out-of-flow descendant whose containing block is an ancestor
@@ -499,10 +499,10 @@ impl Recorder<'_> {
         &mut self,
         style: Option<&Arc<ComputedStyle>>,
         node: Option<NodeSlot>,
-    ) -> Option<u32> {
+    ) -> PaintGroup {
         let saved = self.paint_group;
-        if let Some(index) = positioned_dom_index(style.map(Arc::as_ref), node, self.tree_order) {
-            self.paint_group = Some(index);
+        if let Some(group) = positioned_paint_group(style.map(Arc::as_ref), node, self.tree_order) {
+            self.paint_group = group;
         }
         saved
     }
@@ -532,14 +532,14 @@ impl Recorder<'_> {
             for item in &mut self.items {
                 item.effect = own.effect;
             }
-            self.note_paint_group(0);
+            self.note_paint_group_as(0, PaintGroup::Canvas);
         }
         if paints_visible(style) {
             if suppressed {
                 self.property_diagnostics.suppressed_backgrounds += 1;
             } else {
                 let start = self.items.len();
-                let clips = box_decoration::emit_box(
+                let (clips, outline_start) = box_decoration::emit_box(
                     fragment,
                     grid.filter(|_| own.transform == TransformNodeId::ROOT),
                     slot,
@@ -561,7 +561,17 @@ impl Recorder<'_> {
                 for clip in clips {
                     self.clip_items(clip, own);
                 }
-                self.note_paint_group(start);
+                let outline_group = if self.paint_group == PaintGroup::Normal {
+                    PaintGroup::NormalOutline
+                } else {
+                    self.paint_group
+                };
+                if outline_start < self.items.len() && outline_group != self.paint_group {
+                    self.note_paint_group_range(start, outline_start, self.paint_group);
+                    self.note_paint_group_as(outline_start, outline_group);
+                } else {
+                    self.note_paint_group(start);
+                }
             }
         }
     }
@@ -607,31 +617,47 @@ impl Recorder<'_> {
 
     /// Records the paint group of items emitted since `start`.
     fn note_paint_group(&mut self, start: usize) {
-        if self.paint_groups.len() < start {
-            self.paint_groups.resize(start, None);
-        }
-        self.paint_groups.resize(self.items.len(), self.paint_group);
+        self.note_paint_group_as(start, self.paint_group);
     }
 
-    /// Paints non-positioned items first, then positioned groups in document order.
-    ///
-    /// Spec: CSS 2.2 Appendix E. Within one stacking context, in-flow
-    /// non-positioned content paints before `z-index: auto` positioned
-    /// descendants, and those descendants paint in tree order. `z-index` other
-    /// than `auto` is still not reordered.
+    /// Records an explicit paint group for items emitted since `start`.
+    fn note_paint_group_as(&mut self, start: usize, group: PaintGroup) {
+        self.note_paint_group_range(start, self.items.len(), group);
+    }
+
+    /// Records an explicit paint group for items in `start..end`.
+    fn note_paint_group_range(&mut self, start: usize, end: usize, group: PaintGroup) {
+        if self.paint_groups.len() < start {
+            self.paint_groups.resize(start, PaintGroup::Normal);
+        }
+        if self.paint_groups.len() < end {
+            self.paint_groups.resize(end, group);
+        }
+    }
+
+    /// Orders items by CSS 2.2 Appendix E stacking layers: document canvas,
+    /// negative `z-index` positioned boxes, normal-flow content, `z-index: auto`/0
+    /// positioned boxes, and positive `z-index` positioned boxes.
     fn order_positioned_items(&mut self) {
         if self.paint_groups.len() < self.items.len() {
-            self.paint_groups.resize(self.items.len(), None);
+            self.paint_groups
+                .resize(self.items.len(), PaintGroup::Normal);
         }
         let mut order: Vec<usize> = (0..self.items.len()).collect();
         order.sort_by(|&left, &right| {
-            let left_group = self.paint_groups.get(left).copied().flatten();
-            let right_group = self.paint_groups.get(right).copied().flatten();
-            let left_layer = u8::from(left_group.is_some());
-            let right_layer = u8::from(right_group.is_some());
-            left_layer
-                .cmp(&right_layer)
-                .then(left_group.unwrap_or(0).cmp(&right_group.unwrap_or(0)))
+            let left_group = self
+                .paint_groups
+                .get(left)
+                .copied()
+                .unwrap_or(PaintGroup::Normal);
+            let right_group = self
+                .paint_groups
+                .get(right)
+                .copied()
+                .unwrap_or(PaintGroup::Normal);
+            left_group
+                .sort_key()
+                .cmp(&right_group.sort_key())
                 .then(left.cmp(&right))
         });
         let mut items: Vec<Option<DisplayItem>> = self.items.drain(..).map(Some).collect();
@@ -680,29 +706,88 @@ impl Recorder<'_> {
     }
 }
 
-/// DOM index of a positioned box, or `None` when `position` is `static` or absent.
+/// Painting layer assigned to a display item (CSS 2.2 Appendix E).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaintGroup {
+    /// Document canvas background (paints behind everything, including negative `z-index`).
+    Canvas,
+    /// Non-positioned normal-flow content.
+    Normal,
+    /// Outlines on non-positioned boxes (CSS 2.2 Appendix E step 10, painted after normal flow and floats).
+    NormalOutline,
+    /// Positioned element (and its descendants) with its `z-index` and DOM preorder index.
+    Positioned { z_index: Option<i32>, index: u32 },
+}
+
+impl PaintGroup {
+    fn sort_key(self) -> (u8, i32, u32) {
+        match self {
+            Self::Canvas => (0, 0, 0),
+            Self::Positioned {
+                z_index: Some(z),
+                index,
+            } if z < 0 => (1, z, index),
+            Self::Normal => (2, 0, 0),
+            Self::NormalOutline => (2, 1, 0),
+            Self::Positioned {
+                z_index: None | Some(0),
+                index,
+            } => (3, 0, index),
+            Self::Positioned {
+                z_index: Some(z),
+                index,
+            } => (4, z, index),
+        }
+    }
+}
+
+/// Paint group of a positioned box, or `None` when `position` is `static` or absent.
 ///
-/// The index is the element's document order, so a later relative canvas sorts
-/// after an earlier absolute. `tree_order` is DOM preorder. Without an entry,
-/// the slot allocated at element creation is the order, which matches tree
-/// order only when nodes were created in the order they were inserted.
-fn positioned_dom_index(
+/// Spec: CSS 2.2 §9.9.1 and Appendix E. Positioned elements sort by `z-index`
+/// layer first (negative, `auto`/0, positive), then by DOM preorder.
+fn positioned_paint_group(
     style: Option<&ComputedStyle>,
     node: Option<NodeSlot>,
     tree_order: &HashMap<NodeSlot, u32>,
-) -> Option<u32> {
+) -> Option<PaintGroup> {
     let style = style?;
     let node = node?;
     let PropertyValue::Keyword(keyword) = style.get("position")? else {
         return None;
     };
     match keyword.to_ascii_lowercase().as_str() {
-        "relative" | "absolute" | "fixed" | "sticky" => Some(
-            tree_order
+        "relative" | "absolute" | "fixed" | "sticky" => {
+            let index = tree_order
                 .get(&node)
                 .copied()
-                .unwrap_or_else(|| node.raw_index()),
-        ),
+                .unwrap_or_else(|| node.raw_index());
+            Some(PaintGroup::Positioned {
+                z_index: parsed_z_index(style),
+                index,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn parsed_z_index(style: &ComputedStyle) -> Option<i32> {
+    match style.get("z-index")? {
+        PropertyValue::Number(value) if value.is_finite() && value.fract() == 0.0 => {
+            Some(*value as i32)
+        }
+        PropertyValue::Tokens(tokens) => {
+            let trimmed = ae_css::parser::trim_whitespace_slice(tokens);
+            match trimmed {
+                [
+                    ae_css::ComponentValue::PreservedToken(ae_css::Token::Number {
+                        int_value: Some(value),
+                        ..
+                    }),
+                ] => i32::try_from(*value).ok(),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

@@ -603,6 +603,13 @@ pub trait DomHost {
         Ok(None)
     }
 
+    /// Spec: WHATWG HTML §4.8.5 (`HTMLIFrameElement.contentDocument`) and §4.8.7
+    /// (`HTMLObjectElement.contentDocument`). Returns the nested browsing context's
+    /// active document handle when one is loaded and connected, else `None`.
+    fn content_document(&mut self, _element: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
     /// `Document.getElementById(id)`.
     fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError>;
 

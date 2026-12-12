@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 ae-a11y = { workspace = true }
+ae-agent = { workspace = true }
+ae-base = { workspace = true }
 ae-devtools = { workspace = true }
 ae-dom = { workspace = true }
 ae-js-vm = { workspace = true }

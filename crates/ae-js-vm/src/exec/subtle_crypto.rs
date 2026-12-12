@@ -32,7 +32,10 @@
 
 mod curves;
 mod jwk;
-pub(super) use curves::Curve;
+mod rsa;
+mod wrap;
+pub(super) use curves::{Curve, decode_ec_slot};
+pub(super) use rsa::RsaScheme;
 
 use std::io::Read;
 use std::num::NonZeroU32;
@@ -42,8 +45,8 @@ use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_storage::crypto::{
     AesCtrParameters, AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm,
     Ed25519SigningKey, SecureHashAlgorithm, aes_cbc_decrypt, aes_cbc_encrypt, aes_ctr_decrypt,
-    aes_ctr_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, aes_kw_unwrap, aes_kw_wrap, digest_bytes,
-    ed25519_verify, hkdf_derive, hmac_sign, hmac_verify, pbkdf2_derive,
+    aes_ctr_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, digest_bytes, ed25519_verify, hkdf_derive,
+    hmac_sign, hmac_verify, pbkdf2_derive,
 };
 
 use super::exec_run::fail_gc;
@@ -408,44 +411,54 @@ fn import_key<'gc>(
                 ImportData::Bytes(format, bytes)
             }
         };
-        let name = algorithm_name(vm, algorithm)?;
-        if let Some(canonical) = aes_algorithm(&name) {
-            let uses = secret_usages(vm, usages, canonical)?;
-            let bytes =
-                import_secret_bytes(vm, data, jwk::Algorithm::Aes(canonical), extractable, uses)?;
-            let bits = aes_key_length(vm, &bytes, canonical)?;
-            return new_aes_key(vm, &bytes, bits, extractable, uses, canonical);
-        }
-        if name.eq_ignore_ascii_case("HKDF") || name.eq_ignore_ascii_case("PBKDF2") {
-            let canonical = if name.eq_ignore_ascii_case("HKDF") {
-                "HKDF"
-            } else {
-                "PBKDF2"
-            };
-            return import_derivation_key(vm, data, extractable, usages, canonical);
-        }
-        if let Some(curve) = Curve::normalize(vm, &name, algorithm)? {
-            return curve.import(vm, data, extractable, usages);
-        }
-        if name.eq_ignore_ascii_case("RSA-OAEP") {
-            return super::subtle_agree::import_rsa_oaep(vm, data, algorithm, extractable, usages);
-        }
-        if !name.eq_ignore_ascii_case("HMAC") {
-            return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
-        }
-        let hash = hmac_hash_parameter(vm, algorithm)?;
-        let requested = optional_hmac_length(vm, algorithm)?;
-        let uses = secret_usages(vm, usages, "HMAC")?;
-        let data = import_secret_bytes(vm, data, jwk::Algorithm::Hmac(hash), extractable, uses)?;
-        let (bytes, bits) = match take_key_material(&data, requested) {
-            Ok(taken) => taken,
-            Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
-            Err(_) => {
-                return reject_named(vm, "DataError", "HMAC key length is not valid");
-            }
-        };
-        new_hmac_key(vm, &bytes, hash, bits, extractable, uses)
+        import_key_from_data(vm, data, algorithm, extractable, usages)
     })
+}
+
+fn import_key_from_data<'gc>(
+    vm: &mut Interp<'gc>,
+    data: ImportData,
+    algorithm: Val<'gc>,
+    extractable: bool,
+    usages: &[String],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let name = algorithm_name(vm, algorithm)?;
+    if let Some(canonical) = aes_algorithm(&name) {
+        let uses = secret_usages(vm, usages, canonical)?;
+        let bytes =
+            import_secret_bytes(vm, data, jwk::Algorithm::Aes(canonical), extractable, uses)?;
+        let bits = aes_key_length(vm, &bytes, canonical)?;
+        return new_aes_key(vm, &bytes, bits, extractable, uses, canonical);
+    }
+    if name.eq_ignore_ascii_case("HKDF") || name.eq_ignore_ascii_case("PBKDF2") {
+        let canonical = if name.eq_ignore_ascii_case("HKDF") {
+            "HKDF"
+        } else {
+            "PBKDF2"
+        };
+        return import_derivation_key(vm, data, extractable, usages, canonical);
+    }
+    if let Some(curve) = Curve::normalize(vm, &name, algorithm)? {
+        return curve.import(vm, data, extractable, usages);
+    }
+    if let Some(scheme) = RsaScheme::from_name(&name) {
+        return scheme.import(vm, data, algorithm, extractable, usages);
+    }
+    if !name.eq_ignore_ascii_case("HMAC") {
+        return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
+    }
+    let hash = hmac_hash_parameter(vm, algorithm)?;
+    let requested = optional_hmac_length(vm, algorithm)?;
+    let uses = secret_usages(vm, usages, "HMAC")?;
+    let data = import_secret_bytes(vm, data, jwk::Algorithm::Hmac(hash), extractable, uses)?;
+    let (bytes, bits) = match take_key_material(&data, requested) {
+        Ok(taken) => taken,
+        Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
+        Err(_) => {
+            return reject_named(vm, "DataError", "HMAC key length is not valid");
+        }
+    };
+    new_hmac_key(vm, &bytes, hash, bits, extractable, uses)
 }
 
 /// `SubtleCrypto.sign(algorithm, key, data)`.
@@ -470,6 +483,12 @@ fn sign<'gc>(
         }
         if name.eq_ignore_ascii_case("ECDSA") {
             return super::subtle_agree::sign_ecdsa(vm, algorithm, key, data);
+        }
+        if name.eq_ignore_ascii_case("RSASSA-PKCS1-v1_5") {
+            return rsa::sign_pkcs1(vm, key, data);
+        }
+        if name.eq_ignore_ascii_case("RSA-PSS") {
+            return rsa::sign_pss(vm, algorithm, key, data);
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm");
@@ -516,6 +535,12 @@ fn verify<'gc>(
         }
         if name.eq_ignore_ascii_case("ECDSA") {
             return super::subtle_agree::verify_ecdsa(vm, algorithm, key, signature, data);
+        }
+        if name.eq_ignore_ascii_case("RSASSA-PKCS1-v1_5") {
+            return rsa::verify_pkcs1(vm, key, signature, data);
+        }
+        if name.eq_ignore_ascii_case("RSA-PSS") {
+            return rsa::verify_pss(vm, algorithm, key, signature, data);
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm");
@@ -684,7 +709,7 @@ pub(super) fn secret_usages<'gc>(
     let allowed = match name {
         "HMAC" => USE_SIGN | USE_VERIFY,
         "AES-KW" => USE_WRAP | USE_UNWRAP,
-        _ => USE_ENCRYPT | USE_DECRYPT,
+        _ => USE_ENCRYPT | USE_DECRYPT | USE_WRAP | USE_UNWRAP,
     };
     let mut bits = 0;
     for usage in usages {
@@ -694,13 +719,6 @@ pub(super) fn secret_usages<'gc>(
         else {
             return Err(vm.type_error("Key usage is not a recognized KeyUsage"));
         };
-        if allowed == (USE_ENCRYPT | USE_DECRYPT) && bit & (USE_WRAP | USE_UNWRAP) != 0 {
-            return reject_named(
-                vm,
-                "NotSupportedError",
-                &format!("{name} wrapping is not implemented"),
-            );
-        }
         if allowed & bit == 0 {
             return reject_named(vm, "SyntaxError", &format!("Invalid {name} key usage"));
         }
@@ -942,7 +960,7 @@ fn aes_cipher<'gc>(
         return aes_ctr_operation(vm, algorithm, key, data, encrypting);
     }
     if name.eq_ignore_ascii_case("RSA-OAEP") {
-        return super::subtle_agree::rsa_oaep_cipher(vm, algorithm, key, data, encrypting);
+        return rsa::rsa_oaep_cipher(vm, algorithm, key, data, encrypting);
     }
     reject_named(vm, "NotSupportedError", "Unrecognized cipher algorithm")
 }
@@ -984,40 +1002,14 @@ fn wrap_key<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
-        wrap_aes_kw(vm, format, key, wrapping_key, wrap_algorithm)
+        wrap::wrap_key_inner(vm, format, key, wrapping_key, wrap_algorithm)
     })
-}
-
-fn wrap_aes_kw<'gc>(
-    vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key: Val<'gc>,
-    wrapping_key: Val<'gc>,
-    wrap_algorithm: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let format = key_format(vm, format)?;
-    let secret = load_secret_key(vm, key)?;
-    if !matches!(format, KeyFormat::Raw) {
-        return reject_named(vm, "NotSupportedError", "AES-KW only wraps raw keys");
-    }
-    require_aes_kw(vm, wrap_algorithm)?;
-    let kek = load_aes_key(vm, wrapping_key, "AES-KW")?;
-    if !kek.wrap {
-        return reject_named(
-            vm,
-            "InvalidAccessError",
-            "CryptoKey usages do not include wrapKey",
-        );
-    }
-    let wrapped = aes_kw_wrap(&kek.bytes, &secret.bytes).map_err(|error| aes_failure(vm, error))?;
-    Ok(Val::from_cell(new_array_buffer(vm, wrapped)?))
 }
 
 /// `SubtleCrypto.unwrapKey(...)`.
 ///
-/// Spec: Web Cryptography API Level 2 §14.3.5 and §30.3.2. AES-KW unwraps a
-/// raw secret into an AES or HMAC `CryptoKey`. Integrity failure is
-/// `OperationError`.
+/// Spec: Web Cryptography API Level 2 §14.3.12.
+#[allow(clippy::too_many_arguments)]
 fn unwrap_key<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -1037,7 +1029,7 @@ fn unwrap_key<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
-        unwrap_aes_kw(
+        wrap::unwrap_key_inner(
             vm,
             format,
             wrapped_key,
@@ -1048,78 +1040,6 @@ fn unwrap_key<'gc>(
             usages,
         )
     })
-}
-
-fn unwrap_aes_kw<'gc>(
-    vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    wrapped_key: Val<'gc>,
-    unwrapping_key: Val<'gc>,
-    unwrap_algorithm: Val<'gc>,
-    unwrapped_algorithm: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let format = key_format(vm, format)?;
-    let usages = &key_usages(vm, usages)?;
-    if !matches!(format, KeyFormat::Raw) {
-        return reject_named(vm, "NotSupportedError", "AES-KW only unwraps raw keys");
-    }
-    require_aes_kw(vm, unwrap_algorithm)?;
-    let kek = load_aes_key(vm, unwrapping_key, "AES-KW")?;
-    if !kek.unwrap {
-        return reject_named(
-            vm,
-            "InvalidAccessError",
-            "CryptoKey usages do not include unwrapKey",
-        );
-    }
-    let Some(wrapped) = buffer_source(vm, wrapped_key, "unwrap")? else {
-        return Err(vm.type_error("Wrapped key must be a BufferSource"));
-    };
-    let bytes = aes_kw_unwrap(&kek.bytes, &wrapped).map_err(|error| aes_failure(vm, error))?;
-    let extractable = vm.to_boolean(extractable)?;
-    import_unwrapped(vm, &bytes, unwrapped_algorithm, extractable, usages)
-}
-
-fn require_aes_kw<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<(), Fail<'gc>> {
-    let name = algorithm_name(vm, algorithm)?;
-    if name.eq_ignore_ascii_case("AES-KW") {
-        Ok(())
-    } else {
-        reject_named(vm, "NotSupportedError", "Only AES-KW can wrap keys")
-    }
-}
-
-fn import_unwrapped<'gc>(
-    vm: &mut Interp<'gc>,
-    bytes: &[u8],
-    algorithm: Val<'gc>,
-    extractable: bool,
-    usages: &[String],
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let name = algorithm_name(vm, algorithm)?;
-    if let Some(canonical) = aes_algorithm(&name) {
-        let bits = aes_key_length(vm, bytes, canonical)?;
-        let uses = secret_usages(vm, usages, canonical)?;
-        return new_aes_key(vm, bytes, bits, extractable, uses, canonical);
-    }
-    if name.eq_ignore_ascii_case("HMAC") {
-        let hash = hmac_hash_parameter(vm, algorithm)?;
-        let requested = optional_hmac_length(vm, algorithm)?;
-        let (material, material_bits) = match take_key_material(bytes, requested) {
-            Ok(taken) => taken,
-            Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
-            Err(_) => return reject_named(vm, "DataError", "HMAC key length is not valid"),
-        };
-        let uses = secret_usages(vm, usages, "HMAC")?;
-        return new_hmac_key(vm, &material, hash, material_bits, extractable, uses);
-    }
-    reject_named(
-        vm,
-        "NotSupportedError",
-        "Unwrapped key algorithm is not supported",
-    )
 }
 
 /// `SubtleCrypto.exportKey(format, key)`.
@@ -1138,15 +1058,17 @@ fn export_key<'gc>(
     if !is_subtle(vm, this)? {
         return Err(vm.type_error("Illegal invocation"));
     }
-    promise_of(vm, |vm| export_key_data(vm, format, key))
+    promise_of(vm, |vm| {
+        let format = key_format(vm, format)?;
+        export_key_for_format(vm, format, key)
+    })
 }
 
-fn export_key_data<'gc>(
+fn export_key_for_format<'gc>(
     vm: &mut Interp<'gc>,
-    format: Val<'gc>,
+    format: KeyFormat,
     key: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let format = key_format(vm, format)?;
     if let Some(exported) = super::subtle_agree::export_asymmetric(vm, format, key)? {
         return Ok(exported);
     }
@@ -1231,6 +1153,9 @@ fn generate_key<'gc>(
         let extractable = vm.to_boolean(extractable)?;
         if let Some(curve) = Curve::normalize(vm, &name, algorithm)? {
             return curve.generate(vm, extractable, usages);
+        }
+        if let Some(scheme) = RsaScheme::from_name(&name) {
+            return scheme.generate(vm, algorithm, extractable, usages);
         }
         if name.eq_ignore_ascii_case("HMAC") {
             let hash = hmac_hash_parameter(vm, algorithm)?;
@@ -1656,6 +1581,9 @@ fn derive_bits<'gc>(
         }
         if name.eq_ignore_ascii_case("X25519") {
             return super::subtle_agree::derive_x25519_bits(vm, algorithm, key, length);
+        }
+        if name.eq_ignore_ascii_case("ECDH") {
+            return super::subtle_agree::derive_ecdh_bits(vm, algorithm, key, length);
         }
         reject_named(vm, "NotSupportedError", "Unrecognized derivation algorithm")
     })

@@ -232,6 +232,7 @@ struct Run {
     /// Element a text run belongs to; its slot identifies the text fragment.
     node: Option<NodeSlot>,
     box_pseudo: Option<ae_style::computed::BoxPseudo>,
+    text_box: ae_style::computed::TextBoxOrigin,
     shaped: Option<ShapedRun>,
     atomic: Option<AtomicBox>,
     lead: f64,
@@ -259,6 +260,7 @@ impl Run {
             element,
             node: None,
             box_pseudo: None,
+            text_box: ae_style::computed::TextBoxOrigin::Principal,
             shaped: None,
             atomic: None,
             lead: 0.0,
@@ -405,8 +407,36 @@ struct Fit {
     stuck: bool,
 }
 
+/// Cross-run white space collapsing state for an inline formatting context.
+///
+/// Spec: CSS Text 3 §4.1.1 (Phase I: Collapsing and Transformation).
+pub(crate) struct CollapseState {
+    at_line_start: bool,
+    prev_was_space: bool,
+}
+
+impl CollapseState {
+    pub(crate) fn new() -> Self {
+        Self {
+            at_line_start: true,
+            prev_was_space: false,
+        }
+    }
+
+    pub(crate) fn note_break(&mut self) {
+        self.at_line_start = true;
+        self.prev_was_space = false;
+    }
+
+    pub(crate) fn note_content(&mut self) {
+        self.at_line_start = false;
+        self.prev_was_space = false;
+    }
+}
+
 fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Run>, LayoutError> {
     let mut runs = Vec::new();
+    let mut collapse_state = CollapseState::new();
     for (index, item) in items.iter().enumerate() {
         let (lead, tail) = edge_gaps(&item.edges);
         match &item.body {
@@ -427,6 +457,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
             }
             InlineBody::Break { element, inherited } => {
                 push_break_run(&mut runs, index, element, inherited, ctx)?;
+                collapse_state.note_break();
             }
             InlineBody::Atomic { element, inherited } => {
                 let atomic = layout_atomic(element, *inherited, ctx)?;
@@ -439,6 +470,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.font_size = atomic.font_size;
                 run.atomic = Some(atomic);
                 runs.push(run);
+                collapse_state.note_content();
             }
             InlineBody::Ruby { element, inherited } => {
                 let atomic = layout_ruby(element, *inherited, ctx)?;
@@ -451,6 +483,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                 run.font_size = atomic.font_size;
                 run.atomic = Some(atomic);
                 runs.push(run);
+                collapse_state.note_content();
             }
             InlineBody::Text {
                 text,
@@ -467,12 +500,14 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         text,
                         used: &used,
                         box_pseudo: style.box_pseudo,
+                        text_box: style.text_box,
                         node: *node,
                         align,
                         lead,
                         tail,
                         edges: &item.edges,
                     },
+                    &mut collapse_state,
                 )?;
             }
             InlineBody::Prepared { text, used, node } => {
@@ -483,12 +518,14 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                         text,
                         used,
                         box_pseudo: None,
+                        text_box: ae_style::computed::TextBoxOrigin::Principal,
                         node: *node,
                         align: VerticalAlign::Baseline,
                         lead,
                         tail,
                         edges: &item.edges,
                     },
+                    &mut collapse_state,
                 )?;
             }
         }
@@ -498,6 +535,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
 
 struct ShapedText<'a> {
     box_pseudo: Option<ae_style::computed::BoxPseudo>,
+    text_box: ae_style::computed::TextBoxOrigin,
     text: &'a str,
     used: &'a UsedStyle,
     node: Option<NodeSlot>,
@@ -511,8 +549,14 @@ fn push_shaped_text(
     runs: &mut Vec<Run>,
     fonts: &FontSet,
     text: &ShapedText<'_>,
+    collapse_state: &mut CollapseState,
 ) -> Result<(), LayoutError> {
-    let prepared = prepare_text(text.text, text.used.white_space, text.used.tab_size);
+    let prepared = prepare_text_in_context(
+        text.text,
+        text.used.white_space,
+        text.used.tab_size,
+        collapse_state,
+    );
     if prepared.is_empty() {
         return Ok(());
     }
@@ -520,6 +564,7 @@ fn push_shaped_text(
     let mut run = Run::new(false, false, None);
     run.node = text.node;
     run.box_pseudo = text.box_pseudo;
+    run.text_box = text.text_box;
     run.lead = text.lead;
     run.tail = text.tail;
     run.edges = text.edges.to_vec();
@@ -703,6 +748,7 @@ struct Strut {
     descent: f64,
     height: f64,
     font_size: f64,
+    fixed_line_height: bool,
 }
 
 fn strut(ctx: &LineContext<'_>) -> Strut {
@@ -718,6 +764,7 @@ fn strut(ctx: &LineContext<'_>) -> Strut {
         descent,
         height,
         font_size: ctx.block.font_size,
+        fixed_line_height: ctx.block.line_height.is_some(),
     }
 }
 
@@ -793,6 +840,8 @@ struct LineInk {
     ink: f64,
     ascent: f64,
     descent: f64,
+    /// Minimum line-box height required by `vertical-align: top`/`bottom` boxes (CSS 2.2 §10.8.1).
+    detached_height: f64,
     last_break: Option<LineBreak>,
     /// Collapsible spaces at the end of this line, not yet followed by content.
     pending_trim: Option<LineBreak>,
@@ -818,6 +867,7 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
         ink: 0.0,
         ascent: 0.0,
         descent: 0.0,
+        detached_height: 0.0,
         last_break: None,
         pending_trim: None,
         progressed: false,
@@ -891,7 +941,7 @@ fn fit_line(runs: &[Run], start: Cursor, available: f64, strut: &Strut) -> Fit {
         content_end: line.content_end,
         ink: line.ink,
         ascent: line.ascent,
-        height: line.ascent + line.descent,
+        height: (line.ascent + line.descent).max(line.detached_height),
         stuck: false,
     }
 }
@@ -904,7 +954,16 @@ fn consume_text(runs: &[Run], line: &mut LineInk, available: f64, strut: &Strut)
         return false;
     };
     let at_start = !line.progressed;
-    if !at_start && (cluster.is_newline || cluster.mandatory_break && cluster.advance <= EPS) {
+    // Spec: CSS Text 3 §4.1.2 — a preserved segment break terminates the
+    // current line and is consumed so the next line starts immediately after it.
+    if !at_start && cluster.is_newline {
+        line.end.cluster += 1;
+        if let Some(trim) = line.pending_trim.as_mut() {
+            trim.resume = line.end;
+        }
+        return false;
+    }
+    if !at_start && cluster.mandatory_break && cluster.advance <= EPS {
         return false;
     }
     record_soft_break(line, cluster, shaped);
@@ -938,13 +997,19 @@ fn consume_text(runs: &[Run], line: &mut LineInk, available: f64, strut: &Strut)
         line.progressed = true;
         line.ink = next;
         let run = &runs[line.end.item];
+        let boxless = run.text_box == ae_style::computed::TextBoxOrigin::BoxlessContents;
         // Spec: CSS 2.2 §10.8.1. `top` and `bottom` align to the finished
         // line box, so those boxes do not contribute to it.
-        if !run.align.detached() {
-            let (ascent, descent) = cluster_extent(cluster, run.line_height);
-            let shift = run.align.shift(ascent, descent, &align_basis(run, strut));
-            line.ascent = line.ascent.max(ascent + shift);
-            line.descent = line.descent.max(descent - shift);
+        if !(boxless && strut.fixed_line_height) {
+            let lh = if boxless { None } else { run.line_height };
+            let (ascent, descent) = cluster_extent(cluster, lh);
+            if run.align.detached() {
+                line.detached_height = line.detached_height.max(ascent + descent);
+            } else {
+                let shift = run.align.shift(ascent, descent, &align_basis(run, strut));
+                line.ascent = line.ascent.max(ascent + shift);
+                line.descent = line.descent.max(descent - shift);
+            }
         }
     }
     line.end.cluster += 1;
@@ -1103,7 +1168,9 @@ fn absorb_atomic(
     if line.progressed && ink + atomic.margin_width > available + EPS {
         return None;
     }
-    if !run.align.detached() {
+    if run.align.detached() {
+        line.detached_height = line.detached_height.max(atomic.above + atomic.below);
+    } else {
         let shift = run
             .align
             .shift(atomic.above, atomic.below, &align_basis(run, strut));
@@ -1674,24 +1741,42 @@ fn align_offset(align: TextAlign, style: &UsedStyle, free: f64) -> f64 {
 fn wraps(white_space: WhiteSpace) -> bool {
     matches!(
         white_space,
-        WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine
+        WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces
     )
 }
 
 /// Spaces that stay even when they would wrap.
 ///
-/// Spec: CSS Text 3 §4.1. `pre` and `pre-wrap` preserve spaces. A collapsible
-/// space at the end of a line is removed.
+/// Spec: CSS Text 3 §4.1. `pre`, `pre-wrap`, and `break-spaces` preserve spaces.
+/// A collapsible space at the end of a line is removed.
 fn preserves_spaces(white_space: WhiteSpace) -> bool {
-    matches!(white_space, WhiteSpace::Pre | WhiteSpace::PreWrap)
+    matches!(
+        white_space,
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+    )
 }
 
-fn prepare_text(text: &str, white_space: WhiteSpace, tab_size: f64) -> String {
+fn prepare_text_in_context(
+    text: &str,
+    white_space: WhiteSpace,
+    tab_size: f64,
+    state: &mut CollapseState,
+) -> String {
     let normalized = normalize_breaks(text);
     match white_space {
-        WhiteSpace::Pre | WhiteSpace::PreWrap => expand_tabs(&normalized, tab_size),
-        WhiteSpace::Normal | WhiteSpace::Nowrap => collapse(&normalized, false),
-        WhiteSpace::PreLine => collapse(&normalized, true),
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
+            let expanded = expand_tabs(&normalized, tab_size);
+            if let Some(last) = expanded.chars().last() {
+                if last == '\n' {
+                    state.note_break();
+                } else {
+                    state.note_content();
+                }
+            }
+            expanded
+        }
+        WhiteSpace::Normal | WhiteSpace::Nowrap => collapse_in_context(&normalized, false, state),
+        WhiteSpace::PreLine => collapse_in_context(&normalized, true, state),
     }
 }
 
@@ -1713,33 +1798,31 @@ fn normalize_breaks(text: &str) -> String {
     out
 }
 
-fn collapse(text: &str, keep_newlines: bool) -> String {
+/// Spec: CSS Text 3 §4.1.1 — collapses white space across consecutive inline
+/// runs within the same inline formatting context.
+fn collapse_in_context(text: &str, keep_newlines: bool, state: &mut CollapseState) -> String {
     let mut out = String::new();
-    let mut pending_space = false;
-    let mut started = false;
     for ch in text.chars() {
-        if ch == '\n' {
-            if keep_newlines {
-                pending_space = false;
-                out.push('\n');
-                started = true;
-            } else if started {
-                pending_space = true;
+        if ch == '\n' && keep_newlines {
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+            state.note_break();
+            continue;
+        }
+        // Spec: CSS Text 3 §4.1.1 — collapsible CSS white space is strictly
+        // U+0020 (SPACE), U+0009 (TAB), and segment breaks (U+000A), never
+        // U+00A0 (NO-BREAK SPACE) or other Unicode whitespace.
+        if matches!(ch, ' ' | '\t' | '\n') {
+            if !state.at_line_start && !state.prev_was_space {
+                out.push(' ');
+                state.prev_was_space = true;
             }
             continue;
         }
-        if ch.is_whitespace() {
-            if started {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        started = true;
         out.push(ch);
+        state.note_content();
     }
     out
 }
@@ -2039,23 +2122,42 @@ fn note_baseline(fragment: &Fragment, baseline: &mut Option<f64>) {
     }
 }
 
-pub(crate) fn measure_text(
+/// Result of measuring one text run in an inline formatting context.
+pub(crate) struct TextMeasure {
+    pub min_content: f64,
+    pub max_content: f64,
+    /// Whether this run contributed any non-empty shaped content.
+    pub emitted: bool,
+    /// Advance of a trailing collapsible space at the end of this run, if any.
+    pub trailing_space: f64,
+}
+
+pub(crate) fn measure_text_in_context(
     text: &str,
     style: &UsedStyle,
     fonts: &FontSet,
-) -> Result<(f64, f64), LayoutError> {
-    let prepared = prepare_text(text, style.white_space, style.tab_size);
+    state: &mut CollapseState,
+) -> Result<TextMeasure, LayoutError> {
+    let prepared = prepare_text_in_context(text, style.white_space, style.tab_size, state);
     if prepared.is_empty() {
-        return Ok((0.0, 0.0));
+        return Ok(TextMeasure {
+            min_content: 0.0,
+            max_content: 0.0,
+            emitted: false,
+            trailing_space: 0.0,
+        });
     }
     let shaped = shape_text_with_settings(&prepared, &style.font, fonts, &style.features)?;
+    let preserve = preserves_spaces(style.white_space);
     let mut max_content = 0.0_f64;
     let mut piece = 0.0_f64;
     let mut min_content = 0.0_f64;
+    let mut trailing_space = 0.0_f64;
     for cluster in &shaped.clusters {
         if cluster.is_newline {
             min_content = min_content.max(piece);
             piece = 0.0;
+            trailing_space = 0.0;
             continue;
         }
         let advance = if cluster.is_space {
@@ -2064,6 +2166,11 @@ pub(crate) fn measure_text(
             cluster.advance
         };
         max_content += cluster.advance;
+        if cluster.is_space && !preserve {
+            trailing_space += cluster.advance;
+        } else {
+            trailing_space = 0.0;
+        }
         let breakable = match style.word_break {
             WordBreak::BreakAll => true,
             WordBreak::KeepAll => cluster.is_space,
@@ -2079,7 +2186,23 @@ pub(crate) fn measure_text(
         }
     }
     min_content = min_content.max(piece);
-    Ok((min_content, max_content.max(min_content)))
+    Ok(TextMeasure {
+        min_content,
+        max_content,
+        emitted: true,
+        trailing_space,
+    })
+}
+
+pub(crate) fn measure_text(
+    text: &str,
+    style: &UsedStyle,
+    fonts: &FontSet,
+) -> Result<(f64, f64), LayoutError> {
+    let mut state = CollapseState::new();
+    let measured = measure_text_in_context(text, style, fonts, &mut state)?;
+    let max_content = (measured.max_content - measured.trailing_space).max(0.0);
+    Ok((measured.min_content, max_content.max(measured.min_content)))
 }
 
 #[cfg(test)]

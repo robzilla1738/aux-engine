@@ -1,7 +1,7 @@
 # Current integration status
 
-This page covers the 2026-12-11 integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
-following `74b25054c`. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
+This page covers the 2026-12-12 integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
+following `6de4db404`. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next tasks, dependencies and completion checks.
 Its dated measurements and the [Wave 1 handoff](HANDOFF-WAVE1.md) describe
 earlier builds.
@@ -30,10 +30,24 @@ Separate checks passed for the evidence tools (104 tests), offline
 provisioning (3) and the roadmap (12).
 The headless block render matched its golden PNG byte for byte.
 A JavaScript smoke case agreed with both V8 and JavaScriptCore.
-Linux verification remains open. The executable JIT page publisher
-currently targets macOS arm64. Native execution assertions such as
-[the return-path tests](../crates/ae-jit/tests/peak_return.rs) require a
-publisher on each Linux target. Linux x86-64 also needs an instruction backend.
+Linux host verification remains open on CI hardware, while the codegen and
+publication layers now target all three primary platforms:
+[`ae-codegen`](../crates/ae-codegen/src/lib.rs) implements strict W^X page
+publication across macOS `arm64` (`MAP_JIT` + `pthread_jit_write_protect_np` +
+`__clear_cache`), Linux `arm64` (`PROT_READ | PROT_WRITE` -> `mprotect(PROT_READ | PROT_EXEC)` +
+`__clear_cache`), and Linux `x86-64` (`PROT_READ | PROT_WRITE` -> `mprotect(PROT_READ | PROT_EXEC)`)
+without increasing the 9-block unsafe ledger, alongside a complete `x86-64`
+ISLE instruction selector, System V AMD64 calling convention (`rdi, rsi, rdx,
+rcx, r8, r9` + caller stack `[rsp + frame + 8/16]` -> `rax`), 16-byte aligned
+`rsp` spill frames, constant blinding, Spectre `lfence` masking, SSE2/SSE4.1
+float emission, and safe `x86-64` byte-stream emulation (47/47 `ae-codegen`
+tests passing across `Arm64` emulation, `X86_64` emulation, and host W^X
+execution). [`ae-wasm`](../crates/ae-wasm/src/jit.rs) reuses the shared
+`ae-codegen` backend (`0` added `unsafe` blocks) for straight-line numeric
+functions and mid-loop OSR (`PublishedLeaves`), attaching `PeakStats` and
+`SmtProof` results while recording native W^X execution strictly separately
+from `Arm64`/`X86_64` emulation, NaN/truncation guard exits, and bytecode
+interpretation (171/171 `ae-wasm` tests passing).
 
 The workspace gate also passed on `74b25054c`, `7f92181425`, `d918d4b967`, `455c293c29`, `819bf2e46d`,
 `ffceabc403`, `8bb6f19df6`, and `6a43654316`.
@@ -73,22 +87,24 @@ increases in measured differences even inside an allowed range.
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
 | [CSS Color](../evidence/reftests/css-color.json) | 267/267 | 266 | 0 / 0 / 0 |
-| [CSS Display](../evidence/reftests/css-display.json) | 67/91 | 67 | 15 / 9 / 0 |
+| [CSS Display](../evidence/reftests/css-display.json) | 91/91 | 91 | 0 / 0 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 107/107 | 107 | 0 / 0 / 0 |
 
-Across 482 pairs, 458 pass the pixel check and 457 match exactly.
-Of the passing pairs, 457 have visible content. The only blank match,
-`display-contents-details-001.html`, compares closed `details` elements.
-It cannot establish correct default summary rendering. Three formerly blank
-SVG text pairs now have 2,400, 6,000 and 1,600 non-background pixels per side.
+Across 482 pairs, all 482 pass the pixel check and 481 match exactly.
+All 482 passing pairs have visible non-blank content. `display-contents-details-001.html`
+now synthesizes the default `"Details"` summary legend when a `<details>` element has no
+direct `<summary>` child (498 non-background pixels per side, verified against an independent
+summary control in `replaced_elements.rs`). Three formerly blank SVG text pairs have
+2,400, 6,000 and 1,600 non-background pixels per side.
 
-All 22 `display-contents-dynamic-` pairs match exactly. CSS Display gained
-seven exact matches, including the table waiting for font readiness and the
-300×250 image with 75,000 non-background pixels. The 15 mismatches include
-a dynamic table-cell replacement that now renders but differs on 16,800
-pixels. Nine render errors remain. All rendered sides across the four
-suites reported zero script errors and zero unsupported SVG elements.
+All 91 `css-display` pairs match pixel-identically, including all 22 `display-contents-dynamic-`
+pairs, `::first-letter` inheritance across inline and `display: contents` ancestors, collapsed
+top-margin BFC float offsets under `::first-line`, `<select>`/`<optgroup>`/`<option>` layout,
+and nested `<iframe>`/`<object>` browsing contexts (`contentDocument`/`contentWindow`, isolated
+child script execution, non-reloading `onload` dispatch across CSS `display` changes, and
+child viewport rasterization). All rendered sides across the four suites reported zero script
+errors and zero unsupported SVG elements.
 
 `clip-opacity-out-of-flow.html` differs by one channel step on 50,000 pixels.
 Its upstream metadata allows one step on up to 60,000 pixels. The five
@@ -164,12 +180,13 @@ and text paths remain open.
 
 [Replaced element tests](../crates/ae-shell-headless/tests/replaced_elements.rs)
 cover single-image CSS replacement, including dynamic `content: url()`,
-widget sizing and fallback suppression under `display: contents`. Paint
-looks up images by DOM slot even when fragment order differs. The three
-CSS Color tagged and untagged image pairs now each paint the expected
-40,000 green pixels. Their earlier images showed just the instructions.
-Nested documents, missing-image alternative text, multi-item replacement
-and platform button themes remain open.
+widget sizing, fallback suppression under `display: contents`, default `<details>`
+summary control synthesis, and nested `<iframe>`/`<object>` browsing-context persistence
+across CSS `display` toggles. Paint looks up images and child frame bitmaps by DOM slot
+even when fragment order differs. The three CSS Color tagged and untagged image pairs
+each paint the expected 40,000 green pixels. Cross-origin out-of-process frames in the
+headed shell, missing-image alternative text, multi-item replacement and platform button
+themes remain open.
 
 [Table spacing tests](../crates/ae-shell-headless/tests/table_spacing.rs)
 distinguish the zero CSS initial value from the HTML table rule of 2px.
@@ -279,39 +296,34 @@ in every required variant. See the [reproduction guide](EVIDENCE-BUNDLE.md#check
 
 | Directory | Tier 0 | Tier 1 | Tier 2 | Tier 3 | Divergent cases |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 6 | 3 | 193 |
-| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 3 | 0 | 22 |
+| [arguments-object](../evidence/test262-arguments-all.json) | 263/263 | 1 | 118 | 4 | 193 |
+| [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 4 | 0 | 22 |
 | [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 14 | 0 | 45 |
 | [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 18 | 0 | 40 |
-| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 86 | 7 | 99 | 74 |
-| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 4 | 3 | 44 |
-| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 99 | 8 | 113 | 71 |
-| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 95 | 9 | 109 | 78 |
-| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 52 | 7 | 68 | 146 |
-| **Total** | **1,328/1,328** | **336** | **76** | **395** | **713** |
+| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 86 | 113 | 99 | 74 |
+| [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 11 | 3 | 44 |
+| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 99 | 125 | 113 | 71 |
+| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 95 | 123 | 109 | 78 |
+| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 52 | 93 | 78 | 146 |
+| **Total** | **1,328/1,328** | **336** | **619** | **406** | **713** |
 
-The tier columns overlap. Across the original five directories, distinct
-cases with native execution rose from 129 to 147 of 602. The four added
-directories contribute 325 more. Overall, 472 cases executed native code
-in at least one compiler tier, six in all three and 856 in none. Every
-reported divergence involved an unavailable tier. No native mismatch
-was recorded. These counts include compiled helpers or callbacks inside
-interpreted scripts. They cannot establish that an entire built-in or
-the operation named by the test ran natively.
+Each report emits `"variant_traces"` recording the selected functions, `start_pc`, `return_pc`, native entries, completed returns, guard exits (`function`, `pc`, `BailoutReason`), and per-function refusals for each strictness variant. By variant, Tier 1 recorded 335 non-strict and 334 strict native passes, Tier 2 recorded 616 non-strict and 612 strict native passes, and Tier 3 recorded 404 non-strict and 404 strict native passes. Multi-region installation prevents dormant helpers and bailed prefixes from shadowing active callbacks or fallback returns, and `Guard::OwnInt32Property` probes `Array` (`length` and non-hole indices) and `arguments` (mapped parameter links and own elements) without invoking getters or repeating side effects on bailout.
 
-For the 856 cases without native execution, the Tier 3 diagnostics
-break down as follows.
+The tier columns overlap. Across the original five directories, distinct cases with native execution rose from 147 to 267 of 602. The four added directories contribute 352 more. Overall, 619 cases executed native code in at least one compiler tier (up from 472), 336 in all three (up from six) and 709 in none (down from 856). Differential `jit_diff` runs across all nine directories recorded zero divergences, zero unverified emissions, and zero tier errors against Tier 0, and [multi-region differential tests](../crates/ae-jit/tests/multi_region_differential.rs) verify callback exceptions, nursery collection under pressure, and single-side-effect bailouts. Every reported divergence in the parity matrix involved an unavailable tier. These counts include compiled helpers or callbacks inside interpreted scripts. They cannot establish that an entire built-in or the operation named by the test ran natively.
+
+For the 709 cases without native execution, the Tier 3 variant traces break down as follows.
 
 | Tier 3 diagnostic | Cases |
 | --- | ---: |
-| Call could not be inlined | 658 |
-| Deoptimized without identifying a specific guard | 119 |
-| Async execution required | 60 |
-| Expected parse-time syntax error | 17 |
-| Unsupported control flow | 2 |
+| Call or non-returning script refused | 447 |
+| Async execution required | 65 |
+| Guard exit recorded in variant trace | 64 |
+| Unlowered opcode or operator | 57 |
+| Compiled region not reached on execution path | 53 |
+| Expected parse-time syntax error | 14 |
+| Unsupported control flow | 9 |
 
-The 17 negative tests expect rejection before any code runs. The 119
-deoptimizations need more detailed diagnostics to identify the cause.
+Every deoptimized case now identifies either the exact guard exit (`function`, `pc`, and bailout reason) or a compiled helper that the test's early-exit runtime path never entered.
 
 ## WebCrypto on `crypto.subtle`
 
@@ -346,49 +358,67 @@ that round-trip bytes the primitive produced:
   SHA-512. The HKDF test is RFC 5869 A.1. The PBKDF2 test is one iteration
   of SHA-256 with password `password` and salt `salt`. `length` must be a
   multiple of 8. SHA-1 derivation is `NotSupportedError`.
-- `deriveKey` for HKDF, PBKDF2, and X25519. The derived key is HMAC
-  (SHA-256/384/512) or AES-GCM, AES-CBC, AES-CTR, or AES-KW. The base key
-  must include `deriveKey`. The HKDF test signs with the first 32 bytes of
-  the RFC 5869 A.1 output. The PBKDF2 test encrypts with AES-CBC using the
-  first 16 bytes of the one-iteration vector.
+- `deriveKey` for HKDF, PBKDF2, X25519, and ECDH (`P-256`, `P-384`, `P-521`).
+  The derived key is HMAC (SHA-256/384/512) or AES-GCM, AES-CBC, AES-CTR, or
+  AES-KW. The base key must include `deriveKey`. The HKDF test signs with the
+  first 32 bytes of the RFC 5869 A.1 output. The PBKDF2 test encrypts with
+  AES-CBC using the first 16 bytes of the one-iteration vector.
 - [Curve key formats](../crates/ae-js-vm/src/exec/subtle_crypto/curves.rs)
-  for Ed25519, X25519 and ECDSA P-256. All three support `generateKey`,
-  public import/export as raw or SPKI, private import/export as PKCS#8,
-  and [JWK](../crates/ae-js-vm/src/exec/subtle_crypto/jwk/curve.rs) for
-  either key type. A private JWK must match its public coordinates.
-  Generating a key pair requires a permitted private-key usage.
+  for Ed25519, X25519, ECDSA (`P-256`, `P-384`, `P-521`), and ECDH (`P-256`,
+  `P-384`, `P-521`). All support `generateKey`, public import/export as raw or
+  SPKI, private import/export as PKCS#8, and
+  [JWK](../crates/ae-js-vm/src/exec/subtle_crypto/jwk/curve.rs) (`43`, `64`, and
+  `88`-character fixed-width base64url coordinates and `ES256`/`ES384`/`ES512`
+  algorithm checks) for either key type. Internal key slots pack `(private, EcCurve)`
+  independently of mutable JS properties so script edits to `key.algorithm.namedCurve`
+  cannot spoof curve dispatch or JWK export. A private JWK must match its public
+  coordinates, and generating a key pair requires a permitted private-key usage.
 - **Migrating Ed25519 and X25519 keys**. The `raw` format is now
   public-only. If you previously imported or exported a raw private
   seed, use `pkcs8` or a private `jwk` for both operations. Private
   exports require an extractable key. The [RFC 8410 tests](../crates/ae-js-vm/src/exec/subtle_crypto/curves/tests.rs)
   include complete DER examples. PKCS#8 uses RFC 5208 version 0.
-- **Importing ECDSA P-256 keys**. PKCS#8 and SPKI imports now require
-  canonical DER with the correct algorithm and named-curve identifiers.
-  Mismatched identifiers and trailing bytes cause the import to fail.
+- **Importing NIST EC keys**. PKCS#8 and SPKI imports require canonical DER
+  with the matching algorithm and `P-256`/`P-384`/`P-521` named-curve OIDs.
+  Mismatched identifiers, compressed/invalid points, and trailing bytes fail import.
 - Ed25519 signing and verification cover the RFC 8032 empty-message
   vector. The Rust dependency `ed25519-compact` validates public points.
   AWS-LC performs the signing and signature verification.
-- X25519 `deriveBits` validates the shared secret before returning a
-  prefix from 0 through 256 bits. A partial last byte contains the
-  leading requested bits followed by zeros. A null or omitted length
-  returns the full 32 bytes. The [prefix tests](../crates/ae-js-vm/src/exec/subtle_crypto/curves/tests.rs)
-  cover 230, 237 and 245 bits, oversize requests, and an all-zero
-  peer with a zero-bit request. The [key derivation tests](../crates/ae-js-vm/src/exec/subtle_crypto/jwk/curve/tests.rs)
-  check AES-GCM and HMAC-SHA256 output, length limits and permissions. An all-zero shared secret rejects with `OperationError`.
-- ECDSA P-256 signing and verification use fixed-width signatures.
-  The only hash is SHA-256. Verification of the RFC 6979 Appendix A.2.5
-  signature over `sample` is byte-exact. `sign` draws a fresh nonce, so
-  the test signs and then verifies. Other named curves and hashes are
-  `NotSupportedError`.
-- RSA-OAEP SHA-256 `importKey`, `encrypt`, and `decrypt`. A public key is
-  SPKI. A private key is PKCS#8. The decrypt test is Wycheproof
-  `rsa_oaep_2048_sha256_mgf1sha256` tcId 1, an empty message. tcId 12 is
-  invalid padding and rejects with `OperationError`. Encryption is not
-  deterministic; the test encrypts and then decrypts. `wrapKey` is
-  `NotSupportedError`.
+- X25519 and ECDH (`P-256`, `P-384`, `P-521`) `deriveBits` validate the peer
+  key and shared secret before returning a prefix from 0 through the curve's
+  field width (`256`, `256`, `384`, or `528` bits respectively). A partial last
+  byte contains the leading requested bits followed by zeros, and a null or
+  omitted length returns the full shared secret. Cross-curve, wrong-algorithm,
+  or private peer keys reject with `InvalidAccessError`; non-`CryptoKey` peers
+  reject with `TypeError`; oversize bit lengths reject with `OperationError`.
+- ECDSA signing and verification support all nine `(P-256, P-384, P-521) ×
+  (SHA-256, SHA-384, SHA-512)` combinations with fixed-width IEEE P1363 `r || s`
+  signatures (`64`, `96`, and `132` bytes), including byte-exact verification of
+  the RFC 6979 Appendix A.2.5 `P-256`/`SHA-256` signature over `sample`.
+- `RSA-OAEP`, `RSASSA-PKCS1-v1_5`, and `RSA-PSS` with `SHA-256`, `SHA-384`, and
+  `SHA-512`. All three algorithms support `generateKey` (2048, 3072, 4096, and
+  8192-bit moduli with `Uint8Array` `BigInteger` `publicExponent` `65537`), public
+  `importKey`/`exportKey` as `spki` or `jwk`, and private `importKey`/`exportKey`
+  as `pkcs8` or `jwk` (`RS256`/`RS384`/`RS512`, `PS256`/`PS384`/`PS512`, and
+  `RSA-OAEP-256`/`RSA-OAEP-384`/`RSA-OAEP-512`). `RSA-PSS` enforces `[EnforceRange]`
+  `saltLength` across arbitrary byte lengths (`0..=max_salt`), rejecting oversize
+  `sign` salts with `OperationError` and resolving oversize `verify` salts to
+  `false`. [RSA JWK imports](../crates/ae-js-vm/src/exec/subtle_crypto/jwk/rsa.rs)
+  require canonical minimal `Base64urlUInt` components without leading zero
+  bytes, reject multi-prime `oth` and partial CRT parameters, and verify CRT
+  consistency (`n == p * q`, `d * e ≡ 1`, `dp`, `dq`, `qi`). The `RSA-OAEP`
+  decrypt test covers Wycheproof `rsa_oaep_2048_sha256_mgf1sha256` tcId 1
+  (empty message) and tcId 12 (invalid padding -> `OperationError`).
+- [Key wrapping and unwrapping](../crates/ae-js-vm/src/exec/subtle_crypto/wrap.rs)
+  (`wrapKey` and `unwrapKey`) across `raw`, `pkcs8`, `spki`, and `jwk` formats
+  using `AES-KW`, `AES-GCM`, `AES-CBC`, `AES-CTR`, and `RSA-OAEP` (including
+  wrapping `RSA-PSS`, `ECDSA`, and `ECDH` keys). JWK wrapping and unwrapping
+  serialize and parse JSON through the VM's intrinsic serializer and parser so
+  script modifications to `globalThis.JSON` cannot intercept key material.
 
-The remaining gaps include RSASSA-PKCS1, RSA key generation, RSA JWK,
-and JWK wrapping and unwrapping.
+Focused WebCrypto suites pass 48/48 tests in `ae-storage` and 44/44
+`subtle_crypto` tests in `ae-js-vm`. Full upstream `/WebCryptoAPI` WPT harness
+execution remains open.
 
 ## JavaScript heap and native callbacks
 
@@ -460,6 +490,54 @@ lists. Scroll offsets, transforms and fragmentation also need coverage.
 
 `goal/batch-hittest` (`415c55ef00`) is the older branch those methods were
 taken from. Do not merge that commit again.
+
+## Interactive shell and multi-surface replay
+
+[`ae-shell`](../crates/ae-shell/src/lib.rs) (`ae-shell replay --surface
+macos|wayland|headless [--ipc-worker] [--json]`) replays a canonical eight-step
+interactive journey across `macos:layer-0`, `wayland:surface-0`, and
+`headless:1024x768`: site-per-process renderer assignment from the spare pool,
+cross-site out-of-process child frame (`OOPIF`) attachment and storage-partition
+isolation, hit testing, keyboard focus and form editing, selection highlight and
+document clipboard copy, live accessibility-node-to-`NodeSlot` geometry bounds
+([`Embed::accessibility_tree_with_slots`](../crates/ae-embed/src/lib.rs)),
+`BFCache` back/forward restoration, and clean renderer crash recovery (`12/12`
+`ae-shell` tests including CLI subprocess verification, `17/17` `ae-embed`
+tests, and `9/9` `ae-kernel` tests). Native OS AppKit/Wayland window event loops
+and Linux host CI runs remain open.
+
+## Agent-native engine primitives
+
+[`ae-agent`](../crates/ae-agent/src/lib.rs) (Tier 0 `#![forbid(unsafe_code)]`,
+`13/13` tests) and [`ae_embed::sdk::WebView`](../crates/ae-embed/src/sdk.rs)
+implement the `SPEC.md §21–§22` agent surface:
+
+- Generation-stamped `NodeRef` (`g<gen>:n<id>`) handles, budgeted outlines, and
+  viewport-partitioned structural diffs (`diff_by_viewport` separating
+  `in_viewport` and `out_of_viewport` mutations).
+- `read_page()` clean structured extraction of document `<title>`, headings,
+  landmarks, tables, hyperlinks, interactive controls, and collapsed visible
+  prose, filtering `<script>`/`<style>`/`<template>` metadata and excluding
+  style-camouflaged indirect prompt-injection nodes.
+- Deep content provenance (`audit_provenance`, `TrustTier`, `HiddenTextReason`,
+  and WCAG 2.1 `contrast_ratio_milli`) tagging zero-opacity, micro-font,
+  low-contrast camouflage, off-screen, clipped-overflow, zero-area, and
+  `aria-hidden` visible mismatches while preserving raw text for explicit audit
+  callers.
+- Occlusion-aware hit-target verification (`verify_hit_target`) and single-frame
+  `AtomicSnapshot` capture with compositor-style Set-of-Mark (`SoM`) RGBA8 1px
+  bounding borders and 3×5 numeric badges.
+- Native W3C `WebMCP` structured tool discovery and JSON Schema argument
+  validation (`WebMcpRegistry`) from `<script type="application/webmcp+json">`
+  manifests and declarative `data-webmcp-tool` forms.
+- Ephemeral Copy-on-Write store forking (`AgentStore::fork_ephemeral`),
+  checksummed cold snapshot/restore (`serialize_store_cold` /
+  `restore_store_cold`), configurable per-session `ResourceBudget`, and
+  bit-identical deterministic session record/replay (`AgentSessionRunner`,
+  `SessionRecording`).
+
+Cross-host Linux replay verification and external WebArena/Mind2Web benchmark
+runs remain open.
 
 ## Other landed slices
 

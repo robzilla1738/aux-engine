@@ -3717,11 +3717,27 @@ fn absolute_inline_block_blockifies_to_the_static_position() -> Result<(), Strin
 }
 
 #[test]
-fn absolute_flex_grid_and_table_static_position_is_unsupported() -> Result<(), String> {
+fn absolute_flex_static_position_uses_container_origin() -> Result<(), String> {
+    let fonts = fonts()?;
+    let abs_style = definite_absolute(&[]);
+    let root_style = styles(&[("display", "flex"), ("height", "40px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_grid_and_table_static_position_is_unsupported() -> Result<(), String> {
     let fonts = fonts()?;
     let abs_style = definite_absolute(&[]);
     let cases = [
-        styles(&[("display", "flex"), ("height", "40px")]),
         styles(&[
             ("display", "grid"),
             ("width", "100px"),
@@ -9365,14 +9381,14 @@ fn vertical_align_bottom_uses_the_finished_line_box() -> Result<(), String> {
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
     let glyphs = glyph_boxes(&tree.fragment_tree.root);
-    // `bottom` does not contribute to the line box: the 20px strut wins, and
-    // the 40px box is raised 4 so its bottom edge sits on the line bottom.
+    // CSS 2.2 §10.8: `bottom` expands the line box to fit the 40px subtree,
+    // placing its bottom edge on the 40px line bottom (baseline at 32).
     expect_numbers(
         "bottom baseline",
         &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
-        &[16.0, 12.0],
+        &[16.0, 32.0],
     )?;
-    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
     Ok(())
 }
 
@@ -9673,14 +9689,14 @@ fn vertical_align_top_aligns_with_the_line_box_top() -> Result<(), String> {
     let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
     let glyphs = glyph_boxes(&tree.fragment_tree.root);
-    // `top` also stays out of the line box: the 32px box descends 16 from the
-    // 16px line top, so its baseline is 16 below the line baseline.
+    // CSS 2.2 §10.8: `top` aligns the 40px box to the line top (baseline at 32)
+    // and expands the line box height to 40px.
     expect_numbers(
         "top baseline",
         &glyphs.iter().map(|glyph| glyph.1).collect::<Vec<_>>(),
         &[16.0, 32.0],
     )?;
-    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 40.0)?;
     Ok(())
 }
 

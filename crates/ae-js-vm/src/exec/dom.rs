@@ -2489,6 +2489,116 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// `HTMLObjectElement.data` getter (WHATWG HTML §4.8.7): reflects the `data` attribute.
+    pub(crate) fn dom_object_data(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let data = self
+            .dom_host_call(|host| host.get_attribute_ns(element, None, "data"))?
+            .unwrap_or_default();
+        self.new_string(&data)
+    }
+
+    /// `HTMLObjectElement.data` setter (WHATWG HTML §4.8.7): reflects the `data` attribute.
+    pub(crate) fn dom_set_object_data(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let data = self.to_string(value)?;
+        self.dom_host_call(|host| host.set_attribute_ns(element, None, "data", &data))?;
+        Ok(Val::undef())
+    }
+
+    /// Brand-checks an `HTMLIFrameElement` or `HTMLObjectElement` receiver.
+    fn dom_frame_owner_handle(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let ns = self.dom_host_call(|host| host.namespace_uri(element))?;
+        let local = self.dom_host_call(|host| host.local_name(element))?;
+        if ns.as_deref() != Some(HTML_NAMESPACE_URI)
+            || !matches!(local.as_str(), "iframe" | "object")
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(element)
+    }
+
+    /// `HTMLIFrameElement.contentDocument` / `HTMLObjectElement.contentDocument`
+    /// (WHATWG HTML §4.8.5 and §4.8.7).
+    pub(crate) fn dom_content_document(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_frame_owner_handle(this)?;
+        match self.dom_host_call(|host| host.content_document(element))? {
+            Some(doc_handle) => self.dom_wrap(doc_handle),
+            None => Ok(Val::null()),
+        }
+    }
+
+    /// `HTMLIFrameElement.contentWindow` / `HTMLObjectElement.contentWindow`
+    /// (WHATWG HTML §4.8.5 and §4.8.7).
+    pub(crate) fn dom_content_window(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_frame_owner_handle(this)?;
+        let Some(doc_handle) = self.dom_host_call(|host| host.content_document(element))? else {
+            return Ok(Val::null());
+        };
+        let cache_cell = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_CACHE_ROOT)
+            .map_err(fail_gc)?;
+        let key = format!("w{doc_handle}");
+        let cached = self.get_str(Val::from_cell(cache_cell), &key)?;
+        if !self.is_undefined(cached) {
+            return Ok(cached);
+        }
+        let doc_val = self.dom_wrap(doc_handle)?;
+        let parent_win = self.window_object()?;
+        let win_val = self.new_object()?;
+        let Some(win_cell) = win_val.cell else {
+            return Err(host("window proxy object missing cell"));
+        };
+        self.def_val(
+            win_cell,
+            &PKey::Str("document".to_owned()),
+            doc_val,
+            false,
+            true,
+            true,
+        )?;
+        self.def_val(
+            win_cell,
+            &PKey::Str("window".to_owned()),
+            win_val,
+            false,
+            true,
+            true,
+        )?;
+        self.def_val(
+            win_cell,
+            &PKey::Str("self".to_owned()),
+            win_val,
+            false,
+            true,
+            true,
+        )?;
+        self.def_val(
+            win_cell,
+            &PKey::Str("parent".to_owned()),
+            parent_win,
+            false,
+            true,
+            true,
+        )?;
+        self.def_val(
+            win_cell,
+            &PKey::Str("top".to_owned()),
+            parent_win,
+            false,
+            true,
+            true,
+        )?;
+        self.def_val(cache_cell, &PKey::Str(key), win_val, true, false, false)?;
+        Ok(win_val)
+    }
+
     /// Window-linked event handler content attributes shared by
     /// `HTMLBodyElement`, `HTMLFrameSetElement`, and `Window` (WHATWG HTML
     /// §7.4.1, body/frameset event handler content attributes forward to the

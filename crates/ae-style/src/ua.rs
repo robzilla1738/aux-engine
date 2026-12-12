@@ -107,6 +107,7 @@ button {
   border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: black;
 }
 img { display: inline; }
+iframe { border: 2px solid #767676; }
 noscript { display: inline; }
 ";
 

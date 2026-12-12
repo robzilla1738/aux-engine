@@ -912,7 +912,9 @@ fn definite_px(
     name: &str,
 ) -> Result<Option<f64>, LayoutError> {
     match spec {
-        Specified::Auto => Ok(None),
+        Specified::Auto | Specified::MinContent | Specified::MaxContent | Specified::FitContent => {
+            Ok(None)
+        }
         Specified::None => Err(LayoutError::unsupported(name, "none")),
         Specified::Length(length) => {
             let px = resolve_length(length, style.font_size, style.root_font_size, basis)

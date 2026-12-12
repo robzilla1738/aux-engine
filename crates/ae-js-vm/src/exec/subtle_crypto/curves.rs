@@ -1,8 +1,8 @@
-//! Curve key formats and permissions, Web Cryptography Level 2 §§23, 25, 26.
+//! Curve key formats and permissions, Web Cryptography Level 2 §§23, 24, 25, 26.
 
 use ae_storage::crypto::{
-    CryptoError, EcdsaP256SigningKey, Ed25519SigningKey, OkpAlgorithm, X25519PrivateKey,
-    ecdsa_p256_public_point, ecdsa_p256_public_spki,
+    CryptoError, EcCurve, EcSigningKey, EcdhPrivateKey, Ed25519SigningKey, OkpAlgorithm,
+    X25519PrivateKey, ec_public_point_from_raw, ec_public_point_from_spki, ec_public_spki,
 };
 
 use super::{
@@ -12,19 +12,65 @@ use super::{
 };
 use crate::exec::subtle_agree::import_failure;
 
+/// Encodes `(private, curve)` into `JsCell::func_id` on branded `ECDSA`/`ECDH`
+/// `CryptoKey`s so script edits to `key.algorithm.namedCurve` or `key.type`
+/// cannot confuse cryptographic operations or key export.
+pub(in crate::exec) const fn encode_ec_slot(private: bool, curve: EcCurve) -> u32 {
+    let side = if private { CURVE_PRIVATE } else { CURVE_PUBLIC };
+    let curve_tag = match curve {
+        EcCurve::P256 => 0,
+        EcCurve::P384 => 1,
+        EcCurve::P521 => 2,
+    };
+    (curve_tag << 2) | side
+}
+
+/// Decodes `(private, curve)` from `JsCell::func_id` on an `ECDSA`/`ECDH` key.
+pub(in crate::exec) const fn decode_ec_slot(func_id: u32) -> Result<(bool, EcCurve), &'static str> {
+    let private = match func_id & 0b11 {
+        CURVE_PRIVATE => true,
+        CURVE_PUBLIC => false,
+        _ => return Err("Invalid EC key side slot"),
+    };
+    let curve = match func_id >> 2 {
+        0 => EcCurve::P256,
+        1 => EcCurve::P384,
+        2 => EcCurve::P521,
+        _ => return Err("Invalid EC curve slot"),
+    };
+    Ok((private, curve))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::exec) enum Curve {
     Ed25519,
     X25519,
-    P256,
+    Ecdsa(EcCurve),
+    Ecdh(EcCurve),
 }
 
 impl Curve {
-    pub(super) fn name(self) -> &'static str {
+    pub(super) const fn algorithm_label(self) -> &'static str {
         match self {
             Self::Ed25519 => "Ed25519",
             Self::X25519 => "X25519",
-            Self::P256 => "P-256",
+            Self::Ecdsa(_) => "ECDSA",
+            Self::Ecdh(_) => "ECDH",
+        }
+    }
+
+    pub(super) const fn curve_name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "Ed25519",
+            Self::X25519 => "X25519",
+            Self::Ecdsa(ec) | Self::Ecdh(ec) => ec.name(),
+        }
+    }
+
+    pub(super) const fn ec_curve(self) -> Option<EcCurve> {
+        match self {
+            Self::Ecdsa(ec) | Self::Ecdh(ec) => Some(ec),
+            Self::Ed25519 | Self::X25519 => None,
         }
     }
 
@@ -39,36 +85,48 @@ impl Curve {
         if name.eq_ignore_ascii_case("X25519") {
             return Ok(Some(Self::X25519));
         }
-        if !name.eq_ignore_ascii_case("ECDSA") {
+        let is_ecdsa = name.eq_ignore_ascii_case("ECDSA");
+        let is_ecdh = name.eq_ignore_ascii_case("ECDH");
+        if !is_ecdsa && !is_ecdh {
             return Ok(None);
         }
+        let label = if is_ecdsa { "ECDSA" } else { "ECDH" };
         if !vm.is_object(algorithm)? {
-            return Err(vm.type_error("ECDSA parameters are missing namedCurve"));
+            return Err(vm.type_error(&format!("{label} parameters are missing namedCurve")));
         }
-        let curve = vm.get_str(algorithm, "namedCurve")?;
-        if vm.is_undefined(curve) {
-            return Err(vm.type_error("ECDSA parameters are missing namedCurve"));
+        let curve_val = vm.get_str(algorithm, "namedCurve")?;
+        if vm.is_undefined(curve_val) {
+            return Err(vm.type_error(&format!("{label} parameters are missing namedCurve")));
         }
-        if vm.to_string(curve)? != "P-256" {
-            return reject_named(vm, "NotSupportedError", "ECDSA namedCurve must be P-256");
-        }
-        Ok(Some(Self::P256))
+        let curve_text = vm.to_string(curve_val)?;
+        let Some(ec) = EcCurve::from_name(&curve_text) else {
+            return reject_named(
+                vm,
+                "NotSupportedError",
+                &format!("{label} namedCurve must be P-256, P-384, or P-521"),
+            );
+        };
+        Ok(Some(if is_ecdsa {
+            Self::Ecdsa(ec)
+        } else {
+            Self::Ecdh(ec)
+        }))
     }
 
-    fn okp(self) -> Option<OkpAlgorithm> {
+    const fn okp(self) -> Option<OkpAlgorithm> {
         match self {
             Self::Ed25519 => Some(OkpAlgorithm::Ed25519),
             Self::X25519 => Some(OkpAlgorithm::X25519),
-            Self::P256 => None,
+            Self::Ecdsa(_) | Self::Ecdh(_) => None,
         }
     }
 
-    fn allowed_usages(self, private: bool) -> u32 {
+    const fn allowed_usages(self, private: bool) -> u32 {
         match (self, private) {
-            (Self::X25519, true) => USE_DERIVE_BITS | USE_DERIVE_KEY,
-            (Self::X25519, false) => 0,
-            (_, true) => USE_SIGN,
-            (_, false) => USE_VERIFY,
+            (Self::X25519 | Self::Ecdh(_), true) => USE_DERIVE_BITS | USE_DERIVE_KEY,
+            (Self::X25519 | Self::Ecdh(_), false) => 0,
+            (Self::Ed25519 | Self::Ecdsa(_), true) => USE_SIGN,
+            (Self::Ed25519 | Self::Ecdsa(_), false) => USE_VERIFY,
         }
     }
 
@@ -85,19 +143,15 @@ impl Curve {
         if private && bits == 0 {
             return reject_named(vm, "SyntaxError", "Private keys require a usage");
         }
-        let (kind, id) = if private {
-            ("private", CURVE_PRIVATE)
-        } else {
-            ("public", CURVE_PUBLIC)
-        };
-        let name = if self == Self::P256 {
-            "ECDSA"
-        } else {
-            self.name()
+        let kind = if private { "private" } else { "public" };
+        let id = match self.ec_curve() {
+            Some(ec) => encode_ec_slot(private, ec),
+            None if private => CURVE_PRIVATE,
+            None => CURVE_PUBLIC,
         };
         let key = install_named_key(
             vm,
-            name,
+            self.algorithm_label(),
             bytes,
             bits,
             id,
@@ -105,15 +159,15 @@ impl Curve {
             kind,
             &usage_names(bits),
         )?;
-        if self == Self::P256 {
+        if let Some(ec) = self.ec_curve() {
             let algorithm = vm.get_str(key, "algorithm")?;
-            let curve = vm.new_string(self.name())?;
+            let curve = vm.new_string(ec.name())?;
             vm.create_data_str(algorithm, "namedCurve", curve)?;
         }
         Ok(key)
     }
 
-    /// Spec: Web Cryptography Level 2 §§23.7.4, 25.3.4 and 26.3.3.
+    /// Spec: Web Cryptography Level 2 §§23.7.4, 24.5.4, 25.3.4, and 26.3.3.
     /// The container determines the key type before usage validation.
     pub(super) fn import<'gc>(
         self,
@@ -145,18 +199,22 @@ impl Curve {
                 _ => Err(CryptoError::InvalidPublicKey),
             };
         }
+        let Some(ec) = self.ec_curve() else {
+            return Err(CryptoError::Internal);
+        };
         match format {
-            KeyFormat::Pkcs8 => {
-                EcdsaP256SigningKey::from_pkcs8(&bytes)?;
-                Ok(bytes)
-            }
-            KeyFormat::Raw if bytes.len() == 65 => Ok(ecdsa_p256_public_point(&bytes)?.to_vec()),
-            KeyFormat::Spki if bytes.len() != 65 => Ok(ecdsa_p256_public_point(&bytes)?.to_vec()),
-            _ => Err(CryptoError::InvalidPublicKey),
+            KeyFormat::Pkcs8 => match self {
+                Self::Ecdsa(_) => Ok(EcSigningKey::from_pkcs8(ec, &bytes)?.to_pkcs8().to_vec()),
+                Self::Ecdh(_) => Ok(EcdhPrivateKey::from_pkcs8(ec, &bytes)?.to_pkcs8().to_vec()),
+                Self::Ed25519 | Self::X25519 => Err(CryptoError::Internal),
+            },
+            KeyFormat::Raw => ec_public_point_from_raw(ec, &bytes),
+            KeyFormat::Spki => ec_public_point_from_spki(ec, &bytes),
+            KeyFormat::Jwk => Err(CryptoError::InvalidPublicKey),
         }
     }
 
-    /// Spec: Web Cryptography Level 2 §§23.7.3, 25.3.3, 26.3.2.
+    /// Spec: Web Cryptography Level 2 §§23.7.3, 24.5.3, 25.3.3, 26.3.2.
     pub(super) fn generate<'gc>(
         self,
         vm: &mut Interp<'gc>,
@@ -194,41 +252,61 @@ impl Curve {
                 let key = X25519PrivateKey::generate()?;
                 Ok((key.to_bytes()?.to_vec(), key.public_key_bytes()?.to_vec()))
             }
-            Self::P256 => {
-                let key = EcdsaP256SigningKey::generate()?;
-                Ok((key.to_pkcs8()?, key.public_key_bytes()?.to_vec()))
+            Self::Ecdsa(ec) => {
+                let key = EcSigningKey::generate(ec)?;
+                Ok((key.to_pkcs8().to_vec(), key.public_key_bytes().to_vec()))
+            }
+            Self::Ecdh(ec) => {
+                let key = EcdhPrivateKey::generate(ec)?;
+                Ok((key.to_pkcs8().to_vec(), key.public_key_bytes()?))
             }
         }
     }
 
-    /// Spec: Web Cryptography Level 2 §§23.7.5, 25.3.5, 26.3.4.
+    /// Spec: Web Cryptography Level 2 §§23.7.5, 24.5.5, 25.3.5, 26.3.4.
     /// The caller checks extractability against the key's internal flags.
     pub(in crate::exec) fn export<'gc>(
         self,
         vm: &mut Interp<'gc>,
         format: KeyFormat,
-        id: u32,
+        func_id: u32,
         usages: u32,
         text: &str,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if format == KeyFormat::Jwk {
-            return jwk::export_curve(vm, self, id, usages, text);
+            return jwk::export_curve(vm, self, func_id, usages, text);
         }
         let bytes = decode_hex(text).map_err(host)?;
-        let output = match (format, id, self.okp()) {
-            (KeyFormat::Raw, CURVE_PUBLIC, _) | (KeyFormat::Pkcs8, CURVE_PRIVATE, None) => bytes,
-            (KeyFormat::Spki, CURVE_PUBLIC, Some(algorithm)) => {
-                algorithm.encode_spki(okp_bytes(&bytes).map_err(host)?)
-            }
-            (KeyFormat::Pkcs8, CURVE_PRIVATE, Some(algorithm)) => {
-                algorithm.encode_pkcs8(okp_bytes(&bytes).map_err(host)?)
-            }
-            (KeyFormat::Spki, CURVE_PUBLIC, None) => {
-                let point = bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| host("Invalid P-256 point"))?;
-                ecdsa_p256_public_spki(point).map_err(|error| kdf_failure(vm, error))?
+        if let Some(algorithm) = self.okp() {
+            let output = match (format, func_id) {
+                (KeyFormat::Raw, CURVE_PUBLIC) => bytes,
+                (KeyFormat::Spki, CURVE_PUBLIC) => {
+                    algorithm.encode_spki(okp_bytes(&bytes).map_err(host)?)
+                }
+                (KeyFormat::Pkcs8, CURVE_PRIVATE) => {
+                    algorithm.encode_pkcs8(okp_bytes(&bytes).map_err(host)?)
+                }
+                _ => {
+                    return reject_named(
+                        vm,
+                        "InvalidAccessError",
+                        "Format does not match curve key type",
+                    );
+                }
+            };
+            return Ok(Val::from_cell(new_array_buffer(vm, output)?));
+        }
+        let Some(ec) = self.ec_curve() else {
+            return Err(host("Invalid curve export target"));
+        };
+        let (private, stored_ec) = decode_ec_slot(func_id).map_err(host)?;
+        if stored_ec != ec {
+            return Err(host("EC curve slot mismatch"));
+        }
+        let output = match (format, private) {
+            (KeyFormat::Raw, false) | (KeyFormat::Pkcs8, true) => bytes,
+            (KeyFormat::Spki, false) => {
+                ec_public_spki(ec, &bytes).map_err(|error| kdf_failure(vm, error))?
             }
             _ => {
                 return reject_named(

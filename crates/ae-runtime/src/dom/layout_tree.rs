@@ -86,9 +86,7 @@ use ae_text::FontSet;
 /// An HTML `canvas` is not in this list: it is projected as an atomic box at its bitmap
 /// size. `svg` names an HTML-namespace element only. A real `<svg>` is in the SVG
 /// namespace, so this list does not see it.
-const REPLACED_ELEMENTS: [&str; 8] = [
-    "audio", "embed", "iframe", "img", "input", "object", "select", "svg",
-];
+const REPLACED_ELEMENTS: [&str; 7] = ["audio", "embed", "iframe", "img", "input", "object", "svg"];
 
 /// Default canvas bitmap width, in CSS pixels. WHATWG HTML, the `canvas` element.
 const CANVAS_INTRINSIC_WIDTH: f64 = 300.0;
@@ -460,6 +458,17 @@ impl Builder<'_> {
         {
             return self.control(slot, &name, &style, display);
         }
+        if html && name == "select" {
+            return self.select_control(slot, style);
+        }
+        if html
+            && matches!(name.as_str(), "iframe" | "object")
+            && let Some(&(width, height)) = self.images.get(&slot)
+        {
+            let width = canvas_bitmap_px(self.document, slot, "width", f64::from(width))?;
+            let height = canvas_bitmap_px(self.document, slot, "height", f64::from(height))?;
+            return Ok(atomic_replaced(&name, slot, &style, width, height));
+        }
         if html {
             reject_unsupported_element(&name)?;
         }
@@ -477,6 +486,11 @@ impl Builder<'_> {
             // WHATWG HTML §15.5.2. Buttons form block containers even
             // when their outside display is inline. Keep the label boxes.
             adjust_atomic_display(Arc::make_mut(&mut element.style));
+        }
+        if let Some(first_letter) = self.styles.first_letter(slot)
+            && is_block_container_display(&element.style)
+        {
+            apply_first_letter(&mut element.children, slot, &element.style, first_letter);
         }
         table_boxes::normalize(&mut element);
         wrap_flex_grid_text(&mut element);
@@ -627,6 +641,66 @@ impl Builder<'_> {
         Ok(atomic_replaced("canvas", slot, style, width, height))
     }
 
+    /// Projects an HTML `<select>` control.
+    ///
+    /// Spec: WHATWG HTML §15.5.14 (the `select` element). Direct text nodes
+    /// inside `<select>` are not rendered; only non-`display: none` `<option>`
+    /// and `<optgroup>` children participate in the control's rendered box.
+    fn select_control(
+        &mut self,
+        slot: NodeSlot,
+        mut style: Arc<ComputedStyle>,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        adjust_atomic_display(Arc::make_mut(&mut style));
+        let mut children = Vec::new();
+        self.append_select_children(slot, &mut children)?;
+        Ok(OwnedElement {
+            name: "select".to_owned(),
+            style,
+            node: slot,
+            children,
+        })
+    }
+
+    fn append_select_children(
+        &mut self,
+        parent: NodeSlot,
+        children: &mut Vec<OwnedNode>,
+    ) -> Result<(), LayoutTreeError> {
+        let mut cursor = self.document.first_child(parent)?;
+        while let Some(child) = cursor {
+            if self.document.node_type(child)? == 1 && is_html_element(self.document, child)? {
+                let tag = self.document.element_local_name(child)?;
+                if matches!(tag, "option" | "optgroup") {
+                    let child_style = self.style(child)?;
+                    if generates_no_box(self.document, child, &child_style)? {
+                        self.hidden = self.hidden.saturating_add(1);
+                    } else if matches!(
+                        child_style.get("display"),
+                        Some(PropertyValue::Keyword(v)) if v == "contents"
+                    ) {
+                        if tag == "optgroup" {
+                            self.append_select_children(child, children)?;
+                        }
+                    } else if tag == "optgroup" {
+                        let mut group_children = Vec::new();
+                        self.append_select_children(child, &mut group_children)?;
+                        children.push(OwnedNode::Element(OwnedElement {
+                            name: "optgroup".to_owned(),
+                            style: child_style,
+                            node: child,
+                            children: group_children,
+                        }));
+                    } else {
+                        children.push(OwnedNode::Element(self.element(child, child_style)?));
+                    }
+                }
+            }
+            cursor = self.document.next_sibling(child)?;
+        }
+        Ok(())
+    }
+
     /// Builds every rendered child of `parent`, coalescing adjacent text nodes.
     fn children(&mut self, parent: NodeSlot) -> Result<Vec<OwnedNode>, LayoutTreeError> {
         let mut children = Vec::new();
@@ -681,6 +755,21 @@ impl Builder<'_> {
         let summary = self.document.details_summary(parent)?;
         if let Some(node) = summary {
             self.child(node, None, children)?;
+        } else {
+            // Spec: WHATWG HTML §4.11.1 and §15.3.13 — when a `<details>` element has no
+            // direct `<summary>` child, the user agent provides its own default summary
+            // legend ("Details"), inheriting directly from `<details>`.
+            let details_style = self.style(parent)?;
+            children.push(OwnedNode::Anonymous(OwnedElement {
+                name: "summary".to_owned(),
+                style: anonymous_style(&details_style, "block"),
+                node: parent,
+                children: vec![OwnedNode::Text(OwnedText {
+                    node: parent,
+                    data: "Details".to_owned(),
+                    inline: Some((parent, anonymous_style(&details_style, "inline"))),
+                })],
+            }));
         }
         if !self.document.details_open(parent)?
             || matches!(style.get("display"), Some(PropertyValue::Keyword(display)) if display == "none")
@@ -739,7 +828,9 @@ impl Builder<'_> {
         {
             if !text.is_empty() {
                 let mut inline = anonymous_style(style, "inline");
-                Arc::make_mut(&mut inline).box_pseudo = style.box_pseudo;
+                let inline_mut = Arc::make_mut(&mut inline);
+                inline_mut.box_pseudo = style.box_pseudo;
+                inline_mut.text_box = ae_style::computed::TextBoxOrigin::BoxlessContents;
                 children.push(OwnedNode::Text(OwnedText {
                     node: parent,
                     data: text,
@@ -830,7 +921,12 @@ impl Builder<'_> {
             run.data.push_str(data);
             return Ok(());
         }
-        let inline = text_parent.map(|(node, style)| (node, anonymous_style(style, "inline")));
+        let inline = text_parent.map(|(node, style)| {
+            let mut inline_style = anonymous_style(style, "inline");
+            Arc::make_mut(&mut inline_style).text_box =
+                ae_style::computed::TextBoxOrigin::BoxlessContents;
+            (node, inline_style)
+        });
         children.push(OwnedNode::Text(OwnedText {
             node: slot,
             data: data.to_owned(),
@@ -927,6 +1023,167 @@ fn anonymous_style(container: &ComputedStyle, display: &str) -> Arc<ComputedStyl
         had_invalid_var: container.had_invalid_var,
         ..ComputedStyle::default()
     })
+}
+
+/// Whether `style`'s `display` establishes a block container eligible for `::first-letter`.
+///
+/// Spec: CSS Pseudo-Elements 4 §2.2 — `::first-letter` applies only to block containers,
+/// never to `display: contents` or `display: inline`.
+fn is_block_container_display(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("display"),
+        Some(PropertyValue::Keyword(d))
+            if matches!(
+                d.as_str(),
+                "block" | "flow-root" | "inline-block" | "list-item" | "table-cell" | "table-caption"
+            )
+    )
+}
+
+/// Splits the first typographic letter unit in `children` into a `::first-letter` box.
+///
+/// Spec: CSS Pseudo-Elements 4 §2.2 and §3.7 — `::first-letter` inherits from the
+/// innermost inline (including `display: contents`) ancestor containing the first letter,
+/// with only properties explicitly overridden on `::first-letter` taking precedence.
+fn apply_first_letter(
+    children: &mut Vec<OwnedNode>,
+    originating: NodeSlot,
+    originating_style: &ComputedStyle,
+    first_letter_style: &Arc<ComputedStyle>,
+) -> bool {
+    for index in 0..children.len() {
+        match &mut children[index] {
+            OwnedNode::Text(text) => {
+                let replacement = split_first_letter(&text.data).map(|(lead, letter, tail)| {
+                    let mut fl_style = (**first_letter_style).clone();
+                    if let Some((_, text_parent_style)) = &text.inline {
+                        inherit_from_inline_ancestor(
+                            &mut fl_style,
+                            originating_style,
+                            text_parent_style,
+                        );
+                    }
+                    let floated = matches!(
+                        fl_style.get("float"),
+                        Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
+                    );
+                    fl_style.properties.insert(
+                        "display".to_owned(),
+                        PropertyValue::Keyword(if floated { "block" } else { "inline" }.to_owned()),
+                    );
+                    fl_style.box_pseudo = Some(ae_style::computed::BoxPseudo::FirstLetter);
+                    let node_slot = text.node;
+                    let orig_inline = text.inline.clone();
+                    let mut out = Vec::new();
+                    if !lead.is_empty() {
+                        out.push(OwnedNode::Text(OwnedText {
+                            node: node_slot,
+                            data: lead.to_owned(),
+                            inline: orig_inline.clone(),
+                        }));
+                    }
+                    out.push(OwnedNode::Element(OwnedElement {
+                        name: "first-letter".to_owned(),
+                        style: Arc::new(fl_style),
+                        node: originating,
+                        children: vec![OwnedNode::Text(OwnedText {
+                            node: node_slot,
+                            data: letter.to_owned(),
+                            inline: None,
+                        })],
+                    }));
+                    if !tail.is_empty() {
+                        out.push(OwnedNode::Text(OwnedText {
+                            node: node_slot,
+                            data: tail.to_owned(),
+                            inline: orig_inline,
+                        }));
+                    }
+                    out
+                });
+                if let Some(replacement) = replacement {
+                    children.splice(index..=index, replacement);
+                    return true;
+                }
+            }
+            OwnedNode::Element(nested) => {
+                let is_inline = match nested.style.get("display") {
+                    None => true,
+                    Some(PropertyValue::Keyword(d)) => d == "inline",
+                    _ => false,
+                };
+                if is_inline {
+                    let mut nested_fl = (**first_letter_style).clone();
+                    inherit_from_inline_ancestor(&mut nested_fl, originating_style, &nested.style);
+                    if apply_first_letter(
+                        &mut nested.children,
+                        originating,
+                        &nested.style,
+                        &Arc::new(nested_fl),
+                    ) {
+                        return true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            OwnedNode::Anonymous(anon) => {
+                if apply_first_letter(
+                    &mut anon.children,
+                    originating,
+                    originating_style,
+                    first_letter_style,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn inherit_from_inline_ancestor(
+    fl_style: &mut ComputedStyle,
+    originating_style: &ComputedStyle,
+    ancestor_style: &ComputedStyle,
+) {
+    for (name, value) in &ancestor_style.properties {
+        if ae_style::computed::is_inherited_property(name)
+            && fl_style.properties.get(name) == originating_style.properties.get(name)
+        {
+            fl_style.properties.insert(name.clone(), value.clone());
+        }
+    }
+}
+
+/// Splits `text` into `(leading_whitespace, first_letter_unit, remainder)` per CSS Pseudo-Elements 4 §2.2.
+fn split_first_letter(text: &str) -> Option<(&str, &str, &str)> {
+    let lead_end = text
+        .char_indices()
+        .find(|&(_, ch)| !ch.is_ascii_whitespace())
+        .map(|(idx, _)| idx)?;
+    let rest = &text[lead_end..];
+    let mut iter = rest.char_indices().peekable();
+    let mut letter_end = 0;
+    let mut saw_letter = false;
+    while let Some(&(idx, ch)) = iter.peek() {
+        if !saw_letter {
+            iter.next();
+            letter_end = idx + ch.len_utf8();
+            if !ch.is_ascii_punctuation() {
+                saw_letter = true;
+            }
+        } else if ch.is_ascii_punctuation() {
+            iter.next();
+            letter_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if letter_end == 0 {
+        return None;
+    }
+    Some((&text[..lead_end], &rest[..letter_end], &rest[letter_end..]))
 }
 
 /// An atomic replaced box with no children.

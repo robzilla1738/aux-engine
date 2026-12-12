@@ -199,10 +199,12 @@ impl Element for DomElement<'_> {
         // renderer just loaded, so the link is trivially visited — matching the WPT
         // reftest harness, where the loaded page is always in history.
         let visited = self.facts.link && self.attr("href").is_some_and(|href| href.is_empty());
+        let focus = self.document.focused_element() == Some(self.slot);
         ElementState {
             link: self.facts.link,
             placeholder_shown: self.facts.placeholder_shown,
             visited,
+            focus,
             ..ElementState::default()
         }
     }

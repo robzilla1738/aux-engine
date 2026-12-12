@@ -6,8 +6,10 @@ browser. Work from the root of `main`. The `transfer-snapshot` branch is a
 machine-transfer archive and is unnecessary for development.
 
 The headless shell evaluates JavaScript and renders local HTML or HTTP(S)
-pages to PNG. The reference shell supports tabs and navigation but has no
-native window yet. See [current status](docs/STATUS.md) for feature coverage,
+pages to PNG. The reference shell supports tabs, navigation, and multi-surface
+interactive replay (`macos`, `wayland`, `headless`) over [`ae-embed`](crates/ae-embed/)
+and [`ae-agent`](crates/ae-agent/) primitives, while native OS window loops remain open.
+See [current status](docs/STATUS.md) for feature coverage,
 test results, and open work. The [roadmap queue](docs/ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next implementation tasks and the evidence needed for each.
 The primary target is macOS on Apple Silicon,

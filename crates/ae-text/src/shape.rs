@@ -880,8 +880,10 @@ fn is_newline_char(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+/// Spec: CSS Text 3 §4.1 — collapsible white space characters (U+0020 SPACE
+/// and U+0009 TAB), excluding segment breaks and U+00A0 NO-BREAK SPACE.
 fn is_space_char(ch: char) -> bool {
-    ch.is_whitespace() && !is_newline_char(ch)
+    matches!(ch, ' ' | '\t')
 }
 
 /// Mn and Me attach to the preceding base and carry no advance of their own

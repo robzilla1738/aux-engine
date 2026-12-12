@@ -74,7 +74,7 @@ fn count_items(parent: &ElementNode<'_>) -> i32 {
         };
         match keyword(element.style, "display") {
             Some("none") => continue,
-            Some("list-item") => count = count.saturating_add(1),
+            Some("list-item" | "flow-root list-item") => count = count.saturating_add(1),
             _ => {}
         }
         if !is_list(element) {
@@ -88,7 +88,7 @@ fn collect<'a>(element: &ElementNode<'a>, counter: &mut Counter, items: &mut Ite
     let style = element.style;
     match keyword(style, "display") {
         Some("none") => return,
-        Some("list-item") => {
+        Some("list-item" | "flow-root list-item") => {
             let ordinal = if element.name == "li" {
                 style.list_ordinal.unwrap_or(counter.next)
             } else {

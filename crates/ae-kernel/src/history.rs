@@ -364,6 +364,15 @@ impl SessionHistory {
         })
     }
 
+    /// Updates the live document snapshot of the currently active history entry
+    /// so user edits and scroll position enter the back-forward cache on a
+    /// subsequent cross-document navigation.
+    pub fn update_active_snapshot(&mut self, snapshot: DocumentSnapshot) {
+        if self.active.snapshot.is_some() {
+            self.active.snapshot = Some(snapshot);
+        }
+    }
+
     /// Finishes a [`HistoryOutcome::Load`] with the fetched document.
     ///
     /// # Errors

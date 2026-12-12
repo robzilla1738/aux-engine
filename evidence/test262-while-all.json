@@ -226,7 +226,7 @@
     "tco-body.js": {
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "deoptimized",
-      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
       "tier3-peak-optimizing-compiler": "unavailable"
     }
   },
@@ -242,7 +242,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A1.js"
+        "test_id": "S12.6.2_A1.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -253,7 +263,31 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A10.js"
+        "test_id": "S12.6.2_A10.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "opcode LoadUndef at pc 4 is not lowered"
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "opcode LoadUndef at pc 4 is not lowered"
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -264,7 +298,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A11.js"
+        "test_id": "S12.6.2_A11.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -275,7 +319,31 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A14_T1.js"
+        "test_id": "S12.6.2_A14_T1.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -286,7 +354,31 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A14_T2.js"
+        "test_id": "S12.6.2_A14_T2.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -303,7 +395,29 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A2.js"
+        "test_id": "S12.6.2_A2.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "reason": "opcode LoadUndef at pc 6 is not lowered"
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "reason": "opcode LoadUndef at pc 6 is not lowered"
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -314,7 +428,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A3.js"
+        "test_id": "S12.6.2_A3.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -325,7 +449,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T1.js"
+        "test_id": "S12.6.2_A4_T1.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -336,7 +470,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T2.js"
+        "test_id": "S12.6.2_A4_T2.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -347,7 +491,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T3.js"
+        "test_id": "S12.6.2_A4_T3.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -358,7 +512,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T4.js"
+        "test_id": "S12.6.2_A4_T4.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -369,7 +533,17 @@
           "undefined constant",
           "undefined constant"
         ],
-        "test_id": "S12.6.2_A4_T5.js"
+        "test_id": "S12.6.2_A4_T5.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -380,7 +554,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A5.js"
+        "test_id": "S12.6.2_A5.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -427,7 +611,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A7.js"
+        "test_id": "S12.6.2_A7.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -438,7 +632,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A8.js"
+        "test_id": "S12.6.2_A8.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -449,7 +653,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A9.js"
+        "test_id": "S12.6.2_A9.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -460,7 +674,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "cptn-abrupt-empty.js"
+        "test_id": "cptn-abrupt-empty.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -471,7 +695,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "cptn-iter.js"
+        "test_id": "cptn-iter.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -482,7 +716,17 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "cptn-no-iter.js"
+        "test_id": "cptn-no-iter.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -546,7 +790,13 @@
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "let-block-with-newline.js"
+        "test_id": "let-block-with-newline.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -556,7 +806,13 @@
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "let-identifier-with-newline.js"
+        "test_id": "let-identifier-with-newline.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
@@ -566,7 +822,20 @@
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "tco-body.js"
+        "test_id": "tco-body.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "control flow at pc 29"
+              }
+            ],
+            "strict": true
+          }
+        ]
       }
     ],
     "tier2-fast-optimizing-jit": [
@@ -574,31 +843,161 @@
         "baseline": "deoptimized",
         "completion": "Normal",
         "kind": "deoptimized",
-        "test_id": "S12.6.2_A1.js"
+        "test_id": "S12.6.2_A1.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 98,
+                    "reason": "r49 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 99,
+                "start_pc": 98
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 100,
+                    "reason": "r50 is not an int32"
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 101,
+                "start_pc": 100
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
         "completion": "Normal",
         "kind": "deoptimized",
-        "test_id": "S12.6.2_A10.js"
+        "test_id": "S12.6.2_A10.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "opcode LoadUndef at pc 4 is not lowered"
+              }
+            ],
+            "regions": [
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 0,
+                "return_pc": 22,
+                "start_pc": 20
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "refusals": [
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "opcode LoadUndef at pc 4 is not lowered"
+              }
+            ],
+            "regions": [
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 0,
+                "return_pc": 24,
+                "start_pc": 22
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 25 is not inlinable",
-        "test_id": "S12.6.2_A11.js"
+        "test_id": "S12.6.2_A11.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 25 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 25 is not inlinable",
-        "test_id": "S12.6.2_A14_T1.js"
+        "test_id": "S12.6.2_A14_T1.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 25 is not inlinable"
+              },
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 10 is not inlinable",
-        "test_id": "S12.6.2_A14_T2.js"
+        "test_id": "S12.6.2_A14_T2.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 10 is not inlinable"
+              },
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -610,43 +1009,147 @@
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 9 is not inlinable",
-        "test_id": "S12.6.2_A2.js"
+        "test_id": "S12.6.2_A2.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 9 is not inlinable"
+              },
+              {
+                "function": 1,
+                "reason": "opcode LoadUndef at pc 6 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
         "completion": "Normal",
         "kind": "deoptimized",
-        "test_id": "S12.6.2_A3.js"
+        "test_id": "S12.6.2_A3.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 0,
+                "return_pc": 37,
+                "start_pc": 36
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "completed": 0,
+                "entries": 0,
+                "function": 0,
+                "return_pc": 39,
+                "start_pc": 38
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 30 is not inlinable",
-        "test_id": "S12.6.2_A4_T1.js"
+        "test_id": "S12.6.2_A4_T1.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 30 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 57 is not inlinable",
-        "test_id": "S12.6.2_A4_T2.js"
+        "test_id": "S12.6.2_A4_T2.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 57 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 58 is not inlinable",
-        "test_id": "S12.6.2_A4_T3.js"
+        "test_id": "S12.6.2_A4_T3.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 58 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 57 is not inlinable",
-        "test_id": "S12.6.2_A4_T4.js"
+        "test_id": "S12.6.2_A4_T4.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 57 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 26 is not inlinable",
-        "test_id": "S12.6.2_A4_T5.js"
+        "test_id": "S12.6.2_A4_T5.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 26 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -688,25 +1191,163 @@
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: call at pc 22 is not inlinable",
-        "test_id": "S12.6.2_A9.js"
+        "test_id": "S12.6.2_A9.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "call at pc 22 is not inlinable"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
         "completion": "Normal",
         "kind": "deoptimized",
-        "test_id": "cptn-abrupt-empty.js"
+        "test_id": "cptn-abrupt-empty.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 62,
+                    "reason": "non-plain receiver for property \"sameValue\""
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 64,
+                "start_pc": 62
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 64,
+                    "reason": "non-plain receiver for property \"sameValue\""
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 66,
+                "start_pc": 64
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
         "completion": "Normal",
         "kind": "deoptimized",
-        "test_id": "cptn-iter.js"
+        "test_id": "cptn-iter.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 22,
+                    "reason": "non-plain receiver for property \"sameValue\""
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 24,
+                "start_pc": 22
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 24,
+                    "reason": "non-plain receiver for property \"sameValue\""
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 26,
+                "start_pc": 24
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "deoptimized",
         "completion": "Normal",
         "kind": "deoptimized",
-        "test_id": "cptn-no-iter.js"
+        "test_id": "cptn-no-iter.js",
+        "variants": [
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 22,
+                    "reason": "non-plain receiver for property \"sameValue\""
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 24,
+                "start_pc": 22
+              }
+            ],
+            "strict": false
+          },
+          {
+            "baseline": "deoptimized",
+            "regions": [
+              {
+                "bailouts": [
+                  {
+                    "function": 81,
+                    "pc": 24,
+                    "reason": "non-plain receiver for property \"sameValue\""
+                  }
+                ],
+                "completed": 0,
+                "entries": 1,
+                "function": 0,
+                "return_pc": 26,
+                "start_pc": 24
+              }
+            ],
+            "strict": true
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -766,19 +1407,37 @@
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: control flow at pc 6",
-        "test_id": "let-block-with-newline.js"
+        "test_id": "let-block-with-newline.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "control flow at pc 6"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "kind": "unavailable",
         "message": "tier2-fast-optimizing-jit unavailable: control flow at pc 6",
-        "test_id": "let-identifier-with-newline.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "test_id": "tco-body.js"
+        "test_id": "let-identifier-with-newline.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "control flow at pc 6"
+              }
+            ],
+            "strict": false
+          }
+        ]
       }
     ],
     "tier3-peak-optimizing-compiler": [
@@ -786,51 +1445,126 @@
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 20 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 95",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A1.js"
+        "test_id": "S12.6.2_A1.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 95"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 42 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 33",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A10.js"
+        "test_id": "S12.6.2_A10.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 33"
+              },
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "opcode LoadUndef at pc 4 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 16",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A11.js"
+        "test_id": "S12.6.2_A11.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 16"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 16",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A14_T1.js"
+        "test_id": "S12.6.2_A14_T1.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 16"
+              },
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 10 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 20",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A14_T2.js"
+        "test_id": "S12.6.2_A14_T2.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 20"
+              },
+              {
+                "function": 1,
+                "function_name": "__func",
+                "reason": "opcode InitName at pc 3 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -842,81 +1576,181 @@
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 9 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 19",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A2.js"
+        "test_id": "S12.6.2_A2.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 19"
+              },
+              {
+                "function": 1,
+                "reason": "opcode LoadUndef at pc 6 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 6",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A3.js"
+        "test_id": "S12.6.2_A3.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 6"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 30 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 19",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T1.js"
+        "test_id": "S12.6.2_A4_T1.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 19"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 57 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 39",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T2.js"
+        "test_id": "S12.6.2_A4_T2.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 39"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 58 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 39",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T3.js"
+        "test_id": "S12.6.2_A4_T3.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 39"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 57 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 39",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A4_T4.js"
+        "test_id": "S12.6.2_A4_T4.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 39"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 26 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: control flow at pc 28",
         "refusals": [
           "undefined constant"
         ],
-        "test_id": "S12.6.2_A4_T5.js"
+        "test_id": "S12.6.2_A4_T5.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "control flow at pc 28"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 9 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 7",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A5.js"
+        "test_id": "S12.6.2_A5.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 7"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -958,61 +1792,133 @@
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 10",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A7.js"
+        "test_id": "S12.6.2_A7.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 10"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 17 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 15",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A8.js"
+        "test_id": "S12.6.2_A8.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 15"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 22 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: lowering refused the op at pc 20",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "S12.6.2_A9.js"
+        "test_id": "S12.6.2_A9.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "lowering refused the op at pc 20"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: opcode Call at pc 77 is not lowered",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "cptn-abrupt-empty.js"
+        "test_id": "cptn-abrupt-empty.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "opcode Call at pc 77 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: opcode Call at pc 37 is not lowered",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "cptn-iter.js"
+        "test_id": "cptn-iter.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "opcode Call at pc 37 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: opcode Call at pc 37 is not lowered",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "cptn-no-iter.js"
+        "test_id": "cptn-no-iter.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "opcode Call at pc 37 is not lowered"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -1076,7 +1982,19 @@
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "let-block-with-newline.js"
+        "test_id": "let-block-with-newline.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "control flow at pc 6"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
@@ -1086,17 +2004,46 @@
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "let-identifier-with-newline.js"
+        "test_id": "let-identifier-with-newline.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "control flow at pc 6"
+              }
+            ],
+            "strict": false
+          }
+        ]
       },
       {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
-        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "message": "tier3-peak-optimizing-compiler unavailable: opcode Call at pc 30 is not lowered",
         "refusals": [
           "below OSR threshold"
         ],
-        "test_id": "tco-body.js"
+        "test_id": "tco-body.js",
+        "variants": [
+          {
+            "baseline": "unavailable",
+            "refusals": [
+              {
+                "function": 0,
+                "reason": "opcode Call at pc 30 is not lowered"
+              },
+              {
+                "function": 1,
+                "function_name": "f",
+                "reason": "call at pc 26 targets the caller"
+              }
+            ],
+            "strict": true
+          }
+        ]
       }
     ]
   },
@@ -1161,15 +2108,15 @@
       "unavailable": 16
     },
     "tier2-fast-optimizing-jit": {
-      "deoptimized": 7,
-      "emitted": 3,
+      "deoptimized": 6,
+      "emitted": 4,
       "emitted_not_passed": 0,
-      "emitted_passed": 3,
+      "emitted_passed": 4,
       "harness_errors": 0,
       "osr": 0,
       "osr_not_passed": 0,
       "osr_passed": 0,
-      "passed": 3,
+      "passed": 4,
       "total": 38,
       "unavailable": 28
     },
@@ -1185,6 +2132,1081 @@
       "passed": 0,
       "total": 38,
       "unavailable": 38
+    }
+  },
+  "variant_traces": {
+    "tier1-baseline-jit": {
+      "S12.6.2_A1.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A10.js": [
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "opcode LoadUndef at pc 4 is not lowered"
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "opcode LoadUndef at pc 4 is not lowered"
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A11.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A14_T1.js": [
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A14_T2.js": [
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A2.js": [
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "reason": "opcode LoadUndef at pc 6 is not lowered"
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "reason": "opcode LoadUndef at pc 6 is not lowered"
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A3.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A4_T1.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A4_T2.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A4_T3.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A4_T4.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A4_T5.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A5.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A7.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A8.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "S12.6.2_A9.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "cptn-abrupt-empty.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "cptn-iter.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "cptn-no-iter.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "strict": true
+        }
+      ],
+      "let-block-with-newline.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        }
+      ],
+      "let-identifier-with-newline.js": [
+        {
+          "baseline": "deoptimized",
+          "strict": false
+        }
+      ],
+      "tco-body.js": [
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "control flow at pc 29"
+            }
+          ],
+          "strict": true
+        }
+      ]
+    },
+    "tier2-fast-optimizing-jit": {
+      "S12.6.2_A1.js": [
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 98,
+                  "reason": "r49 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 99,
+              "start_pc": 98
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 100,
+                  "reason": "r50 is not an int32"
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 101,
+              "start_pc": 100
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A10.js": [
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "opcode LoadUndef at pc 4 is not lowered"
+            }
+          ],
+          "regions": [
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 0,
+              "return_pc": 22,
+              "start_pc": 20
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "refusals": [
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "opcode LoadUndef at pc 4 is not lowered"
+            }
+          ],
+          "regions": [
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 0,
+              "return_pc": 24,
+              "start_pc": 22
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A11.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 25 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A14_T1.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 25 is not inlinable"
+            },
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A14_T2.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 10 is not inlinable"
+            },
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A2.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 9 is not inlinable"
+            },
+            {
+              "function": 1,
+              "reason": "opcode LoadUndef at pc 6 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A3.js": [
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 0,
+              "return_pc": 37,
+              "start_pc": 36
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "completed": 0,
+              "entries": 0,
+              "function": 0,
+              "return_pc": 39,
+              "start_pc": 38
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A4_T1.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 30 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T2.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 57 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T3.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 58 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T4.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 57 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T5.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 26 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A5.js": [
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 46,
+              "start_pc": 44
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 48,
+              "start_pc": 46
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A7.js": [
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 33,
+              "start_pc": 31
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 35,
+              "start_pc": 33
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A8.js": [
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 40,
+              "start_pc": 38
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 42,
+              "start_pc": 40
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "S12.6.2_A9.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "call at pc 22 is not inlinable"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "cptn-abrupt-empty.js": [
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 62,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 64,
+              "start_pc": 62
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 64,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 66,
+              "start_pc": 64
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "cptn-iter.js": [
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 22,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 24,
+              "start_pc": 22
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 24,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 26,
+              "start_pc": 24
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "cptn-no-iter.js": [
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 22,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 24,
+              "start_pc": 22
+            }
+          ],
+          "strict": false
+        },
+        {
+          "baseline": "deoptimized",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 81,
+                  "pc": 24,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 26,
+              "start_pc": 24
+            }
+          ],
+          "strict": true
+        }
+      ],
+      "let-block-with-newline.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "control flow at pc 6"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "let-identifier-with-newline.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "control flow at pc 6"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "tco-body.js": [
+        {
+          "baseline": "emitted",
+          "regions": [
+            {
+              "bailouts": [
+                {
+                  "function": 82,
+                  "pc": 21,
+                  "reason": "non-plain receiver for property \"sameValue\""
+                }
+              ],
+              "completed": 0,
+              "entries": 1,
+              "function": 0,
+              "return_pc": 23,
+              "start_pc": 21
+            },
+            {
+              "completed": 1,
+              "entries": 1,
+              "function": 1,
+              "function_name": "f",
+              "return_pc": 15,
+              "start_pc": 13
+            }
+          ],
+          "strict": true
+        }
+      ]
+    },
+    "tier3-peak-optimizing-compiler": {
+      "S12.6.2_A1.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 95"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A10.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 33"
+            },
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "opcode LoadUndef at pc 4 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A11.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 16"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A14_T1.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 16"
+            },
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A14_T2.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 20"
+            },
+            {
+              "function": 1,
+              "function_name": "__func",
+              "reason": "opcode InitName at pc 3 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A2.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 19"
+            },
+            {
+              "function": 1,
+              "reason": "opcode LoadUndef at pc 6 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A3.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 6"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T1.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 19"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T2.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 39"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T3.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 39"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T4.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 39"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A4_T5.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "control flow at pc 28"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A5.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 7"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A7.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 10"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A8.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 15"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "S12.6.2_A9.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "lowering refused the op at pc 20"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "cptn-abrupt-empty.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "opcode Call at pc 77 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "cptn-iter.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "opcode Call at pc 37 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "cptn-no-iter.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "opcode Call at pc 37 is not lowered"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "let-block-with-newline.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "control flow at pc 6"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "let-identifier-with-newline.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "control flow at pc 6"
+            }
+          ],
+          "strict": false
+        }
+      ],
+      "tco-body.js": [
+        {
+          "baseline": "unavailable",
+          "refusals": [
+            {
+              "function": 0,
+              "reason": "opcode Call at pc 30 is not lowered"
+            },
+            {
+              "function": 1,
+              "function_name": "f",
+              "reason": "call at pc 26 targets the caller"
+            }
+          ],
+          "strict": true
+        }
+      ]
     }
   }
 }

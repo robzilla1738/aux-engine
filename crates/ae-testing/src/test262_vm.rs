@@ -26,8 +26,9 @@ use ae_js_vm::jit::{OsrReport, Unsupported};
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 use crate::test262::{
-    JsCompletion, Test262BaselineState, Test262Case, Test262ExecutionError, Test262Executor,
-    Test262FrontMatter, Test262OsrObservation, Test262Tier, Test262TierRun,
+    JsCompletion, Test262BailoutTrace, Test262BaselineState, Test262Case, Test262ExecutionError,
+    Test262Executor, Test262FrontMatter, Test262FunctionRefusalTrace, Test262OsrObservation,
+    Test262RegionTrace, Test262Tier, Test262TierRun, Test262VariantTrace,
     completion_satisfies_metadata,
 };
 
@@ -938,6 +939,7 @@ impl AeJsVmTest262Executor {
             return Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
                 osr: None,
+                variants: Vec::new(),
                 outcome: Err(err),
             };
         }
@@ -959,9 +961,11 @@ impl AeJsVmTest262Executor {
     fn execute_guarded_variants(&self, case: &Test262Case, tier: Test262Tier) -> Test262TierRun {
         let mut completions = Vec::new();
         let mut observed = None;
+        let mut variants = Vec::new();
         let mut baseline = Test262BaselineState::Emitted;
         for strict in strict_modes(&case.metadata) {
-            let run = self.guarded_variant(case, tier, strict);
+            let mut run = self.guarded_variant(case, tier, strict);
+            variants.append(&mut run.variants);
             if let Some(variant) = run.osr {
                 merge_observation(observed.get_or_insert_with(Default::default), variant);
             }
@@ -970,6 +974,7 @@ impl AeJsVmTest262Executor {
                     return Test262TierRun {
                         baseline: run.baseline,
                         osr: observed,
+                        variants,
                         outcome: Err(err),
                     };
                 }
@@ -985,13 +990,14 @@ impl AeJsVmTest262Executor {
         Test262TierRun {
             baseline,
             osr: observed,
+            variants,
             outcome: aggregate_mode_completions(&case.metadata, completions),
         }
     }
 
-    /// The guarded region and loop compiler share one evaluation. In particular,
-    /// a never-called helper can have a valid plan without preventing the
-    /// script's hot loop from entering peak code.
+    /// The guarded regions and loop compiler share one evaluation. Every
+    /// compilable function in `source` is installed simultaneously so dormant
+    /// helpers never shadow hot callbacks or loop bodies.
     fn guarded_variant(
         &self,
         case: &Test262Case,
@@ -1004,72 +1010,90 @@ impl AeJsVmTest262Executor {
                 return Test262TierRun {
                     baseline: Test262BaselineState::Unreported,
                     osr: None,
+                    variants: Vec::new(),
                     outcome: Err(err),
                 };
             }
         };
         let source = variant_source(case, strict);
-        let (completion, completed, osr) = match tier {
+        let (completion, completed, osr, regions, refusals) = match tier {
             Test262Tier::Tier1BaselineJit => {
                 realm.set_loop_compiler_for_new_scripts(Box::new(NumericLoopCompiler));
                 let _ = realm.take_osr_report();
-                let (outcome, entries) = match ae_jit::tier1_return(&source) {
-                    Ok(Some(program)) => {
-                        let run =
-                            program.eval_in_report(&mut realm, &source, Tier1Options::default());
-                        (run.outcome, run.completed)
-                    }
-                    Ok(None) => (realm.eval(&source), 0),
+                let (programs, refused) = match ae_jit::tier1_returns(&source) {
+                    Ok(planned) => planned,
                     Err(err) => return tier1_unavailable(err.to_string()),
+                };
+                let refusal_traces = refusal_traces_from(&refused);
+                let (outcome, entries, region_traces) = if programs.is_empty() {
+                    (realm.eval(&source), 0, Vec::new())
+                } else {
+                    let run = ae_jit::eval_tier1_programs_report(
+                        programs,
+                        &mut realm,
+                        &source,
+                        Tier1Options::default(),
+                    );
+                    (run.outcome, run.completed, region_traces_from(&run.regions))
                 };
                 (
                     outcome,
                     entries,
                     Some(osr_observation(&realm.take_osr_report())),
+                    region_traces,
+                    refusal_traces,
                 )
             }
             Test262Tier::Tier2FastOptimizingJit => {
-                let run = match ae_jit::tier2(&source) {
-                    Ok(Ok(program)) => {
-                        program.eval_in_report(&mut realm, &source, Tier1Options::default())
-                    }
-                    Ok(Err(reason)) => return unavailable(tier, reason, None),
+                let (programs, refused) = match ae_jit::tier2_regions(&source) {
+                    Ok(planned) => planned,
                     Err(err) => return unavailable(tier, err, None),
                 };
-                (run.outcome, run.completed, None)
-            }
-            Test262Tier::Tier3PeakOptimizingCompiler => {
-                realm.set_loop_compiler_for_new_scripts(Box::new(PeakLoopCompiler));
-                let run = match ae_jit::tier3::tier3(&source) {
-                    Ok(Ok(program)) => {
-                        program.eval_in_report(&mut realm, &source, Tier1Options::default())
-                    }
-                    Ok(Err(reason)) => {
-                        // No region reached a Return. A peak-compiled loop may
-                        // still run, so execute the script exactly once here.
-                        let result = realm.eval(&source);
-                        let observation = osr_observation(&realm.take_osr_report());
-                        if !observation.executed_compiled() {
-                            return unavailable(tier, reason, Some(observation));
-                        }
-                        return Test262TierRun {
-                            baseline: Test262BaselineState::Osr,
-                            osr: Some(observation),
-                            outcome: completion_from_vm(result),
-                        };
-                    }
-                    Err(err) => return unavailable(tier, err, None),
-                };
+                let refusal_traces = refusal_traces_from(&refused);
+                if programs.is_empty() {
+                    let reason = primary_refusal_message(&refused);
+                    let trace = Test262VariantTrace {
+                        strict,
+                        baseline: Test262BaselineState::Unavailable,
+                        regions: Vec::new(),
+                        refusals: refusal_traces,
+                        osr_entries: 0,
+                        osr_iterations: 0,
+                    };
+                    return unavailable_with_variants(tier, reason, None, vec![trace]);
+                }
+                let run = ae_jit::eval_tier1_programs_report(
+                    programs,
+                    &mut realm,
+                    &source,
+                    Tier1Options::default(),
+                );
                 (
                     run.outcome,
                     run.completed,
-                    Some(osr_observation(&realm.take_osr_report())),
+                    None,
+                    region_traces_from(&run.regions),
+                    refusal_traces,
                 )
+            }
+            Test262Tier::Tier3PeakOptimizingCompiler => {
+                return Self::guarded_tier3_variant(&mut realm, &source, strict);
             }
             Test262Tier::Tier0Interpreter => {
                 return unavailable(tier, "interpreter has no compiled variant", None);
             }
         };
+        Self::finish_guarded_run(strict, completion, completed, osr, regions, refusals)
+    }
+
+    fn finish_guarded_run(
+        strict: bool,
+        completion: Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>,
+        completed: u32,
+        osr: Option<Test262OsrObservation>,
+        regions: Vec<Test262RegionTrace>,
+        refusals: Vec<Test262FunctionRefusalTrace>,
+    ) -> Test262TierRun {
         let outcome = completion_from_vm(completion);
         let baseline = if outcome.is_err() {
             Test262BaselineState::Unreported
@@ -1083,11 +1107,75 @@ impl AeJsVmTest262Executor {
         } else {
             Test262BaselineState::Deoptimized
         };
+        let (osr_entries, osr_iterations) = osr.as_ref().map_or((0, 0), |obs| {
+            (obs.compiled_entries, obs.compiled_iterations)
+        });
+        let trace = Test262VariantTrace {
+            strict,
+            baseline,
+            regions,
+            refusals,
+            osr_entries,
+            osr_iterations,
+        };
         Test262TierRun {
             baseline,
             osr,
+            variants: vec![trace],
             outcome,
         }
+    }
+
+    fn guarded_tier3_variant(realm: &mut Realm, source: &str, strict: bool) -> Test262TierRun {
+        let tier = Test262Tier::Tier3PeakOptimizingCompiler;
+        realm.set_loop_compiler_for_new_scripts(Box::new(PeakLoopCompiler));
+        let _ = realm.take_osr_report();
+        let (programs, refused) = match ae_jit::tier3::tier3_regions(source) {
+            Ok(planned) => planned,
+            Err(err) => return unavailable(tier, err, None),
+        };
+        let refusal_traces = refusal_traces_from(&refused);
+        if programs.is_empty() {
+            let result = realm.eval(source);
+            let observation = osr_observation(&realm.take_osr_report());
+            let osr_entries = observation.compiled_entries;
+            let osr_iterations = observation.compiled_iterations;
+            if !observation.executed_compiled() {
+                let reason = primary_refusal_message(&refused);
+                let trace = Test262VariantTrace {
+                    strict,
+                    baseline: Test262BaselineState::Unavailable,
+                    regions: Vec::new(),
+                    refusals: refusal_traces,
+                    osr_entries,
+                    osr_iterations,
+                };
+                return unavailable_with_variants(tier, reason, Some(observation), vec![trace]);
+            }
+            return Self::finish_guarded_run(
+                strict,
+                result,
+                0,
+                Some(observation),
+                Vec::new(),
+                refusal_traces,
+            );
+        }
+        let run = ae_jit::tier3::eval_tier3_programs_report(
+            programs,
+            realm,
+            source,
+            Tier1Options::default(),
+        );
+        let osr = Some(osr_observation(&realm.take_osr_report()));
+        Self::finish_guarded_run(
+            strict,
+            run.outcome,
+            run.completed,
+            osr,
+            region_traces_from(&run.regions),
+            refusal_traces,
+        )
     }
 
     fn execute_tier0(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
@@ -1117,6 +1205,7 @@ impl AeJsVmTest262Executor {
             return Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
                 osr: None,
+                variants: Vec::new(),
                 outcome: Err(err),
             };
         }
@@ -1133,6 +1222,7 @@ impl AeJsVmTest262Executor {
         if let Some(reason) = unavailable_capability(case) {
             return tier1_unavailable(reason);
         }
+        let mut variants = Vec::new();
         for strict in strict_modes(&case.metadata) {
             match ae_jit::emit_with_strict(&case.source, strict) {
                 Ok(Some(_)) => {
@@ -1142,9 +1232,26 @@ impl AeJsVmTest262Executor {
                         return Test262TierRun {
                             baseline: Test262BaselineState::Unreported,
                             osr: None,
+                            variants: Vec::new(),
                             outcome: Err(err),
                         };
                     }
+                    variants.push(Test262VariantTrace {
+                        strict,
+                        baseline: Test262BaselineState::Emitted,
+                        regions: vec![Test262RegionTrace {
+                            function: 0,
+                            function_name: None,
+                            start_pc: 0,
+                            return_pc: 0,
+                            entries: 1,
+                            completed: 1,
+                            bailouts: Vec::new(),
+                        }],
+                        refusals: Vec::new(),
+                        osr_entries: 0,
+                        osr_iterations: 0,
+                    });
                 }
                 Ok(None) => {
                     return self.execute_guarded_variants(case, Test262Tier::Tier1BaselineJit);
@@ -1156,6 +1263,7 @@ impl AeJsVmTest262Executor {
                     return Test262TierRun {
                         baseline: Test262BaselineState::Unreported,
                         osr: None,
+                        variants: Vec::new(),
                         outcome: Err(execution_error(format!(
                             "tier1-baseline-jit failure for {}: {err}",
                             case.test_id
@@ -1167,6 +1275,7 @@ impl AeJsVmTest262Executor {
         Test262TierRun {
             baseline: Test262BaselineState::Emitted,
             osr: None,
+            variants,
             outcome: Ok(JsCompletion::Normal),
         }
     }
@@ -1356,6 +1465,7 @@ impl Test262Executor for AeJsVmTest262Executor {
             Test262Tier::Tier0Interpreter => Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
                 osr: None,
+                variants: Vec::new(),
                 outcome: self.execute_tier0(case),
             },
             Test262Tier::Tier1BaselineJit => self.execute_tier1(case),
@@ -1430,11 +1540,54 @@ fn execution_error(message: impl Into<String>) -> Test262ExecutionError {
     }
 }
 
+fn region_traces_from(regions: &[ae_jit::RegionExecutionReport]) -> Vec<Test262RegionTrace> {
+    regions
+        .iter()
+        .map(|region| Test262RegionTrace {
+            function: region.local_function,
+            function_name: region.function_name.clone(),
+            start_pc: region.start_pc,
+            return_pc: region.return_pc,
+            entries: region.entries,
+            completed: region.completed,
+            bailouts: region
+                .bailouts
+                .iter()
+                .map(|bailout| Test262BailoutTrace {
+                    function: bailout.function,
+                    pc: bailout.pc,
+                    reason: bailout.reason.to_string(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn refusal_traces_from<R: fmt::Display>(
+    refusals: &[ae_jit::FunctionRefusal<R>],
+) -> Vec<Test262FunctionRefusalTrace> {
+    refusals
+        .iter()
+        .map(|refusal| Test262FunctionRefusalTrace {
+            function: refusal.function,
+            function_name: refusal.function_name.clone(),
+            reason: refusal.reason.to_string(),
+        })
+        .collect()
+}
+
+fn primary_refusal_message<R: fmt::Display>(refusals: &[ae_jit::FunctionRefusal<R>]) -> String {
+    refusals
+        .first()
+        .map_or_else(|| "no compiled region".to_owned(), |r| r.reason.to_string())
+}
+
 /// Reports a Tier 1 case the baseline could not attempt at all.
 fn tier1_unavailable(message: impl Into<String>) -> Test262TierRun {
     Test262TierRun {
         baseline: Test262BaselineState::Unavailable,
         osr: None,
+        variants: Vec::new(),
         outcome: Err(execution_error(format!(
             "tier1-baseline-jit unavailable: {}",
             message.into()
@@ -1447,9 +1600,19 @@ fn unavailable(
     reason: impl fmt::Display,
     osr: Option<Test262OsrObservation>,
 ) -> Test262TierRun {
+    unavailable_with_variants(tier, reason, osr, Vec::new())
+}
+
+fn unavailable_with_variants(
+    tier: Test262Tier,
+    reason: impl fmt::Display,
+    osr: Option<Test262OsrObservation>,
+    variants: Vec<Test262VariantTrace>,
+) -> Test262TierRun {
     Test262TierRun {
         baseline: Test262BaselineState::Unavailable,
         osr,
+        variants,
         outcome: Err(execution_error(format!(
             "{} unavailable: {reason}",
             tier.report_label()
@@ -3178,6 +3341,74 @@ assert.sameValue($262.agent.getReport(), 'not-equal', 'mismatched value does not
 ",
         )??;
         assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn variant_traces_record_regions_bailouts_refusals_and_strictness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("variant-traces")?;
+        let executor = fixture.executor()?;
+        let traced_case = case_with_id(
+            "language/variant-trace.js",
+            "/*---\ndescription: multi-function variant trace\n---*/\n\
+             function dormant(x) { return x + 1; }\n\
+             function refused(fn) { return fn(); }\n\
+             function readLen(a) { return a.length + 1; }\n\
+             function cb(v) { return v === 10; }\n\
+             var getterObj = Object.defineProperty({}, 'length', { get: function() { return 4; } });\n\
+             assert.sameValue(readLen([1, 2, 3]), 4);\n\
+             assert.sameValue(readLen(getterObj), 5);\n\
+             assert.sameValue([10].every(cb), true);\n",
+        )?;
+        let matrix = run_test262_parity_matrix(&[traced_case], &executor);
+        for tier in [
+            Test262Tier::Tier2FastOptimizingJit,
+            Test262Tier::Tier3PeakOptimizingCompiler,
+        ] {
+            let cell = &matrix.cases[0].cells[&tier];
+            assert_eq!(cell.baseline, Test262BaselineState::Emitted, "{tier:?}");
+            assert_eq!(cell.variants.len(), 2, "{tier:?}");
+            assert!(!cell.variants[0].strict);
+            assert!(cell.variants[1].strict);
+            for variant in &cell.variants {
+                assert_eq!(variant.baseline, Test262BaselineState::Emitted, "{tier:?}");
+                let entries: u32 = variant.regions.iter().map(|r| r.entries).sum();
+                let completed: u32 = variant.regions.iter().map(|r| r.completed).sum();
+                assert!(entries >= 3, "{tier:?} {variant:?}");
+                assert!(completed >= 2, "{tier:?} {variant:?}");
+                assert!(
+                    variant.regions.iter().any(|region| {
+                        region.function_name.as_deref() == Some("dormant")
+                            && region.entries == 0
+                            && region.completed == 0
+                    }),
+                    "dormant helper must be traced without shadowing callbacks: {variant:?}"
+                );
+                assert!(
+                    variant.regions.iter().any(|region| {
+                        region.function_name.as_deref() == Some("readLen")
+                            && region.entries == 2
+                            && region.completed == 1
+                            && region.return_pc > region.start_pc
+                            && !region.bailouts.is_empty()
+                    }),
+                    "readLen must trace native entry, return, and getter guard exit: {variant:?}"
+                );
+                assert!(
+                    variant
+                        .refusals
+                        .iter()
+                        .any(|refusal| refusal.function_name.as_deref() == Some("refused")),
+                    "refused helper must be recorded per variant: {variant:?}"
+                );
+            }
+        }
+        let json = crate::test262::test262_parity_matrix_json(&matrix);
+        assert!(json.contains("\"variant_traces\""), "{json}");
+        assert!(json.contains("\"readLen\""), "{json}");
+        assert!(json.contains("\"bailouts\""), "{json}");
+        assert!(json.contains("\"refusals\""), "{json}");
         Ok(())
     }
 }

@@ -113,6 +113,12 @@ pub struct ImagePaintStore {
     /// canvas border box. An element with no entry paints no replaced content.
     pub canvas:
         std::collections::HashMap<ae_base::NodeSlot, std::sync::Arc<ae_raster::scene::Image>>,
+    /// Nested browsing context viewports (`iframe`, `object`) keyed by host DOM slot.
+    ///
+    /// Spec: WHATWG HTML §4.8.5, §4.8.7, and §15.4.2. Paint composites the child
+    /// viewport bitmap over the host element's content box.
+    pub frames:
+        std::collections::HashMap<ae_base::NodeSlot, std::sync::Arc<ae_raster::scene::Image>>,
 }
 
 impl std::fmt::Debug for ImagePaintStore {
@@ -123,6 +129,7 @@ impl std::fmt::Debug for ImagePaintStore {
             .field("resolve_url", &self.resolve_url.is_some())
             .field("svg", &self.svg.keys().collect::<Vec<_>>())
             .field("canvas", &self.canvas.keys().collect::<Vec<_>>())
+            .field("frames", &self.frames.keys().collect::<Vec<_>>())
             .finish()
     }
 }

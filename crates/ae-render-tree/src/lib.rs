@@ -93,6 +93,8 @@ pub struct StyleMap {
     styles: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::first-line` styles whose cascade set at least one applicable property.
     first_lines: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    /// `::first-letter` styles whose cascade set at least one applicable property.
+    first_letters: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::before` styles whose `content` is a string, including the empty string.
     befores: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::after` styles whose `content` is a string, including the empty string.
@@ -122,6 +124,12 @@ impl StyleMap {
         &self.first_lines
     }
 
+    /// `::first-letter` style for `node`, when a rule set an applicable property.
+    #[must_use]
+    pub fn first_letter(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
+        self.first_letters.get(&node)
+    }
+
     /// `::before` style for `node`, when `content` is a string.
     #[must_use]
     pub fn before(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
@@ -140,6 +148,7 @@ impl StyleMap {
         match pseudo {
             BoxPseudo::Before => self.before(node),
             BoxPseudo::After => self.after(node),
+            BoxPseudo::FirstLetter => self.first_letter(node),
             BoxPseudo::DetailsContent | BoxPseudo::Placeholder | BoxPseudo::FileSelectorButton => {
                 self.content_boxes
                     .get(&node)
@@ -233,9 +242,13 @@ impl StyleBuilder {
         &mut self,
         document: &Document,
         node: NodeSlot,
-        resolved: ElementStyles,
+        mut resolved: ElementStyles,
     ) -> Result<(), DomError> {
-        if matches!(document.element_local_name(node)?, "td" | "th") {
+        let name = document.element_local_name(node)?;
+        if name == "table" {
+            resolved.element =
+                RenderTree::apply_table_spacing_hint(document, node, resolved.element);
+        } else if matches!(name, "td" | "th") {
             self.cells.push(node);
         }
         if let Some(style) = resolved.content_box {
@@ -248,6 +261,9 @@ impl StyleBuilder {
         }
         if let Some(style) = resolved.first_line {
             self.map.first_lines.insert(node, style);
+        }
+        if let Some(style) = resolved.first_letter {
+            self.map.first_letters.insert(node, style);
         }
         if let Some(style) = resolved.before {
             self.map.befores.insert(node, style);
@@ -262,13 +278,253 @@ impl StyleBuilder {
     fn finish(mut self, document: &Document) -> StyleMap {
         // Inject layout-only hints after inheritance. A nested cell must not
         // inherit the enclosing cell's synthetic row or column span.
-        for node in self.cells {
+        for &node in &self.cells {
             if let Some(style) = self.map.styles.get_mut(&node) {
-                *style = RenderTree::apply_table_span_hints(document, node, Arc::clone(style));
+                let with_spans =
+                    RenderTree::apply_table_span_hints(document, node, Arc::clone(style));
+                *style = RenderTree::apply_table_cellpadding_hint(document, node, with_spans);
             }
         }
+        self.resolve_first_letter_inheritance(document);
         self.map
     }
+
+    /// Spec: CSS Pseudo-Elements 4 §2.2 and §3.7 — `::first-letter` is nested inside
+    /// the innermost inline or `display: contents` ancestor containing the first letter,
+    /// so any inherited property not explicitly declared on `::first-letter` inherits
+    /// from that innermost ancestor rather than the originating block container.
+    fn resolve_first_letter_inheritance(&mut self, document: &Document) {
+        use std::ops::ControlFlow;
+
+        if self.map.first_letters.is_empty() {
+            return;
+        }
+        let origins: Vec<NodeSlot> = self.map.first_letters.keys().copied().collect();
+        for originating in origins {
+            let Some(orig_style) = self.map.styles.get(&originating).cloned() else {
+                continue;
+            };
+            if !is_first_letter_block_container(&orig_style) {
+                continue;
+            }
+            let found = find_first_letter_parent(&self.map, document, originating, &orig_style);
+            let Ok(ControlFlow::Break(Some(innermost))) = found else {
+                continue;
+            };
+            let innermost = innermost.clone();
+            if Arc::ptr_eq(&innermost, &orig_style) {
+                continue;
+            }
+            let Some(fl_entry) = self.map.first_letters.get_mut(&originating) else {
+                continue;
+            };
+            let mut updated = (**fl_entry).clone();
+            for (name, value) in &innermost.properties {
+                if ae_style::computed::is_inherited_property(name) {
+                    let specified_here = updated.specified.contains(name)
+                        && !(name == "color" && updated.color_from_inherit);
+                    if !specified_here {
+                        if name == "list-style-type" {
+                            updated.marker_binding.clone_from(&innermost.marker_binding);
+                        }
+                        updated.properties.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+            *fl_entry = Arc::new(updated);
+        }
+    }
+}
+
+fn is_first_letter_block_container(style: &ComputedStyle) -> bool {
+    matches!(
+        style.get("display"),
+        Some(ae_style::computed::PropertyValue::Keyword(d))
+            if matches!(
+                d.as_str(),
+                "block" | "flow-root" | "inline-block" | "list-item" | "table-cell" | "table-caption"
+            )
+    )
+}
+
+fn is_non_atomic_inline_or_contents(style: &ComputedStyle) -> bool {
+    match style.get("display") {
+        None => true,
+        Some(ae_style::computed::PropertyValue::Keyword(d)) => {
+            matches!(d.as_str(), "inline" | "contents")
+        }
+        _ => false,
+    }
+}
+
+fn check_first_letter_pseudo(
+    pseudo: Option<&Arc<ComputedStyle>>,
+) -> std::ops::ControlFlow<Option<Arc<ComputedStyle>>> {
+    use ae_style::computed::PropertyValue;
+    use std::ops::ControlFlow;
+
+    let Some(pstyle) = pseudo else {
+        return ControlFlow::Continue(());
+    };
+    if matches!(pstyle.get("display"), Some(PropertyValue::Keyword(d)) if d == "none") {
+        return ControlFlow::Continue(());
+    }
+    let Some(text) = ae_style::computed::generated_string_content(pstyle) else {
+        return ControlFlow::Continue(());
+    };
+    let floated = matches!(
+        pstyle.get("float"),
+        Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
+    );
+    let out_of_flow = matches!(
+        pstyle.get("position"),
+        Some(PropertyValue::Keyword(p)) if p == "absolute" || p == "fixed"
+    );
+    if out_of_flow {
+        return ControlFlow::Continue(());
+    }
+    if floated || !is_non_atomic_inline_or_contents(pstyle) {
+        return ControlFlow::Break(None);
+    }
+    if text.chars().any(|ch| !ch.is_ascii_whitespace()) {
+        return ControlFlow::Break(Some(Arc::clone(pstyle)));
+    }
+    ControlFlow::Continue(())
+}
+
+fn visit_first_letter_child(
+    map: &StyleMap,
+    document: &Document,
+    slot: NodeSlot,
+    current_style: &Arc<ComputedStyle>,
+) -> Result<std::ops::ControlFlow<Option<Arc<ComputedStyle>>>, DomError> {
+    use ae_style::computed::PropertyValue;
+    use std::ops::ControlFlow;
+
+    const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+    match document.node_type(slot)? {
+        3 => {
+            let data = document.character_data(slot)?;
+            if data.chars().any(|ch| !ch.is_ascii_whitespace()) {
+                return Ok(ControlFlow::Break(Some(Arc::clone(current_style))));
+            }
+        }
+        1 => {
+            let Some(style) = map.style(slot) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            if matches!(style.get("display"), Some(PropertyValue::Keyword(d)) if d == "none") {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let ns = document.element_namespace_uri(slot)?;
+            let tag = document.element_local_name(slot)?;
+            if ns == Some(HTML_NS)
+                && tag == "input"
+                && document
+                    .attribute(slot, "type")?
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+            {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if matches!(
+                style.get("position"),
+                Some(PropertyValue::Keyword(p)) if p == "absolute" || p == "fixed"
+            ) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if matches!(
+                style.get("float"),
+                Some(PropertyValue::Keyword(f)) if f == "left" || f == "right"
+            ) {
+                return Ok(ControlFlow::Break(None));
+            }
+            if ns == Some(SVG_NS) && tag == "svg" {
+                if matches!(
+                    style.get("display"),
+                    Some(PropertyValue::Keyword(d)) if d == "contents"
+                ) {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                return Ok(ControlFlow::Break(None));
+            }
+            if ns == Some(HTML_NS)
+                && matches!(
+                    tag,
+                    "audio"
+                        | "button"
+                        | "canvas"
+                        | "embed"
+                        | "iframe"
+                        | "img"
+                        | "input"
+                        | "object"
+                        | "select"
+                        | "textarea"
+                )
+                && !matches!(
+                    style.get("display"),
+                    Some(PropertyValue::Keyword(d)) if d == "contents"
+                )
+            {
+                return Ok(ControlFlow::Break(None));
+            }
+            if is_non_atomic_inline_or_contents(style) {
+                if let ControlFlow::Break(res) =
+                    find_first_letter_parent(map, document, slot, style)?
+                {
+                    return Ok(ControlFlow::Break(res));
+                }
+            } else {
+                return Ok(ControlFlow::Break(None));
+            }
+        }
+        _ => {}
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+fn find_first_letter_parent(
+    map: &StyleMap,
+    document: &Document,
+    parent: NodeSlot,
+    current_style: &Arc<ComputedStyle>,
+) -> Result<std::ops::ControlFlow<Option<Arc<ComputedStyle>>>, DomError> {
+    use std::ops::ControlFlow;
+
+    if let ControlFlow::Break(res) = check_first_letter_pseudo(map.before(parent)) {
+        return Ok(ControlFlow::Break(res));
+    }
+
+    let assigned = map.assigned_nodes(parent);
+    if assigned.is_empty() {
+        let container = document
+            .shadow_root_for_rendering(parent)?
+            .unwrap_or(parent);
+        let mut cursor = document.first_child(container)?;
+        while let Some(slot) = cursor {
+            if let ControlFlow::Break(res) =
+                visit_first_letter_child(map, document, slot, current_style)?
+            {
+                return Ok(ControlFlow::Break(res));
+            }
+            cursor = document.next_sibling(slot)?;
+        }
+    } else {
+        for &slot in assigned {
+            if let ControlFlow::Break(res) =
+                visit_first_letter_child(map, document, slot, current_style)?
+            {
+                return Ok(ControlFlow::Break(res));
+            }
+        }
+    }
+
+    if let ControlFlow::Break(res) = check_first_letter_pseudo(map.after(parent)) {
+        return Ok(ControlFlow::Break(res));
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 impl RenderTree {
@@ -395,6 +651,110 @@ impl RenderTree {
         Arc::new(owned)
     }
 
+    /// Maps the HTML `table` `cellspacing` attribute to `border-spacing`.
+    ///
+    /// Spec: WHATWG HTML §15.3.9 (tables presentational hints) and CSS Cascade 5 §6.4.4.
+    /// Applies only when `border-spacing` is still at the UA default (`2px`), so any
+    /// author declaration wins.
+    fn apply_table_spacing_hint(
+        document: &Document,
+        slot: NodeSlot,
+        style: Arc<ComputedStyle>,
+    ) -> Arc<ComputedStyle> {
+        use ae_css::values::{LengthPercentage, LengthUnit};
+        use ae_style::computed::PropertyValue;
+
+        let Some(raw) = document.attribute(slot, "cellspacing").ok().flatten() else {
+            return style;
+        };
+        let Some(px) = parse_html_non_negative_px(raw) else {
+            return style;
+        };
+        let is_ua_default = match style.get("border-spacing") {
+            None => true,
+            Some(PropertyValue::LengthPercentage(LengthPercentage::Length(v, LengthUnit::Px))) => {
+                (*v - 2.0).abs() < 1e-6
+            }
+            _ => false,
+        };
+        if !is_ua_default {
+            return style;
+        }
+        let mut owned = (*style).clone();
+        let val = PropertyValue::LengthPercentage(LengthPercentage::Length(px, LengthUnit::Px));
+        owned
+            .properties
+            .insert("border-spacing".to_owned(), val.clone());
+        owned
+            .properties
+            .insert("border-spacing-x".to_owned(), val.clone());
+        owned.properties.insert("border-spacing-y".to_owned(), val);
+        Arc::new(owned)
+    }
+
+    /// Maps an enclosing HTML `table`'s `cellpadding` attribute to cell `padding-*`.
+    ///
+    /// Spec: WHATWG HTML §15.3.9 (tables presentational hints) and CSS Cascade 5 §6.4.4.
+    /// Applies per side only when that side is still at the UA default (`1px`), so any
+    /// author declaration wins.
+    fn apply_table_cellpadding_hint(
+        document: &Document,
+        slot: NodeSlot,
+        style: Arc<ComputedStyle>,
+    ) -> Arc<ComputedStyle> {
+        use ae_css::values::{LengthPercentage, LengthUnit};
+        use ae_style::computed::PropertyValue;
+
+        let mut cursor = document.parent(slot).ok().flatten();
+        let mut table_slot = None;
+        while let Some(ancestor) = cursor {
+            if document.node_type(ancestor).ok() == Some(1)
+                && let Ok(name) = document.element_local_name(ancestor)
+            {
+                if name == "table" {
+                    table_slot = Some(ancestor);
+                    break;
+                }
+                if matches!(name, "td" | "th") {
+                    break;
+                }
+            }
+            cursor = document.parent(ancestor).ok().flatten();
+        }
+        let Some(table) = table_slot else {
+            return style;
+        };
+        let Some(raw) = document.attribute(table, "cellpadding").ok().flatten() else {
+            return style;
+        };
+        let Some(px) = parse_html_non_negative_px(raw) else {
+            return style;
+        };
+        let val = PropertyValue::LengthPercentage(LengthPercentage::Length(px, LengthUnit::Px));
+        let mut owned = (*style).clone();
+        let mut changed = false;
+        for prop in [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ] {
+            let is_ua_default = match owned.properties.get(prop) {
+                None => true,
+                Some(PropertyValue::LengthPercentage(LengthPercentage::Length(
+                    v,
+                    LengthUnit::Px,
+                ))) => (*v - 1.0).abs() < 1e-6,
+                _ => false,
+            };
+            if is_ua_default {
+                owned.properties.insert(prop.to_owned(), val.clone());
+                changed = true;
+            }
+        }
+        if changed { Arc::new(owned) } else { style }
+    }
+
     /// Reference build with the pre-snapshot projection, for the differential test.
     #[cfg(test)]
     pub(crate) fn build_uncached(
@@ -410,4 +770,16 @@ impl RenderTree {
             |element| element.slot,
         )
     }
+}
+
+/// Parses an HTML non-negative dimension value (`cellspacing`, `cellpadding`) as pixels.
+///
+/// Spec: WHATWG HTML §2.3.4.5 (rules for parsing dimension values).
+fn parse_html_non_negative_px(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
+    let digits_end = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return None;
+    }
+    trimmed[..digits_end].parse::<u32>().ok().map(f64::from)
 }

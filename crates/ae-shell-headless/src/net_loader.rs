@@ -244,6 +244,22 @@ impl PageLoader for NetLoader {
         Some(self.read_accepted(href, binary_mime)?.body)
     }
 
+    fn read_subdocument(&self, href: &str) -> Option<crate::page_loader::SubdocumentLoad> {
+        let resolved = match resolve_reference(&self.base, href) {
+            Ok(url) => url,
+            Err(failure) => {
+                self.record(failure);
+                return None;
+            }
+        };
+        let fetched = fetch_document(&resolved).ok()?;
+        Some(crate::page_loader::SubdocumentLoad {
+            html: fetched.html,
+            document_dir: None,
+            document_url: Some(fetched.final_url),
+        })
+    }
+
     fn resolve_key(&self, href: &str) -> Option<String> {
         resolve_reference(&self.base, href).ok()
     }

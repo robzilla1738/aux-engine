@@ -1,0 +1,1494 @@
+//! Interactive headed browser session over [`ae_embed::sdk`], [`ae_kernel`],
+//! [`ae_compositor`], [`ae_a11y`], and [`ae_dom`].
+
+mod geometry;
+mod replay;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ae_base::{FrameId, NodeSlot, ProcessId, StoragePartitionId};
+use ae_compositor::{
+    CompositorError, ContentRect, FRAME_CENTER_RGBA, FrameSchedule, TILE_EDGE_PX, TileGrid,
+    pixel_offset, present_one_frame,
+};
+use ae_dom::{Document, DomError};
+use ae_embed::EmbedError;
+use ae_embed::sdk::{
+    Engine, EngineConfig, HostSurface, NavigationDecision, NavigationEvent, PartitionSpec,
+    StoragePartition, ViewDelegate, WebView,
+};
+use ae_kernel::{
+    BfcachePolicy, ChildFrame, DocumentSnapshot, FocusTarget, FrameBox, HistoryError, HistoryEvent,
+    HistoryOutcome, IsolatedSession, IsolationMode, KernelError, NavigateDisposition,
+    SessionHistory,
+};
+use ae_net::Headers;
+use ae_net::NetworkPartitionKey;
+use ae_net::cache::{CacheDecision, CacheEntry};
+use ae_net::cookies::{CookieRequest, parse_set_cookie};
+use ae_url::Url;
+
+pub use geometry::{A11yBounds, DomHit, FrameRenderReceipt, StitchedA11yNode};
+pub use replay::{
+    A11yLandmarkSummary, HitTargetSummary, InteractionDigest, InteractionStep,
+    InteractionTelemetry, InteractionTrace, IsolationVerdicts, MemorySnapshot,
+    replay_canonical_journey,
+};
+
+const TARGET_REFRESH_HZ: u32 = 120;
+const DEFAULT_VIEWPORT_W: u32 = 1024;
+const DEFAULT_VIEWPORT_H: u32 = 768;
+
+/// How the interactive session launches isolated renderer endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessLauncher {
+    /// Spawns real OS-sandboxed `ae-renderer` child processes via [`ae_sandbox`].
+    SandboxedRenderer(PathBuf),
+    /// Spawns dedicated Unix-socket IPC workers speaking [`ae_ipc_schema`].
+    UnixSocketWorker,
+}
+
+impl ProcessLauncher {
+    /// Canonical receipt label recorded in [`InteractionTrace`].
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::SandboxedRenderer(_) => "sandboxed-renderer",
+            Self::UnixSocketWorker => "unix-socket-worker",
+        }
+    }
+}
+
+/// Errors produced by an [`InteractiveBrowser`] session.
+#[derive(Debug)]
+pub enum InteractionError {
+    /// Kernel process, frame tree, or storage partition failure.
+    Kernel(KernelError),
+    /// Session history or `BFCache` failure.
+    History(HistoryError),
+    /// Embedder realm or CDP evaluation failure.
+    Embed(EmbedError),
+    /// DOM tree, focus, form, or selection failure.
+    Dom(DomError),
+    /// Compositor tile or schedule failure.
+    Compositor(CompositorError),
+    /// Layout, paint, or rasterization failure.
+    Render(String),
+    /// Invariant or lookup failure during an interactive action.
+    InvalidState(String),
+}
+
+impl fmt::Display for InteractionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kernel(err) => write!(f, "kernel error: {err}"),
+            Self::History(err) => write!(f, "history error: {err:?}"),
+            Self::Embed(err) => write!(f, "embed error: {err}"),
+            Self::Dom(err) => write!(f, "dom error: {err}"),
+            Self::Compositor(err) => write!(f, "compositor error: {err}"),
+            Self::Render(msg) => write!(f, "render error: {msg}"),
+            Self::InvalidState(msg) => write!(f, "interaction state error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for InteractionError {}
+
+impl From<KernelError> for InteractionError {
+    fn from(err: KernelError) -> Self {
+        Self::Kernel(err)
+    }
+}
+
+impl From<HistoryError> for InteractionError {
+    fn from(err: HistoryError) -> Self {
+        Self::History(err)
+    }
+}
+
+impl From<EmbedError> for InteractionError {
+    fn from(err: EmbedError) -> Self {
+        Self::Embed(err)
+    }
+}
+
+impl From<DomError> for InteractionError {
+    fn from(err: DomError) -> Self {
+        Self::Dom(err)
+    }
+}
+
+impl From<CompositorError> for InteractionError {
+    fn from(err: CompositorError) -> Self {
+        Self::Compositor(err)
+    }
+}
+
+/// Result of selecting and copying text inside a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionOutcome {
+    /// Frame where selection occurred.
+    pub frame_id: FrameId,
+    /// Extracted range string (`Document::extract_selection`).
+    pub selected_text: String,
+    /// Document clipboard payload (`Document::copy_selection`).
+    pub copied_text: String,
+    /// Highlighted text fragments recorded in the live paint display list.
+    pub highlighted_fragments: usize,
+}
+
+/// Proof of cross-site cookie jar and HTTP cache isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionIsolationReceipt {
+    /// Cookies visible to the root top-level site jar.
+    pub root_site_cookies: usize,
+    /// Root cookies leaked into the cross-site top-level jar (must be `0`).
+    pub cross_site_visible_root_cookies: usize,
+    /// Whether writing a cross-site network key into the root jar was rejected.
+    pub cross_jar_write_rejected: bool,
+    /// Whether the root jar served its own cached response while missing for cross-origin subframes.
+    pub cache_double_keyed: bool,
+}
+
+/// Proof of child renderer crash and in-place recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashRecoveryReceipt {
+    /// Frame whose renderer crashed.
+    pub frame_id: FrameId,
+    /// Terminated process id.
+    pub crashed_pid: ProcessId,
+    /// Fresh replacement process id (`replacement_pid != crashed_pid`).
+    pub replacement_pid: ProcessId,
+    /// Surviving root process id (`surviving_root_pid != replacement_pid`).
+    pub surviving_root_pid: ProcessId,
+    /// Whether pinging `crashed_pid` failed closed after termination.
+    pub crashed_ping_failed: bool,
+    /// Whether pinging both `surviving_root_pid` and `replacement_pid` succeeded.
+    pub survivors_responsive: bool,
+    /// Crash notifications observed by [`ViewDelegate::on_crash`].
+    pub delegate_crash_reports: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct RecordingDelegate {
+    navigations: Arc<Mutex<Vec<String>>>,
+    crashes: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingDelegate {
+    fn shared(navigations: &Arc<Mutex<Vec<String>>>, crashes: &Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            navigations: Arc::clone(navigations),
+            crashes: Arc::clone(crashes),
+        }
+    }
+}
+
+impl ViewDelegate for RecordingDelegate {
+    fn on_navigation(&self, event: &NavigationEvent) -> NavigationDecision {
+        if let Ok(mut guard) = self.navigations.lock() {
+            guard.push(event.url.clone());
+        }
+        NavigationDecision::Allow
+    }
+
+    fn on_crash(&self, info: &str) {
+        if let Ok(mut guard) = self.crashes.lock() {
+            guard.push(info.to_owned());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FrameRuntime {
+    url: String,
+    view: WebView,
+    viewport_width: u32,
+    viewport_height: u32,
+    focus_map: Vec<(u32, NodeSlot)>,
+    last_render: Option<FrameRenderReceipt>,
+}
+
+/// Locates the built `ae-renderer` binary next to or above the current executable.
+///
+/// # Errors
+/// Returns [`InteractionError::InvalidState`] when no `ae-renderer` binary is found.
+pub fn locate_renderer_binary() -> Result<PathBuf, InteractionError> {
+    let exe = std::env::current_exe()
+        .map_err(|err| InteractionError::InvalidState(format!("current_exe failed: {err}")))?;
+    for ancestor in exe.ancestors().skip(1) {
+        let direct = ancestor.join("ae-renderer");
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        let debug_candidate = ancestor.join("target/debug/ae-renderer");
+        if debug_candidate.is_file() {
+            return Ok(debug_candidate);
+        }
+    }
+    Err(InteractionError::InvalidState(
+        "ae-renderer binary not found; run `cargo build -p ae-renderer` first".to_owned(),
+    ))
+}
+
+/// Headed shell interactive browser coordinating site isolation, rendering,
+/// input, selection, accessibility bounds, session history, and crash recovery.
+#[derive(Debug)]
+pub struct InteractiveBrowser {
+    _engine: Engine,
+    partition: StoragePartition,
+    surface: HostSurface,
+    launcher: ProcessLauncher,
+    viewport: (u32, u32),
+    kernel: IsolatedSession,
+    history: SessionHistory,
+    frames: BTreeMap<FrameId, FrameRuntime>,
+    schedule: FrameSchedule,
+    clock_ns: u64,
+    startup_us: u64,
+    spare_assign_us: u64,
+    frame_times_us: Vec<u64>,
+    navigations_seen: Arc<Mutex<Vec<String>>>,
+    crashes_seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl InteractiveBrowser {
+    /// Launches an interactive browser on `surface`, assigns a site-isolated
+    /// root renderer for `initial_url`, loads `initial_html`, and composites
+    /// the initial frame.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if engine setup, process assignment, HTML
+    /// parsing, or initial rendering fails.
+    pub fn open(
+        surface: HostSurface,
+        launcher: ProcessLauncher,
+        initial_url: &str,
+        initial_html: &str,
+    ) -> Result<Self, InteractionError> {
+        let started = Instant::now();
+        let viewport = surface_dimensions(&surface);
+        let mut engine = Engine::new(EngineConfig::default())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("interactive-shell"));
+        let partition_id = StoragePartitionId::new(partition.id().saturating_add(1));
+
+        let mut kernel = match &launcher {
+            ProcessLauncher::SandboxedRenderer(bin) => {
+                IsolatedSession::new(bin.clone(), partition_id, initial_url, IsolationMode::Site)?
+            }
+            ProcessLauncher::UnixSocketWorker => {
+                IsolatedSession::in_process_ipc(partition_id, initial_url, IsolationMode::Site)?
+            }
+        };
+        kernel.warm_spare()?;
+
+        let spare_started = Instant::now();
+        kernel.ping_process(kernel.root_process()?, 0xA0E5_0001)?;
+        let spare_assign_us = elapsed_us(spare_started);
+
+        let navigations_seen = Arc::new(Mutex::new(Vec::new()));
+        let crashes_seen = Arc::new(Mutex::new(Vec::new()));
+        let mut view = partition.create_view(
+            surface.clone(),
+            Box::new(RecordingDelegate::shared(&navigations_seen, &crashes_seen)),
+        )?;
+        let decision = view.navigate_html(initial_url, initial_html)?;
+        if decision == NavigationDecision::Cancel {
+            return Err(InteractionError::InvalidState(
+                "initial navigation was cancelled by delegate".to_owned(),
+            ));
+        }
+
+        let root_frame = kernel.root_frame();
+        let focus_map = collect_focusables(&view)?;
+        let stop_ids: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+        kernel.set_focusables(root_frame, &stop_ids)?;
+
+        let snapshot = DocumentSnapshot {
+            body: snapshot_html(&view)?,
+            scroll_x: 0,
+            scroll_y: 0,
+        };
+        let history = SessionHistory::start(
+            initial_url,
+            snapshot,
+            BfcachePolicy {
+                unload_listener: false,
+                no_store: false,
+            },
+        )?;
+
+        let mut frames = BTreeMap::new();
+        frames.insert(
+            root_frame,
+            FrameRuntime {
+                url: initial_url.to_owned(),
+                view,
+                viewport_width: viewport.0,
+                viewport_height: viewport.1,
+                focus_map,
+                last_render: None,
+            },
+        );
+
+        let mut browser = Self {
+            _engine: engine,
+            partition,
+            surface,
+            launcher,
+            viewport,
+            kernel,
+            history,
+            frames,
+            schedule: FrameSchedule::new(0, TARGET_REFRESH_HZ)?,
+            clock_ns: 0,
+            startup_us: 0,
+            spare_assign_us,
+            frame_times_us: Vec::new(),
+            navigations_seen,
+            crashes_seen,
+        };
+        let _ = browser.composite_frame(root_frame)?;
+        browser.startup_us = elapsed_us(started);
+        Ok(browser)
+    }
+
+    /// Surface this browser renders into.
+    #[must_use]
+    pub const fn surface(&self) -> &HostSurface {
+        &self.surface
+    }
+
+    /// Launcher mode backing the browser's kernel processes.
+    #[must_use]
+    pub const fn launcher(&self) -> &ProcessLauncher {
+        &self.launcher
+    }
+
+    /// Root frame identifier.
+    #[must_use]
+    pub const fn root_frame(&self) -> FrameId {
+        self.kernel.root_frame()
+    }
+
+    /// Process id currently owning `frame_id`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] when `frame_id` is not in the frame tree.
+    pub fn frame_process(&self, frame_id: FrameId) -> Result<ProcessId, InteractionError> {
+        Ok(self.kernel.frame_process(frame_id)?)
+    }
+
+    /// Current traversable session history state.
+    #[must_use]
+    pub const fn history(&self) -> &SessionHistory {
+        &self.history
+    }
+
+    /// Current keyboard focus stop across the OOPIF tree.
+    #[must_use]
+    pub const fn focused_target(&self) -> FocusTarget {
+        self.kernel.focused()
+    }
+
+    /// Evaluates `expression` inside `frame_id`'s isolated JavaScript realm.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if `frame_id` is unknown or JS evaluation throws.
+    pub fn evaluate_in_frame(
+        &mut self,
+        frame_id: FrameId,
+        expression: &str,
+    ) -> Result<String, InteractionError> {
+        let frame = self.frame_mut(frame_id)?;
+        Ok(frame.view.evaluate(expression)?)
+    }
+
+    /// Attaches a child `<iframe>` at `rect` in `parent`, assigning a separate
+    /// renderer process when `url` crosses sites, and composites the child frame.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if site assignment, document load, or paint fails.
+    pub fn attach_child_frame(
+        &mut self,
+        parent: FrameId,
+        url: &str,
+        html: &str,
+        rect: FrameBox,
+    ) -> Result<(ChildFrame, FrameRenderReceipt), InteractionError> {
+        self.kernel.warm_spare()?;
+        let spare_started = Instant::now();
+        let child = self
+            .kernel
+            .open_child(parent, url, IsolationMode::Site, rect)?;
+        self.spare_assign_us = elapsed_us(spare_started);
+
+        let mut view = self.partition.create_view(
+            self.surface.clone(),
+            Box::new(RecordingDelegate::shared(
+                &self.navigations_seen,
+                &self.crashes_seen,
+            )),
+        )?;
+        let _ = view.navigate_html(url, html)?;
+        let focus_map = collect_focusables(&view)?;
+        let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+        self.kernel.set_focusables(child.frame_id, &stops)?;
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width = rect.width().ceil().max(1.0) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let height = rect.height().ceil().max(1.0) as u32;
+
+        self.frames.insert(
+            child.frame_id,
+            FrameRuntime {
+                url: url.to_owned(),
+                view,
+                viewport_width: width,
+                viewport_height: height,
+                focus_map,
+                last_render: None,
+            },
+        );
+        let receipt = self.composite_frame(child.frame_id)?;
+        Ok((child, receipt))
+    }
+
+    /// Hit-tests `(root_x, root_y)` across OOPIF boundaries down to the deepest
+    /// frame and DOM element border box.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if coordinates are non-finite or layout fails.
+    pub fn hit_test_point(&self, root_x: f32, root_y: f32) -> Result<DomHit, InteractionError> {
+        let hit = self.kernel.hit_test(root_x, root_y)?;
+        let frame = self.frame_ref(hit.frame_id)?;
+        let document =
+            frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?;
+        let laid = geometry::layout_live_document(
+            &document,
+            f64::from(frame.viewport_width),
+            f64::from(frame.viewport_height),
+        )?;
+        let element = geometry::hit_test_element(
+            &laid,
+            &document,
+            f64::from(hit.content_x),
+            f64::from(hit.content_y),
+        )?;
+        let tag_name = element
+            .map(|slot| document.element_local_name(slot).map(str::to_owned))
+            .transpose()?;
+        let element_id = match element {
+            Some(slot) => document.attribute(slot, "id")?.map(str::to_owned),
+            None => None,
+        };
+        let origin = self.kernel.viewport_to_root(hit.frame_id, 0.0, 0.0)?;
+        let bounds_in_root = match element {
+            Some(slot) => geometry::node_bounds_in_frame(&laid.tree.root, &document, slot)?
+                .map(|bounds| bounds.offset(origin.x, origin.y)),
+            None => None,
+        };
+        Ok(DomHit {
+            frame_id: hit.frame_id,
+            process_id: hit.process_id,
+            element,
+            tag_name,
+            element_id,
+            bounds_in_root,
+            frame_content_x: hit.content_x,
+            frame_content_y: hit.content_y,
+        })
+    }
+
+    /// Clicks at `(root_x, root_y)`, focusing the hit element if focusable, and
+    /// returns the hit result.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if hit-testing or DOM focus fails.
+    pub fn click_at(&mut self, root_x: f32, root_y: f32) -> Result<DomHit, InteractionError> {
+        let hit = self.hit_test_point(root_x, root_y)?;
+        if let Some(slot) = hit.element {
+            let local_stop = self
+                .frame_ref(hit.frame_id)?
+                .focus_map
+                .iter()
+                .find_map(|(stop_id, candidate)| (*candidate == slot).then_some(*stop_id));
+            if let Some(target_stop) = local_stop {
+                self.advance_focus_until(hit.frame_id, target_stop)?;
+            } else {
+                self.apply_dom_focus(hit.frame_id, Some(slot))?;
+            }
+        }
+        Ok(hit)
+    }
+
+    /// Advances `Tab` focus to the next stop across root and cross-site child frames.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
+    pub fn tab_next(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
+        let target = self.kernel.focus_next()?;
+        let focused_id = self.sync_dom_focus_to_target(target)?;
+        Ok((target, focused_id))
+    }
+
+    /// Moves `Shift+Tab` focus to the previous stop across root and child frames.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if focus traversal or DOM focus sync fails.
+    pub fn tab_prev(&mut self) -> Result<(FocusTarget, Option<String>), InteractionError> {
+        let target = self.kernel.focus_prev()?;
+        let focused_id = self.sync_dom_focus_to_target(target)?;
+        Ok((target, focused_id))
+    }
+
+    /// Types `text` into the currently focused form control (`<input>`/`<textarea>`)
+    /// or `contenteditable` element, re-compositing the owning frame.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if no editable element is focused or paint fails.
+    pub fn type_into_focused(&mut self, text: &str) -> Result<String, InteractionError> {
+        let focused = self.kernel.focused();
+        let frame = self.frame_mut(focused.frame_id)?;
+        let resulting_value = frame.view.embed_mut().with_document_mut(|document| {
+            let Some(slot) = document.focused_element() else {
+                return Err(DomError::InvalidState);
+            };
+            let tag = document.element_local_name(slot)?.to_owned();
+            if matches!(tag.as_str(), "input" | "textarea") {
+                let mut value = document.control_value(slot)?;
+                value.push_str(text);
+                document.set_control_value_from_user(slot, &value)?;
+                document.set_attribute(slot, "value", &value)?;
+                return Ok(value);
+            }
+            if document.is_editable(slot)? {
+                let end = document.node_length(slot)?;
+                document.set_selection(slot, end, slot, end)?;
+                document.set_user_activation(true);
+                document.insert_text(text)?;
+                return collect_element_text(document, slot);
+            }
+            Err(DomError::InvalidState)
+        })?;
+        let _ = self.composite_frame(focused.frame_id)?;
+        Ok(resulting_value)
+    }
+
+    /// Selects `[start_utf16, end_utf16)` inside `#element_id`'s text node in
+    /// `frame_id`, copies it to the document clipboard, and re-composites so
+    /// selection highlight fragments are recorded.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if `#element_id` has no text node or range
+    /// bounds are invalid.
+    pub fn select_and_copy_text(
+        &mut self,
+        frame_id: FrameId,
+        element_id: &str,
+        start_utf16: u32,
+        end_utf16: u32,
+    ) -> Result<SelectionOutcome, InteractionError> {
+        let (selected_text, copied_text) = {
+            let frame = self.frame_mut(frame_id)?;
+            frame.view.embed_mut().with_document_mut(|document| {
+                let Some(element) = find_element_by_id(document, element_id)? else {
+                    return Err(DomError::NotFound);
+                };
+                let Some(text_node) = first_text_child(document, element)? else {
+                    return Err(DomError::NotFound);
+                };
+                document.set_selection(text_node, start_utf16, text_node, end_utf16)?;
+                let extracted = document.extract_selection()?;
+                document.set_user_activation(true);
+                let copied = document.copy_selection()?;
+                Ok((extracted, copied))
+            })?
+        };
+        let receipt = self.composite_frame(frame_id)?;
+        Ok(SelectionOutcome {
+            frame_id,
+            selected_text,
+            copied_text,
+            highlighted_fragments: receipt.selected_fragments,
+        })
+    }
+
+    /// Scrolls the frame under `(root_x, root_y)` by `(dx, dy)` CSS pixels.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if the scroll coordinates are non-finite.
+    pub fn scroll_at(
+        &mut self,
+        root_x: f32,
+        root_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<FrameId, InteractionError> {
+        let hit = self.kernel.scroll_frame_at(root_x, root_y, dx, dy)?;
+        let frame = self.frame_mut(hit.frame_id)?;
+        frame.view.embed_mut().with_document_mut(|document| {
+            let (cur_x, cur_y) = document.scroll_offset();
+            #[allow(clippy::cast_possible_truncation)]
+            let delta_x = dx as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let delta_y = dy as i32;
+            document
+                .set_scroll_offset(cur_x.saturating_add(delta_x), cur_y.saturating_add(delta_y));
+            Ok(())
+        })?;
+        Ok(hit.frame_id)
+    }
+
+    /// Computes the OOPIF-stitched accessibility tree across the root document
+    /// and all live child frames, with every node's bounds mapped to root-viewport
+    /// CSS pixels.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if layout or snapshot construction fails.
+    pub fn stitched_accessibility_tree(&self) -> Result<Vec<StitchedA11yNode>, InteractionError> {
+        let mut stitched = Vec::new();
+        for (&frame_id, frame) in &self.frames {
+            let process_id = self.kernel.frame_process(frame_id)?;
+            let origin = self.kernel.viewport_to_root(frame_id, 0.0, 0.0)?;
+            let (roots, slots) = frame.view.embed().accessibility_tree_with_slots()?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?;
+            let laid = geometry::layout_live_document(
+                &document,
+                f64::from(frame.viewport_width),
+                f64::from(frame.viewport_height),
+            )?;
+            let mut frame_nodes = geometry::flatten_frame_a11y(
+                frame_id,
+                process_id,
+                &roots,
+                &slots,
+                &laid,
+                &document,
+                (origin.x, origin.y),
+            )?;
+            stitched.append(&mut frame_nodes);
+        }
+        Ok(stitched)
+    }
+
+    /// Exercises and verifies top-level site cookie jar and double-keyed HTTP
+    /// cache isolation between `root_url` and `cross_site_url`.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if URLs cannot form network partition keys.
+    pub fn verify_partition_isolation(
+        &mut self,
+        cross_site_url: &str,
+    ) -> Result<PartitionIsolationReceipt, InteractionError> {
+        let root_url_str = self.frame_ref(self.root_frame())?.url.clone();
+        let root_url =
+            Url::parse(&root_url_str).map_err(|err| InteractionError::Kernel(err.into()))?;
+        let cross_url =
+            Url::parse(cross_site_url).map_err(|err| InteractionError::Kernel(err.into()))?;
+        let pid = self.kernel.partition_id();
+
+        let root_net = NetworkPartitionKey::from_urls(pid, &root_url, &root_url)
+            .ok_or_else(|| InteractionError::InvalidState("root URL lacks site key".into()))?;
+        let embedded_cross_net = NetworkPartitionKey::from_urls(pid, &root_url, &cross_url)
+            .ok_or_else(|| InteractionError::InvalidState("child URL lacks site key".into()))?;
+        let top_cross_net = NetworkPartitionKey::from_urls(pid, &cross_url, &cross_url)
+            .ok_or_else(|| InteractionError::InvalidState("cross URL lacks site key".into()))?;
+
+        let (root_site_cookies, cross_site_visible_root_cookies, cross_jar_write_rejected) =
+            self.verify_cookie_jars(&root_url, &cross_url, &root_net, &top_cross_net)?;
+        let cache_double_keyed =
+            self.verify_double_keyed_cache(&root_url, &root_net, &embedded_cross_net)?;
+
+        Ok(PartitionIsolationReceipt {
+            root_site_cookies,
+            cross_site_visible_root_cookies,
+            cross_jar_write_rejected,
+            cache_double_keyed,
+        })
+    }
+
+    fn verify_cookie_jars(
+        &mut self,
+        root_url: &Url,
+        cross_url: &Url,
+        root_net: &NetworkPartitionKey,
+        top_cross_net: &NetworkPartitionKey,
+    ) -> Result<(usize, usize, bool), InteractionError> {
+        let root_host = root_url.hostname();
+        let root_host_str = if root_host.is_empty() {
+            "example.com"
+        } else {
+            root_host.as_str()
+        };
+        let cookie = parse_set_cookie(
+            "session=root-secret",
+            root_host_str,
+            "/",
+            true,
+            1_700_000_000,
+        )
+        .map_err(|err| InteractionError::InvalidState(err.to_string()))?;
+        self.kernel
+            .partitions()
+            .partition_mut(root_net)
+            .store_cookie(root_net, cookie, 1_700_000_000, true)
+            .map_err(KernelError::from)?;
+
+        let foreign_host = cross_url.hostname();
+        let foreign_host_str = if foreign_host.is_empty() {
+            "other.test"
+        } else {
+            foreign_host.as_str()
+        };
+        let foreign_cookie = parse_set_cookie(
+            "session=foreign",
+            foreign_host_str,
+            "/",
+            true,
+            1_700_000_000,
+        )
+        .map_err(|err| InteractionError::InvalidState(err.to_string()))?;
+        let rejected = self
+            .kernel
+            .partitions()
+            .partition_mut(root_net)
+            .store_cookie(top_cross_net, foreign_cookie, 1_700_000_000, true)
+            .is_err();
+
+        let req = CookieRequest {
+            host: root_host_str,
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: true,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition: None,
+            has_storage_access: false,
+            now_unix: 1_700_000_001,
+        };
+        let root_count = self
+            .kernel
+            .partitions()
+            .partition_mut(root_net)
+            .cookies_for(root_net, &req)
+            .map_err(KernelError::from)?
+            .len();
+        let cross_count = self
+            .kernel
+            .partitions()
+            .partition_mut(top_cross_net)
+            .cookies_for(top_cross_net, &req)
+            .map_err(KernelError::from)?
+            .len();
+        Ok((root_count, cross_count, rejected))
+    }
+
+    fn verify_double_keyed_cache(
+        &mut self,
+        root_url: &Url,
+        root_net: &NetworkPartitionKey,
+        embedded_cross_net: &NetworkPartitionKey,
+    ) -> Result<bool, InteractionError> {
+        let resource_uri = format!("{}shared.js", root_url.href());
+        let cache_entry = CacheEntry {
+            status: 200,
+            headers: Headers::new(),
+            body: b"console.log('cached');".to_vec(),
+            stored_at_unix: 1_700_000_000,
+            freshness_lifetime_secs: 3600,
+            method: "GET".to_owned(),
+            uri: resource_uri.clone(),
+            vary_key: Vec::new(),
+            date_unix: Some(1_700_000_000),
+            age_secs: 0,
+        };
+        self.kernel
+            .partitions()
+            .partition_mut(root_net)
+            .store_response(root_net, cache_entry)
+            .map_err(KernelError::from)?;
+
+        let headers = Headers::new();
+        let (root_hit, _) = self
+            .kernel
+            .partitions()
+            .partition_mut(root_net)
+            .lookup(root_net, "GET", &resource_uri, &headers, 1_700_000_001)
+            .map_err(KernelError::from)?;
+        let (subframe_miss, _) = self
+            .kernel
+            .partitions()
+            .partition_mut(root_net)
+            .lookup(
+                embedded_cross_net,
+                "GET",
+                &resource_uri,
+                &headers,
+                1_700_000_001,
+            )
+            .map_err(KernelError::from)?;
+        Ok(root_hit == CacheDecision::Fresh && subframe_miss == CacheDecision::Miss)
+    }
+
+    /// Crashes the renderer process owning `frame_id`, notifies [`ViewDelegate::on_crash`],
+    /// spawns a fresh site-locked replacement renderer, reloads `recovery_html` in
+    /// `frame_id`, and verifies surviving parent/sibling processes stay responsive.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if `frame_id` is the root frame or recovery fails.
+    pub fn crash_and_restart_child_frame(
+        &mut self,
+        frame_id: FrameId,
+        recovery_html: &str,
+    ) -> Result<(CrashRecoveryReceipt, FrameRenderReceipt), InteractionError> {
+        let root_frame = self.root_frame();
+        if frame_id == root_frame {
+            return Err(InteractionError::InvalidState(
+                "crash_and_restart_child_frame expects a child OOPIF".to_owned(),
+            ));
+        }
+        let surviving_root_pid = self.kernel.root_process()?;
+        let crashed_pid = self.kernel.frame_process(frame_id)?;
+        let frame_url = self.frame_ref(frame_id)?.url.clone();
+        let width = self.frame_ref(frame_id)?.viewport_width;
+        let height = self.frame_ref(frame_id)?.viewport_height;
+
+        self.frame_ref(frame_id)?.view.notify_crash(&format!(
+            "renderer pid={} crashed for {frame_url}",
+            crashed_pid.raw()
+        ));
+
+        self.kernel.warm_spare()?;
+        let (replacement_pid, affected) = self.kernel.restart_process(crashed_pid, 0xDEAD_BEEF)?;
+        if !affected.contains(&frame_id) {
+            return Err(InteractionError::InvalidState(
+                "restarted process did not rebind target child frame".to_owned(),
+            ));
+        }
+        let crashed_ping_failed = self.kernel.ping_process(crashed_pid, 0x0001).is_err();
+        self.kernel.ping_process(surviving_root_pid, 0x0002)?;
+        self.kernel.ping_process(replacement_pid, 0x0003)?;
+
+        let mut recovered_view = self.partition.create_view(
+            self.surface.clone(),
+            Box::new(RecordingDelegate::shared(
+                &self.navigations_seen,
+                &self.crashes_seen,
+            )),
+        )?;
+        let _ = recovered_view.navigate_html(&frame_url, recovery_html)?;
+        let focus_map = collect_focusables(&recovered_view)?;
+        let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+        self.kernel.set_focusables(frame_id, &stops)?;
+
+        self.frames.insert(
+            frame_id,
+            FrameRuntime {
+                url: frame_url,
+                view: recovered_view,
+                viewport_width: width,
+                viewport_height: height,
+                focus_map,
+                last_render: None,
+            },
+        );
+        let render_receipt = self.composite_frame(frame_id)?;
+        let delegate_crash_reports = self
+            .crashes_seen
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+
+        Ok((
+            CrashRecoveryReceipt {
+                frame_id,
+                crashed_pid,
+                replacement_pid,
+                surviving_root_pid,
+                crashed_ping_failed,
+                survivors_responsive: true,
+                delegate_crash_reports,
+            },
+            render_receipt,
+        ))
+    }
+
+    /// Navigates the root frame to `url` with `html`, freezing the current root
+    /// document into [`SessionHistory`]'s `BFCache` (when eligible), rebinding the
+    /// root process for cross-site destinations, detaching old child subframes,
+    /// and compositing the new root document.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if session history, site assignment, or paint fails.
+    pub fn navigate_root(
+        &mut self,
+        url: &str,
+        html: &str,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        let root = self.root_frame();
+        self.refresh_active_history_snapshot()?;
+        let outcome = self.history.navigate(url, NavigateDisposition::Allow)?;
+        match outcome {
+            HistoryOutcome::Aborted => Err(InteractionError::InvalidState(
+                "root navigation aborted".to_owned(),
+            )),
+            HistoryOutcome::SameDocument { .. } => {
+                let pid = self.kernel.root_process()?;
+                let receipt = self.composite_frame(root)?;
+                Ok((pid, receipt))
+            }
+            HistoryOutcome::Restored { snapshot, .. } => self.restore_root_snapshot(url, &snapshot),
+            HistoryOutcome::Load { .. } => {
+                self.kernel.warm_spare()?;
+                let (new_pid, detached) = self.kernel.navigate_root(url, IsolationMode::Site)?;
+                for child_id in detached {
+                    self.frames.remove(&child_id);
+                }
+                let mut view = self.partition.create_view(
+                    self.surface.clone(),
+                    Box::new(RecordingDelegate::shared(
+                        &self.navigations_seen,
+                        &self.crashes_seen,
+                    )),
+                )?;
+                let _ = view.navigate_html(url, html)?;
+                let focus_map = collect_focusables(&view)?;
+                let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+                self.kernel.set_focusables(root, &stops)?;
+
+                let snapshot = DocumentSnapshot {
+                    body: snapshot_html(&view)?,
+                    scroll_x: 0,
+                    scroll_y: 0,
+                };
+                self.history.commit_load(
+                    snapshot,
+                    BfcachePolicy {
+                        unload_listener: false,
+                        no_store: false,
+                    },
+                )?;
+                self.frames.insert(
+                    root,
+                    FrameRuntime {
+                        url: url.to_owned(),
+                        view,
+                        viewport_width: self.viewport.0,
+                        viewport_height: self.viewport.1,
+                        focus_map,
+                        last_render: None,
+                    },
+                );
+                let receipt = self.composite_frame(root)?;
+                Ok((new_pid, receipt))
+            }
+        }
+    }
+
+    /// Traverses back one entry in [`SessionHistory`], restoring from the
+    /// back-forward cache when persisted.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if history cannot go back or restore fails.
+    pub fn go_back(&mut self) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
+        self.refresh_active_history_snapshot()?;
+        let outcome = self.history.back(NavigateDisposition::Allow)?;
+        self.finish_traversal(outcome)
+    }
+
+    /// Traverses forward one entry in [`SessionHistory`], restoring from the
+    /// back-forward cache when persisted.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if history cannot go forward or restore fails.
+    pub fn go_forward(
+        &mut self,
+    ) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
+        self.refresh_active_history_snapshot()?;
+        let outcome = self.history.forward(NavigateDisposition::Allow)?;
+        self.finish_traversal(outcome)
+    }
+
+    /// Aggregates GC memory and process telemetry across all active frame views.
+    #[must_use]
+    pub fn memory_snapshot(&self) -> MemorySnapshot {
+        let root_stats = self
+            .frames
+            .get(&self.root_frame())
+            .map(|frame| frame.view.heap_stats());
+        let mut total_reserved = 0_usize;
+        let mut total_committed = 0_usize;
+        let mut minor_collections = 0_u64;
+        let mut major_collections = 0_u64;
+        let mut pids = std::collections::BTreeSet::new();
+        for (&frame_id, frame) in &self.frames {
+            let stats = frame.view.heap_stats();
+            total_reserved = total_reserved.saturating_add(stats.reserved_bytes);
+            total_committed = total_committed.saturating_add(stats.committed_bytes);
+            minor_collections = minor_collections.saturating_add(stats.minor_collections);
+            major_collections = major_collections.saturating_add(stats.major_collections);
+            if let Ok(pid) = self.kernel.frame_process(frame_id) {
+                pids.insert(pid);
+            }
+        }
+        MemorySnapshot {
+            root_reserved_bytes: root_stats.map_or(0, |s| s.reserved_bytes),
+            root_committed_bytes: root_stats.map_or(0, |s| s.committed_bytes),
+            total_reserved_bytes: total_reserved,
+            total_committed_bytes: total_committed,
+            minor_collections,
+            major_collections,
+            active_processes: pids.len(),
+        }
+    }
+
+    /// Returns measured startup, spare-pool, compositor frame-time, and memory telemetry.
+    #[must_use]
+    pub fn telemetry(&self) -> InteractionTelemetry {
+        let max_frame_time_us = self.frame_times_us.iter().copied().max().unwrap_or(0);
+        InteractionTelemetry {
+            startup_us: self.startup_us,
+            spare_assign_us: self.spare_assign_us,
+            frame_times_us: self.frame_times_us.clone(),
+            max_frame_time_us,
+            scheduled_refresh_hz: self.schedule.target_hz(),
+            missed_deadlines: self.schedule.dropped(),
+            memory: self.memory_snapshot(),
+        }
+    }
+
+    /// Whether a `pageshow` with `persisted == true` has fired on session history.
+    #[must_use]
+    pub fn saw_bfcache_restore(&self) -> bool {
+        self.history.events().iter().any(|event| {
+            matches!(
+                event,
+                HistoryEvent::PageShow {
+                    persisted: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Cleanly shuts down every kernel renderer process spawned by this session.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if any renderer fails the shutdown handshake.
+    pub fn shutdown(self) -> Result<(), InteractionError> {
+        self.kernel.shutdown()?;
+        Ok(())
+    }
+
+    fn finish_traversal(
+        &mut self,
+        outcome: HistoryOutcome,
+    ) -> Result<(bool, ProcessId, FrameRenderReceipt), InteractionError> {
+        let target_url = self.history.current().url;
+        match outcome {
+            HistoryOutcome::Restored { snapshot, .. } => {
+                let (pid, receipt) = self.restore_root_snapshot(&target_url, &snapshot)?;
+                Ok((true, pid, receipt))
+            }
+            HistoryOutcome::SameDocument { .. } => {
+                let pid = self.kernel.root_process()?;
+                let receipt = self.composite_frame(self.root_frame())?;
+                Ok((false, pid, receipt))
+            }
+            HistoryOutcome::Load { url, .. } => {
+                let (pid, receipt) =
+                    self.navigate_root(&url, "<!doctype html><html><body></body></html>")?;
+                Ok((false, pid, receipt))
+            }
+            HistoryOutcome::Aborted => Err(InteractionError::InvalidState(
+                "history traversal was aborted".to_owned(),
+            )),
+        }
+    }
+
+    fn restore_root_snapshot(
+        &mut self,
+        url: &str,
+        snapshot: &DocumentSnapshot,
+    ) -> Result<(ProcessId, FrameRenderReceipt), InteractionError> {
+        let root = self.root_frame();
+        let (pid, detached) = self.kernel.navigate_root(url, IsolationMode::Site)?;
+        for child_id in detached {
+            self.frames.remove(&child_id);
+        }
+        let mut view = self.partition.create_view(
+            self.surface.clone(),
+            Box::new(RecordingDelegate::shared(
+                &self.navigations_seen,
+                &self.crashes_seen,
+            )),
+        )?;
+        let _ = view.navigate_html(url, &snapshot.body)?;
+        view.embed_mut().with_document_mut(|document| {
+            document.set_scroll_offset(snapshot.scroll_x, snapshot.scroll_y);
+            Ok(())
+        })?;
+        #[allow(clippy::cast_precision_loss)]
+        self.kernel
+            .set_scroll(root, snapshot.scroll_x as f32, snapshot.scroll_y as f32)?;
+
+        let focus_map = collect_focusables(&view)?;
+        let stops: Vec<u32> = focus_map.iter().map(|(id, _)| *id).collect();
+        self.kernel.set_focusables(root, &stops)?;
+
+        self.frames.insert(
+            root,
+            FrameRuntime {
+                url: url.to_owned(),
+                view,
+                viewport_width: self.viewport.0,
+                viewport_height: self.viewport.1,
+                focus_map,
+                last_render: None,
+            },
+        );
+        let receipt = self.composite_frame(root)?;
+        Ok((pid, receipt))
+    }
+
+    fn refresh_active_history_snapshot(&mut self) -> Result<(), InteractionError> {
+        let root = self.root_frame();
+        let (body, scroll_x, scroll_y) = {
+            let frame = self.frame_ref(root)?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("view has no live document".into())
+            })?;
+            let (scroll_x, scroll_y) = document.scroll_offset();
+            (
+                geometry::serialize_live_html(&document)?,
+                scroll_x,
+                scroll_y,
+            )
+        };
+        self.history.update_active_snapshot(DocumentSnapshot {
+            body,
+            scroll_x,
+            scroll_y,
+        });
+        Ok(())
+    }
+
+    /// Serializes the current root DOM document HTML for inspection.
+    ///
+    /// # Errors
+    /// Returns [`InteractionError`] if serialization fails.
+    pub fn checkpoint_root_document(&mut self) -> Result<String, InteractionError> {
+        let root = self.root_frame();
+        let frame = self.frame_ref(root)?;
+        snapshot_html(&frame.view)
+    }
+
+    fn composite_frame(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Result<FrameRenderReceipt, InteractionError> {
+        let started = Instant::now();
+        let process_id = self.kernel.frame_process(frame_id)?;
+        let (width, height, paint) = {
+            let frame = self.frame_ref(frame_id)?;
+            let document = frame.view.embed().document().ok_or_else(|| {
+                InteractionError::InvalidState("frame has no live document".into())
+            })?;
+            let laid = geometry::layout_live_document(
+                &document,
+                f64::from(frame.viewport_width),
+                f64::from(frame.viewport_height),
+            )?;
+            let metrics = geometry::paint_live_document(
+                &document,
+                &laid,
+                frame.viewport_width,
+                frame.viewport_height,
+            )?;
+            (frame.viewport_width, frame.viewport_height, metrics)
+        };
+
+        let mut grid = TileGrid::new(paint.width.max(width), paint.height.max(height))?;
+        let visible = grid.tiles_covering(ContentRect {
+            x: 0,
+            y: 0,
+            width: width.max(1),
+            height: height.max(1),
+        })?;
+        for &coord in &visible {
+            grid.mark_ready(coord)?;
+        }
+
+        let _ticket = self.schedule.begin_frame(self.clock_ns)?;
+        self.clock_ns = self.clock_ns.saturating_add(8_333_333);
+
+        let gpu_presented = maybe_present_gpu_frame(&self.surface)?;
+        let render_us = elapsed_us(started);
+        self.frame_times_us.push(render_us);
+
+        let receipt = FrameRenderReceipt {
+            frame_id,
+            process_id,
+            width: paint.width,
+            height: paint.height,
+            png_bytes: paint.png_bytes,
+            non_background_pixels: paint.non_background_pixels,
+            display_items: paint.display_items,
+            selected_fragments: paint.selected_fragments,
+            ready_tiles: visible.len(),
+            gpu_presented,
+            render_us,
+        };
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.last_render = Some(receipt.clone());
+        }
+        Ok(receipt)
+    }
+
+    fn advance_focus_until(
+        &mut self,
+        frame_id: FrameId,
+        local_id: u32,
+    ) -> Result<(), InteractionError> {
+        let max_steps = self
+            .frames
+            .values()
+            .map(|f| f.focus_map.len().max(1))
+            .sum::<usize>()
+            .saturating_add(2);
+        for _ in 0..max_steps {
+            let next = self.kernel.focus_next()?;
+            if next.frame_id == frame_id && next.local_id == local_id {
+                let _ = self.sync_dom_focus_to_target(next)?;
+                return Ok(());
+            }
+        }
+        Err(InteractionError::InvalidState(
+            "focus target not reachable in frame tree".to_owned(),
+        ))
+    }
+
+    fn sync_dom_focus_to_target(
+        &mut self,
+        target: FocusTarget,
+    ) -> Result<Option<String>, InteractionError> {
+        let slot = self
+            .frame_ref(target.frame_id)?
+            .focus_map
+            .iter()
+            .find_map(|(id, candidate)| (*id == target.local_id).then_some(*candidate));
+        self.apply_dom_focus(target.frame_id, slot)
+    }
+
+    fn apply_dom_focus(
+        &mut self,
+        focused_frame: FrameId,
+        slot: Option<NodeSlot>,
+    ) -> Result<Option<String>, InteractionError> {
+        let frame_ids: Vec<FrameId> = self.frames.keys().copied().collect();
+        let mut focused_id = None;
+        for id in frame_ids {
+            let frame = self.frame_mut(id)?;
+            if id == focused_frame {
+                focused_id = frame.view.embed_mut().with_document_mut(|document| {
+                    if let Some(target_slot) = slot {
+                        document.focus_element(target_slot)?;
+                        Ok(document
+                            .focused_element()
+                            .and_then(|s| document.attribute(s, "id").ok().flatten())
+                            .map(str::to_owned))
+                    } else {
+                        document.set_focused_element(None);
+                        Ok(None)
+                    }
+                })?;
+            } else {
+                frame.view.embed_mut().with_document_mut(|document| {
+                    document.set_focused_element(None);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(focused_id)
+    }
+
+    fn frame_ref(&self, frame_id: FrameId) -> Result<&FrameRuntime, InteractionError> {
+        self.frames.get(&frame_id).ok_or_else(|| {
+            InteractionError::InvalidState(format!("unknown frame {}", frame_id.raw()))
+        })
+    }
+
+    fn frame_mut(&mut self, frame_id: FrameId) -> Result<&mut FrameRuntime, InteractionError> {
+        self.frames.get_mut(&frame_id).ok_or_else(|| {
+            InteractionError::InvalidState(format!("unknown frame {}", frame_id.raw()))
+        })
+    }
+}
+
+fn surface_dimensions(surface: &HostSurface) -> (u32, u32) {
+    match *surface {
+        HostSurface::Headless { width, height } | HostSurface::OffscreenGpu { width, height } => {
+            (width.max(1), height.max(1))
+        }
+        HostSurface::Wayland { .. }
+        | HostSurface::MacOS { .. }
+        | HostSurface::Windows { .. }
+        | HostSurface::Android { .. } => (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
+    }
+}
+
+fn maybe_present_gpu_frame(surface: &HostSurface) -> Result<bool, InteractionError> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if matches!(
+        surface,
+        HostSurface::MacOS { .. } | HostSurface::OffscreenGpu { .. }
+    ) {
+        let edge = TILE_EDGE_PX.min(64);
+        return match present_one_frame(edge, edge) {
+            Ok(presented) => {
+                let center = pixel_offset(&presented, edge / 2, edge / 2)
+                    .and_then(|off| presented.pixels.get(off..off + 4))
+                    .ok_or_else(|| InteractionError::Render("missing GPU center pixel".into()))?;
+                if center != FRAME_CENTER_RGBA {
+                    return Err(InteractionError::Render(
+                        "Metal offscreen pixel mismatch".into(),
+                    ));
+                }
+                Ok(true)
+            }
+            Err(CompositorError::Metal(_)) => Ok(false),
+            Err(other) => Err(InteractionError::Compositor(other)),
+        };
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (
+            surface,
+            TILE_EDGE_PX,
+            FRAME_CENTER_RGBA,
+            pixel_offset,
+            present_one_frame,
+        );
+    }
+    Ok(false)
+}
+
+fn snapshot_html(view: &WebView) -> Result<String, InteractionError> {
+    let document = view
+        .embed()
+        .document()
+        .ok_or_else(|| InteractionError::InvalidState("view has no live document".into()))?;
+    Ok(geometry::serialize_live_html(&document)?)
+}
+
+fn collect_focusables(view: &WebView) -> Result<Vec<(u32, NodeSlot)>, InteractionError> {
+    let document = view
+        .embed()
+        .document()
+        .ok_or_else(|| InteractionError::InvalidState("view has no live document".into()))?;
+    let mut list = Vec::new();
+    let mut stack = vec![document.root()];
+    let mut next_id = 1_u32;
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 && is_element_tab_focusable(&document, slot)? {
+            list.push((next_id, slot));
+            next_id = next_id.saturating_add(1);
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(list)
+}
+
+fn is_element_tab_focusable(document: &Document, element: NodeSlot) -> Result<bool, DomError> {
+    if document.attribute(element, "disabled")?.is_some() {
+        return Ok(false);
+    }
+    let name = document.element_local_name(element)?;
+    if name == "input"
+        && document
+            .attribute(element, "type")?
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
+    {
+        return Ok(false);
+    }
+    if matches!(name, "button" | "input" | "select" | "textarea" | "summary") {
+        return Ok(true);
+    }
+    if matches!(name, "a" | "area") && document.attribute(element, "href")?.is_some() {
+        return Ok(true);
+    }
+    Ok(document.attribute(element, "tabindex")?.is_some())
+}
+
+fn find_element_by_id(document: &Document, target_id: &str) -> Result<Option<NodeSlot>, DomError> {
+    let mut stack = vec![document.root()];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 1 && document.attribute(slot, "id")? == Some(target_id) {
+            return Ok(Some(slot));
+        }
+        let mut child = document.first_child(slot)?;
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(None)
+}
+
+fn first_text_child(document: &Document, element: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+    let mut child = document.first_child(element)?;
+    while let Some(node) = child {
+        if document.node_type(node)? == 3 {
+            return Ok(Some(node));
+        }
+        child = document.next_sibling(node)?;
+    }
+    Ok(None)
+}
+
+fn collect_element_text(document: &Document, root: NodeSlot) -> Result<String, DomError> {
+    let mut text = String::new();
+    let mut stack = vec![root];
+    while let Some(slot) = stack.pop() {
+        if document.node_type(slot)? == 3 {
+            text.push_str(document.character_data(slot)?);
+            continue;
+        }
+        let mut children = Vec::new();
+        let mut child = document.first_child(slot)?;
+        while let Some(node) = child {
+            children.push(node);
+            child = document.next_sibling(node)?;
+        }
+        for node in children.into_iter().rev() {
+            stack.push(node);
+        }
+    }
+    Ok(text)
+}
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}

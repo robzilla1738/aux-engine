@@ -90,6 +90,8 @@ pub struct WindowProxy {
     /// The document shared with the realm's DOM host. `None` until
     /// [`WindowProxy::install_dom`] runs, and no `document` global exists then.
     dom: Option<dom::DocumentRef>,
+    /// Shared multi-document and nested browsing context table.
+    shared_dom: Option<dom::SharedDocumentsRef>,
     /// Capture buffer behind this window's `console` output.
     console: ConsoleBuffer,
     /// The virtual rendering clock in milliseconds since the time origin.
@@ -222,6 +224,7 @@ impl WindowProxy {
         let mut window = Self {
             realm,
             dom: None,
+            shared_dom: None,
             console,
             animation_clock_ms: 0.0,
         };
@@ -365,10 +368,12 @@ impl WindowProxy {
     ) -> Result<(), RuntimeError> {
         let (mut host, document) = dom::RuntimeDomHost::new()?;
         host.view = view;
+        let shared = host.shared_documents();
         self.realm
             .install_dom(Box::new(host))
             .map_err(RuntimeError::Realm)?;
         self.dom = Some(document);
+        self.shared_dom = Some(shared);
         Ok(())
     }
 
@@ -391,7 +396,56 @@ impl WindowProxy {
             .try_borrow_mut()
             .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?
             .set_document_html(html)?;
+        if let Some(shared) = &self.shared_dom
+            && let Ok(mut table) = shared.try_borrow_mut()
+        {
+            table.clear_primary_nested();
+        }
         Ok(())
+    }
+
+    /// Whether `host_slot` already has `source` attached as its nested document.
+    #[must_use]
+    pub fn has_nested_source(&self, host_slot: ae_base::NodeSlot, source: &str) -> bool {
+        self.shared_dom
+            .as_ref()
+            .and_then(|shared| shared.try_borrow().ok())
+            .is_some_and(|table| table.has_nested_source(host_slot, source))
+    }
+
+    /// Attaches a nested `DocumentRef` (`iframe` / `object`) to `host_slot`
+    /// unless `source` is already loaded on that slot (WHATWG HTML §4.8.5, §4.8.7).
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Dom`] when no DOM is installed or the document limit is exceeded.
+    pub fn attach_nested_document(
+        &mut self,
+        host_slot: ae_base::NodeSlot,
+        source: &str,
+        child: dom::DocumentRef,
+    ) -> Result<(dom::DocumentRef, bool), RuntimeError> {
+        let shared = self
+            .shared_dom
+            .as_ref()
+            .ok_or(RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+        let mut table = shared
+            .try_borrow_mut()
+            .map_err(|_| RuntimeError::Dom(ae_dom::DomError::InvalidState))?;
+        Ok(table.attach_nested_document(host_slot, source, child)?)
+    }
+
+    /// Shared handle to the primary installed [`Document`].
+    #[must_use]
+    pub fn document_ref(&self) -> Option<dom::DocumentRef> {
+        self.dom.clone()
+    }
+
+    /// Fires a non-bubbling `load` event on `slot` in the primary document.
+    ///
+    /// # Errors
+    /// Returns [`VmError`] when an `onload` handler or listener throws.
+    pub fn fire_element_load(&mut self, slot: ae_base::NodeSlot) -> Result<(), VmError> {
+        self.realm.fire_dom_load(dom::pack_primary(slot))
     }
 
     /// The installed document, for embedder assertions.

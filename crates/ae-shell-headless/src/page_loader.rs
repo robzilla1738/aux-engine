@@ -61,6 +61,17 @@ pub enum ResourceFailureReason {
     ContentType(String),
 }
 
+/// Resolved HTML subdocument (`iframe` `src` or `object` `data`) and its base context.
+#[derive(Debug, Clone)]
+pub(crate) struct SubdocumentLoad {
+    /// Decoded HTML markup of the child document.
+    pub html: String,
+    /// Directory of the child document for offline relative subresource resolution.
+    pub document_dir: Option<PathBuf>,
+    /// Final URL of the child document for HTTP relative subresource resolution.
+    pub document_url: Option<String>,
+}
+
 /// Bytes and text the render pipeline reads for one page.
 ///
 /// Filesystem and HTTP loaders both implement this. Returning `None` leaves
@@ -72,6 +83,8 @@ pub(crate) trait PageLoader: StylesheetLoader {
     fn read_script(&self, href: &str) -> Option<String>;
     /// Image, font, or profile bytes, or `None` when they cannot be supplied.
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>>;
+    /// HTML subdocument for a nested browsing context (`iframe` / `object`), or `None`.
+    fn read_subdocument(&self, href: &str) -> Option<SubdocumentLoad>;
     /// Canonical paint/cache key for `href`, without fetching.
     fn resolve_key(&self, href: &str) -> Option<String>;
     /// Resolver owned by the paint store. It must not borrow `self`.
@@ -124,6 +137,37 @@ impl PageLoader for FilePageLoader {
 
     fn read_bytes(&self, href: &str) -> Option<Vec<u8>> {
         self.inner.read_bytes(href)
+    }
+
+    fn read_subdocument(&self, href: &str) -> Option<SubdocumentLoad> {
+        let path = self.inner.resolve(href)?;
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "gif"
+                        | "webp"
+                        | "ico"
+                        | "ttf"
+                        | "otf"
+                        | "woff"
+                        | "woff2"
+                )
+            })
+        {
+            return None;
+        }
+        let html = std::fs::read_to_string(&path).ok()?;
+        Some(SubdocumentLoad {
+            html,
+            document_dir: path.parent().map(std::path::Path::to_path_buf),
+            document_url: None,
+        })
     }
 
     fn resolve_key(&self, href: &str) -> Option<String> {

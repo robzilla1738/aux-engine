@@ -75,3 +75,100 @@ fn widgets_keep_atomic_dimensions_for_internal_display_roles() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn closed_details_without_direct_summary_matches_explicit_default_summary_control() -> TestResult {
+    let options = RenderOptions {
+        viewport_height: 40.0,
+        canvas_covers_viewport: true,
+        ..RenderOptions::new(120.0)
+    };
+    let closed = render_html(
+        "<!doctype html><body style='margin:0'><details><div style='display:contents'><summary>summary</summary>details</div></details>",
+        &options,
+    )?;
+    let explicit_control = render_html(
+        "<!doctype html><body style='margin:0'><details><summary>Details</summary></details>",
+        &options,
+    )?;
+    let open_control = render_html(
+        "<!doctype html><body style='margin:0'><details open><div style='display:contents'><summary>summary</summary>details</div></details>",
+        &options,
+    )?;
+    let closed_rgba = decode_png(&closed.png)?;
+    let explicit_rgba = decode_png(&explicit_control.png)?;
+    let open_rgba = decode_png(&open_control.png)?;
+    let ink = closed_rgba
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&p| p != [255, 255, 255, 255])
+        .count();
+    assert!(ink > 0, "default summary legend must draw visible text ink");
+    assert_eq!(
+        closed_rgba.rgba(),
+        explicit_rgba.rgba(),
+        "closed details without direct summary must match explicit <summary>Details</summary>"
+    );
+    assert_ne!(
+        closed_rgba.rgba(),
+        open_rgba.rgba(),
+        "closed details must suppress unlabelled disclosure content"
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_iframe_and_object_preserve_child_dom_across_display_change() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("ae-frame-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let child_path = dir.join("child.html");
+    std::fs::write(
+        &child_path,
+        "<!doctype html><style>body{margin:0}</style><div id='sq' style='width:20px;height:20px;background:red'></div>",
+    )?;
+    let options = RenderOptions {
+        document_dir: Some(dir.clone()),
+        viewport_height: 30.0,
+        canvas_covers_viewport: true,
+        ..RenderOptions::new(30.0)
+    };
+    for markup in [
+        "<iframe id='f' src='child.html' style='width:20px;height:20px;border:none'></iframe>",
+        "<object id='f' data='child.html' style='width:20px;height:20px'></object>",
+    ] {
+        let html = format!(
+            "<!doctype html><body style='margin:0'>{markup}<script>\
+             var loads = 0;\
+             f.onload = function () {{\
+               loads += 1;\
+               if (loads > 1) return;\
+               f.contentWindow.document.getElementById('sq').style.background = 'green';\
+               f.style.display = 'block';\
+             }};\
+             </script>"
+        );
+        let page = render_html(&html, &options)?;
+        assert_eq!(page.diagnostics.script_errors, 0);
+        let rgba = decode_png(&page.png)?;
+        let green = rgba
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&p| p == [0, 128, 0, 255])
+            .count();
+        let red = rgba
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&p| p == [255, 0, 0, 255])
+            .count();
+        assert_eq!(green, 400, "{markup}");
+        assert_eq!(red, 0, "{markup}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

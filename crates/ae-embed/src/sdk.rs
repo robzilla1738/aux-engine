@@ -14,7 +14,15 @@
 //! Wayland surfaces, Android surfaces, and headless GPU/CPU offscreen
 //! targets, all alpha-capable for translucent shells).
 
-use super::{Embed, EmbedError};
+use std::collections::BTreeMap;
+
+pub use ae_agent::{
+    AgentSessionRunner, AtomicSnapshot, NodeBounds, NodeProvenance, NodeRef, ReadOptions,
+    ResourceBudget, SemanticNode, SessionRecording, SnapshotCaptureError, StructuredPage,
+    StyleProbe, TrustTier, ViewportRect, WebMcpError, WebMcpRegistry,
+};
+
+use super::{Embed, EmbedError, GcHeapStats};
 
 /// A host-owned or offscreen surface a [`WebView`] renders into.
 ///
@@ -356,6 +364,90 @@ impl WebView {
         self.embed.accessible_names()
     }
 
+    /// Agent semantic accessibility tree of the live document (`SPEC.md §21–§22`).
+    #[must_use]
+    pub fn semantic_tree(&self) -> Vec<SemanticNode> {
+        ae_agent::semantic_tree(self.embed.snapshot())
+    }
+
+    /// Clean structured page extraction (`SPEC.md §21–§22`).
+    #[must_use]
+    pub fn read_page(
+        &self,
+        probes: &BTreeMap<u32, StyleProbe>,
+        options: ReadOptions,
+    ) -> StructuredPage {
+        ae_agent::read_page(self.embed.snapshot(), probes, options)
+    }
+
+    /// Audits node-level content provenance and hidden-text mechanisms (`SPEC.md §22.6`).
+    #[must_use]
+    pub fn audit_provenance(
+        &self,
+        viewport: ViewportRect,
+        probes: &BTreeMap<u32, StyleProbe>,
+    ) -> Vec<NodeProvenance> {
+        ae_agent::audit_provenance(self.embed.snapshot(), viewport, probes)
+    }
+
+    /// Discovers W3C `WebMCP` tools declared on the current document (`SPEC.md §22.7`).
+    ///
+    /// # Errors
+    /// Propagates [`WebMcpError`] on malformed manifests or duplicate tool names.
+    pub fn discover_webmcp(
+        &self,
+        probes: &BTreeMap<u32, StyleProbe>,
+    ) -> Result<WebMcpRegistry, WebMcpError> {
+        WebMcpRegistry::discover(self.embed.snapshot(), probes)
+    }
+
+    /// Captures an [`AtomicSnapshot`] pairing semantic tree, Set-of-Mark directory,
+    /// provenance audit, and RGBA8 framebuffer (`SPEC.md §21–§22.4`).
+    ///
+    /// # Errors
+    /// Propagates [`SnapshotCaptureError`] when `base_rgba` does not match `width * height * 4`.
+    pub fn atomic_snapshot(
+        &self,
+        frame_revision: u64,
+        base_rgba: &[u8],
+        width: u32,
+        height: u32,
+        probes: &BTreeMap<u32, StyleProbe>,
+        draw_overlay: bool,
+    ) -> Result<AtomicSnapshot, SnapshotCaptureError> {
+        ae_agent::capture_atomic_snapshot(
+            frame_revision,
+            self.embed.snapshot(),
+            base_rgba,
+            width,
+            height,
+            probes,
+            draw_overlay,
+        )
+    }
+
+    /// Returns the GC heap metrics of the view's JavaScript realm.
+    #[must_use]
+    pub fn heap_stats(&self) -> GcHeapStats {
+        self.embed.heap_stats()
+    }
+
+    /// Immutable reference to the underlying [`Embed`] session.
+    #[must_use]
+    pub const fn embed(&self) -> &Embed {
+        &self.embed
+    }
+
+    /// Mutable reference to the underlying [`Embed`] session.
+    pub fn embed_mut(&mut self) -> &mut Embed {
+        &mut self.embed
+    }
+
+    /// Delivers a renderer crash notification to the view's [`ViewDelegate`].
+    pub fn notify_crash(&self, info: &str) {
+        self.delegate.on_crash(info);
+    }
+
     /// Returns the surface this view renders into.
     #[must_use]
     pub const fn surface(&self) -> &HostSurface {
@@ -420,6 +512,7 @@ mod tests {
         let sum = view.evaluate("1+2").map_err(|error| error.to_string())?;
         assert_eq!(sum, "3");
         assert!(view.accessible_names().contains(&"Save".to_owned()));
+        assert!(view.heap_stats().reserved_bytes > 0);
         Ok(())
     }
 
@@ -481,5 +574,66 @@ mod tests {
             }
             .is_headless()
         );
+    }
+
+    #[test]
+    fn webview_exposes_agent_semantic_tree_read_page_webmcp_and_atomic_snapshot()
+    -> Result<(), String> {
+        use super::{NodeBounds, ReadOptions, StyleProbe};
+        use std::collections::BTreeMap;
+
+        let mut engine = Engine::new(EngineConfig::default()).map_err(|error| error.to_string())?;
+        let partition = engine.partition(PartitionSpec::ephemeral("agent"));
+        let mut view = partition
+            .create_view(
+                HostSurface::Headless {
+                    width: 64,
+                    height: 48,
+                },
+                Box::new(AllowAllDelegate),
+            )
+            .map_err(|error| error.to_string())?;
+        view.navigate_html(
+            "https://travel.example",
+            "<!doctype html><html><head><title>Trips</title></head><body>\
+             <main><h1>Book Flight</h1><p>Direct nonstop fares.</p>\
+             <form data-webmcp-tool=\"lookup_fare\" data-webmcp-description=\"Lookup fare\">\
+             <input name=\"origin\" required></form>\
+             <button aria-label=\"Search\">Search</button></main></body></html>",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let probes = BTreeMap::<u32, StyleProbe>::new();
+        let page = view.read_page(&probes, ReadOptions::default());
+        assert_eq!(page.title, "Trips");
+        assert_eq!(page.headings.len(), 1);
+        assert_eq!(page.headings[0].text, "Book Flight");
+        assert!(page.main_text.contains("Direct nonstop fares."));
+
+        let registry = view.discover_webmcp(&probes).map_err(|e| e.to_string())?;
+        assert!(registry.get("lookup_fare").is_some());
+
+        let tree = view.semantic_tree();
+        assert_ne!(tree.len(), 0);
+
+        let mut btn_probes = BTreeMap::new();
+        for node in view.embed().snapshot().nodes() {
+            if node.local_name == "button" {
+                btn_probes.insert(
+                    node.id,
+                    StyleProbe::visible_first_party(
+                        "https://travel.example",
+                        NodeBounds::new(4, 4, 24, 12),
+                    ),
+                );
+            }
+        }
+        let fb = vec![255_u8; 64 * 48 * 4];
+        let snap = view
+            .atomic_snapshot(1, &fb, 64, 48, &btn_probes, true)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(snap.marks.len(), 1);
+        assert_ne!(snap.rgba, fb);
+        Ok(())
     }
 }

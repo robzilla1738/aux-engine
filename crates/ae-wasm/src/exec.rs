@@ -778,6 +778,7 @@ struct Activation {
     stack: Vec<Value>,
     ctrls: Vec<Frame>,
     pc: usize,
+    loop_hits: BTreeMap<usize, u32>,
 }
 
 enum Flow {
@@ -1018,6 +1019,8 @@ pub(crate) struct StoreInner {
     /// Set when a function boundary is hit with no local handler, consumed by
     /// the caller frame if it catches, cleared when the stack is exhausted.
     pending_exception: Option<(u32, Vec<Value>, Option<u32>)>,
+    /// Active native/emulated/interpreted execution policy for compiled leaves.
+    jit_mode: crate::jit::WasmJitMode,
 }
 
 /// An internal reference externalized through `extern.convert_any`. Copies
@@ -1096,6 +1099,8 @@ pub(crate) struct InstanceEnv {
     elements: Vec<SharedElem>,
     /// Linked identity of each module-local tag index.
     tag_identities: Vec<u32>,
+    /// Shared `ae-codegen` compiled functions, loop OSR plans, and telemetry.
+    jit: crate::jit::InstanceJit,
 }
 
 /// Instantiated module in one store.
@@ -1466,6 +1471,7 @@ impl Instance {
                 tables,
                 elements: Vec::new(),
                 tag_identities,
+                jit: crate::jit::InstanceJit::compile_module(module),
             });
 
             // Global initializers may construct references, so evaluation
@@ -1607,6 +1613,53 @@ impl Instance {
     /// # Errors
     /// The export is missing, the arguments do not match, or the call traps.
     pub fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
+        self.invoke_with_mode(name, args, crate::jit::WasmJitMode::Native)
+    }
+
+    /// Snapshot of shared `ae-codegen` compilation, W^X publication, native
+    /// execution, emulation, guard-exit, OSR, and proof telemetry for this instance.
+    ///
+    /// # Errors
+    /// Returns an error if the instance slot is missing from the store.
+    pub fn jit_report(&self) -> Result<crate::jit::WasmJitReport, Error> {
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        Ok(env.jit.report)
+    }
+
+    /// Call an exported function using safe byte-stream emulation of compiled
+    /// `Arm64` or `X86_64` machine code (`ae_codegen::emulate`), falling back
+    /// to the interpreter on guard exits or uncompiled operations.
+    ///
+    /// # Errors
+    /// The export is missing, the arguments do not match, or the call traps.
+    pub fn invoke_emulated(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        target: ae_codegen::TargetArch,
+    ) -> Result<Vec<Value>, Error> {
+        self.invoke_with_mode(name, args, crate::jit::WasmJitMode::Emulated(target))
+    }
+
+    /// Call an exported function exclusively on the Wasm bytecode interpreter,
+    /// bypassing compiled native and emulated leaves.
+    ///
+    /// # Errors
+    /// The export is missing, the arguments do not match, or the call traps.
+    pub fn invoke_interpreted(&mut self, name: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
+        self.invoke_with_mode(name, args, crate::jit::WasmJitMode::Interpreted)
+    }
+
+    fn invoke_with_mode(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        mode: crate::jit::WasmJitMode,
+    ) -> Result<Vec<Value>, Error> {
         let mut inner = self.store.borrow_mut();
         let (func, sig) = {
             let env = inner
@@ -1636,7 +1689,11 @@ impl Instance {
         if !args_fit {
             return Err(Error::invalid("argument type"));
         }
-        inner.call(func, args.to_vec())
+        let prev = inner.jit_mode;
+        inner.jit_mode = mode;
+        let result = inner.call(func, args.to_vec());
+        inner.jit_mode = prev;
+        result
     }
 
     /// Bytes of an exported memory, copied atomically from the shared store.
@@ -2188,6 +2245,9 @@ impl StoreInner {
         }
         let mut boundaries: Vec<Boundary> = Vec::new();
         loop {
+            if self.try_osr_step(&mut activations) {
+                continue;
+            }
             let flow = {
                 let frame = activations.last_mut().ok_or(Error::broken("call"))?;
                 let env = frame.env;
@@ -2630,6 +2690,18 @@ impl StoreInner {
             FuncInstKind::Wasm { env, index } => Some((env, index)),
         };
         if let Some((env, wasm_index)) = wasm {
+            let mode = self.jit_mode;
+            if let Some(env_entry) = self.instances.get_mut(env)
+                && let Some(results) = env_entry.jit.try_call(mode, wasm_index, &args)
+            {
+                return match activations.last_mut() {
+                    Some(frame) => {
+                        frame.stack.extend(results);
+                        Ok(None)
+                    }
+                    None => Ok(Some(results)),
+                };
+            }
             activations.push(self.activation(env, wasm_index, args)?);
             return Ok(None);
         }
@@ -2667,7 +2739,54 @@ impl StoreInner {
                 catches: None,
             }],
             pc: 0,
+            loop_hits: BTreeMap::new(),
         })
+    }
+
+    fn try_osr_step(&mut self, activations: &mut [Activation]) -> bool {
+        if self.jit_mode == crate::jit::WasmJitMode::Interpreted {
+            return false;
+        }
+        let Some(frame) = activations.last_mut() else {
+            return false;
+        };
+        let Some(top_ctrl) = frame.ctrls.last() else {
+            return false;
+        };
+        if top_ctrl.restart != Some(frame.pc) || frame.stack.len() != top_ctrl.base {
+            return false;
+        }
+        let Some(env_entry) = self.instances.get_mut(frame.env) else {
+            return false;
+        };
+        if !env_entry.jit.has_loops_in_func(frame.func)
+            || !env_entry.jit.is_loop_entry(frame.func, frame.pc)
+        {
+            return false;
+        }
+        let hits = frame.loop_hits.entry(frame.pc).or_insert(0);
+        if *hits == u32::MAX {
+            return false;
+        }
+        *hits += 1;
+        if *hits <= crate::jit::OSR_WARMUP_ITERATIONS {
+            return false;
+        }
+        match env_entry
+            .jit
+            .run_loop_osr(self.jit_mode, frame.func, frame.pc, &mut frame.locals)
+        {
+            crate::jit::LoopOsrOutcome::Completed { end_pc } => {
+                frame.pc = end_pc;
+                true
+            }
+            crate::jit::LoopOsrOutcome::GuardExit => {
+                *hits = u32::MAX;
+                false
+            }
+            crate::jit::LoopOsrOutcome::NotCompiled
+            | crate::jit::LoopOsrOutcome::YieldedToInterpreter => false,
+        }
     }
 
     fn call_host(&mut self, index: usize, args: &[Value]) -> Result<Vec<Value>, Error> {

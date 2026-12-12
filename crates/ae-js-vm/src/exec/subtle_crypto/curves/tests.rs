@@ -259,3 +259,120 @@ fn p256_pkcs8_requires_exact_der_and_matching_curve_identifiers() -> Result<(), 
     }
     Ok(())
 }
+
+#[test]
+fn ecdsa_all_nine_curve_and_hash_combinations_round_trip_across_formats() -> Result<(), VmError> {
+    let mut realm = Realm::new()?;
+    for (curve, sig_len, raw_len, coord_chars, jwk_alg) in [
+        ("P-256", 64_usize, 65_usize, 43_usize, "ES256"),
+        ("P-384", 96_usize, 97_usize, 64_usize, "ES384"),
+        ("P-521", 132_usize, 133_usize, 88_usize, "ES512"),
+    ] {
+        for hash in ["SHA-256", "SHA-384", "SHA-512"] {
+            realm.eval(&format!(
+                r"
+                var ecdsaOut = 'pending';
+                var keyAlg = {{ name: 'ECDSA', namedCurve: '{curve}' }};
+                var signAlg = {{ name: 'ECDSA', hash: '{hash}' }};
+                var msg = new TextEncoder().encode('Aux ECDSA {curve} {hash}');
+                crypto.subtle.generateKey(keyAlg, true, ['sign', 'verify']).then(function(pair) {{
+                  pair.privateKey.algorithm.namedCurve = 'P-256';
+                  return Promise.all([
+                    crypto.subtle.sign(signAlg, pair.privateKey, msg),
+                    crypto.subtle.exportKey('raw', pair.publicKey),
+                    crypto.subtle.exportKey('spki', pair.publicKey),
+                    crypto.subtle.exportKey('pkcs8', pair.privateKey),
+                    crypto.subtle.exportKey('jwk', pair.privateKey)
+                  ]);
+                }}).then(function(p) {{
+                  var sig = new Uint8Array(p[0]), raw = p[1], spki = p[2], pkcs8 = p[3], jwk = p[4];
+                  var pubJwk = {{ kty: 'EC', crv: '{curve}', x: jwk.x, y: jwk.y, alg: '{jwk_alg}', use: 'sig' }};
+                  var wrongAlg = {{ kty: 'EC', crv: '{curve}', x: jwk.x, y: jwk.y, alg: 'RS256' }};
+                  return Promise.all([
+                    Promise.resolve([sig.length, raw.byteLength, jwk.x.length, jwk.y.length, jwk.d.length, jwk.alg === undefined].join(':')),
+                    crypto.subtle.importKey('raw', raw, keyAlg, true, ['verify']).then(k => crypto.subtle.verify(signAlg, k, sig, msg)),
+                    crypto.subtle.importKey('spki', spki, keyAlg, true, ['verify']).then(k => crypto.subtle.verify(signAlg, k, sig, msg)),
+                    crypto.subtle.importKey('jwk', pubJwk, keyAlg, true, ['verify']).then(k => crypto.subtle.verify(signAlg, k, sig, msg)),
+                    crypto.subtle.importKey('pkcs8', pkcs8, keyAlg, false, ['sign'])
+                      .then(k => crypto.subtle.sign(signAlg, k, msg))
+                      .then(s2 => crypto.subtle.importKey('jwk', pubJwk, keyAlg, false, ['verify']).then(pub => crypto.subtle.verify(signAlg, pub, s2, msg))),
+                    crypto.subtle.importKey('jwk', wrongAlg, keyAlg, true, ['verify']).then(() => 'ok', e => e.name)
+                  ]);
+                }}).then(function(res) {{
+                  ecdsaOut = res.join('|');
+                }}, function(err) {{
+                  ecdsaOut = 'ERR:' + err.name + ':' + err.message;
+                }});
+                "
+            ))?;
+            assert_eq!(
+                realm.eval("ecdsaOut")?.value,
+                format!(
+                    "{sig_len}:{raw_len}:{coord_chars}:{coord_chars}:{coord_chars}:true|true|true|true|true|DataError"
+                ),
+                "{curve} {hash}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ecdh_p256_p384_p521_derive_bits_derive_key_and_reject_mismatched_curves() -> Result<(), VmError>
+{
+    let mut realm = Realm::new()?;
+    for (curve, full_bits, secret_bytes, partial_bits) in [
+        ("P-256", 256_u32, 32_usize, 253_u32),
+        ("P-384", 384_u32, 48_usize, 381_u32),
+        ("P-521", 528_u32, 66_usize, 521_u32),
+    ] {
+        let mask = 0xff_u8 << (8 - (partial_bits % 8));
+        realm.eval(&format!(
+            r"
+            var ecdhOut = 'pending';
+            var alg = {{ name: 'ECDH', namedCurve: '{curve}' }};
+            var otherCurve = '{curve}' === 'P-256' ? 'P-384' : 'P-256';
+            Promise.all([
+              crypto.subtle.generateKey(alg, true, ['deriveBits', 'deriveKey']),
+              crypto.subtle.generateKey(alg, true, ['deriveBits', 'deriveKey']),
+              crypto.subtle.generateKey({{ name: 'ECDH', namedCurve: otherCurve }}, true, ['deriveBits']),
+              crypto.subtle.generateKey({{ name: 'ECDSA', namedCurve: '{curve}' }}, true, ['sign', 'verify'])
+            ]).then(function(g) {{
+              var alice = g[0], bob = g[1], wrongCurve = g[2], ecdsaPair = g[3];
+              return Promise.all([
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: bob.publicKey }}, alice.privateKey, null),
+                crypto.subtle.exportKey('jwk', alice.publicKey)
+                  .then(jwk => crypto.subtle.importKey('jwk', jwk, alg, true, []))
+                  .then(aPub => crypto.subtle.deriveBits({{ name: 'ECDH', public: aPub }}, bob.privateKey)),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: bob.publicKey }}, alice.privateKey, 0),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: bob.publicKey }}, alice.privateKey, {partial_bits}),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: bob.publicKey }}, alice.privateKey, {over}).then(() => 'ok', e => e.name),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: wrongCurve.publicKey }}, alice.privateKey, 128).then(() => 'ok', e => e.name),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: ecdsaPair.publicKey }}, alice.privateKey, 128).then(() => 'ok', e => e.name),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: bob.privateKey }}, alice.privateKey, 128).then(() => 'ok', e => e.name),
+                crypto.subtle.deriveBits({{ name: 'ECDH', public: {{}} }}, alice.privateKey, 128).then(() => 'ok', e => e.name),
+                crypto.subtle.deriveKey({{ name: 'ECDH', public: bob.publicKey }}, alice.privateKey, {{ name: 'AES-GCM', length: 256 }}, true, ['encrypt', 'decrypt'])
+                  .then(k => crypto.subtle.exportKey('raw', k))
+              ]);
+            }}).then(function(r) {{
+              var s1 = new Uint8Array(r[0]), s2 = new Uint8Array(r[1]), p = new Uint8Array(r[3]), aes = new Uint8Array(r[9]);
+              var same = s1.toHex() === s2.toHex();
+              var aesPrefix = aes.toHex() === s1.slice(0, 32).toHex();
+              var maskedOk = (p[p.length - 1] === (s1[p.length - 1] & {mask})) && ((p[p.length - 1] & (0xff ^ {mask})) === 0);
+              ecdhOut = [s1.length, same, r[2].byteLength, maskedOk, aesPrefix, r[4], r[5], r[6], r[7], r[8]].join(':');
+            }}, function(err) {{
+              ecdhOut = 'ERR:' + err.name + ':' + err.message;
+            }});
+            ",
+            over = full_bits + 1,
+        ))?;
+        assert_eq!(
+            realm.eval("ecdhOut")?.value,
+            format!(
+                "{secret_bytes}:true:0:true:true:OperationError:InvalidAccessError:InvalidAccessError:InvalidAccessError:TypeError"
+            ),
+            "{curve}"
+        );
+    }
+    Ok(())
+}

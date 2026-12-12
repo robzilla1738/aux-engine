@@ -862,6 +862,7 @@ mod tests {
             expectation_passed: false,
             baseline,
             osr: None,
+            variants: Vec::new(),
         }
     }
 

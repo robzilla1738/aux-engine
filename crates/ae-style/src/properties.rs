@@ -1095,18 +1095,25 @@ fn validate_display(values: &[ComponentValue]) -> bool {
         2 | 3 => {
             let mut outside = 0_u8;
             let mut inside = 0_u8;
+            let mut list_item_inside_ok = true;
             let mut list_item = 0_u8;
             for ident in &refs {
                 match *ident {
                     "block" | "inline" | "run-in" => outside += 1,
-                    "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math" => {
+                    "flow" | "flow-root" => inside += 1,
+                    "table" | "flex" | "grid" | "ruby" | "math" => {
                         inside += 1;
+                        list_item_inside_ok = false;
                     }
                     "list-item" => list_item += 1,
                     _ => return false,
                 }
             }
-            outside == 1 && inside <= 1 && list_item <= 1 && !(inside == 0 && list_item == 0)
+            if list_item == 1 {
+                outside <= 1 && inside <= 1 && list_item_inside_ok
+            } else {
+                list_item == 0 && outside == 1 && inside == 1
+            }
         }
         // Zero identifiers or more than three never form a valid display value.
         _ => false,

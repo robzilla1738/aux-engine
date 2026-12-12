@@ -30,6 +30,8 @@ mod regalloc;
 mod rewrite;
 mod spectre;
 mod wx;
+mod x86_64;
+mod x86_64_emu;
 
 pub use blind::random_blinding_key;
 pub use error::CodegenError;
@@ -37,7 +39,49 @@ pub use ir::{Function, Opcode, Value, interpret, number_remainder};
 pub use peak::{PeakStats, SmtProof, optimize_peak, verify_smt};
 pub use wx::PublishedLeaves;
 
-/// Knobs for [`compile`].
+/// Native instruction set architecture targeted by [`compile_for`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    /// `AArch64` with `AAPCS64` integer/bit-pattern register convention.
+    Arm64,
+    /// `x86-64` with System V AMD64 calling convention (`rdi, rsi, rdx, rcx, r8, r9` + stack).
+    X86_64,
+}
+
+impl TargetArch {
+    /// Host architecture when supported by this backend.
+    #[cfg(target_arch = "aarch64")]
+    pub const HOST: Option<Self> = Some(Self::Arm64);
+    /// Host architecture when supported by this backend.
+    #[cfg(target_arch = "x86_64")]
+    pub const HOST: Option<Self> = Some(Self::X86_64);
+    /// Host architecture when supported by this backend.
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    pub const HOST: Option<Self> = None;
+
+    /// Default compilation target (`Self::HOST` when supported, else `Self::Arm64`).
+    #[must_use]
+    pub const fn default_target() -> Self {
+        match Self::HOST {
+            Some(arch) => arch,
+            None => Self::Arm64,
+        }
+    }
+
+    /// Whether strict W^X native execution is supported on the running OS + CPU.
+    #[must_use]
+    pub const fn host_can_publish_wx() -> bool {
+        cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ))
+    }
+}
+
+/// Knobs for [`compile`] and [`compile_for`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     /// Mask mixed into immediates that occupy more than one move-wide lane.
@@ -50,72 +94,103 @@ pub struct CompileOptions {
 /// Machine code for one straight-line integer or binary64 leaf.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCode {
+    target: TargetArch,
     bytes: Vec<u8>,
     arg_count: u8,
 }
 
 impl CompiledCode {
-    /// Encoded `AArch64` instructions.
+    /// Target ISA of [`Self::bytes`].
+    #[must_use]
+    pub const fn target(&self) -> TargetArch {
+        self.target
+    }
+
+    /// Encoded machine instructions.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Number of integer arguments the leaf reads from `x0` upward.
+    /// Number of integer/bit-pattern arguments the leaf reads.
     #[must_use]
     pub const fn arg_count(&self) -> u8 {
         self.arg_count
     }
 }
 
-/// Lowers `func` to `AArch64` machine code.
-///
-/// The pipeline proves every `frem` operand pair against the exact remainder,
-/// saturates an e-graph, masks bounds checks, extracts a schedule, blinds wide
-/// constants, runs the ISLE table, colors registers, and encodes. It does not
-/// call [`interpret`].
+/// Lowers `func` to machine code for the host ISA (`Arm64` on `aarch64`,
+/// `X86_64` on `x86_64`, falling back to `Arm64` for byte emulation elsewhere).
 ///
 /// # Errors
 /// Returns [`CodegenError`] when the function is incomplete, a wide immediate
 /// has a zero blinding key, a `frem` pair is not exactly representable by the
 /// division expansion, or an instruction cannot be encoded.
 pub fn compile(func: &Function, options: &CompileOptions) -> Result<CompiledCode, CodegenError> {
+    compile_for(TargetArch::default_target(), func, options)
+}
+
+/// Lowers `func` to machine code for `target` (`Arm64` or `X86_64`).
+///
+/// Both targets share remainder verification, e-graph equality saturation,
+/// Spectre bounds-check masking, extraction, and wide-constant blinding, then
+/// run target-specific ISLE instruction selection, register allocation, and
+/// binary encoding.
+///
+/// # Errors
+/// Returns [`CodegenError`] on invalid IR, missing blinding keys, inexact
+/// remainders, or encoding failures.
+pub fn compile_for(
+    target: TargetArch,
+    func: &Function,
+    options: &CompileOptions,
+) -> Result<CompiledCode, CodegenError> {
     ir::verify_remainders(func)?;
     let (mut graph, ret) = egraph::build(func)?;
     rewrite::saturate(&mut graph)?;
     spectre::mask_bounds_checks(&mut graph)?;
     let scheduled = egraph::schedule(&graph, ret)?;
     let blinded = blind::blind(scheduled, options.blinding_key)?;
-    let lowered = lower::lower(&blinded)?;
-    let machine = regalloc::allocate(&lowered)?;
-    let bytes = arm64::encode(&machine)?;
+    let bytes = match target {
+        TargetArch::Arm64 => {
+            let lowered = lower::lower(&blinded)?;
+            let machine = regalloc::allocate(&lowered)?;
+            arm64::encode(&machine)?
+        }
+        TargetArch::X86_64 => x86_64::compile_scheduled(&blinded)?,
+    };
     Ok(CompiledCode {
+        target,
         bytes,
         arg_count: func.arg_count(),
     })
 }
 
-/// Executes `code` by decoding its bytes in safe Rust.
+/// Executes `code` by decoding its bytes (`Arm64` or `X86_64`) in safe Rust.
 ///
 /// # Errors
 /// Returns [`CodegenError`] when the argument count does not match or a byte
 /// does not decode to an instruction this core emits.
 pub fn emulate(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
     check_args(code.arg_count, args.len())?;
-    emu::run(&code.bytes, args)
+    match code.target {
+        TargetArch::Arm64 => emu::run(&code.bytes, args),
+        TargetArch::X86_64 => x86_64_emu::run(&code.bytes, args),
+    }
 }
 
-/// Publishes `code` with strict W^X and calls it.
+/// Publishes `code` with strict W^X and calls it on the host CPU.
 ///
-/// On this Mac the call enters the emitted instructions. Hosts without
-/// `MAP_JIT` return [`CodegenError::JitUnavailable`].
+/// Supported on macOS `arm64`, Linux `arm64`, and Linux `x86-64` when
+/// `code.target()` matches the host ISA. Other hosts or foreign-ISA buffers
+/// return [`CodegenError::JitUnavailable`].
 ///
 /// # Errors
 /// Returns [`CodegenError`] when the argument count does not match, the host
 /// cannot publish a JIT page, or an OS call fails.
 pub fn execute(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
     check_args(code.arg_count, args.len())?;
-    wx::execute(&code.bytes, args)
+    wx::execute(code.target, &code.bytes, args)
 }
 
 fn check_args(expected: u8, actual: usize) -> Result<(), CodegenError> {
@@ -128,8 +203,8 @@ fn check_args(expected: u8, actual: usize) -> Result<(), CodegenError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompileOptions, CompiledCode, Function, Opcode, check_args, compile, emulate, execute,
-        interpret,
+        CompileOptions, CompiledCode, Function, Opcode, TargetArch, check_args, compile,
+        compile_for, emulate, execute, interpret,
     };
     use crate::arm64::{PInst, decode_all};
     use crate::error::CodegenError;
@@ -140,21 +215,20 @@ mod tests {
 
     fn agree(func: &Function, args: &[u64], key: u64) -> Result<(), CodegenError> {
         let expected = interpret(func, args)?;
-        let code = compile(func, &options(key))?;
-        assert_eq!(emulate(&code, args)?, expected);
-        check_cpu(&code, args, expected)?;
+        let arm = compile_for(TargetArch::Arm64, func, &options(key))?;
+        assert_eq!(emulate(&arm, args)?, expected, "arm64 emulator mismatch");
+        let x86 = compile_for(TargetArch::X86_64, func, &options(key))?;
+        assert_eq!(emulate(&x86, args)?, expected, "x86_64 emulator mismatch");
+        let host = compile(func, &options(key))?;
+        assert_eq!(emulate(&host, args)?, expected);
+        check_cpu(&host, args, expected)?;
         Ok(())
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     fn check_cpu(code: &CompiledCode, args: &[u64], expected: u64) -> Result<(), CodegenError> {
-        assert_eq!(execute(code, args)?, expected);
-        Ok(())
-    }
-
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    fn check_cpu(code: &CompiledCode, args: &[u64], expected: u64) -> Result<(), CodegenError> {
-        let _ = (code, args, expected);
+        if TargetArch::host_can_publish_wx() {
+            assert_eq!(execute(code, args)?, expected);
+        }
         Ok(())
     }
 
@@ -171,7 +245,7 @@ mod tests {
         let mut func = Function::new(2)?;
         let sum = func.binary(Opcode::Add, func.arg(0)?, func.arg(1)?)?;
         func.set_return(sum)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert_eq!(
             code.bytes(),
             &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
@@ -185,7 +259,7 @@ mod tests {
         let mut func = Function::new(2)?;
         let diff = func.binary(Opcode::Sub, func.arg(0)?, func.arg(1)?)?;
         func.set_return(diff)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert_eq!(
             code.bytes(),
             &[0x00, 0x00, 0x01, 0xCB, 0xC0, 0x03, 0x5F, 0xD6]
@@ -198,12 +272,12 @@ mod tests {
     fn returning_an_argument_is_a_move_or_ret() -> Result<(), CodegenError> {
         let mut first = Function::new(2)?;
         first.set_return(first.arg(0)?)?;
-        let identity = compile(&first, &CompileOptions::default())?;
+        let identity = compile_for(TargetArch::Arm64, &first, &CompileOptions::default())?;
         assert_eq!(identity.bytes(), &[0xC0, 0x03, 0x5F, 0xD6]);
 
         let mut second = Function::new(2)?;
         second.set_return(second.arg(1)?)?;
-        let moved = compile(&second, &CompileOptions::default())?;
+        let moved = compile_for(TargetArch::Arm64, &second, &CompileOptions::default())?;
         assert_eq!(
             moved.bytes(),
             &[0xE0, 0x03, 0x01, 0xAA, 0xC0, 0x03, 0x5F, 0xD6]
@@ -221,7 +295,7 @@ mod tests {
         let left = func.binary(Opcode::Add, func.arg(0)?, twenty)?;
         let sum = func.binary(Opcode::Add, left, twenty_two)?;
         func.set_return(sum)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert_eq!(
             code.bytes(),
             &[0x00, 0xA8, 0x00, 0x91, 0xC0, 0x03, 0x5F, 0xD6]
@@ -256,7 +330,7 @@ mod tests {
         let mut func = Function::new(2)?;
         let sum = func.binary(Opcode::FAdd, func.arg(0)?, func.arg(1)?)?;
         func.set_return(sum)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert!(code.bytes().chunks(4).any(|word| {
             u32::from_le_bytes(word.try_into().unwrap_or([0; 4])) & 0xFFE0_FC00 == 0x1E60_2800
         }));
@@ -291,7 +365,7 @@ mod tests {
         let mut func = Function::new(2)?;
         let quotient = func.binary(Opcode::FDiv, func.arg(0)?, func.arg(1)?)?;
         func.set_return(quotient)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert!(has_fp(code.bytes(), 0x1E60_1800), "fdiv missing");
         let finite = [1.5_f64.to_bits(), 0.5_f64.to_bits()];
         assert_eq!(interpret(&func, &finite)?, 3.0_f64.to_bits());
@@ -328,7 +402,7 @@ mod tests {
         ];
         for (left, right) in exact {
             let func = frem_const(left, right)?;
-            let code = compile(&func, &CompileOptions::default())?;
+            let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
             assert!(has_fp(code.bytes(), 0x1E60_1800), "fdiv missing");
             assert!(
                 has_word(code.bytes(), 0x1E65_C000, 0xFFFF_FC00),
@@ -451,7 +525,7 @@ mod tests {
             compile(&func, &CompileOptions::default()),
             Err(CodegenError::BlindingKeyRequired)
         ));
-        let code = compile(&func, &options(KEY))?;
+        let code = compile_for(TargetArch::Arm64, &func, &options(KEY))?;
         assert!(!publishes_immediate(code.bytes(), 20.5_f64.to_bits())?);
         assert!(!publishes_immediate(code.bytes(), 21.5_f64.to_bits())?);
         assert!(has_fp(code.bytes(), 0x1E60_2800));
@@ -468,7 +542,7 @@ mod tests {
         let mut func = Function::new(2)?;
         let sum = func.binary(Opcode::Add, func.arg(0)?, func.arg(1)?)?;
         func.set_return(sum)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert_eq!(
             code.bytes(),
             &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
@@ -509,7 +583,7 @@ mod tests {
         let length = func.binary(Opcode::Or, func.arg(1)?, zero)?;
         let masked = func.checked_index(index, length)?;
         func.set_return(masked)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         let encoded = words(code.bytes());
         assert!(encoded.contains(&0xD503_229F));
         assert!(!encoded.iter().any(|word| word >> 24 == 0x54));
@@ -527,7 +601,7 @@ mod tests {
         let length = func.iconst(4)?;
         let masked = func.checked_index(index, length)?;
         func.set_return(masked)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         assert!(words(code.bytes()).contains(&0xD503_229F));
         agree(&func, &[], 0)?;
         Ok(())
@@ -546,7 +620,7 @@ mod tests {
             Err(err) => return Err(err),
             Ok(_) => return Err(CodegenError::Internal("missing blinding key")),
         }
-        let code = compile(&func, &options(KEY))?;
+        let code = compile_for(TargetArch::Arm64, &func, &options(KEY))?;
         assert!(!publishes_immediate(code.bytes(), SECRET)?);
         assert!(
             !code
@@ -554,7 +628,7 @@ mod tests {
                 .windows(8)
                 .any(|window| window == SECRET.to_le_bytes())
         );
-        let other = compile(&func, &options(0x2222_2222_2222_2222))?;
+        let other = compile_for(TargetArch::Arm64, &func, &options(0x2222_2222_2222_2222))?;
         assert_ne!(code.bytes(), other.bytes());
         agree(&func, &[1], KEY)?;
         agree(&func, &[1], 0x2222_2222_2222_2222)?;
@@ -566,7 +640,7 @@ mod tests {
         let mut func = Function::new(0)?;
         let narrow = func.iconst(0x1234)?;
         func.set_return(narrow)?;
-        let code = compile(&func, &CompileOptions::default())?;
+        let code = compile_for(TargetArch::Arm64, &func, &CompileOptions::default())?;
         let insts = decode_all(code.bytes())?;
         assert!(insts.iter().any(|inst| matches!(
             inst,

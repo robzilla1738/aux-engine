@@ -1,7 +1,9 @@
 //! JSON Web Keys. Spec: RFC 7517 §§4.1–4.4, RFC 7518 §§6.2, 6.4, RFC 8037 §2.
 
 mod curve;
+mod rsa;
 pub(super) use curve::{export_curve, import_curve};
+pub(super) use rsa::{export_rsa, import_rsa};
 
 use std::collections::BTreeSet;
 
@@ -55,15 +57,23 @@ fn member<'gc>(
 
 #[derive(Default)]
 pub(in crate::exec) struct JsonWebKey {
-    alg: Option<String>,
+    pub(super) alg: Option<String>,
     crv: Option<String>,
     pub(super) d: Option<String>,
+    pub(super) dp: Option<String>,
+    pub(super) dq: Option<String>,
+    pub(super) e: Option<String>,
+    pub(super) n: Option<String>,
+    pub(super) oth_present: bool,
+    pub(super) p: Option<String>,
+    pub(super) q: Option<String>,
+    pub(super) qi: Option<String>,
     x: Option<String>,
     y: Option<String>,
     ext: Option<bool>,
     key: Option<String>,
     operations: Option<Vec<String>>,
-    kty: Option<String>,
+    pub(super) kty: Option<String>,
     purpose: Option<String>,
 }
 
@@ -86,9 +96,9 @@ pub(super) fn snapshot<'gc>(vm: &mut Interp<'gc>, jwk: Val<'gc>) -> Result<JsonW
     let alg = member(vm, jwk, "alg")?;
     let crv = member(vm, jwk, "crv")?;
     let d = member(vm, jwk, "d")?;
-    for field in ["dp", "dq", "e"] {
-        member(vm, jwk, field)?;
-    }
+    let dp = member(vm, jwk, "dp")?;
+    let dq = member(vm, jwk, "dq")?;
+    let e = member(vm, jwk, "e")?;
     let ext = vm.get_str(jwk, "ext")?;
     let ext = if vm.is_undefined(ext) {
         None
@@ -103,9 +113,10 @@ pub(super) fn snapshot<'gc>(vm: &mut Interp<'gc>, jwk: Val<'gc>) -> Result<JsonW
         Some(string_sequence(vm, ops, |_| true)?)
     };
     let kty = member(vm, jwk, "kty")?;
-    member(vm, jwk, "n")?;
+    let n = member(vm, jwk, "n")?;
     let oth = vm.get_str(jwk, "oth")?;
-    if !vm.is_undefined(oth) {
+    let oth_present = !vm.is_undefined(oth);
+    if oth_present {
         if !vm.is_object(oth)? {
             return Err(vm.type_error("JWK oth must be a sequence"));
         }
@@ -123,9 +134,9 @@ pub(super) fn snapshot<'gc>(vm: &mut Interp<'gc>, jwk: Val<'gc>) -> Result<JsonW
             }
         }
     }
-    for field in ["p", "q", "qi"] {
-        member(vm, jwk, field)?;
-    }
+    let p = member(vm, jwk, "p")?;
+    let q = member(vm, jwk, "q")?;
+    let qi = member(vm, jwk, "qi")?;
     let purpose = member(vm, jwk, "use")?;
     let x = member(vm, jwk, "x")?;
     let y = member(vm, jwk, "y")?;
@@ -133,6 +144,14 @@ pub(super) fn snapshot<'gc>(vm: &mut Interp<'gc>, jwk: Val<'gc>) -> Result<JsonW
         alg,
         crv,
         d,
+        dp,
+        dq,
+        e,
+        n,
+        oth_present,
+        p,
+        q,
+        qi,
         x,
         y,
         ext,

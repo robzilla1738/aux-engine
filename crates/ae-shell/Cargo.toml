@@ -8,7 +8,23 @@ publish.workspace = true
 
 [dependencies]
 ae-a11y = { workspace = true }
+ae-base = { workspace = true }
+ae-codec = { workspace = true }
+ae-compositor = { workspace = true }
+ae-css = { workspace = true }
+ae-dom = { workspace = true }
 ae-embed = { workspace = true }
+ae-kernel = { workspace = true }
+ae-layout = { workspace = true }
+ae-net = { workspace = true }
+ae-paint = { workspace = true }
+ae-raster = { workspace = true }
+ae-render-tree = { workspace = true }
+ae-runtime = { workspace = true }
+ae-shell-headless = { path = "../ae-shell-headless" }
+ae-style = { workspace = true }
+ae-text = { workspace = true }
+ae-url = { workspace = true }
 
 [lints]
 workspace = true

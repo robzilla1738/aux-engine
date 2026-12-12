@@ -2396,4 +2396,52 @@ impl<'gc> Interp<'gc> {
             Ok(())
         })
     }
+
+    /// Fires a non-bubbling, non-cancelable `load` event on the DOM element at `handle`
+    /// (WHATWG HTML §4.8.5 and §4.8.7).
+    pub(crate) fn fire_element_load(&mut self, handle: u64) -> Result<(), Fail<'gc>> {
+        let target = self.dom_wrap(handle)?;
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_EVENT_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let time_stamp = self.dom_event_next_time_stamp()?;
+        let cell = self.alloc_with(|token| {
+            let mut object = JsCell::blank(KIND_DOM_EVENT);
+            object.proto = token.field(proto);
+            object.primitive_id = FLAG_INITIALIZED | FLAG_TRUSTED;
+            "load".clone_into(&mut object.text);
+            object.number = time_stamp;
+            object
+        })?;
+        let event = Val::from_cell(cell);
+        self.dom_event_attach_own_is_trusted(event)?;
+        let onload = self.get_str(target, "onload")?;
+        if self.is_callable(onload)? {
+            self.dom_event_set_target_key(cell, 0, Some(&handle.to_string()))?;
+            self.dom_event_set_target_key(cell, 1, Some(&handle.to_string()))?;
+            self.dom_event_set_phase(cell, PHASE_AT_TARGET)?;
+            let call_res = self.call_value(onload, target, &[event], CallMode::Call);
+            self.dom_event_set_target_key(cell, 1, None)?;
+            self.dom_event_set_phase(cell, 0)?;
+            call_res?;
+        }
+        let path = vec![handle.to_string()];
+        self.dom_dispatch_path(event, &path)?;
+        self.drain_microtasks()?;
+        Ok(())
+    }
+}
+
+impl crate::Realm {
+    /// Fires a `load` event at the DOM node identified by `handle` (WHATWG HTML §4.8.5, §4.8.7).
+    ///
+    /// # Errors
+    /// Returns [`crate::VmError`] when the callback throws or the interpreter fails.
+    pub fn fire_dom_load(&mut self, handle: u64) -> Result<(), crate::VmError> {
+        self.with_interp(|vm| {
+            vm.fire_element_load(handle)
+                .map_err(|fail| vm.fail_to_vm(fail))
+        })
+    }
 }

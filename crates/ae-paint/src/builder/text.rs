@@ -564,6 +564,7 @@ pub(super) fn font_size_px(style: &ComputedStyle) -> Option<f64> {
         Some(PropertyValue::LengthPercentage(LengthPercentage::Length(value, unit))) => {
             unit.to_px_absolute(*value)
         }
+        Some(PropertyValue::Number(number)) if number.abs() <= f64::EPSILON => Some(0.0),
         Some(_) => None,
     }
 }

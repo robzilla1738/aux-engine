@@ -116,6 +116,22 @@ fn cross_site_frame_gets_its_own_process_and_coordinates() -> Result<(), Box<dyn
     assert_eq!(scrolled.content_x.to_bits(), 9.0_f32.to_bits());
     let focused = session.focus_next()?;
     assert_eq!(focused.process_id, cross.process_id);
+
+    // Exercise renderer restart: crash the cross-site child renderer and prove
+    // that the kernel spawns a distinct replacement process locked to the same
+    // site while the root process and same-site child remain alive.
+    let crashed_pid = cross.process_id;
+    session.ping_process(root, 0x1111)?;
+    let (replacement_pid, affected_frames) = session.restart_process(crashed_pid, 0x2222)?;
+    assert_ne!(replacement_pid, crashed_pid);
+    assert_ne!(replacement_pid, root);
+    assert_eq!(affected_frames, vec![cross.frame_id]);
+    assert_eq!(session.frame_process(cross.frame_id)?, replacement_pid);
+    assert_eq!(session.frame_process(same_child.frame_id)?, root);
+    assert!(session.ping_process(crashed_pid, 0x3333).is_err());
+    session.ping_process(root, 0x4444)?;
+    session.ping_process(replacement_pid, 0x5555)?;
+
     session.shutdown()?;
     Ok(())
 }

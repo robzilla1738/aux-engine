@@ -129,7 +129,7 @@ pub struct Fragment {
     /// Resolved sticky insets, when this box is `position: sticky`.
     pub(crate) sticky: Option<StickyInsets>,
     /// Border widths. The padding edge is the border box inset by these.
-    pub(crate) border: SideEdges,
+    pub border: SideEdges,
     /// Static legend cutout relative to the fieldset, before relative shifts.
     pub(crate) legend: Option<Box<PhysicalRect>>,
     /// `overflow` other than `visible` on a non-root box. It is the sticky scrollport.
@@ -146,10 +146,14 @@ pub struct Fragment {
 
 /// Physical border widths. Zero is the initial value.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(crate) struct SideEdges {
+pub struct SideEdges {
+    /// Top border width in CSS pixels.
     pub top: f64,
+    /// Right border width in CSS pixels.
     pub right: f64,
+    /// Bottom border width in CSS pixels.
     pub bottom: f64,
+    /// Left border width in CSS pixels.
     pub left: f64,
 }
 

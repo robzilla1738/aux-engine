@@ -122,8 +122,19 @@ use ae_js_vm::jit::Tier1Executor;
 
 pub use ae_js_vm::jit::{
     Bailout, BailoutReason, PropertyCacheReport, PropertyCacheState, PropertySiteKind,
-    Tier1Execution, Tier1Options,
+    RegionExecutionReport, Tier1Execution, Tier1Options,
 };
+
+/// Typed compile-time refusal for one bytecode function in a script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionRefusal<R = UnsupportedReason> {
+    /// Program-local bytecode function index.
+    pub function: u32,
+    /// Source-level function name (`None` for the top-level script or anonymous closures).
+    pub function_name: Option<String>,
+    /// Why this function had no compiled region at this tier.
+    pub reason: R,
+}
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 /// Bytecode was not published, or the host rejected the leaf.
@@ -486,6 +497,67 @@ pub fn tier2(source: &str) -> Result<Result<Tier1Program, UnsupportedReason>, Ba
     Ok(Err(refusal.unwrap_or(UnsupportedReason::NoRegion)))
 }
 
+/// Plans every eligible Tier 2 region across all linked functions in `source`.
+///
+/// Dormant helpers never shadow active callbacks, and non-entry functions with
+/// an early guarded prefix also receive a trailing baseline-return fallback
+/// when its `start_pc` sits after the primary region's entry.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+pub fn tier2_regions(
+    source: &str,
+) -> Result<(Vec<Tier1Program>, Vec<FunctionRefusal>), BaselineError> {
+    let program = bytecode(source)?;
+    let mut programs = Vec::new();
+    let mut refusals = Vec::new();
+    for (index, func) in program.functions.iter().enumerate() {
+        let function = u32::try_from(index)
+            .map_err(|_| BaselineError::Bytecode("function index overflows".to_owned()))?;
+        let planned = if function == program.main {
+            plan_function(&program, function)?
+        } else {
+            plan_tier2_helper(&program, function)?
+        };
+        match planned {
+            Ok(primary) => {
+                let primary_start = primary.plan.start_pc;
+                programs.push(primary);
+                if function != program.main
+                    && let Some(fallback) =
+                        region::baseline_return(function, func, &program.constants)
+                    && fallback.region.start_pc > primary_start
+                    && let Ok(code) = region::compile(&fallback)
+                {
+                    programs.push(Tier1Program {
+                        plan: fallback.region,
+                        code,
+                    });
+                }
+            }
+            Err(reason) => {
+                if function != program.main
+                    && let Some(fallback) =
+                        region::baseline_return(function, func, &program.constants)
+                    && let Ok(code) = region::compile(&fallback)
+                {
+                    programs.push(Tier1Program {
+                        plan: fallback.region,
+                        code,
+                    });
+                } else {
+                    refusals.push(FunctionRefusal {
+                        function,
+                        function_name: func.name.clone(),
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    Ok((programs, refusals))
+}
+
 /// Plans the region of `source`'s entry function.
 ///
 /// A call site the frame-elision planner can replace is preferred; otherwise
@@ -529,6 +601,66 @@ pub fn tier1_return(source: &str) -> Result<Option<Tier1Program>, BaselineError>
     Ok(None)
 }
 
+/// Plans baseline return templates across all non-entry functions in `source`.
+///
+/// Every compiled helper template is returned so unused helpers cannot shadow
+/// callbacks invoked later in the script.
+///
+/// # Errors
+/// Returns [`BaselineError`] for a parse, bytecode, or codegen failure.
+pub fn tier1_returns(
+    source: &str,
+) -> Result<(Vec<Tier1Program>, Vec<FunctionRefusal>), BaselineError> {
+    let program = bytecode(source)?;
+    let mut programs = Vec::new();
+    let mut refusals = Vec::new();
+    for (index, func) in program.functions.iter().enumerate() {
+        let function = u32::try_from(index)
+            .map_err(|_| BaselineError::Bytecode("function index overflows".to_owned()))?;
+        if function == program.main {
+            continue;
+        }
+        if let Some(plan) = region::baseline_return(function, func, &program.constants) {
+            let code = publish(&plan.leaf)?;
+            programs.push(Tier1Program {
+                plan: plan.region,
+                code,
+            });
+        } else {
+            let reason = region::plan_for(
+                function,
+                func,
+                &program.constants,
+                region::Goal::FunctionReturn,
+            )
+            .err()
+            .unwrap_or(UnsupportedReason::NoRegion);
+            refusals.push(FunctionRefusal {
+                function,
+                function_name: func.name.clone(),
+                reason,
+            });
+        }
+    }
+    Ok((programs, refusals))
+}
+
+/// Installs and evaluates a set of [`Tier1Program`] regions simultaneously,
+/// retaining per-region telemetry across normal or abrupt completion.
+#[must_use]
+pub fn eval_tier1_programs_report(
+    programs: Vec<Tier1Program>,
+    realm: &mut Realm,
+    source: &str,
+    options: Tier1Options,
+) -> Tier1Execution<Result<EvalOutcome, VmError>> {
+    let installed = programs
+        .into_iter()
+        .map(|program| (program.plan, install(program.code)))
+        .collect();
+    realm.eval_tier1_regions_report(source, installed, options)
+}
+
 /// Plans the region of function `function` in `source`.
 ///
 /// This is how a callee's first instruction becomes a Tier 1 entry: the plan
@@ -544,6 +676,47 @@ pub fn tier1_function(
 ) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> {
     let program = bytecode(source)?;
     plan_function(&program, function)
+}
+
+fn plan_tier2_helper(
+    program: &Program,
+    function: u32,
+) -> Result<Result<Tier1Program, UnsupportedReason>, BaselineError> {
+    let Some(func) = usize::try_from(function)
+        .ok()
+        .and_then(|index| program.functions.get(index))
+    else {
+        return Err(BaselineError::Bytecode(format!(
+            "program has no function {function}"
+        )));
+    };
+    let planned = match inline::plan(function, func, &program.functions, &program.constants) {
+        Ok(plan) => Ok(plan),
+        Err(call) => match region::plan_for(
+            function,
+            func,
+            &program.constants,
+            region::Goal::FunctionReturn,
+        ) {
+            Ok(plan) => Ok(plan),
+            Err(_) => match region::plan(function, func, &program.constants) {
+                Ok(plan) => Ok(plan),
+                Err(suffix) => Err(call.reason().unwrap_or(suffix)),
+            },
+        },
+    };
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let code = match region::compile(&plan) {
+        Ok(code) => code,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    Ok(Ok(Tier1Program {
+        plan: plan.region,
+        code,
+    }))
 }
 
 fn plan_function(

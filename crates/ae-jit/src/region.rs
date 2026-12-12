@@ -853,13 +853,15 @@ fn suffix_linear(
                 else {
                     return Err(UnsupportedReason::NonNumericConstant { pc });
                 };
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
                 match constant {
                     Constant::Number(value) => {
-                        provenance[usize::try_from(*dst).unwrap_or(usize::MAX)] =
-                            Some(SnapshotValue::Number(*value));
+                        let key_text = canonical_number_key(*value);
+                        string_pc[slot] = key_text.as_ref().map(|_| index);
+                        strings[slot] = key_text;
+                        provenance[slot] = Some(SnapshotValue::Number(*value));
                     }
                     Constant::String(text) => {
-                        let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
                         strings[slot] = Some(text.clone());
                         string_pc[slot] = Some(index);
                         provenance[slot] = Some(SnapshotValue::String(text.clone()));
@@ -887,23 +889,31 @@ fn suffix_linear(
                     slots: snapshot_of(&provenance),
                 });
                 argument_reads.push((index, arg));
-                provenance[usize::try_from(*dst).unwrap_or(usize::MAX)] =
-                    Some(SnapshotValue::Guard(arg));
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                provenance[slot] = Some(SnapshotValue::Guard(arg));
                 mark_defined(&mut defined, *dst);
             }
             Op::Move { dst, src } => {
                 let slot = usize::try_from(*src).unwrap_or(usize::MAX);
+                let dst_slot = usize::try_from(*dst).unwrap_or(usize::MAX);
                 let source = provenance
                     .get(slot)
                     .and_then(Clone::clone)
                     .or_else(|| value_arg[slot].map(SnapshotValue::Guard))
                     .unwrap_or(SnapshotValue::Undefined);
-                provenance[usize::try_from(*dst).unwrap_or(usize::MAX)] = Some(source);
+                strings[dst_slot] = strings.get(slot).and_then(Clone::clone);
+                string_pc[dst_slot] = string_pc.get(slot).copied().flatten();
+                provenance[dst_slot] = Some(source);
                 mark_defined(&mut defined, *dst);
             }
             Op::Un { dst, .. } | Op::Bin { dst, .. } => {
                 computed = true;
-                provenance[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                provenance[slot] = None;
                 mark_defined(&mut defined, *dst);
             }
             Op::SetCompletion { .. } => {
@@ -914,10 +924,18 @@ fn suffix_linear(
                     return Err(UnsupportedReason::LiveCompletion { pc });
                 }
                 computed = true;
-                provenance[usize::try_from(*dst).unwrap_or(usize::MAX)] = None;
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                provenance[slot] = None;
                 mark_defined(&mut defined, *dst);
             }
-            Op::GetProp { .. } | Op::SetProp { .. } | Op::Nop | Op::Return { .. } => {}
+            Op::GetProp { dst, .. } => {
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+            }
+            Op::SetProp { .. } | Op::Nop | Op::Return { .. } => {}
             _ => {
                 return Err(UnsupportedReason::Opcode {
                     pc,
@@ -1843,15 +1861,10 @@ fn lower_value_region(
                 }
                 let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
                 match constants.get(usize::try_from(*idx).unwrap_or(usize::MAX)) {
-                    Some(Constant::Number(_)) => {
-                        // A redefined register drops its stale string key:
-                        // the key the region resolves must be the string
-                        // this run loaded, never a value the compiler left
-                        // behind. Registers are monotonically allocated, so
-                        // this only fires on compiler reuse, but the rule is
-                        // free and exact.
-                        strings[slot] = None;
-                        string_pc[slot] = None;
+                    Some(Constant::Number(value)) => {
+                        let key_text = canonical_number_key(*value);
+                        string_pc[slot] = key_text.as_ref().map(|_| index);
+                        strings[slot] = key_text;
                     }
                     Some(Constant::String(text)) => {
                         strings[slot] = Some(text.clone());
@@ -2274,7 +2287,9 @@ impl<'a> BranchPlanner<'a> {
                     self.shape.put_cells(state);
                     pc = continuation;
                 }
-                Op::GetName { .. } if self.allow_equality && self.returned_equality(pc, hi)? => {
+                Op::GetName { .. } | Op::LoadArg { .. }
+                    if self.allow_equality && self.returned_equality(pc, hi)? =>
+                {
                     pc += 3;
                 }
                 other => {
@@ -2286,21 +2301,15 @@ impl<'a> BranchPlanner<'a> {
         Ok(Some(self.shape.take_cells()))
     }
 
-    /// Spec: ECMA-262 §13.11.1. Fuse a pair of name reads used only
+    /// Spec: ECMA-262 §13.11.1. Fuse a pair of argument or name reads used only
     /// for the returned strict comparison. A short-circuit arm copies its
     /// result into the join register before the common Return. Thus no
     /// other operation can consume the word keys or transform the verdict.
     fn returned_equality(&mut self, pc: usize, hi: usize) -> Result<bool, UnsupportedReason> {
         let Some(
             [
-                Op::GetName {
-                    dst: a,
-                    name: first,
-                },
-                Op::GetName {
-                    dst: b,
-                    name: second,
-                },
+                first_op,
+                second_op,
                 Op::Bin {
                     dst,
                     op,
@@ -2313,7 +2322,13 @@ impl<'a> BranchPlanner<'a> {
         else {
             return Ok(false);
         };
-        if pc + 3 > hi || a == b || a != left || b != right {
+        let Some((a, left_source)) = equality_load_source(first_op) else {
+            return Ok(false);
+        };
+        let Some((b, right_source)) = equality_load_source(second_op) else {
+            return Ok(false);
+        };
+        if pc + 3 > hi || a == b || a != *left || b != *right {
             return Ok(false);
         }
         let negated = match *op {
@@ -2336,8 +2351,8 @@ impl<'a> BranchPlanner<'a> {
         self.guards.push(GuardSite {
             pc: pc_of(self.start),
             guard: Guard::StrictEquality {
-                left: ValueSource::Name(*first),
-                right: ValueSource::Name(*second),
+                left: left_source,
+                right: right_source,
                 first_arg: u32::from(lhs),
                 negated,
             },
@@ -2705,6 +2720,38 @@ struct DeferredStore {
 /// drops that load: the guard carries the text, so the leaf never materializes
 /// it. A key the region did not materialize is not a constant this plan can
 /// name.
+fn equality_load_source(op: &Op) -> Option<(u32, ValueSource)> {
+    match *op {
+        Op::GetName { dst, name } => Some((dst, ValueSource::Name(name))),
+        Op::LoadArg { dst, index } => Some((dst, ValueSource::Argument(index))),
+        _ => None,
+    }
+}
+
+/// Spec: ECMA-262 §7.1.19 (`ToPropertyKey`) and §6.1.6.1.20 (`Number::toString`).
+/// Exact `u32` numeric constants (`+0`, `-0`, and `1..=u32::MAX`) canonicalize
+/// to their base-10 property key string without running script.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp
+)]
+pub(crate) fn canonical_number_key(value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        return Some("0".to_owned());
+    }
+    if value > 0.0 && value <= f64::from(u32::MAX) && value.fract() == 0.0 {
+        let index = value as u32;
+        if f64::from(index) == value {
+            return Some(index.to_string());
+        }
+    }
+    None
+}
+
 fn constant_key(
     key: u32,
     strings: &[Option<String>],

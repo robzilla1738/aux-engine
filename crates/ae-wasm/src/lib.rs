@@ -160,6 +160,7 @@ mod binary;
 mod error;
 mod exec;
 mod gc;
+mod jit;
 mod memory64;
 mod module;
 mod op;
@@ -168,6 +169,7 @@ mod threads;
 mod types;
 mod validate;
 
+pub use ae_codegen::{PeakStats, SmtProof, TargetArch};
 pub use error::{Error, Trap};
 pub use exec::{
     ImportValue, Instance, MemoryCoreHandle, SharedGlobal, SharedMemory, SharedTable, Store, Value,
@@ -176,6 +178,7 @@ pub use gc::{
     CanonicalType, Engine, I31Ref, StructInit, StructRef, array_subtype, canonical_type,
     struct_subtype,
 };
+pub use jit::{OSR_WARMUP_ITERATIONS, WasmJitMode, WasmJitReport};
 pub use memory64::{
     MAX_MEMORY64_PAGES, MEMORY64_PAGE_SIZE, Memory64, effective_address, range_fits,
 };

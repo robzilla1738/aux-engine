@@ -114,6 +114,7 @@ pub(crate) enum WhiteSpace {
     Pre,
     PreWrap,
     PreLine,
+    BreakSpaces,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,9 @@ impl ColumnSpec {
 pub(crate) enum Specified {
     Auto,
     None,
+    MinContent,
+    MaxContent,
+    FitContent,
     Length(LengthPercentage),
 }
 
@@ -551,7 +555,9 @@ pub(crate) fn resolve_specified(
     basis: Option<f64>,
 ) -> SpecifiedPx {
     match spec {
-        Specified::Auto => SpecifiedPx::Auto,
+        Specified::Auto | Specified::MinContent | Specified::MaxContent | Specified::FitContent => {
+            SpecifiedPx::Auto
+        }
         Specified::None => SpecifiedPx::None,
         Specified::Length(length) => match resolve_length(length, font_size, root_font_size, basis)
         {
@@ -715,12 +721,17 @@ pub(crate) fn specified_from(
 }
 
 fn keyword_size(keyword: &str, allow_none: bool, name: &str) -> Result<Specified, LayoutError> {
+    let intrinsic_allowed = matches!(
+        name,
+        "width" | "min-width" | "max-width" | "height" | "min-height" | "max-height" | "flex-basis"
+    );
     match keyword {
         "auto" => Ok(Specified::Auto),
         "none" if allow_none => Ok(Specified::None),
-        "min-content" | "max-content" | "fit-content" | "stretch" => {
-            Err(LayoutError::unsupported(name, keyword))
-        }
+        // Spec: CSS Sizing 3 §4.1 — intrinsic sizing keywords.
+        "min-content" if intrinsic_allowed => Ok(Specified::MinContent),
+        "max-content" if intrinsic_allowed => Ok(Specified::MaxContent),
+        "fit-content" if intrinsic_allowed => Ok(Specified::FitContent),
         _ => Err(LayoutError::unsupported(name, keyword)),
     }
 }
@@ -730,6 +741,9 @@ fn read_padding(style: &ComputedStyle, name: &str) -> Result<LengthPercentage, L
         Specified::Length(length) => Ok(length),
         Specified::Auto => Err(LayoutError::unsupported(name, "auto")),
         Specified::None => Err(LayoutError::unsupported(name, "none")),
+        Specified::MinContent => Err(LayoutError::unsupported(name, "min-content")),
+        Specified::MaxContent => Err(LayoutError::unsupported(name, "max-content")),
+        Specified::FitContent => Err(LayoutError::unsupported(name, "fit-content")),
     }
 }
 
@@ -799,6 +813,7 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
             "inline",
             "block",
             "list-item",
+            "flow-root list-item",
             "inline-block",
             "flow-root",
             "none",
@@ -833,7 +848,7 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
         // do not consume space inside the principal block.
         "block" | "list-item" => Display::Block,
         "inline-block" => Display::InlineBlock,
-        "flow-root" => Display::FlowRoot,
+        "flow-root" | "flow-root list-item" => Display::FlowRoot,
         "flex" => Display::Flex,
         "inline-flex" => Display::InlineFlex,
         "grid" => Display::Grid,
@@ -991,13 +1006,21 @@ fn white_space_of(style: &ComputedStyle) -> Result<WhiteSpace, LayoutError> {
             style,
             "white-space",
             "normal",
-            &["normal", "nowrap", "pre", "pre-wrap", "pre-line"],
+            &[
+                "normal",
+                "nowrap",
+                "pre",
+                "pre-wrap",
+                "pre-line",
+                "break-spaces",
+            ],
         )?;
         match value.as_str() {
             "nowrap" => WhiteSpace::Nowrap,
             "pre" => WhiteSpace::Pre,
             "pre-wrap" => WhiteSpace::PreWrap,
             "pre-line" => WhiteSpace::PreLine,
+            "break-spaces" => WhiteSpace::BreakSpaces,
             _ => WhiteSpace::Normal,
         }
     } else {
@@ -1010,7 +1033,7 @@ fn white_space_of(style: &ComputedStyle) -> Result<WhiteSpace, LayoutError> {
         mode = match keyword.as_str() {
             "wrap" | "auto" => mode,
             "nowrap" => match mode {
-                WhiteSpace::Pre | WhiteSpace::PreWrap => WhiteSpace::Pre,
+                WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => WhiteSpace::Pre,
                 WhiteSpace::PreLine | WhiteSpace::Normal | WhiteSpace::Nowrap => WhiteSpace::Nowrap,
             },
             _ => return Err(LayoutError::unsupported("text-wrap", keyword)),
@@ -1292,6 +1315,7 @@ fn resolve_font_size(style: &ComputedStyle, inherited: &Inherited) -> Result<f64
         .unwrap_or(inherited.font_size)
         .max(0.0)),
         PropertyValue::Percentage(percent) => Ok((inherited.font_size * percent / 100.0).max(0.0)),
+        PropertyValue::Number(number) if number.abs() <= f64::EPSILON => Ok(0.0),
         other => Err(LayoutError::unsupported("font-size", &other.serialize())),
     }
 }

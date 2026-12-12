@@ -18,10 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ae_js_bytecode::{ByteFunc, CALL, Constant, DECL_CONST, DECL_LET, DECL_VAR, Op};
+use ae_js_bytecode::{
+    BIN_SEQ, BIN_SNE, ByteFunc, CALL, Constant, DECL_CONST, DECL_LET, DECL_VAR, Op,
+};
 use ae_js_vm::jit::{Guard, GuardSite, Tier1Region, ValueSource};
 
-use crate::region::{Goal, RegionPlan, UnsupportedReason};
+use crate::region::{Goal, RegionPlan, UnsupportedReason, canonical_number_key};
 use crate::{Shape, Sym};
 
 /// Why a function has no frame-elision region.
@@ -77,23 +79,23 @@ pub(crate) fn plan_for(
 ) -> Result<RegionPlan, CallRefusal> {
     let mut first = None;
     for (index, op) in func.ops.iter().enumerate() {
-        let (dst, callee) = match op {
-            Op::Call {
-                dst, callee, mode, ..
-            } => {
-                let pc = pc_of(index);
-                if *mode != CALL {
-                    first = first.or(Some(CallRefusal::NotInlined { pc }));
-                    continue;
-                }
-                (*dst, ValueSource::Register(*callee))
-            }
-            Op::CallName { dst, name } => (*dst, ValueSource::Name(*name)),
+        let dst = match op {
+            Op::Call { dst, .. } | Op::CallName { dst, .. } => *dst,
             _ => continue,
         };
         let Some(resume) = call_resume(&func.ops, index, dst, goal) else {
-            first = first.or(Some(CallRefusal::NotInlined { pc: pc_of(index) }));
             continue;
+        };
+        let callee = match op {
+            Op::Call { callee, mode, .. } => {
+                if *mode != CALL {
+                    first = first.or(Some(CallRefusal::NotInlined { pc: pc_of(index) }));
+                    continue;
+                }
+                ValueSource::Register(*callee)
+            }
+            Op::CallName { name, .. } => ValueSource::Name(*name),
+            _ => continue,
         };
         match site(function, func, functions, constants, index, resume, callee) {
             Ok(plan) => return Ok(plan),
@@ -289,6 +291,8 @@ enum Value {
     Source(ValueSource),
     Number(Sym),
     String(u32),
+    Undefined,
+    Null,
     Reference(u32),
     Arguments,
 }
@@ -298,14 +302,21 @@ struct Binding {
     value: Option<Value>,
 }
 
+enum EqualityFold {
+    Folded(Sym),
+    Numeric,
+    Unsupported,
+}
+
 struct Lowering<'a> {
     shape: Shape,
     constants: &'a [Constant],
-    inputs: Vec<(ValueSource, Option<u32>)>,
+    inputs: Vec<(ValueSource, Option<String>)>,
     names: BTreeSet<u32>,
     registers: BTreeMap<u32, Value>,
     arguments: Vec<Value>,
     bindings: BTreeMap<u32, Binding>,
+    mapped_params: &'a [String],
     in_body: bool,
 }
 
@@ -319,6 +330,7 @@ impl<'a> Lowering<'a> {
             registers: BTreeMap::new(),
             arguments: Vec::new(),
             bindings: BTreeMap::new(),
+            mapped_params: &[],
             in_body: false,
         }
     }
@@ -343,24 +355,14 @@ impl<'a> Lowering<'a> {
         for (index, (source, key)) in self.inputs.into_iter().enumerate() {
             let arg = u32::try_from(index).ok()?;
             guards.push(site(match key {
-                Some(key) => {
-                    let Constant::String(text) = self.constants.get(usize::try_from(key).ok()?)?
-                    else {
-                        return None;
-                    };
-                    Guard::OwnInt32Property {
-                        source,
-                        key: text.clone(),
-                        arg,
-                    }
-                }
+                Some(key) => Guard::OwnInt32Property { source, key, arg },
                 None => Guard::Int32 { source, arg },
             }));
         }
         Some(guards)
     }
 
-    fn input(&mut self, source: ValueSource, key: Option<u32>) -> Option<Sym> {
+    fn input(&mut self, source: ValueSource, key: Option<String>) -> Option<Sym> {
         let input = (source, key);
         let index = self
             .inputs
@@ -380,6 +382,55 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    fn constant_string(&self, idx: u32) -> Option<&str> {
+        match self.constants.get(usize::try_from(idx).ok()?)? {
+            Constant::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    fn property_key(&self, register: u32) -> Option<String> {
+        match self.read(register)? {
+            Value::String(idx) => Some(self.constant_string(idx)?.to_owned()),
+            Value::Number(Sym::Imm(value)) if u32::try_from(value).is_ok() => {
+                Some(value.to_string())
+            }
+            Value::Number(Sym::Num(bits)) => canonical_number_key(f64::from_bits(bits)),
+            _ => None,
+        }
+    }
+
+    /// Spec: ECMA-262 §10.4.4.3 (`Arguments` exotic `[[Get]]`).
+    /// Elides own `length` and in-bounds indexed reads on an unmutated
+    /// `arguments` object, respecting live parameter mapping in sloppy mode
+    /// and refusing out-of-bounds keys so prototype lookups stay in Tier 0.
+    fn read_arguments_property(&self, key: &str) -> Option<Value> {
+        if key == "length" {
+            let len = i64::try_from(self.arguments.len()).ok()?;
+            return Some(Value::Number(Sym::Imm(len)));
+        }
+        if key.is_empty() || key.len() > 10 {
+            return None;
+        }
+        let parsed: u32 = key.parse().ok()?;
+        if parsed == u32::MAX || parsed.to_string() != key {
+            return None;
+        }
+        let pos = usize::try_from(parsed).ok()?;
+        if pos >= self.arguments.len() {
+            return None;
+        }
+        if let Some(param_name) = self.mapped_params.get(pos).filter(|name| !name.is_empty()) {
+            let name_idx = self.constants.iter().enumerate().find_map(|(idx, entry)| {
+                matches!(entry, Constant::String(text) if text == param_name)
+                    .then(|| u32::try_from(idx).ok())
+                    .flatten()
+            })?;
+            return self.bindings.get(&name_idx)?.value;
+        }
+        self.arguments.get(pos).copied()
+    }
+
     fn number(&mut self, register: u32) -> Option<Sym> {
         match self.read(register)? {
             Value::Number(symbol) => Some(symbol),
@@ -393,10 +444,49 @@ impl<'a> Lowering<'a> {
         self.shape.write(register, number).then_some(())
     }
 
+    /// Spec: ECMA-262 §7.2.15 (`IsStrictlyEqual`).
+    /// Folds strict equality involving `undefined`, `null`, or constant strings
+    /// when types or values are statically decided (emitting an `Int32` guard on
+    /// runtime `Value::Source` operands so non-numbers bail cleanly to Tier 0).
+    fn fold_strict_equality(&mut self, left: u32, right: u32, negated: bool) -> EqualityFold {
+        let (Some(lhs), Some(rhs)) = (self.read(left), self.read(right)) else {
+            return EqualityFold::Unsupported;
+        };
+        let equal = match (lhs, rhs) {
+            (Value::Number(_) | Value::Source(_), Value::Number(_) | Value::Source(_)) => {
+                return EqualityFold::Numeric;
+            }
+            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+            (Value::String(a), Value::String(b)) => {
+                let (Some(sa), Some(sb)) = (self.constant_string(a), self.constant_string(b))
+                else {
+                    return EqualityFold::Unsupported;
+                };
+                sa == sb
+            }
+            (Value::Undefined | Value::Null, Value::String(_) | Value::Number(_))
+            | (Value::String(_) | Value::Number(_), Value::Undefined | Value::Null)
+            | (Value::Undefined, Value::Null)
+            | (Value::Null, Value::Undefined)
+            | (Value::String(_), Value::Number(_))
+            | (Value::Number(_), Value::String(_)) => false,
+            (Value::Source(source), Value::Undefined | Value::Null | Value::String(_))
+            | (Value::Undefined | Value::Null | Value::String(_), Value::Source(source)) => {
+                let Some(_) = self.input(source, None) else {
+                    return EqualityFold::Unsupported;
+                };
+                false
+            }
+            _ => return EqualityFold::Unsupported,
+        };
+        EqualityFold::Folded(Sym::Bool(equal ^ negated))
+    }
+
     /// Spec: ECMA-262 §10.2.11. The leaf can elide local bindings only while
     /// all their reads and writes have ordinary declarative semantics.
-    fn body(&mut self, callee: &ByteFunc) -> Option<Sym> {
+    fn body(&mut self, callee: &'a ByteFunc) -> Option<Sym> {
         self.in_body = true;
+        self.mapped_params = &callee.mapped_params;
         self.registers.clear();
         self.shape.switch_stream(callee.ops.len());
         for (index, op) in callee.ops.iter().enumerate() {
@@ -417,6 +507,16 @@ impl<'a> Lowering<'a> {
                 Op::InitName { name, src } => {
                     let value = self.read(src)?;
                     self.bindings.get_mut(&name)?.value = Some(value);
+                }
+                Op::SetName { name, src } => {
+                    let value = self.read(src)?;
+                    let binding = self.bindings.get_mut(&name)?;
+                    if binding.kind == DECL_CONST
+                        || (binding.kind == DECL_LET && binding.value.is_none())
+                    {
+                        return None;
+                    }
+                    binding.value = Some(value);
                 }
                 Op::ResolveNameRef { dst, name } => {
                     self.bindings.get(&name)?;
@@ -443,11 +543,13 @@ impl<'a> Lowering<'a> {
     }
 
     /// Spec: ECMA-262 §13.3.2 (property access). Only an input receiver
-    /// and a constant string key can be read without converting a key or
-    /// materializing a computed object.
+    /// and a constant string or canonical numeric index key can be read
+    /// without converting a key or materializing a computed object.
     fn step(&mut self, op: &Op) -> Option<()> {
         let (dst, value) = match *op {
             Op::Nop => return Some(()),
+            Op::LoadUndef { dst } => (dst, Value::Undefined),
+            Op::LoadNull { dst } => (dst, Value::Null),
             Op::GetName { dst, name } if self.in_body => (dst, self.bindings.get(&name)?.value?),
             Op::GetName { dst, name } => {
                 self.names.insert(name);
@@ -457,19 +559,26 @@ impl<'a> Lowering<'a> {
                 self.arguments.push(self.read(src)?);
                 return Some(());
             }
-            Op::LoadArg { dst, index } if self.in_body => {
-                (dst, *self.arguments.get(usize::try_from(index).ok()?)?)
-            }
+            Op::LoadArg { dst, index } if self.in_body => (
+                dst,
+                self.arguments
+                    .get(usize::try_from(index).ok()?)
+                    .copied()
+                    .unwrap_or(Value::Undefined),
+            ),
             Op::LoadArg { dst, index } => (dst, Value::Source(ValueSource::Argument(index))),
             Op::Move { dst, src } => (dst, self.read(src)?),
             Op::GetProp { dst, obj, key } => {
-                let Value::Source(source) = self.read(obj)? else {
-                    return None;
-                };
-                let Value::String(key) = self.read(key)? else {
-                    return None;
-                };
-                (dst, Value::Number(self.input(source, Some(key))?))
+                let key_text = self.property_key(key)?;
+                match self.read(obj)? {
+                    Value::Source(source) => {
+                        (dst, Value::Number(self.input(source, Some(key_text))?))
+                    }
+                    Value::Arguments if self.in_body => {
+                        (dst, self.read_arguments_property(&key_text)?)
+                    }
+                    _ => return None,
+                }
             }
             Op::LoadConst { dst, idx }
                 if matches!(
@@ -479,6 +588,24 @@ impl<'a> Lowering<'a> {
             {
                 (dst, Value::String(idx))
             }
+            Op::Bin {
+                dst,
+                op: opcode @ (BIN_SEQ | BIN_SNE),
+                left,
+                right,
+            } => match self.fold_strict_equality(left, right, opcode == BIN_SNE) {
+                EqualityFold::Folded(folded) => {
+                    self.shape.write(dst, folded).then_some(())?;
+                    (dst, Value::Number(folded))
+                }
+                EqualityFold::Numeric => {
+                    self.numeric_operand(left)?;
+                    self.numeric_operand(right)?;
+                    self.shape.record(op, self.constants).then_some(())?;
+                    (dst, Value::Number(self.shape.read(dst)?))
+                }
+                EqualityFold::Unsupported => return None,
+            },
             Op::LoadConst { dst, .. }
             | Op::LoadBool { dst, .. }
             | Op::Un { dst, .. }

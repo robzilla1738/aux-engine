@@ -652,17 +652,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 15000,
+      "actual_non_background_pixels": 7500,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "70b25f8368929da3ec8405d4482b59d3a3ad38b282608c14d3ba581106a02599",
-        "expected": "70b25f8368929da3ec8405d4482b59d3a3ad38b282608c14d3ba581106a02599"
+        "actual": "76a553daf397a9454a5501ec3c65e26d1c29959f2f2337cdd34efb68ebc44857",
+        "expected": "76a553daf397a9454a5501ec3c65e26d1c29959f2f2337cdd34efb68ebc44857"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 15000,
+      "expected_non_background_pixels": 7500,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -2324,17 +2324,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 13268,
+      "actual_non_background_pixels": 13273,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "f5c790ae3cad8497d7619877d7b143c28d9be17aec5f6ba5c65e76cb6b4f5de2",
-        "expected": "f5c790ae3cad8497d7619877d7b143c28d9be17aec5f6ba5c65e76cb6b4f5de2"
+        "actual": "c4e18569ff8ed1a16272c08ebeb409ebd4a9cf475cebed793cb531f3f2fc2ace",
+        "expected": "c4e18569ff8ed1a16272c08ebeb409ebd4a9cf475cebed793cb531f3f2fc2ace"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 13268,
+      "expected_non_background_pixels": 13273,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",

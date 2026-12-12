@@ -84,8 +84,9 @@ pub(crate) mod deopt;
 pub(crate) mod property_cache;
 
 pub use deopt::{
-    Bailout, BailoutReason, Guard, GuardSite, LeafResult, SnapshotSlot, SnapshotValue, StoreSite,
-    Tier1Execution, Tier1Executor, Tier1Options, Tier1Region, ValueSource,
+    Bailout, BailoutReason, Guard, GuardSite, LeafResult, RegionExecutionReport, SnapshotSlot,
+    SnapshotValue, StoreSite, Tier1Execution, Tier1Executor, Tier1Options, Tier1Region,
+    ValueSource,
 };
 pub use property_cache::{
     POLYMORPHIC_LIMIT, PropertyCacheReport, PropertyCacheState, PropertySiteKind,
@@ -482,9 +483,10 @@ pub struct JitState {
     decided: Vec<LoopKey>,
     active: Vec<Active>,
     report: OsrReport,
-    /// One guarded straight-line region installed by
-    /// [`deopt::Realm::eval_tier1`](crate::exec::jit::deopt).
-    region: Option<deopt::RegionState>,
+    /// Guarded straight-line regions installed for one evaluation epoch.
+    regions: Vec<deopt::RegionState>,
+    region_bailouts: Vec<Bailout>,
+    region_max_frames: u32,
 }
 
 impl fmt::Debug for JitState {
@@ -494,7 +496,7 @@ impl fmt::Debug for JitState {
             .field("config", &self.config)
             .field("compiler", &self.compiler)
             .field("active", &self.active.len())
-            .field("region", &self.region.is_some())
+            .field("regions", &self.regions.len())
             .field("report", &self.report)
             .finish_non_exhaustive()
     }

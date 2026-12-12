@@ -422,6 +422,12 @@ pub(crate) const N_DOM_DIALOG_OPEN_SET: u32 = 3175;
 /// `HTMLIFrameElement.src` getter/setter (WHATWG HTML §4.8).
 pub(crate) const N_DOM_IFRAME_SRC: u32 = 3176;
 pub(crate) const N_DOM_IFRAME_SRC_SET: u32 = 3177;
+/// `HTMLIFrameElement` / `HTMLObjectElement` `contentDocument` and `contentWindow` getters.
+pub(crate) const N_DOM_CONTENT_DOCUMENT: u32 = 3178;
+pub(crate) const N_DOM_CONTENT_WINDOW: u32 = 3179;
+/// `HTMLObjectElement.data` getter/setter (WHATWG HTML §4.8.7).
+pub(crate) const N_DOM_OBJECT_DATA: u32 = 3180;
+pub(crate) const N_DOM_OBJECT_DATA_SET: u32 = 3181;
 /// `HTMLCanvasElement.getContext` (WHATWG HTML, the `canvas` element).
 pub(crate) const N_CANVAS_GET_CONTEXT: u32 = 3080;
 /// `HTMLCanvasElement.width` getter.
@@ -6136,6 +6142,10 @@ pub(crate) fn call<'gc>(
         N_DOM_DIALOG_OPEN_SET => vm.dom_set_dialog_open(this, arg(0)),
         N_DOM_IFRAME_SRC => vm.dom_iframe_src(this),
         N_DOM_IFRAME_SRC_SET => vm.dom_set_iframe_src(this, arg(0)),
+        N_DOM_CONTENT_DOCUMENT => vm.dom_content_document(this),
+        N_DOM_CONTENT_WINDOW => vm.dom_content_window(this),
+        N_DOM_OBJECT_DATA => vm.dom_object_data(this),
+        N_DOM_OBJECT_DATA_SET => vm.dom_set_object_data(this, arg(0)),
         id if (N_EVENT_HANDLER_GET_BASE..N_EVENT_HANDLER_GET_BASE + 6).contains(&id) => {
             vm.dom_event_handler_get(this, (id - N_EVENT_HANDLER_GET_BASE) as usize)
         }
@@ -14693,6 +14703,61 @@ pub(crate) fn install_dom(
                 false,
             )?;
             def_accessor_pair(scope, proto, "src", Some(getter), Some(setter))?;
+            let doc_get = make_fn(
+                scope,
+                "get contentDocument",
+                0,
+                N_DOM_CONTENT_DOCUMENT,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "contentDocument", Some(doc_get), None)?;
+            let win_get = make_fn(
+                scope,
+                "get contentWindow",
+                0,
+                N_DOM_CONTENT_WINDOW,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "contentWindow", Some(win_get), None)?;
+        }
+        if interface.name == "HTMLObjectElement" {
+            let getter = make_fn(
+                scope,
+                "get data",
+                0,
+                N_DOM_OBJECT_DATA,
+                function_proto,
+                false,
+            )?;
+            let setter = make_fn(
+                scope,
+                "set data",
+                1,
+                N_DOM_OBJECT_DATA_SET,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "data", Some(getter), Some(setter))?;
+            let doc_get = make_fn(
+                scope,
+                "get contentDocument",
+                0,
+                N_DOM_CONTENT_DOCUMENT,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "contentDocument", Some(doc_get), None)?;
+            let win_get = make_fn(
+                scope,
+                "get contentWindow",
+                0,
+                N_DOM_CONTENT_WINDOW,
+                function_proto,
+                false,
+            )?;
+            def_accessor_pair(scope, proto, "contentWindow", Some(win_get), None)?;
         }
     }
     // Window-linked `on*` handlers (WHATWG HTML §7.4.1): one getter/setter

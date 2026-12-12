@@ -203,15 +203,15 @@ pub(super) fn emit_box(
     paint: &mut BoxPaint<'_>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
-) -> Vec<ItemClip> {
+) -> (Vec<ItemClip>, usize) {
     let images = paint.images;
     let mut clips = Vec::new();
     if !paints_visible(computed) {
-        return clips;
+        return (clips, items.len());
     }
     let Some(rect) = BoxRect::from_physical(fragment.rect) else {
         diagnostics.invalid_rects += 1;
-        return clips;
+        return (clips, items.len());
     };
     let fieldset = fragment.fieldset_border().and_then(|(border, gap)| {
         Some((
@@ -244,12 +244,15 @@ pub(super) fn emit_box(
             items,
         );
     }
-    if matches!(computed.get("display"), Some(PropertyValue::Keyword(kind)) if kind == "list-item")
-    {
+    if matches!(
+        computed.get("display"),
+        Some(PropertyValue::Keyword(kind)) if kind == "list-item" || kind == "flow-root list-item"
+    ) {
         marker::paint(fragment, rect, computed, slot, diagnostics, items);
     }
     emit_element_image(rect, fragment, slot, images, diagnostics, items);
     emit_canvas_bitmap(fragment, rect, slot, images, diagnostics, items);
+    emit_frame_bitmap(fragment, rect, computed, slot, images, diagnostics, items);
     let svg_clip = fragment
         .node
         .and_then(|node| images?.svg.get(&node))
@@ -276,8 +279,9 @@ pub(super) fn emit_box(
     }
     // An outline is painted outside the border box, so a zero-area box still
     // shows its outline (for example a focus ring on an empty element).
+    let outline_start = items.len();
     emit_outline(rect, corners, computed, slot, diagnostics, items);
-    clips
+    (clips, outline_start)
 }
 
 /// WHATWG HTML §15.3.12. Intersect the border with three disjoint
@@ -1393,6 +1397,60 @@ fn emit_canvas_bitmap(
         return;
     }
     let Some(area) = rect.raster() else {
+        diagnostics.invalid_rects += 1;
+        return;
+    };
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::Image(crate::display::ImageTile {
+            rect: area,
+            image: std::sync::Arc::clone(image),
+        }),
+        transform: crate::properties::TransformNodeId::ROOT,
+        clip: None,
+        effect: crate::properties::EffectNodeId::ROOT,
+        scroll: crate::properties::ScrollNodeId::ROOT,
+    });
+}
+
+/// Emits a nested browsing context (`iframe` / `object`) viewport over the host content box.
+///
+/// Spec: WHATWG HTML §4.8.5, §4.8.7, §15.4.2 and CSS 2.2 §10.3.2.
+fn emit_frame_bitmap(
+    fragment: &Fragment,
+    rect: BoxRect,
+    computed: &ComputedStyle,
+    slot: NodeSlot,
+    images: Option<&crate::display::ImagePaintStore>,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) {
+    let Some(store) = images else {
+        return;
+    };
+    let Some(node) = fragment.node else {
+        return;
+    };
+    let Some(image) = store.frames.get(&node) else {
+        return;
+    };
+    let pad = |prop: &str| match computed.get(prop) {
+        Some(PropertyValue::LengthPercentage(LengthPercentage::Length(val, unit))) => {
+            unit.to_px_absolute(*val).unwrap_or(0.0).max(0.0)
+        }
+        _ => 0.0,
+    };
+    let content = BoxRect {
+        x0: rect.x0 + fragment.border.left + pad("padding-left"),
+        y0: rect.y0 + fragment.border.top + pad("padding-top"),
+        x1: rect.x1 - fragment.border.right - pad("padding-right"),
+        y1: rect.y1 - fragment.border.bottom - pad("padding-bottom"),
+    };
+    if image.width == 0 || image.height == 0 || content.is_empty() {
+        return;
+    }
+    let Some(area) = content.raster() else {
         diagnostics.invalid_rects += 1;
         return;
     };

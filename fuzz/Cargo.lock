@@ -7,6 +7,14 @@ name = "ae-a11y"
 version = "0.1.0"
 
 [[package]]
+name = "ae-agent"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-storage-kv",
+]
+
+[[package]]
 name = "ae-base"
 version = "0.1.0"
 
@@ -58,6 +66,8 @@ name = "ae-embed"
 version = "0.1.0"
 dependencies = [
  "ae-a11y",
+ "ae-agent",
+ "ae-base",
  "ae-devtools",
  "ae-dom",
  "ae-js-vm",
@@ -375,6 +385,7 @@ dependencies = [
 name = "ae-wasm"
 version = "0.1.0"
 dependencies = [
+ "ae-codegen",
  "ae-gc",
 ]
 

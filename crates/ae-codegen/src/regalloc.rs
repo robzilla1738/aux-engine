@@ -874,8 +874,11 @@ mod tests {
         let bytes = encode(&machine)?;
         let expected = (1..=20_u64).fold(0, |acc, value| acc ^ value);
         assert_eq!(run(&bytes, &[])?, expected);
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        assert_eq!(crate::wx::execute(&bytes, &[])?, expected);
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(
+            crate::wx::execute(crate::TargetArch::Arm64, &bytes, &[])?,
+            expected
+        );
         Ok(())
     }
 
@@ -933,8 +936,11 @@ mod tests {
         );
         let bytes = encode(&machine)?;
         assert_eq!(run(&bytes, &[])?, expected_bits);
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        assert_eq!(crate::wx::execute(&bytes, &[])?, expected_bits);
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(
+            crate::wx::execute(crate::TargetArch::Arm64, &bytes, &[])?,
+            expected_bits
+        );
         Ok(())
     }
 }

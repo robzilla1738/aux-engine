@@ -4,17 +4,21 @@
 //!
 //! Without arguments, prints the embed ABI version and the accessible names
 //! of a built-in button named by `aria-label` (the original smoke behavior).
-//! With arguments, this is a small tabbed reference browser over
-//! [`ae_embed::sdk`]: `open` loads an HTML file through the address bar into
-//! a headed surface (or a headless fallback when no display server answers),
-//! `demo-tabs` opens several files as tabs and evaluates in the active one,
-//! `eval` evaluates one expression, and `snapshot` prints accessible names.
+//! With arguments, this is a tabbed reference browser over
+//! [`ae_embed::sdk`] and [`ae_shell::interactive`]:
+//! - `open` loads an HTML file through the address bar into a headed surface
+//!   (or a headless fallback when no display server answers),
+//! - `demo-tabs` opens several files as tabs and evaluates in the active one,
+//! - `eval` evaluates one expression,
+//! - `snapshot` prints accessible names, and
+//! - `replay` executes the canonical multi-process interactive browser journey
+//!   (site assignment, rendering, input, selection, stitched OOPIF accessibility
+//!   bounds, session history + `BFCache`, and child renderer crash/restart) with
+//!   startup, frame-time, and memory telemetry.
 //!
 //! Headed painting means selecting the session's [`HostSurface`](ae_embed::sdk::HostSurface)
 //! through `WAYLAND_DISPLAY` on Linux (Wayland) or the native layer path on
-//! macOS; X11 is refused loudly by falling back to headless rendering. There
-//! is no OS window yet: the shell owns tabs, navigation, and surfaces, and a
-//! toolkit window attaches later through the same `HostSurface`.
+//! macOS; X11 is refused loudly by falling back to headless rendering.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
@@ -27,9 +31,11 @@ use ae_embed::sdk::{
     AllowAllDelegate, Engine, EngineConfig, HostSurface, PartitionSpec, StoragePartition, WebView,
 };
 use ae_embed::{ABI_VERSION, EmbedError};
+use ae_shell::{ProcessLauncher, locate_renderer_binary, replay_canonical_journey};
 
 const USAGE: &str = "usage: ae-shell [open <html-file> [--headless] | demo-tabs <html-file>... | \
-                     eval <expression> | snapshot <html-file>]";
+                     eval <expression> | snapshot <html-file> | \
+                     replay [--surface auto|macos|wayland|headless] [--renderer <bin> | --ipc-worker] [--json]]";
 
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1)) {
@@ -59,6 +65,7 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, Str
         "demo-tabs" => command_demo_tabs(args),
         "eval" => command_eval(args),
         "snapshot" => command_snapshot(args),
+        "replay" => command_replay(args),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
 }
@@ -384,6 +391,86 @@ fn command_snapshot(args: impl IntoIterator<Item = std::ffi::OsString>) -> Resul
     Ok(visible_names(tabs.active_view()).join("\n"))
 }
 
+fn command_replay(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<String, String> {
+    let mut surface = HostSurface::detect_or_headless(1024, 768);
+    let mut renderer_override: Option<PathBuf> = None;
+    let mut use_ipc_worker = false;
+    let mut emit_json = false;
+
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let flag = raw
+            .into_string()
+            .map_err(|_| "argument is not utf-8".to_owned())?;
+        match flag.as_str() {
+            "--surface" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("--surface needs a value\n{USAGE}"))?
+                    .into_string()
+                    .map_err(|_| "--surface value is not utf-8".to_owned())?;
+                surface = parse_replay_surface(&value)?;
+            }
+            "--renderer" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("--renderer needs a path\n{USAGE}"))?
+                    .into_string()
+                    .map_err(|_| "--renderer path is not utf-8".to_owned())?;
+                renderer_override = Some(PathBuf::from(value));
+            }
+            "--ipc-worker" => {
+                use_ipc_worker = true;
+            }
+            "--json" => {
+                emit_json = true;
+            }
+            other => {
+                return Err(format!("unexpected replay argument {other:?}\n{USAGE}"));
+            }
+        }
+    }
+    if renderer_override.is_some() && use_ipc_worker {
+        return Err(format!(
+            "--renderer and --ipc-worker are mutually exclusive\n{USAGE}"
+        ));
+    }
+
+    let launcher = if use_ipc_worker {
+        ProcessLauncher::UnixSocketWorker
+    } else if let Some(bin) = renderer_override {
+        ProcessLauncher::SandboxedRenderer(bin)
+    } else {
+        let bin = locate_renderer_binary().map_err(|err| err.to_string())?;
+        ProcessLauncher::SandboxedRenderer(bin)
+    };
+
+    let trace = replay_canonical_journey(surface, launcher).map_err(|err| err.to_string())?;
+    if emit_json {
+        Ok(trace.to_json())
+    } else {
+        Ok(trace.to_summary_lines())
+    }
+}
+
+fn parse_replay_surface(value: &str) -> Result<HostSurface, String> {
+    match value {
+        "auto" => Ok(HostSurface::detect_or_headless(1024, 768)),
+        "macos" => Ok(HostSurface::MacOS { layer_id: 0 }),
+        "wayland" => Ok(HostSurface::Wayland {
+            display: Some("wayland-0".to_owned()),
+            surface_id: 0,
+        }),
+        "headless" => Ok(HostSurface::Headless {
+            width: 1024,
+            height: 768,
+        }),
+        other => Err(format!(
+            "unknown --surface {other:?} (expected auto, macos, wayland, or headless)\n{USAGE}"
+        )),
+    }
+}
+
 fn report() -> Result<String, String> {
     let snapshot = builtin_snapshot()?;
     let embed = Embed::new(snapshot).map_err(|error| error.to_string())?;
@@ -532,6 +619,33 @@ mod tests {
     }
 
     #[test]
+    fn run_replay_executes_across_surfaces_and_emits_json() -> Result<(), String> {
+        for surface in ["macos", "wayland", "headless"] {
+            let summary = run([
+                OsString::from("replay"),
+                OsString::from("--surface"),
+                OsString::from(surface),
+                OsString::from("--ipc-worker"),
+            ])?;
+            assert!(
+                summary
+                    .contains("isolation=process:true state:true crash_recovery:true bfcache:true"),
+                "unexpected replay summary for {surface}:\n{summary}"
+            );
+        }
+        let json = run([
+            OsString::from("replay"),
+            OsString::from("--surface"),
+            OsString::from("headless"),
+            OsString::from("--ipc-worker"),
+            OsString::from("--json"),
+        ])?;
+        assert!(json.contains("\"bfcache_round_trip\": true"), "{json}");
+        assert!(json.contains("\"startup_us\":"), "{json}");
+        Ok(())
+    }
+
+    #[test]
     fn run_rejects_unknown_commands_and_bad_addresses() {
         assert!(run([OsString::from("nope")]).is_err());
         assert!(run([OsString::from("open")]).is_err());
@@ -543,5 +657,13 @@ mod tests {
             .is_err()
         );
         assert!(run([OsString::from("eval")]).is_err());
+        assert!(
+            run([
+                OsString::from("replay"),
+                OsString::from("--surface"),
+                OsString::from("x11"),
+            ])
+            .is_err()
+        );
     }
 }

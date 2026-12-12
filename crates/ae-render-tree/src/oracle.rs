@@ -185,9 +185,11 @@ impl Element for UncachedElement<'_> {
             self.document.element_local_name(self.slot).ok(),
             Some("a" | "area" | "link")
         ) && self.attr("href").is_some();
+        let focus = self.document.focused_element() == Some(self.slot);
         ElementState {
             link,
             placeholder_shown: self.document.placeholder_shown(self.slot).unwrap_or(false),
+            focus,
             ..ElementState::default()
         }
     }

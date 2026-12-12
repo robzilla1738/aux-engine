@@ -247,9 +247,68 @@ pub trait Test262Executor {
         Test262TierRun {
             baseline: Test262BaselineState::Unreported,
             osr: None,
+            variants: Vec::new(),
             outcome: self.execute(tier, case),
         }
     }
+}
+
+/// One guard exit recorded during a Test262 strictness-variant run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262BailoutTrace {
+    /// Linked function index whose frame bailed out.
+    pub function: u32,
+    /// Bytecode `pc` Tier 0 resumed at.
+    pub pc: u32,
+    /// Human-readable typed bailout reason.
+    pub reason: String,
+}
+
+/// Per-region trace for one compiled region installed during a variant run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262RegionTrace {
+    /// Program-local bytecode function index.
+    pub function: u32,
+    /// Source-level function name, when present.
+    pub function_name: Option<String>,
+    /// First bytecode `pc` replaced by this region.
+    pub start_pc: u32,
+    /// Bytecode `pc` resumed upon region completion.
+    pub return_pc: u32,
+    /// Native entry attempts at `(function, start_pc)`.
+    pub entries: u32,
+    /// Native completions that returned normally to `return_pc`.
+    pub completed: u32,
+    /// Guard exits observed on this region, in execution order.
+    pub bailouts: Vec<Test262BailoutTrace>,
+}
+
+/// Compile-time refusal recorded for one function in a variant run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262FunctionRefusalTrace {
+    /// Program-local bytecode function index.
+    pub function: u32,
+    /// Source-level function name, when present.
+    pub function_name: Option<String>,
+    /// Human-readable typed refusal reason.
+    pub reason: String,
+}
+
+/// Execution trace for one strictness variant (`sloppy` or `strict`) of a Test262 case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262VariantTrace {
+    /// `true` for the `"use strict"` variant, `false` for the sloppy/raw variant.
+    pub strict: bool,
+    /// Publication/execution state observed for this variant.
+    pub baseline: Test262BaselineState,
+    /// Installed compiled regions and their entry/bailout/return counts.
+    pub regions: Vec<Test262RegionTrace>,
+    /// Functions refused at compile time in this variant.
+    pub refusals: Vec<Test262FunctionRefusalTrace>,
+    /// Loop-OSR compiled body entries observed in this variant.
+    pub osr_entries: u64,
+    /// Loop-OSR native machine-code iterations observed in this variant.
+    pub osr_iterations: u64,
 }
 
 /// Detailed per-tier execution result consumed by the parity matrix.
@@ -259,6 +318,8 @@ pub struct Test262TierRun {
     pub baseline: Test262BaselineState,
     /// Loop-OSR evidence, present when the adapter attempted a compiled loop body.
     pub osr: Option<Test262OsrObservation>,
+    /// Per-variant compilation, native entry, guard-exit, and return traces.
+    pub variants: Vec<Test262VariantTrace>,
     /// Completed JavaScript outcome, or an explicit harness error.
     pub outcome: Result<JsCompletion, Test262ExecutionError>,
 }
@@ -274,6 +335,8 @@ pub struct Test262TierCell {
     pub baseline: Test262BaselineState,
     /// Loop-OSR evidence reported by the adapter.
     pub osr: Option<Test262OsrObservation>,
+    /// Per-variant compilation, native entry, guard-exit, and return traces.
+    pub variants: Vec<Test262VariantTrace>,
 }
 
 /// Row for one Test262 case across all four tiers.
@@ -915,6 +978,7 @@ fn harness_error_case_matrix(
                     expectation_passed: false,
                     baseline: Test262BaselineState::Unreported,
                     osr: None,
+                    variants: Vec::new(),
                 },
             )
         })
@@ -985,6 +1049,7 @@ fn execute_case_matrix(
                 expectation_passed,
                 baseline: run.baseline,
                 osr: run.osr,
+                variants: run.variants,
             },
         );
     }
@@ -1245,6 +1310,7 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
         "diagnostic_samples".to_owned(),
         diagnostic_samples_json(matrix, 4096),
     );
+    root.insert("variant_traces".to_owned(), variant_traces_json(matrix));
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }
 
@@ -1368,6 +1434,12 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
                     );
                 }
             }
+            if !cell.variants.is_empty() {
+                sample.insert(
+                    "variants".to_owned(),
+                    JsonValue::Array(cell.variants.iter().map(variant_trace_json).collect()),
+                );
+            }
             samples.push(JsonValue::Object(sample));
             if samples.len() == per_tier {
                 break;
@@ -1376,6 +1448,134 @@ fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> Jso
         tiers.insert(tier.report_label().to_owned(), JsonValue::Array(samples));
     }
     JsonValue::Object(tiers)
+}
+
+fn variant_traces_json(matrix: &Test262ParityMatrix) -> JsonValue {
+    let mut tiers = BTreeMap::new();
+    for tier in [
+        Test262Tier::Tier1BaselineJit,
+        Test262Tier::Tier2FastOptimizingJit,
+        Test262Tier::Tier3PeakOptimizingCompiler,
+    ] {
+        let mut cases = BTreeMap::new();
+        for row in &matrix.cases {
+            let Some(cell) = row.cells.get(&tier) else {
+                continue;
+            };
+            if cell.variants.is_empty() {
+                continue;
+            }
+            cases.insert(
+                row.test_id.clone(),
+                JsonValue::Array(cell.variants.iter().map(variant_trace_json).collect()),
+            );
+        }
+        if !cases.is_empty() {
+            tiers.insert(tier.report_label().to_owned(), JsonValue::Object(cases));
+        }
+    }
+    JsonValue::Object(tiers)
+}
+
+fn variant_trace_json(trace: &Test262VariantTrace) -> JsonValue {
+    let mut row = BTreeMap::new();
+    row.insert("strict".to_owned(), JsonValue::Bool(trace.strict));
+    row.insert(
+        "baseline".to_owned(),
+        JsonValue::String(baseline_label(trace.baseline).to_owned()),
+    );
+    if !trace.regions.is_empty() {
+        row.insert(
+            "regions".to_owned(),
+            JsonValue::Array(
+                trace
+                    .regions
+                    .iter()
+                    .map(|region| {
+                        let mut item = BTreeMap::new();
+                        item.insert("function".to_owned(), json_u64(u64::from(region.function)));
+                        if let Some(name) = &region.function_name {
+                            item.insert(
+                                "function_name".to_owned(),
+                                JsonValue::String(name.clone()),
+                            );
+                        }
+                        item.insert("start_pc".to_owned(), json_u64(u64::from(region.start_pc)));
+                        item.insert(
+                            "return_pc".to_owned(),
+                            json_u64(u64::from(region.return_pc)),
+                        );
+                        item.insert("entries".to_owned(), json_u64(u64::from(region.entries)));
+                        item.insert(
+                            "completed".to_owned(),
+                            json_u64(u64::from(region.completed)),
+                        );
+                        if !region.bailouts.is_empty() {
+                            item.insert(
+                                "bailouts".to_owned(),
+                                JsonValue::Array(
+                                    region
+                                        .bailouts
+                                        .iter()
+                                        .map(|bailout| {
+                                            let mut b = BTreeMap::new();
+                                            b.insert(
+                                                "function".to_owned(),
+                                                json_u64(u64::from(bailout.function)),
+                                            );
+                                            b.insert(
+                                                "pc".to_owned(),
+                                                json_u64(u64::from(bailout.pc)),
+                                            );
+                                            b.insert(
+                                                "reason".to_owned(),
+                                                JsonValue::String(bailout.reason.clone()),
+                                            );
+                                            JsonValue::Object(b)
+                                        })
+                                        .collect(),
+                                ),
+                            );
+                        }
+                        JsonValue::Object(item)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !trace.refusals.is_empty() {
+        row.insert(
+            "refusals".to_owned(),
+            JsonValue::Array(
+                trace
+                    .refusals
+                    .iter()
+                    .map(|refusal| {
+                        let mut item = BTreeMap::new();
+                        item.insert("function".to_owned(), json_u64(u64::from(refusal.function)));
+                        if let Some(name) = &refusal.function_name {
+                            item.insert(
+                                "function_name".to_owned(),
+                                JsonValue::String(name.clone()),
+                            );
+                        }
+                        item.insert(
+                            "reason".to_owned(),
+                            JsonValue::String(refusal.reason.clone()),
+                        );
+                        JsonValue::Object(item)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if trace.osr_entries > 0 {
+        row.insert("osr_entries".to_owned(), json_u64(trace.osr_entries));
+    }
+    if trace.osr_iterations > 0 {
+        row.insert("osr_iterations".to_owned(), json_u64(trace.osr_iterations));
+    }
+    JsonValue::Object(row)
 }
 
 const fn baseline_label(baseline: Test262BaselineState) -> &'static str {
@@ -2365,6 +2565,7 @@ throw new TypeError("x");
                     Test262BaselineState::Unreported
                 },
                 osr: None,
+                variants: Vec::new(),
                 outcome: self.execute(tier, case),
             }
         }
@@ -2468,6 +2669,7 @@ throw new TypeError("x");
             Test262TierRun {
                 baseline,
                 osr: None,
+                variants: Vec::new(),
                 outcome: self.execute(tier, case),
             }
         }

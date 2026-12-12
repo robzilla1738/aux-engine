@@ -89,3 +89,34 @@ fn binary_evaluates_and_snapshots() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn binary_replays_canonical_journey_across_surfaces() -> Result<(), String> {
+    for (surface, surface_tag) in [
+        ("macos", "\"surface\": \"macos:"),
+        ("wayland", "\"surface\": \"wayland:"),
+        ("headless", "\"surface\": \"headless:"),
+    ] {
+        let json = run(&["replay", "--surface", surface, "--ipc-worker", "--json"])?;
+        for needle in [
+            surface_tag,
+            "\"launcher\": \"unix-socket-worker\"",
+            "\"steps_completed\": 8",
+            "\"strict_process_isolation\": true",
+            "\"strict_state_isolation\": true",
+            "\"clean_crash_recovery\": true",
+            "\"bfcache_round_trip\": true",
+            "\"copied_selection\": \"Interactive\"",
+            "\"selection_highlighted\": true",
+        ] {
+            if !json.contains(needle) {
+                return Err(format!("missing {needle} in {surface} trace: {json}"));
+            }
+        }
+    }
+    let summary = run(&["replay", "--surface", "headless", "--ipc-worker"])?;
+    if !summary.contains("steps=8") && summary.trim().is_empty() {
+        return Err(format!("unexpected replay summary: {summary}"));
+    }
+    Ok(())
+}

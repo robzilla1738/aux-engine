@@ -303,6 +303,11 @@ impl Document {
         Ok(())
     }
 
+    /// Directly sets or clears the focused element (used by the DOM host).
+    pub fn set_focused_element(&mut self, element: Option<NodeSlot>) {
+        self.focused_element = element;
+    }
+
     /// Runs queued dialog `toggle` and `close` tasks, in queue order.
     ///
     /// A show followed by a close before this runs keeps the original old state

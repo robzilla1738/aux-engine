@@ -73,10 +73,12 @@ impl ExclusionSpace {
         self.floats.is_empty()
     }
 
-    /// Inline interval inside `[left, right]` not covered by floats overlapping
-    /// `[y, y + height)`.
+    /// Unclamped inline interval inside `[left, right]` not covered by floats
+    /// overlapping `[y, y + height)`. When `start > end`, opposing floats
+    /// leave negative space across the range and even a zero-width box does
+    /// not fit.
     #[must_use]
-    pub fn band(&self, y: f64, height: f64, left: f64, right: f64) -> (f64, f64) {
+    pub fn band_unclamped(&self, y: f64, height: f64, left: f64, right: f64) -> (f64, f64) {
         let mut start = left;
         let mut end = right;
         for float in &self.floats {
@@ -89,6 +91,14 @@ impl ExclusionSpace {
                 FloatSide::Right => end = end.min(float.x),
             }
         }
+        (start, end)
+    }
+
+    /// Inline interval inside `[left, right]` not covered by floats overlapping
+    /// `[y, y + height)`.
+    #[must_use]
+    pub fn band(&self, y: f64, height: f64, left: f64, right: f64) -> (f64, f64) {
+        let (start, mut end) = self.band_unclamped(y, height, left, right);
         if start > end {
             end = start;
         }

@@ -272,13 +272,14 @@ pub struct StyleResolver {
     invalidation: crate::invalidation::InvalidationAnalysis,
     /// Registered custom properties from `@property` rules across all sheets.
     property_registry: HashMap<String, RegisteredProperty>,
-    /// An author, user, or UA sheet contains `::first-line`.
-    has_first_line: bool,
-    /// An author, user, or UA sheet contains `::before`.
-    has_before: bool,
-    /// An author, user, or UA sheet contains `::after`.
-    has_after: bool,
+    /// Bitmask of tree/typographic pseudo-elements present in registered sheets.
+    pseudo_flags: u8,
 }
+
+const PSEUDO_FIRST_LINE: u8 = 1 << 0;
+const PSEUDO_FIRST_LETTER: u8 = 1 << 1;
+const PSEUDO_BEFORE: u8 = 1 << 2;
+const PSEUDO_AFTER: u8 = 1 << 3;
 
 /// The shadow tree which assigns the element to a slot. Its rules can
 /// reach the assigned element through `::slotted()` only.
@@ -299,6 +300,8 @@ pub struct ElementStyles {
     pub element: Arc<ComputedStyle>,
     /// Applicable first-line properties.
     pub first_line: Option<Arc<ComputedStyle>>,
+    /// Applicable first-letter properties.
+    pub first_letter: Option<Arc<ComputedStyle>>,
     /// Generated leading box.
     pub before: Option<Arc<ComputedStyle>>,
     /// Generated trailing box.
@@ -308,6 +311,7 @@ pub struct ElementStyles {
 }
 
 const FIRST_LINE: PseudoElement = PseudoElement::FirstLine;
+const FIRST_LETTER: PseudoElement = PseudoElement::FirstLetter;
 const BEFORE: PseudoElement = PseudoElement::Before;
 const AFTER: PseudoElement = PseudoElement::After;
 
@@ -366,15 +370,31 @@ impl StyleResolver {
                 crate::invalidation::InvalidationAnalysis::default(),
                 crate::invalidation::InvalidationAnalysis::union,
             );
-        let has_first_line = indices
+        let mut pseudo_flags = 0_u8;
+        if indices
             .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::FirstLine));
-        let has_before = indices
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::FirstLine))
+        {
+            pseudo_flags |= PSEUDO_FIRST_LINE;
+        }
+        if indices
             .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::Before));
-        let has_after = indices
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::FirstLetter))
+        {
+            pseudo_flags |= PSEUDO_FIRST_LETTER;
+        }
+        if indices
             .iter()
-            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::After));
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::Before))
+        {
+            pseudo_flags |= PSEUDO_BEFORE;
+        }
+        if indices
+            .iter()
+            .any(|entry| sheet_selects_pseudo(&entry.sheet, &PseudoElement::After))
+        {
+            pseudo_flags |= PSEUDO_AFTER;
+        }
         let mut resolver = Self {
             media,
             indices,
@@ -384,9 +404,7 @@ impl StyleResolver {
             sharing_cache: HashMap::new(),
             invalidation,
             property_registry: HashMap::new(),
-            has_first_line,
-            has_before,
-            has_after,
+            pseudo_flags,
         };
         resolver.rebuild_conditional_state();
         resolver
@@ -411,13 +429,16 @@ impl StyleResolver {
             }
         }
         if sheet_selects_pseudo(&sheet, &PseudoElement::FirstLine) {
-            self.has_first_line = true;
+            self.pseudo_flags |= PSEUDO_FIRST_LINE;
+        }
+        if sheet_selects_pseudo(&sheet, &PseudoElement::FirstLetter) {
+            self.pseudo_flags |= PSEUDO_FIRST_LETTER;
         }
         if sheet_selects_pseudo(&sheet, &PseudoElement::Before) {
-            self.has_before = true;
+            self.pseudo_flags |= PSEUDO_BEFORE;
         }
         if sheet_selects_pseudo(&sheet, &PseudoElement::After) {
-            self.has_after = true;
+            self.pseudo_flags |= PSEUDO_AFTER;
         }
         self.indices.push(SheetIndex {
             sheet,
@@ -590,23 +611,41 @@ impl StyleResolver {
             parent: Some(&style),
             lookup,
         };
-        let first_line = (self.has_first_line || shadow.is_some_and(|tree| tree.has_first_line))
-            .then(|| {
-                self.resolve_at(
-                    element,
-                    Some(&FIRST_LINE),
-                    &pseudo_parent,
-                    host,
-                    shadow,
-                    &[],
-                )
-            })
-            .filter(|line| !line.specified.is_empty());
+        let first_line = ((self.pseudo_flags & PSEUDO_FIRST_LINE != 0)
+            || shadow.is_some_and(|tree| tree.pseudo_flags & PSEUDO_FIRST_LINE != 0))
+        .then(|| {
+            self.resolve_at(
+                element,
+                Some(&FIRST_LINE),
+                &pseudo_parent,
+                host,
+                shadow,
+                &[],
+            )
+        })
+        .filter(|line| !line.specified.is_empty());
+        let first_letter = ((self.pseudo_flags & PSEUDO_FIRST_LETTER != 0)
+            || shadow.is_some_and(|tree| tree.pseudo_flags & PSEUDO_FIRST_LETTER != 0))
+        .then(|| {
+            self.resolve_at(
+                element,
+                Some(&FIRST_LETTER),
+                &pseudo_parent,
+                host,
+                shadow,
+                &[],
+            )
+        })
+        .filter(|letter| !letter.specified.is_empty());
         let mut inner = shadow
             .into_iter()
             .chain(assignments.iter().map(|slot| slot.resolver));
-        let before = self.has_before || inner.clone().any(|tree| tree.has_before);
-        let after = self.has_after || inner.any(|tree| tree.has_after);
+        let before = (self.pseudo_flags & PSEUDO_BEFORE != 0)
+            || inner
+                .clone()
+                .any(|tree| tree.pseudo_flags & PSEUDO_BEFORE != 0);
+        let after = (self.pseudo_flags & PSEUDO_AFTER != 0)
+            || inner.any(|tree| tree.pseudo_flags & PSEUDO_AFTER != 0);
         let content_box = content_pseudo(element).map(|pseudo| {
             self.resolve_at(
                 element,
@@ -632,6 +671,7 @@ impl StyleResolver {
             before: if before { generated(&BEFORE) } else { None },
             after: if after { generated(&AFTER) } else { None },
             first_line,
+            first_letter,
             content_box,
             element: style,
         }
@@ -650,7 +690,7 @@ impl StyleResolver {
         element: &E,
         originating: &Arc<ComputedStyle>,
     ) -> Option<Arc<ComputedStyle>> {
-        if !self.has_first_line {
+        if self.pseudo_flags & PSEUDO_FIRST_LINE == 0 {
             return None;
         }
         let style = self.resolve_inner(element, Some(&FIRST_LINE), Some(originating));
@@ -672,7 +712,12 @@ impl StyleResolver {
         element: &E,
         originating: &Arc<ComputedStyle>,
     ) -> Option<Arc<ComputedStyle>> {
-        self.resolve_generated(element, originating, &BEFORE, self.has_before)
+        self.resolve_generated(
+            element,
+            originating,
+            &BEFORE,
+            self.pseudo_flags & PSEUDO_BEFORE != 0,
+        )
     }
 
     /// Computed style for `element`'s `::after`, when `content` is a string.
@@ -682,7 +727,12 @@ impl StyleResolver {
         element: &E,
         originating: &Arc<ComputedStyle>,
     ) -> Option<Arc<ComputedStyle>> {
-        self.resolve_generated(element, originating, &AFTER, self.has_after)
+        self.resolve_generated(
+            element,
+            originating,
+            &AFTER,
+            self.pseudo_flags & PSEUDO_AFTER != 0,
+        )
     }
 
     fn resolve_generated<E: Element>(
@@ -767,6 +817,23 @@ impl StyleResolver {
         if pseudo.is_none() {
             markers::list_hints(&mut style, element);
             suppress_unusual_contents(&mut style, element);
+        }
+        // Spec: MathML Core §2.2 / CSS Display 3 §2.2 — `math` inner display
+        // computes to `flow` on pseudo-elements and non-MathML elements.
+        if (pseudo.is_some() || element.namespace() != "http://www.w3.org/1998/Math/MathML")
+            && let Some(crate::computed::PropertyValue::Keyword(value)) = style.get("display")
+        {
+            let flow = match value.as_str() {
+                "math" | "inline math" => Some("inline"),
+                "block math" => Some("block"),
+                _ => None,
+            };
+            if let Some(flow) = flow {
+                Arc::make_mut(&mut style).properties.insert(
+                    "display".to_owned(),
+                    crate::computed::PropertyValue::Keyword(flow.to_owned()),
+                );
+            }
         }
         // CSS Display 3 §2.5 and §2.7. Blockify the root itself, never
         // its generated pseudos or an unrelated element sharing the rule path.
@@ -1065,6 +1132,8 @@ impl StyleResolver {
         // so a deferred `font` or `background` is not discarded by its shorthand name.
         if pseudo == Some(&FIRST_LINE) {
             cascaded.retain(|winner| first_line_longhand(&winner.input.declaration.name));
+        } else if pseudo == Some(&FIRST_LETTER) {
+            cascaded.retain(|winner| first_letter_longhand(&winner.input.declaration.name));
         }
 
         // Pass 2: regular longhands. Deferred shorthands have already been expanded
@@ -1073,6 +1142,7 @@ impl StyleResolver {
             box_pseudo: match pseudo {
                 Some(PseudoElement::Before) => Some(crate::computed::BoxPseudo::Before),
                 Some(PseudoElement::After) => Some(crate::computed::BoxPseudo::After),
+                Some(PseudoElement::FirstLetter) => Some(crate::computed::BoxPseudo::FirstLetter),
                 Some(PseudoElement::DetailsContent) => {
                     Some(crate::computed::BoxPseudo::DetailsContent)
                 }
@@ -1203,6 +1273,11 @@ impl StyleResolver {
             })
             .unwrap_or(16.0);
         let resolved = match style.properties.get("font-size") {
+            Some(crate::computed::PropertyValue::Number(number))
+                if number.abs() <= f64::EPSILON =>
+            {
+                Some(0.0)
+            }
             Some(crate::computed::PropertyValue::Percentage(percent)) => {
                 Some(parent_px * percent / 100.0)
             }
@@ -1521,6 +1596,21 @@ fn first_line_longhand(name: &str) -> bool {
         )
 }
 
+/// Properties that apply to `::first-letter` (CSS Pseudo-Elements 4 §2.2).
+fn first_letter_longhand(name: &str) -> bool {
+    if first_line_longhand(name) {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    name.starts_with("margin-")
+        || name.starts_with("padding-")
+        || name.starts_with("border-")
+        || matches!(
+            name.as_str(),
+            "float" | "margin" | "padding" | "border" | "opacity"
+        )
+}
+
 fn sheet_selects_pseudo(sheet: &Stylesheet, pseudo: &PseudoElement) -> bool {
     sheet.style_rules.iter().any(|rule| {
         rule.selectors.selectors.iter().any(|selector| {
@@ -1557,6 +1647,7 @@ fn content_pseudo<E: Element>(element: &E) -> Option<PseudoElement> {
 fn pseudo_share_salt(pseudo: &PseudoElement) -> u64 {
     match pseudo {
         PseudoElement::FirstLine => 0xF125_71E0,
+        PseudoElement::FirstLetter => 0xF125_71E1,
         PseudoElement::Before => 0xB4E0_0001,
         PseudoElement::After => 0xB4E0_0002,
         PseudoElement::DetailsContent => 0xB4E0_0003,

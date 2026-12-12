@@ -80,6 +80,8 @@ name = "ae-embed"
 version = "0.1.0"
 dependencies = [
  "ae-a11y",
+ "ae-agent",
+ "ae-base",
  "ae-devtools",
  "ae-dom",
  "ae-js-vm",
@@ -342,7 +344,23 @@ name = "ae-shell"
 version = "0.1.0"
 dependencies = [
  "ae-a11y",
+ "ae-base",
+ "ae-codec",
+ "ae-compositor",
+ "ae-css",
+ "ae-dom",
  "ae-embed",
+ "ae-kernel",
+ "ae-layout",
+ "ae-net",
+ "ae-paint",
+ "ae-raster",
+ "ae-render-tree",
+ "ae-runtime",
+ "ae-shell-headless",
+ "ae-style",
+ "ae-text",
+ "ae-url",
 ]
 
 [[package]]
@@ -443,6 +461,7 @@ dependencies = [
 name = "ae-wasm"
 version = "0.1.0"
 dependencies = [
+ "ae-codegen",
  "ae-gc",
 ]
 

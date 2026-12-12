@@ -10,7 +10,7 @@ later.
 
 | Checkout | Branch | Behavior HEAD | Remote |
 | --- | --- | --- | --- |
-| `aux-engine/` | `main` | `ffceabc403`, plus this status note | ahead of origin, not pushed |
+| `aux-engine/` | `main` | `455c293c29`, plus this status note | ahead of origin, not pushed |
 | transfer snapshot | `transfer-snapshot` | copies `aux-engine` | ahead of origin, not pushed |
 
 The nested `aux-engine` repo is the source of truth. The parent
@@ -19,9 +19,10 @@ Commit as `robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`.
 Do not push unless asked. Do not commit `goal-worktrees/`, `worktrees/`, or
 `*.bundle`.
 
-`cargo xtask verify` exited 0 on `819bf2e46d` (2026-12-11, Darwin arm64,
+`cargo xtask verify` exited 0 on `455c293c29` (2026-12-11, Darwin arm64,
 Rust 1.99.0). The log ends with `All Aux Engine verification gates passed.`
-The same gate also passed on `ffceabc403`, `8bb6f19df6`, and `6a43654316`.
+The same gate also passed on `819bf2e46d`, `ffceabc403`, `8bb6f19df6`, and
+`6a43654316`.
 
 ## Node states
 
@@ -85,6 +86,26 @@ Not on the JS surface: HKDF, PBKDF2, Ed25519, X25519, RSA, and ECDSA.
 Ed25519, X25519, RSA, and ECDSA. Several of those primitives already exist
 in `ae-storage`. A 2026-12-02 roadmap sentence that says there is no
 WebCrypto JS surface describes that date, not this commit.
+
+## Network render
+
+`ae-shell-headless render <http-or-https-url> <out.png>` fetches the main
+resource through `HttpClient`. Redirects are followed. The status must be
+200–299 and the content type must be HTML. The body is decoded with
+`ae-encoding` (BOM, transport charset, then the HTML prescan). Subresource
+URLs resolve against that final URL.
+
+Stylesheets, classic scripts, images, and `@font-face` files are fetched
+before `load`, and again after the animation-frame pump. A bad scheme, a
+non-success status, a rejected content type, or a transport error is stored
+on the page. The missing bytes are not replaced with a blank image, an empty
+sheet, or another font. Filesystem renders are unchanged.
+
+`tests/network_page.rs` serves a local page with external CSS, a script, an
+image, and a webfont. Two `render_url` runs and the CLI PNG match
+`tests/golden/network-page.png`. `https://example.com/` produced a non-empty
+PNG on this machine. A non-HTTP URL, a non-HTML type, and a 404 document
+fail the render. This does not accept a roadmap node.
 
 ## Hit testing
 

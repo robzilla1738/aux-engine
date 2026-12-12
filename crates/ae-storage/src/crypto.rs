@@ -75,6 +75,7 @@ use aws_lc_rs::cipher::{
     EncryptionContext, PaddedBlockDecryptingKey, PaddedBlockEncryptingKey, UnboundCipherKey,
 };
 use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512};
+use aws_lc_rs::encoding::{AsBigEndian, AsDer, Curve25519SeedBin, PublicKeyX509Der};
 use aws_lc_rs::hkdf::{self, HKDF_SHA256, HKDF_SHA384, HKDF_SHA512};
 use aws_lc_rs::hmac::{self, HMAC_SHA256, HMAC_SHA384, HMAC_SHA512};
 use aws_lc_rs::iv::FixedLength;
@@ -84,7 +85,7 @@ use aws_lc_rs::rsa::{
     OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, OaepPublicEncryptingKey,
     PrivateDecryptingKey, PublicEncryptingKey,
 };
-use aws_lc_rs::signature::KeyPair as _;
+use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey};
 use aws_lc_rs::{agreement, constant_time, signature};
 
 /// Failure of a `WebCrypto` primitive in this crate.
@@ -1309,6 +1310,17 @@ impl X25519PrivateKey {
             .map_err(|_| CryptoError::InvalidPrivateKey)
     }
 
+    /// Returns the raw 32-byte seed.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if the seed cannot be marshaled, or
+    /// if the marshaled seed is not 32 bytes.
+    pub fn to_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        let seed = AsBigEndian::<Curve25519SeedBin>::as_be_bytes(&self.inner)
+            .map_err(|_| CryptoError::Internal)?;
+        <[u8; 32]>::try_from(seed.as_ref()).map_err(|_| CryptoError::Internal)
+    }
+
     /// Computes the raw 32-byte public key `X25519(k, 9)`.
     ///
     /// # Errors
@@ -1719,6 +1731,44 @@ impl EcdsaP256SigningKey {
         .map_err(|_| CryptoError::InvalidPrivateKey)
     }
 
+    /// Imports an unencrypted PKCS#8 v1 P-256 private key.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidPrivateKey`] when `pkcs8` is not an
+    /// acceptable P-256 private key.
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, CryptoError> {
+        signature::EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::InvalidPrivateKey)
+    }
+
+    /// Generates a random P-256 signing key.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if secure key generation fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        signature::EcdsaKeyPair::generate(&signature::ECDSA_P256_SHA256_FIXED_SIGNING)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::Internal)
+    }
+
+    /// Returns the SEC 1 uncompressed public point `04 || x || y`.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] when the public key is not 65 bytes.
+    pub fn public_key_bytes(&self) -> Result<[u8; 65], CryptoError> {
+        <[u8; 65]>::try_from(self.inner.public_key().as_ref()).map_err(|_| CryptoError::Internal)
+    }
+
+    /// Serializes this key as PKCS#8 v1 DER.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if the key cannot be marshaled.
+    pub fn to_pkcs8(&self) -> Result<Vec<u8>, CryptoError> {
+        let document = self.inner.to_pkcs8v1().map_err(|_| CryptoError::Internal)?;
+        Ok(document.as_ref().to_vec())
+    }
+
     /// Signs `message` with ECDSA P-256 and SHA-256.
     ///
     /// The result is the 64-byte IEEE P1363 encoding `r || s`. `aws-lc-rs`
@@ -1753,6 +1803,171 @@ pub fn ecdsa_p256_sha256_verify(public_key: &[u8], message: &[u8], signature_byt
     signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, public_key)
         .verify(message, signature_bytes)
         .is_ok()
+}
+
+/// Returns the 65-byte uncompressed P-256 point from raw bytes or from SPKI.
+///
+/// A raw key is `04 || x || y`. An SPKI key is the X.509 encoding of that
+/// point on `prime256v1`. Both forms are checked with `aws-lc-rs`.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidPublicKey`] when the bytes are not a P-256
+/// point on the curve.
+pub fn ecdsa_p256_public_point(bytes: &[u8]) -> Result<[u8; 65], CryptoError> {
+    let point = if bytes.len() == 65 {
+        let mut out = [0_u8; 65];
+        out.copy_from_slice(bytes);
+        out
+    } else {
+        ecdsa_spki_point(bytes)?
+    };
+    validate_p256_public(&point)?;
+    if bytes.len() != 65 {
+        validate_p256_public(bytes)?;
+    }
+    Ok(point)
+}
+
+/// Serializes a P-256 point as X.509 `SubjectPublicKeyInfo`.
+///
+/// # Errors
+/// Returns [`CryptoError::InvalidPublicKey`] when `point` is not on the curve,
+/// or [`CryptoError::Internal`] if the accepted point cannot be marshaled.
+pub fn ecdsa_p256_public_spki(point: &[u8; 65]) -> Result<Vec<u8>, CryptoError> {
+    validate_p256_public(point)?;
+    let parsed = ParsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point)
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    let der = AsDer::<PublicKeyX509Der>::as_der(&parsed).map_err(|_| CryptoError::Internal)?;
+    Ok(der.as_ref().to_vec())
+}
+
+fn validate_p256_public(bytes: &[u8]) -> Result<(), CryptoError> {
+    ParsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, bytes)
+        .map(|_| ())
+        .map_err(|_| CryptoError::InvalidPublicKey)
+}
+
+fn rsa_spki_exponent(spki: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let mut outer = Der::new(spki);
+    let body = outer.tlv(0x30)?;
+    if !outer.is_empty() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let mut body = Der::new(body);
+    let _algorithm = body.tlv(0x30)?;
+    let bits = body.tlv(0x03)?;
+    if !body.is_empty() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let Some((&0, pkcs1)) = bits.split_first() else {
+        return Err(CryptoError::InvalidPublicKey);
+    };
+    let mut pkcs1 = Der::new(pkcs1);
+    let inner = pkcs1.tlv(0x30)?;
+    if !pkcs1.is_empty() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let mut inner = Der::new(inner);
+    let _modulus = inner.tlv(0x02)?;
+    let exponent = inner.tlv(0x02)?;
+    if !inner.is_empty() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    unsigned_integer(exponent)
+}
+
+fn unsigned_integer(bytes: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let start = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    if start == bytes.len() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    Ok(bytes[start..].to_vec())
+}
+
+struct Der<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Der<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { rest: input }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], CryptoError> {
+        if self.rest.len() < len {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let (head, tail) = self.rest.split_at(len);
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn length(&mut self) -> Result<usize, CryptoError> {
+        let header = self.take(1)?;
+        let first = header
+            .first()
+            .copied()
+            .ok_or(CryptoError::InvalidPublicKey)?;
+        if first < 0x80 {
+            return Ok(usize::from(first));
+        }
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 3 {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let bytes = self.take(count)?;
+        let mut value = 0_usize;
+        for byte in bytes {
+            value = value
+                .checked_shl(8)
+                .ok_or(CryptoError::Internal)?
+                .checked_add(usize::from(*byte))
+                .ok_or(CryptoError::Internal)?;
+        }
+        if value < 0x80 {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        Ok(value)
+    }
+
+    fn tlv(&mut self, tag: u8) -> Result<&'a [u8], CryptoError> {
+        let actual = self.take(1)?;
+        if actual.first() != Some(&tag) {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let len = self.length()?;
+        self.take(len)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+}
+
+fn ecdsa_spki_point(spki: &[u8]) -> Result<[u8; 65], CryptoError> {
+    let mut outer = Der::new(spki);
+    let body = outer.tlv(0x30)?;
+    if !outer.is_empty() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let mut body = Der::new(body);
+    let _algorithm = body.tlv(0x30)?;
+    let bits = body.tlv(0x03)?;
+    if !body.is_empty() {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let Some((&0, point)) = bits.split_first() else {
+        return Err(CryptoError::InvalidPublicKey);
+    };
+    if point.len() != 65 || point.first() != Some(&0x04) {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let mut out = [0_u8; 65];
+    out.copy_from_slice(point);
+    Ok(out)
 }
 
 const RSA_OAEP_SHA256_OVERHEAD: usize = (32 * 2) + 2;
@@ -1851,6 +2066,33 @@ impl RsaOaepSha256PublicKey {
         self.inner
             .key_size_bytes()
             .saturating_sub(RSA_OAEP_SHA256_OVERHEAD)
+    }
+
+    /// Serializes this key as X.509 `SubjectPublicKeyInfo` DER.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if the key cannot be marshaled.
+    pub fn to_spki(&self) -> Result<Vec<u8>, CryptoError> {
+        let der =
+            AsDer::<PublicKeyX509Der>::as_der(&self.inner).map_err(|_| CryptoError::Internal)?;
+        Ok(der.as_ref().to_vec())
+    }
+
+    /// Modulus length in bits.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if the bit length does not fit in `u32`.
+    pub fn modulus_bits(&self) -> Result<u32, CryptoError> {
+        u32::try_from(self.inner.key_size_bits()).map_err(|_| CryptoError::Internal)
+    }
+
+    /// Public exponent as a big-endian integer without leading zeros.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if this key's SPKI cannot be read.
+    pub fn public_exponent(&self) -> Result<Vec<u8>, CryptoError> {
+        let spki = self.to_spki()?;
+        rsa_spki_exponent(&spki).map_err(|_| CryptoError::Internal)
     }
 
     /// Encrypts `plaintext` with RSA-OAEP SHA-256.
@@ -2374,6 +2616,10 @@ mod tests {
         let first = generated.derive_shared_secret(&generated_public)?;
         let second = generated.derive_shared_secret(&generated_public)?;
         assert_eq!(first, second);
+        let seed = generated.to_bytes()?;
+        let restored = X25519PrivateKey::from_bytes(&seed)?;
+        assert_eq!(restored.public_key_bytes()?, generated_public);
+        assert_eq!(restored.derive_shared_secret(&generated_public)?, first);
         Ok(())
     }
 
@@ -2643,6 +2889,29 @@ mod tests {
             EcdsaP256SigningKey::from_scalar_and_public(&scalar, &wrong_public),
             Err(CryptoError::InvalidPrivateKey)
         ));
+        let pkcs8 = key.to_pkcs8()?;
+        let imported = EcdsaP256SigningKey::from_pkcs8(&pkcs8)?;
+        let point = imported.public_key_bytes()?;
+        assert_eq!(point.as_slice(), public.as_slice());
+        let spki = ecdsa_p256_public_spki(&point)?;
+        assert_eq!(ecdsa_p256_public_point(&spki)?, point);
+        assert_eq!(ecdsa_p256_public_point(&point)?, point);
+        assert!(matches!(
+            ecdsa_p256_public_point(&[0x04; 65]),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+        assert!(matches!(
+            EcdsaP256SigningKey::from_pkcs8(&pkcs8[..16]),
+            Err(CryptoError::InvalidPrivateKey)
+        ));
+        let generated = EcdsaP256SigningKey::generate()?;
+        let generated_public = generated.public_key_bytes()?;
+        let generated_sig = generated.sign(message)?;
+        assert!(ecdsa_p256_sha256_verify(
+            &generated_public,
+            message,
+            &generated_sig
+        ));
         Ok(())
     }
 
@@ -2706,6 +2975,12 @@ mod tests {
             RsaOaepSha256PublicKey::from_spki(&[0x30, 0x00]),
             Err(CryptoError::InvalidPublicKey)
         ));
+        let spki = public.to_spki()?;
+        let reimported = RsaOaepSha256PublicKey::from_spki(&spki)?;
+        let again = reimported.encrypt(message, &label)?;
+        assert_eq!(private.decrypt(&again, &label)?, message);
+        assert_eq!(public.modulus_bits()?, 2048);
+        assert_eq!(public.public_exponent()?, [1, 0, 1]);
         Ok(())
     }
 }

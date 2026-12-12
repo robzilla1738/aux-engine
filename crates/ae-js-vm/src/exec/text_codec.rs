@@ -578,7 +578,10 @@ impl<'gc> Interp<'gc> {
 
     /// A writable `Uint8Array` over `bytes`, using this realm's
     /// `%Uint8Array.prototype%` (WHATWG Encoding §7.4 step 3).
-    fn text_codec_new_uint8_array(&mut self, bytes: Vec<u8>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(super) fn text_codec_new_uint8_array(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let len = bytes.len();
         let handle = self
             .scope

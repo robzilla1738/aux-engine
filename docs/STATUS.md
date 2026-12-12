@@ -10,7 +10,7 @@ later.
 
 | Checkout | Branch | Behavior HEAD | Remote |
 | --- | --- | --- | --- |
-| `aux-engine/` | `main` | `d918d4b967`, plus this status note | `origin/main` |
+| `aux-engine/` | `main` | `7f92181425`, plus this status note | `origin/main` |
 | transfer snapshot | `transfer-snapshot` | copies `aux-engine` | `origin/transfer-snapshot` |
 
 The nested `aux-engine` repo is the source of truth. The parent
@@ -20,10 +20,10 @@ Both branches are published at `github.com/robzilla1738/aux-engine`. Do not
 push unless asked. Do not commit `goal-worktrees/`, `worktrees/`, or
 `*.bundle`.
 
-`cargo xtask verify` exited 0 on `d918d4b967` (2026-12-11, Darwin arm64,
+`cargo xtask verify` exited 0 on `7f92181425` (2026-12-11, Darwin arm64,
 Rust 1.99.0). The log ends with `All Aux Engine verification gates passed.`
-The same gate also passed on `455c293c29`, `819bf2e46d`, `ffceabc403`,
-`8bb6f19df6`, and `6a43654316`.
+The same gate also passed on `d918d4b967`, `455c293c29`, `819bf2e46d`,
+`ffceabc403`, `8bb6f19df6`, and `6a43654316`.
 
 ## Node states
 
@@ -74,10 +74,13 @@ that round-trip bytes the primitive produced:
 - AES-CTR `importKey`, `encrypt`, and `decrypt` (16-byte counter, `length`
   1 through 128, NIST SP 800-38A F.5.1 partial-width vector)
 - `generateKey` for AES-GCM, AES-CBC, and AES-CTR (128, 192, or 256 bits)
-- `exportKey('raw')` for extractable HMAC, AES, HKDF, PBKDF2, and Ed25519
-  keys. A non-extractable key rejects with `InvalidAccessError`. `pkcs8`,
-  `spki`, and `jwk` reject with `NotSupportedError`. Any other format
-  string is a `TypeError`.
+- `exportKey('raw')` for extractable HMAC, AES, HKDF, PBKDF2, Ed25519, and
+  X25519 keys. ECDSA public keys also export `raw` and `spki`; ECDSA
+  private keys export `pkcs8`. RSA-OAEP public keys export `spki` and
+  private keys export `pkcs8`. A non-extractable key rejects with
+  `InvalidAccessError`. `jwk` rejects with `NotSupportedError`. A format
+  the algorithm does not define is `NotSupportedError` or
+  `InvalidAccessError`, and any other format string is a `TypeError`.
 - AES-KW `importKey`, `wrapKey`, and `unwrapKey`. Wrapping uses RFC 3394.
   The key being wrapped must be extractable. Integrity failure on unwrap is
   `OperationError`. `generateKey` also accepts AES-KW at 128, 192, or 256
@@ -85,16 +88,37 @@ that round-trip bytes the primitive produced:
 - HKDF and PBKDF2 `importKey` and `deriveBits` for SHA-256, SHA-384, and
   SHA-512. The HKDF test is RFC 5869 A.1. The PBKDF2 test is one iteration
   of SHA-256 with password `password` and salt `salt`. `length` must be a
-  multiple of 8. SHA-1 derivation and `deriveKey` are not on this surface.
+  multiple of 8. SHA-1 derivation is `NotSupportedError`.
+- `deriveKey` for HKDF, PBKDF2, and X25519. The derived key is HMAC
+  (SHA-256/384/512) or AES-GCM, AES-CBC, AES-CTR, or AES-KW. The base key
+  must include `deriveKey`. The HKDF test signs with the first 32 bytes of
+  the RFC 5869 A.1 output. The PBKDF2 test encrypts with AES-CBC using the
+  first 16 bytes of the one-iteration vector.
 - Ed25519 `importKey('raw')`, `sign`, and `verify`. A 32-byte seed with
   `sign` is the private key. A 32-byte public key with `verify` is the
   public key. The empty-message test is RFC 8032. A bad signature resolves
   to `false`.
+- X25519 `importKey('raw')`, `generateKey`, and `deriveBits`. A 32-byte key
+  with `deriveBits` or `deriveKey` is private. Empty usages are the public
+  key. `deriveBits` of 256 bits, or a null length, is the RFC 7748 shared
+  secret. An all-zero public key is `OperationError`. `generateKey` returns
+  `{ publicKey, privateKey }`.
+- ECDSA P-256 `importKey`, `generateKey`, `sign`, and `verify`. A public key
+  is a raw 65-byte uncompressed point or SPKI. A private key is PKCS#8.
+  The only hash is SHA-256. Verification of the RFC 6979 Appendix A.2.5
+  signature over `sample` is byte-exact. `sign` draws a fresh nonce, so
+  the test signs and then verifies. Other named curves and hashes are
+  `NotSupportedError`.
+- RSA-OAEP SHA-256 `importKey`, `encrypt`, and `decrypt`. A public key is
+  SPKI. A private key is PKCS#8. The decrypt test is Wycheproof
+  `rsa_oaep_2048_sha256_mgf1sha256` tcId 1, an empty message. tcId 12 is
+  invalid padding and rejects with `OperationError`. Encryption is not
+  deterministic; the test encrypts and then decrypts. `wrapKey` is
+  `NotSupportedError`.
 
-Not on the JS surface: X25519, RSA, ECDSA, and `deriveKey`. Several of
-those primitives already exist in `ae-storage`. A 2026-12-02 roadmap
-sentence that says there is no WebCrypto JS surface describes that date,
-not this commit.
+Not on the JS surface: RSASSA-PKCS1, RSA `generateKey`, X25519 `pkcs8` and
+`spki`, and JWK for every algorithm. A 2026-12-02 roadmap sentence that
+says there is no WebCrypto JS surface describes that date, not this commit.
 
 ## Network render
 

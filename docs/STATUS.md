@@ -10,13 +10,14 @@ later.
 
 | Checkout | Branch | Behavior HEAD | Remote |
 | --- | --- | --- | --- |
-| `aux-engine/` | `main` | `d918d4b967`, plus this status note | ahead of origin, not pushed |
-| transfer snapshot | `transfer-snapshot` | copies `aux-engine` | ahead of origin, not pushed |
+| `aux-engine/` | `main` | `d918d4b967`, plus this status note | `origin/main` |
+| transfer snapshot | `transfer-snapshot` | copies `aux-engine` | `origin/transfer-snapshot` |
 
 The nested `aux-engine` repo is the source of truth. The parent
 `transfer-snapshot` commit copies that tree so the workspace root matches.
 Commit as `robzilla1738 <135086771+robzilla1738@users.noreply.github.com>`.
-Do not push unless asked. Do not commit `goal-worktrees/`, `worktrees/`, or
+Both branches are published at `github.com/robzilla1738/aux-engine`. Do not
+push unless asked. Do not commit `goal-worktrees/`, `worktrees/`, or
 `*.bundle`.
 
 `cargo xtask verify` exited 0 on `d918d4b967` (2026-12-11, Darwin arm64,
@@ -73,10 +74,10 @@ that round-trip bytes the primitive produced:
 - AES-CTR `importKey`, `encrypt`, and `decrypt` (16-byte counter, `length`
   1 through 128, NIST SP 800-38A F.5.1 partial-width vector)
 - `generateKey` for AES-GCM, AES-CBC, and AES-CTR (128, 192, or 256 bits)
-- `exportKey('raw')` for extractable HMAC and AES secret keys. A
-  non-extractable key rejects with `InvalidAccessError`. `pkcs8`, `spki`,
-  and `jwk` reject with `NotSupportedError`. Any other format string is a
-  `TypeError`.
+- `exportKey('raw')` for extractable HMAC, AES, HKDF, PBKDF2, and Ed25519
+  keys. A non-extractable key rejects with `InvalidAccessError`. `pkcs8`,
+  `spki`, and `jwk` reject with `NotSupportedError`. Any other format
+  string is a `TypeError`.
 - AES-KW `importKey`, `wrapKey`, and `unwrapKey`. Wrapping uses RFC 3394.
   The key being wrapped must be extractable. Integrity failure on unwrap is
   `OperationError`. `generateKey` also accepts AES-KW at 128, 192, or 256

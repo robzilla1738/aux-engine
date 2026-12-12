@@ -1470,7 +1470,7 @@ fn unit_levels(runs: &[Run], units: &[Unit], direction: BaseDirection) -> Vec<u8
 /// From the highest level down to the lowest odd level, every contiguous
 /// sequence at that level or higher is reversed. Without an odd level the
 /// line paints in logical order.
-fn visual_order(levels: &[u8]) -> Vec<usize> {
+pub(crate) fn visual_order(levels: &[u8]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..levels.len()).collect();
     let Some(lowest) = levels.iter().copied().filter(|level| level % 2 == 1).min() else {
         return order;
@@ -1612,7 +1612,7 @@ pub(crate) fn marker_run(
     Ok(marker)
 }
 
-fn paint_cluster(
+pub(crate) fn paint_cluster(
     cluster: &Cluster,
     pen: &mut f64,
     baseline: f64,

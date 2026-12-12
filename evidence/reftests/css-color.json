@@ -5448,17 +5448,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2904,
+      "actual_non_background_pixels": 42904,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6eba528aefb0137b38686c50591fa42709e04159f081676773f51e2bcea6a71b",
-        "expected": "6eba528aefb0137b38686c50591fa42709e04159f081676773f51e2bcea6a71b"
+        "actual": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab",
+        "expected": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 2904,
+      "expected_non_background_pixels": 42904,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -5470,17 +5470,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2904,
+      "actual_non_background_pixels": 42904,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6eba528aefb0137b38686c50591fa42709e04159f081676773f51e2bcea6a71b",
-        "expected": "6eba528aefb0137b38686c50591fa42709e04159f081676773f51e2bcea6a71b"
+        "actual": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab",
+        "expected": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 2904,
+      "expected_non_background_pixels": 42904,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -5536,17 +5536,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2904,
+      "actual_non_background_pixels": 42904,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "6eba528aefb0137b38686c50591fa42709e04159f081676773f51e2bcea6a71b",
-        "expected": "6eba528aefb0137b38686c50591fa42709e04159f081676773f51e2bcea6a71b"
+        "actual": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab",
+        "expected": "494b0c4ef09cb4ae4e78e6bc66d9a46903e3de7b57dab600f202b564d177eaab"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 2904,
+      "expected_non_background_pixels": 42904,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",

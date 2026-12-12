@@ -98,7 +98,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Reserves a fresh `t<id>` registry key and stores it on the hidden cache.
-    fn dom_event_target_allocate_key(&mut self) -> Result<String, Fail<'gc>> {
+    pub(super) fn dom_event_target_allocate_key(&mut self) -> Result<String, Fail<'gc>> {
         let cache = self.dom_cache_value()?;
         let raw = self.get_str(cache, EVENT_TARGET_NEXT_ID)?;
         let next = self

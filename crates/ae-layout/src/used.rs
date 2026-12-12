@@ -483,8 +483,7 @@ pub(crate) fn anonymous_style(parent: &ComputedStyle) -> ComputedStyle {
 
 /// Anonymous table (CSS 2.2 §17.2.1).
 ///
-/// Inherited longhands come from the parent. `border-spacing` is left unset when
-/// the parent has none, so table layout keeps its 2px initial spacing.
+/// Anonymous tables inherit `border-spacing` without matching HTML table rules.
 pub(crate) fn anonymous_table_style(parent: &ComputedStyle) -> ComputedStyle {
     anonymous_box(parent, "table")
 }

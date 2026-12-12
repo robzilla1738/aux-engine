@@ -544,8 +544,9 @@ impl Recorder<'_> {
                     grid.filter(|_| own.transform == TransformNodeId::ROOT),
                     slot,
                     style,
-                    box_decoration::BoxPaint {
+                    &mut box_decoration::BoxPaint {
                         images: self.images,
+                        text: &mut self.text,
                         canvas_source: self.canvas.map(|canvas| canvas.source),
                     },
                     &mut self.diagnostics,

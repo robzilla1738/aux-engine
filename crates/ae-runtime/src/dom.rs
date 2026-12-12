@@ -1219,6 +1219,10 @@ impl DomHost for RuntimeDomHost {
         self.read_at(index, |document| document.node_name(slot))
     }
 
+    fn update_font_layout(&mut self) -> Result<(), DomHostError> {
+        self.read_host_at(0, |document| self.view.layout(document).map(|_| ()))
+    }
+
     fn handle_of_document(&mut self) -> u64 {
         let root = self.documents[0].borrow().root();
         pack(root)

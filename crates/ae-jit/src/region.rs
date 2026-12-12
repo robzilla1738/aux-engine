@@ -10,8 +10,8 @@
 //! instead of being refused:
 //!
 //! * an arithmetic operand must be an exact int32 (`Guard::Int32`);
-//! * a returned predicate may compare primitive strings or numbers for strict
-//!   equality as its return value (`Guard::StrictEquality`);
+//! * a returned strict comparison may use numeric, string or identity keys
+//!   (`Guard::StrictEquality`). `BigInt` operands deopt for mathematical equality;
 //! * a `GetProp` base must be a plain object whose own data property is an
 //!   exact int32 (`Guard::OwnInt32Property`); a non-plain receiver, an accessor,
 //!   a missing own property, or a wider value bails out and Tier 0 performs the
@@ -635,8 +635,27 @@ fn suffix(
     if branching {
         return suffix_branch(function, func, constants, start, end, goal);
     }
+    // A longer suffix containing only operand loads would guard every
+    // live-in as int32. For e.g. `call() === false` that guard misses the
+    // very type being tested. Let Tier 0 finish the loads and compare the
+    // actual tagged operands at the operator. Keep arithmetic regions intact.
     if goal == Goal::FunctionReturn
-        && let Some(plan) = strict_return(function, func, start)
+        && let Some(comparison) = end.checked_sub(1)
+        && func.ops.get(start..comparison).is_some_and(|loads| {
+            loads.iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Move { .. }
+                        | Op::LoadArg { .. }
+                        | Op::GetName { .. }
+                        | Op::LoadConst { .. }
+                        | Op::LoadBool { .. }
+                        | Op::LoadNull { .. }
+                        | Op::LoadUndef { .. }
+                )
+            })
+        })
+        && let Some(plan) = strict_return(function, func, comparison)
     {
         return Ok(plan);
     }

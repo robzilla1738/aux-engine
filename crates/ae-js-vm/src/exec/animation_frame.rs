@@ -23,7 +23,6 @@
 //! embedding event loop runs it before it dequeues a timer task.
 
 use ae_gc::{Gc, GcError, GcScope};
-use ae_js_bytecode::Program;
 
 use super::exec_run::fail_gc;
 use super::{CallMode, Fail, Interp, Realm, Val, VmError};
@@ -256,97 +255,24 @@ impl Realm {
     /// A callback exception is reported as data, not as an error, because the
     /// frame continues with the remaining callbacks.
     pub fn run_animation_frames(&mut self, now_ms: f64) -> Result<usize, VmError> {
-        let symbols = std::mem::take(&mut self.symbols);
-        let symbol_registry = std::mem::take(&mut self.symbol_registry);
-        let bigints = std::mem::take(&mut self.bigints);
-        let regexp_statics = std::mem::take(&mut self.regexp_statics);
-        let prng = self.prng;
-        let buffer_registry = self.buffer_registry;
-        let program = self.program.clone();
-        let mut web_storage_host = self.web_storage_host.take();
-        let mut dom_host = self.dom_host.take();
-        let mut module_loader = self.module_loader.take();
-        let mut module_byte_loader = self.module_byte_loader.take();
-        let script_referrer = self.script_referrer.clone();
-        let instruction_fuel = self.instruction_fuel;
-        let packed = self.heap.mutate(|scope| {
-            let mut vm = Interp::boot(
-                scope,
-                program,
-                symbols,
-                symbol_registry,
-                bigints,
-                regexp_statics,
-                prng,
-                buffer_registry,
-            )?;
-            vm.web_storage_host = web_storage_host.take();
-            vm.dom_host = dom_host.take();
-            vm.module_loader = module_loader.take();
-            vm.module_byte_loader = module_byte_loader.take();
-            vm.script_referrer = script_referrer;
-            vm.module_parent = Some(vm.lexical);
-            vm.fuel = instruction_fuel;
-            let result = match vm.run_animation_frame_callbacks(now_ms) {
-                Ok(count) => Ok(count),
-                Err(fail) => Err(vm.fail_to_vm(fail)),
-            };
-            let program = std::mem::replace(
-                &mut vm.program,
-                Program {
-                    constants: Vec::new(),
-                    functions: Vec::new(),
-                    main: 0,
-                },
-            );
-            Ok((
-                result,
-                program,
-                vm.symbols,
-                vm.symbol_registry,
-                vm.bigints,
-                vm.regexp_statics,
-                vm.prng,
-                vm.web_storage_host.take(),
-                vm.dom_host.take(),
-                vm.module_loader.take(),
-                vm.module_byte_loader.take(),
-            ))
-        });
-        match packed {
-            Ok((
-                result,
-                program,
-                symbols,
-                symbol_registry,
-                bigints,
-                regexp_statics,
-                prng,
-                host,
-                dom,
-                loader,
-                byte_loader,
-            )) => {
-                self.program = program;
-                self.symbols = symbols;
-                self.symbol_registry = symbol_registry;
-                self.bigints = bigints;
-                self.regexp_statics = regexp_statics;
-                self.prng = prng;
-                self.web_storage_host = host.or(web_storage_host);
-                self.dom_host = dom.or(dom_host);
-                self.module_loader = loader.or(module_loader);
-                self.module_byte_loader = byte_loader.or(module_byte_loader);
-                result
-            }
-            Err(error) => {
-                self.web_storage_host = web_storage_host;
-                self.dom_host = dom_host;
-                self.module_loader = module_loader;
-                self.module_byte_loader = module_byte_loader;
-                Err(error)
-            }
-        }
+        self.run_rendering_update(now_ms).map(|(frames, _)| frames)
+    }
+
+    /// Run frame callbacks, then settle any requested document font layout.
+    /// The second result signals a promise checkpoint that can queue another frame.
+    ///
+    /// # Errors
+    /// Returns the host layout or interpreter failure.
+    pub fn run_rendering_update(&mut self, now_ms: f64) -> Result<(usize, bool), VmError> {
+        self.with_interp(|vm| {
+            let frames = vm
+                .run_animation_frame_callbacks(now_ms)
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            let ready = vm
+                .settle_document_fonts()
+                .map_err(|fail| vm.fail_to_vm(fail))?;
+            Ok((frames, ready))
+        })
     }
 }
 

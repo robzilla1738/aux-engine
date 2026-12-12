@@ -766,6 +766,7 @@ impl StyleResolver {
         let mut style = self.cascade_at(element, pseudo, ancestors, host, shadow, assignments);
         if pseudo.is_none() {
             markers::list_hints(&mut style, element);
+            suppress_unusual_contents(&mut style, element);
         }
         // CSS Display 3 §2.5 and §2.7. Blockify the root itself, never
         // its generated pseudos or an unrelated element sharing the rule path.
@@ -2025,6 +2026,37 @@ fn is_percentage_value(tokens: &[ComponentValue]) -> bool {
             matches!(expr.calc_type(), Ok(ae_css::values::CalcType::Percentage))
         }
         _ => false,
+    }
+}
+
+/// Spec: CSS Display 3 Appendix B.1. These HTML elements cannot expose
+/// their fallback children through unboxing. Resolve after rule sharing so
+/// an ordinary sibling with the same declarations still projects children.
+fn suppress_unusual_contents(style: &mut Arc<ComputedStyle>, element: &impl Element) {
+    use crate::computed::PropertyValue;
+    if matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents")
+        && matches!(
+            element.tag_name().as_str(),
+            "br" | "wbr"
+                | "meter"
+                | "progress"
+                | "canvas"
+                | "embed"
+                | "object"
+                | "audio"
+                | "iframe"
+                | "img"
+                | "video"
+                | "input"
+                | "textarea"
+                | "select"
+        )
+        && element.namespace() == "http://www.w3.org/1999/xhtml"
+    {
+        Arc::make_mut(style).properties.insert(
+            "display".to_owned(),
+            PropertyValue::Keyword("none".to_owned()),
+        );
     }
 }
 

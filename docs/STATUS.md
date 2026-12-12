@@ -1,7 +1,7 @@
 # Current integration status
 
 This page covers the 2026-12-11 integration of [robzilla1738/aux-engine](https://github.com/robzilla1738/aux-engine)
-on top of `7700faa359`. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
+following `74b25054c`. The [roadmap](ROADMAP-EXECUTION-GRAPH.md#current-work-queue)
 lists the next tasks, dependencies and completion checks.
 Its dated measurements and the [Wave 1 handoff](HANDOFF-WAVE1.md) describe
 earlier builds.
@@ -35,7 +35,7 @@ currently targets macOS arm64. Native execution assertions such as
 [the return-path tests](../crates/ae-jit/tests/peak_return.rs) require a
 publisher on each Linux target. Linux x86-64 also needs an instruction backend.
 
-The workspace gate also passed on `7f92181425`, `d918d4b967`, `455c293c29`, `819bf2e46d`,
+The workspace gate also passed on `74b25054c`, `7f92181425`, `d918d4b967`, `455c293c29`, `819bf2e46d`,
 `ffceabc403`, `8bb6f19df6`, and `6a43654316`.
 
 ## Node states
@@ -73,20 +73,22 @@ increases in measured differences even inside an allowed range.
 | Suite | Passed | Pixel-identical | Failed / errors / skipped |
 | --- | ---: | ---: | ---: |
 | [CSS Color](../evidence/reftests/css-color.json) | 267/267 | 266 | 0 / 0 / 0 |
-| [CSS Display](../evidence/reftests/css-display.json) | 60/91 | 60 | 18 / 13 / 0 |
+| [CSS Display](../evidence/reftests/css-display.json) | 67/91 | 67 | 15 / 9 / 0 |
 | [CSS Nesting](../evidence/reftests/css-nesting.json) | 17/17 | 17 | 0 / 0 / 0 |
 | [CSS Shadow](../evidence/reftests/css-shadow.json) | 107/107 | 107 | 0 / 0 / 0 |
 
-Across 482 pairs, 451 pass the pixel check and 450 match exactly.
-Of those passing pairs, 447 have visible content. All four blank
-matches come from CSS Display. One uses a closed `details` element
-and three involve missing SVG text. These matches alone cannot establish
-correct rendering.
+Across 482 pairs, 458 pass the pixel check and 457 match exactly.
+Of the passing pairs, 457 have visible content. The only blank match,
+`display-contents-details-001.html`, compares closed `details` elements.
+It cannot establish correct default summary rendering. Three formerly blank
+SVG text pairs now have 2,400, 6,000 and 1,600 non-background pixels per side.
 
-All 22 `display-contents-dynamic-` pairs match exactly. CSS Display still
-has 18 pixel mismatches and 13 rendering errors. One failing table test
-also throws when it reads `document.fonts.ready`. The other three suites
-reported zero script errors and zero unsupported SVG elements.
+All 22 `display-contents-dynamic-` pairs match exactly. CSS Display gained
+seven exact matches, including the table waiting for font readiness and the
+300×250 image with 75,000 non-background pixels. The 15 mismatches include
+a dynamic table-cell replacement that now renders but differs on 16,800
+pixels. Nine render errors remain. All rendered sides across the four
+suites reported zero script errors and zero unsupported SVG elements.
 
 `clip-opacity-out-of-flow.html` differs by one channel step on 50,000 pixels.
 Its upstream metadata allows one step on up to 60,000 pixels. The five
@@ -152,6 +154,32 @@ executes the fixture scripts for another 12 assertions on detached trees.
   object bounding box coordinates and general paths remain incomplete. Unsupported transforms are reported on the affected
   element. Negative rectangle coordinates and viewport clipping preserve
   the original rounded corners.
+
+[SVG text tests](../crates/ae-shell-headless/tests/svg_text.rs) check
+positioned horizontal text, inherited fills, baseline shifts, hidden and
+boxless spans, uniform viewBox scaling and local text references. The
+checks compare every pixel against expected glyph bounds and paint order.
+Nonuniform scaling, text transforms and filters, general `use` references
+and text paths remain open.
+
+[Replaced element tests](../crates/ae-shell-headless/tests/replaced_elements.rs)
+cover single-image CSS replacement, including dynamic `content: url()`,
+widget sizing and fallback suppression under `display: contents`. Paint
+looks up images by DOM slot even when fragment order differs. The three
+CSS Color tagged and untagged image pairs now each paint the expected
+40,000 green pixels. Their earlier images showed just the instructions.
+Nested documents, missing-image alternative text, multi-item replacement
+and platform button themes remain open.
+
+[Table spacing tests](../crates/ae-shell-headless/tests/table_spacing.rs)
+distinguish the zero CSS initial value from the HTML table rule of 2px.
+Anonymous tables inherit the parent spacing. The rendering loop resolves
+[`document.fonts.ready`](../crates/ae-js-vm/src/exec/dom_fonts.rs) after
+the document view finishes font selection and layout. The [runtime test](../crates/ae-runtime/tests/document_fonts.rs)
+checks promise identity and callback order. The [paint test](../crates/ae-shell-headless/tests/font_ready.rs)
+checks both successful and failed font loads. This covers initial readiness
+for stylesheet fonts. Dynamic `FontFace` registration, load cycles and the
+rest of the `FontFaceSet` API remain open.
 
 [SVG effect tests](../crates/ae-shell-headless/tests/svg_effects.rs)
 compare individual channels with independent expectations for linear
@@ -238,6 +266,10 @@ operation cannot qualify as a returned value. Numeric comparisons account
 for NaN and signed zero. String equality compares UTF-16
 code units until a mismatch or the end.
 The engine reuses the executable mapping across repeated calls.
+Tiers 1 and 3 compare objects by their current heap identities and compare
+symbols, Booleans, null and undefined by their tagged values. Tests cover
+moving collection, proxies and throwing callbacks. BigInt equality falls
+back to the interpreter because different table entries can hold equal values.
 
 The [Test262 check](../tools/evidence/test262_ratchet.py) compares each
 case by tier on macOS arm64. All 1,328 cases across nine directories at
@@ -251,34 +283,34 @@ in every required variant. See the [reproduction guide](EVIDENCE-BUNDLE.md#check
 | [statements/while](../evidence/test262-while-all.json) | 38/38 | 0 | 3 | 0 | 22 |
 | [expressions/less-than](../evidence/test262-less-than-all.json) | 45/45 | 0 | 14 | 0 | 45 |
 | [expressions/modulus](../evidence/test262-modulus-all.json) | 40/40 | 0 | 18 | 0 | 40 |
-| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 68 | 7 | 78 | 74 |
+| [Array.prototype.map](../evidence/test262-array-map-all.json) | 216/216 | 86 | 7 | 99 | 74 |
 | [Array.from](../evidence/test262-array-from-all.json) | 47/47 | 3 | 4 | 3 | 44 |
-| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 81 | 8 | 91 | 71 |
-| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 75 | 9 | 86 | 78 |
-| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 35 | 7 | 46 | 146 |
-| **Total** | **1,328/1,328** | **263** | **76** | **307** | **713** |
+| [Array.prototype.every](../evidence/test262-array-every-all.json) | 218/218 | 99 | 8 | 113 | 71 |
+| [Array.prototype.some](../evidence/test262-array-some-all.json) | 219/219 | 95 | 9 | 109 | 78 |
+| [Array.prototype.filter](../evidence/test262-array-filter-all.json) | 242/242 | 52 | 7 | 68 | 146 |
+| **Total** | **1,328/1,328** | **336** | **76** | **395** | **713** |
 
 The tier columns overlap. Across the original five directories, distinct
-cases with native execution rose from 105 to 129 of 602. The four added
-directories contribute 269 more. Overall, 398 cases executed native code
-in at least one compiler tier, six in all three and 930 in none. Every
+cases with native execution rose from 129 to 147 of 602. The four added
+directories contribute 325 more. Overall, 472 cases executed native code
+in at least one compiler tier, six in all three and 856 in none. Every
 reported divergence involved an unavailable tier. No native mismatch
 was recorded. These counts include compiled helpers or callbacks inside
 interpreted scripts. They cannot establish that an entire built-in or
 the operation named by the test ran natively.
 
-For the 930 cases without native execution, the Tier 3 diagnostics
+For the 856 cases without native execution, the Tier 3 diagnostics
 break down as follows.
 
 | Tier 3 diagnostic | Cases |
 | --- | ---: |
 | Call could not be inlined | 658 |
-| Deoptimized without identifying a specific guard | 193 |
+| Deoptimized without identifying a specific guard | 119 |
 | Async execution required | 60 |
 | Expected parse-time syntax error | 17 |
 | Unsupported control flow | 2 |
 
-The 17 negative tests expect rejection before any code runs. The 193
+The 17 negative tests expect rejection before any code runs. The 119
 deoptimizations need more detailed diagnostics to identify the cause.
 
 ## WebCrypto on `crypto.subtle`

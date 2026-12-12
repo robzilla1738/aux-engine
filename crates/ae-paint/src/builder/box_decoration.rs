@@ -188,9 +188,9 @@ pub(super) struct ItemClip {
     pub items: std::ops::Range<usize>,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct BoxPaint<'a> {
     pub images: Option<&'a crate::display::ImagePaintStore>,
+    pub text: &'a mut super::text::TextDiagnostics,
     pub canvas_source: Option<NodeSlot>,
 }
 
@@ -200,7 +200,7 @@ pub(super) fn emit_box(
     grid: Option<&SharedGridLines>,
     slot: NodeSlot,
     computed: &ComputedStyle,
-    paint: BoxPaint<'_>,
+    paint: &mut BoxPaint<'_>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) -> Vec<ItemClip> {
@@ -248,12 +248,12 @@ pub(super) fn emit_box(
     {
         marker::paint(fragment, rect, computed, slot, diagnostics, items);
     }
-    emit_element_image(rect, computed, slot, images, diagnostics, items);
+    emit_element_image(rect, fragment, slot, images, diagnostics, items);
     emit_canvas_bitmap(fragment, rect, slot, images, diagnostics, items);
     let svg_clip = fragment
         .node
         .and_then(|node| images?.svg.get(&node))
-        .and_then(|fills| emit_svg(rect, fills, slot, diagnostics, items));
+        .and_then(|draws| emit_svg(rect, draws, slot, paint.text, diagnostics, items));
     if let Some(clip) = svg_clip {
         clips.push(clip);
     }
@@ -1231,24 +1231,24 @@ enum BackgroundColor {
     Unresolved,
 }
 
-/// Emits an `img` element's content image over its border box.
+/// Emits the content image for a replaced box. Resources are keyed by
+/// DOM node, while emitted display items retain the fragment slot.
 ///
 /// Spec: CSS Images 3 §5 (replaced content paints over the background but
 /// under borders/outlines in paint order; the caller emits backgrounds
 /// first). A fragment whose slot names no image paints nothing here.
 fn emit_element_image(
     rect: BoxRect,
-    computed: &ComputedStyle,
+    fragment: &Fragment,
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
-    let _ = computed;
     let Some(store) = images else {
         return;
     };
-    let Some(key) = store.by_slot.get(&slot) else {
+    let Some(key) = fragment.node.and_then(|node| store.by_slot.get(&node)) else {
         return;
     };
     let Some(image) = store.by_url.get(key) else {
@@ -1282,8 +1282,9 @@ fn emit_element_image(
 /// viewport's existing display-list context.
 fn emit_svg(
     viewport: BoxRect,
-    fills: &[ae_layout::SvgFill],
+    draws: &[ae_layout::SvgDraw],
     slot: NodeSlot,
+    text: &mut super::text::TextDiagnostics,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) -> Option<ItemClip> {
@@ -1293,7 +1294,25 @@ fn emit_svg(
     };
     let start = items.len();
     let mut overflows = false;
-    for fill in fills {
+    for draw in draws {
+        let fill = match draw {
+            ae_layout::SvgDraw::Fill(fill) => fill,
+            ae_layout::SvgDraw::Text(run) => {
+                // Glyph ink can extend outside its typographic bounds.
+                overflows = true;
+                let fragment = run.placed(viewport.x0, viewport.y0);
+                super::text::emit_text(
+                    &fragment,
+                    slot,
+                    Some(&run.style),
+                    false,
+                    false,
+                    text,
+                    items,
+                );
+                continue;
+            }
+        };
         let (ae_layout::SvgPaint::Solid(rgba), None) = (&fill.paint, &fill.lighting) else {
             if let Some(item) = svg::surface(viewport, fill, slot, diagnostics) {
                 diagnostics.image_items += 1;

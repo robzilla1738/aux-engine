@@ -4718,25 +4718,25 @@ fn misparented_cells_share_an_anonymous_table() -> Result<(), String> {
     let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
         .map_err(|err| err.to_string())?;
     near("root width", laid.fragment_tree.root.rect.width, 200.0)?;
-    near("root height", laid.fragment_tree.root.rect.height, 24.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 20.0)?;
     let tables = kinds(&laid.fragment_tree.root, &FragmentKind::Table);
     if tables.len() != 1 {
         return Err(format!("{} tables", tables.len()));
     }
-    near("table width", tables[0].rect.width, 106.0)?;
-    near("table height", tables[0].rect.height, 24.0)?;
+    near("table width", tables[0].rect.width, 100.0)?;
+    near("table height", tables[0].rect.height, 20.0)?;
     near("table x", tables[0].rect.x, 0.0)?;
     near("table y", tables[0].rect.y, 0.0)?;
     let cells = kinds(&laid.fragment_tree.root, &FragmentKind::TableCell);
     if cells.len() != 2 {
         return Err(format!("{} cells", cells.len()));
     }
-    near("first x", cells[0].rect.x, 2.0)?;
-    near("first y", cells[0].rect.y, 2.0)?;
+    near("first x", cells[0].rect.x, 0.0)?;
+    near("first y", cells[0].rect.y, 0.0)?;
     near("first width", cells[0].rect.width, 40.0)?;
     near("first height", cells[0].rect.height, 20.0)?;
-    near("second x", cells[1].rect.x, 44.0)?;
-    near("second y", cells[1].rect.y, 2.0)?;
+    near("second x", cells[1].rect.x, 40.0)?;
+    near("second y", cells[1].rect.y, 0.0)?;
     near("second width", cells[1].rect.width, 60.0)?;
     near("second height", cells[1].rect.height, 20.0)?;
     Ok(())
@@ -4744,7 +4744,8 @@ fn misparented_cells_share_an_anonymous_table() -> Result<(), String> {
 
 #[test]
 fn misparented_cells_split_around_a_block() -> Result<(), String> {
-    let root_style = styles(&[("display", "block")]);
+    // CSS 2.2 §17.6.1. Anonymous tables inherit their parent’s spacing.
+    let root_style = styles(&[("display", "block"), ("border-spacing", "2px")]);
     let cell = styles(&[
         ("display", "table-cell"),
         ("width", "40px"),
@@ -4811,15 +4812,16 @@ fn display_none_between_cells_does_not_split_the_anonymous_table() -> Result<(),
     if tables.len() != 1 {
         return Err(format!("{} tables", tables.len()));
     }
-    near("table width", tables[0].rect.width, 106.0)?;
-    near("table height", tables[0].rect.height, 24.0)?;
-    near("root height", laid.fragment_tree.root.rect.height, 24.0)?;
+    near("table width", tables[0].rect.width, 100.0)?;
+    near("table height", tables[0].rect.height, 20.0)?;
+    near("root height", laid.fragment_tree.root.rect.height, 20.0)?;
     Ok(())
 }
 
 #[test]
 fn misparented_row_and_cell_share_an_anonymous_table() -> Result<(), String> {
-    let root_style = styles(&[("display", "block")]);
+    // CSS 2.2 §17.6.1. Anonymous tables inherit their parent’s spacing.
+    let root_style = styles(&[("display", "block"), ("border-spacing", "2px")]);
     let row = styles(&[("display", "table-row")]);
     let narrow = styles(&[
         ("display", "table-cell"),
@@ -4876,7 +4878,7 @@ fn misparented_column_generates_an_anonymous_table() -> Result<(), String> {
     if tables.len() != 1 {
         return Err(format!("{} tables", tables.len()));
     }
-    near("table width", tables[0].rect.width, 44.0)?;
+    near("table width", tables[0].rect.width, 40.0)?;
     near("table height", tables[0].rect.height, 0.0)?;
     if !kinds(&laid.fragment_tree.root, &FragmentKind::TableCell).is_empty() {
         return Err("column generated a cell".to_owned());

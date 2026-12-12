@@ -11,7 +11,7 @@
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-1-11.js": {
       "tier0-interpreter": "interpreted",
@@ -29,7 +29,7 @@
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-1-14.js": {
       "tier0-interpreter": "interpreted",
@@ -41,7 +41,7 @@
       "tier0-interpreter": "interpreted",
       "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-1-2.js": {
       "tier0-interpreter": "interpreted",
@@ -447,63 +447,63 @@
     },
     "15.4.4.19-5-10.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-11.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-12.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-13.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-14.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-15.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-16.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-17.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-18.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-19.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-2.js": {
       "tier0-interpreter": "interpreted",
@@ -513,15 +513,15 @@
     },
     "15.4.4.19-5-21.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-22.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-23.js": {
       "tier0-interpreter": "interpreted",
@@ -561,15 +561,15 @@
     },
     "15.4.4.19-5-7.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-5-9.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-6-1.js": {
       "tier0-interpreter": "interpreted",
@@ -735,9 +735,9 @@
     },
     "15.4.4.19-8-c-i-1.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-8-c-i-10.js": {
       "tier0-interpreter": "interpreted",
@@ -801,9 +801,9 @@
     },
     "15.4.4.19-8-c-i-2.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-8-c-i-20.js": {
       "tier0-interpreter": "interpreted",
@@ -939,9 +939,9 @@
     },
     "15.4.4.19-8-c-ii-16.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-8-c-ii-17.js": {
       "tier0-interpreter": "interpreted",
@@ -987,9 +987,9 @@
     },
     "15.4.4.19-8-c-ii-23.js": {
       "tier0-interpreter": "interpreted",
-      "tier1-baseline-jit": "deoptimized",
+      "tier1-baseline-jit": "emitted",
       "tier2-fast-optimizing-jit": "deoptimized",
-      "tier3-peak-optimizing-compiler": "deoptimized"
+      "tier3-peak-optimizing-compiler": "emitted"
     },
     "15.4.4.19-8-c-ii-4.js": {
       "tier0-interpreter": "interpreted",
@@ -1803,139 +1803,7 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "15.4.4.19-5-10.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-11.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-12.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-13.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-14.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-15.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-16.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-17.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-18.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-19.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
         "test_id": "15.4.4.19-5-2.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-21.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-22.js"
       },
       {
         "baseline": "deoptimized",
@@ -1980,28 +1848,6 @@
           "below OSR threshold"
         ],
         "test_id": "15.4.4.19-5-6.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-7.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-9.js"
       },
       {
         "baseline": "deoptimized",
@@ -2297,28 +2143,6 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "15.4.4.19-8-c-i-1.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-8-c-i-2.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
         "test_id": "15.4.4.19-8-c-i-30.js"
       },
       {
@@ -2374,17 +2198,6 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "15.4.4.19-8-c-ii-16.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
         "test_id": "15.4.4.19-8-c-ii-19.js"
       },
       {
@@ -2397,17 +2210,6 @@
           "below OSR threshold"
         ],
         "test_id": "15.4.4.19-8-c-ii-2.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-8-c-ii-23.js"
       },
       {
         "baseline": "deoptimized",
@@ -4231,17 +4033,6 @@
         "test_id": "15.4.4.19-1-1.js"
       },
       {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-1-10.js"
-      },
-      {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
@@ -4262,17 +4053,6 @@
         "test_id": "15.4.4.19-1-12.js"
       },
       {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-1-13.js"
-      },
-      {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
@@ -4281,17 +4061,6 @@
           "below OSR threshold"
         ],
         "test_id": "15.4.4.19-1-14.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-1-15.js"
       },
       {
         "baseline": "unavailable",
@@ -4732,139 +4501,7 @@
           "below OSR threshold",
           "below OSR threshold"
         ],
-        "test_id": "15.4.4.19-5-10.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-11.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-12.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-13.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-14.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-15.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-16.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-17.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-18.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-19.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
         "test_id": "15.4.4.19-5-2.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-21.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-22.js"
       },
       {
         "baseline": "deoptimized",
@@ -4909,28 +4546,6 @@
           "below OSR threshold"
         ],
         "test_id": "15.4.4.19-5-6.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-7.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-5-9.js"
       },
       {
         "baseline": "unavailable",
@@ -5091,28 +4706,6 @@
         "test_id": "15.4.4.19-8-b-7.js"
       },
       {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-8-c-i-1.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-8-c-i-2.js"
-      },
-      {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
@@ -5143,17 +4736,6 @@
         "test_id": "15.4.4.19-8-c-ii-1.js"
       },
       {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-8-c-ii-16.js"
-      },
-      {
         "baseline": "unavailable",
         "compiled_entries": 0,
         "kind": "unavailable",
@@ -5172,17 +4754,6 @@
           "below OSR threshold"
         ],
         "test_id": "15.4.4.19-8-c-ii-2.js"
-      },
-      {
-        "baseline": "deoptimized",
-        "compiled_entries": 0,
-        "completion": "Normal",
-        "kind": "deoptimized",
-        "refusals": [
-          "below OSR threshold",
-          "below OSR threshold"
-        ],
-        "test_id": "15.4.4.19-8-c-ii-23.js"
       },
       {
         "baseline": "unavailable",
@@ -5790,15 +5361,15 @@
       "unavailable": 0
     },
     "tier1-baseline-jit": {
-      "deoptimized": 148,
-      "emitted": 68,
+      "deoptimized": 130,
+      "emitted": 86,
       "emitted_not_passed": 0,
-      "emitted_passed": 68,
+      "emitted_passed": 86,
       "harness_errors": 0,
       "osr": 0,
       "osr_not_passed": 0,
       "osr_passed": 0,
-      "passed": 68,
+      "passed": 86,
       "total": 216,
       "unavailable": 0
     },
@@ -5816,15 +5387,15 @@
       "unavailable": 0
     },
     "tier3-peak-optimizing-compiler": {
-      "deoptimized": 64,
-      "emitted": 78,
+      "deoptimized": 43,
+      "emitted": 99,
       "emitted_not_passed": 0,
-      "emitted_passed": 78,
+      "emitted_passed": 99,
       "harness_errors": 0,
       "osr": 0,
       "osr_not_passed": 0,
       "osr_passed": 0,
-      "passed": 78,
+      "passed": 99,
       "total": 216,
       "unavailable": 74
     }

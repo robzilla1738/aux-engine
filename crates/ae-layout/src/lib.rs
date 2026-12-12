@@ -46,9 +46,9 @@ pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
 pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
 pub use svg::{
-    SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgFill, SvgLayout, SvgLength,
+    SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgDraw, SvgFill, SvgLayout, SvgLength,
     SvgLinearGradient, SvgMeetOrSlice, SvgNode, SvgPaint, SvgPreserveAspectRatio, SvgRect,
-    SvgSizing, SvgSpread, SvgUsedSize, ViewBox, ViewportTransform, layout_svg,
+    SvgSizing, SvgSpread, SvgTextRun, SvgUsedSize, ViewBox, ViewportTransform, layout_svg,
     layout_svg_with_sizing,
 };
 pub use token::BreakToken;

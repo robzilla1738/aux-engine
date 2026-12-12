@@ -624,9 +624,7 @@ fn canvas_fallback_content_generates_no_box() -> TestResult {
 /// The canvas projection does not drop the other replaced-element refusals.
 #[test]
 fn unsupported_replaced_elements_still_refuse() -> TestResult {
-    for name in [
-        "audio", "button", "embed", "iframe", "input", "object", "select",
-    ] {
+    for name in ["audio", "embed", "iframe", "input", "object", "select"] {
         let markup = if name == "input" {
             "<html><body><input type=checkbox></body></html>".to_owned()
         } else if name == "embed" {

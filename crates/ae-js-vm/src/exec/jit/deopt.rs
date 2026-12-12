@@ -64,6 +64,7 @@ use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
 };
 use crate::frame::Registers;
+use crate::value;
 
 use super::JitState;
 use super::property_cache::{
@@ -115,7 +116,7 @@ pub enum Guard {
         /// Leaf argument position fed by this guard.
         arg: u32,
     },
-    /// A returned strict comparison of two primitive Numbers or Strings.
+    /// A returned strict comparison using numeric, string or identity keys.
     /// Its two arguments are private to the comparison. The sole consumers
     /// of that Boolean may be selects whose conditions do not use these keys.
     StrictEquality {
@@ -607,6 +608,7 @@ fn exact_i32(value: f64) -> Option<i32> {
 
 enum EqualityOperand<'gc> {
     Number(f64),
+    Identity(u64),
     String(Gc<'gc, JsCell>),
 }
 
@@ -614,7 +616,8 @@ impl<'gc> EqualityOperand<'gc> {
     /// Spec: ECMA-262 §6.1.4 and §6.1.6.1.13 (Number::equal). Compare
     /// binary64 bits after canonicalizing both signs of zero. A NaN on
     /// either side gets a distinct positive NaN key, so even NaN === NaN
-    /// fails. Strings use negative NaN patterns, disjoint from all numbers.
+    /// fails. Identity keys keep the VM's positive tagged NaNs, outside
+    /// both numeric NaN keys. Strings use disjoint negative NaN patterns.
     /// Their payload packs three exact UTF-16 units, length + 1 (never
     /// zero), and a continuation bit. All keys travel in integer registers.
     fn keys(
@@ -622,7 +625,8 @@ impl<'gc> EqualityOperand<'gc> {
         interp: &Interp<'gc>,
         nan_key: u64,
     ) -> Result<impl Iterator<Item = u64>, Fail<'gc>> {
-        let (mut number, units, text) = match self {
+        let (mut scalar, units, text) = match self {
+            Self::Identity(key) => (Some(key), &[][..], ""),
             Self::Number(value) => {
                 let bits = if value.is_nan() {
                     nan_key
@@ -648,7 +652,7 @@ impl<'gc> EqualityOperand<'gc> {
             if done {
                 return None;
             }
-            if let Some(value) = number.take() {
+            if let Some(value) = scalar.take() {
                 done = true;
                 return Some(value);
             }
@@ -684,8 +688,8 @@ impl<'gc> GuardedEquality<'gc> {
         args: &mut [u64],
     ) -> Result<u64, Fail<'gc>> {
         let first = usize::try_from(self.first_arg).map_err(|_| host("invalid key argument"))?;
-        let left_keys = self.left.keys(interp, 0x7ff8_0000_0000_0000)?;
-        let right_keys = self.right.keys(interp, 0x7ff8_0000_0000_0001)?;
+        let left_keys = self.left.keys(interp, value::CANON_NAN)?;
+        let right_keys = self.right.keys(interp, value::CANON_NAN | 1)?;
         let words = left_keys.zip(right_keys);
         let mut result = None;
         for (a, b) in words {
@@ -1309,16 +1313,35 @@ impl<'gc> Interp<'gc> {
             Ok(value) => value,
             Err(reason) => return Ok(Err(reason)),
         };
-        if let Some(number) = self.as_number(value) {
-            return Ok(Ok((value, EqualityOperand::Number(number))));
-        }
-        if let Some(cell) = value.cell {
+        let operand = if let Some(number) = self.as_number(value) {
+            EqualityOperand::Number(number)
+        } else if let Some(cell) = value.cell {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             if object.kind == KIND_STRING && !object.derived && !object.extensible {
-                return Ok(Ok((value, EqualityOperand::String(cell))));
+                EqualityOperand::String(cell)
+            } else {
+                // Same identity as Interp::strict_eq. Rebuild from the live
+                // capability after any moving collection. The leaf compares
+                // integers in this epoch and never dereferences a heap key.
+                EqualityOperand::Identity(value::heap_bits(cell.compressed().raw()))
             }
-        }
-        Ok(Err(BailoutReason::UnsupportedEqualityOperand { source }))
+        } else if matches!(
+            value::tag_of(value.raw_bits()),
+            Some(
+                value::TAG_UNDEF
+                    | value::TAG_NULL
+                    | value::TAG_FALSE
+                    | value::TAG_TRUE
+                    | value::TAG_SYMBOL
+            )
+        ) {
+            EqualityOperand::Identity(value.raw_bits())
+        } else {
+            // BigInt table IDs are not mathematical values. An uninitialized
+            // binding must also stay on the interpreter's exception path.
+            return Ok(Err(BailoutReason::UnsupportedEqualityOperand { source }));
+        };
+        Ok(Ok((value, operand)))
     }
 
     /// The object cell behind a guard's receiver value, or `None` when the value

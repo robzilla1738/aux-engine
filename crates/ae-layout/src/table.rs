@@ -1737,7 +1737,8 @@ fn border_mode(style: &ComputedStyle) -> Result<BorderModel, LayoutError> {
 
 fn spacing(style: &ComputedStyle, font: f64, root: f64) -> Result<(f64, f64), LayoutError> {
     let Some(value) = style.get("border-spacing") else {
-        return Ok((2.0, 2.0));
+        // CSS 2.2 §17.6.1. The HTML table gutter comes from the UA stylesheet.
+        return Ok((0.0, 0.0));
     };
     match value {
         PropertyValue::LengthPercentage(length) => {

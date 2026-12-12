@@ -43,6 +43,18 @@ use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 
+mod text;
+pub use text::SvgTextRun;
+
+/// Spec: SVG 2 §3.4. Graphics and text share document paint order.
+#[derive(Debug, Clone)]
+pub enum SvgDraw {
+    /// One clipped graphical fill.
+    Fill(Box<SvgFill>),
+    /// A shaped text run with its SVG fill and baseline.
+    Text(Box<SvgTextRun>),
+}
+
 /// Default object width when no intrinsic dimension exists (CSS Images 3 §4.3.1).
 const DEFAULT_OBJECT_WIDTH: f64 = 300.0;
 /// Default object height when no intrinsic dimension exists (CSS Images 3 §4.3.1).

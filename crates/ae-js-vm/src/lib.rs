@@ -1058,6 +1058,14 @@ pub trait DomHost {
     /// The document node's handle. `Document` is always `[SameObject]`.
     fn handle_of_document(&mut self) -> u64;
 
+    /// Finish font selection, resource loading and layout of the active document.
+    ///
+    /// Spec: CSS Font Loading 3 §3.4. A failed face is a settled resource.
+    /// Hosts without a rendering environment cannot perform this update.
+    fn update_font_layout(&mut self) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("No document layout view".into()))
+    }
+
     /// `Document.documentElement`, or `None` when this host has no element child.
     ///
     /// The VM omits the property when this returns `None` instead of exposing

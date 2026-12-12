@@ -2041,6 +2041,7 @@ mod dom_event;
 mod dom_events_options;
 mod dom_events_target;
 mod dom_exception;
+mod dom_fonts;
 mod dom_nodes_attr;
 mod dom_nodes_equality;
 pub(crate) mod dom_nodes_interfaces;

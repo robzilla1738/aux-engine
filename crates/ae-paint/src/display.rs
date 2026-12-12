@@ -93,7 +93,7 @@ pub type UrlResolver = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sy
 ///
 /// The offline renderer decodes each referenced file once (applying any ICC
 /// profile) and shares the pixels between layout intrinsic sizing and paint.
-/// `by_slot` names the `img` element fragments; `resolve_url` maps a raw
+/// `by_slot` identifies replaced elements by DOM node. `resolve_url` maps a raw
 /// `url()` reference (as authored in `background-image`) to a `by_url` key.
 /// An empty store paints no images; every miss is a typed diagnostic, never a
 /// placeholder color.
@@ -101,12 +101,12 @@ pub type UrlResolver = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sy
 pub struct ImagePaintStore {
     /// Decoded pixels by resolved URL key.
     pub by_url: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>>,
-    /// `img` element fragment slots to their image URL key.
+    /// DOM slots of `img` and CSS replacement elements to their image URL keys.
     pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
     /// Resolves a raw `url()` reference to a `by_url` key, or `None`.
     pub resolve_url: Option<UrlResolver>,
-    /// Native SVG fills in paint order, relative to each viewport's CSS box.
-    pub svg: std::collections::HashMap<ae_base::NodeSlot, Vec<ae_layout::SvgFill>>,
+    /// Native SVG shapes and text runs in paint order, local to the viewport.
+    pub svg: std::collections::HashMap<ae_base::NodeSlot, Vec<ae_layout::SvgDraw>>,
     /// Canvas 2D bitmaps keyed by the element's DOM slot.
     ///
     /// Spec: WHATWG HTML, the `canvas` element. Paint scales the bitmap to the

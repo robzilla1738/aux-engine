@@ -384,7 +384,7 @@ struct PageImages {
 
 /// Decodes every raster image the page references.
 ///
-/// Walks `img[src]` elements and computed `background-image` URLs, resolving
+/// Walks `img[src]` elements and computed `content` and background URLs, resolving
 /// each through the file roots. PNG decodes through `ae-codec` with any
 /// embedded ICC profile applied; anything else stays unloadable and keeps
 /// the typed refusal its use site always produced.
@@ -413,7 +413,7 @@ fn load_page_images(
         }
         Some(key)
     };
-    collect_img_urls(document, &mut load_url, &mut by_slot)?;
+    collect_img_urls(document, Some(styles), &mut load_url, &mut by_slot)?;
     for style in styles.map().values() {
         for property in ["background-image", "background"] {
             let Some(value) = style.get(property) else {
@@ -433,13 +433,15 @@ fn load_page_images(
             intrinsic.insert(*slot, (image.width, image.height));
         }
     }
+    let mut canvas = collect_canvas_bitmaps(document);
+    canvas.retain(|slot, _| !by_slot.contains_key(slot));
     Ok(PageImages {
         intrinsic,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             by_slot,
             resolve_url: loader.map(PageLoader::url_resolver),
-            canvas: collect_canvas_bitmaps(document),
+            canvas,
             svg: std::collections::HashMap::new(),
         },
     })
@@ -498,15 +500,30 @@ fn first_page_url(tokens: &[ae_css::ComponentValue]) -> Option<String> {
     None
 }
 
-/// Records `img[src]` URL keys by DOM slot for paint.
+/// Spec: CSS Content 3 §1. An HTML element's replacement image wins over
+/// its own source. Unboxing discards the replacement along with the box.
 fn collect_img_urls(
     document: &Document,
+    styles: Option<&ae_render_tree::StyleMap>,
     load_url: &mut dyn FnMut(&str) -> Option<String>,
     by_slot: &mut std::collections::HashMap<NodeSlot, String>,
 ) -> Result<(), DomError> {
     document.visit_shadow_including_elements(|node, _| {
-        if document.element_local_name(node)? == "img"
-            && let Some(src) = document.attribute(node, "src")?
+        // The pre-script preload pass has no cascade and fetches native sources.
+        let style = styles.and_then(|map| map.style(node));
+        if document.element_namespace_uri(node)? != Some("http://www.w3.org/1999/xhtml")
+            || matches!(style.and_then(|s| s.get("display")), Some(ae_style::PropertyValue::Keyword(display)) if matches!(display.as_str(), "none" | "contents"))
+        {
+            return Ok(());
+        }
+        let source = if let Some(url) = style.and_then(|s| s.replacement_url()) {
+            Some(url)
+        } else if document.element_local_name(node)? == "img" {
+            document.attribute(node, "src")?
+        } else {
+            None
+        };
+        if let Some(src) = source.filter(|src| !src.is_empty())
             && let Some(key) = load_url(src)
         {
             by_slot.insert(node, key);
@@ -751,6 +768,7 @@ fn prefetch_images(document: &Document, loader: &dyn PageLoader) -> Result<(), D
     let mut ignored = std::collections::HashMap::new();
     collect_img_urls(
         document,
+        None,
         &mut |src| loader.read_bytes(src).map(|_| src.to_owned()),
         &mut ignored,
     )
@@ -956,8 +974,9 @@ fn render_document(
         inline_styles,
         ..
     } = cascade;
-    let svg = ae_runtime::dom::svg::layout_viewports(document, &styles, &laid.fragment_tree)
-        .map_err(RenderError::Layout)?;
+    let svg =
+        ae_runtime::dom::svg::layout_viewports(document, &styles, &laid.fragment_tree, &fonts)
+            .map_err(RenderError::Layout)?;
     image_store.paint.svg = svg.fills;
     let layout_root = laid.fragment_tree.root.rect;
     let (width, height) = canvas_size(layout_root, base)?;

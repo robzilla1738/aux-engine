@@ -2,8 +2,8 @@
 //! Pseudo boxes originate at the control and never mutate its light DOM.
 
 use super::{
-    Builder, LayoutTreeError, OwnedElement, OwnedNode, OwnedText, is_auto_size, is_display_none,
-    is_initial_inline,
+    Builder, LayoutTreeError, OwnedElement, OwnedNode, OwnedText, adjust_atomic_display,
+    is_auto_size, is_display_none,
 };
 use ae_base::NodeSlot;
 use ae_css::values::{LengthPercentage, LengthUnit};
@@ -20,12 +20,7 @@ impl Builder<'_> {
         display: ControlDisplay,
     ) -> Result<OwnedElement, LayoutTreeError> {
         let mut style = style.clone();
-        if is_initial_inline(style.properties.get("display")) {
-            style.properties.insert(
-                "display".into(),
-                PropertyValue::Keyword("inline-block".into()),
-            );
-        }
+        adjust_atomic_display(&mut style);
         let text_node = |data| {
             OwnedNode::Text(OwnedText {
                 node,

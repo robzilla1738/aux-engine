@@ -44,15 +44,15 @@
 //!
 //! # Known gaps, stated rather than approximated
 //!
-//! - Other HTML replaced elements (`img` without a decoded resource, checkboxes,
+//! - Other HTML replaced elements (`img` with an undecoded source, checkboxes,
 //!   `iframe`, `embed`, `object`, and `audio`) return `Unsupported`. An SVG-namespace
 //!   `svg` establishes an atomic viewport. [`super::svg`] resolves its geometry
 //!   against the actual CSS box after layout.
 //! - `wbr` returns `Unsupported`: `ae_layout` has no soft wrap opportunity, so keeping
 //!   it as an empty inline would silently drop the opportunity. `br` is a forced line
 //!   break and is projected.
-//! - Non-`normal`/`none` `content` on an element returns `Unsupported`; CSS Content 3 §1
-//!   says such a value replaces the element's contents with generated boxes.
+//! - CSS Content 3 §1 replacement supports a single decoded image on HTML elements.
+//!   Other non-`normal`/`none` values on an element return `Unsupported`.
 //!   `::before` and `::after` with a string `content` (including `""`) are projected
 //!   as child boxes. `open-quote` and other non-string values are not.
 //! - Open and closed shadow roots project their own children. Named slots
@@ -86,8 +86,8 @@ use ae_text::FontSet;
 /// An HTML `canvas` is not in this list: it is projected as an atomic box at its bitmap
 /// size. `svg` names an HTML-namespace element only. A real `<svg>` is in the SVG
 /// namespace, so this list does not see it.
-const REPLACED_ELEMENTS: [&str; 9] = [
-    "audio", "button", "embed", "iframe", "img", "input", "object", "select", "svg",
+const REPLACED_ELEMENTS: [&str; 8] = [
+    "audio", "embed", "iframe", "img", "input", "object", "select", "svg",
 ];
 
 /// Default canvas bitmap width, in CSS pixels. WHATWG HTML, the `canvas` element.
@@ -296,11 +296,11 @@ impl LayoutArena {
         Self::build_with_images(document, styles, fonts, &std::collections::HashMap::new())
     }
 
-    /// Projects with pre-decoded `img` intrinsic sizes (keyed by DOM slot).
+    /// Projects with pre-decoded intrinsic sizes (keyed by DOM slot).
     ///
-    /// An `img` with an entry renders as an atomic inline-block at its
-    /// intrinsic size; without one it keeps the typed refusal, exactly like
-    /// [`Self::build`].
+    /// An entry supplies the dimensions of the CSS replacement image or,
+    /// absent replacement, the native `img` source. An undecoded URL keeps
+    /// the typed refusal from [`Self::build`].
     ///
     /// # Errors
     /// Same as [`Self::build`].
@@ -396,7 +396,7 @@ impl LayoutArena {
 struct Builder<'a> {
     document: &'a Document,
     styles: &'a StyleMap,
-    /// Intrinsic sizes of decoded `img` resources, keyed by DOM slot.
+    /// Intrinsic sizes of decoded image resources, keyed by DOM slot.
     images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
     hidden: usize,
 }
@@ -418,11 +418,33 @@ impl Builder<'_> {
     ) -> Result<OwnedElement, LayoutTreeError> {
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
-        if html
-            && name == "img"
-            && let Some(replaced) = self.replaced_image(slot, &style)
-        {
-            return Ok(replaced);
+        if let Some(value) = generated_content(&style) {
+            if html
+                && style.replacement_url().is_some()
+                && let Some(replaced) = self.replaced_image(slot, &style)
+            {
+                return Ok(replaced);
+            }
+            return Err(unsupported("content", &value));
+        }
+        if html && name == "img" {
+            if let Some(replaced) = self.replaced_image(slot, &style) {
+                return Ok(replaced);
+            }
+            // WHATWG HTML §4.8.4. With no image request and no alternative
+            // text, there is no intrinsic ink. Explicit CSS sizes still apply.
+            if self
+                .document
+                .attribute(slot, "src")?
+                .is_none_or(str::is_empty)
+                && self.document.attribute(slot, "srcset")?.is_none()
+                && self
+                    .document
+                    .attribute(slot, "alt")?
+                    .is_none_or(str::is_empty)
+            {
+                return Ok(atomic_replaced("img", slot, &style, 0.0, 0.0));
+            }
         }
         if name == "svg"
             && self.document.element_namespace_uri(slot)? == Some(super::SVG_NAMESPACE_URI)
@@ -441,9 +463,6 @@ impl Builder<'_> {
         if html {
             reject_unsupported_element(&name)?;
         }
-        if let Some(value) = generated_content(&style) {
-            return Err(unsupported("content", &value));
-        }
         let children = self.children(slot)?;
         let mut element = OwnedElement {
             name,
@@ -453,6 +472,11 @@ impl Builder<'_> {
         };
         if html && element.name == "fieldset" {
             self.fieldset_boxes(&mut element)?;
+        }
+        if html && element.name == "button" {
+            // WHATWG HTML §15.5.2. Buttons form block containers even
+            // when their outside display is inline. Keep the label boxes.
+            adjust_atomic_display(Arc::make_mut(&mut element.style));
         }
         table_boxes::normalize(&mut element);
         wrap_flex_grid_text(&mut element);
@@ -566,7 +590,7 @@ impl Builder<'_> {
         Ok(viewport)
     }
 
-    /// Projects a decoded `img` as an atomic inline-block with its intrinsic size.
+    /// Projects a decoded `img` or CSS Content 3 §1 replacement image.
     ///
     /// Spec: WHATWG HTML §4.8.4 (`img` is a replaced element), CSS 2.2 §9.2.1
     /// (atomic inline-level boxes). The intrinsic size comes from the decoded
@@ -663,13 +687,22 @@ impl Builder<'_> {
         {
             return Ok(());
         }
+        let boxless = matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents");
         let mut content = Vec::new();
         let mut cursor = self.document.first_child(parent)?;
         while let Some(node) = cursor {
             if Some(node) != summary {
-                self.child(node, None, &mut content)?;
+                self.child(
+                    node,
+                    boxless.then_some((parent, style.as_ref())),
+                    &mut content,
+                )?;
             }
             cursor = self.document.next_sibling(node)?;
+        }
+        if boxless {
+            children.extend(content);
+            return Ok(());
         }
         children.push(OwnedNode::Element(OwnedElement {
             name: "details-content".to_owned(),
@@ -753,6 +786,14 @@ impl Builder<'_> {
                 // children and generated content without a principal box.
                 if matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents")
                 {
+                    // CSS Display 3 Appendix B.2. An outermost SVG is a
+                    // replaced element. Its descendants cannot become HTML boxes.
+                    if self.document.element_namespace_uri(slot)? == Some(super::SVG_NAMESPACE_URI)
+                        && self.document.element_local_name(slot)? == "svg"
+                    {
+                        self.hidden += 1;
+                        return Ok(());
+                    }
                     return self.append_children(slot, Some(&style), children);
                 }
                 children.push(OwnedNode::Element(self.element(slot, style)?));
@@ -890,9 +931,8 @@ fn anonymous_style(container: &ComputedStyle, display: &str) -> Arc<ComputedStyl
 
 /// An atomic replaced box with no children.
 ///
-/// `inline` (the initial and UA value for `img` and `canvas`) becomes
-/// `inline-block` so the box takes a size. Every other `display` is left to
-/// layout. A cascaded size that is not `auto` wins; an `auto` axis takes the
+/// Inline and layout-internal boxes become atomic before table fixup.
+/// A cascaded size that is not `auto` wins; an `auto` axis takes the
 /// intrinsic size.
 fn atomic_replaced(
     name: &str,
@@ -902,15 +942,7 @@ fn atomic_replaced(
     height: f64,
 ) -> OwnedElement {
     let mut owned = (**style).clone();
-    // The initial `display` is `inline` and is often absent from the computed map.
-    // A replaced box with that value is atomic: the UA `img` rule stores the keyword,
-    // and a `canvas` with no author `display` does not.
-    if is_initial_inline(owned.properties.get("display")) {
-        owned.properties.insert(
-            "display".to_owned(),
-            PropertyValue::Keyword("inline-block".to_owned()),
-        );
-    }
+    adjust_atomic_display(&mut owned);
     if is_auto_size(owned.properties.get("width")) {
         owned.properties.insert(
             "width".to_owned(),
@@ -948,12 +980,22 @@ fn canvas_bitmap_px(
         .unwrap_or(default_px))
 }
 
-/// Whether `display` is the initial value `inline`, including when the map omits it.
-fn is_initial_inline(value: Option<&PropertyValue>) -> bool {
-    match value {
+/// Spec: CSS Display 3 §§2.1, 2.4. Internal table/ruby roles on a replaced
+/// element or widget have the used value inline. Represent that atomic
+/// inline as an inline-block in layout, without changing computed style.
+fn adjust_atomic_display(style: &mut ComputedStyle) {
+    let atomic = match style.get("display") {
         None => true,
-        Some(PropertyValue::Keyword(keyword)) => keyword == "inline",
-        Some(_) => false,
+        Some(PropertyValue::Keyword(display)) => {
+            display == "inline" || display.starts_with("table-") || display.starts_with("ruby-")
+        }
+        _ => false,
+    };
+    if atomic {
+        style.properties.insert(
+            "display".to_owned(),
+            PropertyValue::Keyword("inline-block".to_owned()),
+        );
     }
 }
 
@@ -1027,8 +1069,7 @@ fn reject_unsupported_element(name: &str) -> Result<(), LayoutTreeError> {
 /// The serialized `content` value that replaces an element's contents, if any.
 ///
 /// Spec: CSS Content 3 §1 — on an element `normal` and `none` both behave as `contents`;
-/// every other value replaces the element's contents with generated boxes, which this
-/// milestone cannot build.
+/// every other value replaces the element's contents with generated boxes.
 fn generated_content(style: &ComputedStyle) -> Option<String> {
     match style.get("content")? {
         PropertyValue::Keyword(keyword) if keyword == "normal" || keyword == "none" => None,

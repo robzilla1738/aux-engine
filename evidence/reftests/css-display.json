@@ -1,9 +1,9 @@
 {
-  "errors": 13,
+  "errors": 9,
   "executed": 91,
-  "failed": 18,
+  "failed": 15,
   "harness": "aux-engine/wpt-reftest-runner",
-  "passed": 60,
+  "passed": 67,
   "policy": {
     "background": "#ffffff",
     "channel_threshold": 0,
@@ -243,18 +243,25 @@
       "threshold": 0
     },
     {
+      "actual_non_background_pixels": 2552,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 0,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
+        "actual": "c9c7bcad25ab67f363c6cdcedfabba889c0f79bb9374949965b43b0db06b7ff0",
         "expected": "c9c7bcad25ab67f363c6cdcedfabba889c0f79bb9374949965b43b0db06b7ff0"
       },
+      "differing_pixels": 0,
       "expected_non_background_pixels": 2552,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
       "name": "display-contents-details.html",
       "pixel_budget": 0,
-      "reason": "actual: unsupported layout value display: contents",
-      "status": "error",
+      "status": "pass",
       "threshold": 0
     },
     {
@@ -654,17 +661,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2666,
+      "actual_non_background_pixels": 2607,
       "actual_script_errors": 0,
       "actual_scripts_executed": 2,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7b2241ee57fcf1267c2bddeedfed324d066c40bcedb830752ad76255a6e10890",
-        "expected": "7b2241ee57fcf1267c2bddeedfed324d066c40bcedb830752ad76255a6e10890"
+        "actual": "958bd13af864bdf3f439a8ec42343862181e5d2f161adbc46d88f069b3bb536d",
+        "expected": "958bd13af864bdf3f439a8ec42343862181e5d2f161adbc46d88f069b3bb536d"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 2666,
+      "expected_non_background_pixels": 2607,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -676,17 +683,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2666,
+      "actual_non_background_pixels": 2607,
       "actual_script_errors": 0,
       "actual_scripts_executed": 2,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7b2241ee57fcf1267c2bddeedfed324d066c40bcedb830752ad76255a6e10890",
-        "expected": "7b2241ee57fcf1267c2bddeedfed324d066c40bcedb830752ad76255a6e10890"
+        "actual": "958bd13af864bdf3f439a8ec42343862181e5d2f161adbc46d88f069b3bb536d",
+        "expected": "958bd13af864bdf3f439a8ec42343862181e5d2f161adbc46d88f069b3bb536d"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 2666,
+      "expected_non_background_pixels": 2607,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -1319,67 +1326,65 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2880,
+      "actual_non_background_pixels": 2247,
       "actual_script_errors": 0,
       "actual_scripts_executed": 1,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "c70e3152ad8b922d527b9283edb767e1c82b509c78a401bf06a6506a38a35d92",
+        "actual": "61a3bf111836bc0e99e8c9134af22947e0ce3b19d123060a106fc497d0385c34",
         "expected": "61a3bf111836bc0e99e8c9134af22947e0ce3b19d123060a106fc497d0385c34"
       },
-      "differing_pixels": 633,
+      "differing_pixels": 0,
       "expected_non_background_pixels": 2247,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 255,
+      "max_channel_delta": 0,
       "name": "display-contents-suppression-dynamic-001.html",
       "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (633 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2452,
+      "actual_non_background_pixels": 2506,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
-      "actual_unsupported_svg_elements": 5,
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "20f535110529f7709f22969cedcb67f39e39444b71e3abac2b5c7d054ea56eee",
-        "expected": "31a3c3049ca2807c07d2aa735aaf3ab1e4c9e9d617b244f9c8db3178f6456005"
-      },
-      "differing_pixels": 288,
-      "expected_non_background_pixels": 2164,
-      "expected_script_errors": 0,
-      "expected_scripts_executed": 0,
-      "expected_size": "800x600",
-      "expected_unsupported_svg_elements": 4,
-      "max_channel_delta": 255,
-      "name": "display-contents-svg-elements.html",
-      "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (288 differing pixels)",
-      "status": "fail",
-      "threshold": 0
-    },
-    {
-      "actual_non_background_pixels": 0,
-      "actual_script_errors": 0,
-      "actual_scripts_executed": 0,
-      "actual_size": "800x600",
-      "actual_unsupported_svg_elements": 1,
-      "artifact_hashes": {
-        "actual": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8",
-        "expected": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+        "actual": "4abc920a2b8e12775c4d96497fedb94f196a2a81e9474c02132b68da11b4958b",
+        "expected": "4abc920a2b8e12775c4d96497fedb94f196a2a81e9474c02132b68da11b4958b"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 0,
+      "expected_non_background_pixels": 2506,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
-      "expected_unsupported_svg_elements": 1,
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
+      "name": "display-contents-svg-elements.html",
+      "pixel_budget": 0,
+      "status": "pass",
+      "threshold": 0
+    },
+    {
+      "actual_non_background_pixels": 2400,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 0,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "b03a9140951c85702288b9c1d449d6b40f1b9f8edc69c82cbc22c46f3931625e",
+        "expected": "b03a9140951c85702288b9c1d449d6b40f1b9f8edc69c82cbc22c46f3931625e"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 2400,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "display-contents-svg-tspan-baseline-shift.html",
       "pixel_budget": 0,
@@ -1387,21 +1392,21 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 0,
+      "actual_non_background_pixels": 6000,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
-      "actual_unsupported_svg_elements": 1,
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8",
-        "expected": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+        "actual": "fca4233b8c5abf248a0e3483a5a47328d8aec5409bdb5729a01961c4afa01be7",
+        "expected": "fca4233b8c5abf248a0e3483a5a47328d8aec5409bdb5729a01961c4afa01be7"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 0,
+      "expected_non_background_pixels": 6000,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
-      "expected_unsupported_svg_elements": 1,
+      "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "display-contents-svg-tspan-text-fill.html",
       "pixel_budget": 0,
@@ -1409,17 +1414,17 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2666,
+      "actual_non_background_pixels": 2607,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "7b2241ee57fcf1267c2bddeedfed324d066c40bcedb830752ad76255a6e10890",
-        "expected": "7b2241ee57fcf1267c2bddeedfed324d066c40bcedb830752ad76255a6e10890"
+        "actual": "958bd13af864bdf3f439a8ec42343862181e5d2f161adbc46d88f069b3bb536d",
+        "expected": "958bd13af864bdf3f439a8ec42343862181e5d2f161adbc46d88f069b3bb536d"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 2666,
+      "expected_non_background_pixels": 2607,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
@@ -1454,25 +1459,24 @@
     },
     {
       "actual_non_background_pixels": 43268,
-      "actual_script_errors": 1,
+      "actual_script_errors": 0,
       "actual_scripts_executed": 2,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "efe49012069514a05533ffffa58513add9bd7bd4033bd052e116cffa201e0aff",
+        "actual": "f109cfe3ee348641e3dc64c37a5ca3aedca445a67bdc0cf679ccb58c2c55cb65",
         "expected": "f109cfe3ee348641e3dc64c37a5ca3aedca445a67bdc0cf679ccb58c2c55cb65"
       },
-      "differing_pixels": 4600,
+      "differing_pixels": 0,
       "expected_non_background_pixels": 43268,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 255,
+      "max_channel_delta": 0,
       "name": "display-contents-table-003.html",
       "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (4600 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
@@ -1619,26 +1623,25 @@
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 2860,
+      "actual_non_background_pixels": 2552,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
       "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "ec5062fb9f1b4dff2dc900a30d8517b5c273659d9ed6ba5de05e7b01b97bf784",
+        "actual": "c9c7bcad25ab67f363c6cdcedfabba889c0f79bb9374949965b43b0db06b7ff0",
         "expected": "c9c7bcad25ab67f363c6cdcedfabba889c0f79bb9374949965b43b0db06b7ff0"
       },
-      "differing_pixels": 599,
+      "differing_pixels": 0,
       "expected_non_background_pixels": 2552,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
-      "max_channel_delta": 255,
+      "max_channel_delta": 0,
       "name": "display-contents-unusual-html-elements-none.html",
       "pixel_budget": 0,
-      "reason": "channel delta 255 exceeds threshold 0 (599 differing pixels)",
-      "status": "fail",
+      "status": "pass",
       "threshold": 0
     },
     {
@@ -1795,7 +1798,7 @@
     {
       "name": "display-inline-on-block-container.html",
       "pixel_budget": 0,
-      "reason": "actual: unsupported layout input element: button",
+      "reason": "actual: unsupported layout value font-size: 0",
       "status": "error",
       "threshold": 0
     },
@@ -1815,36 +1818,43 @@
       "threshold": 0
     },
     {
+      "actual_non_background_pixels": 75000,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 1,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "expected": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+        "actual": "c1b483a2be515f427266545d4782f171a81ea2e317a0cedc0e30f19051785960",
+        "expected": "c1b483a2be515f427266545d4782f171a81ea2e317a0cedc0e30f19051785960"
       },
-      "expected_non_background_pixels": 0,
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 75000,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
       "name": "display-none-inline-img.html",
       "pixel_budget": 0,
-      "reason": "actual: unsupported layout input element: img",
-      "status": "error",
+      "status": "pass",
       "threshold": 0
     },
     {
-      "actual_non_background_pixels": 0,
+      "actual_non_background_pixels": 1600,
       "actual_script_errors": 0,
       "actual_scripts_executed": 0,
       "actual_size": "800x600",
-      "actual_unsupported_svg_elements": 1,
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
-        "actual": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8",
-        "expected": "4ed1dc127faad17c8d08076a8da93fb69ba14629c0564ff4e94ac00c9e2326a8"
+        "actual": "2c30cbe9c2850c2f06457f7af1131a70b5811e580636b7b05a47421591597db2",
+        "expected": "2c30cbe9c2850c2f06457f7af1131a70b5811e580636b7b05a47421591597db2"
       },
       "differing_pixels": 0,
-      "expected_non_background_pixels": 0,
+      "expected_non_background_pixels": 1600,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
-      "expected_unsupported_svg_elements": 1,
+      "expected_unsupported_svg_elements": 0,
       "max_channel_delta": 0,
       "name": "display-on-svg-text-content-element.html",
       "pixel_budget": 0,
@@ -1852,25 +1862,48 @@
       "threshold": 0
     },
     {
+      "actual_non_background_pixels": 43268,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 2,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
       "artifact_hashes": {
+        "actual": "3f89124cd61a5dc3d20faa3ccf572c9e8c6be014ecbde0f67846628c849c9073",
         "expected": "f109cfe3ee348641e3dc64c37a5ca3aedca445a67bdc0cf679ccb58c2c55cb65"
       },
+      "differing_pixels": 16800,
       "expected_non_background_pixels": 43268,
       "expected_script_errors": 0,
       "expected_scripts_executed": 0,
       "expected_size": "800x600",
       "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 255,
       "name": "display-table-cell-dynamic-replaced.html",
       "pixel_budget": 0,
-      "reason": "actual: unsupported layout input content: url(\"../support/1x1-green.png\")",
-      "status": "error",
+      "reason": "channel delta 255 exceeds threshold 0 (16800 differing pixels)",
+      "status": "fail",
       "threshold": 0
     },
     {
+      "actual_non_background_pixels": 4600,
+      "actual_script_errors": 0,
+      "actual_scripts_executed": 0,
+      "actual_size": "800x600",
+      "actual_unsupported_svg_elements": 0,
+      "artifact_hashes": {
+        "actual": "e5aed660ec2f2a49bd619dae2e6fd623cc024e6a473ed159b8bb8a4aa821f814",
+        "expected": "e5aed660ec2f2a49bd619dae2e6fd623cc024e6a473ed159b8bb8a4aa821f814"
+      },
+      "differing_pixels": 0,
+      "expected_non_background_pixels": 4600,
+      "expected_script_errors": 0,
+      "expected_scripts_executed": 0,
+      "expected_size": "800x600",
+      "expected_unsupported_svg_elements": 0,
+      "max_channel_delta": 0,
       "name": "display-table-cell-on-button.html",
       "pixel_budget": 0,
-      "reason": "actual: unsupported layout input element: button",
-      "status": "error",
+      "status": "pass",
       "threshold": 0
     },
     {

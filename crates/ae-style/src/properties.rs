@@ -164,7 +164,7 @@ fn is_color(values: &[ComponentValue]) -> bool {
 ///
 /// Spec: CSS Tables 3 §2.4. Unitless zero counts as a length; anything else
 /// (percentages, keywords, functions that are not `calc()`) is rejected so
-/// the declaration drops and the initial `2px` spacing applies.
+/// the declaration drops out of the cascade.
 fn is_border_spacing(values: &[ComponentValue]) -> bool {
     let items: Vec<&ComponentValue> = values
         .iter()

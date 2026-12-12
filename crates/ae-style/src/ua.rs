@@ -102,7 +102,10 @@ input[type=file i] { border: none; padding: 0; background-color: transparent; }
 ::file-selector-button { display: inline-block; border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: black; }
 fieldset { display: block; margin-inline: 2px; padding-block: 0.35em; padding-inline: 0.75em; }
 legend { display: block; padding-inline: 2px; }
-button { cursor: default; }
+button {
+  cursor: default; box-sizing: border-box; text-align: center;
+  border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: black;
+}
 img { display: inline; }
 noscript { display: inline; }
 ";

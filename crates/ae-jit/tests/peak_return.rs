@@ -251,17 +251,51 @@ fn sparse_array_callbacks_count_actual_returns_in_both_modes() -> Result<(), Err
 }
 
 #[test]
+fn strict_identity_keys_recheck_both_bindings_without_coercion() -> Result<(), Error> {
+    for (operator, negated) in [("===", false), ("!==", true)] {
+        let source = format!(
+            "
+            var key;
+            function compare(val, idx) {{
+                if (idx === 5) return val {operator} key;
+                return false;
+            }}
+            var obj = {{valueOf() {{throw 'unreachable';}}}}, sym = Symbol('key');
+            var proxy = new Proxy(obj, {{get() {{throw 'unreachable';}}}});
+            var box = new String('abc');
+            var pairs = [
+                [obj, obj], [obj, {{}}], [obj, 0], [obj, proxy], [proxy, proxy],
+                [box, box], [box, 'abc'], [box, new String('abc')],
+                [sym, sym], [sym, Symbol('key')], [sym, obj],
+                [false, false], [false, true], [false, 0], [true, 1],
+                [true, 'abc'], [false, new Boolean(false)], [true, NaN],
+                [undefined, undefined], [null, null], [undefined, null], [null, 0]
+            ];
+            var matches = true;
+            for (var i = 0; i < pairs.length; ++i) {{
+                key = pairs[i][1];
+                var val = pairs[i][0];
+                matches = matches && compare(val, 5) === (val {operator} key);
+            }}
+            matches;
+            "
+        );
+        let run = evaluate(
+            comparison_plan(&source, negated)?,
+            &source,
+            Tier1Options::default(),
+        )?;
+        assert_eq!(run.outcome.value, "true");
+        assert_eq!(run.completed, 22);
+        assert_eq!(run.bailouts, []);
+    }
+    Ok(())
+}
+
+#[test]
 fn comparison_guard_misses_replay_only_the_selected_path() -> Result<(), Error> {
     for (setup, call, expected) in [
-        ("var key = {};", "compare(key, 5)", "true:0:1"),
-        (
-            "var key = new String('abc');",
-            "compare('abc', 5)",
-            "false:0:1",
-        ),
         ("var key = 2n;", "compare(2n, 5)", "true:0:1"),
-        ("var key = Symbol();", "compare(key, 5)", "true:0:1"),
-        ("var key = 'abc';", "compare(true, 5)", "false:0:1"),
         (
             "Object.defineProperty(globalThis, 'key', {get(){reads++;return 'abc'}});",
             "compare('abc', 5)",
@@ -412,28 +446,110 @@ fn direct_strict_returns_compare_full_binary64_in_both_tiers() -> Result<(), Err
 }
 
 #[test]
-fn strict_operand_bailout_resumes_after_the_getter() -> Result<(), Error> {
-    let source = "
-        var count = 0, token = {};
-        function compare(obj) { return obj.item === token; }
-        var same = compare({get item() { ++count; return token; }});
-        same + ':' + count;
+fn identity_returns_survive_collection_and_callback_exceptions() -> Result<(), Error> {
+    let setup = "
+        var token = {}, alias = token, unrelated = {};
+        for (var i = 0; i < 1000; ++i) { var temporary = {i:i}; }
     ";
-    let peak = comparison_plan(source, false)?;
-    let site = peak.plan().start_pc;
-    let low = ae_jit::tier1_return(source)?.ok_or("missing register guard")?;
-    let run = low.eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
-    let other = evaluate(peak, source, Tier1Options::default())?;
-    assert_eq!(run.outcome, other.outcome);
-    assert_eq!(run.outcome.value, "true:1");
-    for result in [run, other] {
-        assert_eq!(result.completed, 0);
-        assert_eq!(result.bailouts.len(), 1);
-        assert_eq!(result.bailouts[0].pc, site);
-        assert!(matches!(
-            result.bailouts[0].reason,
-            BailoutReason::UnsupportedEqualityOperand { .. }
-        ));
+    for directive in ["", "'use strict';"] {
+        let source = format!(
+            "
+            {directive}
+            function compare(input) {{ return input.item === this; }}
+            var reads = 0, caught = '';
+            var values = [
+                {{ get item() {{ reads++; return alias; }} }},
+                {{ get item() {{ reads++; return unrelated; }} }},
+                {{ get item() {{ reads++; throw 'stop'; }} }},
+                {{ get item() {{ reads++; return token; }} }}
+            ];
+            try {{ values.map(compare, token); }} catch (e) {{ caught = e; }}
+            var flags = [{{item: alias}}, {{item: unrelated}}].map(compare, token);
+            flags.join(',') + ':' + reads + ':' + caught;
+            "
+        );
+        let mut oracle = Realm::new()?;
+        oracle.eval(setup)?;
+        let expected = oracle.eval(&source)?;
+        assert_eq!(expected.value, "true,false:3:stop");
+        let baseline = ae_jit::tier1_return(&source)?.ok_or("missing receiver comparison")?;
+        let peak = comparison_plan(&source, false)?;
+        assert_eq!(baseline.plan(), peak.plan());
+        let mut realm = Realm::new()?;
+        realm.eval(setup)?;
+        realm.collect_minor()?;
+        let low = baseline.eval_in(&mut realm, &source, Tier1Options::default())?;
+        realm.collect_major()?;
+        let high = peak.eval_in(&mut realm, &source, Tier1Options::default())?;
+        for run in [low, high] {
+            assert_eq!(run.outcome, expected);
+            assert_eq!(run.completed, 4);
+            assert_eq!(run.bailouts, []);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn boolean_returns_follow_the_actual_call_in_both_modes() -> Result<(), Error> {
+    for directive in ["", "'use strict';"] {
+        let source = format!(
+            "
+            {directive}
+            function callback() {{ return this.valueOf() === false; }}
+            var calls = 0;
+            var custom = {{ valueOf() {{ ++calls; return 0; }} }};
+            [1].map(callback, false)[0] + ':' + [1].map(callback, custom)[0] + ':' + calls;
+            "
+        );
+        let low = ae_jit::tier1_return(&source)?.ok_or("missing predicate")?;
+        let peak = comparison_plan(&source, false)?;
+        let baseline = low.eval_in(&mut Realm::new()?, &source, Tier1Options::default())?;
+        let high = evaluate(peak, &source, Tier1Options::default())?;
+        for run in [baseline, high] {
+            assert_eq!(run.outcome.value, "true:false:1");
+            assert_eq!(run.completed, 2);
+            assert_eq!(run.bailouts, []);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_operand_bailout_resumes_after_the_getter() -> Result<(), Error> {
+    for (token, operand, forced) in [("{}", "token", true), ("2n", "1n + 1n", false)] {
+        let source = format!(
+            "
+            var count = 0, token = {token};
+            function compare(obj) {{ return obj.item === token; }}
+            var same = compare({{get item() {{ ++count; return {operand}; }}}});
+            same + ':' + count;
+        "
+        );
+        let peak = comparison_plan(&source, false)?;
+        let site = peak.plan().start_pc;
+        let options = Tier1Options {
+            force_deopt_at: forced.then_some(site),
+            ..Tier1Options::default()
+        };
+        let low = ae_jit::tier1_return(&source)?.ok_or("missing register guard")?;
+        let run = low.eval_in(&mut Realm::new()?, &source, options)?;
+        let other = evaluate(peak, &source, options)?;
+        assert_eq!(run.outcome, other.outcome);
+        assert_eq!(run.outcome.value, "true:1");
+        for result in [run, other] {
+            assert_eq!(result.completed, 0);
+            assert_eq!(result.bailouts.len(), 1);
+            assert_eq!(result.bailouts[0].pc, site);
+            if forced {
+                assert_eq!(result.bailouts[0].reason, BailoutReason::Forced);
+            } else {
+                assert!(matches!(
+                    result.bailouts[0].reason,
+                    BailoutReason::UnsupportedEqualityOperand { .. }
+                ));
+            }
+        }
     }
     Ok(())
 }

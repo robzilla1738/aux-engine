@@ -274,9 +274,13 @@ impl WindowProxy {
     /// # Errors
     /// Returns [`RuntimeError::Realm`] when the interpreter cannot run.
     pub fn pump_animation_frames(&mut self) -> Result<usize, RuntimeError> {
+        self.update_rendering().map(|(frames, _)| frames)
+    }
+
+    fn update_rendering(&mut self) -> Result<(usize, bool), RuntimeError> {
         self.animation_clock_ms += ANIMATION_FRAME_INTERVAL_MS;
         self.realm
-            .run_animation_frames(self.animation_clock_ms)
+            .run_rendering_update(self.animation_clock_ms)
             .map_err(RuntimeError::Realm)
     }
 

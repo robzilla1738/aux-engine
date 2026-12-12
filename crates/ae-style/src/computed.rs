@@ -259,6 +259,12 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "unicode-bidi" => "normal",
         "table-layout" => "auto",
         "border-collapse" => "separate",
+        "border-spacing" => {
+            return Some(PropertyValue::LengthPercentage(LengthPercentage::Length(
+                0.0,
+                ae_css::values::LengthUnit::Px,
+            )));
+        }
         "empty-cells" => "show",
         "caption-side" => "top",
         "pointer-events" => "auto",
@@ -380,6 +386,25 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Spec: CSS Content 3 §1. A single image replaces the entire element.
+    /// A URL in a list of generated content is not a replacement image.
+    #[must_use]
+    pub fn replacement_url(&self) -> Option<&str> {
+        let PropertyValue::Tokens(tokens) = self.get("content")? else {
+            return None;
+        };
+        match trim_whitespace_slice(tokens) {
+            [ComponentValue::PreservedToken(Token::Url(url))] => Some(url),
+            [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("url") => {
+                match trim_whitespace_slice(value) {
+                    [ComponentValue::PreservedToken(Token::String(url))] => Some(url),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Spec: CSS Lists 3 §§3.2, 3.4. Text including the prefix and suffix.
     /// Image and geometric markers are handled independently by paint.
     #[must_use]

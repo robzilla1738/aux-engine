@@ -113,9 +113,9 @@ impl EventLoop {
         let mut report = PumpReport::default();
         let mut idle = false;
         for _ in 0..max_steps {
-            let frames = self.pump_animation_frames()?;
-            let mut worked = frames > 0;
-            if worked {
+            let (frames, fonts_ready) = self.window.update_rendering()?;
+            let mut worked = frames > 0 || fonts_ready;
+            if frames > 0 {
                 report.turns.push(PumpTurn::Frame(frames));
             }
             if let Some(deadline) = self.next_timer_deadline()? {

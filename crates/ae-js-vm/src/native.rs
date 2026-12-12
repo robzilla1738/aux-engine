@@ -1171,6 +1171,10 @@ pub(crate) const N_WAAPI_BACKGROUND_COLOR: u32 = 3046;
 pub(crate) const N_COMPUTED_DISPLAY: u32 = 3047;
 /// `getComputedStyle(element).listStyleImage`.
 pub(crate) const N_COMPUTED_LIST_IMAGE: u32 = 3048;
+/// CSS Font Loading 3 §4, `Document.fonts`.
+pub(crate) const N_DOCUMENT_FONTS: u32 = 3049;
+/// CSS Font Loading 3 §3.4, `FontFaceSet.ready`.
+pub(crate) const N_FONT_SET_READY: u32 = 3050;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -6025,6 +6029,8 @@ pub(crate) fn call<'gc>(
         N_DOM_DOCTYPE_PUBLIC_ID => vm.dom_doctype_public_id(this),
         N_DOM_DOCTYPE_SYSTEM_ID => vm.dom_doctype_system_id(this),
         N_DOM_DOCUMENT_ELEMENT => vm.dom_document_element(this),
+        N_DOCUMENT_FONTS => vm.document_fonts(this),
+        N_FONT_SET_READY => vm.font_set_ready(this),
         N_DOM_BODY => vm.dom_body(this),
         N_DOM_HEAD => vm.dom_document_head(this),
         N_DOM_DOCUMENT_CTOR => vm.dom_document_constructor(new_target, construct),
@@ -17301,6 +17307,52 @@ pub(crate) fn install_dom(
         false,
         true,
     )?;
+    // Per-document identities are keyed by handle on a null-prototype object.
+    let font_sets = ordinary(scope)?;
+    let font_set_proto = ordinary(scope)?;
+    set_proto(scope, font_set_proto, event_target_proto)?;
+    def_brand(scope, font_set_proto, string_proto, "FontFaceSet")?;
+    def_accessor(
+        scope,
+        font_set_proto,
+        "ready",
+        N_FONT_SET_READY,
+        function_proto,
+    )?;
+    let font_set_ctor = def_interface(
+        scope,
+        "FontFaceSet",
+        font_set_proto,
+        function_proto,
+        Some(event_target_ctor),
+    )?;
+    def_gc(
+        scope,
+        global,
+        "FontFaceSet",
+        font_set_ctor,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(scope, cache, "fontSets", font_sets, false, false, false)?;
+    def_gc(
+        scope,
+        font_sets,
+        "prototype",
+        font_set_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_accessor(
+        scope,
+        document_proto,
+        "fonts",
+        N_DOCUMENT_FONTS,
+        function_proto,
+    )?;
+
     // `document.implementation` is `[SameObject]` per Document (WHATWG DOM §4.7).
     // The wrapper cache keys it by document handle, exactly like node wrappers,
     // so a second Document gets its own instance.

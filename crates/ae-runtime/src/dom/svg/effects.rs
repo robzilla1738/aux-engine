@@ -21,13 +21,13 @@ pub(super) enum PaintRequest {
 
 /// Maps percentages and numeric coordinates to one resource's coordinate system.
 #[derive(Clone, Copy)]
-struct Units {
-    transform: ViewportTransform,
-    basis: [f64; 2],
+pub(super) struct Units {
+    pub(super) transform: ViewportTransform,
+    pub(super) basis: [f64; 2],
 }
 
 impl Units {
-    fn coordinate(self, value: &str, axis: usize) -> Option<f64> {
+    pub(super) fn coordinate(self, value: &str, axis: usize) -> Option<f64> {
         let value = value.trim();
         if let Some(percent) = value.strip_suffix('%') {
             return Some(number(percent)? * 0.01 * self.basis[axis]);
@@ -90,6 +90,10 @@ impl Viewport<'_> {
                 basis: [1.0, 1.0],
             };
         }
+        self.user_units()
+    }
+
+    pub(super) fn user_units(&self) -> Units {
         let attr = |key| {
             self.root
                 .iter()
@@ -111,7 +115,7 @@ impl Viewport<'_> {
         }
     }
 
-    fn value(&self, node: NodeSlot, name: &str) -> Result<Option<String>, DomError> {
+    pub(super) fn value(&self, node: NodeSlot, name: &str) -> Result<Option<String>, DomError> {
         if let Some(style) = self.styles.style(node)
             && style.specified.contains(name)
             && let Some(value) = style.get(name)
@@ -174,7 +178,7 @@ impl Viewport<'_> {
             .map_or(default, |color| color.resolve(current, false)))
     }
 
-    fn opacity(&self, node: NodeSlot, name: &str) -> Result<f32, DomError> {
+    pub(super) fn opacity(&self, node: NodeSlot, name: &str) -> Result<f32, DomError> {
         #[allow(clippy::cast_possible_truncation)]
         let value = self
             .value(node, name)?

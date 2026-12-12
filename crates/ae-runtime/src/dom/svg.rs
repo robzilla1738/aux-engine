@@ -7,26 +7,27 @@
 use std::collections::HashMap;
 
 use ae_base::NodeSlot;
-use ae_css::{ComponentValue, Rgba, Token, parse_component_values_str};
+use ae_css::{ComponentValue, Token, parse_component_values_str};
 use ae_dom::{Document, DomError};
 use ae_layout::{
-    ConstraintSpace, FragmentTree, PhysicalRect, SvgFill, SvgLength, SvgNode, SvgRect, SvgSizing,
-    layout_svg_with_sizing,
+    ConstraintSpace, FragmentTree, PhysicalRect, SvgDraw, SvgFill, SvgLength, SvgNode, SvgRect,
+    SvgSizing, layout_svg_with_sizing,
 };
 use ae_render_tree::StyleMap;
 use ae_style::computed::PropertyValue;
 
 mod effects;
-use effects::PaintRequest;
+mod text;
+use text::Presentation;
 
 use super::SVG_NAMESPACE_URI;
 use super::layout_tree::LayoutTreeError;
 
-/// Vector fills produced by the SVG layout pass.
+/// Vector graphics and glyphs produced by the SVG layout pass.
 #[derive(Debug, Default)]
 pub struct SvgContent {
-    /// Ordered fills keyed by the viewport element.
-    pub fills: HashMap<NodeSlot, Vec<SvgFill>>,
+    /// Ordered drawing operations keyed by the viewport element.
+    pub fills: HashMap<NodeSlot, Vec<SvgDraw>>,
     /// Unsupported drawing elements, including non-rectangular clip sources.
     pub unsupported: usize,
 }
@@ -46,6 +47,7 @@ pub fn layout_viewports(
     document: &Document,
     styles: &StyleMap,
     tree: &FragmentTree,
+    fonts: &ae_text::FontSet,
 ) -> Result<SvgContent, LayoutTreeError> {
     let mut ids = Ids::new();
     let mut roots = HashMap::new();
@@ -72,6 +74,7 @@ pub fn layout_viewports(
         let viewport = Viewport {
             document,
             styles,
+            fonts,
             scope,
             ids: &ids,
             root: geometry_attributes(document, root)?,
@@ -117,6 +120,7 @@ pub(super) fn geometry_attributes(
 struct Viewport<'a> {
     document: &'a Document,
     styles: &'a StyleMap,
+    fonts: &'a ae_text::FontSet,
     scope: Scope,
     ids: &'a Ids<'a>,
     root: Vec<(&'a str, &'a str)>,
@@ -128,7 +132,7 @@ impl Viewport<'_> {
         &self,
         root: NodeSlot,
         unsupported: &mut usize,
-    ) -> Result<Vec<SvgFill>, LayoutTreeError> {
+    ) -> Result<Vec<SvgDraw>, LayoutTreeError> {
         let mut fills = Vec::new();
         // The outer viewport's CSS transform is handled by the paint tree.
         // A presentation attribute still requires SVG transform support.
@@ -138,7 +142,7 @@ impl Viewport<'_> {
         }
         let mut pending = vec![(
             self.document.first_child(root)?,
-            self.fill(root, PaintRequest::Solid(Rgba::BLACK))?,
+            self.presentation(root, Presentation::default(), true)?,
         )];
         // Bound adversarial many-to-many references, not just the DOM's size.
         let mut budget = 1_000_000usize;
@@ -152,22 +156,35 @@ impl Viewport<'_> {
             {
                 continue;
             }
-            if self.has_transform(node, false)? {
+            let contents = self.contents(node)?;
+            if !contents && self.has_transform(node, false)? {
                 *unsupported += 1;
                 continue;
             }
-            let fill = self.fill(node, inherited)?;
-            match self.document.element_local_name(node)? {
-                "g" | "a" => {
+            let name = self.document.element_local_name(node)?;
+            let context = self.presentation(node, inherited, contents)?;
+            match name {
+                "g" | "a" | "svg" if name != "svg" || contents => {
                     if let Some(first) = self.document.first_child(node)? {
-                        pending.push((Some(first), fill));
+                        pending.push((Some(first), context));
                     }
                 }
+                "text" if !contents => self.draw_text(
+                    node,
+                    context,
+                    [0.0; 2],
+                    &mut budget,
+                    &mut fills,
+                    unsupported,
+                )?,
+                "use" => self.use_text(node, context, &mut budget, &mut fills, unsupported)?,
+                "text" | "rect" if contents => {}
                 "rect" => {
                     let Some(shape) = self.rect(node)? else {
                         continue;
                     };
-                    let Some(operation) = self.paint(node, shape, fill, &mut budget)? else {
+                    let Some(operation) = self.paint(node, shape, context.fill, &mut budget)?
+                    else {
                         *unsupported += 1;
                         continue;
                     };
@@ -179,11 +196,11 @@ impl Viewport<'_> {
                         continue;
                     };
                     if !regions.is_empty() {
-                        fills.push(SvgFill {
+                        fills.push(SvgDraw::Fill(Box::new(SvgFill {
                             regions,
                             paint: operation.paint,
                             lighting: operation.lighting,
-                        });
+                        })));
                     }
                 }
                 "defs" | "clipPath" | "symbol" | "title" | "desc" | "style" | "script"

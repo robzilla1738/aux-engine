@@ -9,8 +9,8 @@
 //!
 //! To keep the sweep practical, one evaluation carries a whole batch of pairs:
 //! the source calls the shape's function once per pair and concatenates every
-//! result into the completion string. `ToString` of a JavaScript number is an
-//! exact round-trip, so comparing the strings compares every pair bit for bit.
+//! result into the completion string. The string comparison merges signed
+//! zeros, so dedicated cases also check zero signs via reciprocals.
 //! A mismatch re-evaluates that batch one pair at a time to name the divergence.
 //!
 //! Three outcomes are counted separately:
@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ae_jit::{Tier1Path, Tier1Run, UnsupportedReason};
-use ae_js_vm::jit::Tier1Options;
+use ae_js_vm::jit::{BailoutReason, Tier1Options};
 use ae_js_vm::{EvalOutcome, Realm};
 
 type Test = Result<(), Box<dyn std::error::Error>>;
@@ -62,6 +62,7 @@ enum Shape {
     AddChain,
     SubMul,
     CompareAdd,
+    CompareReturn,
     MulAdd,
     MulConstAdd,
     BranchScript,
@@ -73,13 +74,14 @@ enum Shape {
 }
 
 impl Shape {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
         Self::AddChain,
         Self::SubMul,
         Self::CompareAdd,
+        Self::CompareReturn,
         Self::MulAdd,
         Self::MulConstAdd,
         Self::BranchScript,
@@ -98,6 +100,7 @@ impl Shape {
             Self::AddChain => "add-chain",
             Self::SubMul => "sub-mul",
             Self::CompareAdd => "compare-add",
+            Self::CompareReturn => "compare-return",
             Self::MulAdd => "mul-add",
             Self::MulConstAdd => "mul-const-add",
             Self::BranchScript => "branch-script",
@@ -119,6 +122,7 @@ impl Shape {
             Self::AddChain => "return a + b + 1",
             Self::SubMul => "return (a - b) * 3",
             Self::CompareAdd => "return (a < b) + 1",
+            Self::CompareReturn => "return a < b",
             Self::MulAdd => "return a * b + 1",
             Self::MulConstAdd => "return a * 1000000007 + 1",
             Self::BranchScript | Self::BranchFunction => "return a < b ? 11 : 22",
@@ -141,17 +145,6 @@ impl Shape {
     /// batch calls: each pair needs its own evaluation.
     const fn is_script(self) -> bool {
         matches!(self, Self::BranchScript)
-    }
-
-    /// A shape whose guards are `int32` operands compiles every int32 pair.
-    const fn always_emits(self) -> bool {
-        !matches!(self, Self::Rem)
-    }
-
-    /// A runtime remainder has no exact straight-line expansion, so it is a
-    /// typed plan/compile deopt.
-    const fn named_deopt(self) -> bool {
-        matches!(self, Self::Rem)
     }
 }
 
@@ -377,17 +370,8 @@ const EDGE: [&str; 24] = [
 
 const BATCH: usize = 100;
 
-/// Randomized pairs per shape: 900 for the twelve function shapes that always
-/// emit, 100 for the named-deopt remainder.
+/// Every shape can execute arbitrary int32 pairs in native code.
 const RANDOM_PAIRS: usize = 900;
-const RANDOM_PAIRS_DEOPT: usize = 100;
-
-const fn random_pairs(shape: Shape) -> usize {
-    match shape {
-        Shape::Rem => RANDOM_PAIRS_DEOPT,
-        _ => RANDOM_PAIRS,
-    }
-}
 
 #[test]
 #[allow(clippy::print_stdout)]
@@ -399,7 +383,7 @@ fn randomized_sweep_matches_tier0() -> Test {
     for shape in Shape::ALL {
         let report = reports.entry(shape.name()).or_default();
         // Randomized int32 pairs: `i32::MIN` and `i32::MAX` occur naturally.
-        let mut remaining = random_pairs(shape);
+        let mut remaining = RANDOM_PAIRS;
         while remaining > 0 {
             if shape.is_script() {
                 // A script region runs once per evaluation, so batch nothing.
@@ -457,38 +441,27 @@ fn randomized_sweep_matches_tier0() -> Test {
         let report = reports
             .get(shape.name())
             .ok_or_else(|| format!("missing report for {}", shape.name()))?;
-        if shape.always_emits() {
-            // Every randomized pair is an int32 pair, so every call must enter
-            // and complete in the region.
-            let randomized = u32::try_from(random_pairs(shape))?;
-            // `-0` is in the edge set but is not an `int32`, so 11 of the 24
-            // spellings are guard-passing on both sides.
-            let edge_int = 11_u32 * 11;
-            assert!(
-                report.emitted >= randomized + edge_int,
-                "{} emitted only {} of {} cases, reasons {:?}",
-                shape.name(),
-                report.emitted,
-                report.cases,
-                report.reasons
-            );
-            assert!(
-                report.reasons.is_empty(),
-                "{}: {:?}",
-                shape.name(),
-                report.reasons
-            );
-        } else if shape.named_deopt() {
-            assert_eq!(report.emitted, 0, "{}", shape.name());
-            assert!(
-                report
-                    .reasons
-                    .keys()
-                    .all(|reason| reason.contains("remainder")),
-                "{}: {:?}",
-                shape.name(),
-                report.reasons
-            );
+        // All random pairs are exact int32s. Of the 24 edge spellings,
+        // eleven pass the int32 guard on each side (negative zero fails).
+        let in_range = u32::try_from(RANDOM_PAIRS)? + 11 * 11;
+        assert!(
+            report.emitted >= in_range,
+            "{} emitted only {} of {} cases, reasons {:?}",
+            shape.name(),
+            report.emitted,
+            report.cases,
+            report.reasons
+        );
+        assert!(
+            report.reasons.is_empty(),
+            "{}: {:?}",
+            shape.name(),
+            report.reasons
+        );
+        if shape == Shape::Rem {
+            // Remainder consumes both operands so exactly this set must pass.
+            assert_eq!(report.emitted, in_range);
+            assert_eq!(report.bailout, report.cases - in_range);
         }
     }
     Ok(())
@@ -596,19 +569,88 @@ fn float_arms_in_a_branch_lower() -> Test {
 }
 
 #[test]
-fn boolean_return_is_a_named_deopt() -> Test {
-    let source = "function f(a, b) { return a < b } f(1, 2)";
-    let Err(reason) = ae_jit::tier1_function(source, 1)? else {
-        return Err("a returned Boolean must not be planned as an integer region".into());
-    };
-    assert!(
-        matches!(reason, UnsupportedReason::BooleanResult { .. }),
-        "{reason:?}"
-    );
-    let run = run_function(source, 1)?;
-    assert_eq!(run.path, Tier1Path::Interpreted);
+fn predicates_return_booleans_across_numeric_and_branch_paths() -> Test {
+    for body in [
+        "return a < b",
+        "return a >= b",
+        "return !(a === b)",
+        "return !a",
+        "return !!b",
+        "return (a < b) === true",
+        "return (a === b) === 1",
+        "return a < b ? true : false",
+        "if (a < b) return false; return a !== b",
+        "return !(0 / 0)",
+        "return !(-0)",
+    ] {
+        for pair in ["-2147483648,2147483647", "0,0", "1,-1"] {
+            let source = format!("function f(a,b) {{ {body} }} f({pair})");
+            let program =
+                ae_jit::tier1_function(&source, 1)?.map_err(|reason| reason.to_string())?;
+            assert_eq!(
+                program.plan().result,
+                ae_js_vm::jit::LeafResult::Boolean,
+                "{source}"
+            );
+            let run = program.eval_in(&mut Realm::new()?, &source, Tier1Options::default())?;
+            assert_eq!(run.completed, 1, "{source} {run:?}");
+            assert_eq!(run.outcome.type_of, "boolean", "{source}");
+            assert_eq!(run.outcome, tier0(&source)?, "{source}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn conditional_binding_guard_never_invokes_an_unselected_getter() -> Test {
+    for (input, expected) in [(0, "false:0"), (1, "true:1")] {
+        let source = format!(
+            "var reads=0;
+             Object.defineProperty(globalThis,'flag',{{get(){{reads++; return 7}}}});
+             function test(n){{return n > 0 ? flag > 0 : false}}
+             test({input}) + ':' + reads"
+        );
+        let program = ae_jit::tier1_function(&source, 1)?.map_err(|reason| reason.to_string())?;
+        let entry = program.plan().start_pc;
+        let run = program.eval_in(&mut Realm::new()?, &source, Tier1Options::default())?;
+        assert_eq!(run.completed, 0, "{run:?}");
+        assert_eq!(run.bailouts.len(), 1, "{run:?}");
+        assert_eq!(run.bailouts[0].pc, entry);
+        assert_eq!(run.outcome.value, expected);
+        assert_eq!(run.outcome, tier0(&source)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn predicate_live_out_reaches_a_method_argument() -> Test {
+    let source = "var check = {accept: x => x === true}; check.accept(2 < 3)";
+    let run = ae_jit::run(source, Tier1Options::default())?;
+    assert_eq!(run.completed, 1, "{run:?}");
     assert_eq!(run.outcome.value, "true");
-    assert_eq!(run.outcome.type_of, "boolean");
+    assert_eq!(run.outcome, tier0(source)?);
+    Ok(())
+}
+
+#[test]
+fn boolean_snapshot_survives_guard_replay() -> Test {
+    let source = "var a = true; a === true";
+    let program = ae_jit::tier1(source)?.map_err(|reason| reason.to_string())?;
+    let plan = program.plan();
+    let guard = plan.guards.first().ok_or("missing guarded input")?;
+    assert!(
+        guard
+            .slots
+            .iter()
+            .any(|slot| matches!(slot.value, ae_js_vm::jit::SnapshotValue::Boolean(true))),
+        "{plan:?}"
+    );
+    let pc = guard.pc;
+    let run = program.eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
+    assert_eq!(run.completed, 0, "{run:?}");
+    assert_eq!(run.bailouts.len(), 1, "{run:?}");
+    assert_eq!(run.bailouts[0].pc, pc);
+    assert_eq!(run.outcome.value, "true");
     assert_eq!(run.outcome, tier0(source)?);
     Ok(())
 }
@@ -657,25 +699,87 @@ fn division_by_one_and_minus_one_lower_exactly() -> Test {
 }
 
 #[test]
-fn runtime_remainder_is_a_named_deopt() -> Test {
-    for source in [
-        "function f(a, b) { return a % b } f(7, 2)",
-        "function f(a, b) { return a % 1 } f(-4, 2)",
-        "function f(a, b) { return a % b } f(1, 0)",
+fn int32_remainder_preserves_signs_and_zero_divisors() -> Test {
+    // A reciprocal distinguishes +0 from -0 even after JS stringification.
+    for (body, call, expected) in [
+        ("a % b", "7, -2", "1"),
+        ("a % b", "-7, 2", "-1"),
+        ("a % b", "-7, -2", "-1"),
+        ("a % b", "-2147483648, 2147483647", "-1"),
+        ("a % b", "2147483647, -2147483648", "2147483647"),
+        ("a % b", "1, 0", "NaN"),
+        ("a % b", "-1, 0", "NaN"),
+        ("a % b", "0, 0", "NaN"),
+        ("a % 0", "42, 0", "NaN"),
+        ("1 / (a % b)", "-2147483648, -1", "-Infinity"),
+        ("1 / (a % b)", "-2147483648, -2147483648", "-Infinity"),
+        ("1 / (a % b)", "-4, -2", "-Infinity"),
+        ("1 / (a % 1)", "-4, 2", "-Infinity"),
+        ("1 / (a % b)", "0, -2", "Infinity"),
+        ("1 / (a % b)", "4, -2", "Infinity"),
     ] {
-        let Err(reason) = ae_jit::tier1_function(source, 1)? else {
-            return Err(format!("{source} must not publish a remainder").into());
-        };
-        assert!(
-            matches!(reason, UnsupportedReason::InexactRemainder { .. }),
-            "{source}: {reason:?}"
-        );
+        let source = format!("function f(a, b) {{ return {body} }} f({call})");
+        let run = run_function(&source, 1)?;
+        assert_eq!(run.path, Tier1Path::Compiled, "{source}: {run:?}");
+        assert_eq!(run.completed, 1, "{source}");
+        assert_eq!(run.bailouts, [], "{source}");
+        assert_eq!(run.outcome.value, expected, "{source}");
+        assert_eq!(run.outcome, tier0(&source)?, "{source}");
+
+        // Peak optimization runs after lowering. It must keep the dividend
+        // sign and the NaN path even for a constant divisor.
+        let peak =
+            ae_jit::tier3::tier3_function(&source, 1)?.map_err(|reason| reason.to_string())?;
+        let compiled = peak.eval_in(&mut Realm::new()?, &source, Tier1Options::default())?;
+        assert_eq!(compiled.completed, 1, "{source}");
+        assert_eq!(compiled.outcome, run.outcome, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn remainder_replays_non_int32_operands_and_refuses_inexact_expansions() -> Test {
+    for operand in [
+        "-0",
+        "1.5",
+        "2147483648",
+        "-2147483649",
+        "1/0",
+        "0/0",
+        "5e-324",
+    ] {
+        for (left, right) in [(operand, "3"), ("-7", operand)] {
+            let source = single_source(Shape::Rem, left, right);
+            let run = run_function(&source, 1)?;
+            assert_eq!(run.path, Tier1Path::Interpreted, "{source}: {run:?}");
+            assert_eq!(run.unsupported, None, "{source}");
+            assert_eq!(run.bailouts.len(), 1, "{source}");
+            assert!(
+                matches!(
+                    run.bailouts[0].reason,
+                    BailoutReason::RegisterNotInt32 { .. }
+                ),
+                "{source}: {run:?}"
+            );
+            assert_eq!(run.outcome, tier0(&source)?, "{source}");
+        }
+    }
+    for source in [
+        "function f(a) { return a % 2.5 } f(7)",
+        "function f(a) { return a % 1e308 } f(7)",
+    ] {
         let run = run_function(source, 1)?;
+        assert!(
+            matches!(
+                run.unsupported,
+                Some(UnsupportedReason::InexactRemainder { .. })
+            ),
+            "{source}: {run:?}"
+        );
         assert_eq!(run.path, Tier1Path::Interpreted, "{source}");
+        assert_eq!(run.bailouts, [], "{source}");
         assert_eq!(run.outcome, tier0(source)?, "{source}");
     }
-    // `-4 % 2` is `-0`; Tier 0 is the only tier that can produce it.
-    assert_eq!(tier0("function f() { return -4 % 2 } f()")?.value, "0");
     Ok(())
 }
 

@@ -457,6 +457,8 @@ pub(crate) const N_DOM_INSERT_BEFORE: u32 = 934;
 pub(crate) const N_DOM_REPLACE_CHILD: u32 = 935;
 /// `Node.cloneNode`.
 pub(crate) const N_DOM_CLONE_NODE: u32 = 936;
+/// HTMLTemplateElement.content (WHATWG HTML §4.12.3).
+pub(crate) const N_DOM_TEMPLATE_CONTENT: u32 = 2335;
 /// `Node.contains`.
 pub(crate) const N_DOM_CONTAINS: u32 = 937;
 /// `Node.remove`.
@@ -908,6 +910,15 @@ pub(crate) const N_CE_WHEN_DEFINED_EXECUTOR: u32 = 2324;
 /// The `HTMLElement` constructor (WHATWG HTML §4.13.3): a registered custom
 /// element constructor's `super()` creates or adopts the element.
 pub(crate) const N_DOM_HTML_ELEMENT_CTOR: u32 = 2325;
+/// CSSOM §6.2.3. `DocumentOrShadowRoot.styleSheets`.
+pub(crate) const N_DOM_STYLE_SHEETS: u32 = 2330;
+pub(crate) const N_DOM_SHEET_DISABLED: u32 = 2331;
+pub(crate) const N_DOM_SHEET_DISABLED_SET: u32 = 2332;
+pub(crate) const N_DOM_SHEET_OWNER: u32 = 2333;
+pub(crate) const N_DOM_ELEMENT_SHEET: u32 = 2334;
+/// WHATWG HTML §4.12.4. `HTMLSlotElement.name`.
+pub(crate) const N_DOM_SLOT_NAME: u32 = 2336;
+pub(crate) const N_DOM_SLOT_NAME_SET: u32 = 2337;
 /// `Document.forms`, WHATWG HTML §4.10.4.
 pub(crate) const N_DOM_FORMS: u32 = 2400;
 /// `HTMLFormElement.elements`, WHATWG HTML §4.10.4.
@@ -1000,6 +1011,16 @@ pub(crate) const N_DOM_GET_SELECTION: u32 = 2500;
 pub(crate) const N_DOM_ELEMENT_FROM_POINT: u32 = 3020;
 /// `Element.getBoundingClientRect()`, CSSOM View §6.
 pub(crate) const N_DOM_GET_BOUNDING_CLIENT_RECT: u32 = 3021;
+/// CSSOM View §6 and Geometry Interfaces §4.
+pub(crate) const N_DOM_GET_CLIENT_RECTS: u32 = 3022;
+pub(crate) const N_DOM_RECT_LIST_LENGTH: u32 = 3023;
+pub(crate) const N_DOM_RECT_LIST_ITEM: u32 = 3024;
+/// HTML offset metrics, CSSOM View §7.
+pub(crate) const N_DOM_OFFSET_PARENT: u32 = 3025;
+pub(crate) const N_DOM_OFFSET_LEFT: u32 = 3026;
+pub(crate) const N_DOM_OFFSET_TOP: u32 = 3027;
+pub(crate) const N_DOM_OFFSET_WIDTH: u32 = 3028;
+pub(crate) const N_DOM_OFFSET_HEIGHT: u32 = 3029;
 /// `Selection.anchorNode`.
 pub(crate) const N_DOM_SELECTION_ANCHOR_NODE: u32 = 2501;
 /// `Selection.anchorOffset`.
@@ -1132,7 +1153,7 @@ pub(crate) const N_DOM_PARSER_PARSE: u32 = 2591;
 pub(crate) const N_RAF_REQUEST: u32 = 2710;
 /// `Window.cancelAnimationFrame(handle)`.
 pub(crate) const N_RAF_CANCEL: u32 = 2711;
-/// `Element.animate(keyframes, options)` for a `backgroundColor` pair.
+/// `Element.animate(keyframes, options)` for a background color or marker image pair.
 pub(crate) const N_WAAPI_ANIMATE: u32 = 3040;
 /// `Animation.pause()`.
 pub(crate) const N_WAAPI_PAUSE: u32 = 3041;
@@ -1146,6 +1167,10 @@ pub(crate) const N_WAAPI_CURRENT_TIME_SET: u32 = 3044;
 pub(crate) const N_WAAPI_GET_COMPUTED_STYLE: u32 = 3045;
 /// Computed-style `backgroundColor` getter.
 pub(crate) const N_WAAPI_BACKGROUND_COLOR: u32 = 3046;
+/// Live resolved display, CSSOM §7.2.
+pub(crate) const N_COMPUTED_DISPLAY: u32 = 3047;
+/// `getComputedStyle(element).listStyleImage`.
+pub(crate) const N_COMPUTED_LIST_IMAGE: u32 = 3048;
 /// `EventTarget.addEventListener`.
 pub(crate) const N_DOM_ADD_LISTENER: u32 = 900;
 /// `EventTarget.removeEventListener`.
@@ -1455,6 +1480,8 @@ pub(crate) const DOM_HTML_SPAN_PROTO_ROOT: &str = "web.dom.htmlSpanElement.proto
 pub(crate) const DOM_HTML_UNKNOWN_PROTO_ROOT: &str = "web.dom.htmlUnknownElement.proto";
 /// Hidden root of `CharacterData.prototype`-shaped wrappers (WHATWG DOM §4.10).
 pub(crate) const DOM_CHARACTER_DATA_PROTO_ROOT: &str = "web.dom.characterData.proto";
+/// Hidden root of `DOMRectList.prototype` (Geometry Interfaces §4).
+pub(crate) const DOM_RECT_LIST_PROTO_ROOT: &str = "web.dom.rectList.proto";
 /// Hidden root of `NodeList.prototype` (WHATWG DOM §4.8).
 pub(crate) const DOM_NODE_LIST_PROTO_ROOT: &str = "web.dom.nodeList.proto";
 /// Hidden root of `HTMLCollection.prototype` (WHATWG DOM §4.9).
@@ -1494,6 +1521,8 @@ pub(crate) const DOM_DOCUMENT_PROTO_ROOT: &str = "web.dom.document.proto";
 pub(crate) const DOM_FRAGMENT_PROTO_ROOT: &str = "web.dom.fragment.proto";
 /// Hidden root of `ShadowRoot.prototype`-shaped wrappers (WHATWG DOM §4.8).
 pub(crate) const DOM_SHADOW_ROOT_PROTO_ROOT: &str = "web.dom.shadowRoot.proto";
+pub(crate) const DOM_STYLE_SHEET_LIST_PROTO_ROOT: &str = "web.dom.styleSheetList.proto";
+pub(crate) const DOM_STYLE_SHEET_PROTO_ROOT: &str = "web.dom.cssStyleSheet.proto";
 /// Hidden root of `Comment.prototype`-shaped wrappers.
 pub(crate) const DOM_COMMENT_PROTO_ROOT: &str = "web.dom.comment.proto";
 /// Hidden root of `DocumentType.prototype`-shaped wrappers.
@@ -1969,9 +1998,10 @@ pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
 /// record objects plus the `now`/`next` bookkeeping properties.
 pub(crate) const TIMER_REGISTRY_ROOT: &str = "web.timers";
 
-/// Canonical size of a realm's intrinsic table: the 40 realm intrinsics
-/// `$262.createRealm` swaps, followed by the 12 typed array prototypes.
-pub(crate) const REALM_INTRINSIC_SLOTS: u32 = 52;
+/// The first 40 intrinsic slots and 12 typed array prototypes precede
+/// the original `%Array.prototype.values%` function in each realm.
+pub(crate) const REALM_ARRAY_VALUES_SLOT: u32 = 52;
+pub(crate) const REALM_INTRINSIC_SLOTS: u32 = REALM_ARRAY_VALUES_SLOT + 1;
 
 pub(crate) const SYM_ITERATOR: u32 = 1;
 pub(crate) const SYM_UNSCOPABLES: u32 = 2;
@@ -4797,7 +4827,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // slots. The table hangs off the realm-global's `target` edge, which the
     // global marks as itself through `realm`, so a marker can be validated
     // without trusting an arbitrary `target` reference.
-    let handles = intrinsic_slot_handles(scope, &boot)?;
+    let mut handles = intrinsic_slot_handles(scope, &boot)?;
+    handles.push(array_iter);
     let slots = ordinary(scope)?;
     for (index, handle) in handles.iter().enumerate() {
         def_gc(
@@ -4867,7 +4898,7 @@ fn intrinsic_slot_handles<'gc>(
         &boot.aggregate_error_proto,
         &boot.typed_array_proto,
     ];
-    let mut handles = Vec::with_capacity(roots.len() + boot.typed_protos.len());
+    let mut handles = Vec::with_capacity(REALM_INTRINSIC_SLOTS as usize);
     for root in roots {
         handles.push(scope.handle_from_root::<JsCell>(root)?);
     }
@@ -5256,7 +5287,7 @@ pub(crate) fn call<'gc>(
             crate::intl::number_to_locale_string(vm, Val::number(number), arg(0), arg(1))
         }
         N_ARR_TO_STRING => array_to_string(vm, this),
-        N_ARR_MAP => array_map(vm, this, arg(0), arg(1)),
+        N_ARR_MAP => vm.array_map(this, arg(0), arg(1)),
         N_ARR_FILTER => array_filter(vm, this, arg(0), arg(1)),
         N_ARR_REDUCE => array_reduce(vm, this, arg(0), args.get(1).copied()),
         N_ARR_FOREACH => array_each(vm, this, arg(0), arg(1)),
@@ -5857,6 +5888,7 @@ pub(crate) fn call<'gc>(
             vm.ce_after_mutation(value)
         }
         N_DOM_CLONE_NODE => vm.dom_clone_node(this, arg(0)),
+        N_DOM_TEMPLATE_CONTENT => vm.dom_template_content(this),
         N_DOM_CONTAINS => vm.dom_contains(this, arg(0)),
         N_DOM_REMOVE => {
             let value = vm.dom_remove(this)?;
@@ -6031,6 +6063,13 @@ pub(crate) fn call<'gc>(
         N_DOM_SHADOW_INNER_HTML_SET => vm.dom_set_shadow_inner_html(this, arg(0)),
         N_DOM_SLOT => vm.dom_slot(this),
         N_DOM_SLOT_SET => vm.dom_set_slot(this, arg(0)),
+        N_DOM_STYLE_SHEETS => vm.dom_style_sheets(this),
+        N_DOM_SHEET_DISABLED => vm.dom_sheet_disabled(this),
+        N_DOM_SHEET_DISABLED_SET => vm.dom_set_sheet_disabled(this, arg(0)),
+        N_DOM_SHEET_OWNER => vm.dom_sheet_owner_node(this),
+        N_DOM_ELEMENT_SHEET => vm.dom_element_sheet(this),
+        N_DOM_SLOT_NAME => vm.dom_slot_name(this),
+        N_DOM_SLOT_NAME_SET => vm.dom_set_slot_name(this, arg(0)),
         N_DOM_TOGGLE_ATTRIBUTE => vm.dom_toggle_attribute_observed(this, arg(0), arg(1)),
         N_DOM_NODE_VALUE => vm.dom_node_value(this),
         N_DOM_NODE_VALUE_SET => vm.dom_set_node_value(this, arg(0)),
@@ -8050,46 +8089,6 @@ fn array_join<'gc>(
         }
     }
     vm.new_string(&out)
-}
-
-fn array_map<'gc>(
-    vm: &mut Interp<'gc>,
-    this: Val<'gc>,
-    callback: Val<'gc>,
-    this_arg: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
-    if !vm.is_callable(callback)? {
-        return Err(vm.type_error("Array.prototype.map callback is not a function"));
-    }
-
-    // ECMA-262 §23.1.3.21 step 3: the species constructor receives the
-    // receiver length.
-    let raw_len = vm.length_of(this)?;
-    let out = vm.array_species_create(this, raw_len)?;
-    let mut index = 0u32;
-    while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
-            }
-            index = jumped;
-        }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            let mapped = vm.call_value(
-                callback,
-                this_arg,
-                &[value, Val::number(f64::from(index)), this],
-                CallMode::Call,
-            )?;
-            vm.create_data_index(out, index, mapped)?;
-        }
-        index = index.saturating_add(1);
-    }
-    vm.set_length(out, f64::from(len))?;
-    Ok(out)
 }
 
 fn array_filter<'gc>(
@@ -13691,6 +13690,8 @@ pub(crate) struct InstalledDom {
     pub document_proto: Root<JsCell>,
     pub fragment_proto: Root<JsCell>,
     pub shadow_root_proto: Root<JsCell>,
+    pub style_sheet_list_proto: Root<JsCell>,
+    pub style_sheet_proto: Root<JsCell>,
     pub comment_proto: Root<JsCell>,
     pub doctype_proto: Root<JsCell>,
     pub token_list_proto: Root<JsCell>,
@@ -13705,6 +13706,7 @@ pub(crate) struct InstalledDom {
     pub static_range_proto: Root<JsCell>,
     pub node_iterator_proto: Root<JsCell>,
     pub parser_proto: Root<JsCell>,
+    pub rect_list_proto: Root<JsCell>,
     pub node_list_proto: Root<JsCell>,
     pub html_collection_proto: Root<JsCell>,
     pub tree_walker_proto: Root<JsCell>,
@@ -14242,6 +14244,15 @@ pub(crate) fn install_dom(
         Some(N_DOM_STYLE_SET),
         function_proto,
     )?;
+    for (name, id) in [
+        ("offsetParent", N_DOM_OFFSET_PARENT),
+        ("offsetLeft", N_DOM_OFFSET_LEFT),
+        ("offsetTop", N_DOM_OFFSET_TOP),
+        ("offsetWidth", N_DOM_OFFSET_WIDTH),
+        ("offsetHeight", N_DOM_OFFSET_HEIGHT),
+    ] {
+        def_accessor(scope, html_element_proto, name, id, function_proto)?;
+    }
     let html_div_proto = ordinary(scope)?;
     set_proto(scope, html_div_proto, html_element_proto)?;
     let html_div_ctor = def_interface(
@@ -14304,6 +14315,25 @@ pub(crate) fn install_dom(
         )?;
         def_gc(scope, global, interface.name, ctor, true, false, true)?;
         html_interface_ctors[index] = Some(ctor);
+        if interface.name == "HTMLSlotElement" {
+            def_dom_accessor(
+                scope,
+                html_interface_protos[index],
+                "name",
+                N_DOM_SLOT_NAME,
+                Some(N_DOM_SLOT_NAME_SET),
+                function_proto,
+            )?;
+        }
+        if matches!(interface.name, "HTMLStyleElement" | "HTMLLinkElement") {
+            def_accessor(
+                scope,
+                html_interface_protos[index],
+                "sheet",
+                N_DOM_ELEMENT_SHEET,
+                function_proto,
+            )?;
+        }
         html_interfaces.push((interface.name, scope.root(html_interface_protos[index])?));
     }
     install(
@@ -14479,11 +14509,16 @@ pub(crate) fn install_dom(
                 id: N_DOM_REPLACE_WITH,
                 length: 0,
             },
-            // Web Animations: `backgroundColor` keyframe pair only.
+            // Web Animations: two endpoints for a background color or marker image.
             Method {
                 name: "animate",
                 id: N_WAAPI_ANIMATE,
                 length: 2,
+            },
+            Method {
+                name: "getClientRects",
+                id: N_DOM_GET_CLIENT_RECTS,
+                length: 0,
             },
             // CSSOM View §6. The rect is the border box from layout, or empty.
             Method {
@@ -14578,6 +14613,16 @@ pub(crate) fn install_dom(
     let mut canvas_context_proto = None;
     for (index, interface) in HTML_INTERFACES.iter().enumerate() {
         let proto = html_interface_protos[index];
+        if interface.name == "HTMLTemplateElement" {
+            def_dom_accessor(
+                scope,
+                proto,
+                "content",
+                N_DOM_TEMPLATE_CONTENT,
+                None,
+                function_proto,
+            )?;
+        }
         if interface.name == "HTMLCanvasElement" {
             let get_context = make_fn(
                 scope,
@@ -14946,6 +14991,7 @@ pub(crate) fn install_dom(
         ("host", N_DOM_SHADOW_HOST),
         ("mode", N_DOM_SHADOW_MODE),
         ("slotAssignment", N_DOM_SHADOW_SLOT_ASSIGNMENT),
+        ("styleSheets", N_DOM_STYLE_SHEETS),
     ] {
         def_accessor(scope, shadow_root_proto, key, id, function_proto)?;
     }
@@ -15213,6 +15259,35 @@ pub(crate) fn install_dom(
     if let Some(values) = array_values {
         def_sym(scope, token_list_proto, SYM_ITERATOR, values)?;
     }
+    // Geometry Interfaces §4 and Web IDL §3.7.5. An indexed getter
+    // provides @@iterator using the realm's Array.prototype.values.
+    let rect_list_proto = ordinary(scope)?;
+    set_proto(scope, rect_list_proto, object_proto)?;
+    install(
+        scope,
+        rect_list_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "item",
+            id: N_DOM_RECT_LIST_ITEM,
+            length: 1,
+        }],
+    )?;
+    def_accessor(
+        scope,
+        rect_list_proto,
+        "length",
+        N_DOM_RECT_LIST_LENGTH,
+        function_proto,
+    )?;
+    if let Some(values) = array_values {
+        def_sym(scope, rect_list_proto, SYM_ITERATOR, values)?;
+    }
+    def_brand(scope, rect_list_proto, string_proto, "DOMRectList")?;
+    let rect_list_ctor =
+        def_interface(scope, "DOMRectList", rect_list_proto, function_proto, None)?;
     def_brand(scope, token_list_proto, string_proto, "DOMTokenList")?;
     let token_list_ctor = def_interface(
         scope,
@@ -15766,6 +15841,82 @@ pub(crate) fn install_dom(
     )?;
     def_sym(scope, node_list_proto, SYM_ITERATOR, node_list_values)?;
     let node_list_ctor = def_interface(scope, "NodeList", node_list_proto, function_proto, None)?;
+
+    // CSSOM §6.2. A live list includes only owning sheets in this tree.
+    def_accessor(
+        scope,
+        document_proto,
+        "styleSheets",
+        N_DOM_STYLE_SHEETS,
+        function_proto,
+    )?;
+    let style_sheet_list_proto = ordinary(scope)?;
+    set_proto(scope, style_sheet_list_proto, object_proto)?;
+    install(
+        scope,
+        style_sheet_list_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "item",
+            id: N_DOM_COLLECTION_ITEM,
+            length: 1,
+        }],
+    )?;
+    def_accessor(
+        scope,
+        style_sheet_list_proto,
+        "length",
+        N_DOM_COLLECTION_LENGTH,
+        function_proto,
+    )?;
+    def_sym(
+        scope,
+        style_sheet_list_proto,
+        SYM_ITERATOR,
+        node_list_values,
+    )?;
+    let style_sheet_list_ctor = def_interface(
+        scope,
+        "StyleSheetList",
+        style_sheet_list_proto,
+        function_proto,
+        None,
+    )?;
+    let style_sheet_base_proto = ordinary(scope)?;
+    set_proto(scope, style_sheet_base_proto, object_proto)?;
+    def_accessor(
+        scope,
+        style_sheet_base_proto,
+        "ownerNode",
+        N_DOM_SHEET_OWNER,
+        function_proto,
+    )?;
+    def_dom_accessor(
+        scope,
+        style_sheet_base_proto,
+        "disabled",
+        N_DOM_SHEET_DISABLED,
+        Some(N_DOM_SHEET_DISABLED_SET),
+        function_proto,
+    )?;
+    let style_sheet_base_ctor = def_interface(
+        scope,
+        "StyleSheet",
+        style_sheet_base_proto,
+        function_proto,
+        None,
+    )?;
+    let style_sheet_proto = ordinary(scope)?;
+    set_proto(scope, style_sheet_proto, style_sheet_base_proto)?;
+    let style_sheet_ctor = def_interface(
+        scope,
+        "CSSStyleSheet",
+        style_sheet_proto,
+        function_proto,
+        Some(style_sheet_base_ctor),
+    )?;
 
     let html_collection_proto = ordinary(scope)?;
     set_proto(scope, html_collection_proto, object_proto)?;
@@ -17289,7 +17440,7 @@ pub(crate) fn install_dom(
     def_accessor(scope, document_proto, "head", N_DOM_HEAD, function_proto)?;
     // WHATWG DOM §4.5 metadata and browsing-context members. `URL` and
     // `documentURI` are `"about:blank"` (no URL is modelled), `compatMode`
-    // is always `"CSS1Compat"`, `characterSet`/`charset`/`inputEncoding`
+    // reflects the parsed document mode, `characterSet`/`charset`/`inputEncoding`
     // are `"UTF-8"`, and `location`/`defaultView` are `null` (no browsing
     // context). `contentType` answers from the host's per-document metadata.
     for (key, id) in [
@@ -17436,7 +17587,11 @@ pub(crate) fn install_dom(
         ("StaticRange", static_range_ctor),
         ("Selection", selection_ctor),
         ("NodeIterator", node_iterator_ctor),
+        ("DOMRectList", rect_list_ctor),
         ("NodeList", node_list_ctor),
+        ("StyleSheetList", style_sheet_list_ctor),
+        ("StyleSheet", style_sheet_base_ctor),
+        ("CSSStyleSheet", style_sheet_ctor),
         ("HTMLCollection", html_collection_ctor),
         ("NodeFilter", node_filter_ctor),
         ("TreeWalker", tree_walker_ctor),
@@ -17474,6 +17629,8 @@ pub(crate) fn install_dom(
         document_proto: scope.root(document_proto)?,
         fragment_proto: scope.root(fragment_proto)?,
         shadow_root_proto: scope.root(shadow_root_proto)?,
+        style_sheet_list_proto: scope.root(style_sheet_list_proto)?,
+        style_sheet_proto: scope.root(style_sheet_proto)?,
         comment_proto: scope.root(comment_proto)?,
         doctype_proto: scope.root(doctype_proto)?,
         token_list_proto: scope.root(token_list_proto)?,
@@ -17488,6 +17645,7 @@ pub(crate) fn install_dom(
         static_range_proto: scope.root(static_range_proto)?,
         node_iterator_proto: scope.root(node_iterator_proto)?,
         parser_proto: scope.root(parser_proto)?,
+        rect_list_proto: scope.root(rect_list_proto)?,
         node_list_proto: scope.root(node_list_proto)?,
         html_collection_proto: scope.root(html_collection_proto)?,
         tree_walker_proto: scope.root(tree_walker_proto)?,

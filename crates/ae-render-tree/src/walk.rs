@@ -4,7 +4,7 @@
 //! sibling/child/parent links, so it observes exactly the tree the document exposes.
 
 use ae_base::NodeSlot;
-use ae_dom::Document;
+use ae_dom::{Document, DomError};
 
 /// `Node.ELEMENT_NODE` (WHATWG DOM §4.4).
 const NODE_TYPE_ELEMENT: u16 = 1;
@@ -25,15 +25,18 @@ pub(crate) fn is_element(document: &Document, node: NodeSlot) -> bool {
 /// Returns the number of tree-link reads that failed. A live, immutably borrowed document
 /// cannot produce one; the count exists so a corrupt slot table truncates the walk loudly
 /// instead of silently dropping the remaining elements.
-pub(crate) fn visit_elements(document: &Document, mut visit: impl FnMut(NodeSlot)) -> usize {
+pub(crate) fn visit_elements(
+    document: &Document,
+    mut visit: impl FnMut(NodeSlot) -> Result<(), DomError>,
+) -> usize {
     let mut errors = 0usize;
     let root = document.root();
     let Ok(mut current) = document.first_child(root) else {
         return 1;
     };
     while let Some(node) = current {
-        if is_element(document, node) {
-            visit(node);
+        if is_element(document, node) && visit(node).is_err() {
+            errors = errors.saturating_add(1);
         }
         match document.first_child(node) {
             Ok(Some(child)) => {

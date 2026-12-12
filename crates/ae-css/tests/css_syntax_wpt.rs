@@ -1,4 +1,4 @@
-//! Vendored WPT `css/css-syntax` corpus driven through the shipped tokenizer, parser, and
+//! Pinned WPT `css/css-syntax` corpus driven through the shipped tokenizer, parser, and
 //! serializers.
 //!
 //! Every row is read back from the pinned corpus files (`corpus-pins.toml` `corpus.wpt`) and the
@@ -67,27 +67,6 @@ const CORPUS_FILES: &[&str] = &[
     "support/missing-semicolon.css",
 ];
 
-fn corpus_dir() -> Result<PathBuf, String> {
-    if let Some(root) = std::env::var_os("AUX_CORPORA_DIR") {
-        let candidate = PathBuf::from(root).join("wpt/css/css-syntax");
-        if candidate.is_dir() {
-            return Ok(candidate);
-        }
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for ancestor in manifest.ancestors() {
-        let candidate = ancestor.join("corpora/wpt/css/css-syntax");
-        if candidate.is_dir() {
-            return Ok(candidate);
-        }
-    }
-    Err(format!(
-        "pinned css/css-syntax corpus not found: no `corpora/wpt/css/css-syntax` above {} and \
-         AUX_CORPORA_DIR is unset or incomplete",
-        manifest.display()
-    ))
-}
-
 /// Accumulates corpus rows for one suite.
 struct Report<'a> {
     corpus: &'a Corpus,
@@ -105,7 +84,7 @@ struct Corpus {
 
 impl Corpus {
     fn load() -> Result<Self, String> {
-        let dir = corpus_dir()?;
+        let dir = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/css/css-syntax");
         let mut files = BTreeMap::new();
         for name in CORPUS_FILES {
             let path = dir.join(name);

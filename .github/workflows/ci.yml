@@ -60,6 +60,15 @@ jobs:
       - name: Install JS/TS lint dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache workspace test data
+        uses: actions/cache@v4
+        with:
+          path: .corpora
+          key: workspace-tests-${{ runner.os }}-${{ hashFiles('corpus-pins.toml') }}
+
+      - name: Provision pinned workspace tests
+        run: node tools/ci/provision-corpora.ts --workspace-tests --corpora-root .corpora --out target/workspace-pins.json
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -71,6 +80,80 @@ jobs:
 
       - name: Run workspace tests (including sandboxed renderer gate)
         run: cargo test --workspace
+
+      - name: Preserve prior rendering and native execution baselines
+        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then exit 0; fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git ls-tree -r --name-only "$BASE" -- evidence/reftests > target/prior-reftests.txt
+          while IFS= read -r baseline; do
+            [[ "$baseline" == *.json ]] || continue
+            git show "$BASE:$baseline" > target/prior-reftest.json
+            python3 -B tools/evidence/reftest_ratchet.py target/prior-reftest.json "$baseline"
+          done < target/prior-reftests.txt
+          git ls-tree -r --name-only "$BASE" -- evidence > target/prior-evidence.txt
+          while IFS= read -r baseline; do
+            [[ "$baseline" == evidence/test262-*-all.json ]] || continue
+            git show "$BASE:$baseline" > target/prior-test262.json
+            python3 -B tools/evidence/test262_ratchet.py target/prior-test262.json "$baseline"
+          done < target/prior-evidence.txt
+
+      - name: Check native Test262 execution on Apple Silicon
+        if: matrix.os == 'macos-15'
+        run: |
+          node tools/ci/provision-corpora.ts --test262-only --corpora-root .corpora --out target/test262-pins.json
+          suites=(
+            arguments:language/arguments-object
+            while:language/statements/while
+            less-than:language/expressions/less-than
+            modulus:language/expressions/modulus
+            array-from:built-ins/Array/from
+            array-map:built-ins/Array/prototype/map
+            array-filter:built-ins/Array/prototype/filter
+            array-every:built-ins/Array/prototype/every
+            array-some:built-ins/Array/prototype/some
+          )
+          for pair in "${suites[@]}"; do
+            name=${pair%%:*}
+            suite=${pair#*:}
+            report="target/test262-$name-all.json"
+            target/debug/test262_runner --tests ".corpora/test262/test/$suite" \
+              --harness .corpora/test262/harness --tier all --jobs 3 --out "$report"
+            python3 -B tools/evidence/test262_ratchet.py "evidence/test262-$name-all.json" "$report"
+          done
+
+      - name: Upload native Test262 measurements
+        if: always() && matrix.os == 'macos-15'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test262-native-macos
+          path: |
+            target/test262-pins.json
+            target/test262-*-all.json
+
+      - name: Check WPT rendering against the recorded cases
+        run: |
+          python3 -B -m unittest discover -s tools/evidence
+          python3 -B -m unittest discover -s tools/ci -p test_provision.py
+          for baseline in evidence/reftests/*.json; do
+            suite=$(basename "$baseline" .json)
+            report="target/reftests/$suite.json"
+            target/debug/wpt_reftest_runner --corpus-root .corpora/wpt \
+              --tests ".corpora/wpt/css/$suite" --artifact-paths none --out "$report"
+            python3 -B tools/evidence/reftest_ratchet.py "$baseline" "$report"
+          done
+
+      - name: Upload WPT measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reftests-${{ matrix.os }}
+          path: |
+            target/workspace-pins.json
+            target/reftests/*.json
 
       - name: Supply-chain & license check (cargo-deny)
         run: cargo-deny check

@@ -1,0 +1,1190 @@
+{
+  "case_count": 38,
+  "case_results": {
+    "S12.6.2_A1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A10.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A11.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A14_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A14_T2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A15.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A4_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A4_T2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A4_T3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A4_T4.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A4_T5.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A5.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A6_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A6_T2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A6_T3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A6_T4.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A6_T5.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A6_T6.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A7.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A8.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S12.6.2_A9.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "cptn-abrupt-empty.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "cptn-iter.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "cptn-no-iter.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-async-fun.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-async-gen.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-cls.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-const.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-fun.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-gen.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "decl-let.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "labelled-fn-stmt.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "let-array-with-newline.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "unavailable",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "let-block-with-newline.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "let-identifier-with-newline.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "tco-body.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    }
+  },
+  "diagnostic_samples": {
+    "tier0-interpreter": [],
+    "tier1-baseline-jit": [
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A10.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A11.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A14_T1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A14_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A15.js: syntax error: syntax error at 17:9: expected ':' after property name",
+        "test_id": "S12.6.2_A15.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "undefined constant",
+          "undefined constant"
+        ],
+        "test_id": "S12.6.2_A4_T5.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A6_T1.js: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A6_T2.js: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A6_T3.js: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A6_T4.js: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A6_T5.js: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: S12.6.2_A6_T6.js: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T6.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A7.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A8.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A9.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "cptn-abrupt-empty.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "cptn-iter.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "cptn-no-iter.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-async-fun.js: syntax error: syntax error at 20:21: async function declarations are not valid single-statement bodies",
+        "test_id": "decl-async-fun.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-async-gen.js: syntax error: syntax error at 20:21: async function declarations are not valid single-statement bodies",
+        "test_id": "decl-async-gen.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-cls.js: syntax error: syntax error at 14:15: class declarations are not valid single-statement bodies",
+        "test_id": "decl-cls.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-const.js: syntax error: syntax error at 14:15: 'const' is not a valid single-statement body",
+        "test_id": "decl-const.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-fun.js: bytecode error: compile error: function declaration is not allowed in a single-statement context",
+        "test_id": "decl-fun.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-gen.js: bytecode error: compile error: function declaration is not allowed in a single-statement context",
+        "test_id": "decl-gen.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: decl-let.js: syntax error: syntax error at 14:19: expected ';'",
+        "test_id": "decl-let.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: labelled-fn-stmt.js: bytecode error: compile error: labelled function declaration is not allowed in a single-statement context",
+        "test_id": "labelled-fn-stmt.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier1-baseline-jit unavailable: let-array-with-newline.js: syntax error: syntax error at 20:15: 'let [' is not a valid statement start",
+        "test_id": "let-array-with-newline.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "let-block-with-newline.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "let-identifier-with-newline.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "tco-body.js"
+      }
+    ],
+    "tier2-fast-optimizing-jit": [
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S12.6.2_A1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S12.6.2_A10.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 25 is not inlinable",
+        "test_id": "S12.6.2_A11.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 25 is not inlinable",
+        "test_id": "S12.6.2_A14_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 10 is not inlinable",
+        "test_id": "S12.6.2_A14_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:9: expected ':' after property name",
+        "test_id": "S12.6.2_A15.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 9 is not inlinable",
+        "test_id": "S12.6.2_A2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S12.6.2_A3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 30 is not inlinable",
+        "test_id": "S12.6.2_A4_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 57 is not inlinable",
+        "test_id": "S12.6.2_A4_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 58 is not inlinable",
+        "test_id": "S12.6.2_A4_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 57 is not inlinable",
+        "test_id": "S12.6.2_A4_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 26 is not inlinable",
+        "test_id": "S12.6.2_A4_T5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T6.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 22 is not inlinable",
+        "test_id": "S12.6.2_A9.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "cptn-abrupt-empty.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "cptn-iter.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "cptn-no-iter.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 20:21: async function declarations are not valid single-statement bodies",
+        "test_id": "decl-async-fun.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 20:21: async function declarations are not valid single-statement bodies",
+        "test_id": "decl-async-gen.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 14:15: class declarations are not valid single-statement bodies",
+        "test_id": "decl-cls.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 14:15: 'const' is not a valid single-statement body",
+        "test_id": "decl-const.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: bytecode error: compile error: function declaration is not allowed in a single-statement context",
+        "test_id": "decl-fun.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: bytecode error: compile error: function declaration is not allowed in a single-statement context",
+        "test_id": "decl-gen.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 14:19: expected ';'",
+        "test_id": "decl-let.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: bytecode error: compile error: labelled function declaration is not allowed in a single-statement context",
+        "test_id": "labelled-fn-stmt.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: syntax error: syntax error at 20:15: 'let [' is not a valid statement start",
+        "test_id": "let-array-with-newline.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: control flow at pc 6",
+        "test_id": "let-block-with-newline.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: control flow at pc 6",
+        "test_id": "let-identifier-with-newline.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "tco-body.js"
+      }
+    ],
+    "tier3-peak-optimizing-compiler": [
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 20 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 42 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A10.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A11.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A14_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 10 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A14_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:9: expected ':' after property name",
+        "test_id": "S12.6.2_A15.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 9 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 30 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 57 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 58 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 57 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A4_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 26 is not inlinable",
+        "refusals": [
+          "undefined constant"
+        ],
+        "test_id": "S12.6.2_A4_T5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 9 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 17:7: expected '('",
+        "test_id": "S12.6.2_A6_T6.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A7.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 17 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A8.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 22 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S12.6.2_A9.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "cptn-abrupt-empty.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "cptn-iter.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "cptn-no-iter.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 20:21: async function declarations are not valid single-statement bodies",
+        "test_id": "decl-async-fun.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 20:21: async function declarations are not valid single-statement bodies",
+        "test_id": "decl-async-gen.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 14:15: class declarations are not valid single-statement bodies",
+        "test_id": "decl-cls.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 14:15: 'const' is not a valid single-statement body",
+        "test_id": "decl-const.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: bytecode error: compile error: function declaration is not allowed in a single-statement context",
+        "test_id": "decl-fun.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: bytecode error: compile error: function declaration is not allowed in a single-statement context",
+        "test_id": "decl-gen.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 14:19: expected ';'",
+        "test_id": "decl-let.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: bytecode error: compile error: labelled function declaration is not allowed in a single-statement context",
+        "test_id": "labelled-fn-stmt.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: syntax error: syntax error at 20:15: 'let [' is not a valid statement start",
+        "test_id": "let-array-with-newline.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: control flow at pc 6",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "let-block-with-newline.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: control flow at pc 6",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "let-identifier-with-newline.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "tco-body.js"
+      }
+    ]
+  },
+  "divergent_cases": [
+    "S12.6.2_A1.js",
+    "S12.6.2_A10.js",
+    "S12.6.2_A11.js",
+    "S12.6.2_A14_T1.js",
+    "S12.6.2_A14_T2.js",
+    "S12.6.2_A2.js",
+    "S12.6.2_A3.js",
+    "S12.6.2_A4_T1.js",
+    "S12.6.2_A4_T2.js",
+    "S12.6.2_A4_T3.js",
+    "S12.6.2_A4_T4.js",
+    "S12.6.2_A4_T5.js",
+    "S12.6.2_A5.js",
+    "S12.6.2_A7.js",
+    "S12.6.2_A8.js",
+    "S12.6.2_A9.js",
+    "cptn-abrupt-empty.js",
+    "cptn-iter.js",
+    "cptn-no-iter.js",
+    "let-block-with-newline.js",
+    "let-identifier-with-newline.js",
+    "tco-body.js"
+  ],
+  "osr": {
+    "cases_with_compiled_entries": 0,
+    "compiled_entries": 0,
+    "compiled_iterations": 0,
+    "compiled_loops": 0,
+    "deopts": 0,
+    "emulated_iterations": 0,
+    "refusals": {
+      "below OSR threshold": 42,
+      "undefined constant": 2
+    }
+  },
+  "tier0_failures": [],
+  "tiers": {
+    "tier0-interpreter": {
+      "deoptimized": 0,
+      "emitted": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "passed": 38,
+      "total": 38,
+      "unavailable": 0
+    },
+    "tier1-baseline-jit": {
+      "deoptimized": 22,
+      "emitted": 0,
+      "emitted_not_passed": 0,
+      "emitted_passed": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 0,
+      "total": 38,
+      "unavailable": 16
+    },
+    "tier2-fast-optimizing-jit": {
+      "deoptimized": 7,
+      "emitted": 3,
+      "emitted_not_passed": 0,
+      "emitted_passed": 3,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 3,
+      "total": 38,
+      "unavailable": 28
+    },
+    "tier3-peak-optimizing-compiler": {
+      "deoptimized": 0,
+      "emitted": 0,
+      "emitted_not_passed": 0,
+      "emitted_passed": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 0,
+      "total": 38,
+      "unavailable": 38
+    }
+  }
+}

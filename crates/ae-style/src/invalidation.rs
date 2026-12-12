@@ -344,6 +344,14 @@ fn analyze_pseudo(pseudo: &PseudoClass, analysis: &mut InvalidationAnalysis) {
         | PseudoClass::HostContext(list) => {
             analyze_selector_list(list, analysis);
         }
+        PseudoClass::HasSlotted(argument) => {
+            analysis.uses_structural_pseudos = true;
+            analysis.attribute_change.ancestors = true;
+            analysis.structural_change.ancestors = true;
+            if let Some(list) = argument {
+                analyze_selector_list(list, analysis);
+            }
+        }
         PseudoClass::Has(relatives) => {
             analysis.uses_has = true;
             for relative in relatives {
@@ -402,6 +410,7 @@ fn pseudo_depends_on_descendants(pseudo: &PseudoClass) -> bool {
         PseudoClass::Empty
         | PseudoClass::FocusWithin
         | PseudoClass::TargetWithin
+        | PseudoClass::HasSlotted(_)
         | PseudoClass::Has(_) => true,
         PseudoClass::Is(list)
         | PseudoClass::Where(list)

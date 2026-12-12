@@ -1,24 +1,22 @@
 # Aux Engine External Red-Team & Bug-Bounty Readiness Pack (N20)
 
-> Status: **ready to send**. No external engagement has run yet — this pack
-> is the complete handoff a vendor needs to start. Scope, targets, build,
-> rules of engagement, severity rubric, and bounty skeleton are final;
-> dates and vendor names are the only blanks.
+> Draft for N20. No external engagement has run. Confirm the revision,
+> scope, contacts, and terms before onboarding a vendor.
 
 ## 1. What is being tested
 
-Aux Engine (`ae-*`), a clean-room Rust web engine at the commit hash recorded
-in `evidence/proofs/` and the evidence bundle (`docs/EVIDENCE-BUNDLE.md`).
+Aux Engine (`ae-*`), a clean-room Rust web engine at the revision selected
+for review. Record that hash in the [evidence bundle](../EVIDENCE-BUNDLE.md).
 Attack surface in scope:
 
 1. **Renderer sandbox escape** (primary): `ae-sandbox` Seatbelt (macOS) /
-   namespaces+seccomp+Landlock (Linux), `ae-ipc` capability channel,
+   `PR_SET_NO_NEW_PRIVS` (Linux, with namespaces, seccomp and Landlock modeled only), `ae-ipc` capability channel,
    `ae-kernel` spare-pool process topology. Success = renderer-to-OS or
    renderer-to-kernel/broker escape (≥ 2 independent boundary failures
    required by SPEC §5 to reach the embedder/OS).
 2. **Web-content memory safety**: Tier 0 parsers (`ae-html`, `ae-css`,
-   `ae-url`, `ae-js-vm`, `ae-wasm`, `ae-codec` containers) — safe-Rust
-   totality; Tier 2 GC/JIT (`ae-gc` cage + SATB, `ae-codegen` W^X + ISLE).
+   `ae-url`, `ae-codec` containers) and Tier 2 runtimes (`ae-js-vm`,
+   `ae-wasm`, `ae-gc`, and `ae-codegen`). See the [ledger](../../security/unsafe-ledger.toml).
 3. **Side channels**: Spectre bounds-check masking (`ae-codegen` `spectre.rs`),
    JIT constant blinding, cross-site leaks (site-per-process, partitioned
    pools/caches/cookies in `ae-kernel`).
@@ -33,12 +31,10 @@ current-spec conformance claim).
 
 ## 2. Targets & build
 
-- Reference shell: `cargo run -p ae-shell-headless -- render <html> <png>`
-  and the headed `ae-shell`; embedding SDK: `crates/ae-embed`.
-- Fuzz harness (ships in-repo): `cargo +nightly fuzz run <target>
-  <corpus> -- -max_total_time=<secs>` with targets `url_parse`,
-  `html_parse`, `css_parse`, `js_parse`, `wasm_decode`,
-  `ipc_schema_decode`, `jit_diff`. Seed corpora: `fuzz/corpus/*`.
+- [Headless rendering](../../README.md#run-locally), the `ae-shell` reference
+  CLI (no native window yet), and the `ae-embed` SDK.
+- [Fuzz workspace](../../fuzz/README.md) with six libFuzzer targets and a
+  separate `jit_diff` runner. Seed corpora are local inputs.
 - Sanitizer builds: `RUSTFLAGS="-Zsanitizer=address"
   cargo +nightly test --workspace` (ASan); ThreadSanitizer on the Linux
   fleet (`-Zsanitizer=thread`); Miri strict provenance:
@@ -80,17 +76,13 @@ terms finalize at program launch on the chosen platform (see §5).
 - [ ] Remediation window → retest → sign-off letter (required for N21).
 - [ ] Launch public bounty with the table in §4; publish hall of fame.
 
-## 6. Current self-assessment (honest baseline for the vendor)
+## 6. Evidence available for review
 
-- `cargo xtask verify` green; unsafe ledger at floor, 0 violations
-  (`docs/security/UNSAFE-FLOOR.md`).
-- Verus models accepted (pending fleet re-run — build in progress;
-  executable bridges green in-tree); z3 ISLE lemmas `unsat, unsat`;
-  Loom SATB model green; Miri strict-provenance green on portable core.
-- Bounded libFuzzer runs clean (logs in `evidence/fuzz/`); 72h Fuzzilli
-  differential farm **not yet run** — recommended as the vendor's first
-  continuous task (`fuzz/targets/jit_diff` + Fuzzilli plan below).
-- No external findings yet — absence of evidence, not evidence of absence.
+- [Integration status](../STATUS.md) tracks verification and open milestones.
+- [Proof and sanitizer records](../../proofs/README.md) include model checks
+  and a failed GC latency assertion under ThreadSanitizer.
+- [Bounded fuzz runs](../../evidence/fuzz/) cover URL and IPC inputs.
+  The 72-hour campaign remains open.
 
 ## Appendix A — 72h Fuzzilli differential plan (first continuous task)
 

@@ -180,7 +180,8 @@ pub fn load_matching_face(fonts: &[SystemFont], query: &FontQuery) -> Result<Fac
 
 fn matches_family(font: &SystemFont, family: &str) -> bool {
     let family = family.trim();
-    font.family.eq_ignore_ascii_case(family)
+    font.family
+        .eq_ignore_ascii_case(crate::face::family_name(family))
         || GenericFamily::parse(family)
             .is_some_and(|generic| font.generic_families().contains(&generic))
 }

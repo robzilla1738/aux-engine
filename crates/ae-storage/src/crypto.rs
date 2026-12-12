@@ -64,6 +64,11 @@
 //! interoperability. SHA-1 HMAC and SHA-1 password/key derivation are not part
 //! of this service-layer batch.
 
+mod key_info;
+mod okp;
+
+pub use okp::OkpAlgorithm;
+
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -75,7 +80,9 @@ use aws_lc_rs::cipher::{
     EncryptionContext, PaddedBlockDecryptingKey, PaddedBlockEncryptingKey, UnboundCipherKey,
 };
 use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512};
-use aws_lc_rs::encoding::{AsBigEndian, AsDer, Curve25519SeedBin, PublicKeyX509Der};
+use aws_lc_rs::encoding::{
+    AsBigEndian, AsDer, Curve25519SeedBin, EcPrivateKeyBin, PublicKeyX509Der,
+};
 use aws_lc_rs::hkdf::{self, HKDF_SHA256, HKDF_SHA384, HKDF_SHA512};
 use aws_lc_rs::hmac::{self, HMAC_SHA256, HMAC_SHA384, HMAC_SHA512};
 use aws_lc_rs::iv::FixedLength;
@@ -1180,6 +1187,17 @@ impl Ed25519SigningKey {
             .map_err(|_| CryptoError::InvalidPrivateKey)
     }
 
+    /// Returns the private seed defined by RFC 8032 §5.1.5.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] when the seed cannot be serialized.
+    pub fn seed_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        let seed = self.inner.seed().map_err(|_| CryptoError::Internal)?;
+        let bytes = AsBigEndian::<Curve25519SeedBin>::as_be_bytes(&seed)
+            .map_err(|_| CryptoError::Internal)?;
+        bytes.as_ref().try_into().map_err(|_| CryptoError::Internal)
+    }
+
     /// Raw 32-byte public key.
     #[must_use]
     pub fn public_key_bytes(&self) -> [u8; 32] {
@@ -1215,18 +1233,22 @@ impl Ed25519SigningKey {
 /// point before invoking `aws-lc-rs`. RFC 8032 §5.1.7 verification itself is
 /// performed by `aws-lc-rs` using the cofactorless equation.
 ///
-/// `aws-lc-rs` does not expose a standalone raw-public-key validation function
-/// through its safe Rust API. Consequently this module exposes validation as
-/// part of verification rather than pretending that parsing alone proves a key
-/// is on-curve.
+/// `ed25519-compact` decodes the two public points. Private material
+/// and signature operations stay in `aws-lc-rs`.
 #[must_use]
 pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature_bytes: &[u8; 64]) -> bool {
-    if ed25519_is_small_order_encoding(public_key) {
+    if ed25519_compact::PublicKey::new(*public_key)
+        .validate()
+        .is_err()
+    {
         return false;
     }
     let mut r_encoded = [0_u8; 32];
     r_encoded.copy_from_slice(&signature_bytes[..32]);
-    if ed25519_is_small_order_encoding(&r_encoded) {
+    if ed25519_compact::PublicKey::new(r_encoded)
+        .validate()
+        .is_err()
+    {
         return false;
     }
     signature::UnparsedPublicKey::new(&signature::ED25519, public_key)
@@ -1234,44 +1256,16 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature_bytes: &[
         .is_ok()
 }
 
-fn ed25519_is_small_order_encoding(bytes: &[u8; 32]) -> bool {
-    const SMALL_ORDER: [[u8; 32]; 8] = [
-        [
-            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0,
-        ],
-        [
-            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0x7f,
-        ],
-        [0; 32],
-        [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0x80,
-        ],
-        [
-            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
-            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
-            0x92, 0xac, 0x03, 0x7a,
-        ],
-        [
-            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
-            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
-            0x92, 0xac, 0x03, 0xfa,
-        ],
-        [
-            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
-            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
-            0x6d, 0x53, 0xfc, 0x05,
-        ],
-        [
-            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
-            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
-            0x6d, 0x53, 0xfc, 0x85,
-        ],
-    ];
-    SMALL_ORDER.iter().any(|small_order| small_order == bytes)
+/// Whether the bytes canonically encode an Edwards point.
+///
+/// Spec: RFC 8032 §5.1.3 and Web Cryptography Level 2 §25.3.2. A small-order
+/// point still has a valid encoding, but verification must always reject it.
+#[must_use]
+pub fn ed25519_point_encoding(bytes: &[u8; 32]) -> bool {
+    matches!(
+        ed25519_compact::PublicKey::new(*bytes).validate(),
+        Ok(()) | Err(ed25519_compact::Error::WeakPublicKey)
+    )
 }
 
 /// X25519 private key for shared-secret derivation.
@@ -1737,6 +1731,7 @@ impl EcdsaP256SigningKey {
     /// Returns [`CryptoError::InvalidPrivateKey`] when `pkcs8` is not an
     /// acceptable P-256 private key.
     pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, CryptoError> {
+        key_info::check_p256_private(pkcs8).map_err(|_| CryptoError::InvalidPrivateKey)?;
         signature::EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
             .map(|inner| Self { inner })
             .map_err(|_| CryptoError::InvalidPrivateKey)
@@ -1758,6 +1753,19 @@ impl EcdsaP256SigningKey {
     /// Returns [`CryptoError::Internal`] when the public key is not 65 bytes.
     pub fn public_key_bytes(&self) -> Result<[u8; 65], CryptoError> {
         <[u8; 65]>::try_from(self.inner.public_key().as_ref()).map_err(|_| CryptoError::Internal)
+    }
+
+    /// Fixed-width big-endian P-256 private scalar for RFC 7518 §6.2.2.1.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if the scalar cannot be serialized.
+    pub fn private_scalar_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        let scalar = AsBigEndian::<EcPrivateKeyBin>::as_be_bytes(&self.inner.private_key())
+            .map_err(|_| CryptoError::Internal)?;
+        scalar
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Internal)
     }
 
     /// Serializes this key as PKCS#8 v1 DER.
@@ -1919,6 +1927,9 @@ impl<'a> Der<'a> {
             return Err(CryptoError::InvalidPublicKey);
         }
         let bytes = self.take(count)?;
+        if bytes.first() == Some(&0) {
+            return Err(CryptoError::InvalidPublicKey);
+        }
         let mut value = 0_usize;
         for byte in bytes {
             value = value
@@ -1948,13 +1959,10 @@ impl<'a> Der<'a> {
 }
 
 fn ecdsa_spki_point(spki: &[u8]) -> Result<[u8; 65], CryptoError> {
-    let mut outer = Der::new(spki);
-    let body = outer.tlv(0x30)?;
-    if !outer.is_empty() {
+    let mut body = key_info::sequence(spki)?;
+    if body.tlv(0x30)? != key_info::P256_ALGORITHM {
         return Err(CryptoError::InvalidPublicKey);
     }
-    let mut body = Der::new(body);
-    let _algorithm = body.tlv(0x30)?;
     let bits = body.tlv(0x03)?;
     if !body.is_empty() {
         return Err(CryptoError::InvalidPublicKey);

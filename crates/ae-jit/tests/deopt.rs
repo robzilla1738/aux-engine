@@ -482,3 +482,134 @@ fn unsupported_shapes_return_a_typed_reason() -> Test {
     assert!(run.is_err(), "a throwing script is an interpreter error");
     Ok(())
 }
+
+#[test]
+fn thrown_script_retains_completed_helpers_and_bailouts_in_both_tiers() -> Test {
+    let source = "function read(o) { return o.x + 1 }
+                  var o = {x: 41}, total = read(o);
+                  o.x = 'a';
+                  var replay = read(o);
+                  throw new TypeError('after read')";
+    let expected = Realm::new()?.eval(source);
+    assert!(
+        matches!(expected, Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "TypeError"),
+        "{expected:?}"
+    );
+    let mut realm = Realm::new()?;
+    let options = Tier1Options::default();
+    let baseline = ae_jit::tier1_function(source, 1)?.map_err(|reason| reason.to_string())?;
+    let peak = ae_jit::tier3::tier3_function(source, 1)?.map_err(|reason| reason.to_string())?;
+    for report in [
+        baseline.eval_in_report(&mut realm, source, options),
+        peak.eval_in_report(&mut realm, source, options),
+    ] {
+        assert_eq!(report.outcome, expected);
+        assert_eq!(report.completed, 1, "{report:?}");
+        assert_eq!(report.bailouts.len(), 1, "{report:?}");
+        assert!(
+            matches!(
+                report.bailouts[0].reason,
+                BailoutReason::PropertyNotInt32 { .. }
+            ),
+            "{report:?}"
+        );
+        assert_eq!(report.property_caches.len(), 1, "{report:?}");
+        assert_eq!(report.property_caches[0].hits, 1, "{report:?}");
+        assert_eq!(report.max_frames, 2, "{report:?}");
+    }
+    assert_eq!(realm.eval("total + ':' + replay")?.value, "42:a1");
+    Ok(())
+}
+
+#[test]
+fn exception_evidence_is_scoped_to_one_evaluation() -> Test {
+    let source = "function plus(n) { return n + 1 } if (enabled) plus(41); throw new Error('end')";
+    let mut realm = Realm::new()?;
+    let options = Tier1Options::default();
+    let program = ae_jit::tier1_function(source, 1)?.map_err(|reason| reason.to_string())?;
+    realm.eval("var enabled = true;")?;
+    let first = program.clone().eval_in_report(&mut realm, source, options);
+    assert_eq!(first.completed, 1, "{first:?}");
+    let Err(error @ ae_js_vm::VmError::Exception { .. }) = first.outcome else {
+        return Err("script should have thrown after the compiled helper".into());
+    };
+    realm.eval("enabled = false")?;
+    let skipped = program.clone().eval_in_report(&mut realm, source, options);
+    assert_eq!(skipped.completed, 0, "{skipped:?}");
+    assert_eq!(skipped.outcome, Err(error.clone()));
+    assert_eq!(
+        program.eval_in(&mut realm, source, options),
+        Err(ae_jit::BaselineError::Interpreter(error))
+    );
+    Ok(())
+}
+
+#[test]
+fn numeric_return_template_executes_only_at_the_operator() -> Test {
+    let source = "
+        var visits = 0;
+        function greater(value) { ++visits; return value > 10; }
+        var flags = [11,,8,10.5].map(greater);
+        visits + ':' + flags.join(',');
+    ";
+    let program = ae_jit::tier1_return(source)?.ok_or("missing baseline return")?;
+    let plan = program.plan();
+    let site = plan.start_pc;
+    assert_eq!(plan.function, 1);
+    assert_eq!(plan.return_pc, site + 1);
+    assert_eq!(plan.result, ae_js_vm::jit::LeafResult::Boolean);
+    assert_eq!(plan.guards.len(), 2);
+    for guard in &plan.guards {
+        assert_eq!(guard.pc, site);
+        assert_eq!(guard.slots, []);
+        assert!(matches!(
+            guard.guard,
+            Guard::Int32 {
+                source: ValueSource::Register(_),
+                ..
+            }
+        ));
+    }
+    let run = program
+        .clone()
+        .eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
+    assert_eq!(run.outcome, tier0(source)?);
+    assert_eq!(run.outcome.value, "3:true,,false,true");
+    assert_eq!(run.completed, 2);
+    assert_eq!(run.bailouts.len(), 1);
+    assert_eq!(run.bailouts[0].pc, site);
+    let replay = program.eval_in(&mut Realm::new()?, source, forced(site))?;
+    assert_eq!(replay.outcome, run.outcome);
+    assert_eq!(replay.completed, 0);
+    assert_eq!(replay.bailouts[0].reason, BailoutReason::Forced);
+    Ok(())
+}
+
+#[test]
+fn baseline_templates_leave_effectful_reads_and_coercion_in_the_vm() -> Test {
+    let source = "
+        var reads = 0, conversions = 0;
+        function add(obj) { return obj.x + 1; }
+        var first = add({get x(){ reads++; return 20; }});
+        var second = add({get x(){ reads++; return {valueOf(){ conversions++; return 'x'; }}; }});
+        [first, second, reads, conversions].join();
+    ";
+    let program = ae_jit::tier1_return(source)?.ok_or("missing baseline return")?;
+    let run = program.eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
+    assert_eq!(run.outcome, tier0(source)?);
+    assert_eq!(run.outcome.value, "21,x1,2,1");
+    assert_eq!(run.completed, 1);
+    assert_eq!(run.bailouts.len(), 1);
+    assert!(matches!(
+        run.bailouts[0].reason,
+        BailoutReason::RegisterNotInt32 { .. }
+    ));
+    for source in [
+        "1 + 2;",
+        "function identity(x){ return x; }",
+        "function pass(x){ assert(x+1); return x; }",
+    ] {
+        assert!(ae_jit::tier1_return(source)?.is_none());
+    }
+    Ok(())
+}

@@ -1863,3 +1863,31 @@ fn mutation_observer_subtree_and_attribute_filter() -> TestResult {
     );
     Ok(())
 }
+
+/// Spec: WHATWG DOM §§4.2.6, 4.5, 4.6 and Selectors 5 §§2.1, 8.
+#[test]
+fn selector_levels_follow_each_document_mode_and_live_class_tokens() -> TestResult {
+    let mut window = WindowProxy::new()?;
+    window.install_dom()?;
+    let result = window.eval(
+        r"
+        var parser = new DOMParser();
+        var markup = '<h2 class=FOO-top></h2><p class=foo--child></p>';
+        var quirky = parser.parseFromString(markup, 'text/html');
+        var standard = parser.parseFromString('<!doctype html>'+markup, 'text/html');
+        var heading = quirky.querySelector(':heading(2)');
+        var before = [
+          quirky.compatMode,standard.compatMode,
+          quirky.querySelectorAll('.foo-*').length,
+          standard.querySelectorAll('.foo-*').length,
+          heading.matches('.FOO-*'),heading.matches('.foo-top'),
+          heading.matches(':has(+ .foo--*)')
+        ];
+        heading.className='foo--top';
+        before.push(quirky.querySelectorAll('.foo-*').length);
+        before.join(',');
+    ",
+    )?;
+    assert_eq!(result.value, "BackCompat,CSS1Compat,1,0,false,true,true,0");
+    Ok(())
+}

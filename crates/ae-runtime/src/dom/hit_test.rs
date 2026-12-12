@@ -11,12 +11,12 @@ use std::sync::Arc;
 
 use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
-use ae_dom::Document;
-use ae_js_vm::{ClientRect, DomHostError};
+use ae_dom::{Document, DomError, Namespace, SlotAssignments};
+use ae_js_vm::{ClientRect, DomHostError, ElementOffsets};
 use ae_layout::{ConstraintSpace, Fragment, FragmentKind, PhysicalRect};
 use ae_render_tree::{RenderTree, StyleMap};
 use ae_style::PropertyValue;
-use ae_text::{FontSet, builtin_face};
+use ae_text::FontSet;
 
 use super::dom_host_error;
 use super::layout_tree::LayoutArena;
@@ -30,10 +30,37 @@ const VIEWPORT_WIDTH: f64 = 1024.0;
 /// Layout viewport height, in CSS pixels.
 const VIEWPORT_HEIGHT: f64 = 768.0;
 
-struct Laid {
-    styles: StyleMap,
-    root: Fragment,
+/// Supplies the current rendering environment for synchronous CSSOM reads.
+/// Embedders can share stylesheets, fonts, and replaced content with paint.
+pub trait DocumentView {
+    /// CSS viewport size, width then height.
+    fn viewport(&self) -> (f64, f64);
+
+    /// Recompute style from the current DOM without forcing layout.
+    ///
+    /// # Errors
+    /// Returns the host's resource or cascade failure.
+    fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError>;
+
+    /// Lay out the current DOM, retaining the cascade used to build the boxes.
+    ///
+    /// # Errors
+    /// Returns the host's resource, cascade or layout failure.
+    fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError>;
 }
+
+impl std::fmt::Debug for dyn DocumentView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DocumentView")
+            .field("viewport", &self.viewport())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The default runtime has no external resource loader.
+#[derive(Debug)]
+pub struct OfflineView;
 
 /// The element whose border box is the topmost hit at `(x, y)`, if any.
 ///
@@ -44,68 +71,187 @@ struct Laid {
 /// # Errors
 /// Returns a host error when styles or layout reject the document.
 pub(super) fn element_from_point(
+    view: &dyn DocumentView,
     document: &Document,
     x: f64,
     y: f64,
 ) -> Result<Option<NodeSlot>, DomHostError> {
-    if !in_viewport(x, y) {
+    if !in_viewport(view.viewport(), x, y) {
         return Ok(None);
     }
-    let laid = lay_out(document)?;
+    let (styles, root) = view.layout(document)?;
     let mut hit = None;
-    visit(&laid.root, x, y, &laid.styles, &mut hit);
-    Ok(hit)
+    visit(&root, x, y, &styles, &mut hit);
+    // CSSOM View §5 and WHATWG DOM §2.9. A document hit must never
+    // expose a node inside a shadow root, even if the root is open.
+    hit.map(|node| document.retarget(node, document.root()))
+        .transpose()
+        .map_err(dom_host_error)
 }
 
-/// The border box of `element`, or the empty rect when it generates no box.
-///
-/// Spec: CSSOM View §6. `display: none` and any other element with no border
-/// box return the zero rect. A zero-area box keeps its origin.
-///
-/// # Errors
-/// Returns a host error when styles or layout reject the document.
-pub(super) fn bounding_client_rect(
+/// CSSOM View §6. Snapshot all fragments in content order before deriving
+/// the bounding box. Zero-area fragments belong in the list.
+pub(super) fn boxes(
+    view: &dyn DocumentView,
     document: &Document,
     element: NodeSlot,
-) -> Result<ClientRect, DomHostError> {
-    let laid = lay_out(document)?;
+) -> Result<Vec<PhysicalRect>, DomHostError> {
+    if !document.is_connected(element).map_err(dom_host_error)? {
+        return Ok(Vec::new());
+    }
+    let (_, root) = view.layout(document)?;
     let mut boxes = Vec::new();
-    collect(&laid.root, element, &mut boxes);
-    Ok(union_border_boxes(&boxes))
+    collect(&root, element, &mut boxes);
+    Ok(boxes)
 }
 
-fn in_viewport(x: f64, y: f64) -> bool {
-    x.is_finite()
-        && y.is_finite()
-        && x >= 0.0
-        && y >= 0.0
-        && x <= VIEWPORT_WIDTH
-        && y <= VIEWPORT_HEIGHT
-}
-
-fn lay_out(document: &Document) -> Result<Laid, DomHostError> {
-    let mut loader = NoLoader;
-    let collected = collect_stylesheets(document, &mut loader).map_err(dom_host_error)?;
-    let media = MediaEnvironment {
-        width: VIEWPORT_WIDTH,
-        height: VIEWPORT_HEIGHT,
-        device_width: VIEWPORT_WIDTH,
-        device_height: VIEWPORT_HEIGHT,
-        ..MediaEnvironment::default()
+/// CSSOM §7.2. Resolve against the latest cascade on each property read.
+pub(super) fn display(
+    view: &dyn DocumentView,
+    document: &Document,
+    element: NodeSlot,
+) -> Result<String, DomHostError> {
+    if !document.is_connected(element).map_err(dom_host_error)? {
+        return Ok(String::new());
+    }
+    let styles = view.styles(document)?;
+    let Some(style) = styles.style(element) else {
+        return Ok(String::new());
     };
-    let sheets = collected.sheets_matching(&media);
-    let styles = RenderTree::build_with_sheets_and_media(document, &sheets, media);
-    let face = builtin_face().map_err(|error| DomHostError::Host(error.to_string()))?;
-    let fonts = Arc::new(FontSet::new(vec![face]));
-    let arena = LayoutArena::build(document, &styles, fonts)
-        .map_err(|error| DomHostError::Host(error.to_string()))?;
-    let laid = arena
-        .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
-        .map_err(|error| DomHostError::Host(error.to_string()))?;
-    Ok(Laid {
-        styles,
-        root: laid.fragment_tree.root,
+    match style.get("display") {
+        Some(PropertyValue::Keyword(value)) => Ok(value.clone()),
+        None => Ok("inline".to_owned()),
+        Some(_) => Err(DomHostError::NotSupported(
+            "unserializable computed display".to_owned(),
+        )),
+    }
+}
+
+/// CSSOM View §7. Position uses the first fragment, size uses the bounds
+/// of all the principal box's fragments, including zero-width fragments.
+pub(super) fn offsets(
+    view: &dyn DocumentView,
+    document: &Document,
+    element: NodeSlot,
+) -> Result<ElementOffsets, DomHostError> {
+    if !document.is_connected(element).map_err(dom_host_error)? {
+        return Ok(ElementOffsets::EMPTY);
+    }
+    let (styles, root) = view.layout(document)?;
+    let mut boxes = Vec::new();
+    collect(&root, element, &mut boxes);
+    let Some(first) = boxes.first() else {
+        return Ok(ElementOffsets::EMPTY);
+    };
+    let mut rect = bounds(*first, boxes.iter().skip(1));
+    let body = super::body_of(document).map_err(dom_host_error)?;
+    let parent = offset_parent(document, &styles, &root, element, body).map_err(dom_host_error)?;
+    let (left, top) = parent.map_or((0.0, 0.0), Fragment::padding_origin);
+    rect.x = if Some(element) == body {
+        0.0
+    } else {
+        first.x - left
+    };
+    rect.y = if Some(element) == body {
+        0.0
+    } else {
+        first.y - top
+    };
+    Ok(ElementOffsets {
+        parent: parent.and_then(border_box).map(super::node_handle),
+        rect,
     })
+}
+
+/// CSSOM View §7 and WHATWG DOM §4.8. Walk the flat tree including
+/// distributed children, without exposing closed-shadow-hidden ancestors.
+fn offset_parent<'a>(
+    document: &Document,
+    styles: &StyleMap,
+    root: &'a Fragment,
+    element: NodeSlot,
+    body: Option<NodeSlot>,
+) -> Result<Option<&'a Fragment>, DomError> {
+    if Some(element) == body || document.parent(element)? == Some(document.root()) {
+        return Ok(None);
+    }
+    let slots = SlotAssignments::collect(document, element)?;
+    let position = |node| match styles.style(node).and_then(|style| style.get("position")) {
+        Some(PropertyValue::Keyword(value)) => value.as_str(),
+        _ => "static",
+    };
+    let fixed = position(element) == "fixed";
+    let mut node = element;
+    while let Some(parent) = slots.assigned_slot(node).or(document.parent(node)?) {
+        if parent == document.root() {
+            break;
+        }
+        node = document.shadow_host(parent)?.unwrap_or(parent);
+        if document.closed_shadow_hidden(node, element)? {
+            if position(node) == "fixed" {
+                break;
+            }
+            continue;
+        }
+        let establishes = styles
+            .style(node)
+            .is_some_and(|style| ae_layout::forms_fixed_containing_block(style));
+        let table = position(element) == "static"
+            && document.element_namespace(node)? == Namespace::Html
+            && matches!(document.element_local_name(node)?, "td" | "th" | "table");
+        if (establishes || (!fixed && (Some(node) == body || position(node) != "static" || table)))
+            && let Some(fragment) = first_box(root, node)
+        {
+            return Ok(Some(fragment));
+        }
+    }
+    Ok(None)
+}
+
+fn first_box(root: &Fragment, node: NodeSlot) -> Option<&Fragment> {
+    if border_box(root) == Some(node) {
+        return Some(root);
+    }
+    root.children
+        .iter()
+        .find_map(|child| first_box(child, node))
+}
+
+fn in_viewport((width, height): (f64, f64), x: f64, y: f64) -> bool {
+    x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 && x <= width && y <= height
+}
+
+impl DocumentView for OfflineView {
+    fn viewport(&self) -> (f64, f64) {
+        (VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+    }
+
+    fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        let mut loader = NoLoader;
+        let collected = collect_stylesheets(document, &mut loader).map_err(dom_host_error)?;
+        let media = MediaEnvironment {
+            width: VIEWPORT_WIDTH,
+            height: VIEWPORT_HEIGHT,
+            device_width: VIEWPORT_WIDTH,
+            device_height: VIEWPORT_HEIGHT,
+            ..MediaEnvironment::default()
+        };
+        let sheets = collected.sheets_matching(&media);
+        let shadow_sheets = collected.shadow_sheets_matching(&media);
+        RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media).map_err(dom_host_error)
+    }
+
+    fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
+        let styles = self.styles(document)?;
+        let fonts =
+            Arc::new(FontSet::builtin().map_err(|error| DomHostError::Host(error.to_string()))?);
+        let arena = LayoutArena::build(document, &styles, fonts)
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        let laid = arena
+            .layout(&ConstraintSpace::horizontal(VIEWPORT_WIDTH))
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        Ok((styles, laid.fragment_tree.root))
+    }
 }
 
 /// Later fragments paint above earlier ones, so the last containing box wins.
@@ -133,18 +279,20 @@ fn collect(fragment: &Fragment, element: NodeSlot, boxes: &mut Vec<PhysicalRect>
 /// Element border boxes only. Lines, text, anonymous boxes, and effect
 /// wrappers are not the border box CSSOM View measures.
 fn border_box(fragment: &Fragment) -> Option<NodeSlot> {
-    if matches!(
-        fragment.kind,
-        FragmentKind::Block
-            | FragmentKind::Float { .. }
-            | FragmentKind::InlineBlock
-            | FragmentKind::Flex
-            | FragmentKind::Grid
-            | FragmentKind::Table
-            | FragmentKind::TableRow
-            | FragmentKind::TableCell
-            | FragmentKind::Math
-    ) {
+    if fragment.box_pseudo.is_none()
+        && matches!(
+            fragment.kind,
+            FragmentKind::Block
+                | FragmentKind::Float { .. }
+                | FragmentKind::InlineBlock
+                | FragmentKind::Flex
+                | FragmentKind::Grid
+                | FragmentKind::Table
+                | FragmentKind::TableRow
+                | FragmentKind::TableCell
+                | FragmentKind::Math
+        )
+    {
         fragment.node
     } else {
         None
@@ -169,7 +317,7 @@ fn pointer_events_none(styles: &StyleMap, node: NodeSlot) -> bool {
 
 /// CSSOM View §6: no boxes is the zero rect. Every box empty keeps the first.
 /// Otherwise the union of the boxes that have area.
-fn union_border_boxes(boxes: &[PhysicalRect]) -> ClientRect {
+pub(super) fn union_border_boxes(boxes: &[PhysicalRect]) -> ClientRect {
     let Some(first) = boxes.first() else {
         return ClientRect::EMPTY;
     };
@@ -177,6 +325,10 @@ fn union_border_boxes(boxes: &[PhysicalRect]) -> ClientRect {
     let Some(start) = area.next() else {
         return client_rect(*first);
     };
+    bounds(*start, area)
+}
+
+fn bounds<'a>(start: PhysicalRect, area: impl Iterator<Item = &'a PhysicalRect>) -> ClientRect {
     let mut x0 = start.x;
     let mut y0 = start.y;
     let mut x1 = start.x + start.width;
@@ -199,7 +351,7 @@ fn has_area(rect: &PhysicalRect) -> bool {
     rect.width != 0.0 && rect.height != 0.0
 }
 
-fn client_rect(rect: PhysicalRect) -> ClientRect {
+pub(super) fn client_rect(rect: PhysicalRect) -> ClientRect {
     ClientRect {
         x: rect.x,
         y: rect.y,

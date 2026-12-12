@@ -198,6 +198,21 @@ fn import_element_into(
         }
     }
     attach(document, destination_parent, created, top_level)?;
+    // WHATWG HTML §13.2.6.4.4. The parser stores declarative shadow children
+    // on a separate fragment, never among the host's ordinary children.
+    if let Some(shadow) = element.shadow_root {
+        let root = document.attach_shadow(
+            created,
+            crate::ShadowOptions {
+                mode: shadow.mode,
+                delegates_focus: shadow.delegates_focus,
+                slot_assignment: shadow.slot_assignment,
+                clonable: shadow.clonable,
+                serializable: shadow.serializable,
+            },
+        )?;
+        push_children(source, shadow.root, Some(root), pending);
+    }
     if let Some(contents) = element.template_contents {
         let destination = document
             .template_contents(created)?
@@ -305,6 +320,7 @@ impl Document {
         for node in imported {
             self.append_child(self.root(), node)?;
         }
+        self.quirks_mode = parsed.document.quirks_mode();
         Ok(())
     }
 

@@ -460,3 +460,54 @@ fn map_accessor_and_style_lookup_agree() -> TestResult {
     assert!(map.map().contains_key(&div));
     Ok(())
 }
+
+#[test]
+fn document_controls_resolve_only_their_own_content_pseudo() -> TestResult {
+    use ae_style::computed::BoxPseudo::{FileSelectorButton, Placeholder};
+
+    let (mut document, _, body) = page()?;
+    let input = append(&mut document, body, "input")?;
+    set(&mut document, input, "placeholder", "Name")?;
+    let textarea = append(&mut document, body, "textarea")?;
+    set(&mut document, textarea, "placeholder", "Message")?;
+    let file = append(&mut document, body, "input")?;
+    set(&mut document, file, "type", "FiLe")?;
+    let plain = append(&mut document, body, "input")?;
+    let css = sheet(
+        "input::placeholder { color:green }
+         textarea { color:red }
+         textarea::placeholder { color:inherit }
+         ::file-selector-button { color:blue }",
+    );
+    let map = RenderTree::build_with_sheets(&document, &[css]);
+    let ink = |node, pseudo| {
+        map.pseudo_style(node, pseudo)
+            .and_then(|style| color(style, "color"))
+    };
+    assert_eq!(ink(input, Placeholder), Some([0, 128, 0, 255]));
+    assert_eq!(ink(textarea, Placeholder), Some([255, 0, 0, 255]));
+    assert_eq!(ink(file, FileSelectorButton), Some([0, 0, 255, 255]));
+    assert!(map.pseudo_style(file, Placeholder).is_none());
+    assert!(map.pseudo_style(input, FileSelectorButton).is_none());
+    assert!(map.pseudo_style(plain, Placeholder).is_none());
+    Ok(())
+}
+
+#[test]
+fn document_details_content_wraps_all_but_first_summary() -> TestResult {
+    let (mut document, _, body) = page()?;
+    let details = append(&mut document, body, "details")?;
+    let content = append(&mut document, details, "div")?;
+    let summary = append(&mut document, details, "summary")?;
+    let second = append(&mut document, details, "summary")?;
+    let css = sheet("details { color:red } details::details-content { color:green }");
+    let map = RenderTree::build_with_sheets(&document, &[css]);
+    assert_eq!(
+        color(style(&map, summary)?, "color"),
+        Some([255, 0, 0, 255])
+    );
+    for node in [content, second] {
+        assert_eq!(color(style(&map, node)?, "color"), Some([0, 128, 0, 255]));
+    }
+    Ok(())
+}

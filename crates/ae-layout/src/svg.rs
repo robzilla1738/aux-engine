@@ -105,14 +105,19 @@ pub enum SvgLength {
 }
 
 impl SvgLength {
-    /// Resolves against `basis`. `auto` and negative values have no used value.
-    fn resolve(self, basis: f64) -> Option<f64> {
+    /// Spec: SVG 2 §8.9, §10.2. Coordinates can lie before the origin.
+    fn resolve_coordinate(self, basis: f64) -> Option<f64> {
         let value = match self {
             Self::Auto => return None,
             Self::Absolute(value) => value,
             Self::Percent(fraction) => fraction * basis,
         };
-        (value >= 0.0).then_some(value)
+        value.is_finite().then_some(value)
+    }
+
+    /// Dimensions and corner radii, unlike positions, cannot be negative.
+    fn resolve_size(self, basis: f64) -> Option<f64> {
+        self.resolve_coordinate(basis).filter(|&value| value >= 0.0)
     }
 }
 
@@ -165,13 +170,13 @@ impl SvgSizing {
     /// the block size follows the ratio.
     #[must_use]
     pub fn used_size(self, constraint: &ConstraintSpace, ratio: Option<f64>) -> SvgUsedSize {
-        let width = self.width.resolve(constraint.available_inline);
+        let width = self.width.resolve_size(constraint.available_inline);
         let height = match self.height {
             SvgLength::Percent(fraction) => constraint
                 .available_block
                 .map(|basis| fraction * basis)
                 .filter(|value| *value >= 0.0),
-            length => length.resolve(0.0),
+            length => length.resolve_size(0.0),
         };
         let (width, height) = match (width, height) {
             (Some(width), Some(height)) => (width, height),
@@ -473,6 +478,78 @@ pub struct SvgRect {
     pub ry: f64,
 }
 
+/// A single SVG fill operation. Rectangles in this list form one union,
+/// so overlapping clip shapes never apply a translucent fill twice.
+/// Spec: CSS Masking 1 §5.1, SVG 2 §13.4.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgFill {
+    /// Shapes relative to the viewport, in CSS pixels.
+    pub regions: Vec<SvgRect>,
+    /// Source paint before any diffuse lighting pass.
+    pub paint: SvgPaint,
+    /// A point-light filter evaluated from the source alpha, before clipping.
+    pub lighting: Option<SvgDiffuseLighting>,
+}
+
+/// Resolved source paint, in SVG viewport coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SvgPaint {
+    /// Uniform color, including the output of a flood primitive.
+    Solid(ae_css::Rgba),
+    /// One linear gradient with ordered stops.
+    Linear(SvgLinearGradient),
+}
+
+/// Spec: SVG 2 §14.2.2. Project in gradient space, including the
+/// nonuniform stretch of an object bounding box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgLinearGradient {
+    /// Maps gradient space to the CSS viewport.
+    pub units: ViewportTransform,
+    /// Gradient origin.
+    pub start: [f64; 2],
+    /// Gradient endpoint.
+    pub end: [f64; 2],
+    /// Nondecreasing offsets in [0,1] and resolved stop colors.
+    pub stops: Vec<(f64, ae_css::Rgba)>,
+    /// Interpolate in linear light when requested by color-interpolation.
+    pub linear_rgb: bool,
+    /// Behavior beyond the endpoints.
+    pub spread: SvgSpread,
+}
+
+/// SVG 2 §14.2.2, spreadMethod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgSpread {
+    /// Extend endpoint colors.
+    Pad,
+    /// Repeat the gradient periodically.
+    Repeat,
+    /// Reverse every other repetition.
+    Reflect,
+}
+
+/// Spec: Filter Effects 1 §§9.10 and 10.2. Point-light diffuse shading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgDiffuseLighting {
+    /// Source graphic in viewport pixels before the filter or clip path.
+    pub source: SvgRect,
+    /// Filter input bounds in viewport pixels.
+    pub region: PhysicalRect,
+    /// Maps primitive coordinates to viewport pixels.
+    pub units: ViewportTransform,
+    /// Light location in primitive coordinates.
+    pub light: [f64; 3],
+    /// Surface elevation for a source alpha of one.
+    pub surface_scale: f64,
+    /// Multiplier for the diffuse reflection.
+    pub diffuse_constant: f64,
+    /// Resolved lighting-color.
+    pub color: ae_css::Rgba,
+    /// Use linear light unless color-interpolation-filters selects sRGB.
+    pub linear_rgb: bool,
+}
+
 /// A laid-out inline SVG viewport.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgLayout {
@@ -680,18 +757,18 @@ fn layout_nested_viewport(
     rects: &mut Vec<SvgRect>,
 ) -> Result<(), LayoutError> {
     let x = length(node, "x")?
-        .and_then(|length| length.resolve(context.user_width))
+        .and_then(|length| length.resolve_coordinate(context.user_width))
         .unwrap_or(0.0);
     let y = length(node, "y")?
-        .and_then(|length| length.resolve(context.user_height))
+        .and_then(|length| length.resolve_coordinate(context.user_height))
         .unwrap_or(0.0);
     // A nested viewport with `auto` width or height is 100% of the parent
     // viewport (SVG 2 §8.8 and §5.1).
     let width = length(node, "width")?
-        .and_then(|length| length.resolve(context.user_width))
+        .and_then(|length| length.resolve_size(context.user_width))
         .unwrap_or(context.user_width);
     let height = length(node, "height")?
-        .and_then(|length| length.resolve(context.user_height))
+        .and_then(|length| length.resolve_size(context.user_height))
         .unwrap_or(context.user_height);
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
@@ -730,18 +807,18 @@ fn layout_rect(
     rects: &mut Vec<SvgRect>,
 ) -> Result<(), LayoutError> {
     let x = length(node, "x")?
-        .and_then(|length| length.resolve(context.user_width))
+        .and_then(|length| length.resolve_coordinate(context.user_width))
         .unwrap_or(0.0);
     let y = length(node, "y")?
-        .and_then(|length| length.resolve(context.user_height))
+        .and_then(|length| length.resolve_coordinate(context.user_height))
         .unwrap_or(0.0);
     // `auto` is 0 for the shape's width and height, and a zero or negative size
     // disables rendering (SVG 2 §10.2).
     let width = length(node, "width")?
-        .and_then(|length| length.resolve(context.user_width))
+        .and_then(|length| length.resolve_size(context.user_width))
         .unwrap_or(0.0);
     let height = length(node, "height")?
-        .and_then(|length| length.resolve(context.user_height))
+        .and_then(|length| length.resolve_size(context.user_height))
         .unwrap_or(0.0);
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
@@ -760,8 +837,8 @@ fn layout_rect(
 /// Used `rx`/`ry` for a `<rect>` (SVG 2 §10.2): mirror `auto`, then clamp to half
 /// the used width or height so the straight segments never invert.
 fn corner_radii(node: &SvgNode<'_>, width: f64, height: f64) -> Result<(f64, f64), LayoutError> {
-    let rx = length(node, "rx")?.and_then(|length| length.resolve(width));
-    let ry = length(node, "ry")?.and_then(|length| length.resolve(height));
+    let rx = length(node, "rx")?.and_then(|length| length.resolve_size(width));
+    let ry = length(node, "ry")?.and_then(|length| length.resolve_size(height));
     let (rx, ry) = match (rx, ry) {
         (None, None) => (0.0, 0.0),
         (Some(rx), None) => (rx, rx),
@@ -1207,6 +1284,22 @@ mod tests {
             "rect",
             layout.rects[0].rect,
             PhysicalRect::new(20.0, 10.0, 100.0, 25.0),
+        )
+    }
+
+    #[test]
+    fn negative_rect_offsets_preserve_absolute_and_percentage_coordinates() -> Result<(), String> {
+        let child = rect(&[
+            ("x", "-25%"),
+            ("y", "-5px"),
+            ("width", "80"),
+            ("height", "30"),
+        ]);
+        let layout = render(&[("width", "200"), ("height", "100")], &[child], 800.0)?;
+        near_rect(
+            "offset",
+            layout.rects[0].rect,
+            PhysicalRect::new(-50.0, -5.0, 80.0, 30.0),
         )
     }
 

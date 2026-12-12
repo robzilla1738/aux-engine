@@ -38,6 +38,45 @@ fn append_text(
     document.append_child(parent, node)
 }
 
+#[test]
+fn style_query_computes_opaque_body_color_before_paint() -> TestResult {
+    use ae_css::color::Rgba;
+    use ae_style::PropertyValue;
+    let mut document = Document::new()?;
+    let root = document.root();
+    let html = append(&mut document, root, "html")?;
+    let body = append(&mut document, html, "body")?;
+    let sheets = [Stylesheet::parse(
+        r"
+        @property --ink { syntax: '<color>'; inherits: true; initial-value: red }
+        :root { --ink: contrast-color(#000) }
+        body { background: red }
+        @container style(--ink: white) { body { background: green } }
+    ",
+    )];
+    for (base, expected) in [("#000", [0, 128, 0, 255]), ("#fff", [255, 0, 0, 255])] {
+        document.set_attribute(html, "style", &format!("--ink: contrast-color({base})"))?;
+        let media = MediaEnvironment::default();
+        let flat = RenderTree::build_with_sheets(&document, &sheets);
+        let scoped = RenderTree::build_scoped(
+            &document,
+            &sheets,
+            &std::collections::HashMap::new(),
+            &media,
+        )?;
+        for map in [flat, scoped] {
+            let style = map.style(body).ok_or("missing body style")?;
+            let [r, g, b, a] = expected;
+            assert_eq!(
+                style.get("background-color"),
+                Some(&PropertyValue::Color(Rgba::from_u8(r, g, b, a))),
+                "{base}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Resolves `document` through both projections and fails on any disagreement.
 fn assert_projections_agree(
     document: &Document,

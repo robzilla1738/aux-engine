@@ -121,7 +121,7 @@ impl Test262Tier {
 /// Tier 1 baseline-JIT evidence reported alongside a parity cell.
 ///
 /// A Tier 1 cell is real evidence only when compiled machine code ran: either
-/// `ae-jit` emitted a leaf for the whole entry script
+/// `ae-jit` ran a whole-entry leaf or a guarded function return
 /// ([`Test262BaselineState::Emitted`]) or the interpreter entered a compiled
 /// loop body through loop OSR ([`Test262BaselineState::Osr`]). A deoptimized,
 /// unattemptable, or unreported case never counts as a pass, and installing a
@@ -133,7 +133,7 @@ pub enum Test262BaselineState {
     /// The adapter did not report a baseline attempt for this cell.
     #[default]
     Unreported,
-    /// Tier 1 emitted a whole-entry baseline leaf and executed it.
+    /// Tier 1 executed a whole-entry leaf or a guarded return template.
     Emitted,
     /// Tier 1 executed at least one loop body as compiled machine code.
     Osr,
@@ -296,7 +296,7 @@ pub struct Test262TierSummary {
     pub total: u64,
     /// Infrastructure failures in this tier.
     pub harness_errors: u64,
-    /// Tier 1 cells whose whole-entry baseline leaf emitted and executed.
+    /// Tier 1 cells that executed a whole-entry leaf or a guarded return template.
     pub emitted: u64,
     /// Tier 1 cells that executed compiled loop bodies through loop OSR.
     pub osr: u64,
@@ -481,7 +481,7 @@ impl Test262Tier0Oracle {
 
 /// Agreement between a Tier 1 run and the Tier 0 reference oracle.
 ///
-/// Only cells that ran compiled code can claim a pass — whole-entry `Emitted`
+/// Only cells that ran compiled code can claim a pass — leaf `Emitted`
 /// leaves and loop-`Osr` bodies — so only those are compared. A nonempty
 /// [`Self::unsupported`] list means a Tier 1 pass exists for a case the
 /// reference interpreter did not pass, which must be explained before it is
@@ -490,10 +490,12 @@ impl Test262Tier0Oracle {
 pub struct Test262OracleAgreement {
     /// Compiled Tier 1 cells that also appear in the oracle.
     pub compared: u64,
-    /// Compiled Tier 1 cells the oracle also passed.
+    /// Compiled Tier 1 cells with the same pass/fail verdict as the oracle.
     pub agreed: u64,
-    /// Compiled Tier 1 cells the oracle did not pass.
+    /// Tier 1 passed but the reference interpreter failed.
     pub unsupported: Vec<String>,
+    /// The reference interpreter passed but Tier 1 failed.
+    pub regressions: Vec<String>,
     /// Compiled Tier 1 cells absent from the oracle.
     pub missing: u64,
 }
@@ -934,7 +936,7 @@ fn execute_case_matrix(
     for tier in tiers {
         let run = executor.execute_detailed(*tier, case);
         // Tier 1 is evidence only when compiled code actually ran: a
-        // whole-entry leaf (`Emitted`) or a compiled loop body (`Osr`). A
+        // whole-entry or returning leaf (`Emitted`) or a compiled loop body (`Osr`). A
         // deoptimized/unavailable state is never a pass even when the adapter
         // produced a completion some other way, and a reported `Osr` state
         // without the observation that a body executed does not count. Tiers
@@ -1096,22 +1098,26 @@ impl Test262ParityMatrix {
             let Some(cell) = case.cells.get(&Test262Tier::Tier1BaselineJit) else {
                 continue;
             };
-            if !matches!(
-                cell.baseline,
-                Test262BaselineState::Emitted | Test262BaselineState::Osr
-            ) {
+            let executed = cell.baseline == Test262BaselineState::Emitted
+                || (cell.baseline == Test262BaselineState::Osr
+                    && cell
+                        .osr
+                        .as_ref()
+                        .is_some_and(Test262OsrObservation::executed_compiled));
+            if !executed {
                 continue;
             }
-            match oracle.verdict(&case.test_id) {
-                Some(true) => {
-                    agreement.compared += 1;
-                    agreement.agreed += 1;
-                }
-                Some(false) => {
-                    agreement.compared += 1;
-                    agreement.unsupported.push(case.test_id.clone());
-                }
-                None => agreement.missing += 1,
+            let Some(reference_passed) = oracle.verdict(&case.test_id) else {
+                agreement.missing += 1;
+                continue;
+            };
+            agreement.compared += 1;
+            if reference_passed == cell.expectation_passed {
+                agreement.agreed += 1;
+            } else if reference_passed {
+                agreement.regressions.push(case.test_id.clone());
+            } else {
+                agreement.unsupported.push(case.test_id.clone());
             }
         }
         self.oracle = Some(agreement);
@@ -1143,6 +1149,35 @@ pub fn completion_satisfies_metadata(
 #[must_use]
 pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
     let mut root = BTreeMap::new();
+    // Spec: Aux Engine §24. Record case identity as well as totals. Two
+    // different tests can trade places without changing any tier's pass rate.
+    let cases = matrix
+        .cases
+        .iter()
+        .map(|case| {
+            let cells = case
+                .cells
+                .iter()
+                .map(|(tier, cell)| {
+                    let state = match (cell.baseline, cell.expectation_passed) {
+                        (Test262BaselineState::Unavailable, _) => "unavailable",
+                        (Test262BaselineState::Deoptimized, _) => "deoptimized",
+                        (Test262BaselineState::Emitted, true) => "emitted",
+                        (Test262BaselineState::Osr, true) => "osr",
+                        (Test262BaselineState::Unreported, true) => "interpreted",
+                        (_, false) if cell.outcome.is_err() => "error",
+                        (_, false) => "failed",
+                    };
+                    (
+                        tier.report_label().to_owned(),
+                        JsonValue::String(state.to_owned()),
+                    )
+                })
+                .collect();
+            (case.test_id.clone(), JsonValue::Object(cells))
+        })
+        .collect();
+    root.insert("case_results".to_owned(), JsonValue::Object(cases));
     let mut tiers = BTreeMap::new();
     for (tier, summary) in &matrix.tier_summaries {
         tiers.insert(
@@ -1157,16 +1192,15 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
         row.insert("compared".to_owned(), json_u64(oracle.compared));
         row.insert("agreed".to_owned(), json_u64(oracle.agreed));
         row.insert("missing".to_owned(), json_u64(oracle.missing));
-        row.insert(
-            "unsupported".to_owned(),
-            JsonValue::Array(
-                oracle
-                    .unsupported
-                    .iter()
-                    .map(|id| JsonValue::String(id.clone()))
-                    .collect(),
-            ),
-        );
+        for (label, ids) in [
+            ("unsupported", &oracle.unsupported),
+            ("regressions", &oracle.regressions),
+        ] {
+            row.insert(
+                label.to_owned(),
+                JsonValue::Array(ids.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
         root.insert("tier0_oracle".to_owned(), JsonValue::Object(row));
     }
     root.insert(
@@ -1229,7 +1263,7 @@ fn tier_summary_json(tier: Test262Tier, summary: Test262TierSummary) -> JsonValu
     // two ways Tier 1 can run compiled code, and `passed` is their
     // metadata-satisfying subset.
     row.insert("osr".to_owned(), json_u64(summary.osr));
-    if tier == Test262Tier::Tier1BaselineJit {
+    if tier != Test262Tier::Tier0Interpreter {
         row.insert(
             "emitted_passed".to_owned(),
             json_u64(summary.emitted_passed),
@@ -2334,6 +2368,43 @@ throw new TypeError("x");
                 outcome: self.execute(tier, case),
             }
         }
+    }
+
+    #[test]
+    fn tier0_oracle_compares_negative_expectations_after_native_execution()
+    -> Result<(), Test262Error> {
+        let source = "/*---\ndescription: expected throw\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\n20+22;\n";
+        let case = Test262Case {
+            test_id: "negative.js".to_owned(),
+            path: PathBuf::from("negative.js"),
+            source: source.to_owned(),
+            metadata: parse_test262_frontmatter(source)?,
+        };
+        let mut matrix = run_test262_single_tier_matrix(
+            &[case],
+            &EmittingExecutor,
+            Test262Tier::Tier1BaselineJit,
+        );
+        let summary = matrix.tier_summaries[&Test262Tier::Tier1BaselineJit];
+        assert_eq!(summary.emitted_not_passed(), 1);
+        for (reference, agreed, regressions) in [
+            ("PASS negative.js", 0, vec!["negative.js".to_owned()]),
+            ("FAIL negative.js", 1, Vec::new()),
+        ] {
+            matrix.apply_tier0_oracle(&Test262Tier0Oracle::parse(reference)?);
+            let agreement = matrix
+                .oracle
+                .as_ref()
+                .ok_or_else(|| Test262Error::Metadata("missing oracle agreement".to_owned()))?;
+            assert_eq!(agreement.compared, 1);
+            assert_eq!(agreement.agreed, agreed);
+            assert_eq!(agreement.regressions, regressions);
+            assert_eq!(agreement.unsupported, [] as [String; 0]);
+            let json = test262_parity_matrix_json(&matrix);
+            assert!(json.contains("\"regressions\""));
+            assert!(json.contains("\"tier1-baseline-jit\": \"failed\""));
+        }
+        Ok(())
     }
 
     #[test]

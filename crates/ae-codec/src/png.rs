@@ -1,4 +1,4 @@
-//! Non-interlaced 8-bit PNG to straight RGBA8.
+//! Non-interlaced PNG to straight RGBA8.
 //!
 //! Spec: PNG Specification (Second Edition) §5 (chunks) and §9 (filtering).
 
@@ -45,6 +45,19 @@ struct Header {
     width: usize,
     height: usize,
     color: u8,
+    bit_depth: u8,
+}
+
+impl Header {
+    /// Scanlines start on a byte boundary. Only indexed samples can be packed here.
+    /// Spec: PNG (Second Edition) §7.2 (scanlines).
+    fn row_bytes(&self) -> Result<usize, CodecError> {
+        let samples_per_byte = 8 / usize::from(self.bit_depth);
+        self.width
+            .div_ceil(samples_per_byte)
+            .checked_mul(bytes_per_pixel(self.color)?)
+            .ok_or(CodecError::OversizedImage)
+    }
 }
 
 struct DecodedChunks {
@@ -56,8 +69,8 @@ struct DecodedChunks {
 
 /// Decodes a PNG file into RGBA8.
 ///
-/// Interlaced images and bit depths other than 8 are rejected. Ancillary chunks
-/// other than `tRNS` are ignored after their CRC is checked. Critical chunks
+/// Accepts non-interlaced 8-bit images and 1-, 2-, or 4-bit indexed images.
+/// Ancillary chunks other than `tRNS` are ignored after their CRC is checked. Critical chunks
 /// this decoder does not know are rejected.
 ///
 /// # Errors
@@ -80,6 +93,7 @@ fn read_chunks(input: &[u8]) -> Result<DecodedChunks, CodecError> {
     let mut palette = None;
     let mut trns = None;
     let mut idat = Vec::new();
+    let mut idat_started = false;
     let mut idat_closed = false;
     let mut saw_iend = false;
     while pos < input.len() {
@@ -114,13 +128,13 @@ fn read_chunks(input: &[u8]) -> Result<DecodedChunks, CodecError> {
                 header = Some(read_header(data)?);
             }
             b"PLTE" => {
-                if header.is_none() || palette.is_some() || !idat.is_empty() {
+                if header.is_none() || palette.is_some() || trns.is_some() || idat_started {
                     return Err(CodecError::Invalid("PLTE"));
                 }
                 palette = Some(read_palette(data, header.as_ref())?);
             }
             b"tRNS" => {
-                if header.is_none() || trns.is_some() || !idat.is_empty() {
+                if header.is_none() || trns.is_some() || idat_started {
                     return Err(CodecError::Invalid("tRNS"));
                 }
                 trns = Some(read_trns(data, header.as_ref(), palette.as_deref())?);
@@ -129,6 +143,10 @@ fn read_chunks(input: &[u8]) -> Result<DecodedChunks, CodecError> {
                 if header.is_none() || idat_closed {
                     return Err(CodecError::Invalid("IDAT"));
                 }
+                if header.as_ref().is_some_and(|h| h.color == 3) && palette.is_none() {
+                    return Err(CodecError::Invalid("PLTE"));
+                }
+                idat_started = true;
                 if idat
                     .len()
                     .checked_add(data.len())
@@ -147,12 +165,7 @@ fn read_chunks(input: &[u8]) -> Result<DecodedChunks, CodecError> {
                 saw_iend = true;
             }
             _ => {
-                if idat_closed {
-                    return Err(CodecError::Invalid("chunk after IEND"));
-                }
-                if !idat.is_empty() {
-                    idat_closed = true;
-                }
+                idat_closed = idat_started;
                 if kind[0].is_ascii_uppercase() {
                     return Err(CodecError::Unsupported("critical chunk"));
                 }
@@ -211,7 +224,7 @@ fn read_header(data: &[u8]) -> Result<Header, CodecError> {
     let compression = *data.get(10).ok_or(CodecError::Invalid("IHDR"))?;
     let filter = *data.get(11).ok_or(CodecError::Invalid("IHDR"))?;
     let interlace = *data.get(12).ok_or(CodecError::Invalid("IHDR"))?;
-    if bit_depth != 8 {
+    if bit_depth != 8 && !(color == 3 && matches!(bit_depth, 1 | 2 | 4)) {
         return Err(CodecError::Unsupported("bit depth"));
     }
     if !matches!(color, 0 | 2 | 3 | 4 | 6) {
@@ -237,14 +250,16 @@ fn read_header(data: &[u8]) -> Result<Header, CodecError> {
         width,
         height,
         color,
+        bit_depth,
     })
 }
 
+/// Spec: PNG (Second Edition) §11.2.3 (PLTE).
 fn read_palette(data: &[u8], header: Option<&Header>) -> Result<Vec<u8>, CodecError> {
     let header = header.ok_or(CodecError::Invalid("PLTE"))?;
     if matches!(header.color, 0 | 4)
         || data.is_empty()
-        || data.len() > 256 * 3
+        || data.len() > (1_usize << header.bit_depth) * 3
         || !data.len().is_multiple_of(3)
     {
         return Err(CodecError::Invalid("PLTE"));
@@ -280,13 +295,11 @@ fn bytes_per_pixel(color: u8) -> Result<usize, CodecError> {
     }
 }
 
+/// Filters operate on whole bytes even for packed indices.
+/// Spec: PNG (Second Edition) §9.2 (filter types).
 fn decode_samples(chunks: &DecodedChunks) -> Result<Vec<u8>, CodecError> {
     let bpp = bytes_per_pixel(chunks.header.color)?;
-    let stride = chunks
-        .header
-        .width
-        .checked_mul(bpp)
-        .ok_or(CodecError::OversizedImage)?;
+    let stride = chunks.header.row_bytes()?;
     let row = stride.checked_add(1).ok_or(CodecError::OversizedImage)?;
     let expected = row
         .checked_mul(chunks.header.height)
@@ -473,6 +486,9 @@ fn expand_gray_alpha(samples: &[u8], rgba: &mut Vec<u8>) -> Result<(), CodecErro
     Ok(())
 }
 
+/// Decode each row most-significant index first and ignore the final padding
+/// bits. Palette entries beyond the transparency table are fully opaque.
+/// Spec: PNG (Second Edition) §7.2, §11.2.3 (PLTE), §11.3.2.1 (tRNS).
 fn expand_indexed(
     samples: &[u8],
     chunks: &DecodedChunks,
@@ -482,22 +498,23 @@ fn expand_indexed(
         .palette
         .as_deref()
         .ok_or(CodecError::Invalid("PLTE"))?;
-    let entries = palette.len() / 3;
-    for &index in samples {
-        let entry = usize::from(index);
-        if entry >= entries {
-            return Err(CodecError::Invalid("palette index"));
+    let (colors, _) = palette.as_chunks::<3>();
+    let alphas = chunks.trns.as_deref().unwrap_or_default();
+    let header = &chunks.header;
+    let bits = usize::from(header.bit_depth);
+    let mask = u8::MAX >> (8 - bits);
+    for row in samples.chunks_exact(header.row_bytes()?) {
+        for x in 0..header.width {
+            let bit = x * bits;
+            let byte = row.get(bit / 8).ok_or(CodecError::Invalid("samples"))?;
+            let shift = 8 - bits - bit % 8;
+            let index = usize::from((byte >> shift) & mask);
+            let rgb = colors
+                .get(index)
+                .ok_or(CodecError::Invalid("palette index"))?;
+            rgba.extend_from_slice(rgb);
+            rgba.push(alphas.get(index).copied().unwrap_or(255));
         }
-        let at = entry * 3;
-        let red = *palette.get(at).ok_or(CodecError::Invalid("PLTE"))?;
-        let green = *palette.get(at + 1).ok_or(CodecError::Invalid("PLTE"))?;
-        let blue = *palette.get(at + 2).ok_or(CodecError::Invalid("PLTE"))?;
-        let alpha = chunks
-            .trns
-            .as_deref()
-            .and_then(|alphas| alphas.get(entry).copied())
-            .unwrap_or(255);
-        rgba.extend_from_slice(&[red, green, blue, alpha]);
     }
     Ok(())
 }
@@ -567,6 +584,7 @@ mod tests {
     }
 
     fn png(
+        bit_depth: u8,
         color: u8,
         width: u32,
         height: u32,
@@ -577,7 +595,7 @@ mod tests {
         let mut ihdr = Vec::new();
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, color, 0, 0, 0]);
+        ihdr.extend_from_slice(&[bit_depth, color, 0, 0, 0]);
         let mut out = SIGNATURE.to_vec();
         out.extend(chunk(*b"IHDR", &ihdr)?);
         if let Some(palette) = palette {
@@ -605,16 +623,17 @@ mod tests {
 
     #[test]
     fn decodes_filters_palette_and_transparency() -> Result<(), CodecError> {
-        let sub = png(2, 2, 1, &[1, 10, 20, 30, 30, 30, 30], None, None)?;
+        let sub = png(8, 2, 2, 1, &[1, 10, 20, 30, 30, 30, 30], None, None)?;
         assert_eq!(decode_png(&sub)?.rgba(), [10, 20, 30, 255, 40, 50, 60, 255]);
 
-        let up = png(0, 1, 2, &[0, 5, 2, 2], None, None)?;
+        let up = png(8, 0, 1, 2, &[0, 5, 2, 2], None, None)?;
         assert_eq!(decode_png(&up)?.rgba(), [5, 5, 5, 255, 7, 7, 7, 255]);
 
-        let keyed = png(0, 1, 1, &[0, 9], None, Some(&[0x00, 0x09]))?;
+        let keyed = png(8, 0, 1, 1, &[0, 9], None, Some(&[0x00, 0x09]))?;
         assert_eq!(decode_png(&keyed)?.rgba(), [9, 9, 9, 0]);
 
         let indexed = png(
+            8,
             3,
             1,
             1,
@@ -624,16 +643,93 @@ mod tests {
         )?;
         assert_eq!(decode_png(&indexed)?.rgba(), [4, 5, 6, 128]);
 
-        let average = png(2, 1, 2, &[0, 10, 20, 30, 3, 9, 7, 7], None, None)?;
+        let average = png(8, 2, 1, 2, &[0, 10, 20, 30, 3, 9, 7, 7], None, None)?;
         assert_eq!(
             decode_png(&average)?.rgba(),
             [10, 20, 30, 255, 14, 17, 22, 255]
         );
-        let paeth = png(2, 1, 2, &[0, 10, 20, 30, 4, 2, 2, 10], None, None)?;
+        let paeth = png(8, 2, 1, 2, &[0, 10, 20, 30, 4, 2, 2, 10], None, None)?;
         assert_eq!(
             decode_png(&paeth)?.rgba(),
             [10, 20, 30, 255, 12, 22, 40, 255]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_palette_entry_ignores_nonzero_row_padding() -> Result<(), CodecError> {
+        let bytes = png(1, 3, 1, 1, &[0, 0x7f], Some(&[0, 128, 0]), None)?;
+        assert_eq!(decode_png(&bytes)?.rgba(), [0, 128, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_bit_indices_restart_each_row_after_byte_filtering() -> Result<(), CodecError> {
+        let palette = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        // Sub reconstructs 1b 7f, then Up reconstructs e4 80.
+        let raw = [1, 0x1b, 0x64, 2, 0xc9, 1];
+        let bytes = png(2, 3, 5, 2, &raw, Some(&palette), Some(&[0, 127]))?;
+        let a = [1, 2, 3, 0];
+        let b = [4, 5, 6, 127];
+        let c = [7, 8, 9, 255];
+        let d = [10, 11, 12, 255];
+        assert_eq!(
+            decode_png(&bytes)?.rgba(),
+            [a, b, c, d, b, d, c, b, a, c].concat()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn four_bit_samples_use_high_then_low_nibbles() -> Result<(), CodecError> {
+        let palette: Vec<_> = (0..48).collect();
+        let bytes = png(4, 3, 3, 1, &[0, 0xf1, 0x80], Some(&palette), None)?;
+        assert_eq!(
+            decode_png(&bytes)?.rgba(),
+            [45, 46, 47, 255, 3, 4, 5, 255, 24, 25, 26, 255]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_palette_sizes_indices_and_transparency() -> Result<(), CodecError> {
+        for depth in [1, 2, 4] {
+            let colors = vec![0; ((1_usize << depth) + 1) * 3];
+            let bytes = png(depth, 3, 1, 1, &[0, 0], Some(&colors), None)?;
+            assert_eq!(decode_png(&bytes), Err(CodecError::Invalid("PLTE")));
+        }
+        let palette = Some([0, 0, 0].as_slice());
+        let missing = png(1, 3, 1, 1, &[0, 0], None, None)?;
+        assert_eq!(decode_png(&missing), Err(CodecError::Invalid("PLTE")));
+        let index = png(1, 3, 1, 1, &[0, 0x80], palette, None)?;
+        assert_eq!(
+            decode_png(&index),
+            Err(CodecError::Invalid("palette index"))
+        );
+        let alpha = png(1, 3, 1, 1, &[0, 0], palette, Some(&[1, 2]))?;
+        assert_eq!(decode_png(&alpha), Err(CodecError::Invalid("tRNS")));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_indices_preserve_image_and_inflation_limits() -> Result<(), CodecError> {
+        let palette = Some([0, 0, 0].as_slice());
+        let oversized = png(1, 3, 4096, 1025, &[0, 0], palette, None)?;
+        assert_eq!(decode_png(&oversized), Err(CodecError::OversizedImage));
+        let extra = png(1, 3, 2, 1, &[0, 0, 0], palette, None)?;
+        assert_eq!(decode_png(&extra), Err(CodecError::OversizedOutput));
+        let short = png(1, 3, 9, 1, &[0, 0], palette, None)?;
+        assert_eq!(
+            decode_png(&short),
+            Err(CodecError::Invalid("image data length"))
+        );
+        for (depth, color) in [(1, 2), (2, 6), (4, 4), (3, 3), (0, 3), (16, 3)] {
+            let bytes = png(depth, color, 1, 1, &[0, 0], palette, None)?;
+            assert_eq!(
+                decode_png(&bytes),
+                Err(CodecError::Unsupported("bit depth"))
+            );
+        }
         Ok(())
     }
 

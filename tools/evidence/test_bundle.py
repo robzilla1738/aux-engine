@@ -616,6 +616,86 @@ class RefTestTest(TempRepoTest):
             },
         )
 
+    @staticmethod
+    def measured_pass(name: str, pixels: int) -> dict[str, object]:
+        digest = sha(name.encode())
+        return {
+            "name": name, "status": "pass", "threshold": 0,
+            "max_channel_delta": 0, "differing_pixels": 0,
+            "artifact_hashes": {"actual": digest, "expected": digest},
+            "actual_size": "4x3", "expected_size": "4x3",
+            "actual_non_background_pixels": pixels, "expected_non_background_pixels": pixels,
+            "actual_scripts_executed": 2, "expected_scripts_executed": 1,
+            "actual_script_errors": 1, "expected_script_errors": 0,
+            "actual_unsupported_svg_elements": 3, "expected_unsupported_svg_elements": 2,
+        }
+
+    def test_bundle_distinguishes_blank_visible_and_unmeasured_passes(self) -> None:
+        document = self.document()
+        document["tests"].extend([
+            self.measured_pass("visible.html", 12), self.measured_pass("blank.html", 0),
+        ])
+        path = self.write_reftest("evidence/mixed.json", document)
+        built = bundle.build_bundle(self.repo, COMMIT, [bundle.InputSpec(id="mixed", path=path)])
+        row = built["roadmap"][0]
+        self.assertEqual(row["passed"], 3)
+        detail = row["detail"]
+        self.assertEqual(detail["measured_passes"], 2)
+        self.assertEqual(detail["unmeasured_passes"], 1)
+        self.assertEqual(detail["both_blank_passes"], 1)
+        self.assertEqual(detail["actual_non_background_pixels"], 12)
+        self.assertEqual(detail["expected_non_background_pixels"], 12)
+        self.assertEqual(detail["actual_scripts_executed"], 4)
+        self.assertEqual(detail["expected_scripts_executed"], 2)
+        self.assertEqual(detail["actual_script_errors"], 2)
+        self.assertEqual(detail["expected_script_errors"], 0)
+        self.assertEqual(detail["actual_unsupported_svg_elements"], 6)
+        self.assertEqual(detail["expected_unsupported_svg_elements"], 4)
+
+    def test_one_sided_render_error_records_only_available_evidence(self) -> None:
+        document = self.document()
+        document["tests"][-1].update(
+            expected_size="4x3", expected_non_background_pixels=5,
+            expected_scripts_executed=3, expected_script_errors=1, expected_unsupported_svg_elements=2,
+        )
+        detail = bundle.reftest_metrics(document, "partial").detail
+        self.assertNotIn("actual_non_background_pixels", detail)
+        self.assertNotIn("actual_script_errors", detail)
+        self.assertEqual(detail["expected_non_background_pixels"], 5)
+        self.assertEqual(detail["expected_script_errors"], 1)
+        self.assertEqual(detail["measured_passes"], 0)
+        self.assertEqual(detail["unmeasured_passes"], 1)
+        self.assertEqual(detail["both_blank_passes"], 0)
+
+    def test_script_diagnostics_do_not_imply_a_pixel_measurement(self) -> None:
+        document = self.document()
+        document["tests"][0].update(
+            actual_size="4x3", actual_scripts_executed=1, actual_script_errors=0,
+            actual_unsupported_svg_elements=0,
+        )
+        detail = bundle.reftest_metrics(document, "legacy").detail
+        self.assertEqual(detail["actual_scripts_executed"], 1)
+        self.assertNotIn("measured_passes", detail)
+        self.assertNotIn("both_blank_passes", detail)
+        self.assertNotIn("actual_non_background_pixels", detail)
+
+    def test_invalid_reftest_diagnostics_are_rejected_during_bundling(self) -> None:
+        for field, value in (
+            ("actual_non_background_pixels", False), ("expected_non_background_pixels", -1),
+            ("actual_non_background_pixels", 13), ("actual_non_background_pixels", 2),
+            ("actual_script_errors", True), ("expected_scripts_executed", -2),
+            ("actual_unsupported_svg_elements", "0"), ("actual_size", "4x0"),
+        ):
+            row = self.measured_pass("case.html", 1)
+            row[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(bundle.BundleError):
+                bundle.reftest_metrics({"tests": [row]}, "invalid")
+        for field in ("actual_non_background_pixels", "expected_script_errors"):
+            row = self.measured_pass("case.html", 1)
+            del row[field]
+            with self.subTest(field=field), self.assertRaises(bundle.BundleError):
+                bundle.reftest_metrics({"tests": [row]}, "incomplete")
+
     def test_reftest_records_artifact_receipts(self) -> None:
         path = self.write_reftest("evidence/wpt-reftest.json", self.document())
         metrics = bundle.load_metrics(path)

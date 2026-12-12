@@ -264,6 +264,24 @@ impl ClientRect {
     };
 }
 
+/// Unscaled HTML element metrics before integer rounding, CSSOM View §7.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementOffsets {
+    /// Offset parent handle, if any.
+    pub parent: Option<u64>,
+    /// First border-box origin relative to the offset parent's padding edge,
+    /// with the width and height of the union of all border boxes.
+    pub rect: ClientRect,
+}
+
+impl ElementOffsets {
+    /// An element without a box.
+    pub const EMPTY: Self = Self {
+        parent: None,
+        rect: ClientRect::EMPTY,
+    };
+}
+
 /// One attribute's namespace-qualified identity.
 ///
 /// Spec: WHATWG DOM §4.9 (`Attr.name`, `Attr.localName`, `Attr.prefix`,
@@ -579,6 +597,12 @@ pub trait DomHost {
     /// `Node.cloneNode(deep)`, WHATWG DOM §4.2.2 and §4.4. The clone is
     /// detached and has no parent, but lives in the same host.
     fn clone_node(&mut self, handle: u64, deep: bool) -> Result<u64, DomHostError>;
+    /// Spec: WHATWG HTML §4.12.3, the template element's inert contents.
+    /// Hosts without template elements have no matching receivers.
+    fn template_contents(&mut self, _handle: u64) -> Result<Option<u64>, DomHostError> {
+        Ok(None)
+    }
+
     /// `Document.getElementById(id)`.
     fn get_element_by_id(&mut self, id: &str) -> Result<Option<u64>, DomHostError>;
 
@@ -750,6 +774,11 @@ pub trait DomHost {
     /// ASCII-lowercasing in `createElement`/`createAttribute` and the
     /// `contentType` mapping.
     fn document_is_html(&mut self, document: u64) -> Result<bool, DomHostError>;
+    /// Spec: WHATWG DOM §4.5. Documents created without HTML parsing
+    /// start in no-quirks mode.
+    fn document_in_quirks_mode(&mut self, _document: u64) -> Result<bool, DomHostError> {
+        Ok(false)
+    }
     /// The document's content type (WHATWG DOM §4.5 `contentType`).
     fn document_content_type(&mut self, document: u64) -> Result<String, DomHostError>;
     /// Implements `DOMImplementation.createDocument` (WHATWG DOM §4.5.1): a new
@@ -1375,6 +1404,31 @@ pub trait DomHost {
         Ok(None)
     }
 
+    /// CSSOM §6.4. Style sheet owners in one document or shadow tree.
+    fn style_sheet_owners(&mut self, _root: u64) -> Result<Vec<u64>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "Host does not expose CSSOM sheets".to_owned(),
+        ))
+    }
+
+    /// CSSOM §6.2.1. Returns the flag, or None when there is no associated sheet.
+    fn style_sheet_disabled(&mut self, _owner: u64) -> Result<Option<bool>, DomHostError> {
+        Err(DomHostError::NotSupported(
+            "Host does not expose CSSOM sheets".to_owned(),
+        ))
+    }
+
+    /// CSSOM §6.2.1. Toggle an associated sheet independently of HTML attributes.
+    fn set_style_sheet_disabled(
+        &mut self,
+        _owner: u64,
+        _disabled: bool,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported(
+            "Host does not expose CSSOM sheets".to_owned(),
+        ))
+    }
+
     /// `ShadowRoot.innerHTML` getter: the root's children serialized as HTML.
     ///
     /// Spec: WHATWG DOM §4.8 and WHATWG HTML §13.3.
@@ -1542,6 +1596,50 @@ pub trait DomHost {
         _y: f64,
     ) -> Result<Option<u64>, DomHostError> {
         Ok(None)
+    }
+
+    /// Spec: CSSOM §7.2. Resolve the element's current marker image.
+    ///
+    /// # Errors
+    /// The style resolver rejected the document or is unavailable.
+    fn computed_list_image(&mut self, _element: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported("no style resolver".to_owned()))
+    }
+
+    /// Spec: Web Animations 1 §5.4. Sample an effect without mutating inline style.
+    ///
+    /// # Errors
+    /// The target cannot receive animation effects.
+    fn set_animated_list_image(
+        &mut self,
+        _element: u64,
+        _value: Option<String>,
+    ) -> Result<(), DomHostError> {
+        Err(DomHostError::NotSupported("no animation target".to_owned()))
+    }
+
+    /// Live resolved display, CSSOM §7.2. A disconnected element has no declaration.
+    ///
+    /// # Errors
+    /// The style resolver rejected the document or is unavailable.
+    fn computed_display(&mut self, _element: u64) -> Result<String, DomHostError> {
+        Err(DomHostError::NotSupported("no style resolver".to_owned()))
+    }
+
+    /// Unscaled HTML offset geometry, CSSOM View §7. A host without layout has no boxes.
+    ///
+    /// # Errors
+    /// The document could not be laid out.
+    fn element_offsets(&mut self, _element: u64) -> Result<ElementOffsets, DomHostError> {
+        Ok(ElementOffsets::EMPTY)
+    }
+
+    /// Border boxes in content order, CSSOM View §6. A host without layout has no boxes.
+    ///
+    /// # Errors
+    /// The document could not be laid out.
+    fn client_rects(&mut self, _element: u64) -> Result<Vec<ClientRect>, DomHostError> {
+        Ok(Vec::new())
     }
 
     /// `Element.getBoundingClientRect()`.

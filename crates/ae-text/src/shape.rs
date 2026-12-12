@@ -490,6 +490,33 @@ pub fn shape_text_with(
     fonts: &FontSet,
     features: ShapeFeatures,
 ) -> Result<ShapedText, TextError> {
+    shape_with_features(text, query, fonts, &features.harf())
+}
+
+/// Shape using resolved OpenType tags and values, including numbered alternates.
+/// Spec: CSS Fonts 4 §7.2. Feature ranges cover the entire style run.
+///
+/// # Errors
+/// As for [`shape_text`].
+pub fn shape_text_with_settings(
+    text: &str,
+    query: &FontQuery,
+    fonts: &FontSet,
+    settings: &std::collections::BTreeMap<[u8; 4], u32>,
+) -> Result<ShapedText, TextError> {
+    let features: Vec<_> = settings
+        .iter()
+        .map(|(tag, value)| Feature::new(Tag::new(tag), *value, ..))
+        .collect();
+    shape_with_features(text, query, fonts, &features)
+}
+
+fn shape_with_features(
+    text: &str,
+    query: &FontQuery,
+    fonts: &FontSet,
+    harf_features: &[Feature],
+) -> Result<ShapedText, TextError> {
     if fonts.is_empty() {
         return Err(TextError::Shape("font set is empty".to_owned()));
     }
@@ -521,7 +548,6 @@ pub fn shape_text_with(
             emoji_sequence: cluster.is_emoji_sequence(),
         });
     }
-    let harf_features = features.harf();
     let mut clusters = Vec::new();
     let mut index = 0;
     while index < pieces.len() {
@@ -532,7 +558,7 @@ pub fn shape_text_with(
             fonts,
             &pieces[index..end],
             &opportunities,
-            &harf_features,
+            harf_features,
             &mut clusters,
         )?;
         index = end;
@@ -1312,9 +1338,6 @@ mod tests {
 
     // ----- variable-font assembly -----
 
-    /// Aux Mono maps U+0020..=U+007E to glyphs 1..=95, so the face has 96 glyphs.
-    const VARIABLE_GLYPHS: u16 = 96;
-
     /// `F16Dot16` from a whole number.
     fn fixed(whole: i32) -> i32 {
         whole * 65536
@@ -1442,7 +1465,7 @@ mod tests {
         // width advance, and 1000 of optical-size advance; `.notdef` gains 100 of
         // weight advance; no other glyph moves.
         let mut advances = Vec::new();
-        for glyph in 0..VARIABLE_GLYPHS {
+        for glyph in 0..crate::builtin::GLYPH_COUNT {
             advances.push(match glyph {
                 GLYPH_A => vec![200, 100, 1000],
                 0 => vec![100, 0, 0],
@@ -1547,6 +1570,17 @@ mod tests {
         assert_eq!(all[0].glyphs[0].glyph_id, u32::from(GLYPH_B));
         assert!(all[0].ligature_start);
         assert!(all[1].ligature_continuation);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_settings_control_real_glyph_substitution() -> Result<(), String> {
+        let fonts = fonts(&layout_font()?)?;
+        let settings = std::collections::BTreeMap::from([(*b"dlig", 1), (*b"kern", 0)]);
+        let run = shape_text_with_settings("xy", &query(20.0), &fonts, &settings)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(run.clusters[0].glyphs[0].glyph_id, u32::from(GLYPH_B));
+        assert!(run.clusters[1].ligature_continuation);
         Ok(())
     }
 

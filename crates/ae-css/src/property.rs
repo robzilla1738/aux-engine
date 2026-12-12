@@ -711,6 +711,48 @@ fn url_matches(value: &ComponentValue) -> bool {
     }
 }
 
+/// Spec: CSS Lists 3 §3.3 and CSS Color 5 §7. Select the image for the
+/// used scheme. A bare `none` allows a marker fallback. Inside `light-dark()`
+/// it computes to an actual transparent image, suppressing the fallback.
+#[must_use]
+pub fn list_style_image(values: &[ComponentValue], dark: bool) -> Option<ComponentValue> {
+    fn resolve(values: &[ComponentValue], dark: bool, depth: usize) -> Option<ComponentValue> {
+        let [image] = trim_whitespace_slice(values) else {
+            return None;
+        };
+        if let ComponentValue::PreservedToken(Token::Ident(word)) = image
+            && word.eq_ignore_ascii_case("none")
+        {
+            return Some(if depth == 0 {
+                image.clone()
+            } else {
+                ComponentValue::Function {
+                    name: "image".to_owned(),
+                    value: vec![ComponentValue::PreservedToken(Token::Ident(
+                        "transparent".to_owned(),
+                    ))],
+                }
+            });
+        }
+        if let ComponentValue::Function { name, value } = image
+            && name.eq_ignore_ascii_case("light-dark")
+        {
+            if depth >= 32 {
+                return None;
+            }
+            let branches = split_top_level_commas(value);
+            let [light, night] = branches.as_slice() else {
+                return None;
+            };
+            let first = resolve(light, dark, depth + 1)?;
+            let second = resolve(night, dark, depth + 1)?;
+            return Some(if dark { second } else { first });
+        }
+        image_matches(image).then(|| image.clone())
+    }
+    resolve(values, dark, 0)
+}
+
 /// Structural `<image>` matcher: a `<url>` or one of the CSS Images Level 4 functions.
 fn image_matches(value: &ComponentValue) -> bool {
     match value {

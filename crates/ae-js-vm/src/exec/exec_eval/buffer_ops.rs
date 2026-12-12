@@ -811,7 +811,7 @@ impl<'gc> Interp<'gc> {
     /// finishes; end-of-input and padding-terminated decodes report the full
     /// input length. Returns (bytes, read, error) — the caller writes bytes
     /// before throwing so valid chunks ahead of an error stay committed.
-    fn base64_decode(
+    pub(in crate::exec) fn base64_decode(
         &mut self,
         text: &str,
         url: bool,
@@ -953,7 +953,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn base64_encode(&mut self, bytes: &[u8], url: bool) -> String {
+    pub(in crate::exec) fn base64_encode(&mut self, bytes: &[u8], url: bool) -> String {
         let digits: &[u8] = if url {
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         } else {

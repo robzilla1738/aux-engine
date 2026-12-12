@@ -13,6 +13,7 @@
 //! only non-emptiness and cascade-wide keywords; they are never misreported as fully
 //! validated — see [`GrammarCoverage`].
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use ae_css::color::parse_color_from_values;
@@ -86,6 +87,40 @@ fn is_non_negative_length_percentage(values: &[ComponentValue]) -> bool {
     }
 }
 
+/// Spec: CSS Fonts 4 §6.12 and §7.2. Tags are exactly four printable
+/// ASCII bytes, case-sensitive. The last setting for each feature wins.
+#[must_use]
+pub fn font_feature_settings(values: &[ComponentValue]) -> Option<BTreeMap<[u8; 4], u32>> {
+    use ComponentValue::PreservedToken as T;
+    let mut features = BTreeMap::new();
+    if is_single_ident_in(values, &["normal"]) {
+        return Some(features);
+    }
+    for entry in values.split(|value| matches!(value, T(Token::Comma))) {
+        let [T(Token::String(name)), rest @ ..] = trim_whitespace_slice(entry) else {
+            return None;
+        };
+        let tag: [u8; 4] = name.as_bytes().try_into().ok()?;
+        if !tag.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+            return None;
+        }
+        let value = match trim_whitespace_slice(rest) {
+            [] => 1,
+            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("on") => 1,
+            [T(Token::Ident(value))] if value.eq_ignore_ascii_case("off") => 0,
+            [
+                T(Token::Number {
+                    int_value: Some(number),
+                    ..
+                }),
+            ] if *number >= 0 => u32::try_from(*number).unwrap_or(u32::MAX),
+            _ => return None,
+        };
+        features.insert(tag, value);
+    }
+    Some(features)
+}
+
 fn is_non_negative_number(values: &[ComponentValue]) -> bool {
     matches!(
         trim_whitespace_slice(values),
@@ -109,6 +144,16 @@ fn is_integer(values: &[ComponentValue]) -> bool {
         trim_whitespace_slice(values),
         [ComponentValue::PreservedToken(Token::Number { value, .. })] if value.fract() == 0.0
     )
+}
+
+/// Spec: SVG 2 §§13.2, 14.2. Keep resource URLs for tree-scoped resolution.
+fn is_svg_fill(values: &[ComponentValue]) -> bool {
+    is_color(values)
+        || is_single_ident_in(values, &["none"])
+        || matches!(values, [ComponentValue::PreservedToken(Token::Url(_))])
+        || matches!(values, [ComponentValue::Function {name,value}]
+              if name.eq_ignore_ascii_case("url") && matches!(trim_whitespace_slice(value),
+                    [ComponentValue::PreservedToken(Token::String(_))]))
 }
 
 fn is_color(values: &[ComponentValue]) -> bool {
@@ -326,6 +371,10 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         // Numbers / integers
         "opacity" | "flex-grow" | "flex-shrink" | "fill-opacity" | "stroke-opacity" => {
             (NonNegativeNumber, full)
+        }
+        "stop-opacity" | "flood-opacity" => (Number, full),
+        "color-interpolation" | "color-interpolation-filters" => {
+            (Keywords(&["auto", "srgb", "linearrgb"]), full)
         }
         "z-index" => (IntegerOrAuto, full),
         "orphans" | "widows" | "order" => (Integer, full),
@@ -558,11 +607,12 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         ),
         "object-position" => (Structural, structural),
         "aspect-ratio" => (Structural, structural),
+        "contain" => (Structural, full),
         "container-type" => (
             Keywords(&["normal", "size", "inline-size", "scroll-state"]),
             full,
         ),
-        "container-name" => (Structural, structural),
+        "container-name" => (Structural, full),
         "will-change" => (Structural, structural),
         "touch-action" => (Structural, structural),
         "scroll-behavior" => (Keywords(&["auto", "smooth"]), full),
@@ -719,6 +769,60 @@ pub fn is_known_property(name: &str) -> bool {
     name.starts_with("--") || property_grammar(&name.to_ascii_lowercase()).is_some()
 }
 
+/// Spec: CSS Display 3 §2, CSS Lists 3 §3, CSS Animations 1 §§3–4.
+/// These values have a richer syntax than their generic grammar category.
+fn dedicated_grammar(name: &str, trimmed: &[ComponentValue]) -> Option<bool> {
+    Some(match name {
+        "list-style-image" => ae_css::property::list_style_image(trimmed, false).is_some(),
+        "display" => validate_display(trimmed),
+        "contain" => validate_contain(trimmed),
+        "container-name" => trimmed.iter().all(|token| match token {
+            ComponentValue::PreservedToken(Token::Whitespace) => true,
+            ComponentValue::PreservedToken(Token::Ident(name)) => {
+                (trimmed.len() == 1 && name.eq_ignore_ascii_case("none"))
+                    || ae_css::conditional::is_container_name(name)
+            }
+            _ => false,
+        }),
+        "animation" => ae_css::parse_animation_shorthand(trimmed).is_ok(),
+        "animation-name" => ae_css::parse_animation_name(trimmed).is_ok(),
+        "animation-delay" => ae_css::parse_animation_delay(trimmed).is_ok(),
+        "animation-duration" => ae_css::parse_animation_duration(trimmed).is_ok(),
+        "animation-direction" => ae_css::parse_animation_direction(trimmed).is_ok(),
+        "animation-fill-mode" => ae_css::parse_animation_fill_mode(trimmed).is_ok(),
+        "animation-play-state" => ae_css::parse_animation_play_state(trimmed).is_ok(),
+        "animation-iteration-count" => ae_css::parse_animation_iteration_count(trimmed).is_ok(),
+        "animation-timing-function" => ae_css::parse_animation_timing_function(trimmed).is_ok(),
+        _ => return None,
+    })
+}
+
+/// Spec: CSS Containment 2 §2. Size and inline-size occupy one slot.
+fn validate_contain(values: &[ComponentValue]) -> bool {
+    let mut seen = 0u8;
+    for token in values {
+        let ComponentValue::PreservedToken(Token::Ident(ident)) = token else {
+            if matches!(token, ComponentValue::PreservedToken(Token::Whitespace)) {
+                continue;
+            }
+            return false;
+        };
+        let bit = match ident.to_ascii_lowercase().as_str() {
+            "none" | "strict" | "content" => return values.len() == 1,
+            "size" | "inline-size" => 1,
+            "layout" => 2,
+            "style" => 4,
+            "paint" => 8,
+            _ => return false,
+        };
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+    seen != 0
+}
+
 /// Validates one declaration's value against the property grammar.
 ///
 /// Values containing `var()` pass structurally because their validity can only be determined
@@ -749,18 +853,25 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     let Some((grammar, coverage)) = property_grammar(&lname) else {
         return false;
     };
+    if let Some(valid) = dedicated_grammar(&lname, trimmed) {
+        return valid;
+    }
     if coverage == GrammarCoverage::Structural {
         return validate_structural(&lname, trimmed);
-    }
-    if lname == "display" {
-        // `display` has closed-class combination rules (CSS Display 3 §2) beyond the
-        // keyword-membership check the generic Keywords grammar performs.
-        return validate_display(trimmed);
     }
     match grammar {
         // Cascade-wide keywords and var() already returned true above.
         Grammar::CssWideOnly => false,
         Grammar::BorderSpacing => is_border_spacing(trimmed),
+        // SVG 2 §§13.2, 14.2 and Filter Effects 1 §9.13.
+        Grammar::Color if lname == "fill" => is_svg_fill(trimmed),
+        Grammar::Number if matches!(lname.as_str(), "flood-opacity" | "stop-opacity") => {
+            is_number(trimmed)
+                || matches!(
+                    trimmed,
+                    [ComponentValue::PreservedToken(Token::Percentage { .. })]
+                )
+        }
         Grammar::Color => is_color(trimmed),
         Grammar::Length => is_length(trimmed),
         Grammar::LengthPercentage => is_length_percentage(trimmed),
@@ -800,7 +911,8 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         Grammar::Angle => is_angle(trimmed),
         Grammar::Time => is_time(trimmed),
         Grammar::BorderWidth => {
-            is_single_ident_in(trimmed, &["thin", "medium", "thick"]) || is_length(trimmed)
+            is_single_ident_in(trimmed, &["thin", "medium", "thick"])
+                || (is_length(trimmed) && is_non_negative_length_percentage(trimmed))
         }
         Grammar::Keywords(keywords) => {
             // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
@@ -837,6 +949,9 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
 // The keyword table is declarative registry data; splitting it would obscure coverage.
 #[allow(clippy::too_many_lines)]
 fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
+    if name == "font-feature-settings" {
+        return font_feature_settings(values).is_some();
+    }
     // `display` has closed-class combination rules beyond keyword membership.
     if name == "display" {
         return validate_display(values);
@@ -1080,6 +1195,10 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "flex-grow",
     "flex-shrink",
     "fill-opacity",
+    "stop-opacity",
+    "flood-opacity",
+    "color-interpolation",
+    "color-interpolation-filters",
     "stroke-opacity",
     "z-index",
     "orphans",
@@ -1160,6 +1279,7 @@ const PROPERTY_REGISTRY: &[&str] = &[
     "object-fit",
     "object-position",
     "aspect-ratio",
+    "contain",
     "container-type",
     "container-name",
     "will-change",
@@ -1394,6 +1514,31 @@ mod tests {
     }
 
     #[test]
+    fn contain_rejects_duplicate_and_conflicting_components() {
+        for value in [
+            "none",
+            "strict",
+            "content",
+            "PAINT",
+            "style size",
+            "paint inline-size layout style",
+        ] {
+            assert!(valid("contain", value), "{value}");
+        }
+        for value in [
+            "layout layout",
+            "paint none",
+            "content size",
+            "strict style",
+            "size inline-size",
+            "auto",
+            "style,paint",
+        ] {
+            assert!(!valid("contain", value), "{value}");
+        }
+    }
+
+    #[test]
     fn invalid_colors_and_lengths_are_rejected() {
         assert!(!valid("color", "not-a-real-color"));
         assert!(!valid("width", "nonsense"));
@@ -1507,5 +1652,37 @@ mod tests {
         assert!(!valid("line-height", "bold"));
         assert!(!valid("line-height", "auto"));
         assert!(!valid("line-height", "-1"));
+    }
+}
+
+#[cfg(test)]
+mod features {
+    use super::{font_feature_settings, validate_declaration_value};
+    use ae_css::parser::parse_component_values_str as parse;
+    #[test]
+    fn explicit_feature_values_preserve_case_and_order() -> Result<(), String> {
+        let values = parse("'kern' off, 'ss01' 3, 'KERN', 'kern' on");
+        assert!(validate_declaration_value("font-feature-settings", &values));
+        let settings = font_feature_settings(&values).ok_or("invalid feature list")?;
+        assert_eq!(settings.len(), 3);
+        assert_eq!(settings[b"kern"], 1);
+        assert_eq!(settings[b"KERN"], 1);
+        assert_eq!(settings[b"ss01"], 3);
+        for input in [
+            "'foo'",
+            "'abcde'",
+            "'kern' -1",
+            "'kern' 1.5",
+            "'liga',",
+            "'éab'",
+            "kern off",
+            "'liga' 1 off",
+        ] {
+            assert!(
+                !validate_declaration_value("font-feature-settings", &parse(input)),
+                "{input}"
+            );
+        }
+        Ok(())
     }
 }

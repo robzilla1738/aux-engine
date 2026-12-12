@@ -14,6 +14,8 @@ pub mod dark_mode;
 pub mod element;
 pub mod invalidation;
 pub mod logical;
+mod marker_animation;
+mod marker_counter;
 pub mod matcher;
 pub mod properties;
 pub mod resolver;

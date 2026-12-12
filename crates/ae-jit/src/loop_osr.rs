@@ -1,11 +1,11 @@
 //! Pure numeric loop-body compiler behind the interpreter's loop OSR entry.
 //!
-//! Spec: SPEC.md §14 (Tier 1 baseline body, loop OSR, exact deopt). The
+//! Spec: SPEC.md §14 (Tier 1 and Tier 3 bodies, loop OSR, exact deopt). The
 //! interpreter ([`ae_js_vm::jit`]) counts a loop's backedges and, once, asks
 //! [`NumericLoopCompiler`] for one iteration of the loop body. A body in this
 //! subset is a straight-line chain of identifier reads, identifier writes,
 //! numeric constants, `LoadConst`/`Move`, and binary64 `+`, `-`, `*`, `/`, `%`
-//! with unary sign flip. Every value is a JavaScript Number held as an IEEE-754
+//! with unary sign flip and prefix/postfix updates. Every value is a JavaScript Number held as an IEEE-754
 //! binary64 bit pattern, so each leaf is *total and exact*: `+` is `fadd`
 //! including `Infinity`, `-0`, and `NaN`; `%` is [`ae_codegen::number_remainder`].
 //! There is no overflow, because there is no integer representation.
@@ -37,19 +37,20 @@
 //! # Refusals
 //!
 //! A refusal is a typed [`Unsupported`] value, recorded once by the
-//! interpreter. Refused shapes in this slice: nested loops, any branch inside
+//! interpreter. An innermost loop can enter compiled code while its enclosing
+//! loop remains interpreted. Refused shapes include any branch inside
 //! the body span (`if`, `break`, `continue`, and a `do … while` trailing test,
 //! whose comparison and branch live inside the span), calls, property access,
 //! strings/booleans/null/undefined, bitwise and shift operators, comparison
 //! operators, argument loads, and bodies with more than eight live inputs.
 
-use std::cell::Cell;
-
 use ae_codegen::{
-    CodegenError, CompileOptions, CompiledCode, Function, Opcode, Value, random_blinding_key,
+    CodegenError, CompileOptions, CompiledCode, Function, Opcode, PublishedLeaves, Value,
+    random_blinding_key,
 };
 use ae_js_bytecode::{
-    BIN_ADD, BIN_DIV, BIN_MUL, BIN_REM, BIN_SUB, Constant, Op, UN_MINUS, UN_PLUS,
+    BIN_ADD, BIN_DIV, BIN_MUL, BIN_REM, BIN_SUB, Constant, Op, UN_DEC, UN_INC, UN_MINUS,
+    UN_NUMERIC, UN_PLUS,
 };
 use ae_js_vm::jit::{
     CompiledLoop, Engine, ExitTest, Input, LoopCompile, LoopCompiler, LoopRequest, Output,
@@ -68,10 +69,34 @@ pub struct NumericLoopCompiler;
 
 impl LoopCompiler for NumericLoopCompiler {
     fn compile(&self, request: &LoopRequest<'_>) -> LoopCompile {
-        match analyze(request).and_then(Body::compile) {
-            Ok(loop_body) => LoopCompile::Compiled(Box::new(loop_body)),
-            Err(reason) => LoopCompile::Unsupported(reason),
-        }
+        compile_loop(request, LoopTier::Baseline)
+    }
+}
+
+/// Peak loop compiler. Each numeric output passes through the shared Tier 3
+/// optimizer before the loop is published. The VM retains the entry guards
+/// and frame reconstruction used for baseline OSR.
+///
+/// Spec: Aux Engine §14, peak optimizing compiler and bidirectional OSR.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PeakLoopCompiler;
+
+impl LoopCompiler for PeakLoopCompiler {
+    fn compile(&self, request: &LoopRequest<'_>) -> LoopCompile {
+        compile_loop(request, LoopTier::Peak)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopTier {
+    Baseline,
+    Peak,
+}
+
+fn compile_loop(request: &LoopRequest<'_>, tier: LoopTier) -> LoopCompile {
+    match analyze(request).and_then(|body| body.compile(tier)) {
+        Ok(loop_body) => LoopCompile::Compiled(Box::new(loop_body)),
+        Err(reason) => LoopCompile::Unsupported(reason),
     }
 }
 
@@ -266,7 +291,7 @@ impl Body {
     }
 
     /// Lowers the body into one leaf per produced value.
-    fn compile(mut self) -> Result<CompiledNumericLoop, Unsupported> {
+    fn compile(mut self, tier: LoopTier) -> Result<CompiledNumericLoop, Unsupported> {
         let mut outputs: Vec<Output> = Vec::new();
         for (reg, sym) in self.written_registers.clone() {
             if let Sym::Reference(name) = sym {
@@ -284,7 +309,9 @@ impl Body {
             let value = self.produce(sym)?;
             outputs.push(Output::Completion(value));
         }
-        if outputs.is_empty() {
+        // A sequence of copies has no emitted instructions. A visit to it
+        // cannot legitimately count as a native iteration.
+        if self.produced.is_empty() {
             return Err(Unsupported::EmptyBody);
         }
 
@@ -301,11 +328,19 @@ impl Body {
             let root = self.value(&mut func, Sym::Node(*node), &mut cache)?;
             func.set_return(root)
                 .map_err(|error| Unsupported::Codegen(error.to_string()))?;
+            if tier == LoopTier::Peak {
+                let _stats = ae_codegen::optimize_peak(&mut func);
+            }
             let code = compile_leaf(&func)?;
             code_bytes = code_bytes.saturating_add(code.bytes().len());
             leaves.push(code);
         }
 
+        let leaves = match PublishedLeaves::publish(&leaves) {
+            Ok(code) => LoopLeaves::Native(code),
+            Err(CodegenError::JitUnavailable) => LoopLeaves::Emulated(leaves),
+            Err(error) => return Err(Unsupported::Codegen(error.to_string())),
+        };
         Ok(CompiledNumericLoop {
             body_start: self.start,
             exit_test: self.exit,
@@ -313,7 +348,6 @@ impl Body {
             outputs,
             leaves,
             code_bytes,
-            engine: Cell::new(Engine::Machine),
         })
     }
 
@@ -382,15 +416,19 @@ impl Body {
     }
 }
 
+enum LoopLeaves {
+    Native(PublishedLeaves),
+    Emulated(Vec<CompiledCode>),
+}
+
 /// Compiled pure numeric loop body.
 struct CompiledNumericLoop {
     body_start: u32,
     exit_test: Option<ExitTest>,
     inputs: Vec<Input>,
     outputs: Vec<Output>,
-    leaves: Vec<CompiledCode>,
+    leaves: LoopLeaves,
     code_bytes: usize,
-    engine: Cell<Engine>,
 }
 
 impl std::fmt::Debug for CompiledNumericLoop {
@@ -401,7 +439,7 @@ impl std::fmt::Debug for CompiledNumericLoop {
             .field("exit_test", &self.exit_test)
             .field("inputs", &self.inputs)
             .field("outputs", &self.outputs)
-            .field("leaves", &self.leaves.len())
+            .field("leaves", &self.leaves())
             .field("code_bytes", &self.code_bytes)
             .finish_non_exhaustive()
     }
@@ -425,7 +463,10 @@ impl CompiledLoop for CompiledNumericLoop {
     }
 
     fn leaves(&self) -> usize {
-        self.leaves.len()
+        match &self.leaves {
+            LoopLeaves::Native(code) => code.leaf_count(),
+            LoopLeaves::Emulated(leaves) => leaves.len(),
+        }
     }
 
     fn code_bytes(&self) -> usize {
@@ -433,28 +474,20 @@ impl CompiledLoop for CompiledNumericLoop {
     }
 
     fn run(&self, arguments: &[u64]) -> Result<Vec<u64>, String> {
-        let mut values = Vec::with_capacity(self.leaves.len());
-        for leaf in &self.leaves {
-            let value = match self.engine.get() {
-                Engine::Machine => match ae_codegen::execute(leaf, arguments) {
-                    Ok(value) => value,
-                    Err(CodegenError::JitUnavailable) => {
-                        self.engine.set(Engine::Emulated);
-                        ae_codegen::emulate(leaf, arguments).map_err(|error| error.to_string())?
-                    }
-                    Err(error) => return Err(error.to_string()),
-                },
-                Engine::Emulated => {
-                    ae_codegen::emulate(leaf, arguments).map_err(|error| error.to_string())?
-                }
-            };
-            values.push(value);
+        match &self.leaves {
+            LoopLeaves::Native(code) => code.execute(arguments).map_err(|err| err.to_string()),
+            LoopLeaves::Emulated(leaves) => leaves
+                .iter()
+                .map(|leaf| ae_codegen::emulate(leaf, arguments).map_err(|err| err.to_string()))
+                .collect(),
         }
-        Ok(values)
     }
 
     fn engine(&self) -> Engine {
-        self.engine.get()
+        match &self.leaves {
+            LoopLeaves::Native(_) => Engine::Machine,
+            LoopLeaves::Emulated(_) => Engine::Emulated,
+        }
     }
 }
 
@@ -511,8 +544,9 @@ fn branch_target(op: &Op) -> Option<u32> {
     }
 }
 
-/// True when another loop interval contains this one or lies inside it.
-fn nested(ops: &[Op], header: usize, backedge: usize) -> bool {
+/// A containing backedge does not change the inner frame or the inner
+/// exit. Only a loop containing another backedge has a non-linear body.
+fn contains_loop(ops: &[Op], header: usize, backedge: usize) -> bool {
     for (pc, op) in ops.iter().enumerate() {
         let Some(target) = branch_target(op) else {
             continue;
@@ -523,9 +557,7 @@ fn nested(ops: &[Op], header: usize, backedge: usize) -> bool {
         if target > pc || (target == header && pc == backedge) {
             continue;
         }
-        let inside = header < target && pc < backedge;
-        let contains = target < header && backedge < pc;
-        if inside || contains {
+        if header <= target && pc < backedge {
             return true;
         }
     }
@@ -539,7 +571,7 @@ fn analyze(request: &LoopRequest<'_>) -> Result<Body, Unsupported> {
     if backedge >= request.ops.len() || header > backedge {
         return Err(Unsupported::BadSpan);
     }
-    if nested(request.ops, header, backedge) {
+    if contains_loop(request.ops, header, backedge) {
         return Err(Unsupported::NestedLoop);
     }
     let (body_start, exit_test) = split(request)?;
@@ -576,9 +608,23 @@ impl Body {
                 self.write(dst, sym)
             }
             Op::Un { dst, op, src } => match op {
-                UN_PLUS => {
+                // ECMA-262 §13.4. Every input must pass the Number guard
+                // before the loop runs, so ToNumeric preserves the old value
+                // for postfix expressions. BigInt and coercion resume in
+                // the interpreter before any register or binding changes.
+                UN_PLUS | UN_NUMERIC => {
                     let sym = self.read(src)?;
                     self.write(dst, sym)
+                }
+                UN_INC | UN_DEC => {
+                    let current = self.read(src)?;
+                    let operation = if op == UN_INC {
+                        NodeOp::Add
+                    } else {
+                        NodeOp::Sub
+                    };
+                    let updated = self.node(operation, current, Sym::Number(1.0_f64.to_bits()))?;
+                    self.write(dst, updated)
                 }
                 UN_MINUS => {
                     let source = self.read(src)?;
@@ -717,7 +763,7 @@ fn describe(op: &Op) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumericLoopCompiler, UN_MINUS};
+    use super::{NumericLoopCompiler, PeakLoopCompiler, UN_MINUS};
     use ae_js_vm::Realm;
     use ae_js_vm::jit::{LoopCompile, LoopCompiler, LoopRequest, OsrConfig, Unsupported};
 
@@ -820,6 +866,58 @@ mod tests {
     }
 
     #[test]
+    fn only_peak_folds_inexact_remainder_before_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source =
+            "function f(n){ var s=0, i=0; while (i<n){ s=s+(1e30%3); i=i+1; } return s; } f(32);";
+        let expected = interpreted(source)?;
+        let mut realm = osr_realm(2)?;
+        assert_eq!(realm.eval(source)?.value, expected);
+        assert_eq!(realm.osr_report().entries, 0);
+        assert!(matches!(
+            realm.take_osr_report().unsupported[0].reason,
+            Unsupported::Codegen(_)
+        ));
+        realm.set_loop_compiler(Box::new(PeakLoopCompiler));
+        assert_eq!(realm.eval(source)?.value, expected);
+        assert_eq!(realm.osr_report().iterations, 30);
+        assert!(
+            realm.osr_report().unsupported.is_empty(),
+            "{:?}",
+            realm.osr_report()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copy_only_body_never_counts_as_machine_code() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "function f(){ var i=0, s=0; while ((i=i+1)<10) { s=i; } return s; } f();";
+        let mut realm = osr_realm(1)?;
+        assert_eq!(realm.eval(source)?.value, "9");
+        let report = realm.osr_report();
+        assert_eq!(report.entries, 0, "{report:?}");
+        assert_eq!(report.unsupported[0].reason, Unsupported::EmptyBody);
+        Ok(())
+    }
+
+    #[test]
+    fn with_object_lookup_traps_are_never_repeated_on_osr_bailout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "var hits=0;
+            var p=new Proxy({}, {has:function(){ hits=hits+1; return false; }});
+            function f(){ var i=0, s=0; with(p){ while(i<8){ s=s+i; i=i+1; } } return s; }
+            f()+':'+hits;";
+        let mut realm = osr_realm(1)?;
+        assert_eq!(realm.eval(source)?.value, interpreted(source)?);
+        assert_eq!(realm.osr_report().entries, 0);
+        assert!(matches!(
+            realm.osr_report().deopts[0].reason,
+            ae_js_vm::jit::DeoptReason::ObjectEnvironment { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn non_number_input_deopts_typed_and_resumes_interpreted()
     -> Result<(), Box<dyn std::error::Error>> {
         // The header test reassigns `s` to a string every iteration, so the
@@ -843,19 +941,20 @@ mod tests {
     }
 
     #[test]
-    fn nested_loops_stay_interpreted() -> Result<(), Box<dyn std::error::Error>> {
+    fn innermost_loop_reenters_with_current_outer_state() -> Result<(), Box<dyn std::error::Error>>
+    {
         let source = "function f(n) { var i = 0, j = 0, s = 0; while (i < n) { j = 0; while (j < n) { s = s + 1; j = j + 1; } i = i + 1; } return s; } f(5);";
         let expected = interpreted(source)?;
         let mut realm = osr_realm(2)?;
         let outcome = realm.eval(source)?;
         assert_eq!(outcome.value, expected);
         let report = realm.osr_report();
-        assert!(report.loops.is_empty(), "{report:?}");
-        assert_eq!(report.entries, 0, "{report:?}");
-        assert!(!report.unsupported.is_empty(), "{report:?}");
-        for record in &report.unsupported {
-            assert_eq!(record.reason, Unsupported::NestedLoop, "{record:?}");
-        }
+        assert_eq!(outcome.value, "25");
+        assert_eq!(report.loops.len(), 1, "{report:?}");
+        assert_eq!(report.entries, 23, "{report:?}");
+        assert_eq!(report.exits, 5, "{report:?}");
+        assert_eq!(report.unsupported.len(), 1, "{report:?}");
+        assert_eq!(report.unsupported[0].reason, Unsupported::NestedLoop);
         Ok(())
     }
 
@@ -999,6 +1098,88 @@ mod tests {
         assert_eq!(report.loops.len(), 1, "{report:?}");
         assert!(report.entries > 0, "{report:?}");
         assert!(report.deopts.is_empty(), "{report:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_updates_preserve_old_values_and_binary64_rounding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for source in [
+            "function f(){ var i=0,s=0; while(i<32){ s+=i++; } return s; } f();",
+            "function f(){ var i=32,s=0; while(i>0){ s+=--i; } return s; } f();",
+            "function f(){ var i=0,s=0,x=4; while(i<32){ s+=x-- + ++i; } return s; } f();",
+            "function f(){ var i=0,x=9007199254740992; for(;i<32;i++){ ++x; } return x; } f();",
+        ] {
+            let expected = interpreted(source)?;
+            for peak in [false, true] {
+                let mut realm = osr_realm(2)?;
+                if peak {
+                    realm.set_loop_compiler(Box::new(PeakLoopCompiler));
+                }
+                assert_eq!(realm.eval(source)?.value, expected, "{source}");
+                let report = realm.osr_report();
+                assert_eq!(report.iterations, 30, "{source}: {report:?}");
+                assert!(report.deopts.is_empty(), "{report:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_number_updates_replay_once_with_original_numeric_type()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for source in [
+            "function f(){ var i=0,x=1n; while(i<12){ x++; i++; } return typeof x + ':' + x; } f();",
+            "function f(){ var i=0,x,hits=0; var obj={valueOf(){hits++;return 4;}}; while((x=obj,i<12)){ x++; i++; } return x+':'+hits; } f();",
+        ] {
+            let mut realm = osr_realm(2)?;
+            assert_eq!(realm.eval(source)?.value, interpreted(source)?, "{source}");
+            let report = realm.osr_report();
+            assert_eq!(report.entries, 0, "{report:?}");
+            assert!(
+                matches!(
+                    report.deopts.first().map(|record| &record.reason),
+                    Some(ae_js_vm::jit::DeoptReason::InputNotNumber { .. })
+                ),
+                "{report:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_drain_keeps_reentered_loops_distinct() -> Result<(), Box<dyn std::error::Error>> {
+        let mut realm = osr_realm(1)?;
+        realm.eval("function f(n){ var i=0; while(i<n){i=i+1;} return i; } f(3);")?;
+        let before = realm.take_osr_report();
+        assert_eq!(before.loops.len(), 1);
+        assert_eq!(before.loops[0].iterations, 2);
+        assert_eq!(realm.osr_report(), &ae_js_vm::jit::OsrReport::default());
+        realm.eval("function g(n){ var j=0; while(j<n){j=j+1;} return j; } g(5); f(6);")?;
+        let after = realm.take_osr_report();
+        assert_eq!(after.loops.len(), 2);
+        assert_ne!(after.loops[0].function, before.loops[0].function);
+        assert_eq!(after.loops[0].iterations, 4);
+        assert_eq!(after.loops[1].function, before.loops[0].function);
+        assert_eq!(after.loops[1].iterations, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn peak_driver_runs_native_loops_without_a_return_region()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = "var i=0,s=0; while (i<32) {s=s+(1e30%3); i=i+1;} s;";
+        let run = crate::tier3::run(source, crate::Tier1Options::default())?;
+        assert_eq!(run.outcome.value, interpreted(source)?);
+        assert_eq!(run.osr.iterations, 24);
+        assert_eq!(run.completed, 0);
+        if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            assert_eq!(run.path, crate::Tier1Path::Compiled);
+            assert_eq!(run.osr.emulated_iterations, 0);
+        } else {
+            assert_eq!(run.path, crate::Tier1Path::Interpreted);
+            assert_eq!(run.osr.emulated_iterations, 24);
+        }
         Ok(())
     }
 

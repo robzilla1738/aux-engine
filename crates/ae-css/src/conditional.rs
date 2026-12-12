@@ -298,6 +298,26 @@ pub enum StyleQuery {
     GeneralEnclosed,
 }
 
+/// Spec: CSS Conditional 5 §5.2 and CSS Values 4 §3.2. A container
+/// name is a case-sensitive custom identifier with reserved keywords.
+#[must_use]
+pub fn is_container_name(ident: &str) -> bool {
+    !matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "none"
+            | "and"
+            | "or"
+            | "not"
+            | "default"
+            | "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "revert-layer"
+            | "revert-rule"
+    )
+}
+
 /// Parses an `@container` prelude (`[container-name]? <container-condition>`).
 ///
 /// Spec: W3C CSS Containment Level 3 §4.4.
@@ -314,31 +334,15 @@ pub fn parse_container_query(
     let mut parser = ConditionParser::new(trimmed);
     parser.skip_ws();
 
-    let mut name = None;
-    let start_pos = parser.pos;
-    if let Some(ComponentValue::PreservedToken(Token::Ident(ident))) = parser.peek()
-        && !matches!(
-            ident.to_ascii_lowercase().as_str(),
-            "not" | "and" | "or" | "none"
-        )
+    let name = if let Some(ComponentValue::PreservedToken(Token::Ident(ident))) = parser.peek()
+        && is_container_name(ident)
     {
-        let ident = ident.clone();
+        let name = ident.clone();
         parser.pos += 1;
-        let mut lookahead = parser;
-        lookahead.skip_ws();
-        if matches!(
-            lookahead.peek(),
-            Some(ComponentValue::SimpleBlock {
-                kind: BlockKind::Paren,
-                ..
-            })
-        ) || lookahead.peek_keyword("not")
-        {
-            name = Some(ident.to_ascii_lowercase());
-        } else {
-            parser.pos = start_pos;
-        }
-    }
+        Some(name)
+    } else {
+        None
+    };
 
     let condition = parser
         .parse_container_condition()
@@ -604,6 +608,23 @@ mod tests {
         }
         assert!(parse_container_query(&values("(400px < width < 800px)")).is_ok());
         assert!(parse_container_query(&values("not (inline-size > 10px)")).is_ok());
+    }
+
+    #[test]
+    fn named_container_functions_preserve_case_and_reject_reserved_names() {
+        for condition in [
+            "style(--mode: dark)",
+            "scroll-state(stuck: top)",
+            "not (width > 4px)",
+        ] {
+            let query = parse_container_query(&values(&format!("SideBar {condition}"))).ok();
+            assert_eq!(query.and_then(|q| q.name).as_deref(), Some("SideBar"));
+        }
+        for name in ["Initial", "NONE", "Default", "and", "or"] {
+            assert!(
+                parse_container_query(&values(&format!("{name} style(--mode: dark)"))).is_err()
+            );
+        }
     }
 
     #[test]

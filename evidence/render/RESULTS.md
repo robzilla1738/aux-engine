@@ -1,9 +1,8 @@
 # Lane E2 — render slice, measured
 
-The css-color table in section 2 is the committed 174/267 receipt, not the
-live suite. [docs/STATUS.md](../../docs/STATUS.md) is the current record:
-267 pass, 0 fail, 0 error, of 267, measured on `6a43654316`. Later commits
-through `ffceabc403` do not change that suite.
+Section 2 records the historical CSS Color result of 174/267. See the
+[current measurements](../../docs/STATUS.md#measured-rendering) and the
+[per-case report](../reftests/css-color.json) for the later 267/267 run.
 
 
 

@@ -14,14 +14,10 @@
 //!
 //! # Deopt contract
 //!
-//! 1. A guard reads a live frame register, a function argument, or a binding of
-//!    the current frame's own environment chain, and checks that the value is
-//!    an exact signed 32-bit integer (the leaf's argument domain), that it is a
-//!    specific script function, or that an object's own data property is one.
-//!    A name is only read when the binding is a frame-local declarative one: a
-//!    `with` object, an uninitialized binding, a module alias, and every outer
-//!    scope are left to Tier 0, so a guard never runs script and never throws
-//!    where the interpreter would not have.
+//! 1. Guards read registers, arguments, declarative bindings and ordinary
+//!    own data properties. They validate exact int32 values or linked script
+//!    functions. A `with` object, uninitialized binding, module alias, global
+//!    accessor or prototype lookup bails before any JavaScript can run.
 //! 2. Guard failure produces a [`Bailout`] carrying the protected `pc` and a
 //!    typed [`BailoutReason`]; the safepoint's [`SnapshotSlot`]s describe the
 //!    register file the interrupted region would have produced.
@@ -62,7 +58,7 @@ use ae_gc::{Gc, GcField};
 use ae_js_bytecode::compile_script;
 use ae_js_syntax::parse_script;
 
-use crate::cell::{BIND_IMPORT, JsCell, KIND_FUNCTION};
+use crate::cell::{JsCell, KIND_FUNCTION, KIND_STRING};
 use crate::exec::exec_run::{fail_gc, write_slot};
 use crate::exec::{
     EvalOutcome, Fail, Frame, Interp, Pending, Realm, TryRec, Val, VariableEnv, VmError, host, link,
@@ -85,9 +81,8 @@ pub enum ValueSource {
     Register(u32),
     /// The function argument at this index.
     Argument(u32),
-    /// The constant-pool string naming a binding of the current frame's own
-    /// environment chain. Only a local declarative binding is read; every other
-    /// resolution is a typed bailout, so the read never runs script.
+    /// Constant-pool identifier. Guarded resolution accepts declarative
+    /// bindings and own global data properties without running script.
     Name(u32),
 }
 
@@ -106,7 +101,7 @@ impl ValueSource {
 
 /// A check the runtime performs before entering a compiled region.
 ///
-/// Every guard produces a signed 32-bit integer leaf argument. Int32 is the
+/// Arithmetic guards produce signed 32-bit leaf arguments. Int32 is the
 /// baseline's runtime integer type: it is the widest domain on which the
 /// guarded integer opcodes are provably identical to JavaScript (no `i64`
 /// wrap, `ToInt32` is the identity). A number outside that domain is a
@@ -119,6 +114,19 @@ pub enum Guard {
         source: ValueSource,
         /// Leaf argument position fed by this guard.
         arg: u32,
+    },
+    /// A returned strict comparison of two primitive Numbers or Strings.
+    /// Its two arguments are private to the comparison. The sole consumers
+    /// of that Boolean may be selects whose conditions do not use these keys.
+    StrictEquality {
+        /// Left operand.
+        left: ValueSource,
+        /// Right operand.
+        right: ValueSource,
+        /// First of the two consecutive key arguments.
+        first_arg: u32,
+        /// True for `!==`, false for `===`.
+        negated: bool,
     },
     /// `source` must be a plain object whose own *data* property `key` is a
     /// number with an exact signed 32-bit value. An accessor, an inherited
@@ -177,6 +185,8 @@ pub enum LeafResult {
     Integer,
     /// IEEE-754 binary64 bits.
     Float,
+    /// A JavaScript Boolean encoded as exactly zero or one.
+    Boolean,
 }
 
 /// One register value at a safepoint.
@@ -186,6 +196,8 @@ pub enum SnapshotValue {
     Guard(u32),
     /// A numeric constant the region materializes before the safepoint.
     Number(f64),
+    /// A Boolean literal the region materializes before the safepoint.
+    Boolean(bool),
     /// A string constant the region materializes before the safepoint.
     String(String),
     /// No value: the register holds `undefined`.
@@ -228,7 +240,9 @@ pub struct GuardSite {
 /// `Return` and Tier 0 executes it itself. A frame-elision region instead ends
 /// at a `Call` and sets `return_pc` to the instruction after it: the callee's
 /// frame is never pushed, the leaf computes the call's result, and the
-/// interpreter continues as if the call had returned.
+/// interpreter continues as if the call had returned. If only copies forward
+/// the call result to a `Return`, the peak tier writes its operand directly
+/// and resumes on that `Return`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tier1Region {
     /// Function index inside the compiled script that produced the plan.
@@ -297,6 +311,11 @@ pub enum BailoutReason {
     /// A value source was not available in the frame (for example an argument
     /// guard on a script frame, which has no arguments).
     SourceUnavailable,
+    /// A returned strict comparison encountered a value outside its key domain.
+    UnsupportedEqualityOperand {
+        /// The value that requires full interpreter semantics.
+        source: ValueSource,
+    },
     /// A live-in register was not an exact int32.
     RegisterNotInt32 {
         /// Frame register.
@@ -364,9 +383,8 @@ pub enum BailoutReason {
         /// The value source that held the wrong callee.
         source: ValueSource,
     },
-    /// A named guard source is not a binding of the current frame's own
-    /// environment chain. Tier 0 resolves it (a global object property, an
-    /// outer scope, a module binding) without the guard running any of it.
+    /// A named guard found no readable binding or own global data property.
+    /// Tier 0 performs the full lookup including any observable operations.
     UnresolvedName {
         /// Identifier text.
         name: String,
@@ -410,11 +428,13 @@ pub trait Tier1Executor {
     fn execute(&mut self, args: &[u64]) -> Result<u64, String>;
 }
 
-/// Result of [`Realm::eval_tier1`].
+/// One guarded evaluation. [`Realm::eval_tier1`] returns the normal
+/// completion directly. [`Realm::eval_tier1_report`] keeps its `Result`
+/// alongside the counters, including when JavaScript throws.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tier1Execution {
-    /// Same completion [`Realm::eval`] would report.
-    pub outcome: EvalOutcome,
+pub struct Tier1Execution<T = EvalOutcome> {
+    /// Completion or result from this evaluation only.
+    pub outcome: T,
     /// Every deopt observed, in order.
     pub bailouts: Vec<Bailout>,
     /// Number of region entries that ran to completion.
@@ -585,6 +605,105 @@ fn exact_i32(value: f64) -> Option<i32> {
     }
 }
 
+enum EqualityOperand<'gc> {
+    Number(f64),
+    String(Gc<'gc, JsCell>),
+}
+
+impl<'gc> EqualityOperand<'gc> {
+    /// Spec: ECMA-262 §6.1.4 and §6.1.6.1.13 (Number::equal). Compare
+    /// binary64 bits after canonicalizing both signs of zero. A NaN on
+    /// either side gets a distinct positive NaN key, so even NaN === NaN
+    /// fails. Strings use negative NaN patterns, disjoint from all numbers.
+    /// Their payload packs three exact UTF-16 units, length + 1 (never
+    /// zero), and a continuation bit. All keys travel in integer registers.
+    fn keys(
+        self,
+        interp: &Interp<'gc>,
+        nan_key: u64,
+    ) -> Result<impl Iterator<Item = u64>, Fail<'gc>> {
+        let (mut number, units, text) = match self {
+            Self::Number(value) => {
+                let bits = if value.is_nan() {
+                    nan_key
+                } else if value == 0.0 {
+                    0
+                } else {
+                    value.to_bits()
+                };
+                (Some(bits), &[][..], "")
+            }
+            Self::String(cell) => {
+                let object = interp.scope.get(cell).map_err(fail_gc)?;
+                if object.code_units.is_empty() {
+                    (None, &[][..], object.text.as_str())
+                } else {
+                    (None, object.code_units.as_slice(), "")
+                }
+            }
+        };
+        let mut units = units.iter().copied().chain(text.encode_utf16()).peekable();
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            if let Some(value) = number.take() {
+                done = true;
+                return Some(value);
+            }
+            let mut key = 0;
+            let mut count = 0_u64;
+            for unit in units.by_ref().take(3) {
+                key |= u64::from(unit) << (16 * count);
+                count += 1;
+            }
+            done = units.peek().is_none();
+            Some(f64::NEG_INFINITY.to_bits() | key | ((count + 1) << 48) | (u64::from(!done) << 51))
+        }))
+    }
+}
+
+struct GuardedEquality<'gc> {
+    left: EqualityOperand<'gc>,
+    right: EqualityOperand<'gc>,
+    first_arg: u32,
+    negated: bool,
+}
+
+impl<'gc> GuardedEquality<'gc> {
+    /// The leaf compares the words and selects the returned Boolean. A
+    /// mismatch decides the result immediately. If a different branch was
+    /// selected its result is independent of both words on every iteration.
+    /// Only integers cross the ABI. The borrowed strings stay in this GC
+    /// epoch and no frame value is committed until the last invocation.
+    fn execute(
+        self,
+        interp: &Interp<'gc>,
+        executor: &mut dyn Tier1Executor,
+        args: &mut [u64],
+    ) -> Result<u64, Fail<'gc>> {
+        let first = usize::try_from(self.first_arg).map_err(|_| host("invalid key argument"))?;
+        let left_keys = self.left.keys(interp, 0x7ff8_0000_0000_0000)?;
+        let right_keys = self.right.keys(interp, 0x7ff8_0000_0000_0001)?;
+        let words = left_keys.zip(right_keys);
+        let mut result = None;
+        for (a, b) in words {
+            let Some([left, right, ..]) = args.get_mut(first..) else {
+                return Err(host("missing strict comparison arguments"));
+            };
+            *left = a;
+            *right = b;
+            let value = executor.execute(args).map_err(host)?;
+            result = Some(value);
+            if value == u64::from(self.negated) {
+                break;
+            }
+        }
+        result.ok_or_else(|| host("missing strict comparison operands"))
+    }
+}
+
 /// One installed guarded region and its report inside an epoch's [`JitState`].
 pub(crate) struct RegionState {
     /// Linked function index whose frame may enter the region.
@@ -603,15 +722,6 @@ pub(crate) struct RegionState {
     max_frames: u32,
     bailouts: Vec<Bailout>,
     disabled: bool,
-}
-
-/// What one evaluation observed from its installed region.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct RegionReport {
-    pub(crate) bailouts: Vec<Bailout>,
-    pub(crate) completed: u32,
-    pub(crate) property_caches: Vec<PropertyCacheReport>,
-    pub(crate) max_frames: u32,
 }
 
 impl JitState {
@@ -643,9 +753,16 @@ impl JitState {
 
     /// Removes the region and returns what it observed. The next evaluation
     /// starts with no guarded entry.
-    pub(crate) fn take_region_report(&mut self) -> RegionReport {
+    fn take_region_report<T>(&mut self, outcome: T) -> Tier1Execution<T> {
         let Some(region) = self.region.take() else {
-            return RegionReport::default();
+            // Preparation failed before the interpreter installed a region.
+            return Tier1Execution {
+                outcome,
+                bailouts: Vec::new(),
+                completed: 0,
+                property_caches: Vec::new(),
+                max_frames: 0,
+            };
         };
         let property_caches = region
             .plan
@@ -658,7 +775,8 @@ impl JitState {
                 Some(cache.report(site.pc, kind, name))
             })
             .collect();
-        RegionReport {
+        Tier1Execution {
+            outcome,
             bailouts: region.bailouts,
             completed: region.completed,
             property_caches,
@@ -704,6 +822,41 @@ impl Realm {
         executor: Box<dyn Tier1Executor>,
         options: Tier1Options,
     ) -> Result<Tier1Execution, VmError> {
+        let report = self.eval_tier1_report(source, region, executor, options);
+        Ok(Tier1Execution {
+            outcome: report.outcome?,
+            bailouts: report.bailouts,
+            completed: report.completed,
+            property_caches: report.property_caches,
+            max_frames: report.max_frames,
+        })
+    }
+
+    /// Runs the same region as [`Realm::eval_tier1`] and retains its counters
+    /// across abrupt script completion. An error before installation has zero
+    /// completions and no observed guards. A thrown exception after a helper
+    /// returns leaves that helper's completed entries in this report.
+    #[must_use]
+    pub fn eval_tier1_report(
+        &mut self,
+        source: &str,
+        region: &Tier1Region,
+        executor: Box<dyn Tier1Executor>,
+        options: Tier1Options,
+    ) -> Tier1Execution<Result<EvalOutcome, VmError>> {
+        let outcome = self.run_tier1(source, region, executor, options);
+        // with_interp restores the epoch's JIT state even on a VM error.
+        // Always consume the installed region before the next evaluation.
+        self.jit.take_region_report(outcome)
+    }
+
+    fn run_tier1(
+        &mut self,
+        source: &str,
+        region: &Tier1Region,
+        executor: Box<dyn Tier1Executor>,
+        options: Tier1Options,
+    ) -> Result<EvalOutcome, VmError> {
         let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
         let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
         if usize::try_from(region.function).map_or(true, |index| index >= compiled.functions.len())
@@ -726,15 +879,7 @@ impl Realm {
         let function = plan.function;
         self.with_interp(move |vm| {
             vm.jit.install_region(function, plan, executor, options);
-            let outcome = vm.run(entry);
-            let report = vm.jit.take_region_report();
-            outcome.map(|outcome| Tier1Execution {
-                outcome,
-                bailouts: report.bailouts,
-                completed: report.completed,
-                property_caches: report.property_caches,
-                max_frames: report.max_frames,
-            })
+            vm.run(entry)
         })
     }
 }
@@ -755,6 +900,10 @@ impl Tier1Region {
                 Guard::Int32 { source, .. }
                 | Guard::OwnInt32Property { source, .. }
                 | Guard::Function { source, .. } => source,
+                Guard::StrictEquality { left, right, .. } => {
+                    *right = right.rebase(constant_base)?;
+                    left
+                }
                 Guard::WritableOwnProperty { source, key } => {
                     *key = key.rebase(constant_base)?;
                     source
@@ -858,6 +1007,7 @@ impl<'gc> Interp<'gc> {
             return self.bail_region(plan.start_pc, BailoutReason::Forced, &[], &[]);
         }
         let mut results: Vec<Val<'gc>> = Vec::new();
+        let mut equality = None;
         let mut args = vec![0_u64; usize::try_from(plan.args).unwrap_or(0)];
         for (index, site) in plan.guards.iter().enumerate() {
             // A deferred store's guard runs at the region entry, so the pc the
@@ -874,7 +1024,7 @@ impl<'gc> Interp<'gc> {
             let Some(cache) = caches.get_mut(index) else {
                 return Err(host("tier-1 property site has no inline cache"));
             };
-            let (value, integer) = match self.evaluate_guard(&site.guard, cache) {
+            let (value, integer) = match self.evaluate_guard(&site.guard, cache, &mut equality) {
                 Ok(Ok(guarded)) => guarded,
                 Ok(Err(reason)) => {
                     return self.bail_region(site.pc, reason, &site.slots, &results);
@@ -888,17 +1038,24 @@ impl<'gc> Interp<'gc> {
             }
             results.push(value);
         }
-        let value = executor.execute(&args).map_err(host)?;
-        // Deferred stores commit after every guard passed and the leaf produced
-        // the value, so a deopt on any guard re-runs the whole region in Tier 0
-        // with nothing to undo.
-        for site in &plan.stores {
-            self.commit_store(plan, site.guard, value, caches)?;
-        }
+        let value = match equality {
+            Some(pair) => pair.execute(self, executor, &mut args)?,
+            None => executor.execute(&args).map_err(host)?,
+        };
+        // Decode once, before any observable write. A predicate must carry
+        // the same language type into the frame and a deferred property store.
         let result = match plan.result {
             LeafResult::Integer => Val::number(value.cast_signed() as f64),
             LeafResult::Float => Val::number(f64::from_bits(value)),
+            LeafResult::Boolean => match value {
+                0 => Val::bool(false),
+                1 => Val::bool(true),
+                _ => return Err(host("compiled Boolean result is outside 0..=1")),
+            },
         };
+        for site in &plan.stores {
+            self.commit_store(plan, site.guard, result, caches)?;
+        }
         let frame = self
             .frames
             .last_mut()
@@ -924,7 +1081,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         plan: &Tier1Region,
         site: u32,
-        value: u64,
+        value: Val<'gc>,
         caches: &[PropertyCache],
     ) -> Result<(), Fail<'gc>> {
         let index = usize::try_from(site).map_err(|_| host("tier-1 store site overflows"))?;
@@ -945,10 +1102,6 @@ impl<'gc> Interp<'gc> {
         };
         let Some(cell) = object.cell else {
             return Err(host("tier-1 store receiver is not an object"));
-        };
-        let value = match plan.result {
-            LeafResult::Integer => Val::number(value.cast_signed() as f64),
-            LeafResult::Float => Val::number(f64::from_bits(value)),
         };
         let Some(slot) = usize::try_from(slot).ok() else {
             return Err(host("tier-1 store slot overflows"));
@@ -1017,6 +1170,7 @@ impl<'gc> Interp<'gc> {
                         .ok_or_else(|| host("snapshot guard result is missing"))?
                 }
                 SnapshotValue::Number(number) => Val::number(*number),
+                SnapshotValue::Boolean(value) => Val::bool(*value),
                 SnapshotValue::String(text) => self.new_string(text)?,
                 SnapshotValue::Undefined => Val::undef(),
             };
@@ -1035,8 +1189,34 @@ impl<'gc> Interp<'gc> {
         &mut self,
         guard: &Guard,
         cache: &mut PropertyCache,
+        equality: &mut Option<GuardedEquality<'gc>>,
     ) -> Result<Result<(Val<'gc>, i64), BailoutReason>, Fail<'gc>> {
         match guard {
+            Guard::StrictEquality {
+                left,
+                right,
+                first_arg,
+                negated,
+            } => {
+                if equality.is_some() {
+                    return Err(host("multiple streaming comparisons in one leaf"));
+                }
+                let (value, left) = match self.equality_operand(*left)? {
+                    Ok(operand) => operand,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let (_, right) = match self.equality_operand(*right)? {
+                    Ok(operand) => operand,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                *equality = Some(GuardedEquality {
+                    left,
+                    right,
+                    first_arg: *first_arg,
+                    negated: *negated,
+                });
+                Ok(Ok((value, 0)))
+            }
             Guard::Int32 { source, .. } => {
                 let value = match self.guard_value(*source)? {
                     Ok(value) => value,
@@ -1117,6 +1297,28 @@ impl<'gc> Interp<'gc> {
                 Ok(Ok((value, 0)))
             }
         }
+    }
+
+    /// Spec: ECMA-262 §7.2.15, IsStrictlyEqual. No coercion, wrapper
+    /// unboxing, property access, or comparison takes place in the guard.
+    fn equality_operand(
+        &mut self,
+        source: ValueSource,
+    ) -> Result<Result<(Val<'gc>, EqualityOperand<'gc>), BailoutReason>, Fail<'gc>> {
+        let value = match self.guard_value(source)? {
+            Ok(value) => value,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Some(number) = self.as_number(value) {
+            return Ok(Ok((value, EqualityOperand::Number(number))));
+        }
+        if let Some(cell) = value.cell {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            if object.kind == KIND_STRING && !object.derived && !object.extensible {
+                return Ok(Ok((value, EqualityOperand::String(cell))));
+            }
+        }
+        Ok(Err(BailoutReason::UnsupportedEqualityOperand { source }))
     }
 
     /// The object cell behind a guard's receiver value, or `None` when the value
@@ -1213,70 +1415,23 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// One identifier read for a guard, without running script.
-    ///
-    /// Only a binding of the current frame's own environment chain is read:
-    /// that is exactly the chain Tier 0's identifier lookup enters before any
-    /// enclosing function or the global object, so the read cannot disagree
-    /// with it. A `with` object can answer `HasBinding` from script and an
-    /// uninitialized or aliased binding has effects this tier does not own, so
-    /// both are typed bailouts; a name that is not frame-local is left to
-    /// Tier 0, which resolves it exactly once after the resume.
+    /// Spec: ECMA-262 §9.1.2.1 (`GetIdentifierReference`) and §9.1.1.4
+    /// (global environment records). Follow lexical parents, never the caller's
+    /// dynamic stack. Stop before any lookup that could execute JavaScript.
     fn guard_binding(&mut self, name: u32) -> Result<Result<Val<'gc>, BailoutReason>, Fail<'gc>> {
+        use super::DeoptReason;
+        let reason = match self.jit_capsule(name, false)? {
+            Ok(capsule) => return Ok(Ok(capsule.value)),
+            Err(reason) => reason,
+        };
         let text = self.const_str(name)?;
-        let Some(frame) = self.frames.last() else {
-            return Ok(Err(BailoutReason::SourceUnavailable));
-        };
-        let Some(envs) = self.envs.get(frame.env_base..) else {
-            return Ok(Err(BailoutReason::UnresolvedName { name: text }));
-        };
-        for env in envs.iter().rev().copied() {
-            let (with_object, binding) = {
-                let object = self.scope.get(env).map_err(fail_gc)?;
-                (
-                    object.with_obj,
-                    object
-                        .bindings
-                        .iter()
-                        .position(|binding| binding.name == text),
-                )
-            };
-            if with_object {
-                return Ok(Err(BailoutReason::ObjectEnvironment { name: text }));
+        Ok(Err(match reason {
+            DeoptReason::ObjectEnvironment { .. } => {
+                BailoutReason::ObjectEnvironment { name: text }
             }
-            let Some(index) = binding else {
-                continue;
-            };
-            let (initialized, kind, imm, raw) = {
-                let object = self.scope.get(env).map_err(fail_gc)?;
-                let Some(binding) = object.bindings.get(index) else {
-                    return Ok(Err(BailoutReason::UnresolvedName { name: text }));
-                };
-                (
-                    binding.initialized,
-                    binding.kind,
-                    binding.slot.imm,
-                    binding.slot.edge.raw().raw(),
-                )
-            };
-            if !initialized || kind == BIND_IMPORT {
-                return Ok(Err(BailoutReason::BindingUnavailable { name: text }));
-            }
-            let value = if raw == 0 {
-                Val::bits(imm)
-            } else {
-                let field = self
-                    .scope
-                    .read_field(env, |object| &object.bindings[index].slot.edge)
-                    .map_err(fail_gc)?;
-                match field {
-                    Some(cell) => Val::from_cell(cell),
-                    None => Val::bits(imm),
-                }
-            };
-            return Ok(Ok(value));
-        }
-        Ok(Err(BailoutReason::UnresolvedName { name: text }))
+            DeoptReason::BindingRead { .. } => BailoutReason::BindingUnavailable { name: text },
+            _ => BailoutReason::UnresolvedName { name: text },
+        }))
     }
 }
 
@@ -1286,7 +1441,7 @@ fn property_site(guard: &Guard) -> Option<(PropertySiteKind, Option<&str>)> {
     match guard {
         Guard::OwnInt32Property { key, .. } => Some((PropertySiteKind::Load, Some(key.as_str()))),
         Guard::WritableOwnProperty { .. } => Some((PropertySiteKind::Store, None)),
-        Guard::Int32 { .. } | Guard::Function { .. } => None,
+        Guard::Int32 { .. } | Guard::StrictEquality { .. } | Guard::Function { .. } => None,
     }
 }
 
@@ -1307,6 +1462,8 @@ fn property_bailout(miss: CacheMiss, key: &str) -> BailoutReason {
 const fn guard_arg(guard: &Guard) -> Option<u32> {
     match guard {
         Guard::Int32 { arg, .. } | Guard::OwnInt32Property { arg, .. } => Some(*arg),
-        Guard::WritableOwnProperty { .. } | Guard::Function { .. } => None,
+        Guard::WritableOwnProperty { .. }
+        | Guard::StrictEquality { .. }
+        | Guard::Function { .. } => None,
     }
 }

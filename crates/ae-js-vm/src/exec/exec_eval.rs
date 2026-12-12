@@ -807,41 +807,47 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(val)? {
             return Ok(val);
         }
-        let exotic = self.get(val, PKey::Sym(SYM_TO_PRIMITIVE), val)?;
-        // ECMA-262 §7.1.1 GetMethod: null and undefined both mean "absent"
-        // and fall through to ordinary conversion — only a present
-        // non-callable value is a TypeError.
-        if !self.is_nullish(exotic) {
-            if !self.is_callable(exotic)? {
-                return Err(self.type_error("@@toPrimitive is not a function"));
-            }
-            let hint_text = match hint {
-                Hint::String => "string",
-                Hint::Number => "number",
-                Hint::Default => "default",
-            };
-            let hint_val = self.new_string(hint_text)?;
-            let result = self.call_value(exotic, val, &[hint_val], CallMode::Call)?;
-            if self.is_object(result)? {
-                return Err(self.type_error("@@toPrimitive returned an object"));
-            }
-            return Ok(result);
-        }
-        let order: [&str; 2] = match hint {
-            Hint::String => ["toString", "valueOf"],
-            Hint::Number | Hint::Default => ["valueOf", "toString"],
-        };
-        for name in order {
-            let method = self.get_str(val, name)?;
-            if !self.is_callable(method)? {
-                continue;
-            }
-            let result = self.call_value(method, val, &[], CallMode::Call)?;
-            if !self.is_object(result)? {
+        // Spec: ECMA-262 §7.1.1, §7.1.1.1. Each method lookup and
+        // coercion attempt can run script before the next one.
+        self.with_native_roots(|vm| {
+            let receiver = vm.root_native(val);
+            let exotic = vm.get(val, PKey::Sym(SYM_TO_PRIMITIVE), val)?;
+            // ECMA-262 §7.1.1 GetMethod: null and undefined both mean "absent"
+            // and fall through to ordinary conversion — only a present
+            // non-callable value is a TypeError.
+            if !vm.is_nullish(exotic) {
+                if !vm.is_callable(exotic)? {
+                    return Err(vm.type_error("@@toPrimitive is not a function"));
+                }
+                let hint_text = match hint {
+                    Hint::String => "string",
+                    Hint::Number => "number",
+                    Hint::Default => "default",
+                };
+                let hint_val = vm.new_string(hint_text)?;
+                let result =
+                    vm.call_value(exotic, receiver.get(vm), &[hint_val], CallMode::Call)?;
+                if vm.is_object(result)? {
+                    return Err(vm.type_error("@@toPrimitive returned an object"));
+                }
                 return Ok(result);
             }
-        }
-        Err(self.type_error("Cannot convert object to primitive"))
+            let order: [&str; 2] = match hint {
+                Hint::String => ["toString", "valueOf"],
+                Hint::Number | Hint::Default => ["valueOf", "toString"],
+            };
+            for name in order {
+                let method = vm.get_str(receiver.get(vm), name)?;
+                if !vm.is_callable(method)? {
+                    continue;
+                }
+                let result = vm.call_value(method, receiver.get(vm), &[], CallMode::Call)?;
+                if !vm.is_object(result)? {
+                    return Ok(result);
+                }
+            }
+            Err(vm.type_error("Cannot convert object to primitive"))
+        })
     }
 
     pub(crate) fn strict_eq(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<bool, Fail<'gc>> {

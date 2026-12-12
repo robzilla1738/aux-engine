@@ -22,7 +22,7 @@ use ae_specgen::{JsonValue, parse_json};
 use ae_url::{Url, domain_to_ascii};
 
 fn resources_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../corpora/wpt/url/resources")
+    PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/url/resources")
 }
 
 fn corpus(name: &str) -> Result<JsonValue, String> {

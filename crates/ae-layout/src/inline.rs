@@ -24,7 +24,8 @@ use ae_css::LengthPercentage;
 use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 use ae_text::{
-    BaseDirection, BidiParams, Cluster, FontQuery, FontSet, resolved_levels, shape_text,
+    BaseDirection, BidiParams, Cluster, FontQuery, FontSet, resolved_levels,
+    shape_text_with_settings,
 };
 
 use crate::block::{BlockContext, collect_inline_items, layout_block};
@@ -230,6 +231,7 @@ struct Run {
     element: Option<usize>,
     /// Element a text run belongs to; its slot identifies the text fragment.
     node: Option<NodeSlot>,
+    box_pseudo: Option<ae_style::computed::BoxPseudo>,
     shaped: Option<ShapedRun>,
     atomic: Option<AtomicBox>,
     lead: f64,
@@ -256,6 +258,7 @@ impl Run {
             is_break: false,
             element,
             node: None,
+            box_pseudo: None,
             shaped: None,
             atomic: None,
             lead: 0.0,
@@ -463,6 +466,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                     &ShapedText {
                         text,
                         used: &used,
+                        box_pseudo: style.box_pseudo,
                         node: *node,
                         align,
                         lead,
@@ -478,6 +482,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
                     &ShapedText {
                         text,
                         used,
+                        box_pseudo: None,
                         node: *node,
                         align: VerticalAlign::Baseline,
                         lead,
@@ -492,6 +497,7 @@ fn shape_items(items: &[InlineItem<'_>], ctx: &LineContext<'_>) -> Result<Vec<Ru
 }
 
 struct ShapedText<'a> {
+    box_pseudo: Option<ae_style::computed::BoxPseudo>,
     text: &'a str,
     used: &'a UsedStyle,
     node: Option<NodeSlot>,
@@ -510,9 +516,10 @@ fn push_shaped_text(
     if prepared.is_empty() {
         return Ok(());
     }
-    let shaped = shape_text(&prepared, &text.used.font, fonts)?;
+    let shaped = shape_text_with_settings(&prepared, &text.used.font, fonts, &text.used.features)?;
     let mut run = Run::new(false, false, None);
     run.node = text.node;
+    run.box_pseudo = text.box_pseudo;
     run.lead = text.lead;
     run.tail = text.tail;
     run.edges = text.edges.to_vec();
@@ -1180,6 +1187,7 @@ fn build_line(
         PhysicalRect::new(frame.band.x, frame.y, frame.band.width, frame.height),
         None,
     );
+    line.line_ascent = frame.ascent;
     line.children = painter.children;
     let spans = painter
         .open
@@ -1346,7 +1354,7 @@ impl<'a, 'b> Painter<'a, 'b> {
                 self.pen - origin,
                 self.frame.height,
                 glyphs,
-                self.runs[run].node,
+                &self.runs[run],
             ));
         }
     }
@@ -1552,6 +1560,58 @@ fn inline_padding_box(span: &OpenInline, baseline: f64) -> PhysicalRect {
     )
 }
 
+/// Spec: CSS Lists 3 §3.2, CSS 2.2 §10.8 and UAX #9 L1–L2.
+/// Preserve the counter suffix (including its separating space) and
+/// use exactly the same shaping and glyph positioning as ordinary text.
+pub(crate) fn marker_run(
+    text: &str,
+    style: &UsedStyle,
+    fonts: &FontSet,
+    item: &Fragment,
+    first_baseline: Option<f64>,
+) -> Result<Fragment, LayoutError> {
+    let shaped = shape_text_with_settings(text, &style.font, fonts, &style.features)?;
+    let rtl = style.direction == BaseDirection::Rtl;
+    let mut levels: Vec<_> = shaped.clusters.iter().map(|c| c.level).collect();
+    for (level, cluster) in levels.iter_mut().zip(&shaped.clusters).rev() {
+        if !cluster.is_space && !cluster.is_newline {
+            break;
+        }
+        *level = u8::from(rtl);
+    }
+    let (a, d, gap) = font_line(fonts, &style.font, style.font_size);
+    let (ascent, descent) = line_strut(a, d, gap, style.line_height);
+    let baseline = first_baseline.unwrap_or(item.padding_origin().1 + ascent);
+    let mut pen = 0.0;
+    let mut glyphs = Vec::new();
+    for index in visual_order(&levels) {
+        paint_cluster(
+            &shaped.clusters[index],
+            &mut pen,
+            baseline,
+            style.letter_spacing,
+            style.word_spacing,
+            &mut glyphs,
+        );
+    }
+    let x = if rtl {
+        item.rect.x + item.rect.width
+    } else {
+        item.rect.x - pen
+    };
+    for glyph in &mut glyphs {
+        glyph.x += x;
+    }
+    let mut marker = Fragment::new(
+        FragmentKind::Text,
+        PhysicalRect::new(x, baseline - ascent, pen, ascent + descent),
+        None,
+    );
+    marker.glyphs = glyphs;
+    marker.outside_marker = true;
+    Ok(marker)
+}
+
 fn paint_cluster(
     cluster: &Cluster,
     pen: &mut f64,
@@ -1588,13 +1648,14 @@ fn text_fragment(
     width: f64,
     height: f64,
     glyphs: Vec<PositionedGlyph>,
-    node: Option<NodeSlot>,
+    run: &Run,
 ) -> Fragment {
     let mut fragment = Fragment::new(
         FragmentKind::Text,
         PhysicalRect::new(x, y, width, height),
-        node,
+        run.node,
     );
+    fragment.box_pseudo = run.box_pseudo;
     fragment.glyphs = glyphs;
     fragment
 }
@@ -1987,7 +2048,7 @@ pub(crate) fn measure_text(
     if prepared.is_empty() {
         return Ok((0.0, 0.0));
     }
-    let shaped = shape_text(&prepared, &style.font, fonts)?;
+    let shaped = shape_text_with_settings(&prepared, &style.font, fonts, &style.features)?;
     let mut max_content = 0.0_f64;
     let mut piece = 0.0_f64;
     let mut min_content = 0.0_f64;

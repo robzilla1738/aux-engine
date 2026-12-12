@@ -3,18 +3,24 @@
 This directory is intentionally a standalone Cargo workspace so `cargo-fuzz` instrumentation and
 its lockfile never weaken or perturb the main workspace dependency graph.
 
-## Targets
+## libFuzzer targets
 
 | Target | Crate entry point | Input model |
 | --- | --- | --- |
 | `html_parse` | `ae_html::parse_document`, `parse_fragment`, `scan_preloads`, `Tokenizer::from_units` | lossy UTF-8 text and raw UTF-16 code units |
 | `css_parse` | `ae_css::tokenize`, `parser::*`, `selector::parse_selector_list_str`, `Stylesheet::parse` | lossy UTF-8 text |
+| `url_parse` | `ae_url::Url::parse`, `parse_with_base`, URL setters | lossy UTF-8, absolute and relative URLs, structural checks on accepted URLs |
 | `wasm_decode` | `ae_wasm::Module::parse` | raw bytes, unmodified |
 | `js_parse` | `ae_js_syntax::parse_script`, `parse_module`, `parse_script_units` | lossy UTF-8 text and raw UTF-16 code units |
 | `ipc_schema_decode` | `ae_ipc_schema::decode_kernel_message`, `decode_renderer_message` | raw bytes plus a structure-aware mutation layer |
 
-None of the targets assert a rejection contract. Malformed input is expected. A valid outcome is
-simply that decoding is total: no panic, hang, out-of-bounds access, or unbounded allocation.
+Malformed input is expected. Decoding must terminate without a panic, hang,
+out-of-bounds access, or unbounded allocation. The URL target also checks
+host, port, and credential invariants on successful parses.
+
+The seventh binary, [`jit_diff`](targets/jit_diff/README.md), runs separately
+through Cargo. It compares generated expressions in the interpreter and
+baseline JIT.
 
 The parser targets model the byte-to-text boundary explicitly instead of hiding it: HTML and CSS
 decode with `String::from_utf8_lossy` (the decoder never fails), and the HTML and JS targets also
@@ -23,24 +29,21 @@ reach the lexer and is the input model used by html5lib-tests and ECMA-262.
 
 ## Running
 
-Install `cargo-fuzz` once, then run from the repository root (not from `fuzz/`):
+Use a nightly Rust toolchain for libFuzzer. Install `cargo-fuzz` once and run from the repository root.
 
 ```fish
 cargo install cargo-fuzz --locked
-cargo fuzz build html_parse
-cargo fuzz run html_parse -- -max_total_time=3600 -timeout=5 -max_len=262144
+cargo +nightly fuzz build html_parse
+cargo +nightly fuzz run html_parse -- -max_total_time=3600 -timeout=5 -max_len=262144
 ```
 
-Each target has a seeded corpus under `fuzz/corpus/<target>/`. The seed is small and curated; grow
-it from a campaign with `-merge=1`, or point a run at an external corpus directory.
-
-`fuzz/` is a standalone workspace, so `cargo fuzz` from the repository root resolves
-`fuzz/Cargo.toml` and never touches the main workspace lockfile.
+The local corpus directories under `fuzz/corpus/<target>/` are ignored by
+Git. A fresh checkout has no seeds. Supply an external corpus if needed.
+The separate [fuzz manifest](Cargo.toml) and lockfile keep instrumentation
+dependencies out of the engine workspace.
 
 For merge-gate smoke coverage, `ae_testing::ipc_fuzz::run_ipc_totality_suite` already performs a
-deterministic bit-flip, truncation, and seeded-PRNG totality corpus in the main workspace. This
-`cargo-fuzz` target is the continuous 24/7 structure-unaware baseline; schema-aware generated
-fuzzers should be added beside it as `ae-ipc-schema` codegen lands.
+deterministic bit-flip, truncation, and seeded-PRNG totality corpus in the main workspace. The continuous IPC target also exercises structured mutations.
 
 Crash artifacts must be minimized and added to regression tests with their input bytes, decoder
 direction, `ae-ipc-schema` revision, and sanitizer/backtrace evidence. Do not delete or edit corpus

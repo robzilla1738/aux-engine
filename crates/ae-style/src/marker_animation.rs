@@ -1,0 +1,654 @@
+//! CSS Animations 1 §§3–4. Sample a paused list marker at its initial
+//! hold time. The caller owns the name map for the originating tree scope.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use ae_css::animation::{
+    AnimationDirection, AnimationFillMode, AnimationName, AnimationParseError, AnimationPlayState,
+    AnimationTiming, EasingFunction, StepPosition, parse_animation_delay,
+    parse_animation_direction, parse_animation_duration, parse_animation_fill_mode,
+    parse_animation_iteration_count, parse_animation_name, parse_animation_play_state,
+    parse_animation_shorthand, parse_animation_timing_function,
+};
+use ae_css::parser::{serialize_component_values, trim_whitespace_slice};
+use ae_css::stylesheet::KeyframesRule;
+use ae_css::{ComponentValue, Token};
+
+use crate::{ComputedStyle, PropertyValue};
+
+#[derive(Debug)]
+enum MarkerValue {
+    Literal(String),
+    Deferred(Vec<ComponentValue>),
+}
+
+impl MarkerValue {
+    fn parse(values: &[ComponentValue]) -> Option<Self> {
+        if values.iter().any(|value| {
+            matches!(
+                value, ComponentValue::Function { name, .. } if name.eq_ignore_ascii_case("var")
+            )
+        }) {
+            Some(Self::Deferred(values.to_vec()))
+        } else {
+            marker_text(values).map(Self::Literal)
+        }
+    }
+
+    fn resolve(&self, style: &ComputedStyle) -> Option<String> {
+        match self {
+            Self::Literal(css) => Some(css.clone()),
+            Self::Deferred(values) => {
+                let tokens = crate::substitute_var(values, &style.custom_properties).ok()?;
+                marker_text(&tokens)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Frame {
+    offset: f64,
+    marker: Option<Arc<MarkerValue>>,
+    easing: Option<Arc<EasingFunction>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MarkerAnimation {
+    frames: Vec<Frame>,
+}
+
+impl MarkerAnimation {
+    /// Spec: CSS Animations 1 §3. Duplicate offsets cascade in source order
+    /// per property. Missing endpoints represent the underlying style.
+    pub(crate) fn parse(rule: &KeyframesRule) -> Option<(String, Self)> {
+        if rule.name.is_empty() {
+            return None;
+        }
+        let mut frames = vec![
+            Frame::default(),
+            Frame {
+                offset: 1.0,
+                ..Frame::default()
+            },
+        ];
+        for block in &rule.keyframes {
+            let mut frame = Frame::default();
+            for decl in block.declarations.iter().filter(|item| !item.important) {
+                if decl.name.eq_ignore_ascii_case("list-style-type") {
+                    if let Some(value) = MarkerValue::parse(&decl.value) {
+                        frame.marker = Some(Arc::new(value));
+                    }
+                } else if decl.name.eq_ignore_ascii_case("animation-timing-function")
+                    && let Ok(values) = parse_animation_timing_function(&decl.value)
+                {
+                    frame.easing = values.into_iter().next().map(Arc::new);
+                }
+            }
+            for &offset in &block.offsets {
+                if (0.0..=1.0).contains(&offset) {
+                    frames.push(Frame {
+                        offset: offset.max(0.0),
+                        ..frame.clone()
+                    });
+                }
+            }
+        }
+        frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        let mut merged: Vec<Frame> = Vec::new();
+        for frame in frames {
+            if let Some(last) = merged
+                .last_mut()
+                .filter(|item| item.offset.total_cmp(&frame.offset).is_eq())
+            {
+                if frame.marker.is_some() {
+                    last.marker = frame.marker;
+                }
+                if frame.easing.is_some() {
+                    last.easing = frame.easing;
+                }
+            } else {
+                merged.push(frame);
+            }
+        }
+        merged.retain(|frame| frame.marker.is_some() || frame.offset <= 0.0 || frame.offset >= 1.0);
+        Some((rule.name.clone(), Self { frames: merged }))
+    }
+
+    /// Spec: Web Animations 1 §§5.2, 5.3.3. Only keyframes for this
+    /// property form intervals. Discrete values switch at eased progress ½.
+    fn at(&self, style: &ComputedStyle, timing: &AnimationTiming) -> Option<String> {
+        let (progress, before) = directed_progress(timing)?;
+        let split = self
+            .frames
+            .partition_point(|frame| frame.offset <= progress);
+        let end = split.min(self.frames.len().checked_sub(1)?);
+        let a = self.frames.get(end.checked_sub(1)?)?;
+        let b = self.frames.get(end)?;
+        let local = (progress - a.offset) / (b.offset - a.offset);
+        let easing = a.easing.as_deref().unwrap_or(&timing.timing_function);
+        let frame = if eased(easing, local, before)? < 0.5 {
+            a
+        } else {
+            b
+        };
+        frame.marker.as_ref()?.resolve(style)
+    }
+}
+
+/// Spec: CSS Lists 3 §3.3 and CSS Counter Styles 3 §2.1. A string is a
+/// literal marker, while a custom identifier remains a tree-scoped name.
+fn marker_text(values: &[ComponentValue]) -> Option<String> {
+    let values = trim_whitespace_slice(values);
+    match values {
+        [ComponentValue::PreservedToken(Token::Ident(name))] => {
+            if name.eq_ignore_ascii_case("initial") {
+                return Some("disc".to_owned());
+            }
+            if !name.eq_ignore_ascii_case("none") {
+                ae_css::parse_counter_style_name(values).ok()?;
+            }
+            Some(serialize_name(name))
+        }
+        [ComponentValue::PreservedToken(Token::String(_))] => {
+            Some(serialize_component_values(values))
+        }
+        [ComponentValue::Function { name, value }] if name.eq_ignore_ascii_case("symbols") => {
+            let mut symbols = trim_whitespace_slice(value);
+            let mut minimum = 1;
+            if let [
+                ComponentValue::PreservedToken(Token::Ident(system)),
+                rest @ ..,
+            ] = symbols
+            {
+                match system.to_ascii_lowercase().as_str() {
+                    "alphabetic" | "numeric" => minimum = 2,
+                    "cyclic" | "symbolic" | "fixed" => {}
+                    _ => return None,
+                }
+                symbols = rest;
+            }
+            let parsed = ae_css::parse_symbols(symbols).ok()?;
+            (parsed.len() >= minimum
+                && parsed
+                    .iter()
+                    .all(|sym| !matches!(sym, ae_css::CounterSymbol::Ident(_))))
+            .then(|| serialize_component_values(values))
+        }
+        _ => None,
+    }
+}
+
+/// Spec: CSSOM §2.1. Preserve identifier boundaries when the resolver
+/// reparses a sampled value, including escaped spaces and leading digits.
+fn serialize_name(name: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in name.chars().enumerate() {
+        let leading = index == 0 || (index == 1 && name.starts_with('-'));
+        if ch.is_ascii_control() || (leading && ch.is_ascii_digit()) {
+            let _ = write!(out, "\\{:x} ", u32::from(ch));
+        } else {
+            if name == "-"
+                || (ch.is_ascii() && !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_'))
+            {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parsed<T>(
+    style: &ComputedStyle,
+    name: &str,
+    parse: fn(&[ComponentValue]) -> Result<Vec<T>, AnimationParseError>,
+    initial: T,
+) -> Option<Vec<T>> {
+    match style.get(name) {
+        Some(PropertyValue::Tokens(tokens)) => parse(tokens).ok(),
+        Some(value) => parse(&ae_css::parse_component_values_str(&value.serialize())).ok(),
+        // CSS Cascade 5 §7.3. A winning initial/unset longhand has no stored
+        // value but must still override the shorthand, including via `all`.
+        None => style.specified.contains(name).then(|| vec![initial]),
+    }
+}
+
+fn apply<T: Clone>(
+    timings: &mut [AnimationTiming],
+    list: Option<Vec<T>>,
+    set: fn(&mut AnimationTiming, T),
+) {
+    if let Some(values) = list {
+        for (timing, value) in timings.iter_mut().zip(values.into_iter().cycle()) {
+            set(timing, value);
+        }
+    }
+}
+
+/// Spec: CSS Animations 1 §§4.1–4.9. The name list sets the number of
+/// animations. Repeat shorter longhand lists and ignore surplus entries.
+fn timings(style: &ComputedStyle) -> Vec<AnimationTiming> {
+    let initial = AnimationTiming::default();
+    let mut items = parsed(
+        style,
+        "animation",
+        parse_animation_shorthand,
+        AnimationTiming::default(),
+    )
+    .unwrap_or_else(|| vec![AnimationTiming::default()]);
+    if let Some(names) = parsed(style, "animation-name", parse_animation_name, initial.name) {
+        items = names
+            .into_iter()
+            .zip(items.into_iter().cycle())
+            .map(|(name, timing)| AnimationTiming { name, ..timing })
+            .collect();
+    }
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-duration",
+            parse_animation_duration,
+            initial.duration,
+        ),
+        |t, v| t.duration = v,
+    );
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-delay",
+            parse_animation_delay,
+            initial.delay,
+        ),
+        |t, v| t.delay = v,
+    );
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-iteration-count",
+            parse_animation_iteration_count,
+            initial.iteration_count,
+        ),
+        |t, v| t.iteration_count = v,
+    );
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-direction",
+            parse_animation_direction,
+            initial.direction,
+        ),
+        |t, v| t.direction = v,
+    );
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-fill-mode",
+            parse_animation_fill_mode,
+            initial.fill_mode,
+        ),
+        |t, v| t.fill_mode = v,
+    );
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-play-state",
+            parse_animation_play_state,
+            initial.play_state,
+        ),
+        |t, v| t.play_state = v,
+    );
+    apply(
+        &mut items,
+        parsed(
+            style,
+            "animation-timing-function",
+            parse_animation_timing_function,
+            initial.timing_function,
+        ),
+        |t, v| t.timing_function = v,
+    );
+    items
+}
+
+/// Spec: CSS Animations 1 §§2, 4.6. At the initial pause, later active
+/// animations that affect this property override earlier ones.
+pub(crate) fn sample<'a>(
+    style: &ComputedStyle,
+    find: impl Fn(&str) -> Option<&'a MarkerAnimation>,
+) -> Option<(String, String)> {
+    if style.get("animation").is_none() && style.get("animation-name").is_none() {
+        return None;
+    }
+    timings(style).iter().rev().find_map(|timing| {
+        let AnimationName::Named(name) = &timing.name else {
+            return None;
+        };
+        if timing.play_state != AnimationPlayState::Paused {
+            return None;
+        }
+        let value = find(name.as_str())?.at(style, timing)?;
+        Some((name.as_str().to_owned(), value))
+    })
+}
+
+/// Spec: Web Animations 1 §§4.8–4.10. A paused animation begins at
+/// local time zero. Delay shifts the active interval relative to that time.
+fn directed_progress(timing: &AnimationTiming) -> Option<(f64, bool)> {
+    let duration = timing.duration.to_millis();
+    let elapsed = -timing.delay.to_millis();
+    let count = timing.iteration_count.finite().unwrap_or(f64::INFINITY);
+    let active = if duration == 0.0 {
+        0.0
+    } else {
+        duration * count
+    };
+    let before = elapsed < 0.0;
+    let after = elapsed >= active;
+    if (before
+        && !matches!(
+            timing.fill_mode,
+            AnimationFillMode::Backwards | AnimationFillMode::Both
+        ))
+        || (after
+            && !matches!(
+                timing.fill_mode,
+                AnimationFillMode::Forwards | AnimationFillMode::Both
+            ))
+    {
+        return None;
+    }
+    let overall = if before {
+        0.0
+    } else if after {
+        count
+    } else {
+        elapsed / duration
+    };
+    let (iteration, fraction) = if overall.is_infinite() {
+        (0.0, 1.0)
+    } else if after && overall > 0.0 && overall.fract() == 0.0 {
+        (overall - 1.0, 1.0)
+    } else {
+        (overall.floor(), overall.fract())
+    };
+    let odd = iteration % 2.0 != 0.0;
+    let reverse = match timing.direction {
+        AnimationDirection::Normal => false,
+        AnimationDirection::Reverse => true,
+        AnimationDirection::Alternate => odd,
+        AnimationDirection::AlternateReverse => !odd,
+    };
+    let progress = if reverse { 1.0 - fraction } else { fraction };
+    Some((progress, if reverse { after } else { before }))
+}
+
+/// Spec: CSS Easing Functions 2 §§2.1–2.3.
+fn eased(function: &EasingFunction, input: f64, before: bool) -> Option<f64> {
+    Some(match function {
+        EasingFunction::Linear => input,
+        EasingFunction::Ease => bezier(input, 0.25, 0.1, 0.25, 1.0),
+        EasingFunction::EaseIn => bezier(input, 0.42, 0.0, 1.0, 1.0),
+        EasingFunction::EaseOut => bezier(input, 0.0, 0.0, 0.58, 1.0),
+        EasingFunction::EaseInOut => bezier(input, 0.42, 0.0, 0.58, 1.0),
+        EasingFunction::CubicBezier(c) => bezier(input, c.x1, c.y1, c.x2, c.y2),
+        EasingFunction::LinearStops(stops) => {
+            let points = stops.canonicalized();
+            if let [point] = points.as_slice() {
+                return Some(point.output);
+            }
+            let split = points.partition_point(|p| p.input <= input);
+            let right = split.clamp(1, points.len().checked_sub(1)?);
+            let a = points[right - 1];
+            let b = points[right];
+            let width = b.input - a.input;
+            if width == 0.0 {
+                if split == 0 { a.output } else { b.output }
+            } else {
+                a.output + (input - a.input) / width * (b.output - a.output)
+            }
+        }
+        EasingFunction::Steps(steps) => {
+            let n = f64::from(steps.steps);
+            let scaled = input * n;
+            let mut step = scaled.floor();
+            if matches!(
+                steps.position,
+                StepPosition::Start | StepPosition::JumpStart | StepPosition::JumpBoth
+            ) {
+                step += 1.0;
+            }
+            if before && scaled.fract() == 0.0 {
+                step -= 1.0;
+            }
+            let jumps = match steps.position {
+                StepPosition::JumpNone => n - 1.0,
+                StepPosition::JumpBoth => n + 1.0,
+                _ => n,
+            };
+            (step / jumps).clamp(0.0, 1.0)
+        }
+    })
+}
+
+/// Spec: CSS Easing Functions 2 §2.2. Bisect the monotonic x coordinate
+/// to obtain the curve parameter, then evaluate y at the same parameter.
+fn bezier(input: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let coordinate = |t: f64, a: f64, b: f64| {
+        let u = 1.0 - t;
+        3.0 * u * t * (u * a + t * b) + t * t * t
+    };
+    if input <= 0.0 || input >= 1.0 {
+        return input;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..54 {
+        let mid = f64::midpoint(lo, hi);
+        match coordinate(mid, x1, x2).total_cmp(&input) {
+            std::cmp::Ordering::Less => lo = mid,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return coordinate(mid, y1, y2),
+        }
+    }
+    coordinate(hi, y1, y2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MarkerAnimation, sample};
+    use crate::{ComputedStyle, computed::compute_value};
+    use ae_css::{parse_declaration_list, stylesheet::Stylesheet};
+    use std::collections::BTreeMap;
+
+    const MARKERS: &str = "@keyframes Mark {
+        from { list-style-type: lower-roman }
+        to { list-style-type: upper-roman }
+    }";
+
+    fn render(css: &str, declarations: &str) -> Option<(String, String)> {
+        let sheet = Stylesheet::parse(css);
+        let frames = sheet
+            .keyframes
+            .values()
+            .filter_map(MarkerAnimation::parse)
+            .collect::<BTreeMap<_, _>>();
+        let mut style = ComputedStyle::default();
+        for item in parse_declaration_list(declarations) {
+            if item.name.starts_with("--") {
+                style.custom_properties.insert(item.name, item.value);
+                continue;
+            }
+            let value = compute_value(&item.name, &item.value);
+            style.properties.insert(item.name, value);
+        }
+        sample(&style, |name| frames.get(name))
+    }
+
+    #[test]
+    fn specified_initial_longhands_override_shorthand_components() {
+        let mut style = ComputedStyle::default();
+        let tokens = ae_css::parse_component_values_str("Mark 2s -1s linear paused");
+        style
+            .properties
+            .insert("animation".into(), compute_value("animation", &tokens));
+        let sheet = Stylesheet::parse(MARKERS);
+        let frames = sheet
+            .keyframes
+            .values()
+            .filter_map(MarkerAnimation::parse)
+            .collect::<BTreeMap<_, _>>();
+        let marker = |style: &ComputedStyle| {
+            sample(style, |name| frames.get(name)).map(|(_, marker)| marker)
+        };
+        assert_eq!(marker(&style).as_deref(), Some("upper-roman"));
+        style.specified.insert("animation-delay".into());
+        assert_eq!(marker(&style).as_deref(), Some("lower-roman"));
+        style.specified.insert("animation-name".into());
+        assert_eq!(marker(&style), None);
+    }
+
+    #[test]
+    fn paused_shorthand_switches_at_half_and_matches_keyframe_case() {
+        for (animation, expected) in [
+            ("Mark 2s -0.9s linear paused", Some("lower-roman")),
+            ("Mark 2s -1s linear paused", Some("upper-roman")),
+            ("Mark 2s -1s ease-in-out paused", Some("upper-roman")),
+            (
+                "Mark 2s -1s cubic-bezier(1,0,0,1) paused",
+                Some("upper-roman"),
+            ),
+            (
+                "Mark 2s 1s step-start backwards paused",
+                Some("lower-roman"),
+            ),
+            ("Mark 2s step-start paused", Some("upper-roman")),
+            ("paused 2000ms linear -999ms Mark", Some("lower-roman")),
+            ("mark 2s -1s linear paused", None),
+            ("Mark 2s -1s linear running", None),
+            ("Mark -1s 2s paused", None),
+        ] {
+            let result = render(MARKERS, &format!("animation: {animation}"));
+            assert_eq!(
+                result,
+                expected.map(|name| ("Mark".to_owned(), name.to_owned())),
+                "{animation}"
+            );
+        }
+    }
+
+    #[test]
+    fn longhand_lists_repeat_and_fall_through_to_the_previous_effect() {
+        let css = format!(
+            "{MARKERS} @keyframes Next {{ from {{list-style-type: square}} to {{list-style-type: disc}} }}"
+        );
+        let timing = "animation-name: Mark, missing, Next; animation-duration: 2s;
+            animation-direction: normal, alternate; animation-timing-function: linear;
+            animation-delay: -1s, -0.5s, -1.5s;";
+        let result = render(&css, &format!("{timing} animation-play-state: paused"));
+        assert_eq!(result, Some(("Next".to_owned(), "disc".to_owned())));
+        let result = render(
+            &css,
+            &format!("{timing} animation-play-state: paused, paused, running"),
+        );
+        assert_eq!(result, Some(("Mark".to_owned(), "upper-roman".to_owned())));
+    }
+
+    #[test]
+    fn timing_handles_fill_zero_duration_fractional_iterations_and_reverse() {
+        for (components, expected) in [
+            ("1s 200ms", None),
+            ("1s 200ms backwards reverse", Some("upper-roman")),
+            ("1s -1s", None),
+            ("1s -1s forwards", Some("upper-roman")),
+            ("0s forwards", Some("upper-roman")),
+            ("1s -1.25s 2 alternate", Some("upper-roman")),
+            ("1s -1.25s infinite alternate-reverse", Some("lower-roman")),
+            ("1s -2s 2 forwards alternate", Some("lower-roman")),
+            ("1s -3s 2.25 forwards", Some("lower-roman")),
+            ("1s -3s 0 forwards", Some("lower-roman")),
+        ] {
+            let result = render(
+                MARKERS,
+                &format!("animation: Mark linear paused {components}"),
+            );
+            assert_eq!(
+                result.as_ref().map(|r| r.1.as_str()),
+                expected,
+                "{components}"
+            );
+        }
+    }
+
+    #[test]
+    fn discrete_choice_uses_interval_easing() {
+        for (timing, expected) in [
+            ("ease", "upper-roman"),
+            ("ease-in", "lower-roman"),
+            ("ease-out", "upper-roman"),
+            ("cubic-bezier(0, 0, 1, 1)", "lower-roman"),
+            ("steps(2, jump-start)", "upper-roman"),
+            ("steps(2, jump-none)", "lower-roman"),
+            ("linear(0, 0 40%, 1 40%, 1)", "upper-roman"),
+        ] {
+            let result = render(
+                MARKERS,
+                &format!("animation: Mark 1s -400ms paused {timing}"),
+            );
+            assert_eq!(
+                result.as_ref().map(|r| r.1.as_str()),
+                Some(expected),
+                "{timing}"
+            );
+        }
+        let frames = "@keyframes x {
+            to {list-style-type: end}
+            from {list-style-type: start}
+            25%, 50% {list-style-type: earlier}
+            50% {list-style-type: later; list-style-type: invalid !important}
+            50% {animation-timing-function: step-end}
+        }";
+        let result = render(frames, "animation:x 1s -900ms paused linear");
+        assert_eq!(result, Some(("x".to_owned(), "later".to_owned())));
+    }
+
+    #[test]
+    fn only_valid_last_declarations_supply_the_marker() {
+        let frames = r#"@keyframes x {
+            from {list-style-type: "replacement"; list-style-type: symbols(numeric "only")}
+            to {list-style-type: symbols(cyclic "A" "B"); list-style-type: none !important}
+        }"#;
+        let from = render(frames, "animation: x 1s linear paused");
+        assert_eq!(from, Some(("x".to_owned(), r#""replacement""#.to_owned())));
+        let to = render(frames, "animation: x 1s -600ms linear paused");
+        assert_eq!(
+            to,
+            Some(("x".to_owned(), r#"symbols(cyclic "A" "B")"#.to_owned()))
+        );
+    }
+
+    #[test]
+    fn missing_endpoints_use_underlying_style_and_marker_names_round_trip() {
+        let css = "@keyframes x {50% { list-style-type: var(--marker, fallback) }}";
+        assert_eq!(render(css, "animation: x 1s linear paused"), None);
+        let result = render(
+            css,
+            r"animation: x 1s -500ms linear paused; --marker: \31 \ x;",
+        );
+        let expected = ae_css::parse_component_values_str(r"\31 \ x");
+        assert_eq!(
+            result.map(|r| ae_css::parse_component_values_str(&r.1)),
+            Some(expected)
+        );
+        assert_eq!(
+            render(css, "animation: x 1s -1000ms linear paused forwards"),
+            None
+        );
+    }
+}

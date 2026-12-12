@@ -12,10 +12,8 @@ use ae_shell_headless::render::{RenderOptions, render_html};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// WPT corpus next to the engine checkout, same relative root the font-face
-/// test in `render.rs` uses.
 fn corpus_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../corpora/wpt")
+    PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt")
 }
 
 #[test]

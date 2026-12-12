@@ -4393,6 +4393,65 @@ fn absolute_block_shrink_flex_stays_unsupported() -> Result<(), String> {
 }
 
 #[test]
+fn inline_block_percentage_height_uses_the_nearest_content_box() -> Result<(), String> {
+    let parent = styles(&[
+        ("width", "100px"),
+        ("height", "35px"),
+        ("box-sizing", "border-box"),
+        ("padding-top", "10px"),
+    ]);
+    let atomic = styles(&[
+        ("display", "inline-block"),
+        ("width", "50%"),
+        ("height", "100%"),
+    ]);
+    let sibling = styles(&[("display", "block"), ("height", "1px")]);
+    for mixed in [false, true] {
+        let mut children = vec![Node::Element(element(&atomic, vec![Node::Text("A")]))];
+        if mixed {
+            // A block sibling introduces an anonymous block around the line.
+            children.push(Node::Element(element(&sibling, Vec::new())));
+        }
+        let root = element(&parent, children);
+        let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+            .map_err(|err| err.to_string())?;
+        let mut all = Vec::new();
+        collect(&tree.fragment_tree.root, &mut all);
+        let child = all
+            .iter()
+            .find(|f| matches!(f.kind, FragmentKind::InlineBlock))
+            .ok_or("missing inline-block")?;
+        near("content width basis", child.rect.width, 50.0)?;
+        near("content height basis", child.rect.height, 25.0)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_height_blocks_do_not_pass_through_an_ancestor_height() -> Result<(), String> {
+    let outer = styles(&[("height", "200px")]);
+    let inner = styles(&[("display", "block"), ("height", "auto")]);
+    let atomic = styles(&[("display", "inline-block"), ("height", "50%")]);
+    let content = styles(&[("display", "block"), ("height", "17px")]);
+    let child = element(&atomic, vec![Node::Element(element(&content, Vec::new()))]);
+    let parent = element(&inner, vec![Node::Element(child)]);
+    let root = element(&outer, vec![Node::Element(parent)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let child = all
+        .iter()
+        .find(|f| matches!(f.kind, FragmentKind::InlineBlock))
+        .ok_or("missing inline-block")?;
+    near(
+        "indefinite height falls back to content",
+        child.rect.height,
+        17.0,
+    )
+}
+
+#[test]
 fn inline_block_sits_on_the_line_and_wraps_when_it_does_not_fit() -> Result<(), String> {
     let root_style = styles(&[("font-size", "16px"), ("font-family", "Aux Mono")]);
     let box_style = styles(&[

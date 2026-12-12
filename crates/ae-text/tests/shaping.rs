@@ -167,3 +167,27 @@ fn system_discovery_parses_a_face() -> Result<(), String> {
         Err(err) => Err(err.to_string()),
     }
 }
+
+#[test]
+fn deterministic_families_use_the_selected_faces_real_advances() -> Result<(), TextError> {
+    let set = FontSet::builtin()?;
+    for (names, family, advances) in [
+        (&[][..], "Aux Sans", [4.0, 6.0, 12.0]),
+        (&["missing", "sans-serif"][..], "Aux Sans", [4.0, 6.0, 12.0]),
+        (&["Aux Sans", "Aux Mono"][..], "Aux Sans", [4.0, 6.0, 12.0]),
+        (&["missing", "monospace"][..], "Aux Mono", [20.0; 3]),
+        (&["ui-monospace"][..], "Aux Mono", [20.0; 3]),
+    ] {
+        let requested = query(names, 20.0);
+        let face = set.match_family(&requested).ok_or(TextError::InvalidFont)?;
+        assert_eq!(set.get(face).map(ae_text::Face::family), Some(family));
+        let shaped = shape_text("i W", &requested, &set)?;
+        assert_eq!(shaped.clusters.len(), advances.len());
+        for (cluster, expected) in shaped.clusters.iter().zip(advances) {
+            assert_eq!(cluster.face_index, face);
+            assert!(!cluster.missing);
+            assert!(near(cluster.advance, expected), "{family} {cluster:?}");
+        }
+    }
+    Ok(())
+}

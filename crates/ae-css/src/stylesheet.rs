@@ -206,6 +206,27 @@ pub struct KeyframesRule {
     pub keyframes: Vec<KeyframeBlock>,
 }
 
+/// Named rules keep the declaration site for layer ordering and media changes.
+/// Spec: CSS Cascade 5 §6.4 and CSS Shadow 1 § "Shadow DOM and CSS Names".
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedDefinition {
+    /// Layers from outermost to innermost.
+    pub layer_path: LayerPath,
+    /// Enclosing conditions in source order.
+    pub conditions: Vec<RuleCondition>,
+    /// Payload shared with the hierarchical rule list.
+    pub definition: NamedDefinition,
+}
+
+/// Names introduced by stylesheets in a tree scope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NamedDefinition {
+    /// A valid CSS Counter Styles 3 §3 definition.
+    Counter(Arc<crate::CounterStyleRule>),
+    /// CSS Animations 1 §3 keyframes.
+    Animation(KeyframesRule),
+}
+
 /// Explicitly preserved unknown/unsupported at-rule.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnknownAtRule {
@@ -273,6 +294,8 @@ pub enum CssRule {
     Property(PropertyRule),
     /// `@keyframes` including standard vendor aliases.
     Keyframes(KeyframesRule),
+    /// Parsed `@counter-style`.
+    CounterStyle(Arc<crate::CounterStyleRule>),
     /// Unknown at-rule, retained rather than silently discarded.
     Unknown(UnknownAtRule),
 }
@@ -294,7 +317,9 @@ pub struct Stylesheet {
     pub properties: HashMap<String, PropertyRule>,
     /// All `@property` rules in source order, retaining conditional gating for dynamic evaluation.
     pub property_rules: Vec<PropertyRule>,
-    /// Keyframes by lowercase name.
+    /// Active candidates in source order, including shadowed definitions.
+    pub scoped_definitions: Vec<ScopedDefinition>,
+    /// Keyframes by exact, case-sensitive name.
     pub keyframes: HashMap<String, KeyframesRule>,
     /// Explicit layer order entries.
     pub layer_order: Vec<LayerOrderEntry>,
@@ -334,6 +359,7 @@ impl Stylesheet {
             font_faces: builder.font_faces,
             properties: builder.properties,
             property_rules: builder.property_rules,
+            scoped_definitions: builder.scoped_definitions,
             keyframes: builder.keyframes,
             layer_order: builder.layer_entries,
             diagnostics: builder.diagnostics,
@@ -394,6 +420,7 @@ struct StylesheetBuilder {
     font_faces: Vec<FontFaceRule>,
     properties: HashMap<String, PropertyRule>,
     property_rules: Vec<PropertyRule>,
+    scoped_definitions: Vec<ScopedDefinition>,
     keyframes: HashMap<String, KeyframesRule>,
     layer_entries: Vec<LayerOrderEntry>,
     diagnostics: Vec<StylesheetDiagnostic>,
@@ -844,7 +871,31 @@ impl StylesheetBuilder {
             }
             "property" => self.build_property_rule(at, context),
             "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "-o-keyframes" => {
-                Some(self.build_keyframes(at))
+                let keyframes = self.build_keyframes(at)?;
+                self.scoped_definitions.push(ScopedDefinition {
+                    layer_path: context.layer_path.clone(),
+                    conditions: context.conditions.clone(),
+                    definition: NamedDefinition::Animation(keyframes.clone()),
+                });
+                Some(CssRule::Keyframes(keyframes))
+            }
+            "counter-style" => {
+                let Ok(rule) = crate::CounterStyleRule::parse(at) else {
+                    self.diagnostic(
+                        "invalid @counter-style rule",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                };
+                let rule = Arc::new(rule);
+                if rule.defines_counter_style() {
+                    self.scoped_definitions.push(ScopedDefinition {
+                        layer_path: context.layer_path.clone(),
+                        conditions: context.conditions.clone(),
+                        definition: NamedDefinition::Counter(Arc::clone(&rule)),
+                    });
+                }
+                Some(CssRule::CounterStyle(rule))
             }
             "import" => {
                 let rule = parse_import(at);
@@ -1007,16 +1058,12 @@ impl StylesheetBuilder {
         Some(CssRule::Property(rule))
     }
 
-    fn build_keyframes(&mut self, at: &RawAtRule) -> CssRule {
-        let name = trim_whitespace_slice(&at.prelude)
-            .first()
-            .and_then(|value| match value {
-                ComponentValue::PreservedToken(Token::Ident(name) | Token::String(name)) => {
-                    Some(name.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
+    fn build_keyframes(&mut self, at: &RawAtRule) -> Option<KeyframesRule> {
+        let name = crate::parse_keyframes_name(&at.prelude)
+            .ok()?
+            .as_str()
+            .to_owned();
+        at.block.as_ref()?;
         let mut keyframes = Vec::new();
         if let Some(block) = &at.block {
             for raw in parse_rules_from_values(block) {
@@ -1041,11 +1088,8 @@ impl StylesheetBuilder {
             name: name.clone(),
             keyframes,
         };
-        if !name.is_empty() {
-            self.keyframes
-                .insert(name.to_ascii_lowercase(), rule.clone());
-        }
-        CssRule::Keyframes(rule)
+        self.keyframes.insert(name, rule.clone());
+        Some(rule)
     }
 }
 
@@ -1571,6 +1615,7 @@ fn sanitize_simple(
             pseudo, namespaces,
         )?)),
         SimpleSelector::Class(_)
+        | SimpleSelector::ClassPrefix(_)
         | SimpleSelector::Id(_)
         | SimpleSelector::PseudoElement(_)
         | SimpleSelector::Nesting => Some(simple.clone()),
@@ -1588,6 +1633,9 @@ fn sanitize_pseudo(
             list, namespaces,
         ))),
         PseudoClass::Not(list) => Some(PseudoClass::Not(strict_selector_list(list, namespaces)?)),
+        PseudoClass::HasSlotted(Some(list)) => Some(PseudoClass::HasSlotted(Some(
+            strict_selector_list(list, namespaces)?,
+        ))),
         PseudoClass::Has(relatives) => {
             let mut kept = Vec::with_capacity(relatives.len());
             for relative in relatives {
@@ -1906,6 +1954,7 @@ mod tests {
             SimpleSelector::Universal(_) => "*".to_owned(),
             SimpleSelector::Type { name, .. } => name.clone(),
             SimpleSelector::Class(class) => format!(".{class}"),
+            SimpleSelector::ClassPrefix(prefix) => format!(".{prefix}*"),
             SimpleSelector::Id(id) => format!("#{id}"),
             SimpleSelector::Attribute(_) => "[attribute]".to_owned(),
             SimpleSelector::PseudoClass(PseudoClass::Scope) => ":scope".to_owned(),

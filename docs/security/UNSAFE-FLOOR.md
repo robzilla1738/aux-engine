@@ -27,7 +27,7 @@ and unit-test code alike). Counts below were re-verified with
 | `ae-wasm` | 2 | 1 | Single `unsafe impl Trace for WasmStruct`. |
 
 Total: 156 `unsafe` lines across 9 crates; Tier 0 (`#![forbid(unsafe_code)]`)
-holds on the remaining 44 crates, enforced by `rustc`.
+applies to the other 44 `ae-*` crates and to `xtask`.
 
 ## Why no reduction on this branch
 

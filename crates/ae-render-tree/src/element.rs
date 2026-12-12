@@ -8,10 +8,8 @@
 //!
 //! # Why the reads are snapshotted
 //!
-//! [`ae_style::StyleResolver::resolve`] has no entry point that accepts an
-//! already-resolved parent style, so every call recurses to the document element. In a
-//! tree-order build the ancestors of element *n* were just resolved for element *n - 1*,
-//! yet the resolver projects them again: the ancestor Bloom filter alone re-reads
+//! Even when a scoped build reuses its computed parent style, the resolver
+//! projects ancestors repeatedly. The ancestor Bloom filter alone re-reads
 //! `tag_name`, `id`, and `class_attr` for every ancestor of every call, and rule matching
 //! re-reads whatever the selectors name. Each of those reads is a `ae-dom` lookup that
 //! lowercases the queried attribute name, scans the element's attribute span, and — when
@@ -27,7 +25,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
-use ae_dom::Document;
+use ae_dom::{Document, SlotAssignments};
 use ae_style::element::{Element, ElementState};
 
 use crate::walk::is_element;
@@ -50,8 +48,10 @@ const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 pub(crate) struct DomElement<'a> {
     document: &'a Document,
     cache: &'a FactCache,
-    slot: NodeSlot,
+    pub(crate) slot: NodeSlot,
     facts: Rc<NodeFacts>,
+    /// Selector arguments on an assigned node see only its own DOM tree.
+    tree_local: bool,
 }
 
 impl PartialEq for DomElement<'_> {
@@ -70,11 +70,15 @@ impl<'a> DomElement<'a> {
             cache,
             slot,
             facts: cache.facts(document, slot),
+            tree_local: false,
         }
     }
 
     fn element(&self, slot: Option<NodeSlot>) -> Option<Self> {
-        slot.map(|slot| Self::new(self.document, self.cache, slot))
+        slot.map(|slot| Self {
+            tree_local: self.tree_local,
+            ..Self::new(self.document, self.cache, slot)
+        })
     }
 
     /// Attribute text by qualified name, falling back to a local-name match.
@@ -103,6 +107,10 @@ impl Element for DomElement<'_> {
         self.facts.id.as_deref().map(str::to_owned)
     }
 
+    fn in_quirks_mode(&self) -> bool {
+        self.document.in_quirks_mode()
+    }
+
     fn has_class(&self, class: &str) -> bool {
         self.facts
             .class
@@ -125,7 +133,19 @@ impl Element for DomElement<'_> {
     }
 
     fn parent_element(&self) -> Option<Self> {
-        self.element(self.facts.parent)
+        let parent = self.facts.parent?;
+        if is_element(self.document, parent) {
+            self.element(Some(parent))
+        } else if self.tree_local {
+            None
+        } else {
+            self.element(self.document.shadow_host(parent).ok().flatten())
+        }
+    }
+
+    fn query_container_parent(&self) -> Option<Self> {
+        self.element(self.cache.assignments.assigned_slot(self.slot))
+            .or_else(|| self.parent_element())
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
@@ -138,6 +158,21 @@ impl Element for DomElement<'_> {
 
     fn first_child_element(&self) -> Option<Self> {
         self.element(first_element_child(self.document, self.slot))
+    }
+
+    fn first_shadow_child_element(&self) -> Option<Self> {
+        let root = self.document.shadow_root_for_rendering(self.slot).ok()??;
+        self.element(first_element_child(self.document, root))
+    }
+
+    fn any_flattened_assignment(&self, mut test: impl FnMut(Option<Self>) -> bool) -> bool {
+        self.cache.assignments.any_flattened(self.slot, |slot| {
+            let assigned = is_element(self.document, slot).then(|| Self {
+                tree_local: true,
+                ..Self::new(self.document, self.cache, slot)
+            });
+            test(assigned)
+        })
     }
 
     fn is_empty_element(&self) -> bool {
@@ -159,14 +194,14 @@ impl Element for DomElement<'_> {
 
     fn state(&self) -> ElementState {
         // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
-        // `href` attribute. Form-control and history states stay false: the DOM does not
-        // expose them yet, and pretending otherwise would style controls wrongly.
+        // `href` attribute. Placeholder state is captured once per build from the live control.
         // Offline exception: an empty `href` points at the document itself, which the
         // renderer just loaded, so the link is trivially visited — matching the WPT
         // reftest harness, where the loaded page is always in history.
         let visited = self.facts.link && self.attr("href").is_some_and(|href| href.is_empty());
         ElementState {
             link: self.facts.link,
+            placeholder_shown: self.facts.placeholder_shown,
             visited,
             ..ElementState::default()
         }
@@ -184,6 +219,10 @@ impl Element for DomElement<'_> {
         self.cache.direction(self.document, self.slot).to_string()
     }
 
+    fn animated_list_image(&self) -> Option<&str> {
+        self.document.animated_list_image(self.slot)
+    }
+
     fn style_attribute(&self) -> Option<String> {
         // CSS Cascade 5 §6.1 criterion 3: inline declarations are element-attached cascade
         // participants. The resolver must see them on ancestors too, because their custom
@@ -199,6 +238,7 @@ impl Element for DomElement<'_> {
 /// holds `&Document`, which is what makes one snapshot per slot sound.
 #[derive(Debug, Default)]
 pub(crate) struct FactCache {
+    pub(crate) assignments: SlotAssignments,
     slots: RefCell<Vec<Option<Rc<NodeFacts>>>>,
     directions: RefCell<Vec<Option<Rc<str>>>>,
 }
@@ -207,6 +247,13 @@ impl FactCache {
     /// Creates an empty cache for one build.
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_assignments(assignments: SlotAssignments) -> Self {
+        Self {
+            assignments,
+            ..Self::default()
+        }
     }
 
     /// Facts for `slot`, loading them on first use.
@@ -255,7 +302,15 @@ impl FactCache {
                     resolved = Some(Rc::from("ltr"));
                     break;
                 }
-                _ => current = facts.parent,
+                _ => {
+                    current = facts.parent.map(|parent| {
+                        document
+                            .shadow_host(parent)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(parent)
+                    });
+                }
             }
         }
         let resolved = resolved.unwrap_or_else(|| Rc::from("ltr"));
@@ -296,6 +351,7 @@ struct NodeFacts {
     lang: Option<Box<str>>,
     dir: Option<Box<str>>,
     link: bool,
+    placeholder_shown: bool,
     /// The only structural relation every resolve body reads; siblings and children are
     /// read from the document on demand because only combinators and `:empty`/`:root`
     /// ask for them.
@@ -326,6 +382,7 @@ impl NodeFacts {
             lang: None,
             dir: None,
             link: false,
+            placeholder_shown: false,
             parent,
             attributes: attribute_snapshot(document, slot),
         };
@@ -337,6 +394,8 @@ impl NodeFacts {
             .or_else(|| facts.attribute("xml:lang"))
             .map(Box::from);
         facts.dir = facts.attribute("dir").map(Box::from);
+        facts.placeholder_shown = matches!(&*facts.tag, "input" | "textarea")
+            && document.placeholder_shown(slot).unwrap_or(false);
         facts.link = matches!(&*facts.tag, "a" | "area" | "link")
             && facts
                 .attributes

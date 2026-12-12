@@ -1,12 +1,9 @@
-//! Smallest Web Animations slice that the `color-mix` reftest reference needs.
+//! Seekable two-keyframe Web Animations for background colors and list images.
 //!
-//! `Element.animate({ backgroundColor: [from, to] }, { duration })` returns an
-//! `Animation` with `pause()`, `cancel()`, and a `currentTime` accessor in
-//! milliseconds. There is no playback and no other animated property.
-//! `getComputedStyle(element).backgroundColor` is the used background: when a
-//! paused animation has `currentTime` set, that is the interpolation at
-//! `currentTime / duration`. Progress `0` is the first keyframe and `1` is the
-//! second. A zero duration stays at progress `0`.
+//! Both sequence and property-indexed keyframes accept linear easing, including
+//! piecewise `linear()`. One effect per property is sampled on explicit seeks.
+//! Timeline playback and composition of multiple effects are not implemented.
+//! Marker image samples enter the live cascade without changing attributes.
 //!
 //! The interpolation string is `color-mix(in srgb, <from>, <to> <percent>%)`,
 //! parsed and resolved with [`ae_css::parse_color`] and [`ae_css::CssColor::resolve`].
@@ -14,22 +11,27 @@
 //! ancestors, or black when none is set. Stylesheet `color` rules are not read.
 
 use ae_css::color::{Rgba, parse_color};
+use ae_css::parser::parse_component_values_str;
 use ae_css::parser::{parse_declaration_list, serialize_component_values};
+use ae_css::{EasingFunction, parse_animation_timing_function};
 use ae_gc::{Gc, GcError, GcScope};
 
 use super::exec_run::fail_gc;
 use super::{Fail, Interp, Val, host};
 use crate::cell::{JsCell, KIND_ORDINARY};
 use crate::native::{
-    DOM_CACHE_ROOT, N_WAAPI_ANIMATE, N_WAAPI_BACKGROUND_COLOR, N_WAAPI_CANCEL,
-    N_WAAPI_CURRENT_TIME, N_WAAPI_CURRENT_TIME_SET, N_WAAPI_GET_COMPUTED_STYLE, N_WAAPI_PAUSE,
-    def_accessor_pair, def_gc, make_fn,
+    DOM_CACHE_ROOT, N_COMPUTED_DISPLAY, N_COMPUTED_LIST_IMAGE, N_WAAPI_ANIMATE,
+    N_WAAPI_BACKGROUND_COLOR, N_WAAPI_CANCEL, N_WAAPI_CURRENT_TIME, N_WAAPI_CURRENT_TIME_SET,
+    N_WAAPI_GET_COMPUTED_STYLE, N_WAAPI_PAUSE, def_accessor_pair, def_gc, make_fn,
 };
 
 const NODE_ELEMENT: u16 = 1;
 const PAUSED: u32 = 1;
 const TIME_SET: u32 = 2;
 const CANCELLED: u32 = 4;
+const LIST_IMAGE: u32 = 8;
+const FORWARDS: u32 = 16;
+const BACKWARDS: u32 = 32;
 const ANIMATION_PROTO: &str = "waAnimationProto";
 const COMPUTED_PROTO: &str = "waComputedProto";
 const BRAND_ANIMATION: &str = "Animation";
@@ -37,7 +39,7 @@ const BRAND_COMPUTED: &str = "ComputedStyle";
 
 /// Whether `id` is one of the Web Animations natives in this slice.
 pub(crate) fn owns(id: u32) -> bool {
-    (N_WAAPI_ANIMATE..=N_WAAPI_BACKGROUND_COLOR).contains(&id)
+    (N_WAAPI_ANIMATE..=N_COMPUTED_LIST_IMAGE).contains(&id)
 }
 
 /// Installs the hidden `Animation` and computed-style prototypes on the DOM cache.
@@ -92,6 +94,24 @@ pub(crate) fn install_prototypes<'gc>(
         false,
     )?;
     def_accessor_pair(scope, computed, "backgroundColor", Some(background), None)?;
+    let image = make_fn(
+        scope,
+        "get listStyleImage",
+        0,
+        N_COMPUTED_LIST_IMAGE,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(scope, computed, "listStyleImage", Some(image), None)?;
+    let display = make_fn(
+        scope,
+        "get display",
+        0,
+        N_COMPUTED_DISPLAY,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(scope, computed, "display", Some(display), None)?;
     def_gc(scope, cache, COMPUTED_PROTO, computed, true, false, true)?;
     Ok(())
 }
@@ -124,16 +144,71 @@ pub(crate) fn call<'gc>(
         N_WAAPI_CURRENT_TIME_SET => vm.animation_set_current_time(this, arg(0)),
         N_WAAPI_GET_COMPUTED_STYLE => vm.get_computed_style(arg(0), args.len()),
         N_WAAPI_BACKGROUND_COLOR => vm.computed_background_color(this),
+        N_COMPUTED_LIST_IMAGE => {
+            let element = vm.computed_style_element(this)?;
+            let image = vm.dom_host_call(|host| host.computed_list_image(element))?;
+            vm.new_string(&image)
+        }
+        N_COMPUTED_DISPLAY => {
+            let element = vm.computed_style_element(this)?;
+            let display = vm.dom_host_call(|host| host.computed_display(element))?;
+            vm.new_string(&display)
+        }
         _ => Err(host(format!("unknown web animation native {id}"))),
     }
 }
 
 struct Effect {
+    easing: String,
     from: String,
     to: String,
     duration: f64,
     current_time: f64,
     flags: u32,
+}
+
+impl Effect {
+    fn progress(&self) -> f64 {
+        let raw = effect_progress(self.current_time, self.duration);
+        eased_progress(&self.easing, raw).unwrap_or(raw)
+    }
+
+    /// Spec: CSS Lists 3 §3.3. Marker images switch discretely at 50%.
+    fn marker_value(self) -> Option<String> {
+        if self.flags & (CANCELLED | TIME_SET) != TIME_SET
+            || (self.current_time < 0.0 && self.flags & BACKWARDS == 0)
+            || (self.current_time >= self.duration && self.flags & FORWARDS == 0)
+        {
+            return None;
+        }
+        let progress = if self.duration == 0.0 && self.current_time >= 0.0 {
+            eased_progress(&self.easing, 1.0)?
+        } else {
+            self.progress()
+        };
+        Some(if progress < 0.5 { self.from } else { self.to })
+    }
+}
+
+/// Spec: CSS Easing 2 §2.1.2. At a jump, use the last coincident point.
+fn eased_progress(easing: &str, input: f64) -> Option<f64> {
+    let parsed = parse_animation_timing_function(&parse_component_values_str(easing)).ok()?;
+    let stops = match parsed.as_slice() {
+        [EasingFunction::Linear] => return Some(input),
+        [EasingFunction::LinearStops(stops)] => stops.canonicalized(),
+        _ => return None,
+    };
+    if let [only] = stops.as_slice() {
+        return Some(only.output);
+    }
+    let index = stops.partition_point(|p| p.input <= input);
+    let right = index.clamp(1, stops.len().checked_sub(1)?);
+    let (a, b) = (stops[right - 1], stops[right]);
+    let width = b.input - a.input;
+    if width == 0.0 {
+        return Some(if index == 0 { a.output } else { b.output });
+    }
+    Some(a.output + (input - a.input) / width * (b.output - a.output))
 }
 
 impl<'gc> Interp<'gc> {
@@ -173,6 +248,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         Ok(Some(Effect {
+            easing: view.keys.get(2).cloned().unwrap_or_default(),
             from: view.keys.first().cloned().unwrap_or_default(),
             to: view.keys.get(1).cloned().unwrap_or_default(),
             duration: view.number,
@@ -191,44 +267,144 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(keyframes)? {
             return Err(self.type_error("parameter 1 is not an object"));
         }
-        let mut colors = self.get_str(keyframes, "backgroundColor")?;
-        if self.is_undefined(colors) {
-            colors = self.get_str(keyframes, "background-color")?;
-        }
-        if !self.is_object(colors)? {
-            return Err(self.type_error("backgroundColor keyframes must be an array of two colors"));
-        }
-        let from_value = self.get_str(colors, "0")?;
-        let to_value = self.get_str(colors, "1")?;
-        if self.is_undefined(from_value) || self.is_undefined(to_value) {
-            return Err(self.type_error("backgroundColor keyframes must be an array of two colors"));
-        }
-        let from = self.to_string(from_value)?;
-        let to = self.to_string(to_value)?;
+        let (from, to, property) = self.keyframe_pair(keyframes)?;
         let duration = self.animation_duration(options)?;
+        if !duration.is_finite() || duration < 0.0 {
+            return Err(self.type_error("invalid animation duration"));
+        }
+        let easing = self.animation_option(options, "easing", "linear")?;
+        if eased_progress(&easing, 0.0).is_none() {
+            return Err(self.type_error("expected a linear easing function"));
+        }
+        let fill = match self.animation_option(options, "fill", "auto")?.as_str() {
+            "auto" | "none" => 0,
+            "forwards" => FORWARDS,
+            "backwards" => BACKWARDS,
+            "both" => FORWARDS | BACKWARDS,
+            _ => return Err(self.type_error("invalid animation fill")),
+        };
         let proto = self.proto_named(ANIMATION_PROTO)?;
         let animation = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
             cell.proto = token.field(proto);
             BRAND_ANIMATION.clone_into(&mut cell.name);
             cell.text = element.to_string();
-            cell.keys = vec![from, to];
+            cell.keys = vec![from, to, easing];
+            cell.primitive_id = property | fill;
             cell.number = duration;
             cell
         })?;
         let cache = self.dom_cache()?;
         self.set_str(
             cache,
-            &animation_key(element),
+            &animation_key(element, property),
             Val::from_cell(animation),
             true,
         )?;
+        self.sync_marker_sample(Val::from_cell(animation))?;
         Ok(Val::from_cell(animation))
     }
 
+    /// Spec: Web Animations 1 §5.10.2. Process two endpoints from a sequence
+    /// of keyframes or a property-indexed pair.
+    fn keyframe_pair(&mut self, frames: Val<'gc>) -> Result<(String, String, u32), Fail<'gc>> {
+        let pair = if self.is_array(frames)? {
+            Some(self.frame_array(frames)?)
+        } else {
+            None
+        };
+        for (name, property) in [
+            ("listStyleImage", LIST_IMAGE),
+            ("list-style-image", LIST_IMAGE),
+            ("backgroundColor", 0),
+            ("background-color", 0),
+        ] {
+            let (first, last) = if let Some((a, b)) = pair {
+                if !self.is_object(a)? || !self.is_object(b)? {
+                    return Err(self.type_error("keyframes must be objects"));
+                }
+                let start = self.get_str(a, name)?;
+                if self.is_undefined(start) {
+                    continue;
+                }
+                (start, self.get_str(b, name)?)
+            } else {
+                let entry = self.get_str(frames, name)?;
+                if self.is_undefined(entry) {
+                    continue;
+                }
+                self.frame_array(entry)?
+            };
+            if self.is_undefined(first) || self.is_undefined(last) {
+                break;
+            }
+            let from = self.to_string(first)?;
+            let to = self.to_string(last)?;
+            if property == LIST_IMAGE
+                && [&from, &to].iter().any(|value| {
+                    ae_css::property::list_style_image(&parse_component_values_str(value), false)
+                        .is_none()
+                })
+            {
+                return Err(self.type_error("invalid list-style-image endpoint"));
+            }
+            return Ok((from, to, property));
+        }
+        Err(self.type_error("expected two endpoints for a supported property"))
+    }
+
+    fn frame_array(&mut self, value: Val<'gc>) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
+        if self.is_array(value)? {
+            let length = self.get_str(value, "length")?;
+            if self.to_length(length)? == 2.0 {
+                return Ok((self.get_str(value, "0")?, self.get_str(value, "1")?));
+            }
+        }
+        Err(self.type_error("expected a two-keyframe array"))
+    }
+
+    fn animation_option(
+        &mut self,
+        options: Val<'gc>,
+        name: &str,
+        default: &str,
+    ) -> Result<String, Fail<'gc>> {
+        if self.is_object(options)? {
+            let value = self.get_str(options, name)?;
+            if !self.is_undefined(value) {
+                return self.to_string(value);
+            }
+        }
+        Ok(default.to_owned())
+    }
+
+    /// Spec: Web Animations 1 §4.7.3 and §5.4, CSS Lists 3 §3.3.
+    /// A later animation on the same property owns the current sample.
+    fn sync_marker_sample(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let cell = self.animation_cell(this)?;
+        let view = self.scope.get(cell).map_err(fail_gc)?;
+        if view.primitive_id & LIST_IMAGE == 0 {
+            return Ok(());
+        }
+        let element = view
+            .text
+            .parse::<u64>()
+            .map_err(|_| host("invalid animation target"))?;
+        let cache = self.dom_cache()?;
+        let current = self.get_str(cache, &animation_key(element, LIST_IMAGE))?;
+        if !self.strict_eq(current, this)? {
+            return Ok(());
+        }
+        let sample = self.read_effect(this)?.and_then(Effect::marker_value);
+        self.dom_host_call(|dom| dom.set_animated_list_image(element, sample))
+    }
+
     fn animation_duration(&mut self, options: Val<'gc>) -> Result<f64, Fail<'gc>> {
-        if self.is_nullish(options) || !self.is_object(options)? {
+        if self.is_nullish(options) {
             return Ok(0.0);
+        }
+        if !self.is_object(options)? {
+            return self.to_number(options);
         }
         let duration = self.get_str(options, "duration")?;
         if self.is_undefined(duration) {
@@ -245,6 +421,7 @@ impl<'gc> Interp<'gc> {
                 object.primitive_id |= PAUSED;
             })
             .map_err(fail_gc)?;
+        self.sync_marker_sample(this)?;
         Ok(Val::undef())
     }
 
@@ -255,6 +432,7 @@ impl<'gc> Interp<'gc> {
                 object.primitive_id |= CANCELLED;
             })
             .map_err(fail_gc)?;
+        self.sync_marker_sample(this)?;
         Ok(Val::undef())
     }
 
@@ -284,15 +462,20 @@ impl<'gc> Interp<'gc> {
                     object.length = 0.0;
                 })
                 .map_err(fail_gc)?;
+            self.sync_marker_sample(this)?;
             return Ok(Val::undef());
         }
         let time = self.to_number(value)?;
+        if !time.is_finite() {
+            return Err(self.type_error("currentTime must be finite"));
+        }
         self.scope
             .mutate_cell(cell, |object, _| {
                 object.length = time;
                 object.primitive_id |= TIME_SET;
             })
             .map_err(fail_gc)?;
+        self.sync_marker_sample(this)?;
         Ok(Val::undef())
     }
 
@@ -319,7 +502,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
-    fn computed_background_color(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn computed_style_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Illegal invocation"));
         };
@@ -330,16 +513,19 @@ impl<'gc> Interp<'gc> {
         if name != BRAND_COMPUTED {
             return Err(self.type_error("Illegal invocation"));
         }
-        let handle = text
-            .parse::<u64>()
-            .map_err(|_| host("computed style holds a corrupt element handle"))?;
+        text.parse::<u64>()
+            .map_err(|_| host("computed style holds a corrupt element handle"))
+    }
+
+    fn computed_background_color(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.computed_style_element(this)?;
         let color = self.used_background(handle)?;
         self.new_string(&color)
     }
 
     fn used_background(&mut self, element: u64) -> Result<String, Fail<'gc>> {
         let cache = self.dom_cache()?;
-        let stored = self.get_str(cache, &animation_key(element))?;
+        let stored = self.get_str(cache, &animation_key(element, 0))?;
         if let Some(effect) = self.read_effect(stored)?
             && effect.flags & CANCELLED == 0
             && effect.flags & PAUSED != 0
@@ -349,8 +535,7 @@ impl<'gc> Interp<'gc> {
             if let Some(color) = interpolate(
                 &effect.from,
                 &effect.to,
-                effect.current_time,
-                effect.duration,
+                effect.progress(),
                 current,
                 &current_spec,
             ) {
@@ -391,8 +576,8 @@ impl<'gc> Interp<'gc> {
     }
 }
 
-fn animation_key(element: u64) -> String {
-    format!("wa{element}")
+fn animation_key(element: u64, property: u32) -> String {
+    format!("wa{property}:{element}")
 }
 
 fn inline_property(style: &str, property: &str) -> Option<String> {
@@ -471,14 +656,12 @@ fn serialize_rgba(color: Rgba) -> String {
 fn interpolate(
     from: &str,
     to: &str,
-    current_time: f64,
-    duration: f64,
+    progress: f64,
     current: Rgba,
     current_spec: &str,
 ) -> Option<String> {
     let from_baked = bake_keyframe(from, current_spec, current);
     let to_baked = bake_keyframe(to, current_spec, current);
-    let progress = effect_progress(current_time, duration);
     if progress <= 0.0 {
         return Some(from_baked);
     }

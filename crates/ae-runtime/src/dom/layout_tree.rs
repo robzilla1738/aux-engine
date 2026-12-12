@@ -15,18 +15,15 @@
 //!
 //! # What the arena does and does not synthesize
 //!
-//! Anonymous boxes are *not* built here. `ae_layout` synthesizes the anonymous block around
-//! a run of inline items ([`ae_layout::FragmentKind::AnonymousBlock`]) and the anonymous
-//! table wrapper for misparented table parts itself, because both need the used `display`
-//! values and the line-breaking state. Wrapping text in an arena-side anonymous block would
-//! double-wrap it and lose the originating `display` of the inline children.
+//! This arena projects text from a boxless parent as an anonymous inline and groups
+//! contiguous text in flex/grid containers into anonymous items. `ae_layout` builds
+//! anonymous blocks around inline items ([`ae_layout::FragmentKind::AnonymousBlock`])
+//! and anonymous table wrappers for misparented table parts, because both need the
+//! used `display` values and the line-breaking state.
 //!
-//! Replaced elements other than an HTML `canvas` and a decoded `img`, soft wrap
-//! opportunities, and generated content are reported as [`LayoutTreeError::Unsupported`]
-//! instead of being approximated. They belong to the replaced-element formatter, the `wbr`
-//! break opportunity, and the generated-content pass, none of which exists in this
-//! milestone. A `br` is a forced line break and is laid out. An HTML `canvas` is an atomic
-//! replaced box at its bitmap size; this projection does not paint the bitmap.
+//! Decoded images, canvas bitmaps, text fields, text areas and file
+//! controls generate atomic boxes. Unsupported replaced elements and
+//! `wbr` return a typed error. A `br` forces a line break.
 //!
 //! # Node identity
 //!
@@ -39,18 +36,18 @@
 //! Every element view also carries its slot in [`ae_layout::ElementNode::node`], which
 //! `ae_layout` copies onto the box the element generates ([`ae_layout::Fragment::node`]).
 //! A fragment pass reads the governing element directly; it does not have to index this
-//! list from a fragment position. Layout-generated boxes (anonymous blocks, line boxes,
-//! text runs, `MathML` rules) carry `None`.
+//! list from a fragment position. Text fragments can carry the governing element's
+//! slot, including the flat-tree parent of text inside a `display: contents` element.
 //!
-//! Adjacent text nodes are coalesced into one text run (a DOM tree may hold them after
-//! `splitText`), and the run keeps the slot of its first text node.
+//! Adjacent text nodes with the same style parent are coalesced into one text run
+//! (a DOM tree may hold them after `splitText`). The run keeps its first text node's slot.
 //!
 //! # Known gaps, stated rather than approximated
 //!
-//! - Other HTML replaced elements (`img` without a decoded resource, form controls,
+//! - Other HTML replaced elements (`img` without a decoded resource, checkboxes,
 //!   `iframe`, `embed`, `object`, and `audio`) return `Unsupported`. An SVG-namespace
-//!   `svg` is not in that list: inline SVG formatting lives in [`ae_layout::layout_svg`]
-//!   and is not wired into block flow, so the element is projected as an ordinary box.
+//!   `svg` establishes an atomic viewport. [`super::svg`] resolves its geometry
+//!   against the actual CSS box after layout.
 //! - `wbr` returns `Unsupported`: `ae_layout` has no soft wrap opportunity, so keeping
 //!   it as an empty inline would silently drop the opportunity. `br` is a forced line
 //!   break and is projected.
@@ -58,17 +55,19 @@
 //!   says such a value replaces the element's contents with generated boxes.
 //!   `::before` and `::after` with a string `content` (including `""`) are projected
 //!   as child boxes. `open-quote` and other non-string values are not.
-//! - An element with an open shadow root returns `Unsupported`. A closed shadow root is not
-//!   observable through [`ae_dom::Document::shadow_root`], so its light children are used;
-//!   the shadow milestone owns both cases.
+//! - Open and closed shadow roots project their own children. Named slots
+//!   receive their assigned nodes or use their own fallback children.
 //! - `<template>` contents live in a separate document fragment and are never traversed,
 //!   matching [`ae_render_tree::StyleMap`], which does not style them.
-//! - `display: list-item` reaches `ae_layout` as a block principal box. The marker
-//!   box is not generated. `display: contents` is reported unsupported by `ae_layout`.
-//!   The arena does not pre-judge supported `display` values.
+//! - `display: list-item` has a block principal box. Layout positions outside
+//!   text markers. Paint supplies geometric and image markers.
+//!   `display: contents` contributes children without a box.
 //!
 //! Spec: CSS Content 3 §1 (`content` on elements), WHATWG DOM §4.8 (shadow trees),
 //! WHATWG HTML §4.12 (the `template` element).
+
+mod controls;
+mod table_boxes;
 
 use std::fmt;
 use std::sync::Arc;
@@ -87,8 +86,8 @@ use ae_text::FontSet;
 /// An HTML `canvas` is not in this list: it is projected as an atomic box at its bitmap
 /// size. `svg` names an HTML-namespace element only. A real `<svg>` is in the SVG
 /// namespace, so this list does not see it.
-const REPLACED_ELEMENTS: [&str; 10] = [
-    "audio", "button", "embed", "iframe", "img", "input", "object", "select", "svg", "textarea",
+const REPLACED_ELEMENTS: [&str; 9] = [
+    "audio", "button", "embed", "iframe", "img", "input", "object", "select", "svg",
 ];
 
 /// Default canvas bitmap width, in CSS pixels. WHATWG HTML, the `canvas` element.
@@ -177,14 +176,22 @@ struct OwnedElement {
 /// One rendered text run. Adjacent DOM text nodes are already merged.
 #[derive(Debug)]
 struct OwnedText {
+    /// First DOM text node, or the origin of generated content.
+    node: NodeSlot,
     /// The run's character data, owned by the arena.
     data: String,
+    /// An anonymous inline carries inherited properties when the flat-tree
+    /// parent has no box of its own. Preserve its slot for text paint.
+    inline: Option<(NodeSlot, Arc<ComputedStyle>)>,
 }
 
 /// A child of an element: an element box or a text run.
 #[derive(Debug)]
 enum OwnedNode {
     Element(OwnedElement),
+    /// The arena records the generating parent, but an anonymous box
+    /// does not contribute a border box to that element's client rects.
+    Anonymous(OwnedElement),
     Text(OwnedText),
 }
 
@@ -193,12 +200,46 @@ impl OwnedNode {
     fn view(&self) -> Node<'_> {
         match self {
             Self::Element(element) => Node::Element(element.view()),
-            Self::Text(text) => Node::Text(&text.data),
+            Self::Anonymous(element) => Node::Element(ElementNode {
+                node: None,
+                ..element.view()
+            }),
+            Self::Text(text) => match &text.inline {
+                None => Node::Text(&text.data),
+                Some((parent, style)) => Node::Element(ElementNode {
+                    name: "",
+                    style,
+                    node: Some(*parent),
+                    children: vec![Node::Text(&text.data)],
+                }),
+            },
         }
     }
 }
 
 impl OwnedElement {
+    /// Index the final projection so suppressed whitespace has no slot and
+    /// anonymous wrappers appear in the same order as in the borrowed view.
+    fn record_slots(&self, slots: &mut Vec<NodeSlot>) -> usize {
+        slots.push(self.node);
+        let mut texts = 0;
+        for child in &self.children {
+            match child {
+                OwnedNode::Element(element) | OwnedNode::Anonymous(element) => {
+                    texts += element.record_slots(slots);
+                }
+                OwnedNode::Text(text) => {
+                    if let Some((parent, _)) = &text.inline {
+                        slots.push(*parent);
+                    }
+                    slots.push(text.node);
+                    texts += 1;
+                }
+            }
+        }
+        texts
+    }
+
     /// Borrowed view for [`ae_layout::ElementNode`].
     fn view(&self) -> ElementNode<'_> {
         ElementNode {
@@ -245,8 +286,8 @@ impl LayoutArena {
     /// Returns [`LayoutTreeError::NoRootElement`] for a document without a document element,
     /// [`LayoutTreeError::MissingStyle`] when the map has no entry for a rendered element,
     /// [`LayoutTreeError::Dom`] when a tree read fails, and
-    /// [`LayoutTreeError::Unsupported`] for replaced elements, forced line breaks, generated
-    /// content, and open shadow roots.
+    /// [`LayoutTreeError::Unsupported`] for unsupported replaced elements, forced line
+    /// breaks, and unsupported generated content.
     pub fn build(
         document: &Document,
         styles: &StyleMap,
@@ -274,17 +315,17 @@ impl LayoutArena {
             document,
             styles,
             images,
-            slots: Vec::new(),
-            texts: 0,
             hidden: 0,
         };
         let style = builder.style(root_slot)?;
         let root = builder.element(root_slot, style)?;
+        let mut slots = Vec::new();
+        let texts = root.record_slots(&mut slots);
         Ok(Self {
             root,
             fonts,
-            slots: builder.slots,
-            texts: builder.texts,
+            slots,
+            texts,
             hidden: builder.hidden,
         })
     }
@@ -357,8 +398,6 @@ struct Builder<'a> {
     styles: &'a StyleMap,
     /// Intrinsic sizes of decoded `img` resources, keyed by DOM slot.
     images: &'a std::collections::HashMap<NodeSlot, (u32, u32)>,
-    slots: Vec<NodeSlot>,
-    texts: usize,
     hidden: usize,
 }
 
@@ -371,7 +410,7 @@ impl Builder<'_> {
             .ok_or(LayoutTreeError::MissingStyle(slot))
     }
 
-    /// Builds one element box, its pre-order slot entry, and its children.
+    /// Builds one element box and its children.
     fn element(
         &mut self,
         slot: NodeSlot,
@@ -379,18 +418,25 @@ impl Builder<'_> {
     ) -> Result<OwnedElement, LayoutTreeError> {
         let name = self.document.element_local_name(slot)?.to_owned();
         let html = is_html_element(self.document, slot)?;
-        reject_shadow_root(self.document, slot, &name)?;
         if html
             && name == "img"
             && let Some(replaced) = self.replaced_image(slot, &style)
         {
-            self.slots.push(slot);
             return Ok(replaced);
         }
+        if name == "svg"
+            && self.document.element_namespace_uri(slot)? == Some(super::SVG_NAMESPACE_URI)
+        {
+            return self.replaced_svg(slot, &style);
+        }
         if html && name == "canvas" {
-            let replaced = self.replaced_canvas(slot, &style)?;
-            self.slots.push(slot);
-            return Ok(replaced);
+            return self.replaced_canvas(slot, &style);
+        }
+        if html
+            && matches!(name.as_str(), "input" | "textarea")
+            && let Some(display) = self.document.control_display(slot)?
+        {
+            return self.control(slot, &name, &style, display);
         }
         if html {
             reject_unsupported_element(&name)?;
@@ -398,7 +444,6 @@ impl Builder<'_> {
         if let Some(value) = generated_content(&style) {
             return Err(unsupported("content", &value));
         }
-        self.slots.push(slot);
         let children = self.children(slot)?;
         let mut element = OwnedElement {
             name,
@@ -406,8 +451,119 @@ impl Builder<'_> {
             node: slot,
             children,
         };
+        if html && element.name == "fieldset" {
+            self.fieldset_boxes(&mut element)?;
+        }
+        table_boxes::normalize(&mut element);
         wrap_flex_grid_text(&mut element);
         Ok(element)
+    }
+
+    /// WHATWG HTML §15.3.12. Select the first eligible legend *box*
+    /// after slot and contents projection. DOM order stays unchanged.
+    fn fieldset_boxes(&self, fieldset: &mut OwnedElement) -> Result<(), LayoutTreeError> {
+        let mut children = std::mem::take(&mut fieldset.children);
+        for (index, child) in children.iter().enumerate() {
+            let OwnedNode::Element(candidate) = child else {
+                continue;
+            };
+            if candidate.name == "legend"
+                && is_html_element(self.document, candidate.node)?
+                && !matches!(candidate.style.get("float"),Some(PropertyValue::Keyword(value)) if value!="none")
+                && !matches!(candidate.style.get("position"),Some(PropertyValue::Keyword(value)) if matches!(value.as_str(),"absolute"|"fixed"))
+            {
+                fieldset.children.push(children.remove(index));
+                break;
+            }
+        }
+        let display = match fieldset.style.get("display") {
+            Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
+            _ => "block",
+        };
+        let outer = if display.starts_with("inline") {
+            "inline-block"
+        } else {
+            "flow-root"
+        };
+        let inner = match display {
+            "flex" | "inline-flex" => "flex",
+            "grid" | "inline-grid" => "grid",
+            _ => "flow-root",
+        };
+        let mut style = anonymous_style(&fieldset.style, inner);
+        let inner_style = Arc::make_mut(&mut style);
+        for (name, value) in &fieldset.style.properties {
+            if name.starts_with("grid-")
+                || name.starts_with("column-")
+                || matches!(
+                    name.as_str(),
+                    "flex-direction"
+                        | "flex-wrap"
+                        | "align-content"
+                        | "align-items"
+                        | "justify-content"
+                        | "justify-items"
+                        | "row-gap"
+                        | "gap"
+                        | "overflow-x"
+                        | "overflow-y"
+                )
+            {
+                inner_style.properties.insert(name.clone(), value.clone());
+            }
+        }
+        // Anonymous boxes have no DOM slot. Retain the fieldset's text style
+        // independently from the box for unwrapped character data.
+        for child in &mut children {
+            if let OwnedNode::Text(text) = child
+                && text.inline.is_none()
+            {
+                text.inline = Some((fieldset.node, anonymous_style(&fieldset.style, "inline")));
+            }
+        }
+        Arc::make_mut(&mut fieldset.style)
+            .properties
+            .insert("display".into(), PropertyValue::Keyword(outer.into()));
+        let mut content = OwnedElement {
+            name: String::new(),
+            node: fieldset.node,
+            style,
+            children,
+        };
+        table_boxes::normalize(&mut content);
+        wrap_flex_grid_text(&mut content);
+        fieldset.children.push(OwnedNode::Anonymous(content));
+        Ok(())
+    }
+
+    /// Spec: SVG 2 §5.1, §8.12 and CSS Images 3 §4.3.1. A presentation
+    /// attribute supplies a size only where CSS leaves the axis automatic.
+    fn replaced_svg(
+        &self,
+        slot: NodeSlot,
+        style: &Arc<ComputedStyle>,
+    ) -> Result<OwnedElement, LayoutTreeError> {
+        use ae_layout::{SvgLength, SvgSizing, ViewBox};
+        let attrs = super::svg::geometry_attributes(self.document, slot)?;
+        let sizing = SvgSizing::from_attributes(&attrs)?;
+        let ratio = self
+            .document
+            .attribute(slot, "viewBox")?
+            .and_then(ViewBox::parse)
+            .and_then(ViewBox::ratio);
+        let intrinsic = sizing.used_size(&ConstraintSpace::horizontal(300.0), ratio);
+        let mut viewport = atomic_replaced("svg", slot, style, intrinsic.width, intrinsic.height);
+        for (axis, size) in [("width", sizing.width), ("height", sizing.height)] {
+            if let SvgLength::Percent(fraction) = size
+                && is_auto_size(style.get(axis))
+            {
+                Arc::make_mut(&mut viewport.style).properties.insert(
+                    axis.to_owned(),
+                    PropertyValue::LengthPercentage(LengthPercentage::Percentage(fraction * 100.0)),
+                );
+            }
+        }
+        Ok(viewport)
     }
 
     /// Projects a decoded `img` as an atomic inline-block with its intrinsic size.
@@ -450,14 +606,78 @@ impl Builder<'_> {
     /// Builds every rendered child of `parent`, coalescing adjacent text nodes.
     fn children(&mut self, parent: NodeSlot) -> Result<Vec<OwnedNode>, LayoutTreeError> {
         let mut children = Vec::new();
-        self.push_generated(parent, true, &mut children);
-        let mut cursor = self.document.first_child(parent)?;
-        while let Some(slot) = cursor {
-            self.child(slot, &mut children)?;
-            cursor = self.document.next_sibling(slot)?;
-        }
-        self.push_generated(parent, false, &mut children);
+        self.append_children(parent, None, &mut children)?;
         Ok(children)
+    }
+
+    /// Spec: CSS Scoping §4. Hosts project the shadow tree. Slots project
+    /// their assigned nodes or fallback content, without reparenting the DOM.
+    fn append_children(
+        &mut self,
+        parent: NodeSlot,
+        contents_style: Option<&ComputedStyle>,
+        children: &mut Vec<OwnedNode>,
+    ) -> Result<(), LayoutTreeError> {
+        self.push_generated(parent, true, children);
+        let text_parent = contents_style.map(|style| (parent, style));
+        let assigned = self.styles.assigned_nodes(parent);
+        if let Some(style) = self
+            .styles
+            .pseudo_style(parent, ae_style::computed::BoxPseudo::DetailsContent)
+        {
+            self.append_details_children(parent, style, children)?;
+        } else if assigned.is_empty() {
+            let container = self
+                .document
+                .shadow_root_for_rendering(parent)?
+                .unwrap_or(parent);
+            let mut cursor = self.document.first_child(container)?;
+            while let Some(slot) = cursor {
+                self.child(slot, text_parent, children)?;
+                cursor = self.document.next_sibling(slot)?;
+            }
+        } else {
+            for &slot in assigned {
+                self.child(slot, text_parent, children)?;
+            }
+        }
+        self.push_generated(parent, false, children);
+        Ok(())
+    }
+
+    /// Spec: WHATWG HTML §4.11.1 and CSS Pseudo-Elements 4 §4. The
+    /// first summary labels the disclosure and stays outside the content
+    /// box. Only an open disclosure shows its remaining children.
+    fn append_details_children(
+        &mut self,
+        parent: NodeSlot,
+        style: &Arc<ComputedStyle>,
+        children: &mut Vec<OwnedNode>,
+    ) -> Result<(), LayoutTreeError> {
+        let summary = self.document.details_summary(parent)?;
+        if let Some(node) = summary {
+            self.child(node, None, children)?;
+        }
+        if !self.document.details_open(parent)?
+            || matches!(style.get("display"), Some(PropertyValue::Keyword(display)) if display == "none")
+        {
+            return Ok(());
+        }
+        let mut content = Vec::new();
+        let mut cursor = self.document.first_child(parent)?;
+        while let Some(node) = cursor {
+            if Some(node) != summary {
+                self.child(node, None, &mut content)?;
+            }
+            cursor = self.document.next_sibling(node)?;
+        }
+        children.push(OwnedNode::Element(OwnedElement {
+            name: "details-content".to_owned(),
+            style: Arc::clone(style),
+            node: parent,
+            children: content,
+        }));
+        Ok(())
     }
 
     /// Inserts a `::before` or `::after` box when its `content` is a string.
@@ -465,7 +685,7 @@ impl Builder<'_> {
     /// Spec: CSS Generated Content 3 §1. The box inherits through the pseudo's
     /// computed style and uses the originating element's slot. Non-string values
     /// such as `open-quote` produce no box.
-    fn push_generated(&mut self, parent: NodeSlot, before: bool, children: &mut Vec<OwnedNode>) {
+    fn push_generated(&self, parent: NodeSlot, before: bool, children: &mut Vec<OwnedNode>) {
         let style = if before {
             self.styles.before(parent)
         } else {
@@ -477,12 +697,31 @@ impl Builder<'_> {
         let Some(text) = ae_style::computed::generated_string_content(style) else {
             return;
         };
-        self.slots.push(parent);
+        // CSS Display §2.5. A boxless pseudo still contributes a styled
+        // text run. Preserve its identity for paint, but omit box decoration.
+        if is_display_none(style) {
+            return;
+        }
+        if matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents")
+        {
+            if !text.is_empty() {
+                let mut inline = anonymous_style(style, "inline");
+                Arc::make_mut(&mut inline).box_pseudo = style.box_pseudo;
+                children.push(OwnedNode::Text(OwnedText {
+                    node: parent,
+                    data: text,
+                    inline: Some((parent, inline)),
+                }));
+            }
+            return;
+        }
         let mut generated_children = Vec::new();
         if !text.is_empty() {
-            self.slots.push(parent);
-            self.texts = self.texts.saturating_add(1);
-            generated_children.push(OwnedNode::Text(OwnedText { data: text }));
+            generated_children.push(OwnedNode::Text(OwnedText {
+                node: parent,
+                data: text,
+                inline: None,
+            }));
         }
         children.push(OwnedNode::Element(OwnedElement {
             name: if before {
@@ -500,6 +739,7 @@ impl Builder<'_> {
     fn child(
         &mut self,
         slot: NodeSlot,
+        text_parent: Option<(NodeSlot, &ComputedStyle)>,
         children: &mut Vec<OwnedNode>,
     ) -> Result<(), LayoutTreeError> {
         match self.document.node_type(slot)? {
@@ -509,51 +749,65 @@ impl Builder<'_> {
                     self.hidden = self.hidden.saturating_add(1);
                     return Ok(());
                 }
+                // CSS Display 3 §2.5. A contents element contributes its
+                // children and generated content without a principal box.
+                if matches!(style.get("display"), Some(PropertyValue::Keyword(value)) if value == "contents")
+                {
+                    return self.append_children(slot, Some(&style), children);
+                }
                 children.push(OwnedNode::Element(self.element(slot, style)?));
             }
-            3 => self.text(slot, children)?,
+            3 => self.text(slot, text_parent, children)?,
             8 | 10 => {}
             other => return Err(unsupported("node-type", &other.to_string())),
         }
         Ok(())
     }
 
-    /// Appends one DOM text node, merging it into the preceding run when there is one.
+    /// Appends one DOM text node, merging only runs with the same flat-tree parent.
     ///
     /// Spec: WHATWG DOM §4.10 — the DOM keeps adjacent text nodes distinct after
-    /// `splitText`; the box tree has one text run for the whole contiguous sequence.
+    /// `splitText`. CSS Display 3 §2.5 and CSS 2.2 §9.2.2.1 preserve text
+    /// inheritance even across a removed `display: contents` box.
     fn text(
-        &mut self,
+        &self,
         slot: NodeSlot,
+        text_parent: Option<(NodeSlot, &ComputedStyle)>,
         children: &mut Vec<OwnedNode>,
     ) -> Result<(), LayoutTreeError> {
         let data = self.document.character_data(slot)?;
         if data.is_empty() {
             return Ok(());
         }
-        if let Some(OwnedNode::Text(run)) = children.last_mut() {
+        if let Some(OwnedNode::Text(run)) = children.last_mut()
+            && run
+                .inline
+                .as_ref()
+                .is_none_or(|(_, style)| style.box_pseudo.is_none())
+            && run.inline.as_ref().map(|(node, _)| *node) == text_parent.map(|(node, _)| node)
+        {
             run.data.push_str(data);
             return Ok(());
         }
-        self.slots.push(slot);
-        self.texts = self.texts.saturating_add(1);
+        let inline = text_parent.map(|(node, style)| (node, anonymous_style(style, "inline")));
         children.push(OwnedNode::Text(OwnedText {
+            node: slot,
             data: data.to_owned(),
+            inline,
         }));
         Ok(())
     }
 }
 
 /// Wraps contiguous text runs inside flex and grid containers in anonymous
-/// block boxes (CSS Flexbox §4, CSS Grid §5.1).
+/// block boxes. Spec: CSS Flexbox §4 and CSS Grid §6. Runs made solely
+/// of document whitespace do not generate items, even across boxless parents.
 ///
 /// Each in-flow child of a flex/grid container becomes a flex/grid item, and
 /// a run of text becomes one anonymous block-level item that inherits from
 /// the container. The wrapper carries a fresh style with only inherited
 /// properties (plus `display: block`), so container margins and sizing never
-/// leak onto the item; its DOM slot is the container's, keeping fragment
-/// identity and slot accounting unchanged. Containers without direct text
-/// children are untouched.
+/// leak onto the item. Its DOM slot is the container's.
 fn wrap_flex_grid_text(element: &mut OwnedElement) {
     if !is_flex_or_grid_container(&element.style) {
         return;
@@ -572,18 +826,10 @@ fn wrap_flex_grid_text(element: &mut OwnedElement) {
             run.push(child);
             continue;
         }
-        if !run.is_empty() {
-            wrapped.push(anonymous_item(
-                &element.style,
-                element.node,
-                std::mem::take(&mut run),
-            ));
-        }
+        append_text_item(element, &mut run, &mut wrapped);
         wrapped.push(child);
     }
-    if !run.is_empty() {
-        wrapped.push(anonymous_item(&element.style, element.node, run));
-    }
+    append_text_item(element, &mut run, &mut wrapped);
     element.children = wrapped;
 }
 
@@ -600,32 +846,45 @@ fn is_flex_or_grid_container(style: &ComputedStyle) -> bool {
 }
 
 /// One anonymous block item inheriting from its flex/grid container.
-fn anonymous_item(
-    container: &Arc<ComputedStyle>,
-    node: NodeSlot,
-    children: Vec<OwnedNode>,
-) -> OwnedNode {
+fn append_text_item(
+    container: &OwnedElement,
+    run: &mut Vec<OwnedNode>,
+    items: &mut Vec<OwnedNode>,
+) {
+    if run.iter().all(|child| match child {
+        OwnedNode::Text(text) => ae_layout::is_document_white_space(&text.data),
+        OwnedNode::Element(_) | OwnedNode::Anonymous(_) => false,
+    }) {
+        run.clear();
+        return;
+    }
+    items.push(OwnedNode::Anonymous(OwnedElement {
+        name: String::new(),
+        style: anonymous_style(&container.style, "block"),
+        node: container.node,
+        children: std::mem::take(run),
+    }));
+}
+
+/// Spec: CSS 2.2 §9.2.1.1 and §9.2.2.1. Anonymous boxes inherit from
+/// their parent and take initial values for non-inherited properties.
+fn anonymous_style(container: &ComputedStyle, display: &str) -> Arc<ComputedStyle> {
     use ae_style::computed::is_inherited_property;
     let mut properties = std::collections::HashMap::new();
     properties.insert(
         "display".to_owned(),
-        PropertyValue::Keyword("block".to_owned()),
+        PropertyValue::Keyword(display.to_owned()),
     );
     for (name, value) in &container.properties {
         if is_inherited_property(name) {
             properties.insert(name.clone(), value.clone());
         }
     }
-    OwnedNode::Element(OwnedElement {
-        name: String::new(),
-        style: Arc::new(ComputedStyle {
-            properties,
-            custom_properties: container.custom_properties.clone(),
-            had_invalid_var: container.had_invalid_var,
-            ..ComputedStyle::default()
-        }),
-        node,
-        children,
+    Arc::new(ComputedStyle {
+        properties,
+        custom_properties: container.custom_properties.clone(),
+        had_invalid_var: container.had_invalid_var,
+        ..ComputedStyle::default()
     })
 }
 
@@ -752,22 +1011,6 @@ fn generates_no_box(
 /// Whether the cascade computed `display: none`.
 fn is_display_none(style: &ComputedStyle) -> bool {
     matches!(style.get("display"), Some(PropertyValue::Keyword(keyword)) if keyword == "none")
-}
-
-/// Rejects open shadow roots before their light children are laid out as if undistributed.
-///
-/// Spec: WHATWG DOM §4.8 — a shadow tree replaces the flattened view of its host's light
-/// children. `ae-dom` reports closed roots as `None`, so only open roots are observable
-/// here.
-fn reject_shadow_root(
-    document: &Document,
-    slot: NodeSlot,
-    name: &str,
-) -> Result<(), LayoutTreeError> {
-    if document.shadow_root(slot)?.is_some() {
-        return Err(unsupported("shadow-root", name));
-    }
-    Ok(())
 }
 
 /// Rejects elements that need a formatter this milestone does not have.

@@ -77,7 +77,7 @@ struct Fixture {
 const FIXTURES: [Fixture; 3] = [
     Fixture {
         stem: "block",
-        height: 146,
+        height: 128,
         min_backgrounds: 2,
         min_borders: 1,
         probes: &[
@@ -89,7 +89,7 @@ const FIXTURES: [Fixture; 3] = [
             },
             ColorProbe {
                 x: 120,
-                y: 119,
+                y: 101,
                 rgb: [0x1f, 0x29, 0x37],
             },
             // Left border ring and the background inside it.
@@ -106,7 +106,7 @@ const FIXTURES: [Fixture; 3] = [
             // The tail block paints its own background.
             ColorProbe {
                 x: 120,
-                y: 141,
+                y: 123,
                 rgb: [0xf5, 0x9e, 0x0b],
             },
         ],
@@ -119,9 +119,15 @@ const FIXTURES: [Fixture; 3] = [
             },
             Band {
                 x0: 20,
-                y0: 44,
+                y0: 47,
                 x1: 220,
-                y1: 116,
+                y1: 71,
+            },
+            Band {
+                x0: 20,
+                y0: 71,
+                x1: 220,
+                y1: 95,
             },
         ],
         line_ink: &[],
@@ -131,35 +137,34 @@ const FIXTURES: [Fixture; 3] = [
                 x0: 0,
                 y0: 32,
                 x1: 4,
-                y1: 120,
+                y1: 102,
             },
             Band {
                 x0: 228,
                 y0: 32,
                 x1: 240,
-                y1: 120,
+                y1: 102,
             },
             // The card's 16 px bottom margin is empty before the tail block.
             Band {
                 x0: 0,
-                y0: 120,
+                y0: 102,
                 x1: 240,
-                y1: 136,
+                y1: 118,
             },
         ],
     },
     Fixture {
         stem: "inline",
-        // Title 24 + margin 4 + five 22 px lines + three decoration blocks of
-        // margin 6 + line 22. The builtin face advances 1 em (16 px), so
-        // "the quick brown fox jumps over the lazy dog" wraps to five lines.
-        height: 222,
+        // Title 24 + margin 4 + three 22 px lines + three decoration blocks of
+        // margin 6 + line 22. Aux Sans wraps after "fox" and "lazy".
+        height: 178,
         min_backgrounds: 0,
         min_borders: 0,
         probes: &[ColorProbe {
             // Auto overline of "overline", at the top of its line box.
             x: 0,
-            y: 175,
+            y: 131,
             rgb: [0x00, 0x00, 0x00],
         }],
         text_ink: &[
@@ -172,32 +177,44 @@ const FIXTURES: [Fixture; 3] = [
             },
             Band {
                 x0: 0,
-                y0: 24,
+                y0: 28,
                 x1: 180,
-                y1: 138,
+                y1: 50,
+            },
+            Band {
+                x0: 0,
+                y0: 50,
+                x1: 180,
+                y1: 72,
+            },
+            Band {
+                x0: 0,
+                y0: 72,
+                x1: 180,
+                y1: 94,
             },
         ],
         line_ink: &[
-            // Auto underline of the 9-character run: 144 px wide at line bottom.
+            // Auto underline of the 9-character run: 76.8 px wide at line bottom.
             Band {
                 x0: 0,
-                y0: 161,
-                x1: 144,
-                y1: 163,
+                y0: 117,
+                x1: 77,
+                y1: 119,
             },
-            // Auto overline of the 8-character run: 128 px wide at line top.
+            // Auto overline of the 8-character run: 67.2 px wide at line top.
             Band {
                 x0: 0,
-                y0: 175,
-                x1: 128,
-                y1: 176,
+                y0: 131,
+                x1: 68,
+                y1: 132,
             },
-            // Auto line-through of the 6-character run: 96 px wide through the glyphs.
+            // Auto line-through of the 6-character run: 49.6 px wide through the glyphs.
             Band {
                 x0: 0,
-                y0: 209,
-                x1: 96,
-                y1: 211,
+                y0: 165,
+                x1: 50,
+                y1: 167,
             },
         ],
         blank: &[
@@ -206,21 +223,21 @@ const FIXTURES: [Fixture; 3] = [
                 x0: 180,
                 y0: 24,
                 x1: 240,
-                y1: 138,
+                y1: 94,
             },
-            // The underline ends at 144 px.
+            // The underline ends at 76.8 px.
             Band {
-                x0: 144,
-                y0: 144,
+                x0: 77,
+                y0: 100,
                 x1: 240,
-                y1: 166,
+                y1: 122,
             },
-            // The line-through run ends at 96 px.
+            // The line-through run ends at 49.6 px.
             Band {
-                x0: 96,
-                y0: 194,
+                x0: 50,
+                y0: 150,
                 x1: 240,
-                y1: 222,
+                y1: 178,
             },
         ],
     },
@@ -521,8 +538,10 @@ fn fixtures_match_their_goldens() -> TestResult {
         }
         for band in fixture.line_ink {
             assert!(
-                image.band_has(band, is_non_white),
-                "{stem}: no decoration ink in x {}..{} y {}..{}",
+                (band.x0..band.x1).all(
+                    |x| (band.y0..band.y1).any(|y| image.pixel(x, y).is_some_and(is_non_white))
+                ),
+                "{stem}: missing decoration ink in x {}..{} y {}..{}",
                 band.x0,
                 band.x1,
                 band.y0,
@@ -543,24 +562,28 @@ fn fixtures_match_their_goldens() -> TestResult {
     Ok(())
 }
 
-/// Width of one builtin-face advance at 20 px, in device pixels.
-const HELLO_ADVANCE: u32 = 20;
-
-/// A page of text must paint distinct letter shapes, not repeated box ink.
-///
-/// The builtin face used to draw every ASCII glyph as the same hollow box, which
-/// made every character cell carry an identical ink profile. This walks the real
-/// render path: each 20 px cell of "Hello" at 20 px gets its own column ink
-/// profile, and the repeated `l` reuses one atlas mask, so its two profiles match
-/// exactly.
+/// At 20px Aux Sans has 2px square cells and two half-cell bearings.
+/// H, e and o use five columns, while l uses only three.
 #[test]
 fn hello_letters_render_distinct_ink_columns() -> TestResult {
-    let html = "<!doctype html><html><head><style>\
-                html, body { margin: 0; width: 100px }\
-                p { margin: 0; font-size: 20px; line-height: 24px }\
-                </style></head><body><p>Hello</p></body></html>";
+    check_hello("", [12, 12, 8, 8, 12])
+}
+
+/// Explicit monospace preserves the original one-em cells.
+#[test]
+fn monospace_keeps_fixed_advances_and_outlines() -> TestResult {
+    check_hello("font-family: monospace", [20; 5])
+}
+
+fn check_hello(family: &str, advances: [u32; 5]) -> TestResult {
+    let html = format!(
+        "<!doctype html><html><head><style>\
+                html, body {{ margin: 0; width: 100px }}\
+                p {{ margin: 0; font-size: 20px; line-height: 24px; {family} }}\
+                </style></head><body><p>Hello</p></body></html>"
+    );
     let options = RenderOptions::new(100.0);
-    let page = render_html(html, &options)?;
+    let page = render_html(&html, &options)?;
     assert_eq!(
         page.diagnostics.glyph_masks, 4,
         "'Hello' has four distinct glyphs"
@@ -573,11 +596,14 @@ fn hello_letters_render_distinct_ink_columns() -> TestResult {
     let image = Image::decode(&page.png)?;
     assert_eq!((image.width, image.height), (100, 24));
 
-    let signatures: Vec<Vec<usize>> = (0..5)
-        .map(|cell| {
-            (0..HELLO_ADVANCE)
-                .map(|column| {
-                    let x = cell * HELLO_ADVANCE + column;
+    let mut pen = 0;
+    let signatures: Vec<Vec<usize>> = advances
+        .into_iter()
+        .map(|advance| {
+            let start = pen;
+            pen += advance;
+            (start..pen)
+                .map(|x| {
                     (0..image.height)
                         .filter(|&y| image.pixel(x, y).is_some_and(is_non_white))
                         .count()
@@ -586,6 +612,15 @@ fn hello_letters_render_distinct_ink_columns() -> TestResult {
         })
         .collect();
 
+    assert!(!image.band_has(
+        &Band {
+            x0: pen,
+            x1: image.width,
+            y0: 0,
+            y1: image.height
+        },
+        is_non_white
+    ));
     for (cell, signature) in signatures.iter().enumerate() {
         assert!(
             signature.iter().any(|&ink| ink > 0),
@@ -699,6 +734,41 @@ fn regenerate_goldens() -> TestResult {
             "{stem}: refusing to write a golden with unexpected dimensions"
         );
         std::fs::write(golden_path(stem), &page.png)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn layout_and_paint_share_family_list_order_and_literal_names() -> TestResult {
+    let render = |family: &str| {
+        render_html(
+            &format!("<!doctype html><body style='margin:0;font-size:20px;{family}'>iWiW</body>"),
+            &RenderOptions::new(100.0),
+        )
+    };
+    let sans = render("")?;
+    let mono = render("font-family:monospace")?;
+    assert_ne!(sans.png, mono.png);
+    for family in [
+        "sans-serif",
+        "serif",
+        "Missing, Aux Sans",
+        "\"monospace\", sans-serif",
+    ] {
+        assert!(
+            render(&format!("font-family:{family}"))?.png == sans.png,
+            "{family}"
+        );
+    }
+    for family in [
+        "missing, monospace",
+        "ui-monospace",
+        "\"Aux Mono\", sans-serif",
+    ] {
+        assert!(
+            render(&format!("font-family:{family}"))?.png == mono.png,
+            "{family}"
+        );
     }
     Ok(())
 }

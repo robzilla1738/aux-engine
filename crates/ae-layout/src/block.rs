@@ -149,6 +149,18 @@ pub(crate) fn layout_block(
     ctx: &BlockContext<'_>,
     exclusions: &mut ExclusionSpace,
 ) -> Result<LaidBox, LayoutError> {
+    layout_block_contents(element, ctx, exclusions, None)
+}
+
+/// Spec: CSS 2.2 §9.2.1.1. An anonymous block contains the portion
+/// of an inline run between two block boundaries. Its source elements
+/// may also contain the blocks that caused the split.
+fn layout_block_contents(
+    element: &ElementNode<'_>,
+    ctx: &BlockContext<'_>,
+    exclusions: &mut ExclusionSpace,
+    run: Option<&[InlineItem<'_>]>,
+) -> Result<LaidBox, LayoutError> {
     // Spec: CSS Writing Modes 4 §3.1 and §5. A vertical formatting context is
     // formatted in logical coordinates (inline axis down, block axis across)
     // and transposed back once at the boundary, so block flow and line fitting
@@ -220,7 +232,11 @@ pub(crate) fn layout_block(
         | Display::RubyText
         | Display::RubyBaseContainer
         | Display::RubyTextContainer => {
-            layout_block_container(element, &env, flow_exclusions, &mut state)?;
+            if let Some(items) = run {
+                layout_run(items, &env, flow_exclusions, &mut state)?;
+            } else {
+                layout_block_container(element, &env, flow_exclusions, &mut state)?;
+            }
         }
         Display::None | Display::Inline | Display::Math => {
             return Err(LayoutError::unsupported("display", "inline"));
@@ -317,7 +333,7 @@ struct OwnedElement {
 }
 
 enum OwnedNode {
-    Element(OwnedElement),
+    Element(Box<OwnedElement>),
     Text(String),
 }
 
@@ -372,7 +388,10 @@ fn layout_vertical(
     // extent stands in for the line length and no wrapping happens.
     let inline_available = match ctx.constraint.available_block {
         Some(block_size) => block_size.max(0.0),
-        None => intrinsic_inline(&root, ctx.fonts, &ctx.inherited)?.1,
+        None => {
+            crate::flex::inline_intrinsic(&root, ctx.fonts, &ctx.inherited)?.1
+                + resolve(root.style, &ctx.inherited)?.border.horizontal()
+        }
     };
     let constraint = ConstraintSpace {
         available_inline: inline_available,
@@ -459,7 +478,9 @@ fn logicalize(
         .iter()
         .map(|child| match child {
             Node::Text(text) => Ok(OwnedNode::Text((*text).to_owned())),
-            Node::Element(nested) => Ok(OwnedNode::Element(logicalize(nested, mode, direction)?)),
+            Node::Element(nested) => Ok(OwnedNode::Element(Box::new(logicalize(
+                nested, mode, direction,
+            )?))),
         })
         .collect::<Result<Vec<_>, LayoutError>>()?;
     Ok(OwnedElement {
@@ -749,6 +770,9 @@ pub(crate) struct BoxMetrics {
 }
 
 pub(crate) struct FlowState {
+    legend: Option<Box<PhysicalRect>>,
+    /// Definite remaining height for the anonymous fieldset content box.
+    fieldset_content_height: Option<f64>,
     pub children: Vec<Fragment>,
     pub floats: Vec<Fragment>,
     pub containers: Vec<LaidQueryContainer>,
@@ -783,6 +807,8 @@ impl FlowState {
             floats: Vec::new(),
             containers: Vec::new(),
             cursor,
+            legend: None,
+            fieldset_content_height: None,
             pending: Collapse::zero(),
             exported_top: None,
             break_token: None,
@@ -823,7 +849,9 @@ fn solve_box(
     let shrinks = matches!(ctx.role, Role::Float | Role::Atomic);
     let shrink = shrinks && width.is_none() && style.display != Display::Table;
     let (min_content, max_content) = if shrink {
-        intrinsic_inline(element, ctx.fonts, &ctx.inherited)?
+        // CSS Sizing 3 §5.1 and Flexbox §9.9.1. The solver adds the outer
+        // border and padding separately. Count each in-flow item exactly once.
+        crate::flex::inline_intrinsic(element, ctx.fonts, &ctx.inherited)?
     } else {
         (0.0, 0.0)
     };
@@ -1066,21 +1094,39 @@ fn layout_as_ifc(
     exclusions: &mut ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
+    let items = inline_items(
+        element,
+        &env.ctx.inherited,
+        env.ctx.fonts,
+        env.metrics.solved.content,
+    )?;
+    note_ifc_static_absolutes(element, &items, env, exclusions, state)?;
+    layout_run(&items, env, exclusions, state)
+}
+
+fn layout_run(
+    items: &[InlineItem<'_>],
+    env: &BoxEnv<'_>,
+    exclusions: &mut ExclusionSpace,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
     let ctx = env.ctx;
     let style = env.style;
     let metrics = env.metrics;
-    note_ifc_static_absolutes(element, env, exclusions, state)?;
-    let items = inline_items(element, &ctx.inherited, ctx.fonts, metrics.solved.content)?;
+    let line_constraint = ConstraintSpace {
+        percentage_block_basis: env.child_height_basis(),
+        ..*ctx.constraint
+    };
     let line_ctx = LineContext {
         block: style,
-        constraint: ctx.constraint,
+        constraint: &line_constraint,
         fonts: ctx.fonts,
         inherited: &ctx.inherited,
         content_width: metrics.solved.content,
         content_x: style.border.left + metrics.padding.left,
         content_y: state.cursor,
     };
-    let lines = inline::layout_lines(&items, &line_ctx, exclusions, line_resume(ctx.resume))?;
+    let lines = inline::layout_lines(items, &line_ctx, exclusions, line_resume(ctx.resume))?;
     if !lines.lines.is_empty() {
         state.saw_line = true;
         state.placed_in_flow = true;
@@ -1094,7 +1140,7 @@ fn layout_as_ifc(
     }
     state.cursor = lines.end_y;
     if let Some(token) = break_token.as_ref() {
-        state.line_split = Some(line_split(&items, &line_ctx, exclusions, placed, token)?);
+        state.line_split = Some(line_split(items, &line_ctx, exclusions, placed, token)?);
     }
     state.break_token = break_token.map(|token| BreakToken::Block {
         child_index: items.first().map_or(0, |item| item.origin),
@@ -1143,6 +1189,93 @@ pub(crate) struct BoxEnv<'a> {
     pub bfc_origin: (f64, f64),
 }
 
+impl BoxEnv<'_> {
+    /// Spec: CSS 2.2 §9.2.1.1, §10.1, §10.5 and §10.7. An in-flow
+    /// percentage height uses its containing block's definite content
+    /// height. Only anonymous wrappers pass the enclosing basis through.
+    fn child_height_basis(&self) -> Option<f64> {
+        if self.ctx.role == Role::Anonymous {
+            return self.ctx.constraint.percentage_block_basis;
+        }
+        let height = self.metrics.content_height?;
+        let capped = self
+            .metrics
+            .max_height
+            .map_or(height, |max| height.min(max));
+        Some(capped.max(self.metrics.min_height))
+    }
+}
+
+/// WHATWG HTML §15.3.12. A rendered legend establishes its own formatting
+/// context and uses fit-content sizing against the fieldset's inner width.
+/// Its margin box and the block-start border share a single allocation.
+fn place_rendered_legend(
+    legend: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    let inherited = env.ctx.inherited.child(env.style);
+    let mut laid = layout_in_context(legend, env, &inherited, Role::Atomic, None, None)?;
+    let top = laid.margin_top.size();
+    let height = top + laid.fragment.rect.height + laid.margin_bottom.size();
+    let allocated = height.max(env.style.border.top);
+    let used = resolve(legend.style, &inherited)?;
+    let inset = legend_inline_inset(legend, &used, env, laid.fragment.rect.width)?;
+    let x = env.style.border.left + env.metrics.padding.left + inset;
+    let y = top + (allocated - height) * 0.5;
+    state.legend = Some(Box::new(PhysicalRect::new(
+        x,
+        0.0,
+        laid.fragment.rect.width,
+        allocated,
+    )));
+    state.cursor += allocated - env.style.border.top;
+    state.placed_in_flow = true;
+    shift_fragment(&mut laid.fragment, x, y);
+    for container in &mut laid.containers {
+        container.path.insert(0, 0);
+    }
+    state.containers.append(&mut laid.containers);
+    state.children.push(laid.fragment);
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §15.3.12 and CSS 2.2 §10.3.3. Atomic sizing
+/// computes the fit-content width. Position that box as a normal block,
+/// resolving margins against the fieldset's direction and inline size.
+fn legend_inline_inset(
+    legend: &ElementNode<'_>,
+    used: &UsedStyle,
+    env: &BoxEnv<'_>,
+    width: f64,
+) -> Result<f64, LayoutError> {
+    let basis = env.metrics.solved.content;
+    let margin = |value| margin_px(value, used.font_size, used.root_font_size, basis);
+    let left = margin(&used.margin.left);
+    let right = margin(&used.margin.right);
+    let start = left.unwrap_or(0.0);
+    let free = basis - width - start - right.unwrap_or(0.0);
+    let rtl = env.style.direction == ae_text::BaseDirection::Rtl;
+    let offset = if free > 0.0 && (left.is_none() || right.is_none()) {
+        match (left, right) {
+            (None, None) => free * 0.5,
+            (None, Some(_)) => free,
+            _ => 0.0,
+        }
+    } else {
+        let align_right =
+            match crate::used::keyword_of(legend.style, "justify-self", "auto")?.as_str() {
+                "center" => return Ok(start + free * 0.5),
+                "left" => false,
+                "right" => true,
+                "end" | "flex-end" => !rtl,
+                _ => rtl,
+            };
+        if align_right { free } else { 0.0 }
+    };
+    Ok(start + offset)
+}
+
 fn layout_grouped(
     element: &ElementNode<'_>,
     env: &BoxEnv<'_>,
@@ -1155,6 +1288,14 @@ fn layout_grouped(
     let mut run_has_inline = false;
     for (index, child) in element.children.iter().enumerate() {
         if index < skip_until {
+            continue;
+        }
+        if index == 0
+            && element.name == "fieldset"
+            && let Node::Element(legend) = child
+            && legend.name == "legend"
+        {
+            place_rendered_legend(legend, env, state)?;
             continue;
         }
         match classify(child, element, &ctx.inherited)? {
@@ -1226,7 +1367,19 @@ fn layout_grouped(
                 if is_misparented_table(node, &ctx.inherited)? {
                     skip_until = place_anonymous_table_run(element, index, env, exclusions, state)?;
                 } else {
+                    // HTML §15.3.12. Only the fieldset content box receives
+                    // the remaining block size. Its children then resolve
+                    // percentage heights and flex alignment against it.
+                    if element.name == "fieldset" && node.node.is_none() && node.name.is_empty() {
+                        let spill = state.legend.as_ref().map_or(0.0, |legend| {
+                            (legend.height - env.style.border.top).max(0.0)
+                        });
+                        state.fieldset_content_height = env
+                            .child_height_basis()
+                            .map(|height| (height - spill).max(0.0));
+                    }
                     place_block_child(node, index, Some(index), env, exclusions, state)?;
+                    state.fieldset_content_height = None;
                 }
                 if state.break_token.is_some() {
                     break;
@@ -1810,56 +1963,30 @@ fn flush_run(
         }
         return Ok(());
     }
-    let items = std::mem::take(run);
-    let (children, origins) = anonymous_run_children(element, &items);
-    let anon_style = anonymous_style(element.style);
-    let anon = ElementNode {
-        name: "",
-        style: &anon_style,
-        // The wrapper has no box identity of its own, but the run's character
-        // data is `element`'s: carrying its slot here lets the inline formatter
-        // attribute those text fragments. `finish_box` keeps the wrapper's own
-        // fragment anonymous, so element boxes are unaffected.
-        node: element.node,
-        children,
-    };
-    let mut laid = layout_child(&anon, env, exclusions, state, Role::Anonymous, None)?;
-    // The anonymous block's child indexes are not the parent's. Absolute
-    // lookup walks the parent, so restore those indexes before the shift.
-    remap_inline_paths(&mut laid.inline_bounds, &origins);
+    let laid = layout_anonymous_run(element, run, env, exclusions, state)?;
+    run.clear();
     adopt_child(laid, None, Clear::None, env, exclusions, state);
     Ok(())
 }
 
-fn anonymous_run_children<'a>(
-    parent: &'a ElementNode<'a>,
-    items: &[InlineItem<'a>],
-) -> (Vec<Node<'a>>, Vec<usize>) {
-    let mut children = Vec::new();
-    let mut origins = Vec::new();
-    for item in items {
-        if origins.last() == Some(&item.origin) {
-            continue;
-        }
-        let Some(child) = parent.children.get(item.origin) else {
-            continue;
-        };
-        origins.push(item.origin);
-        children.push(child.clone());
-    }
-    (children, origins)
-}
-
-fn remap_inline_paths(bounds: &mut BTreeMap<Vec<usize>, PhysicalRect>, origins: &[usize]) {
-    let taken = std::mem::take(bounds);
-    for (mut path, rect) in taken {
-        if let Some(slot) = path.first_mut()
-            && let Some(origin) = origins.get(*slot)
-        {
-            *slot = *origin;
-        }
-        bounds.insert(path, rect);
-    }
+/// Reuse the flattened run and its original inline paths. Reconstructing
+/// children from the origin index would put an entire mixed inline back
+/// into the anonymous block and repeat the same split indefinitely.
+fn layout_anonymous_run(
+    parent: &ElementNode<'_>,
+    run: &[InlineItem<'_>],
+    env: &BoxEnv<'_>,
+    exclusions: &mut ExclusionSpace,
+    state: &FlowState,
+) -> Result<LaidBox, LayoutError> {
+    let anon_style = anonymous_style(parent.style);
+    let anon = ElementNode {
+        name: "",
+        style: &anon_style,
+        node: parent.node,
+        children: Vec::new(),
+    };
+    layout_child(&anon, env, exclusions, state, Some(run), None)
 }
 
 fn place_block_child(
@@ -1884,7 +2011,7 @@ fn place_block_child(
         None
     };
     let snapshot = exclusions.clone();
-    let mut laid = layout_child(element, env, exclusions, state, Role::InFlow, inner)?;
+    let mut laid = layout_child(element, env, exclusions, state, None, inner)?;
     if inner.is_some() {
         // Spec: CSS Fragmentation 3 §5.2 and §5.4. A continuation is sliced at the
         // break: the margin above the break is truncated instead of repeating at
@@ -1905,15 +2032,8 @@ fn place_block_child(
                 let after_original = exclusions.clone();
                 *exclusions = snapshot.clone();
                 if let Some(limit) = laid.fragment.line_block_end(keep) {
-                    let retried = layout_child_in(
-                        element,
-                        env,
-                        exclusions,
-                        state,
-                        Role::InFlow,
-                        inner,
-                        Some(limit),
-                    )?;
+                    let retried =
+                        layout_child_in(element, env, exclusions, state, None, inner, Some(limit))?;
                     let pulled = retried.line_split.is_some_and(|split| {
                         split.placed <= keep && split.remaining >= used.widows
                     });
@@ -2144,7 +2264,7 @@ fn layout_child(
     env: &BoxEnv<'_>,
     exclusions: &mut ExclusionSpace,
     state: &FlowState,
-    role: Role,
+    run: Option<&[InlineItem<'_>]>,
     resume: Option<&BreakToken>,
 ) -> Result<LaidBox, LayoutError> {
     let fragmentainer = env
@@ -2152,7 +2272,7 @@ fn layout_child(
         .constraint
         .fragmentainer_block_size
         .map(|limit| (limit - state.cursor).max(0.0));
-    layout_child_in(element, env, exclusions, state, role, resume, fragmentainer)
+    layout_child_in(element, env, exclusions, state, run, resume, fragmentainer)
 }
 
 /// Lays out one child with an explicit fragmentainer limit in its own border-box
@@ -2165,7 +2285,7 @@ fn layout_child_in(
     env: &BoxEnv<'_>,
     exclusions: &mut ExclusionSpace,
     state: &FlowState,
-    role: Role,
+    run: Option<&[InlineItem<'_>]>,
     resume: Option<&BreakToken>,
     fragmentainer: Option<f64>,
 ) -> Result<LaidBox, LayoutError> {
@@ -2177,24 +2297,28 @@ fn layout_child_in(
         available_inline: metrics.solved.content,
         available_block: metrics.content_height,
         percentage_inline_basis: metrics.solved.content,
-        percentage_block_basis: metrics
-            .content_height
-            .or(ctx.constraint.percentage_block_basis),
+        percentage_block_basis: env.child_height_basis(),
         bfc_inline_offset: bfc_origin.0 + style.border.left + metrics.padding.left,
         bfc_block_offset: bfc_origin.1 + state.cursor,
         fragmentainer_block_size: fragmentainer,
         scroll_inline: 0.0,
         scroll_block: 0.0,
     };
-    let child_ctx = BlockContext::new(
+    let role = if run.is_some() {
+        Role::Anonymous
+    } else {
+        Role::InFlow
+    };
+    let mut child_ctx = BlockContext::new(
         ctx.fonts,
         &constraint,
         role,
         resume,
         ctx.inherited.child(style),
     );
-    if role == Role::Anonymous {
-        return layout_block(element, &child_ctx, exclusions);
+    child_ctx.forced_content_height = state.fieldset_content_height;
+    if let Some(items) = run {
+        return layout_block_contents(element, &child_ctx, exclusions, Some(items));
     }
     let used = resolve(element.style, &child_ctx.inherited)?;
     if establishes_bfc(&used, Role::InFlow) {
@@ -2387,7 +2511,7 @@ fn finish_box(
         exclusions,
         flow_bottom,
         first,
-        state.break_token.is_some(),
+        &state,
         is_bfc,
     );
     // Spec: CSS 2.2 §8.3.1. A box collapses through when its top and bottom
@@ -2430,7 +2554,11 @@ fn finish_box(
         PhysicalRect::new(0.0, 0.0, border_width, border_height),
         node,
     );
+    if node.is_some() {
+        fragment.box_pseudo = element.style.box_pseudo;
+    }
     fragment.children = state.children;
+    fragment.legend = state.legend;
     record_sticky(&mut fragment, style, ctx);
     let (dx, dy) = relative_shift(
         style,
@@ -2863,7 +2991,10 @@ fn subtree_needs_box(
 /// containing block of absolute and fixed descendants.
 const FIXED_CB_PROPERTIES: [&str; 4] = ["transform", "perspective", "filter", "backdrop-filter"];
 
-fn forms_fixed_containing_block(style: &ComputedStyle) -> bool {
+/// CSS Positioned Layout §2.1. Properties establishing a containing block
+/// for fixed descendants, shared by layout and CSSOM View offset queries.
+#[must_use]
+pub fn forms_fixed_containing_block(style: &ComputedStyle) -> bool {
     FIXED_CB_PROPERTIES
         .iter()
         .any(|property| specified_not_none(style, property))
@@ -3007,6 +3138,7 @@ fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {
 /// exclusion space, or a fragmented measure leaves the position unrecorded.
 fn note_ifc_static_absolutes(
     element: &ElementNode<'_>,
+    items: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &mut FlowState,
@@ -3015,28 +3147,18 @@ fn note_ifc_static_absolutes(
         return Ok(());
     }
     let inherited = env.ctx.inherited.child(env.style);
-    let mut preceding = Vec::new();
     for (index, child) in element.children.iter().enumerate() {
-        match child {
-            Node::Text(_) => preceding.push(child.clone()),
-            Node::Element(node) => {
-                let used = resolve(node.style, &inherited)?;
-                if used.display == Display::None {
-                    continue;
-                }
-                if used.float_side.is_some() && !used.position.is_out_of_flow() {
-                    return Ok(());
-                }
-                if used.position.is_out_of_flow() {
-                    if static_block(&used) {
-                        record_static_after(
-                            index, &used, element, &preceding, env, exclusions, state,
-                        )?;
-                    }
-                    continue;
-                }
-                preceding.push(child.clone());
-            }
+        let Node::Element(node) = child else { continue };
+        let used = resolve(node.style, &inherited)?;
+        if used.display == Display::None {
+            continue;
+        }
+        if used.float_side.is_some() && !used.position.is_out_of_flow() {
+            return Ok(());
+        }
+        if used.position.is_out_of_flow() && static_block(&used) {
+            let end = items.partition_point(|item| item.origin < index);
+            record_static_after(index, &used, element, &items[..end], env, exclusions, state)?;
         }
     }
     Ok(())
@@ -3066,8 +3188,7 @@ fn note_grouped_static(
     if !used.position.is_out_of_flow() || !static_block(&used) {
         return Ok(());
     }
-    let (preceding, _) = anonymous_run_children(parent, run);
-    record_static_after(index, &used, parent, &preceding, env, exclusions, state)
+    record_static_after(index, &used, parent, run, env, exclusions, state)
 }
 
 /// `position` is absolute or fixed, so the hypothetical box is block-level.
@@ -3086,7 +3207,7 @@ fn record_static_after(
     index: usize,
     used: &UsedStyle,
     parent: &ElementNode<'_>,
-    preceding: &[Node<'_>],
+    preceding: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &mut FlowState,
@@ -3110,7 +3231,7 @@ fn record_static_after(
 /// where it was.
 fn flow_after_preceding(
     parent: &ElementNode<'_>,
-    preceding: &[Node<'_>],
+    preceding: &[InlineItem<'_>],
     env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &FlowState,
@@ -3120,21 +3241,7 @@ fn flow_after_preceding(
     probe.placed_in_flow = state.placed_in_flow;
     probe.saw_line = state.saw_line;
     let mut probe_exclusions = exclusions.clone();
-    let anon_style = anonymous_style(parent.style);
-    let anon = ElementNode {
-        name: "",
-        style: &anon_style,
-        node: parent.node,
-        children: preceding.to_vec(),
-    };
-    let laid = layout_child(
-        &anon,
-        env,
-        &mut probe_exclusions,
-        &probe,
-        Role::Anonymous,
-        None,
-    )?;
+    let laid = layout_anonymous_run(parent, preceding, env, &mut probe_exclusions, &probe)?;
     adopt_child(laid, None, Clear::None, env, &probe_exclusions, &mut probe);
     Ok(probe)
 }
@@ -3677,9 +3784,10 @@ fn border_box_height(
     exclusions: &ExclusionSpace,
     flow_bottom: f64,
     first: bool,
-    open_end: bool,
+    state: &FlowState,
     is_bfc: bool,
 ) -> f64 {
+    let open_end = state.break_token.is_some();
     let border_bottom = if open_end { 0.0 } else { style.border.bottom };
     let padding_bottom = if open_end {
         0.0
@@ -3708,8 +3816,12 @@ fn border_box_height(
         height = height.min(max + style.border.vertical() + metrics.padding.vertical());
     }
     let min_border = metrics.min_height + style.border.vertical() + metrics.padding.vertical();
-    height = height.max(min_border);
-    height
+    // HTML §15.3.12. The legend allocation cannot yield a negative
+    // content box even when it exceeds a definite fieldset height.
+    if let Some(legend) = &state.legend {
+        height = height.max(legend.height + metrics.padding.vertical() + border_bottom);
+    }
+    height.max(min_border)
 }
 
 fn inline_items<'a>(
@@ -3746,36 +3858,6 @@ fn inline_items<'a>(
         }
     }
     Ok(items)
-}
-
-fn intrinsic_inline(
-    element: &ElementNode<'_>,
-    fonts: &FontSet,
-    inherited: &Inherited,
-) -> Result<(f64, f64), LayoutError> {
-    let used = resolve(element.style, inherited)?;
-    let mut min_content = 0.0_f64;
-    let mut max_content = 0.0_f64;
-    for child in &element.children {
-        match child {
-            Node::Text(text) => {
-                let (min, max) = inline::measure_text(text, &used, fonts)?;
-                min_content = min_content.max(min);
-                max_content += max;
-            }
-            Node::Element(nested) => {
-                let nested_used = resolve(nested.style, &inherited.child(&used))?;
-                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
-                    continue;
-                }
-                let (min, max) = intrinsic_inline(nested, fonts, &inherited.child(&used))?;
-                min_content = min_content.max(min);
-                max_content = max_content.max(max);
-            }
-        }
-    }
-    let extra = used.border.horizontal();
-    Ok((min_content + extra, max_content + extra))
 }
 
 fn resume_index(token: Option<&BreakToken>) -> usize {
@@ -3991,7 +4073,7 @@ pub(crate) fn content_intrinsic(
     }
 }
 
-fn margin_box_intrinsic(
+pub(crate) fn margin_box_intrinsic(
     element: &ElementNode<'_>,
     used: &UsedStyle,
     fonts: &FontSet,
@@ -4002,7 +4084,7 @@ fn margin_box_intrinsic(
         let outer = content + extra;
         return Ok((outer, outer));
     }
-    let (min, max) = content_intrinsic(element, fonts, inherited)?;
+    let (min, max) = crate::flex::inline_intrinsic(element, fonts, inherited)?;
     Ok((min + extra, max + extra))
 }
 

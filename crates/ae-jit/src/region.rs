@@ -2,13 +2,16 @@
 //!
 //! Spec: SPEC.md §14 (Tier 1 baseline templates, bidirectional OSR/deopt).
 //!
-//! The baseline publishes one region per script: the longest straight-line
-//! *suffix* of the entry function that the [`crate::Shape`] lowering accepts.
+//! Each program publishes one guarded region. Baseline planning accepts a
+//! prefix or a value-producing run as well as a returning suffix. Peak
+//! planning searches for a region that feeds the function's own `Return`.
 //! A suffix may read registers the interpreter already produced (a function
 //! prefix or an earlier statement), so those registers become guard inputs
 //! instead of being refused:
 //!
-//! * a value operand must be an exact int32 (`Guard::Int32`);
+//! * an arithmetic operand must be an exact int32 (`Guard::Int32`);
+//! * a returned predicate may compare primitive strings or numbers for strict
+//!   equality as its return value (`Guard::StrictEquality`);
 //! * a `GetProp` base must be a plain object whose own data property is an
 //!   exact int32 (`Guard::OwnInt32Property`); a non-plain receiver, an accessor,
 //!   a missing own property, or a wider value bails out and Tier 0 performs the
@@ -38,8 +41,8 @@
 //! `Return` are if-converted: both arms are planned from the same entry state,
 //! and a register whose value differs at the join becomes a branchless
 //! [`crate::Shape::select_node`] over the branch predicate. A comparison lowers
-//! to an internal `0`/`1`; it is legal inside arithmetic, and a region that
-//! would return it refuses with [`UnsupportedReason::BooleanResult`]. Every
+//! to an internal `0`/`1`. Arithmetic consumes it directly. A Boolean
+//! live-out carries a result tag so the VM can restore its type. Every
 //! guard a branch makes control-dependent is anchored at the region's first
 //! instruction with an empty safepoint, so a failing guard replays the whole
 //! region in Tier 0 whatever path the branch would have taken. A branch region
@@ -53,13 +56,17 @@
 //! one `fsub` (see `int32_to_float` in the crate root), and a runtime value whose
 //! range is not proven inside int32 is refused. Division is
 //! IEEE-754 and therefore exactly ECMAScript division for every pair, including
-//! a zero divisor, both infinities, `-0`, and subnormals. Remainder is published
-//! only when `ae-codegen` proves the division expansion reproduces the exact
-//! remainder of that constant pair; otherwise the plan is
-//! [`UnsupportedReason::InexactRemainder`] and Tier 0 runs, so `1e308 % 3` never
-//! becomes a wrong `2`. A comparison is emitted only in the exact int32 domain
-//! (integer sign arithmetic); a binary64 comparison, and a `ToInt32` of a
-//! runtime binary64, have no exact straight-line encoding and are typed deopts.
+//! a zero divisor, both infinities, `-0`, and subnormals.
+//!
+//! Spec: ECMA-262 §6.1.6.1.6 (`Number::remainder`). For two proven int32s,
+//! [`crate::int32_remainder`] truncates the quotient to i64, computes the
+//! remainder exactly, and restores the dividend sign on zero. A zero divisor
+//! yields NaN. Other binary64 pairs require a constant-pair proof from
+//! `ae-codegen` or return [`UnsupportedReason::InexactRemainder`].
+//!
+//! Runtime ordering requires the exact int32 domain. Returned strict
+//! comparisons can also compare canonical binary64 keys or exact UTF-16
+//! words. Neither key representation may enter arithmetic or `ToInt32`.
 //!
 //! Anything outside that shape is a typed [`UnsupportedReason`]; nothing is
 //! approximated silently. Dead pure instructions are dropped before lowering
@@ -135,9 +142,8 @@ pub enum UnsupportedReason {
     },
     /// The leaf needs more integer arguments than the baseline ABI provides.
     TooManyArguments,
-    /// Binary64 remainder whose operand pair the `fdiv`/`frintz`/`fmul`/`fsub`
-    /// expansion cannot reproduce exactly. The region stays interpreted; a
-    /// remainder is never published as an approximation.
+    /// Remainder outside the proven int32 path whose binary64 expansion
+    /// cannot be certified for this operand pair. Tier 0 computes it.
     InexactRemainder {
         /// Bytecode `pc` of the region's terminating `Return`.
         pc: u32,
@@ -154,12 +160,6 @@ pub enum UnsupportedReason {
         /// Bytecode `pc`.
         pc: u32,
     },
-    /// The region would publish a comparison's internal `0`/`1`, but JavaScript
-    /// observes a Boolean. Tier 0 produces the Boolean.
-    BooleanResult {
-        /// Bytecode `pc` of the region's final `Return`.
-        pc: u32,
-    },
     /// The lowering refuses this exact combination (for example a runtime
     /// operand feeding a float op, which has no value guard).
     Lowering {
@@ -173,8 +173,8 @@ pub enum UnsupportedReason {
         pc: u32,
     },
     /// A `Call` outside the frame-elision subset: a method, construct, or eval
-    /// call, a callee that is not statically a small arrow leaf, or an argument
-    /// sequence or callee body that is not a straight-line int32 computation.
+    /// call, a callee without a known candidate, or a body or argument
+    /// expression that cannot be expressed as a guarded arithmetic leaf.
     CallNotInlined {
         /// Bytecode `pc` of the `Call`.
         pc: u32,
@@ -225,9 +225,6 @@ impl fmt::Display for UnsupportedReason {
                     "integer op at pc {pc} is outside the exact i64 domain"
                 )
             }
-            Self::BooleanResult { pc } => {
-                write!(formatter, "region returns a Boolean comparison at pc {pc}")
-            }
             Self::Lowering { pc } => write!(formatter, "lowering refused the op at pc {pc}"),
             Self::RecursiveCall { pc } => write!(formatter, "call at pc {pc} targets the caller"),
             Self::CallNotInlined { pc } => write!(formatter, "call at pc {pc} is not inlinable"),
@@ -244,8 +241,15 @@ pub(crate) struct RegionPlan {
     pub(crate) leaf: Leaf,
 }
 
-/// Longest supported suffix of `func`, or the first reason the whole-entry
-/// function is not a region.
+/// Which resume points a tier can publish. Apply this during the search so a
+/// partial region cannot hide a later candidate that computes the return value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goal {
+    AnyResume,
+    FunctionReturn,
+}
+
+/// First supported baseline region of `func`.
 ///
 /// `function` is the compiled function index the plan refers to; the runtime
 /// rebases it to the linked program before running.
@@ -254,36 +258,108 @@ pub(crate) fn plan(
     func: &ByteFunc,
     constants: &[Constant],
 ) -> Result<RegionPlan, UnsupportedReason> {
+    plan_for(function, func, constants, Goal::AnyResume)
+}
+
+/// Baseline return template. The VM evaluates the operands, including
+/// any observable reads, before the guard. Only a single operation directly
+/// producing the returned value can run here. No inlining or branch folding.
+pub(crate) fn baseline_return(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+) -> Option<RegionPlan> {
+    for (pc, pair) in func.ops.windows(2).enumerate() {
+        if let [Op::Bin { dst, .. } | Op::Un { dst, .. }, Op::Return { src }] = pair
+            && dst == src
+            && let Some(plan) = strict_return(function, func, pc)
+                .or_else(|| suffix_linear(function, func, constants, pc).ok())
+        {
+            return Some(plan);
+        }
+    }
+    None
+}
+
+/// Spec: ECMA-262 §13.11.1. The two operands are already live at the
+/// comparison. Keep the VM's original reads (including any getters) and
+/// resume at the operator if either register is outside the guard domain.
+fn strict_return(function: u32, func: &ByteFunc, pc: usize) -> Option<RegionPlan> {
+    let [
+        Op::Bin {
+            dst,
+            op,
+            left,
+            right,
+        },
+        Op::Return { src },
+        ..,
+    ] = func.ops.get(pc..)?
+    else {
+        return None;
+    };
+    if dst != src {
+        return None;
+    }
+    let negated = match *op {
+        ae_js_bytecode::BIN_SEQ => false,
+        ae_js_bytecode::BIN_SNE => true,
+        _ => return None,
+    };
+    let mut shape = Shape::region(1, vec![None], Vec::new(), Vec::new());
+    if !shape.key_equality(0, 0, 1, negated) {
+        return None;
+    }
+    let result = shape.read(0)?;
+    let leaf = shape.build(result)?;
+    let region = Tier1Region {
+        function,
+        start_pc: pc_of(pc),
+        return_pc: pc_of(pc + 1),
+        return_register: *dst,
+        result: shape.result_kind(result),
+        args: u32::from(leaf.func.arg_count()),
+        guards: vec![GuardSite {
+            pc: pc_of(pc),
+            guard: Guard::StrictEquality {
+                left: ValueSource::Register(*left),
+                right: ValueSource::Register(*right),
+                first_arg: 0,
+                negated,
+            },
+            slots: Vec::new(),
+        }],
+        stores: Vec::new(),
+    };
+    Some(RegionPlan { region, leaf })
+}
+
+/// Search for the earliest suffix or eligible prefix, then try value regions.
+pub(crate) fn plan_for(
+    function: u32,
+    func: &ByteFunc,
+    constants: &[Constant],
+    goal: Goal,
+) -> Result<RegionPlan, UnsupportedReason> {
     let mut first = None;
-    let mut start = 0_usize;
-    while start < func.ops.len() {
-        match suffix(function, func, constants, start) {
+    for start in 0..func.ops.len() {
+        let reason = match suffix(function, func, constants, start, goal) {
             Ok(plan) => return Ok(plan),
-            Err(suffix_reason) => {
-                // A prefix that ends at an `ArgMark` computes an argument
-                // value and lets the interpreter perform the call. It is the
-                // partial-region form: one register written, resume at the
-                // mark.
-                if let Ok(plan) = prefix(function, func, constants, start) {
-                    return Ok(plan);
-                }
-                let reason = suffix_reason;
-                // The prefix attempt may start inside the span a suffix
-                // refusal would jump over, so every candidate advances by one
-                // pc. Function bodies are small and the planner runs once per
-                // function.
-                let jump = start + 1;
-                // Report the most specific refusal seen, not merely the first
-                // candidate's: a `GetName` prefix is a coarser reason than the
-                // arithmetic the trailing region itself refused.
-                if first
-                    .as_ref()
-                    .is_none_or(|first| specificity(&reason) > specificity(first))
-                {
-                    first = Some(reason);
-                }
-                start = jump.max(start + 1);
-            }
+            Err(reason) => reason,
+        };
+        // Prefixes resume before a binding write or argument construction.
+        if goal == Goal::AnyResume
+            && let Ok(plan) = prefix(function, func, constants, start)
+        {
+            return Ok(plan);
+        }
+        // A refused arithmetic operation explains more than an earlier
+        // unsupported binding read.
+        if first
+            .as_ref()
+            .is_none_or(|prior| specificity(&reason) > specificity(prior))
+        {
+            first = Some(reason);
         }
     }
     // Phase 2: mid-function value regions. Phase 1 found nothing anywhere
@@ -298,26 +374,17 @@ pub(crate) fn plan(
     // always completes, while a guard may bail), then the later start: it
     // skips fewer ops and never duplicates a binding read Tier 0 just
     // performed.
-    if let Some(live) = value_live_in(func) {
-        let mut best: Option<RegionPlan> = None;
-        for start in 0..func.ops.len() {
-            if let Ok(plan) = value_region(function, func, constants, start, &live) {
-                // The longest run from one start already won inside
-                // `value_region`; across starts prefer fewer guards, and
-                // among those the later start.
-                let better = best.as_ref().is_none_or(|current: &RegionPlan| {
-                    plan.region.guards.len() < current.region.guards.len()
-                        || (plan.region.guards.len() == current.region.guards.len()
-                            && plan.region.start_pc > current.region.start_pc)
-                });
-                if better {
-                    best = Some(plan);
-                }
-            }
-        }
-        if let Some(plan) = best {
-            return Ok(plan);
-        }
+    if let Some(live) = value_live_in(func, goal)
+        && let Some(plan) = (0..func.ops.len())
+            .filter_map(|start| value_region(function, func, constants, start, &live).ok())
+            .min_by_key(|plan| {
+                (
+                    plan.region.guards.len(),
+                    std::cmp::Reverse(plan.region.start_pc),
+                )
+            })
+    {
+        return Ok(plan);
     }
     Err(first.unwrap_or(UnsupportedReason::NoRegion))
 }
@@ -328,9 +395,7 @@ pub(crate) fn plan(
 /// an arithmetic refusal from the longest candidate is the most.
 fn specificity(reason: &UnsupportedReason) -> u8 {
     match reason {
-        UnsupportedReason::IntegerRange { .. }
-        | UnsupportedReason::BooleanResult { .. }
-        | UnsupportedReason::InexactRemainder { .. } => 3,
+        UnsupportedReason::IntegerRange { .. } | UnsupportedReason::InexactRemainder { .. } => 3,
         UnsupportedReason::DeferredStore { .. }
         | UnsupportedReason::GuardAfterComputation { .. }
         | UnsupportedReason::Lowering { .. } => 2,
@@ -381,7 +446,9 @@ fn effect(op: &Op, pc: usize) -> Result<Effect, UnsupportedReason> {
     let mut effect = Effect::new();
     match *op {
         Op::Nop => {}
-        Op::LoadConst { dst, .. } | Op::LoadArg { dst, .. } => effect.write = Some(dst),
+        Op::LoadConst { dst, .. } | Op::LoadBool { dst, .. } | Op::LoadArg { dst, .. } => {
+            effect.write = Some(dst);
+        }
         Op::Move { dst, src } | Op::Un { dst, src, .. } => {
             effect.value.push(src);
             effect.write = Some(dst);
@@ -558,6 +625,7 @@ fn suffix(
     func: &ByteFunc,
     constants: &[Constant],
     start: usize,
+    goal: Goal,
 ) -> Result<RegionPlan, UnsupportedReason> {
     let end = extent(func, start)?;
     let branching = func.ops.get(start..=end).is_some_and(|ops| {
@@ -565,7 +633,12 @@ fn suffix(
             .any(|op| matches!(op, Op::Jump { .. } | Op::JumpIf { .. }))
     });
     if branching {
-        return suffix_branch(function, func, constants, start, end);
+        return suffix_branch(function, func, constants, start, end, goal);
+    }
+    if goal == Goal::FunctionReturn
+        && let Some(plan) = strict_return(function, func, start)
+    {
+        return Ok(plan);
     }
     match suffix_linear(function, func, constants, start) {
         Ok(plan) => Ok(plan),
@@ -574,7 +647,7 @@ fn suffix(
         // exactly. The branch planner's anchored guards do that, so a straight
         // line still compiles when its live-in is first read after arithmetic.
         Err(UnsupportedReason::GuardAfterComputation { .. }) => {
-            suffix_branch(function, func, constants, start, end)
+            suffix_branch(function, func, constants, start, end, goal)
         }
         Err(reason) => Err(reason),
     }
@@ -749,6 +822,13 @@ fn suffix_linear(
 
         // Writes.
         match op {
+            Op::LoadBool { dst, value } => {
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                provenance[slot] = Some(SnapshotValue::Boolean(*value));
+                mark_defined(&mut defined, *dst);
+            }
             Op::LoadConst { dst, idx } => {
                 let Some(constant) = constants.get(usize::try_from(*idx).unwrap_or(usize::MAX))
                 else {
@@ -831,18 +911,12 @@ fn suffix_linear(
         }
     }
 
-    // A lone `Return` (guarding the value some other instruction produced) is
-    // not a baseline region: the tier must replace arithmetic, a property read,
-    // or a property write, otherwise `emit`/`run` would report compilation for
-    // every function.
-    let replaces_operation = kept.iter().enumerate().any(|(offset, keep)| {
-        *keep
-            && matches!(
-                ops[offset],
-                Op::Bin { .. } | Op::Un { .. } | Op::GetProp { .. } | Op::SetProp { .. }
-            )
-    });
-    if !replaces_operation {
+    // A real deferred store is itself an operation. Otherwise the value
+    // returned by the machine code must come from an operation in this run.
+    let Some(Op::Return { src }) = ops.last() else {
+        return Err(UnsupportedReason::NoRegion);
+    };
+    if store.is_none() && !computed_output(ops, *src) {
         return Err(UnsupportedReason::NoRegion);
     }
 
@@ -923,11 +997,6 @@ fn suffix_linear(
             pc: pc_of(start + ops.len() - 1),
         });
     };
-    if shape.is_boolean(symbol) {
-        return Err(UnsupportedReason::BooleanResult {
-            pc: pc_of(start + ops.len() - 1),
-        });
-    }
     let Some(leaf) = shape.build(symbol) else {
         return Err(UnsupportedReason::Lowering {
             pc: pc_of(start + ops.len() - 1),
@@ -949,6 +1018,36 @@ fn suffix_linear(
         stores,
     };
     Ok(RegionPlan { region, leaf })
+}
+
+/// Trace the actual result through straight-line copies, including the
+/// script completion slot. Only the last definition of each register can
+/// contribute. A dead operation before a bare name, argument, or literal
+/// does not authorize a leaf that merely returns that unrelated load.
+fn computed_output(ops: &[Op], register: u32) -> bool {
+    let mut needed = Some(register);
+    for op in ops.iter().rev() {
+        match *op {
+            Op::Move { dst, src } if needed == Some(dst) => needed = Some(src),
+            Op::LoadCompletion { dst } if needed == Some(dst) => needed = None,
+            Op::SetCompletion { src } if needed.is_none() => needed = Some(src),
+            Op::Bin { dst, .. } | Op::Un { dst, .. } | Op::GetProp { dst, .. }
+                if needed == Some(dst) =>
+            {
+                return true;
+            }
+            Op::LoadConst { dst, .. }
+            | Op::LoadBool { dst, .. }
+            | Op::LoadArg { dst, .. }
+            | Op::GetName { dst, .. }
+                if needed == Some(dst) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Plans a straight-line prefix ending at an `ArgMark`.
@@ -1067,6 +1166,9 @@ fn prefix(
     let Some(register) = last else {
         return Err(UnsupportedReason::NoRegion);
     };
+    if !computed_output(ops, register) {
+        return Err(UnsupportedReason::NoRegion);
+    }
     // A binding write must consume exactly the value this prefix computed;
     // otherwise resuming there would store a register the region did not write.
     if let Some(op) = func.ops.get(end) {
@@ -1086,11 +1188,6 @@ fn prefix(
             pc: pc_of(end.saturating_sub(1)),
         });
     };
-    if shape.is_boolean(symbol) {
-        return Err(UnsupportedReason::BooleanResult {
-            pc: pc_of(end.saturating_sub(1)),
-        });
-    }
     let Some(leaf) = shape.build(symbol) else {
         return Err(UnsupportedReason::Lowering {
             pc: pc_of(end.saturating_sub(1)),
@@ -1125,6 +1222,7 @@ fn prefix_write(op: &Op) -> Option<u32> {
         Op::Un { dst, .. }
         | Op::Bin { dst, .. }
         | Op::Move { dst, .. }
+        | Op::LoadBool { dst, .. }
         | Op::LoadConst { dst, .. } => Some(*dst),
         _ => None,
     }
@@ -1188,7 +1286,10 @@ fn footprint(op: &Op, constants: &[Constant]) -> Footprint {
         | Op::DeleteName { dst, .. }
         | Op::GetName { dst, .. } => {
             footprint.writes.push(dst);
-            footprint.include = matches!(op, Op::LoadArg { .. } | Op::GetName { .. });
+            footprint.include = matches!(
+                op,
+                Op::LoadArg { .. } | Op::GetName { .. } | Op::LoadBool { .. }
+            );
         }
         Op::SetCompletion { src }
         | Op::SetName { src, .. }
@@ -1387,6 +1488,13 @@ fn footprint(op: &Op, constants: &[Constant]) -> Footprint {
     footprint
 }
 
+/// At a function exit the return operand is the sole live register. Other
+/// resume points require a dataflow analysis of every possible successor.
+enum LiveOut {
+    Return,
+    AtResume(Vec<Vec<bool>>),
+}
+
 /// Live-in registers at every `pc`: a register whose value at `pc` may be
 /// read later. `None` refuses value regions for the whole function: a `try`
 /// family op (handlers observe registers outside linear flow), an async or
@@ -1395,7 +1503,7 @@ fn footprint(op: &Op, constants: &[Constant]) -> Footprint {
 /// Over-approximating liveness only refuses candidates; under-approximating
 /// would let Tier 0 re-read a stale skipped write, so every successor edge
 /// (jumps, iterator exits, `try` is refused above) joins with a union.
-fn value_live_in(func: &ByteFunc) -> Option<Vec<Vec<bool>>> {
+fn value_live_in(func: &ByteFunc, goal: Goal) -> Option<LiveOut> {
     if func.is_async || func.is_generator {
         return None;
     }
@@ -1406,6 +1514,9 @@ fn value_live_in(func: &ByteFunc) -> Option<Vec<Vec<bool>>> {
         )
     }) {
         return None;
+    }
+    if goal == Goal::FunctionReturn {
+        return Some(LiveOut::Return);
     }
     let len = func.ops.len();
     // Size the sets by the largest register index any footprint names. Real
@@ -1489,7 +1600,7 @@ fn value_live_in(func: &ByteFunc) -> Option<Vec<Vec<bool>>> {
             }
         }
         if !changed {
-            return Some(live_in);
+            return Some(LiveOut::AtResume(live_in));
         }
     }
     None
@@ -1520,7 +1631,7 @@ fn value_region(
     func: &ByteFunc,
     constants: &[Constant],
     start: usize,
-    live: &[Vec<bool>],
+    live: &LiveOut,
 ) -> Result<RegionPlan, UnsupportedReason> {
     let bound = func.ops.len();
     // Extend the pure run. The first op must be includable, and the run must
@@ -1539,6 +1650,16 @@ fn value_region(
     if end == start {
         return Err(UnsupportedReason::NoRegion);
     }
+    let LiveOut::AtResume(live) = live else {
+        // Return is outside the pure run, so only its very end can qualify.
+        let Some(Op::Return { src }) = func.ops.get(end) else {
+            return Err(UnsupportedReason::NoRegion);
+        };
+        if !written_in(func, constants, start, end, *src) {
+            return Err(UnsupportedReason::NoRegion);
+        }
+        return lower_value_region(function, func, constants, start, end, *src);
+    };
     // Longest valid resume first: every register the run wrote that is live
     // at the resume point must be exactly one register, the live-out. A
     // shorter resume is attempted when a longer one fails to lower, so an
@@ -1666,14 +1787,7 @@ fn lower_value_region(
     let Some(ops) = func.ops.get(start..resume) else {
         return Err(UnsupportedReason::NoRegion);
     };
-    // The lowered range must replace a value Tier 0 would compute
-    // (arithmetic, a guarded read, or a guarded property read): a run of
-    // bare loads guards without compiling, and the tier must never report
-    // compilation for every function.
-    if !ops
-        .iter()
-        .any(|op| matches!(op, Op::Bin { .. } | Op::Un { .. } | Op::GetProp { .. }))
-    {
+    if !computed_output(ops, return_register) {
         return Err(UnsupportedReason::NoRegion);
     }
     let entry = pc_of(start);
@@ -1695,6 +1809,15 @@ fn lower_value_region(
         let pc = pc_of(index);
         match op {
             Op::Nop => {}
+            Op::LoadBool { dst, .. } => {
+                if !in_bounds(*dst, bound) {
+                    return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
+                }
+                let slot = usize::try_from(*dst).unwrap_or(usize::MAX);
+                strings[slot] = None;
+                string_pc[slot] = None;
+                defined[slot] = true;
+            }
             Op::LoadConst { dst, idx } => {
                 if !in_bounds(*dst, bound) {
                     return Err(UnsupportedReason::RegisterOutOfRange { pc, register: *dst });
@@ -1906,9 +2029,6 @@ fn lower_value_region(
     let Some(symbol) = shape.read(return_register) else {
         return Err(UnsupportedReason::Lowering { pc: entry });
     };
-    if shape.is_boolean(symbol) {
-        return Err(UnsupportedReason::BooleanResult { pc: entry });
-    }
     let Some(leaf) = shape.build(symbol) else {
         return Err(UnsupportedReason::Lowering { pc: entry });
     };
@@ -1962,6 +2082,8 @@ struct BranchPlanner<'a> {
     shape: Shape,
     guards: Vec<GuardSite>,
     next_arg: u32,
+    /// Only one returned comparison may drive a streaming leaf.
+    allow_equality: bool,
     provenance: Vec<Option<SnapshotValue>>,
     /// Still on the straight-line entry path (no branch has been inverted).
     entry_path: bool,
@@ -1984,6 +2106,7 @@ impl<'a> BranchPlanner<'a> {
         constants: &'a [Constant],
         start: usize,
         end: usize,
+        goal: Goal,
     ) -> Self {
         let bound = func.ops.len();
         Self {
@@ -1995,6 +2118,7 @@ impl<'a> BranchPlanner<'a> {
             shape: Shape::region(bound, vec![None; bound], Vec::new(), Vec::new()),
             guards: Vec::new(),
             next_arg: 0,
+            allow_equality: goal == Goal::FunctionReturn,
             provenance: vec![None; bound],
             entry_path: true,
             computed: false,
@@ -2017,17 +2141,20 @@ impl<'a> BranchPlanner<'a> {
         };
         let return_register = *src;
         let value = self.merge_returns()?;
-        if self.shape.is_boolean(value) {
-            return Err(UnsupportedReason::BooleanResult {
-                pc: pc_of(self.end),
-            });
-        }
         self.shape.set_returned(value);
         let Some(leaf) = self.shape.build(value) else {
             return Err(UnsupportedReason::Lowering {
                 pc: pc_of(self.end),
             });
         };
+        // A constant predicate can eliminate a whole arm during lowering.
+        // Never publish a streaming pair with no argument slots in the leaf.
+        if self.guards.iter().any(|site| {
+            matches!(site.guard, Guard::StrictEquality { first_arg, .. }
+                if first_arg + 1 >= u32::from(leaf.func.arg_count()))
+        }) {
+            return Err(UnsupportedReason::NoRegion);
+        }
         let region = Tier1Region {
             function: self.function,
             start_pc: pc_of(self.start),
@@ -2128,6 +2255,9 @@ impl<'a> BranchPlanner<'a> {
                     self.shape.put_cells(state);
                     pc = continuation;
                 }
+                Op::GetName { .. } if self.allow_equality && self.returned_equality(pc, hi)? => {
+                    pc += 3;
+                }
                 other => {
                     self.record(pc, &other)?;
                     pc += 1;
@@ -2135,6 +2265,70 @@ impl<'a> BranchPlanner<'a> {
             }
         }
         Ok(Some(self.shape.take_cells()))
+    }
+
+    /// Spec: ECMA-262 §13.11.1. Fuse a pair of name reads used only
+    /// for the returned strict comparison. A short-circuit arm copies its
+    /// result into the join register before the common Return. Thus no
+    /// other operation can consume the word keys or transform the verdict.
+    fn returned_equality(&mut self, pc: usize, hi: usize) -> Result<bool, UnsupportedReason> {
+        let Some(
+            [
+                Op::GetName {
+                    dst: a,
+                    name: first,
+                },
+                Op::GetName {
+                    dst: b,
+                    name: second,
+                },
+                Op::Bin {
+                    dst,
+                    op,
+                    left,
+                    right,
+                },
+                tail @ ..,
+            ],
+        ) = self.ops.get(pc..=self.end)
+        else {
+            return Ok(false);
+        };
+        if pc + 3 > hi || a == b || a != left || b != right {
+            return Ok(false);
+        }
+        let negated = match *op {
+            ae_js_bytecode::BIN_SEQ => false,
+            ae_js_bytecode::BIN_SNE => true,
+            _ => return Ok(false),
+        };
+        let returns = match tail {
+            [Op::Return { src }, ..] => src == dst,
+            [Op::Move { dst: join, src }, Op::Return { src: result }, ..] => {
+                pc + 4 <= hi && src == dst && join == result
+            }
+            _ => false,
+        };
+        if !returns {
+            return Ok(false);
+        }
+        let lhs = self.argument()?;
+        let rhs = self.argument()?;
+        self.guards.push(GuardSite {
+            pc: pc_of(self.start),
+            guard: Guard::StrictEquality {
+                left: ValueSource::Name(*first),
+                right: ValueSource::Name(*second),
+                first_arg: u32::from(lhs),
+                negated,
+            },
+            slots: Vec::new(),
+        });
+        self.allow_equality = false;
+        if !self.shape.key_equality(*dst, lhs, rhs, negated) {
+            return Err(UnsupportedReason::Lowering { pc: pc_of(pc) });
+        }
+        Ok(true)
     }
 
     /// Classifies a `JumpIf` as an if/else diamond or a one-armed conditional,
@@ -2273,6 +2467,18 @@ impl<'a> BranchPlanner<'a> {
         let pc32 = pc_of(pc);
         match op {
             Op::Nop => return Ok(()),
+            Op::LoadBool { dst, value } => {
+                if !self.shape.record_region(pc, op, self.constants) {
+                    return Err(lowering_refusal(pc32, op));
+                }
+                if self.entry_path {
+                    let index = usize::try_from(*dst).unwrap_or(usize::MAX);
+                    if let Some(slot) = self.provenance.get_mut(index) {
+                        *slot = Some(SnapshotValue::Boolean(*value));
+                    }
+                }
+                return Ok(());
+            }
             Op::LoadConst { dst, idx } => {
                 if !self.shape.record_region(pc, op, self.constants) {
                     return Err(lowering_refusal(pc32, op));
@@ -2291,6 +2497,39 @@ impl<'a> BranchPlanner<'a> {
                             Some(Constant::Wtf16(_) | Constant::BigInt(_)) | None => None,
                         };
                     }
+                }
+                return Ok(());
+            }
+            // Entry-path names are cheaper as live-in registers. A read in
+            // either arm must instead be guarded before the branch. No
+            // accepted operation can mutate a binding, so repeated reads of
+            // the same name share one argument. A missing name, getter, TDZ
+            // or dynamic scope replays only the path Tier 0 actually takes.
+            Op::GetName { dst, name } if !self.entry_path => {
+                let source = ValueSource::Name(*name);
+                let existing = self.guards.iter().find_map(|site| match site.guard {
+                    Guard::Int32 {
+                        source: guarded,
+                        arg,
+                    } if guarded == source => Some(arg),
+                    _ => None,
+                });
+                let arg = if let Some(index) = existing {
+                    u8::try_from(index).map_err(|_| UnsupportedReason::TooManyArguments)?
+                } else {
+                    let arg = self.argument()?;
+                    self.guards.push(GuardSite {
+                        pc: pc_of(self.start),
+                        guard: Guard::Int32 {
+                            source,
+                            arg: u32::from(arg),
+                        },
+                        slots: Vec::new(),
+                    });
+                    arg
+                };
+                if !self.shape.write(*dst, Sym::Arg(arg)) {
+                    return Err(UnsupportedReason::Lowering { pc: pc32 });
                 }
                 return Ok(());
             }
@@ -2413,6 +2652,7 @@ fn suffix_branch(
     constants: &[Constant],
     start: usize,
     end: usize,
+    goal: Goal,
 ) -> Result<RegionPlan, UnsupportedReason> {
     let replaces = func.ops.get(start..=end).is_some_and(|ops| {
         ops.iter().any(|op| {
@@ -2425,7 +2665,7 @@ fn suffix_branch(
     if !replaces {
         return Err(UnsupportedReason::NoRegion);
     }
-    BranchPlanner::new(function, func, constants, start, end).plan()
+    BranchPlanner::new(function, func, constants, start, end, goal).plan()
 }
 
 /// A property store the region defers until after its leaf returns.
@@ -2520,7 +2760,7 @@ pub(crate) fn compile(plan: &RegionPlan) -> Result<ae_codegen::CompiledCode, Uns
 #[cfg(test)]
 mod tests {
     use super::{
-        UnsupportedReason, compile, extent, plan, suffix_branch, value_live_in, value_region,
+        Goal, UnsupportedReason, compile, extent, plan, suffix_branch, value_live_in, value_region,
     };
     use crate::{Tier1Options, Tier1Path};
     use ae_js_bytecode::{
@@ -2797,7 +3037,7 @@ mod tests {
         let planned = plan(0, &func, &[Constant::Number(1.0), Constant::Number(2.0)])?;
         assert_eq!(run(&planned, &[])?, 3);
 
-        // A returned Boolean is refused instead of publishing the number 1.
+        // Returning the comparison itself keeps the Boolean result tag.
         let func = make_func(
             vec![
                 Op::LoadConst { dst: 0, idx: 0 },
@@ -2813,11 +3053,9 @@ mod tests {
             3,
             0,
         );
-        let reason = plan(0, &func, &[Constant::Number(1.0), Constant::Number(2.0)]);
-        assert!(
-            matches!(reason, Err(UnsupportedReason::BooleanResult { .. })),
-            "{reason:?}"
-        );
+        let planned = plan(0, &func, &[Constant::Number(1.0), Constant::Number(2.0)])?;
+        assert_eq!(planned.region.result, ae_js_vm::jit::LeafResult::Boolean);
+        assert_eq!(run(&planned, &[])?, 1);
         Ok(())
     }
 
@@ -2981,6 +3219,7 @@ mod tests {
             &[Constant::Number(5.0), Constant::Number(6.0)],
             0,
             end,
+            Goal::AnyResume,
         );
         assert!(reason.is_err(), "{reason:?}");
         Ok(())
@@ -3076,12 +3315,25 @@ mod tests {
     }
 
     #[test]
-    fn runtime_remainder_is_an_inexact_deopt() -> Result<(), UnsupportedReason> {
+    fn runtime_remainder_preserves_exact_int32_results() -> Result<(), Box<dyn std::error::Error>> {
         let planned = plan(0, &two_arg(BIN_REM), &[])?;
-        assert!(matches!(
-            compile(&planned),
-            Err(UnsupportedReason::InexactRemainder { .. })
-        ));
+        assert_eq!(planned.region.args, 2);
+        assert_eq!(planned.region.guards.len(), 2);
+        assert_eq!(planned.region.result, ae_js_vm::jit::LeafResult::Float);
+        let code = compile(&planned)?;
+        let encode = |value: i32| u64::from_ne_bytes(i64::from(value).to_ne_bytes());
+        let edges = [i32::MIN, i32::MIN + 1, -4, -3, -1, 0, 1, 2, 3, i32::MAX];
+        for left in edges {
+            for right in edges {
+                let actual = ae_codegen::execute(&code, &[encode(left), encode(right)])?;
+                let expected = f64::from(left) % f64::from(right);
+                if expected.is_nan() {
+                    assert!(f64::from_bits(actual).is_nan(), "{left} % {right}");
+                } else {
+                    assert_eq!(actual, expected.to_bits(), "{left} % {right}");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3095,12 +3347,12 @@ mod tests {
     }
 
     #[test]
-    fn comparison_return_is_a_typed_boolean_deopt() {
-        let reason = plan(0, &two_arg(BIN_LT), &[]);
-        assert!(
-            matches!(reason, Err(UnsupportedReason::BooleanResult { .. })),
-            "{reason:?}"
-        );
+    fn comparison_return_keeps_the_boolean_tag() -> Result<(), Box<dyn std::error::Error>> {
+        let planned = plan(0, &two_arg(BIN_LT), &[])?;
+        assert_eq!(planned.region.result, ae_js_vm::jit::LeafResult::Boolean);
+        assert_eq!(run(&planned, &[1, 2])?, 1);
+        assert_eq!(run(&planned, &[2, 1])?, 0);
+        Ok(())
     }
 
     #[test]
@@ -3133,7 +3385,7 @@ mod tests {
         let constants = [Constant::Number(1_000_000_007.0), Constant::Number(1.0)];
         let start = extent(&func, 0)?;
         assert!(matches!(
-            suffix_branch(0, &func, &constants, 0, start),
+            suffix_branch(0, &func, &constants, 0, start, Goal::AnyResume),
             Err(UnsupportedReason::IntegerRange { pc: 4 })
         ));
         Ok(())
@@ -3228,7 +3480,7 @@ mod tests {
             6,
             0,
         );
-        let Some(live) = value_live_in(&func) else {
+        let Some(live) = value_live_in(&func, Goal::AnyResume) else {
             return Err("a straight-line function settles liveness".into());
         };
         let planned = value_region(0, &func, &[Constant::Number(1.0)], 1, &live)?;
@@ -3265,21 +3517,17 @@ mod tests {
     }
 
     #[test]
-    fn value_region_refuses_a_boolean_live_out() -> Result<(), Box<dyn std::error::Error>> {
-        // `1 === 2` consumed by the call is a boolean the leaf cannot carry
-        // in `x0`: the region must refuse instead of publishing `0`/`1`.
+    fn value_region_delivers_a_boolean_call_argument() -> Result<(), Box<dyn std::error::Error>> {
         let (mut func, constants) = method_call_tail();
         if let Some(Op::Bin { op, .. }) = func.ops.get_mut(3) {
             *op = BIN_SEQ;
         }
-        let Some(live) = value_live_in(&func) else {
+        let Some(live) = value_live_in(&func, Goal::AnyResume) else {
             return Err("a straight-line function settles liveness".into());
         };
-        let reason = value_region(0, &func, &constants, 1, &live);
-        assert!(
-            matches!(reason, Err(UnsupportedReason::BooleanResult { .. })),
-            "{reason:?}"
-        );
+        let planned = value_region(0, &func, &constants, 1, &live)?;
+        assert_eq!(planned.region.result, ae_js_vm::jit::LeafResult::Boolean);
+        assert_eq!(run(&planned, &[])?, 0);
         Ok(())
     }
 
@@ -3336,6 +3584,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_definition_of_the_live_out_counts() {
+        let mut ops = vec![
+            Op::Bin {
+                dst: 1,
+                op: BIN_ADD,
+                left: 2,
+                right: 3,
+            },
+            Op::Move { dst: 4, src: 1 },
+            Op::SetCompletion { src: 4 },
+            Op::LoadCompletion { dst: 5 },
+        ];
+        assert!(super::computed_output(&ops, 5));
+        ops.insert(1, Op::GetName { dst: 1, name: 0 });
+        assert!(!super::computed_output(&ops, 5));
+        ops.push(Op::LoadConst { dst: 5, idx: 0 });
+        assert!(!super::computed_output(&ops, 5));
+    }
+
+    #[test]
     fn value_region_needs_a_value_op() -> Result<(), Box<dyn std::error::Error>> {
         // A run of bare loads computes nothing Tier 0 needs: no region.
         let func = make_func(
@@ -3354,7 +3622,7 @@ mod tests {
             4,
             0,
         );
-        let Some(live) = value_live_in(&func) else {
+        let Some(live) = value_live_in(&func, Goal::AnyResume) else {
             return Err("a straight-line function settles liveness".into());
         };
         for start in 0..func.ops.len() {

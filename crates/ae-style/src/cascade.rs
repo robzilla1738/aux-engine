@@ -44,6 +44,9 @@ pub struct CascadeInput {
     pub declaration: RawDeclaration,
     /// Cascade origin.
     pub origin: CascadeOrigin,
+    /// Encapsulation order relative to the subject's own tree (zero).
+    /// Reprojecting slots add one level per enclosing rule context.
+    pub context_depth: usize,
     /// Whether the declaration is element-attached (style attribute) rather than mapped
     /// through a style rule. Element-attached declarations beat rule-mapped declarations of
     /// the same origin and importance before layers are even consulted (§6.1 criterion 3).
@@ -66,6 +69,9 @@ pub struct CascadeInput {
     /// within the sheet in the low 32 bits, so independent sheets concatenate rather than
     /// compare per-sheet ordinals in isolation.
     pub order: u64,
+    /// Position in the rule's declaration block. Deferred shorthands retain
+    /// this position when substitution expands them after ordinary longhands.
+    pub declaration_index: usize,
     /// Longhand expanded from the `all` shorthand. After `var()` substitution the value
     /// must be a CSS-wide keyword; anything else invalidates the longhand at computed-value
     /// time instead of being re-parsed against that longhand's grammar.
@@ -90,6 +96,8 @@ pub enum DeferredShorthand {
     Edges([&'static str; 4]),
     /// Two-value shorthand (`gap`, `overflow`, `place-*`, logical insets).
     Pair([&'static str; 2]),
+    /// Physical border shorthand, with image resets only for `border`.
+    Border(&'static [&'static str]),
     /// `background`, expanded into every background longhand after substitution.
     Background,
     /// `font`, expanded into the font longhands it sets and the ones it resets.
@@ -139,6 +147,11 @@ pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
             "padding-left",
         ])),
         "inset" => Some(DeferredShorthand::Edges(["top", "right", "bottom", "left"])),
+        "border" => Some(DeferredShorthand::Border(&BORDER_LONGHANDS)),
+        "border-top" => Some(DeferredShorthand::Border(&BORDER_LONGHANDS[..3])),
+        "border-right" => Some(DeferredShorthand::Border(&BORDER_LONGHANDS[3..6])),
+        "border-bottom" => Some(DeferredShorthand::Border(&BORDER_LONGHANDS[6..9])),
+        "border-left" => Some(DeferredShorthand::Border(&BORDER_LONGHANDS[9..12])),
         "border-width" => Some(DeferredShorthand::Edges([
             "border-top-width",
             "border-right-width",
@@ -190,6 +203,7 @@ impl DeferredShorthand {
         match self {
             Self::Edges(names) => names.to_vec(),
             Self::Pair(names) => names.to_vec(),
+            Self::Border(names) => names.to_vec(),
             Self::Background => BACKGROUND_LONGHANDS.to_vec(),
             Self::Font => FONT_LONGHANDS.to_vec(),
         }
@@ -232,32 +246,13 @@ impl CascadeInput {
     /// Compares cascade precedence exactly per CSS Cascade Level 5 §6.1 and Level 6 §3.5.5.
     /// Returns [`std::cmp::Ordering::Greater`] when `self` wins over `other`.
     ///
-    /// Criteria in order: origin/importance, element-attached, layer position (important
-    /// reversed), specificity, weak scope proximity, order of appearance. Encapsulation
-    /// context is not yet a criterion because shadow DOM trees do not exist before the DOM
-    /// milestone; when they land, the context comparison slots in at position two.
+    /// Compare the layer slot first, then specificity, scope proximity and order.
     #[must_use]
     pub fn compare_precedence(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        // 1. Origin and importance.
-        let ordering = self.origin_rank().cmp(&other.origin_rank());
+        let ordering = self.compare_layer_slot(other);
         if ordering != Ordering::Equal {
             return ordering;
-        }
-        // 2. (Encapsulation context — no shadow trees exist yet in this engine.)
-        // 3. Element-attached styles beat rule-mapped declarations of the same importance.
-        let ordering = self.element_attached.cmp(&other.element_attached);
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-        // 4. Layer positions: later wins for normal, earlier wins for important.
-        let ordering = compare_layer_positions(&self.layer_position, &other.layer_position);
-        if ordering != Ordering::Equal {
-            return if self.importance() == Importance::Important {
-                ordering.reverse()
-            } else {
-                ordering
-            };
         }
         // 5. Specificity.
         let ordering = self.specificity.cmp(&other.specificity);
@@ -275,10 +270,12 @@ impl CascadeInput {
             return ordering;
         }
         // 7. Order of appearance: later wins.
-        self.order.cmp(&other.order)
+        self.order
+            .cmp(&other.order)
+            .then_with(|| self.declaration_index.cmp(&other.declaration_index))
     }
 
-    /// Origin, importance, element-attached, and layer position. Stops before specificity.
+    /// Origin, importance, context, element-attached, and layer position. Stops before specificity.
     ///
     /// Spec: CSS Cascade Level 5 §7.3.5 — important `revert-layer` filters the open interval
     /// between a layer's important slot and the same layer's normal slot.
@@ -288,6 +285,16 @@ impl CascadeInput {
         let ordering = self.origin_rank().cmp(&other.origin_rank());
         if ordering != Ordering::Equal {
             return ordering;
+        }
+        // CSS Cascade 5 §6.1 criterion 2. Normal declarations from the outer
+        // tree win. Important declarations reverse this before inline style.
+        let context = self.context_depth.cmp(&other.context_depth);
+        if context != Ordering::Equal {
+            return if self.declaration.important {
+                context
+            } else {
+                context.reverse()
+            };
         }
         let ordering = self.element_attached.cmp(&other.element_attached);
         if ordering != Ordering::Equal {
@@ -317,7 +324,9 @@ impl CascadeInput {
 /// `style` attribute rule that Cascade 6 §5 also reverts as a unit.
 #[must_use]
 pub(crate) fn keep_for_revert_rule(input: &CascadeInput, winner: &CascadeInput) -> bool {
-    input.origin != winner.origin || input.order != winner.order
+    input.origin != winner.origin
+        || input.context_depth != winner.context_depth
+        || input.order != winner.order
 }
 
 /// Lexicographic comparison of layer positions, treating missing trailing segments as
@@ -368,6 +377,49 @@ pub fn cascade_declarations(inputs: &[CascadeInput]) -> Vec<CascadedProperty> {
             input: inputs[idx].clone(),
         })
         .collect()
+}
+
+/// Spec: CSS Animations 1 §4.9 and CSS Cascade 5 §§4, 6.1. The animation
+/// sampler retains the shorthand's token stream (including omitted components
+/// and comma lists). Only higher-precedence longhands may override its values.
+pub(crate) fn apply_animation_resets(winners: &mut Vec<CascadedProperty>) {
+    let Some(shorthand) = winners.iter().find(|winner| {
+        winner
+            .input
+            .declaration
+            .name
+            .eq_ignore_ascii_case("animation")
+    }) else {
+        return;
+    };
+    // Record at most eight positions instead of cloning a potentially large
+    // shorthand token stream. Removing in reverse preserves the other winners.
+    let mut reset = Vec::new();
+    for (index, winner) in winners.iter().enumerate() {
+        if is_animation_longhand(&winner.input.declaration.name)
+            && shorthand.input.compare_precedence(&winner.input).is_gt()
+        {
+            reset.push(index);
+        }
+    }
+    for index in reset.into_iter().rev() {
+        winners.remove(index);
+    }
+}
+
+fn is_animation_longhand(name: &str) -> bool {
+    [
+        "animation-name",
+        "animation-duration",
+        "animation-timing-function",
+        "animation-iteration-count",
+        "animation-direction",
+        "animation-play-state",
+        "animation-delay",
+        "animation-fill-mode",
+    ]
+    .iter()
+    .any(|longhand| name.eq_ignore_ascii_case(longhand))
 }
 
 /// Cascade map key for a property name: custom properties are case-sensitive, everything
@@ -442,8 +494,78 @@ fn expand_resolved_shorthand(
     match kind {
         DeferredShorthand::Edges(longhands) => expand_box4(declaration, &longhands, out),
         DeferredShorthand::Pair(longhands) => expand_two(declaration, &longhands, out),
+        DeferredShorthand::Border(names) => expand_border(declaration, names, out),
         DeferredShorthand::Background => expand_background(declaration, out),
         DeferredShorthand::Font => expand_font(declaration, out),
+    }
+}
+
+/// Each side is a width/style/color triple. Only the complete shorthand
+/// resets the five border image properties (CSS Backgrounds 3 §4.6).
+const BORDER_LONGHANDS: [&str; 17] = [
+    "border-top-width",
+    "border-top-style",
+    "border-top-color",
+    "border-right-width",
+    "border-right-style",
+    "border-right-color",
+    "border-bottom-width",
+    "border-bottom-style",
+    "border-bottom-color",
+    "border-left-width",
+    "border-left-style",
+    "border-left-color",
+    "border-image-source",
+    "border-image-slice",
+    "border-image-width",
+    "border-image-outset",
+    "border-image-repeat",
+];
+
+/// Spec: CSS Backgrounds 3 §4.6. Width, style, and color can occur in
+/// any order. A duplicate or invalid component invalidates the entire value.
+fn expand_border(declaration: &RawDeclaration, names: &[&str], out: &mut Vec<RawDeclaration>) {
+    let values = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if values.is_empty() {
+        return;
+    }
+    let wide = crate::properties::is_cascade_wide_keyword(values);
+    let mut parts = [None; 3];
+    if !wide {
+        for value in values {
+            if matches!(value, ComponentValue::PreservedToken(Token::Whitespace)) {
+                continue;
+            }
+            let value = std::slice::from_ref(value);
+            if crate::properties::is_cascade_wide_keyword(value) {
+                return;
+            }
+            let Some(index) = names[..3]
+                .iter()
+                .position(|name| crate::properties::validate_declaration_value(name, value))
+            else {
+                return;
+            };
+            if parts[index].replace(value).is_some() {
+                return;
+            }
+        }
+    }
+    let initial = ["medium", "none", "currentcolor"];
+    for (index, &name) in names.iter().enumerate() {
+        let value = if wide {
+            values.to_vec()
+        } else if index < 12 {
+            let part = index % 3;
+            parts[part].map_or_else(|| parse_component_values_str(initial[part]), <[_]>::to_vec)
+        } else {
+            parse_component_values_str("initial")
+        };
+        out.push(RawDeclaration {
+            name: name.to_owned(),
+            value,
+            important: declaration.important,
+        });
     }
 }
 
@@ -976,6 +1098,8 @@ mod tests {
         CascadeInput {
             declaration: decl(name, value, important),
             origin,
+            context_depth: 0,
+            declaration_index: 0,
             element_attached: false,
             layer_position: vec![LAYER_IMPLICIT],
             specificity: Specificity::ZERO,
@@ -983,6 +1107,34 @@ mod tests {
             order,
             css_wide_only: false,
             deferred_shorthand: None,
+        }
+    }
+
+    #[test]
+    fn border_expands_atomically_and_resets_omitted_parts() {
+        let full = expand_shorthands(&[decl("border", "solid green 25px", true)]);
+        assert_eq!(full.len(), 17);
+        assert!(full.iter().all(|part| part.important));
+        assert_eq!(full[0].value, parse_component_values_str("25px"));
+        assert_eq!(full[4].value, parse_component_values_str("solid"));
+        assert_eq!(full[8].value, parse_component_values_str("green"));
+        assert_eq!(full[12].value, parse_component_values_str("initial"));
+        let left = expand_shorthands(&[decl("border-left", "dashed", false)]);
+        assert_eq!(left.len(), 3);
+        assert_eq!(left[0].name, "border-left-width");
+        assert_eq!(left[0].value, parse_component_values_str("medium"));
+        assert_eq!(left[2].value, parse_component_values_str("currentcolor"));
+        for invalid in [
+            "red blue",
+            "inherit solid",
+            "thin 2px",
+            "solid 5%",
+            "-1px solid",
+        ] {
+            assert_eq!(
+                expand_shorthands(&[decl("border", invalid, false)]).len(),
+                0
+            );
         }
     }
 
@@ -996,6 +1148,71 @@ mod tests {
         values
             .iter()
             .any(|v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == needle))
+    }
+
+    #[test]
+    fn animation_resets_only_earlier_components_in_its_declaration_block() {
+        let mut inputs = [
+            ("animation-name", "earlier"),
+            ("animation-duration", "4s"),
+            ("animation-timing-function", "linear"),
+            ("animation-iteration-count", "3"),
+            ("animation-direction", "reverse"),
+            ("animation-play-state", "paused"),
+            ("animation-delay", "-2s"),
+            ("animation-fill-mode", "forwards"),
+            ("--animation-delay", "-8s"),
+            ("aNimation", "later"),
+            ("ANIMATION-DELAY", "-1s"),
+        ]
+        .map(|(name, value)| input(name, value, false, CascadeOrigin::Author, 5));
+        for (index, item) in inputs.iter_mut().enumerate() {
+            item.declaration_index = index;
+        }
+        let mut winners = cascade_declarations(&inputs);
+        apply_animation_resets(&mut winners);
+        assert_eq!(winners.len(), 3);
+        assert!(has_ident(winner_value(&winners, "animation"), "later"));
+        assert_eq!(
+            winner_value(&winners, "animation-delay"),
+            parse_component_values_str("-1s")
+        );
+        assert_eq!(
+            winner_value(&winners, "--animation-delay"),
+            parse_component_values_str("-8s")
+        );
+    }
+
+    #[test]
+    fn animation_uses_origin_importance_context_and_layers_before_source_order() {
+        use CascadeOrigin::{Author, User};
+
+        let mut shorthand = input("animation", "mark paused", true, Author, 4);
+        shorthand.layer_position = vec![1, LAYER_IMPLICIT];
+        let mut inner = input("animation-name", "inner", true, Author, 2);
+        inner.context_depth = 1;
+        let mut earlier_layer = input("animation-delay", "-1s", true, Author, 1);
+        earlier_layer.layer_position = vec![0, LAYER_IMPLICIT];
+        let mut winners = cascade_declarations(&[
+            shorthand,
+            inner,
+            earlier_layer,
+            input("animation-direction", "reverse", true, User, 3),
+            input("animation-duration", "2s", true, Author, 5),
+            input("animation-play-state", "running", false, Author, 6),
+        ]);
+        apply_animation_resets(&mut winners);
+        assert_eq!(winners.len(), 4);
+        assert!(has_ident(winner_value(&winners, "animation-name"), "inner"));
+        assert!(has_ident(
+            winner_value(&winners, "animation-direction"),
+            "reverse"
+        ));
+        assert_eq!(
+            winner_value(&winners, "animation-delay"),
+            parse_component_values_str("-1s")
+        );
+        assert!(has_ident(winner_value(&winners, "animation"), "paused"));
     }
 
     #[test]

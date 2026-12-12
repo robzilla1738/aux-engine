@@ -501,6 +501,18 @@ fn mask_offset(value: i32) -> f32 {
     converted
 }
 
+/// Spec: CSS Backgrounds 3 §2.4. Keep the tile origin fixed when clipping.
+/// Euclidean remainder also handles pixels to the left or above the origin.
+fn image_sample(center: f32, origin: f32, span: f32, pixels: f32, repeat: bool) -> f32 {
+    let offset = center - origin;
+    let distance = if repeat {
+        offset.rem_euclid(span)
+    } else {
+        offset
+    };
+    (distance / span * pixels).floor().clamp(0.0, pixels - 1.0)
+}
+
 /// Blits an sRGB image over the destination rect with nearest-neighbour
 /// sampling, premultiplied source-over compositing, and an effect opacity.
 ///
@@ -512,15 +524,11 @@ fn rasterize_image(
     width: u32,
     height: u32,
     rect: Rect,
+    tile: Option<Rect>,
     image: &Image,
     opacity: f32,
     clip: Option<Rect>,
 ) -> Result<(), RasterError> {
-    if image.width == 0 || image.height == 0 || !(0.0..=1.0).contains(&opacity) {
-        return Err(RasterError::Validation(
-            "image blit is not representable".into(),
-        ));
-    }
     if opacity == 0.0 {
         return Ok(());
     }
@@ -534,8 +542,11 @@ fn rasterize_image(
     let Some((x0, y0, x1, y1)) = bounds.pixel_bounds(width, height) else {
         return Ok(());
     };
-    let dest_w = rect.x1 - rect.x0;
-    let dest_h = rect.y1 - rect.y0;
+    let repeat = tile.is_some();
+    let clip = if repeat { Some(bounds) } else { clip };
+    let destination = tile.unwrap_or(rect);
+    let dest_w = destination.width();
+    let dest_h = destination.height();
     if !dest_w.is_finite() || !dest_h.is_finite() || dest_w <= 0.0 || dest_h <= 0.0 {
         return Ok(());
     }
@@ -546,17 +557,13 @@ fn rasterize_image(
         if clip.is_some_and(|clip| center_y < clip.y0 || center_y >= clip.y1) {
             continue;
         }
-        let src_y = ((center_y - rect.y0) / dest_h * src_h)
-            .floor()
-            .clamp(0.0, src_h - 1.0);
+        let src_y = image_sample(center_y, destination.y0, dest_h, src_h, repeat);
         for x in x0..x1 {
             let center_x = exact_u32_to_f32(x) + 0.5;
             if clip.is_some_and(|clip| center_x < clip.x0 || center_x >= clip.x1) {
                 continue;
             }
-            let src_x = ((center_x - rect.x0) / dest_w * src_w)
-                .floor()
-                .clamp(0.0, src_w - 1.0);
+            let src_x = image_sample(center_x, destination.x0, dest_w, src_w, repeat);
             // `src_x`/`src_y` are clamped to `[0, dimension - 1]` above, so the
             // casts below are non-negative by construction.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -646,7 +653,34 @@ fn draw_command(
             opacity,
             clip,
         } => {
-            rasterize_image(framebuffer, width, height, *rect, image, *opacity, *clip)?;
+            rasterize_image(
+                framebuffer,
+                width,
+                height,
+                *rect,
+                None,
+                image,
+                *opacity,
+                *clip,
+            )?;
+        }
+        DisplayCommand::RepeatedImage {
+            rect,
+            tile,
+            image,
+            opacity,
+            clip,
+        } => {
+            rasterize_image(
+                framebuffer,
+                width,
+                height,
+                *rect,
+                Some(*tile),
+                image,
+                *opacity,
+                *clip,
+            )?;
         }
         DisplayCommand::BeginLayer | DisplayCommand::EndLayer { .. } => {
             return Err(RasterError::Validation(
@@ -838,6 +872,80 @@ mod tests {
     use super::*;
     use crate::path::Path;
     use crate::scene::{DisplayCommand, LayerFilter};
+
+    #[test]
+    fn repeated_image_keeps_partial_tiles_on_all_four_edges() -> Result<(), RasterError> {
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let white = [255; 4];
+        let image = Image::new(2, 2, [red, green, blue, white].concat())?;
+        let scene = DisplayScene::new(
+            6,
+            4,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::RepeatedImage {
+                rect: Rect::new(0.0, 0.0, 6.0, 4.0)?,
+                tile: Rect::new(1.0, 1.0, 3.0, 3.0)?,
+                image: image.into(),
+                opacity: 1.0,
+                clip: None,
+            }],
+        )?;
+        let output = CpuRasterizer::new().rasterize(&scene)?;
+        let first = [white, blue, white, blue, white, blue];
+        let second = [green, red, green, red, green, red];
+        assert_eq!(
+            output.pixels.as_chunks::<4>().0,
+            [first, second, first, second].concat()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_image_samples_centers_through_clip_and_opacity() -> Result<(), RasterError> {
+        let image = Image::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128])?;
+        let scene = DisplayScene::new(
+            7,
+            2,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::RepeatedImage {
+                rect: Rect::new(0.0, 0.75, 7.0, 2.0)?,
+                tile: Rect::new(0.5, 0.0, 4.5, 1.0)?,
+                image: image.into(),
+                opacity: 0.5,
+                clip: Some(Rect::new(1.5, 0.0, 5.5, 2.0)?),
+            }],
+        )?;
+        let output = CpuRasterizer::new().rasterize(&scene)?;
+        let clear = [0; 4];
+        let red = [255, 0, 0, 128];
+        let green = [0, 255, 0, 64];
+        let second = [clear, red, green, green, red, clear, clear];
+        assert_eq!(
+            output.pixels.as_chunks::<4>().0,
+            [[clear; 7], second].concat()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_image_rejects_a_zero_period() -> Result<(), RasterError> {
+        let scene = DisplayScene::new(
+            1,
+            1,
+            LinearColor::WHITE,
+            vec![DisplayCommand::RepeatedImage {
+                rect: Rect::new(0.0, 0.0, 1.0, 1.0)?,
+                tile: Rect::new(0.0, 0.0, 1.0, 0.0)?,
+                image: Image::new(1, 1, vec![255; 4])?.into(),
+                opacity: 1.0,
+                clip: None,
+            }],
+        );
+        assert!(matches!(scene, Err(RasterError::Validation(_))));
+        Ok(())
+    }
 
     #[test]
     fn integer_rect_produces_exact_pixels() -> Result<(), RasterError> {

@@ -1,8 +1,8 @@
 # Perf Tuning Runbook: PGO, LTO, BOLT, SIMD (N20)
 
-Spec: Aux Engine SPEC §23 (release optimization). This is the reproducible
-recipe the pinned lab uses. No benchmark-specific flags; the same binary
-serves benchmarks and real pages.
+[SPEC §23](../SPEC.md#23-performance-memory-and-energy-engineering) sets
+the optimization targets. The profiles and scripts below are available on
+`main`. PGO and BOLT measurements on pinned hardware remain open.
 
 ## Profiles (`Cargo.toml`)
 
@@ -17,48 +17,44 @@ for PGO/dist builds where the extra link time pays off.
 
 ## PGO (profile-guided optimization)
 
-LLVM PGO, three stages, driven by `tools/perf/pgo.sh`:
+[The training script](../tools/perf/pgo.sh) instruments a release build,
+runs `perf_lab`, merges profiles with `llvm-profdata` or `rust-profdata`,
+and rebuilds with `-Cprofile-use` and the `release-pgo` profile.
 
-1. Instrument: `RUSTFLAGS="-Cprofile-generate=/tmp/ae-pgo" cargo build --release --bin perf_lab --bin ae-shell-headless`.
-2. Train on representative work (never on the benchmark alone):
-   `perf_lab` local workload + startup + memory corpus + `render` of the
-   committed fixtures. The script does exactly this.
-3. Optimize: merge with `llvm-profdata` and rebuild with
-   `RUSTFLAGS="-Cprofile-use=/tmp/ae-pgo/merged.profdata -Clto=fat" cargo build --profile release-pgo`.
+Two limitations matter before using it for a measurement.
 
-Training on the benchmark alone is benchmark gaming and is forbidden; the
-script always mixes DOM, layout, paint, and JS shapes.
+- The script clears `PGO_DIR` at startup. Its default is the shared path
+  `/tmp/ae-pgo`. Use a new, disposable directory dedicated to this checkout.
+- The render loop looks for `evidence/render/*.html` and ignores render
+  failures. The [tracked pages](../crates/ae-shell-headless/tests/pages/)
+  live elsewhere. A successful exit gives no evidence of fixture training.
+  Confirm both binaries were built and the pages rendered before reporting
+  a mixed workload.
 
 ## BOLT / Propeller (post-link layout)
 
 - Linux x86-64/arm64 only, after a `dist` or `release-pgo` build:
-  `tools/perf/bolt.sh --binary target/dist/perf_lab`.
-- Uses `llvm-bolt` when present; otherwise prints `bolt: unavailable` and
-  leaves the binary untouched (never fails the lab).
+  `tools/perf/bolt.sh --binary target/dist/perf_lab` replaces the input
+  binary on success. Preserve a separate baseline for comparison.
+- Uses `llvm-bolt` when present; otherwise prints a message and
+  leaves the binary untouched.
 - macOS: BOLT is unsupported; the script is a documented no-op there.
 - Propeller is tracked for future LLVM support; no flags are shipped until
   the pinned toolchain supports them.
 
-## SIMD (runtime dispatch)
+## SIMD plans
 
-- `ae-base` owns the only SIMD leaf; everything else is portable Rust.
-- arm64: NEON always on; SVE/SME paths are `cfg`-gated where the hardware
-  reports them at runtime, with scalar fallback verified by differential
-  tests.
-- x86-64: AVX2 baseline with runtime detection; AVX-512 paths are opt-in
-  behind feature detection, never assumed.
-- No autovectorization-dependent correctness: SIMD paths are covered by the
-  same differential oracles as scalar paths.
+`ae-base` currently provides atoms, identities, and slots. Runtime dispatch
+for ARM and x86 SIMD variants remains planned. Compare each implementation
+against the scalar path before claiming equivalent results.
 
-## Repro
+## Local baseline
 
-```sh
-tools/perf/lab.sh            # release build + perf_lab + evidence
-tools/perf/pgo.sh             # full PGO train + release-pgo build
-tools/perf/bolt.sh --binary target/release-pgo/perf_lab
-cargo xtask perf --enforce    # same gates through xtask
+```fish
+cargo build --release -p ae-renderer
+tools/perf/lab.sh --out target/lab.json --enforce
 ```
 
-Evidence from each step lands in `evidence/` with machine metadata. A tuning
-change lands only with a before/after lab report inside the noise band rules
-in `docs/perf-lab.md`.
+Review `target/lab.json` and `target/lab.json.host`. For a tuning change,
+collect before and after reports on the same hardware and use the
+[performance lab noise rules](perf-lab.md#noise-aware-gating).

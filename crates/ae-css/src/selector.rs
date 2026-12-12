@@ -141,6 +141,8 @@ pub struct RelativeSelector {
 pub enum PseudoClass {
     /// `:root` (§13.1).
     Root,
+    /// `:heading` or `:heading(<integer>#)` (Selectors 5 §8).
+    Heading(Option<Vec<i64>>),
     /// `:empty` (§13.2).
     Empty,
     /// `:first-child` (§13.3.3).
@@ -284,6 +286,8 @@ pub enum PseudoClass {
     /// `:future` time-dimensional pseudo-class.
     Future,
 
+    /// `:has-slotted` and its tentative functional form (CSS Shadow 1 §3.2.5).
+    HasSlotted(Option<SelectorList>),
     /// `:host` with no argument (CSS Scoping §3.2).
     Host,
     /// `:host(<compound-selector-list>)` (CSS Scoping §3.2).
@@ -373,6 +377,8 @@ pub enum SimpleSelector {
     },
     /// Class selector (`.name`).
     Class(String),
+    /// Dash-terminated class prefix including the separator (Selectors 5 §2.1).
+    ClassPrefix(String),
     /// ID selector (`#name`).
     Id(String),
     /// Attribute selector.
@@ -1066,7 +1072,19 @@ impl ComplexParser<'_> {
                             self.cursor.pos,
                         ));
                     };
-                    simples.push(SimpleSelector::Class(class.clone()));
+                    // Selectors 5 §2.1. Whitespace starts a descendant
+                    // combinator, so inspect the immediate token only.
+                    if class.ends_with('-')
+                        && matches!(
+                            self.cursor.peek(),
+                            Some(ComponentValue::PreservedToken(Token::Delim('*')))
+                        )
+                    {
+                        self.cursor.consume();
+                        simples.push(SimpleSelector::ClassPrefix(class.clone()));
+                    } else {
+                        simples.push(SimpleSelector::Class(class.clone()));
+                    }
                 }
                 Some(ComponentValue::SimpleBlock {
                     kind: BlockKind::Square,
@@ -1546,6 +1564,7 @@ fn parse_pseudo_class(
     if args.is_none() {
         return match lower.as_str() {
             "root" => Ok(PseudoClass::Root),
+            "heading" => Ok(PseudoClass::Heading(None)),
             "empty" => Ok(PseudoClass::Empty),
             "first-child" => Ok(PseudoClass::FirstChild),
             "last-child" => Ok(PseudoClass::LastChild),
@@ -1601,6 +1620,7 @@ fn parse_pseudo_class(
             "current" => Ok(PseudoClass::Current),
             "past" => Ok(PseudoClass::Past),
             "future" => Ok(PseudoClass::Future),
+            "has-slotted" => Ok(PseudoClass::HasSlotted(None)),
             "host" => Ok(PseudoClass::Host),
             _ => err(SelectorParseErrorKind::InvalidPseudoClass),
         };
@@ -1610,6 +1630,27 @@ fn parse_pseudo_class(
         return err(SelectorParseErrorKind::InvalidPseudoClass);
     };
     match lower.as_str() {
+        "heading" => {
+            // Selectors 5 §8. Numeric value alone cannot distinguish
+            // integer tokens from decimals such as `1.0`.
+            let mut levels = Vec::new();
+            for part in split_top_level_commas(args) {
+                let [
+                    ComponentValue::PreservedToken(Token::Number {
+                        int_value: Some(level),
+                        ..
+                    }),
+                ] = trim_whitespace_slice(part)
+                else {
+                    return err(SelectorParseErrorKind::InvalidPseudoClass);
+                };
+                levels.push(*level);
+            }
+            if levels.is_empty() {
+                return err(SelectorParseErrorKind::InvalidPseudoClass);
+            }
+            Ok(PseudoClass::Heading(Some(levels)))
+        }
         "is" | "matches" | "-moz-any" | "-webkit-any" => {
             let nested = options.selector_argument();
             let (list, _) = parse_forgiving_selector_list(args, nested);
@@ -1624,6 +1665,26 @@ fn parse_pseudo_class(
             let nested = options.selector_argument();
             let list = parse_selector_list(args, nested)?;
             Ok(PseudoClass::Not(list))
+        }
+        "has-slotted" => {
+            // CSS Shadow 1 §3.2.5 (tentative functional form). The subject
+            // and any siblings are direct slottables. Descendant conditions
+            // belong inside a selector argument such as `:has(> span)`.
+            let list = parse_selector_list(args, options.selector_argument())?;
+            if list
+                .selectors
+                .iter()
+                .flat_map(|selector| &selector.combinators)
+                .any(|combinator| {
+                    !matches!(
+                        combinator,
+                        Combinator::NextSibling | Combinator::SubsequentSibling
+                    )
+                })
+            {
+                return err(SelectorParseErrorKind::InvalidSelectorList);
+            }
+            Ok(PseudoClass::HasSlotted(Some(list)))
         }
         "has" => {
             if options.has_depth > 0 {
@@ -1918,6 +1979,7 @@ fn pseudo_class_follows_part(pseudo: &PseudoClass) -> bool {
     !matches!(
         pseudo,
         PseudoClass::Has(_)
+            | PseudoClass::HasSlotted(_)
             | PseudoClass::Host
             | PseudoClass::HostSelector(_)
             | PseudoClass::HostContext(_)
@@ -1978,6 +2040,16 @@ fn validate_pseudo_element_chain(simples: &[SimpleSelector]) -> Result<(), Selec
                     None => true,
                     // CSS Shadow Parts §5.4 — `::part(name)::before` and friends.
                     Some(PseudoElement::Part(_)) => sub_pseudo_element_of_part(pseudo),
+                    // CSS Shadow 1 §3.2.4 permits tree-abiding pseudo-elements.
+                    Some(PseudoElement::Slotted(_)) => matches!(
+                        pseudo,
+                        PseudoElement::Before
+                            | PseudoElement::After
+                            | PseudoElement::Marker
+                            | PseudoElement::DetailsContent
+                            | PseudoElement::Placeholder
+                            | PseudoElement::FileSelectorButton
+                    ),
                     // Selectors 4 §3.6.4 — the marker sub-pseudo-element of `::before`
                     // and `::after` when they are list items.
                     Some(PseudoElement::Before | PseudoElement::After) => {
@@ -1997,7 +2069,7 @@ fn validate_pseudo_element_chain(simples: &[SimpleSelector]) -> Result<(), Selec
                 let allowed = match last_pseudo_element {
                     None => true,
                     Some(PseudoElement::Part(_)) => pseudo_class_follows_part(pseudo),
-                    // CSS Scoping §3.2.4: `::slotted()` is terminal — nothing may follow it.
+                    // CSS Shadow 1 §3.2.4 excludes trailing state pseudo-classes.
                     Some(PseudoElement::Slotted(_)) => false,
                     Some(
                         PseudoElement::ViewTransitionGroup(_)
@@ -2059,9 +2131,15 @@ fn selector_list_is_single_compound(list: &SelectorList) -> bool {
 fn simple_specificity(simple: &SimpleSelector) -> Specificity {
     match simple {
         SimpleSelector::Id(_) => Specificity::new(1, 0, 0),
-        SimpleSelector::Class(_) | SimpleSelector::Attribute(_) => Specificity::new(0, 1, 0),
+        SimpleSelector::Class(_)
+        | SimpleSelector::ClassPrefix(_)
+        | SimpleSelector::Attribute(_) => Specificity::new(0, 1, 0),
         SimpleSelector::Type { .. } => Specificity::new(0, 0, 1),
         SimpleSelector::Universal(_) | SimpleSelector::Nesting => Specificity::ZERO,
+        // CSS Scoping §3.2.4. Both the pseudo-element and its argument count.
+        SimpleSelector::PseudoElement(PseudoElement::Slotted(argument)) => {
+            Specificity::new(0, 0, 1) + argument.specificity()
+        }
         SimpleSelector::PseudoElement(_) => Specificity::new(0, 0, 1),
         SimpleSelector::PseudoClass(pseudo) => pseudo_class_specificity(pseudo),
     }
@@ -2071,6 +2149,11 @@ fn pseudo_class_specificity(pseudo: &PseudoClass) -> Specificity {
     match pseudo {
         PseudoClass::Where(_) => Specificity::ZERO,
         PseudoClass::Is(list) | PseudoClass::Not(list) => list.max_specificity(),
+        // CSS Shadow 1 §3.2.3, §3.2.5. For tentative functional slot matching,
+        // use the same additive specificity as functional host matching.
+        PseudoClass::HostSelector(list)
+        | PseudoClass::HostContext(list)
+        | PseudoClass::HasSlotted(Some(list)) => Specificity::new(0, 1, 0) + list.max_specificity(),
         PseudoClass::Has(relatives) => relatives
             .iter()
             .map(|relative| relative.selector.specificity())
@@ -2092,6 +2175,7 @@ fn pseudo_class_specificity(pseudo: &PseudoClass) -> Specificity {
 pub fn pseudo_class_name(pseudo: &PseudoClass) -> &'static str {
     match pseudo {
         PseudoClass::Root => "root",
+        PseudoClass::Heading(_) => "heading",
         PseudoClass::Empty => "empty",
         PseudoClass::FirstChild => "first-child",
         PseudoClass::LastChild => "last-child",
@@ -2109,6 +2193,7 @@ pub fn pseudo_class_name(pseudo: &PseudoClass) -> &'static str {
         PseudoClass::Not(_) => "not",
         PseudoClass::Where(_) => "where",
         PseudoClass::Has(_) => "has",
+        PseudoClass::HasSlotted(_) => "has-slotted",
         PseudoClass::Defined => "defined",
         PseudoClass::Dir(_) => "dir",
         PseudoClass::Lang(_) => "lang",
@@ -2173,6 +2258,7 @@ fn simple_contains_nesting_selector(simple: &SimpleSelector) -> bool {
             | PseudoClass::Not(list)
             | PseudoClass::Where(list)
             | PseudoClass::HostSelector(list)
+            | PseudoClass::HasSlotted(Some(list))
             | PseudoClass::HostContext(list) => list
                 .selectors
                 .iter()
@@ -2241,6 +2327,7 @@ fn pseudo_contains_nested_has(pseudo: &PseudoClass, inside_has: bool) -> bool {
         | PseudoClass::Not(list)
         | PseudoClass::Where(list)
         | PseudoClass::HostSelector(list)
+        | PseudoClass::HasSlotted(Some(list))
         | PseudoClass::HostContext(list) => list_contains_nested_has(list, inside_has),
         PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => nth
             .of
@@ -2258,6 +2345,7 @@ fn simple_contains_scope_pseudo(simple: &SimpleSelector) -> bool {
             | PseudoClass::Not(list)
             | PseudoClass::Where(list)
             | PseudoClass::HostSelector(list)
+            | PseudoClass::HasSlotted(Some(list))
             | PseudoClass::HostContext(list) => list.contains_scope_pseudo(),
             PseudoClass::Has(relatives) => relatives
                 .iter()
@@ -2333,6 +2421,9 @@ fn substitute_nesting_in_compound(
                                 .as_ref()
                                 .map(|of| substitute_nesting_in_list(of, parent)),
                         }))
+                    }
+                    PseudoClass::HasSlotted(Some(list)) => {
+                        PseudoClass::HasSlotted(Some(substitute_nesting_in_list(list, parent)))
                     }
                     PseudoClass::HostSelector(list) => {
                         PseudoClass::HostSelector(substitute_nesting_in_list(list, parent))
@@ -2557,6 +2648,22 @@ mod tests {
     }
 
     #[test]
+    fn has_slotted_accepts_complex_element_selectors() -> Result<(), SelectorParseError> {
+        let bare = parse(":has-slotted")?;
+        assert_eq!(bare.max_specificity(), Specificity::new(0, 1, 0));
+        let functional = parse("slot:has-slotted(div + .item, #target)")?;
+        assert_eq!(functional.max_specificity(), Specificity::new(1, 1, 1));
+        assert!(parse(":has-slotted()").is_err());
+        assert!(parse(":has-slotted(> span)").is_err());
+        assert!(parse(":has-slotted(div, ::before)").is_err());
+        assert!(parse(":has-slotted(a, )").is_err());
+        assert!(parse(":has-slotted(section > span)").is_err());
+        assert!(parse(":has-slotted(span:has(> i))").is_ok());
+        assert!(parse(":has-slotted(:scope + i)")?.contains_scope_pseudo());
+        Ok(())
+    }
+
+    #[test]
     fn host_and_slotted_arguments_are_single_compounds() {
         // CSS Shadow Parts §3.2.3: `:host( <compound-selector> )`; the restriction passes
         // into logical combination pseudo-classes, so a complex `:not()` argument is invalid.
@@ -2580,10 +2687,14 @@ mod tests {
         assert!(parse("::part(inner):state(bar)::after").is_ok());
         assert!(parse("::before:hover").is_ok());
         assert!(parse("::before::marker").is_ok());
-        // `:has()` cannot hang off a pseudo-element, and `::slotted()` is terminal.
+        // CSS Shadow 1 §3.2.4 permits only tree-abiding pseudos after `::slotted()`.
         assert!(parse("::part(foo):has(li)").is_err());
         assert!(parse("::slotted(foo):hover").is_err());
-        assert!(parse("::slotted(foo)::before").is_err());
+        assert!(parse("::slotted(foo)::before").is_ok());
+        assert!(parse("::slotted(foo)::after").is_ok());
+        assert!(parse("::slotted(foo)::first-line").is_err());
+        assert!(parse("::slotted(foo)::selection").is_err());
+        assert!(parse("::slotted(foo)::before::slotted(*)").is_err());
         // Pseudo-classes that do not apply to pseudo-elements.
         assert!(parse("my-input::after:state(foo)").is_err());
         assert!(parse("::part(inner):state(bar)::before:state(foo)").is_err());

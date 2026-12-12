@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 
+mod array_from;
+mod array_map;
 mod module_runtime;
 
 use ae_gc::{EphemeronMapId, Gc};
@@ -270,12 +272,21 @@ impl<'gc> Interp<'gc> {
         {
             return self.function_caller_get(obj);
         }
-        let resolved = self.walk_get(Some(cell), &key, receiver)?;
+        if self.kind(cell)? != crate::cell::KIND_DOM_NODE {
+            return self.walk_get(Some(cell), &key, receiver);
+        }
+        // A property getter can invoke script and move the receiver. Only
+        // DOM nodes need the original object after the ordinary lookup.
+        let (resolved, cell) = self.with_native_roots(|vm| {
+            let node = vm.root_native(obj);
+            let value = vm.walk_get(Some(cell), &key, receiver)?;
+            let node = node.get(vm).cell.ok_or_else(|| host("missing DOM node"))?;
+            Ok((value, node))
+        })?;
         // WHATWG HTML §4.10.4: `HTMLFormElement`'s named getter is
         // `[LegacyOverrideBuiltIns]`. A name that no property (own or
         // inherited) defines falls through to the form's controls.
-        if self.kind(cell)? == crate::cell::KIND_DOM_NODE
-            && let PKey::Str(name) = &key
+        if let PKey::Str(name) = &key
             && self.is_undefined(resolved)
             && let Some(value) = self.form_named_get(cell, name)?
         {
@@ -554,6 +565,14 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         };
         let kind = self.kind(cell)?;
+        // Web IDL §3.9.4. Supported indices cannot be deleted.
+        if kind == crate::cell::KIND_DOM_RECT_LIST && Self::key_index(&key).is_some() {
+            return if self.prop_at(cell, &key)?.is_some() {
+                self.reject_delete(strict)
+            } else {
+                Ok(true)
+            };
+        }
         if kind == crate::cell::KIND_MODULE_NS {
             let exported = match module_runtime::namespace_name(&key) {
                 Some(name) => self.namespace_has(cell, name.as_ref())?,
@@ -687,6 +706,21 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         self.create_data_property_or_throw(obj, &PKey::Index(index), value)
+    }
+
+    /// Spec: ECMA-262 §6.1.7, §7.3.6. Only indices below 2^32-1
+    /// use array-index storage. A user constructor may return any object.
+    fn create_data_index64(
+        &mut self,
+        obj: Val<'gc>,
+        index: u64,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if index < u64::from(u32::MAX) {
+            self.create_data_index(obj, index as u32, value)
+        } else {
+            self.create_data_str(obj, &index.to_string(), value)
+        }
     }
 
     /// String-keyed convenience form of `CreateDataPropertyOrThrow` for the
@@ -1945,6 +1979,10 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         };
         let kind = self.kind(cell)?;
+        // Web IDL §3.9.3. DOMRectList has no indexed setter.
+        if kind == crate::cell::KIND_DOM_RECT_LIST && Self::key_index(key).is_some() {
+            return Ok(false);
+        }
         if kind == KIND_PROXY && !private_keyed(key) {
             return self.proxy_define_property(cell, key, desc);
         }
@@ -2676,48 +2714,44 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// `[[Call]]` on a proxy (ECMA-262 §10.5.13).
-    fn proxy_apply(
+    /// Spec: ECMA-262 §10.5.13–14. GetMethod can move the call
+    /// operands before the trap or the forwarding call receives them.
+    /// The receiver is new.target when constructing and this otherwise.
+    fn proxy_call(
         &mut self,
         cell: Gc<'gc, JsCell>,
-        this: Val<'gc>,
-        args: &[Val<'gc>],
+        receiver: Val<'gc>,
+        mut args: Vec<Val<'gc>>,
+        construct: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (target, handler, trap) = self.proxy_trap(cell, "apply")?;
+        let name = if construct { "construct" } else { "apply" };
+        let (receiver, (target, handler, trap)) = self.with_native_roots(|vm| {
+            let receiver = vm.root_native(receiver);
+            let roots: Vec<_> = args.iter().map(|arg| vm.root_native(*arg)).collect();
+            let trap = vm.proxy_trap(cell, name)?;
+            for (arg, root) in args.iter_mut().zip(roots) {
+                *arg = root.get(vm);
+            }
+            Ok((receiver.get(vm), trap))
+        })?;
         let Some(trap) = trap else {
-            return self.call_value(target, this, args, CallMode::Call);
+            if construct {
+                return self.construct_with_new_target(target, args, receiver);
+            }
+            return self.call_value(target, receiver, &args, CallMode::Call);
         };
-        let arr = self.new_array()?;
-        for (index, arg) in args.iter().enumerate() {
-            let idx = u32::try_from(index).map_err(|_| host("argument count overflow"))?;
-            self.create_data_index(arr, idx, *arg)?;
+        let array = self.new_array()?;
+        for (index, arg) in args.into_iter().enumerate() {
+            let index = u32::try_from(index).map_err(|_| host("argument count overflow"))?;
+            self.create_data_index(array, index, arg)?;
         }
-        self.call_value(trap, handler, &[target, this, arr], CallMode::Call)
-    }
-
-    /// `[[Construct]]` on a proxy (ECMA-262 §10.5.14): the trap receives the
-    /// argument list as an array plus the live new.target, and its result is
-    /// required to be an object.
-    fn proxy_construct(
-        &mut self,
-        cell: Gc<'gc, JsCell>,
-        args: &[Val<'gc>],
-        new_target: Val<'gc>,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (target, handler, trap) = self.proxy_trap(cell, "construct")?;
-        if trap.is_none() && !self.is_constructor(target)? {
-            return Err(self.type_error("Value is not a constructor"));
-        }
-        let arr = self.new_array()?;
-        for (index, arg) in args.iter().enumerate() {
-            let idx = u32::try_from(index).map_err(|_| host("argument count overflow"))?;
-            self.create_data_index(arr, idx, *arg)?;
-        }
-        let Some(trap) = trap else {
-            return self.construct_with_new_target(target, copied(args), new_target);
+        let trap_args = if construct {
+            [target, array, receiver]
+        } else {
+            [target, receiver, array]
         };
-        let result = self.call_value(trap, handler, &[target, arr, new_target], CallMode::Call)?;
-        if !self.is_object(result)? {
+        let result = self.call_value(trap, handler, &trap_args, CallMode::Call)?;
+        if construct && !self.is_object(result)? {
             return Err(self.type_error("Proxy construct trap must return an object"));
         }
         Ok(result)
@@ -2815,26 +2849,29 @@ impl<'gc> Interp<'gc> {
             return self.has(target, key);
         };
         let key_val = self.key_value(key)?;
-        let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
-        if self.to_boolean(result)? {
-            return Ok(true);
-        }
-        // A false report is illegal when the target has the key as a
-        // non-configurable own property, or when the target is non-extensible
-        // and has it at all (ECMA-262 §10.5.7 steps 9-12).
-        if let Some(own) = self.own_property(target, key)? {
-            if !own.configurable {
-                return Err(
-                    self.type_error("Proxy has trap cannot hide a non-configurable property")
-                );
+        self.with_native_roots(|vm| {
+            let rooted_target = vm.root_native(target);
+            let result = vm.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
+            if vm.to_boolean(result)? {
+                return Ok(true);
             }
-            if !self.extensible(target)? {
-                return Err(self.type_error(
-                    "Proxy has trap cannot hide a property of a non-extensible target",
-                ));
+            // A false report is illegal when the target has the key as a
+            // non-configurable own property, or when the target is non-extensible
+            // and has it at all (ECMA-262 §10.5.7 steps 9-12).
+            if let Some(own) = vm.own_property(rooted_target.get(vm), key)? {
+                if !own.configurable {
+                    return Err(
+                        vm.type_error("Proxy has trap cannot hide a non-configurable property")
+                    );
+                }
+                if !vm.extensible(rooted_target.get(vm))? {
+                    return Err(vm.type_error(
+                        "Proxy has trap cannot hide a property of a non-extensible target",
+                    ));
+                }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     /// `[[Delete]]` on a proxy (ECMA-262 §10.5.10).
@@ -3025,20 +3062,53 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         desc: PropertyDesc<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let (target, handler, trap) = self.proxy_trap(cell, "defineProperty")?;
-        let Some(trap) = trap else {
-            return self.define_own_property(target, key, desc);
-        };
-        let key_val = self.key_value(key)?;
-        let desc_obj = self.sparse_descriptor_object(&desc)?;
-        let result =
-            self.call_value(trap, handler, &[target, key_val, desc_obj], CallMode::Call)?;
-        if !self.to_boolean(result)? {
-            return Ok(false);
-        }
-        // Invariants (ECMA-262 §10.5.6 steps 12-18, exact ordering).
-        let target_desc = self.own_property(target, key)?;
-        let extensible_target = self.extensible(target)?;
+        self.with_native_roots(|vm| {
+            let value = desc.value.map(|v| vm.root_native(v));
+            let getter = desc.getter.map(|v| vm.root_native(v));
+            let setter = desc.setter.map(|v| vm.root_native(v));
+            let descriptor = |vm: &Self| PropertyDesc {
+                value: value.map(|v| v.get(vm)),
+                getter: getter.map(|v| v.get(vm)),
+                setter: setter.map(|v| v.get(vm)),
+                ..desc
+            };
+            let (target, handler, trap) = vm.proxy_trap(cell, "defineProperty")?;
+            let Some(trap) = trap else {
+                return vm.define_own_property(target, key, descriptor(vm));
+            };
+            let key_val = vm.key_value(key)?;
+            let desc_obj = vm.sparse_descriptor_object(&descriptor(vm))?;
+            let rooted_target = vm.root_native(target);
+            let result =
+                vm.call_value(trap, handler, &[target, key_val, desc_obj], CallMode::Call)?;
+            if !vm.to_boolean(result)? {
+                return Ok(false);
+            }
+            let mut own = vm.own_property(rooted_target.get(vm), key)?;
+            let values = own.as_ref().map(|prop| {
+                (
+                    vm.root_native(prop.value),
+                    prop.getter.map(|v| vm.root_native(v)),
+                    prop.setter.map(|v| vm.root_native(v)),
+                )
+            });
+            let extensible = vm.extensible(rooted_target.get(vm))?;
+            if let (Some(prop), Some((value, getter, setter))) = (&mut own, values) {
+                prop.value = value.get(vm);
+                prop.getter = getter.map(|v| v.get(vm));
+                prop.setter = setter.map(|v| v.get(vm));
+            }
+            vm.check_proxy_definition(descriptor(vm), own, extensible)
+        })
+    }
+
+    /// Spec: ECMA-262 §10.5.6 steps 12-18, after any nested traps.
+    fn check_proxy_definition(
+        &mut self,
+        desc: PropertyDesc<'gc>,
+        target_desc: Option<OwnProperty<'gc>>,
+        extensible_target: bool,
+    ) -> Result<bool, Fail<'gc>> {
         let setting_config_false = desc.configurable == Some(false);
         match &target_desc {
             None => {
@@ -3296,18 +3366,26 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         receiver: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (target, handler, trap) = self.proxy_trap(cell, "get")?;
-        let Some(trap) = trap else {
-            return self.get(target, key.clone(), receiver);
-        };
-        let key_val = self.key_value(key)?;
-        let result =
-            self.call_value(trap, handler, &[target, key_val, receiver], CallMode::Call)?;
+        let (result, own) = self.with_native_roots(|vm| {
+            let receiver = vm.root_native(receiver);
+            let (target, handler, trap) = vm.proxy_trap(cell, "get")?;
+            let receiver = receiver.get(vm);
+            let Some(trap) = trap else {
+                return Ok((vm.get(target, key.clone(), receiver)?, None));
+            };
+            let key_val = vm.key_value(key)?;
+            let rooted_target = vm.root_native(target);
+            let result =
+                vm.call_value(trap, handler, &[target, key_val, receiver], CallMode::Call)?;
+            let result = vm.root_native(result);
+            let own = vm.own_property(rooted_target.get(vm), key)?;
+            Ok((result.get(vm), own))
+        })?;
         // Invariants (ECMA-262 §9.5.8 steps 10-13): a non-configurable,
         // non-writable data property must report the target's exact value, and
         // a non-configurable accessor with an undefined getter must report
         // undefined.
-        if let Some(own) = self.own_property(target, key)? {
+        if let Some(own) = own {
             if !own.configurable {
                 if let Some((own_value, writable)) = self.own_data_value(&own)? {
                     if !writable {
@@ -3338,21 +3416,36 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         receiver: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let (target, handler, trap) = self.proxy_trap(cell, "set")?;
-        let Some(trap) = trap else {
-            return self.set_property_status(target, key.clone(), value, receiver);
-        };
-        let key_val = self.key_value(key)?;
-        let accepted = self.call_value(
-            trap,
-            handler,
-            &[target, key_val, value, receiver],
-            CallMode::Call,
-        )?;
-        if !self.to_boolean(accepted)? {
+        let (accepted, value, own) = self.with_native_roots(|vm| {
+            let value = vm.root_native(value);
+            let receiver = vm.root_native(receiver);
+            let (target, handler, trap) = vm.proxy_trap(cell, "set")?;
+            let receiver = receiver.get(vm);
+            let Some(trap) = trap else {
+                let accepted =
+                    vm.set_property_status(target, key.clone(), value.get(vm), receiver)?;
+                return Ok((accepted, value.get(vm), None));
+            };
+            let key_val = vm.key_value(key)?;
+            let rooted_target = vm.root_native(target);
+            let accepted = vm.call_value(
+                trap,
+                handler,
+                &[target, key_val, value.get(vm), receiver],
+                CallMode::Call,
+            )?;
+            let accepted = vm.to_boolean(accepted)?;
+            let own = if accepted {
+                vm.own_property(rooted_target.get(vm), key)?
+            } else {
+                None
+            };
+            Ok((accepted, value.get(vm), own))
+        })?;
+        if !accepted {
             return Ok(false);
         }
-        if let Some(own) = self.own_property(target, key)? {
+        if let Some(own) = own {
             if !own.configurable {
                 if let Some((own_value, writable)) = self.own_data_value(&own)? {
                     if !writable {
@@ -3403,7 +3496,14 @@ impl<'gc> Interp<'gc> {
         name: &str,
     ) -> Result<(Val<'gc>, Val<'gc>, Option<Val<'gc>>), Fail<'gc>> {
         let (target, handler) = self.proxy_parts(cell)?;
-        let trap = self.get_str(handler, name)?;
+        // GetMethod may itself call a getter. Keep both original objects
+        // even if script revokes the proxy before returning the trap.
+        let (target, handler, trap) = self.with_native_roots(|vm| {
+            let target = vm.root_native(target);
+            let handler = vm.root_native(handler);
+            let trap = vm.get_str(handler.get(vm), name)?;
+            Ok((target.get(vm), handler.get(vm), trap))
+        })?;
         if self.is_undefined(trap) || self.is_nullish(trap) {
             return Ok((target, handler, None));
         }
@@ -4162,7 +4262,17 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn make_arguments(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
         let args = self.frame_args()?;
         let count = args.len();
-        let proto = self.object_proto;
+        let callee = self.frames.last().ok_or_else(|| host("no frame"))?.callee;
+        let global = match callee.cell {
+            Some(cell) => self.realm_global_of(cell)?.unwrap_or(self.global),
+            None => self.global,
+        };
+        let proto = if global == self.global {
+            self.object_proto
+        } else {
+            self.realm_intrinsic(global, 2)?
+                .ok_or_else(|| host("missing %Object.prototype%"))?
+        };
         // ECMA-262 §10.4.4.6 CreateMappedArgumentsObject: a sloppy simple
         // parameter list links the leading indices to the formal bindings of
         // the active parameter environment. The environment is the innermost
@@ -4200,9 +4310,12 @@ impl<'gc> Interp<'gc> {
         length.enumerable = Some(false);
         length.configurable = Some(true);
         self.define_own_property(obj, &PKey::Str("length".to_owned()), length)?;
-        // §10.4.4.6 step 12 / §10.4.4.4 step 16: the shared values iterator.
-        let values = self.get_str(self.array_proto_val(), "values")?;
-        let mut iter_desc = PropertyDesc::data_value(values);
+        // ECMA-262 §10.4.4.6–7 use the callee realm's intrinsic. Looking up
+        // the public property could run a user getter before the body.
+        let values = self
+            .realm_intrinsic(global, crate::native::REALM_ARRAY_VALUES_SLOT)?
+            .ok_or_else(|| host("missing %Array.prototype.values%"))?;
+        let mut iter_desc = PropertyDesc::data_value(Val::from_cell(values));
         iter_desc.writable = Some(true);
         iter_desc.enumerable = Some(false);
         iter_desc.configurable = Some(true);
@@ -4212,13 +4325,10 @@ impl<'gc> Interp<'gc> {
         // of a data property (ECMA-262 §10.4.4.7 step 15, §10.4.4.5 step 16).
         // The accessor is the single %ThrowTypeError% of the callee's realm,
         // so it is SameValue to that realm's %Function.prototype% poison.
-        let (callee, strict, non_simple) = {
-            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
-            let meta = self.meta(frame.func)?;
-            (frame.callee, meta.strict, meta.non_simple_params)
-        };
-        if strict || non_simple {
-            if let Some((get, set)) = self.realm_throw_accessors(callee)? {
+        let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+        let meta = self.meta(frame.func)?;
+        if meta.strict || meta.non_simple_params {
+            if let Some((get, set)) = self.realm_throw_accessors(global)? {
                 let mut callee_desc = PropertyDesc::empty();
                 callee_desc.getter = Some(get);
                 callee_desc.setter = Some(set);
@@ -4238,20 +4348,15 @@ impl<'gc> Interp<'gc> {
 
     /// The realm's single %ThrowTypeError% accessor pair, recovered from the
     /// `caller` accessor on that realm's %Function.prototype% (ECMA-262
-    /// §10.2.4). `callee` supplies only its function realm: an arguments
-    /// object built while another realm's function runs takes that realm's
-    /// thrower, keeping the intrinsics distinct across realms.
+    /// §10.2.4). Use the same realm as the arguments iterator.
     fn realm_throw_accessors(
         &mut self,
-        callee: Val<'gc>,
+        global: Gc<'gc, JsCell>,
     ) -> Result<Option<(Val<'gc>, Val<'gc>)>, Fail<'gc>> {
-        let global = match callee.cell {
-            Some(cell) => self.realm_global_of(cell)?,
-            None => None,
-        };
-        let function_proto = match global {
-            Some(global) if global != self.global => self.realm_intrinsic(global, 3)?,
-            _ => Some(self.function_proto),
+        let function_proto = if global == self.global {
+            Some(self.function_proto)
+        } else {
+            self.realm_intrinsic(global, 3)?
         };
         let Some(proto) = function_proto else {
             return Ok(None);
@@ -4265,10 +4370,6 @@ impl<'gc> Interp<'gc> {
             (Some(get), Some(set)) => Some((get, set)),
             _ => None,
         })
-    }
-
-    fn array_proto_val(&self) -> Val<'gc> {
-        Val::from_cell(self.array_proto)
     }
 
     pub(crate) fn op_call(
@@ -5044,111 +5145,6 @@ impl<'gc> Interp<'gc> {
         }
         let len_val = Val::number(f64::from(len));
         self.set(out, PKey::Str("length".to_owned()), len_val, out, true)?;
-        Ok(out)
-    }
-    pub(crate) fn array_from(
-        &mut self,
-        c: Val<'gc>,
-        items: Val<'gc>,
-        mapfn: Val<'gc>,
-        this_arg: Val<'gc>,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        let mapping = !self.is_undefined(mapfn);
-        if mapping && !self.is_callable(mapfn)? {
-            return Err(self.type_error("Array.from mapfn is not a function"));
-        }
-        let iter_method = self.get(items, PKey::Sym(SYM_ITERATOR), items)?;
-        let has_iter = !self.is_nullish(iter_method);
-        if has_iter {
-            if !self.is_callable(iter_method)? {
-                return Err(self.type_error("Array.from target is not iterable"));
-            }
-            // ECMA-262 §22.1.2.1 step 5.a: a constructor receiver builds the
-            // result through `Construct(C)` before iteration begins.
-            let out = if self.is_constructor(c)? {
-                self.construct(c, Vec::new())?
-            } else {
-                self.new_array()?
-            };
-            let iter = self.call_value(iter_method, items, &[], CallMode::Call)?;
-            if !self.is_object(iter)? {
-                return Err(self.type_error("Array.from iterator is not an object"));
-            }
-            let next = self.get_str(iter, "next")?;
-            let mut k: u32 = 0;
-            loop {
-                if k == u32::MAX {
-                    return Err(self.type_error("Array.from result too long"));
-                }
-                let result = self.call_value(next, iter, &[], CallMode::Call)?;
-                if !self.is_object(result)? {
-                    return Err(self.type_error("Array.from iterator result is not an object"));
-                }
-                let done_raw = self.get_str(result, "done")?;
-                if self.to_boolean(done_raw)? {
-                    break;
-                }
-                // ECMA-262 §22.1.2.1 step 6.g: an abrupt completion anywhere
-                // between the value read and the element definition closes
-                // the iterator before propagating.
-                let body = (|s: &mut Self| -> Result<(), Fail<'gc>> {
-                    let value = s.get_str(result, "value")?;
-                    let mapped = if mapping {
-                        s.call_value(
-                            mapfn,
-                            this_arg,
-                            &[value, Val::number(f64::from(k))],
-                            CallMode::Call,
-                        )?
-                    } else {
-                        value
-                    };
-                    s.create_data_str(out, &k.to_string(), mapped)?;
-                    Ok(())
-                })(self);
-                if let Err(err) = body {
-                    // The original completion wins over any close failure
-                    // (ECMA-262 §7.4.9 step 4).
-                    let _ = self.iter_close(iter);
-                    return Err(err);
-                }
-                k += 1;
-            }
-            self.set_length(out, f64::from(k))?;
-            return Ok(out);
-        }
-        let len_raw = self.get_str(items, "length")?;
-        let len_num = self.to_number(len_raw)?;
-        let len = if len_num.is_nan() || len_num <= 0.0 {
-            0.0
-        } else {
-            len_num.floor().min(9007199254740991.0)
-        };
-        // ECMA-262 §22.1.2.1 step 6.c: a constructor receiver builds the
-        // result through `Construct(C, «len»)` once the length is known.
-        let out = if self.is_constructor(c)? {
-            self.construct(c, vec![Val::number(len)])?
-        } else {
-            self.new_array()?
-        };
-        let mut k: u32 = 0;
-        while f64::from(k) < len {
-            let key = k.to_string();
-            let value = self.get_str(items, &key)?;
-            let mapped = if mapping {
-                self.call_value(
-                    mapfn,
-                    this_arg,
-                    &[value, Val::number(f64::from(k))],
-                    CallMode::Call,
-                )?
-            } else {
-                value
-            };
-            self.create_data_str(out, &key, mapped)?;
-            k += 1;
-        }
-        self.set_length(out, len)?;
         Ok(out)
     }
 
@@ -7338,7 +7334,12 @@ impl<'gc> Interp<'gc> {
         // GetMethod semantics (ECMA-262 §7.4.6 with §7.3.9): a nullish
         // return member means no close method at all, while a non-callable
         // non-nullish one is a TypeError — never a silent skip.
-        let ret = self.get_str(iter, "return")?;
+        // A getter for return may run arbitrary JS and move the iterator.
+        let (iter, ret) = self.with_native_roots(|vm| {
+            let receiver = vm.root_native(iter);
+            let ret = vm.get_str(iter, "return")?;
+            Ok((receiver.get(vm), ret))
+        })?;
         if self.is_nullish(ret) {
             return Ok(());
         }
@@ -11517,7 +11518,7 @@ impl<'gc> Interp<'gc> {
         self.date_proto = loaded[36];
         self.promise_ctor = loaded[37];
         self.aggregate_error_proto = loaded[38];
-        for (index, typed) in loaded[40..crate::native::REALM_INTRINSIC_SLOTS as usize]
+        for (index, typed) in loaded[40..crate::native::REALM_ARRAY_VALUES_SLOT as usize]
             .iter()
             .enumerate()
         {
@@ -12382,11 +12383,8 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = callee.cell
             && self.kind(cell)? == KIND_PROXY
         {
-            let result = if construct {
-                self.proxy_construct(cell, &args, new_target)?
-            } else {
-                self.proxy_apply(cell, this, &args)?
-            };
+            let receiver = if construct { new_target } else { this };
+            let result = self.proxy_call(cell, receiver, args, construct)?;
             self.store_result(dst, result)?;
             return Ok(Invoke::Done(result));
         }

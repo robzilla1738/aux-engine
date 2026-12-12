@@ -2,7 +2,7 @@
 
 `tools/evidence/bundle.py` collects the conformance evidence JSONs the test
 runners emit (Wasm `wast`, `html5lib-tests`, WPT DOM report and WPT ratchet,
-Test262 parity matrix and full summary) into one deterministic roadmap bundle:
+Test262 parity matrix and full summary, and WPT pixel comparisons) into one deterministic roadmap bundle:
 normalized `passed`/`total` counts per suite, provenance (`sha256` + size for
 every input), and the commit the measurement belongs to.
 
@@ -12,10 +12,32 @@ requires the conformance suites to run continuously and to publish their state.
 records those measurements as prose; this bundle is the machine-readable form
 that a milestone review can hash and diff.
 
+## Check the local baselines
+
+The [current status](STATUS.md) combines four WPT reftest directories
+and nine Test262 directories. The CSS Shadow host subset overlaps the
+full directory, so it stays out of this bundle. With Python 3.10 or newer
+and fish, run the following from the checkout root.
+
+```fish
+set inputs
+for report in evidence/reftests/*.json evidence/test262-*-all.json
+    set suite (basename "$report" .json)
+    set -a inputs --input "$suite=$report"
+end
+python3 -B tools/evidence/bundle.py $inputs --out target/engine-bundle.json
+python3 -B tools/evidence/bundle.py $inputs --check target/engine-bundle.json
+```
+
+The check verifies the bundle against its inputs. It does not rerun the
+engine. For uncommitted changes, the recorded Git hash identifies the
+base commit. The input digests identify the measured results.
+
 ## Usage
 
-Run from the repository root (paths in `--input` are resolved against the
-repository root, so the command also works from anywhere):
+Run the relevant suites first. The example uses generated reports that a
+fresh checkout does not include. From the repository root, pass the paths
+to the reports you have. The tool resolves `--input` paths from that root.
 
 ```sh
 python3 tools/evidence/bundle.py \
@@ -27,9 +49,10 @@ python3 tools/evidence/bundle.py \
     --out evidence/roadmap-bundle.json
 ```
 
-That is the full evidence set: Wasm and html5lib normalization, the live WPT
-DOM report, the WPT ratchet outcome, and the Test262 full summary. Any subset
-is also valid; the bundle records exactly the inputs it was given.
+Each input contributes its own measurement. Any subset is valid. Add one
+`--input` for each reftest report you want in the bundle. The default sidecar
+`<out>.manifest.json` records digests for the bundle, inputs, and referenced
+artifacts. Use `--bundle-dir DIR` to package a copy of each available file.
 
 `--commit` overrides the recorded commit (default: `git rev-parse HEAD`);
 `--repo` overrides the repository root (default: `git rev-parse --show-toplevel`).
@@ -49,6 +72,97 @@ normalization, and the rendering all at once.
 
 Exit codes: `0` success, `1` input/validation failure, `2` usage error.
 
+## Check rendering regressions
+
+After [setup and verification](../README.md#verify-changes), run a whole
+directory at the pinned WPT revision. For example, these commands measure
+CSS Nesting and compare the result with the saved cases.
+
+```fish
+target/debug/wpt_reftest_runner --tests .corpora/wpt/css/css-nesting --corpus-root .corpora/wpt --artifact-paths none --out target/reftests/css-nesting.json
+python3 -B tools/evidence/reftest_ratchet.py evidence/reftests/css-nesting.json target/reftests/css-nesting.json
+```
+
+The Rust runner writes results even if a case fails. The Python check
+returns a nonzero status on a regression. It checks names, suite, viewport,
+policy, individual tolerances, and measured pixel differences. A missing
+case or a lost pass blocks the run even if a different case improved.
+Each rendered side records the number of classic scripts executed,
+script errors, unsupported SVG elements and pixels that differ from the
+configured canvas background. The gate rejects fewer executed scripts,
+more errors or more unsupported elements on either side. It also rejects
+a visible passing pair that turns blank on both sides, even if the images
+still match. A blank match can be intentional, for example when testing
+suppressed content. The pixel verdict remains separate. Old baselines
+without these fields can be compared with a new run. Current results
+must supply every counter for each rendered side.
+For suites with pixel counts, the bundle detail separates measured
+passes, unmeasured passes and pairs with no visible pixels on either
+side. Per-side diagnostic totals include any successful half of a
+partially rendered pair. Older reports without measurements keep their
+original fields.
+
+The runner still writes PNGs with `--artifact-paths none`. The receipt
+contains their digests and omits paths to untracked files.
+
+The [CI workflow](../.github/workflows/ci.yml) runs each CSS directory
+named by a JSON file in [the baseline directory](../evidence/reftests/).
+On pushes and pull requests, the Linux x86-64 job also compares each
+previous baseline with the proposed one. Removing a suite or weakening a
+baseline fails that check.
+
+The [CSS Shadow host subset](../evidence/render/css-shadow-host.json)
+is a separate diagnostic. The regression gate uses the full directory.
+
+```fish
+target/debug/wpt_reftest_runner --tests .corpora/wpt/css/css-shadow --filter host- --corpus-root .corpora/wpt --artifact-paths none --out target/reftests/css-shadow-host.json
+```
+
+## Check native Test262 execution
+
+The Apple Silicon CI job runs the full `language/arguments-object`,
+`language/statements/while`, `language/expressions/less-than`,
+`language/expressions/modulus`, `built-ins/Array/from`, and the
+`map`, `filter`, `every` and `some` directories under
+`built-ins/Array/prototype` on all four tiers. To reproduce the first run locally, use the debug
+runner built during workspace verification.
+
+```fish
+node tools/ci/provision-corpora.ts --test262-only --corpora-root .corpora --out target/test262-pins.json
+target/debug/test262_runner --tests .corpora/test262/test/language/arguments-object --harness .corpora/test262/harness --tier all --jobs 3 --out target/test262-arguments-all.json
+python3 -B tools/evidence/test262_ratchet.py evidence/test262-arguments-all.json target/test262-arguments-all.json
+```
+
+The [case check](../tools/evidence/test262_ratchet.py) requires every
+interpreter case to pass, checks tier totals against `case_results`, and
+rejects missing tests, harness errors, native failures, or lost native
+passes. A case may move between direct emission and compiled loop entry.
+Deoptimizations and unavailable tiers stay visible. The base revision's
+reports are also checked against proposed replacements on pushes and pull
+requests. These checks complement the interpreter totals in the bundle.
+
+### Read the execution states
+
+Each `case_results` cell covers all required strictness variants.
+`interpreted` is a Tier 0 pass. A native pass requires the expected
+completion in every variant, including the right phase and error type for
+negative tests. `emitted` confirms a compiled leaf or region ran, which may
+be a helper before an expected throw. It cannot identify which operator
+ran natively. `osr` credits compiled loop execution in Tier 1 or Tier 3.
+`deoptimized` and `unavailable` earn no pass. Check `failed` and `error`
+cells for expectation mismatches and execution errors. An unavailable tier
+can put a case in `divergent_cases` even when the executed tiers agree.
+
+In 18 local Apple Silicon diagnostic fixtures, including three deliberately
+wrong expectations, nine cells passed via OSR. The reports recorded 20
+compiled loops, 480 native entries, 480 native iterations and zero emulated
+iterations. `cases_with_compiled_entries` counted 13 case-tier cells,
+including partial runs and failed expectations. One 32-iteration loop
+contributed 96 entries across two modes and two tiers after eight warmup
+iterations per run. A loop reached only in non-strict mode contributed 48
+entries across two tiers but earned no native pass when both modes were
+required. Emulated iterations never count as native evidence.
+
 ## Accepted inputs
 
 Each input is classified from its own structure — never from its file name — so
@@ -62,6 +176,7 @@ hard error rather than a silently skipped row.
 | `html5lib` | `html5lib_runner` | report `.json` | `matched`, `totalRuns`, `tokenMismatches`, `errorMismatches`, `harnessErrors`, `diagnosticsIgnored`, `files` |
 | `wpt` | `wpt_dom_runner` | report `.json` | `totals.subtests`, `totals.pass`, `totals.fail`, `totals.error`, `totals.unsupported`, `totals.files_selected`, `missing_apis` |
 | `wpt` | `corpus_smoke wpt` | ratchet outcome `.json` | `current.directories.*.{passed,total}`, `baseline.directories.*.{passed,total}`, `excluded_directories`, `regressions`, `violations`, `passed` |
+| `reftest` | `wpt_reftest_runner` | `aux-engine-wpt-reftest/1` | Per-case status, threshold, channel delta, per-side visible pixel, script and SVG counts, artifact digests and optional paths |
 | `test262` | `test262_runner` | parity-matrix `.json` | `tiers.<tier>.passed`, `.total`, `.harness_errors`; full summary `case_count`, `divergent_cases`, `tier0_failures` |
 
 Test262 rows use `tier0-interpreter` — the reference interpreter — because the
@@ -95,66 +210,17 @@ also rejected:
 
 ## Bundle schema (version 1)
 
-```json
-{
-  "schema": 1,
-  "generator": "aux-engine/evidence-bundle",
-  "generator_version": 2,
-  "commit": "0123456789abcdef0123456789abcdef01234567",
-  "commit_short": "0123456789ab",
-  "inputs": [
-    {
-      "id": "wast",
-      "path": "evidence/wast-final.summary.json",
-      "suite": "wast",
-      "format": "summary",
-      "bytes": 1204,
-      "sha256": "…"
-    }
-  ],
-  "roadmap": [
-    {
-      "id": "wast",
-      "suite": "wast",
-      "path": "evidence/wast-final.summary.json",
-      "format": "summary",
-      "passed": 65492,
-      "total": 65492,
-      "remaining": 0,
-      "harness_errors": null,
-      "coverage_permille": 1000,
-      "status": "complete",
-      "detail": { "failures": 0, "files": 259, "unimplemented": 0 }
-    },
-    {
-      "id": "wpt-ratchet",
-      "suite": "wpt",
-      "path": "evidence/wpt-ratchet.json",
-      "format": "ratchet",
-      "passed": 1992,
-      "total": 3980,
-      "remaining": 1988,
-      "harness_errors": 0,
-      "coverage_permille": 500,
-      "status": "partial",
-      "detail": {
-        "baseline_directories": 2,
-        "baseline_passed": 1980,
-        "baseline_total": 3960,
-        "directories": 2,
-        "excluded_directories": 1,
-        "ratchet_passed": 1,
-        "regressions": 0,
-        "violations": 0
-      }
-    }
-  ],
-  "summary": {
-    "inputs": 5,
-    "suites": { "wast": 1, "html5lib": 1, "wpt": 2, "test262": 1 }
-  },
-  "bundle_sha256": "…"
-}
+Generator version 3 includes separate digests for inputs and rendering
+artifacts. A bundle contains `commit`, `commit_short`, `generator`,
+`generator_version`, `schema`, `inputs`, `inputs_sha256`, `artifacts_sha256`,
+`roadmap`, `summary`, and `bundle_sha256`. Each roadmap row records the
+source ID and path, suite, format, passed, total, remaining, harness errors,
+coverage, status, and suite-specific details.
+
+To inspect the current format locally, build a bundle from the saved results.
+
+```fish
+python3 -B tools/evidence/bundle.py --input color=evidence/reftests/css-color.json --input nesting=evidence/reftests/css-nesting.json --out target/render-bundle.json
 ```
 
 - `coverage_permille` is integer per-mille coverage (`passed * 1000 // total`),
@@ -170,13 +236,10 @@ also rejected:
   visible without the baseline file; `ratchet_passed` is `1`/`0` and
   `harness_errors` is the structural-violation count.
 - `roadmap` follows the fixed suite order `wast`, `html5lib`, `wpt`, `test262`,
-  then id order. `inputs` is ordered by id.
+  `reftest`, then id order. `inputs` is ordered by id.
 - `bundle_sha256` is the SHA-256 of the canonical body (`sort_keys=True`,
   compact separators, UTF-8) **without** the digest field, so consumers can
   re-derive it.
-- `generator_version` is `2`; version 1 did not normalize the WPT ratchet or the
-  Test262 full-summary counters. The schema field set is unchanged, so a
-  version-1 consumer still reads a version-2 bundle.
 
 ## Determinism contract
 
@@ -198,17 +261,10 @@ Two runs at the same commit over the same bytes produce byte-identical output:
 python3 -m unittest discover -s tools/evidence -p "test_*.py" -v
 ```
 
-52 tests cover schema classification for all six input shapes (wast summary,
-wast stream, html5lib report, WPT DOM report, WPT ratchet outcome, Test262
-parity matrix), every validation failure (missing/negative/boolean counters,
-`passed > total`, non-UTF-8, malformed JSON line numbers, empty streams, missing
-tiers, tier selection and fallback, ratchet claim/regression/violation
-contradictions, Test262 `case_count` and `tier0_failures` cross-checks), byte
-determinism, input-order independence, digest recomputation, roadmap ordering
-and per-mille/status math, repository-path containment, duplicate id/path
-rejection, and the CLI (`--out`, repeat-run byte identity, `--check` drift on
-the bundle and on an input file, missing-bundle reporting, exit codes, commit
-validation).
+Tests cover the seven input shapes, validation failures, determinism,
+artifact hashing, path containment, CLI behavior, and per-case rendering
+regressions. A render report counts executed pairs and records skipped
+pairs separately. WPT DOM subtests and reftests stay in distinct suites.
 
 Fixtures live in `tools/testing/fixtures/evidence/` and are byte-shape samples
 of what each runner writes, so runner schema drift surfaces in these tests.

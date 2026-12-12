@@ -348,7 +348,7 @@ fn face_id(style: &ComputedStyle) -> Result<FontFaceId, Unresolved> {
         .filter(|stretch| *stretch >= 0.0)
         .ok_or(Unresolved)?;
     Ok(FontFaceId {
-        families: font_families(style),
+        families: ae_layout::font_families(style),
         weight,
         italic,
         stretch,
@@ -557,7 +557,7 @@ fn length_percentage_px(length: &LengthPercentage, em_px: f64) -> Option<f64> {
 /// Relative `font-size` values resolve against the parent element, which paint
 /// cannot see from a text fragment's own style, so they are reported instead of
 /// guessed. `larger`/`smaller` are relative for the same reason.
-fn font_size_px(style: &ComputedStyle) -> Option<f64> {
+pub(super) fn font_size_px(style: &ComputedStyle) -> Option<f64> {
     match style.get("font-size") {
         None => Some(16.0),
         Some(PropertyValue::Keyword(keyword)) => absolute_font_size(keyword),
@@ -657,44 +657,6 @@ fn stretch_keyword(keyword: &str) -> Option<f64> {
         "ultra-expanded" => 200.0,
         _ => return None,
     })
-}
-
-/// Reads the `font-family` list in cascade order.
-fn font_families(style: &ComputedStyle) -> Vec<String> {
-    match style.get("font-family") {
-        Some(PropertyValue::Keyword(name)) => vec![name.clone()],
-        Some(PropertyValue::Tokens(tokens)) => family_list(tokens),
-        _ => Vec::new(),
-    }
-}
-
-fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
-    let mut families = Vec::new();
-    let mut current = String::new();
-    for token in tokens {
-        match token {
-            ComponentValue::PreservedToken(Token::Comma) => {
-                push_family(&mut families, &mut current);
-            }
-            ComponentValue::PreservedToken(Token::Ident(ident) | Token::String(ident)) => {
-                if !current.is_empty() {
-                    current.push(' ');
-                }
-                current.push_str(ident);
-            }
-            _ => {}
-        }
-    }
-    push_family(&mut families, &mut current);
-    families
-}
-
-fn push_family(families: &mut Vec<String>, current: &mut String) {
-    let name = current.trim().to_owned();
-    if !name.is_empty() {
-        families.push(name);
-    }
-    current.clear();
 }
 
 /// Narrows one laid-out glyph without changing its geometry.

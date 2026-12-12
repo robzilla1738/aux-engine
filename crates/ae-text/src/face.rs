@@ -16,7 +16,7 @@ use skrifa::raw::model::glyph::outline::{DrawMemory, DrawOptions};
 use skrifa::{Font, GlyphId};
 
 use crate::bidi::{BaseDirection, UnicodeBidi};
-use crate::builtin::builtin_mono_font;
+use crate::builtin::{builtin_mono_font, builtin_sans_font};
 use crate::error::TextError;
 
 /// Largest glyph size this accessor draws, in pixels per em. It matches the
@@ -304,9 +304,8 @@ impl GenericFamily {
     /// the functional form is the only accepted spelling: a bare `fangsong` is a
     /// family name. The complete and incomplete keywords take no function form.
     ///
-    /// A quoted `font-family` entry is a real family name, not a keyword, and
-    /// the CSS parser strips the quotes before the family list reaches this
-    /// crate. A value that still carries quotes is therefore not a keyword.
+    /// A quoted `font-family` entry denotes a literal family. The layout
+    /// engine preserves quotes around otherwise ambiguous generic names.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         let lowered = name.trim().to_ascii_lowercase();
@@ -896,6 +895,24 @@ pub struct FontSet {
 }
 
 impl FontSet {
+    /// The deterministic user-agent families, shared by layout, hit testing
+    /// and rasterization. Aux Sans is the default and Aux Mono handles the
+    /// monospace generics. Clones can add authored faces independently.
+    ///
+    /// Spec: CSS Fonts 4 §2.1.5 and §5.2.
+    ///
+    /// # Errors
+    /// Returns a font error if either embedded face fails to assemble or parse.
+    pub fn builtin() -> Result<Self, TextError> {
+        static BUILTIN: std::sync::OnceLock<FontSet> = std::sync::OnceLock::new();
+        if let Some(set) = BUILTIN.get() {
+            return Ok(set.clone());
+        }
+        let sans = Face::from_bytes(&builtin_sans_font()?, 0)?;
+        let mono = Face::builtin()?;
+        Ok(BUILTIN.get_or_init(|| Self::new(vec![sans, mono])).clone())
+    }
+
     #[must_use]
     pub fn new(faces: Vec<Face>) -> Self {
         Self { faces }
@@ -959,6 +976,11 @@ impl FontSet {
     #[must_use]
     pub fn face_for_cluster(&self, query: &FontQuery, grapheme: &str) -> Option<(usize, bool)> {
         let primary = self.match_family(query)?;
+        // A covering primary is also the face chosen for paint. Unlisted
+        // fallback candidates must not displace it solely by weight.
+        if self.faces[primary].covers(grapheme) {
+            return Some((primary, false));
+        }
         if let Some(index) = self.best_listed_covering(&query.families, query, grapheme) {
             return Some((index, false));
         }
@@ -974,7 +996,7 @@ impl FontSet {
             .faces
             .iter()
             .enumerate()
-            .filter(|(_, face)| face.family.eq_ignore_ascii_case(family))
+            .filter(|(_, face)| face.family.eq_ignore_ascii_case(family_name(family)))
             .map(|(index, _)| index)
             .collect();
         if matches.is_empty() {
@@ -1032,11 +1054,20 @@ impl FontSet {
     }
 }
 
+/// Literal matching removes the CSS string delimiters that distinguish a
+/// named family from a generic keyword. Generic matching keeps them.
+pub(crate) fn family_name(family: &str) -> &str {
+    family
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+        .unwrap_or(family)
+}
+
 /// Whether `family` (a `font-family` entry) selects `face` by name or by
 /// generic classification.
 fn family_matches(face: &Face, family: &str) -> bool {
     let family = family.trim();
-    face.family.eq_ignore_ascii_case(family)
+    face.family.eq_ignore_ascii_case(family_name(family))
         || GenericFamily::parse(family).is_some_and(|generic| face.generics.contains(&generic))
 }
 
@@ -1189,7 +1220,7 @@ mod tests {
     const ASCII_END: u16 = 0x7E;
 
     /// A builtin face with the requested family, style, and cmap coverage. When
-    /// `last` is below U+007E the face stops mapping at that scalar, which gives
+    /// `last` is below U+007E the ASCII segment stops at that scalar, which gives
     /// tests real partial coverage.
     fn face(
         family: &str,
@@ -1217,7 +1248,7 @@ mod tests {
         }
     }
 
-    /// Rewrites the builtin cmap so its one non-sentinel segment ends at `last`.
+    /// Rewrites the builtin cmap so its ASCII segment ends at `last`.
     fn cap_cmap(bytes: &mut [u8], last: u16) -> Result<(), String> {
         let offset = table_offset(bytes, *b"cmap").ok_or("cmap table missing")?;
         let subtable = offset.checked_add(12).ok_or("cmap offset overflow")?;

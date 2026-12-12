@@ -36,14 +36,17 @@
 //!
 //! # Known gaps, stated rather than approximated
 //!
-//! - Shadow trees and `<template>` contents are not traversed (the same boundary the render
-//!   tree takes): a `<style>` inside them is not collected.
-//! - `@import` stays in the parsed [`Stylesheet`]'s `imports` list and is never fetched; the
-//!   host must substitute imported text.
+//! - Template contents stay inert. Shadow-tree sheets are collected by host
+//!   and kept separate from the document sheets.
+//! - Imported sheets use the same loader and tree scope as their parent.
+//!   Unsupported import conditions appear in [`CollectedStyles::import_failures`].
 //! - Alternate style sheets are reported inert and never selected; title-based style sheet
 //!   sets are an embedder UI feature this tier does not have.
 //! - `<style>` and `<link>` in SVG/MathML are reported inert: this tier has no foreign
 //!   content styling.
+
+mod imports;
+pub use imports::{ImportFailure, ImportFailureReason};
 
 use std::sync::Arc;
 
@@ -56,9 +59,12 @@ use ae_css::stylesheet::Stylesheet;
 use ae_css::tokenizer::Token;
 use ae_dom::{Document, DomError};
 
-use super::{HTML_NAMESPACE_URI, collect_preorder};
+use super::HTML_NAMESPACE_URI;
+#[cfg(test)]
+use super::collect_preorder;
 
 /// `Node.ELEMENT_NODE` (WHATWG DOM §4.4).
+#[cfg(test)]
 const NODE_TYPE_ELEMENT: u16 = 1;
 /// `Node.TEXT_NODE` (WHATWG DOM §4.4).
 const NODE_TYPE_TEXT: u16 = 3;
@@ -79,6 +85,12 @@ const NODE_TYPE_TEXT: u16 = 3;
 pub trait StylesheetLoader {
     /// Returns the stylesheet text for `request`, or `None` when the host cannot supply it.
     fn load(&mut self, request: &LinkRequest) -> Option<String>;
+
+    /// Resolves an import against its parent sheet, or the document for an
+    /// inline stylesheet. Network loaders use their own URL and scheme checks.
+    fn resolve_import(&self, parent: Option<&str>, href: &str) -> Option<String> {
+        imports::file_reference(parent, href)
+    }
 }
 
 impl<F> StylesheetLoader for F
@@ -107,8 +119,9 @@ impl StylesheetLoader for NoLoader {
 /// against `server_root` (WPT harness parity: `/fonts/ahem.css` lives at the
 /// corpus root, not beside the test). Absolute URLs with a scheme, protocol-
 /// relative references, fragments, query strings, and paths that escape both
-/// roots (after lexical normalization) stay inert (`None`). Every accepted
-/// read is UTF-8 text; anything else stays inert too.
+/// roots stay inert (`None`). A relative URL may reach a sibling directory
+/// only within a server root containing the document. The canonical path
+/// must remain inside the permitted tree after symlink resolution.
 #[derive(Debug, Clone, Default)]
 pub struct FileLoader {
     /// Directory of the document being rendered, for relative references.
@@ -145,29 +158,40 @@ impl FileLoader {
         {
             return None;
         }
-        let (base, tail) = if let Some(absolute) = href.strip_prefix('/') {
-            (self.server_root.as_ref()?, absolute)
+        // Spec: WHATWG URL §4.4 (relative state, path state). The
+        // document directory supplies the starting point. A configured
+        // server root supplies the upper bound when it contains the page.
+        let (base, tail, absolute) = if let Some(path) = href.strip_prefix('/') {
+            (self.server_root.as_ref()?, path, true)
         } else {
-            (self.document_dir.as_ref()?, href)
+            (self.document_dir.as_ref()?, href, false)
         };
-        // Lexical normalization: collapse `.`/`..` without touching the file
-        // system, then require the result to stay inside the base root.
-        let mut parts: Vec<&str> = Vec::new();
+        let mut path = base.canonicalize().ok()?;
+        let boundary = if absolute {
+            path.clone()
+        } else {
+            self.server_root
+                .as_ref()
+                .and_then(|root| root.canonicalize().ok())
+                .filter(|root| path.starts_with(root))
+                .unwrap_or_else(|| path.clone())
+        };
         for part in tail.split('/') {
             match part {
                 "" | "." => {}
                 ".." => {
-                    parts.pop()?;
+                    if path == boundary || !path.pop() {
+                        return None;
+                    }
                 }
-                _ => parts.push(part),
+                _ => path.push(part),
             }
         }
-        if parts.is_empty() {
+        if !path.starts_with(&boundary) {
             return None;
         }
-        let mut path = base.clone();
-        path.extend(parts);
-        Some(path)
+        let resolved = path.canonicalize().ok()?;
+        (resolved.starts_with(boundary) && resolved.is_file()).then_some(resolved)
     }
 
     /// Reads one resolved stylesheet as UTF-8 text.
@@ -231,6 +255,8 @@ pub enum SheetSource {
 /// One author sheet in document order, with the element-level condition that gates it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectedSheet {
+    /// Host for a shadow-tree sheet. Document sheets have no host.
+    pub host: Option<NodeSlot>,
     /// The `<style>` or `<link>` element the sheet belongs to.
     pub element: NodeSlot,
     /// Which kind of element produced the sheet.
@@ -239,6 +265,8 @@ pub struct CollectedSheet {
     ///
     /// Spec: WHATWG HTML §4.2.4 (`link`) and §4.2.6 (`style`), Media Queries Level 4 §3.
     pub media: MediaQueryList,
+    /// Conditions on all ancestors of this imported stylesheet.
+    pub ancestor_media: Vec<MediaQueryList>,
     /// The parsed stylesheet, with its diagnostics preserved.
     pub sheet: Arc<Stylesheet>,
 }
@@ -252,6 +280,10 @@ impl CollectedSheet {
     #[must_use]
     pub fn matches(&self, environment: &MediaEnvironment) -> bool {
         self.media.matches(environment)
+            && self
+                .ancestor_media
+                .iter()
+                .all(|query| query.matches(environment))
     }
 }
 
@@ -284,7 +316,7 @@ pub enum InertReason {
     NoHref,
     /// `<link rel="alternate stylesheet">`: displaced until the embedder selects its title.
     Alternate,
-    /// A `<link rel=stylesheet>` carrying `disabled`: present in the document, not applied.
+    /// A disabled element or sheet stays in its tree but does not participate in the cascade.
     Disabled,
     /// The `type` attribute names a language that is not CSS, so the sheet is not applied
     /// (WHATWG HTML §4.2.4 and §4.2.6).
@@ -336,6 +368,7 @@ pub struct CollectedStyles {
     sheets: Vec<CollectedSheet>,
     inline: Vec<InlineStyle>,
     inert: Vec<InertStyle>,
+    import_failures: Vec<ImportFailure>,
 }
 
 impl CollectedStyles {
@@ -360,8 +393,7 @@ impl CollectedStyles {
         use ae_codec::parse_icc_profile;
         use ae_css::stylesheet::CssRule;
 
-        let mut profiles: std::collections::HashMap<String, ae_codec::IccMatrixProfile> =
-            std::collections::HashMap::new();
+        let mut by_host = std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
         for collected in &self.sheets {
             for rule in &collected.sheet.rules {
@@ -374,6 +406,9 @@ impl CollectedStyles {
                 let Some(name) = color_profile_name(&at.prelude) else {
                     continue;
                 };
+                let profiles = by_host
+                    .entry(collected.host)
+                    .or_insert_with(std::collections::HashMap::new);
                 if profiles.contains_key(&name) {
                     continue;
                 }
@@ -390,15 +425,15 @@ impl CollectedStyles {
                 }
             }
         }
-        if profiles.is_empty() {
-            return Vec::new();
-        }
         for collected in &mut self.sheets {
+            let Some(profiles) = by_host.get(&collected.host) else {
+                continue;
+            };
             let mut sheet = (*collected.sheet).clone();
             let mut changed = false;
             for rule in &mut sheet.style_rules {
                 for declaration in &mut rule.declarations {
-                    changed |= rewrite_profile_colors(&mut declaration.value, &profiles);
+                    changed |= rewrite_profile_colors(&mut declaration.value, profiles);
                 }
             }
             if changed {
@@ -408,7 +443,13 @@ impl CollectedStyles {
         order
     }
 
-    /// Author sheets in document order, each with its element and media condition.
+    /// Import edges omitted during stylesheet loading, in traversal order.
+    #[must_use]
+    pub fn import_failures(&self) -> &[ImportFailure] {
+        &self.import_failures
+    }
+
+    /// Author sheets in cascade order, including imports immediately before their owner.
     #[must_use]
     pub fn sheets(&self) -> &[CollectedSheet] {
         &self.sheets
@@ -423,9 +464,31 @@ impl CollectedStyles {
     pub fn sheets_matching(&self, environment: &MediaEnvironment) -> Vec<Arc<Stylesheet>> {
         self.sheets
             .iter()
-            .filter(|entry| entry.matches(environment))
+            .filter(|entry| entry.host.is_none() && entry.matches(environment))
             .map(|entry| Arc::clone(&entry.sheet))
             .collect()
+    }
+
+    /// Media-matched stylesheets by shadow host, in tree order within each root.
+    ///
+    /// Spec: CSS Scoping §3.1, shadow trees and their descendants.
+    #[must_use]
+    pub fn shadow_sheets_matching(
+        &self,
+        environment: &MediaEnvironment,
+    ) -> std::collections::HashMap<NodeSlot, Vec<Arc<Stylesheet>>> {
+        let mut groups = std::collections::HashMap::<_, Vec<_>>::new();
+        for entry in &self.sheets {
+            if let Some(host) = entry.host
+                && entry.matches(environment)
+            {
+                groups
+                    .entry(host)
+                    .or_default()
+                    .push(Arc::clone(&entry.sheet));
+            }
+        }
+        groups
     }
 
     /// Inline `style` attribute declarations, one entry per element that carries the
@@ -448,6 +511,59 @@ impl CollectedStyles {
     }
 }
 
+/// Spec: CSSOM §6.2.3 and §6.4. A live list contains associated sheets
+/// in tree order, including disabled and media-mismatched sheets. Ordinary
+/// child links keep nested shadow trees and inert template contents separate.
+pub(super) fn sheet_owners(document: &Document, root: NodeSlot) -> Result<Vec<NodeSlot>, DomError> {
+    if root != document.root() && document.shadow_host(root)?.is_none() {
+        return Err(DomError::TypeMismatch);
+    }
+    let mut result = Vec::new();
+    if !document.is_connected(root)? {
+        return Ok(result);
+    }
+    let mut pending = Vec::new();
+    if let Some(child) = document.first_child(root)? {
+        pending.push(child);
+    }
+    while let Some(node) = pending.pop() {
+        if let Some(next) = document.next_sibling(node)? {
+            pending.push(next);
+        }
+        if let Some(child) = document.first_child(node)? {
+            pending.push(child);
+        }
+        if is_sheet_owner(document, node)? {
+            result.push(node);
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn is_sheet_owner(document: &Document, node: NodeSlot) -> Result<bool, DomError> {
+    if document.node_type(node)? != 1
+        || document.element_namespace_uri(node)? != Some(HTML_NAMESPACE_URI)
+    {
+        return Ok(false);
+    }
+    let name = document.element_local_name(node)?;
+    if !matches!(name, "style" | "link")
+        || !document.attribute(node, "type")?.is_none_or(is_css_type)
+    {
+        return Ok(false);
+    }
+    if name == "style" {
+        return Ok(true);
+    }
+    Ok(document
+        .attribute(node, "href")?
+        .is_some_and(|href| !href.trim().is_empty())
+        && document.attribute(node, "rel")?.is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        }))
+}
+
 /// Collects every styling element of `document` in tree order.
 ///
 /// Spec: WHATWG HTML §4.2.4 and §4.2.6, CSS Cascade Level 5 §6.4.4, CSS Style Attributes
@@ -464,13 +580,8 @@ pub fn collect_stylesheets(
     document: &Document,
     loader: &mut dyn StylesheetLoader,
 ) -> Result<CollectedStyles, DomError> {
-    let mut nodes = Vec::new();
-    collect_preorder(document, document.root(), &mut nodes)?;
     let mut collected = CollectedStyles::default();
-    for node in nodes {
-        if document.node_type(node)? != NODE_TYPE_ELEMENT {
-            continue;
-        }
+    document.visit_shadow_including_elements(|node, host| {
         if let Some(text) = document.attribute(node, "style")? {
             collected.inline.push(InlineStyle {
                 element: node,
@@ -480,7 +591,7 @@ pub fn collect_stylesheets(
         }
         let local_name = document.element_local_name(node)?;
         if !matches!(local_name, "style" | "link") {
-            continue;
+            return Ok(());
         }
         let namespace = document.element_namespace_uri(node)?;
         if namespace != Some(HTML_NAMESPACE_URI) {
@@ -490,14 +601,21 @@ pub fn collect_stylesheets(
                 node,
                 InertReason::ForeignNamespace { namespace },
             )?);
-            continue;
+            return Ok(());
+        }
+        if document.style_sheet_disabled(node)? {
+            collected
+                .inert
+                .push(InertStyle::new(document, node, InertReason::Disabled)?);
+            return Ok(());
         }
         if local_name == "style" {
-            collect_style_element(document, node, &mut collected)?;
+            collect_style_element(document, node, host, &mut collected)
         } else {
-            collect_link_element(document, node, loader, &mut collected)?;
+            collect_link_element(document, node, host, loader, &mut collected)
         }
-    }
+    })?;
+    imports::expand(document, loader, &mut collected)?;
     Ok(collected)
 }
 
@@ -509,6 +627,7 @@ pub fn collect_stylesheets(
 fn collect_style_element(
     document: &Document,
     element: NodeSlot,
+    host: Option<NodeSlot>,
     collected: &mut CollectedStyles,
 ) -> Result<(), DomError> {
     let type_hint = document.attribute(element, "type")?.map(str::to_owned);
@@ -525,8 +644,10 @@ fn collect_style_element(
         return Ok(());
     }
     collected.sheets.push(CollectedSheet {
+        host,
         element,
         source: SheetSource::StyleElement,
+        ancestor_media: Vec::new(),
         media: media_attribute(document, element)?,
         sheet: Stylesheet::parse(&child_text_content(document, element)?),
     });
@@ -541,6 +662,7 @@ fn collect_style_element(
 fn collect_link_element(
     document: &Document,
     element: NodeSlot,
+    host: Option<NodeSlot>,
     loader: &mut dyn StylesheetLoader,
     collected: &mut CollectedStyles,
 ) -> Result<(), DomError> {
@@ -600,8 +722,10 @@ fn collect_link_element(
     };
     match loader.load(&request) {
         Some(text) => collected.sheets.push(CollectedSheet {
+            host,
             element,
             source: SheetSource::LinkElement,
+            ancestor_media: Vec::new(),
             media,
             sheet: Stylesheet::parse(&text),
         }),
@@ -1259,6 +1383,33 @@ mod tests {
                 namespace: Some("http://www.w3.org/2000/svg".to_owned())
             }
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod resource_root_tests {
+    use super::FileLoader;
+    use std::path::PathBuf;
+
+    #[test]
+    fn relative_assets_resolve_within_the_document_server_root() -> std::io::Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+        let directory = root.join("src/dom");
+        let scoped = FileLoader::new(Some(directory.clone()), Some(root.clone()));
+        let asset = root.join("src/lib.rs");
+        assert_eq!(scoped.resolve("../lib.rs?v=1#x"), Some(asset.clone()));
+        assert_eq!(scoped.resolve("/src/lib.rs"), Some(asset));
+        assert_eq!(scoped.resolve("../../../Cargo.toml"), None);
+        assert_eq!(scoped.resolve("/../Cargo.toml"), None);
+        let local = FileLoader::new(Some(directory.clone()), None);
+        assert_eq!(local.resolve("../lib.rs"), None);
+        assert_eq!(
+            local.resolve("stylesheets.rs"),
+            Some(directory.join("stylesheets.rs"))
+        );
+        let separate = FileLoader::new(Some(directory), Some(root.join("tests")));
+        assert_eq!(separate.resolve("../lib.rs"), None);
         Ok(())
     }
 }

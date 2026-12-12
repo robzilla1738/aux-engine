@@ -1,0 +1,90 @@
+//! Shadow-aware cascade and slot assignment for the flattened rendering tree.
+//!
+//! Spec: WHATWG DOM §4.2.2.4 (finding slots and slottables), CSS Scoping §3.1
+//! (shadow selectors) and §4 (flattened element tree).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ae_base::NodeSlot;
+use ae_css::media::MediaEnvironment;
+use ae_css::stylesheet::Stylesheet;
+use ae_dom::{Document, DomError, SlotAssignments};
+use ae_style::StyleResolver;
+use ae_style::resolver::SlotStyle;
+
+use super::element::{DomElement, FactCache};
+use super::{RenderTree, StyleBuilder, StyleMap};
+
+impl StyleMap {
+    /// Assigned children in light-tree order. An empty slice means the
+    /// slot's own fallback children participate in layout.
+    #[must_use]
+    pub fn assigned_nodes(&self, slot: NodeSlot) -> &[NodeSlot] {
+        self.assignments.get(&slot).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl RenderTree {
+    /// Builds styles for every tree scope. Keys in `shadow_sheets` are host
+    /// elements. Each root has its own rule index, layer order and sharing
+    /// cache. Parent styles cross the boundary for inheritance only.
+    ///
+    /// Spec: CSS Scoping §3.1–3.2, §4 and CSS Cascade 5 §6.1, §7.2.
+    ///
+    /// # Errors
+    /// Returns a DOM error if the tree contains a stale or inconsistent link.
+    pub fn build_scoped(
+        document: &Document,
+        sheets: &[Arc<Stylesheet>],
+        shadow_sheets: &HashMap<NodeSlot, Vec<Arc<Stylesheet>>>,
+        media: &MediaEnvironment,
+    ) -> Result<StyleMap, DomError> {
+        let cache =
+            FactCache::with_assignments(SlotAssignments::collect(document, document.root())?);
+        let element = |node| DomElement::new(document, &cache, node);
+        let mut builder = StyleBuilder::default();
+        let mut scopes = HashMap::from([(None, StyleResolver::new(sheets, media.clone()))]);
+        document.visit_shadow_including_elements(|node, host| {
+            let slot = cache.assignments.assigned_slot(node);
+            // Keep the current resolver mutable while consulting the
+            // separate rule index of each tree exposing this element.
+            let mut outer = scopes.remove(&host).ok_or(DomError::InvalidNode)?;
+            let mut assignments = Vec::new();
+            for (exposing, owner) in cache.assignments.exposing_slots(node) {
+                assignments.push(SlotStyle {
+                    slot: element(exposing),
+                    host: element(owner),
+                    resolver: scopes.get(&Some(owner)).ok_or(DomError::InvalidNode)?,
+                });
+            }
+            let inner = document.shadow_root_for_rendering(node)?.map(|_| {
+                let mut tree = StyleResolver::new(
+                    shadow_sheets.get(&node).map_or(&[], Vec::as_slice),
+                    media.clone(),
+                );
+                tree.inherit_names_from(&outer);
+                tree
+            });
+            // Shadow-including order resolves each slot before its assigned
+            // light children. Selector combinators still see their DOM parents.
+            let inherited = builder.inherited(document, node, slot, host)?;
+            let resolved = outer.resolve_with_ancestors(
+                &element(node),
+                inherited,
+                host.map(element).as_ref(),
+                inner.as_ref(),
+                &assignments,
+                &|ancestor| builder.map.style(ancestor.slot).cloned(),
+            );
+            scopes.insert(host, outer);
+            builder.insert(document, node, resolved)?;
+            if let Some(tree) = inner {
+                scopes.insert(Some(node), tree);
+            }
+            Ok(())
+        })?;
+        builder.map.assignments = cache.assignments.into_assigned_nodes();
+        Ok(builder.finish(document))
+    }
+}

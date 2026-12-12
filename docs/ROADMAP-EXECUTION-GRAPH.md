@@ -2,7 +2,8 @@
 
 > Master dependency graph, ownership map, shared-resource schedule, and completion gates for building **Aux Engine** (`ae-*`) from M0 Foundations through M13 North-Star Graduation.
 > Canonical architectural contract: [SPEC.md](../SPEC.md).
-> Current measurements and open gaps: [STATUS.md](STATUS.md). Sections dated 2026-12-02 through 2026-12-10 below are historical.
+> Start with the [current work queue](#current-work-queue) and [measured results](STATUS.md).
+> The original launch plan and measurements through 2026-12-10 are historical.
 
 ---
 
@@ -17,6 +18,47 @@ Deliver **Aux Engine** (`ae-*`), a standalone, clean-room Rust web engine meetin
 - **Security & Verification**: Zero C/C++ on the default web-content attack surface; `#![forbid(unsafe_code)]` workspace default with ratcheted `security/unsafe-ledger.toml`; formal proofs (Vest, Verus, Kani, Lean 4, SMT ISLE, Miri/CHERI provenance); >= 2 independent boundary failures for renderer-to-OS escape; external red team & bug bounty clean.
 - **Clean-Room Ownership & Zero Nerfs**: Zero forked codebases (`ae-raster`, `ae-gpu` + `ae-shader`, `ae-h2`/`ae-h3`, `ae-a11y` native `NSAccessibility`/`AT-SPI`, and `devtools-ui/` all written from scratch), full device APIs behind permission prompts, pure-safe-Rust XSLT 1.0, un-nerfed MV3 + MV2 blocking `webRequest` + Native Messaging WebExtensions, pure-Rust MVCC storage engine, built-in PDF viewer/print, WebNN, and native `ae-agent` superpowers.
 - **Standalone Delivery**: Multi-language `ae-embed` SDK (Rust, C ABI, Swift, Kotlin, Python, TypeScript), standalone headed reference browser `ae-shell`, and high-density `ae-shell-headless` CLI/server.
+
+### Integration checkpoint (2026-12-11)
+
+The [integration status](STATUS.md) tracks measured coverage and open work.
+This checkpoint leaves the node acceptance states unchanged.
+
+| Node | Progress | Remaining gate |
+| --- | --- | --- |
+| N01 | Pinned corpora and [per-case rendering checks for pixels, scripts and unsupported SVG](EVIDENCE-BUNDLE.md#check-rendering-regressions) | Expand CI coverage and verify on each target platform |
+| N09 / N11 | Scoped styles and counters, container style queries, live geometry, fieldset legends, font features, SVG rectangle effects and repeating canvas backgrounds. CSS Nesting passes 17/17 and CSS Shadow passes 107/107. CSS Display passes 60/91. | Complete shadow, layout, and interaction coverage |
+| N13 | Rooted array callbacks, guarded calls and returns, native inner loops, reusable W^X mappings and per-variant execution checks in nine Test262 directories | Broader call and OSR coverage, all-tier Test262 parity, and compiler proofs |
+| N14 | AES, HMAC, P-256, Ed25519 and X25519 JWK import/export. RFC 8410 key formats and Ed25519 generation. | RSA JWK, RSA generation and additional wrapping algorithms |
+
+### Current work queue
+
+**Close the M0 evidence gaps first.** N00 is the only accepted node.
+N01 is active. N02–N20 have verified checkpoints with remaining acceptance
+work. N21 is planned. The [node registry](#4-outcome-node-registry)
+defines the full gates. Finishing one row below moves that part of the
+engine forward without changing a milestone threshold.
+
+The integrator owns integration and measurement. Three implementation
+teams can work independently on the first three rows. As each finishes,
+take the next task whose required interfaces are available. Assign a
+different reviewer to reproduce the result before changing a node state.
+
+| Priority and owner | First deliverable | Evidence required to close this task |
+| --- | --- | --- |
+| 1 · N01 and N00 · verification | Reproduce the clean checkout on macOS arm64, Linux arm64 and Linux x86-64. Exercise a sandboxed renderer, spare assignment and the IPC round trip on each. | Record the revision, target and toolchain for each run. Attach the generated tables, [pinned inputs](../corpus-pins.toml), IPC proof, smoke results and per-case comparisons. A job that could not start is an open result. |
+| 2 · N07, N08 and N13 · runtime | Trace the selected function, bytecode offset, native entry, guard exits and completed returns for each strictness variant. Prioritize the 658 Tier 3 call refusals and 193 unexplained deoptimizations among the 930 cases without native execution. | Preserve all 1,328 interpreter passes and every recorded native pass. Report new execution by tier and variant. Reproduce each optimized case against Tier 0, including callback exceptions, collection under pressure and bailout without repeated side effects. |
+| 3 · N04, N05, N06, N09 and N11 · rendering | Close the 13 CSS Display render errors, then the 18 mismatches. Start with replaced elements, boxless descendants, text metrics and table layout. Exercise the four blank matches independently. | Rerun all 482 pairs and compare each to its [baseline](../evidence/reftests/). For the 91 measured Display pairs require 91/91, no script exceptions, no omitted SVG elements and controls for text ink, hidden content and geometry. Preserve all other passing cases and the original WPT tolerances. |
+| 4 · N13 and N16 · native code | Publish executable code on Linux arm64. For Linux x86-64, implement instruction selection and calling conventions as well as publication. Reuse the backend for Wasm. | On real hosts verify W^X transitions, return values, guard failures and OSR against the interpreter. Record native execution separately from emulation. Preserve the unsafe ledger and attach compiler proof results. |
+| 5 · N10, N12, N17 and N18 · interactive browser | Carry a navigation through site assignment, rendering, input, selection, accessibility and history in the headed shell. Exercise a cross-site frame and a renderer restart. | Replay the same interaction on each target. Check focus, hit testing, accessibility bounds, process ownership, state isolation and recovery. Keep startup, frame time and memory measurements with the trace. |
+
+**Keep the other milestones moving.** N02 and N03 supply real network
+and parser workloads to the interactive tests. N14 owns persistence,
+workers, lifecycle and the remaining WebCrypto algorithms. N15 owns
+isolated media, device and graphics workloads. N19 consumes the stable
+accessibility and storage interfaces for fork and replay tests. N20
+collects proofs, fuzz results and performance evidence as these changes
+land. Reserve the final full rerun on one candidate for N21.
 
 ### Locked Product & Scope Decisions (2026-11-29)
 
@@ -119,6 +161,10 @@ flowchart TD
   N00 --> N07
   N00 --> N13
 
+  N01 --> N03
+  N01 --> N04
+  N01 --> N09
+  N01 -. oracle gate .-> N08
   N01 -. oracle gate .-> N02
   N01 -. oracle gate .-> N03
   N01 -. oracle gate .-> N04
@@ -128,7 +174,8 @@ flowchart TD
   N03 --> N09
   N04 --> N05
   N04 --> N11
-  N05 --> N06
+  N05 -. fragment tree .-> N06
+  N06 -. CPU raster .-> N05
   N05 --> N11
   N07 --> N08
   N08 --> N09
@@ -137,6 +184,9 @@ flowchart TD
   N06 --> N10
   N09 --> N10
   N09 --> N11
+  N01 -. case inventory .-> N11
+  N06 -. raster comparison .-> N11
+  N10 -. controls and input .-> N11
   N02 --> N12
   N09 --> N12
   N10 --> N12
@@ -174,9 +224,27 @@ flowchart TD
 
 ### Critical Path Analysis
 
-1. **Longest serial engineering spine**: `N00` -> `N07 (Dual-Region Unified GC & 32 GB Cage)` -> `N08 (Tier 0 JS VM)` -> `N13 (Unified ae-codegen + 4-Tier JIT)` -> `N16 (Wasm + JS-Wasm Cross-Inlining)` -> `N20 (Formal Closure & Tuning)` -> `N21 (Graduation)`.
-2. **Second parallel critical spine**: `N00` -> `N04/N05 (Style + LayoutNG)` -> `N09 (DOM)` -> `N10 (Interactive + Compositor)` -> `N11 (Full LayoutNG + Fragmentation)` + `N12 (OOPIFs + Extensions)` -> `N17/N18/N19` -> `N20` -> `N21`.
-3. **Biggest parallelism unlocks**: Locking `ae-base`, `ae-ipc-schema`, and `ae-specgen` in `N00`/`N01` unlocks **7 simultaneous independent workstreams** (Networking, HTML/XML/XSLT, CSS/Style, Text/Layout, Bare-Metal GPU/Raster, Unified GC/JS, and Compiler Backend `ae-jit-masm`/`ae-codegen`) with zero cross-lane file conflicts.
+A solid arrow requires an implementation contract. A dashed arrow
+requires evidence from an integrated component. The style and layout
+team can produce fragments while the raster team develops against
+fixtures. N05 and N06 then verify the same rendered pages together.
+Neither team has to wait for the other to finish its entire milestone.
+
+| Dependency chain | What it unlocks |
+| --- | --- |
+| N00 → N07 → N08 → N09 → N10 → N17 → N18 → N20 → N21 | The interactive shell needs live DOM, input and accessibility. N12 supplies site isolation to N18 in parallel with N17. |
+| N00 → N01 → N04 → N05 → N11 → N20 → N21 | Generated tables feed styling and layout. N09 also feeds N11. N10 and N11 can progress together. |
+| N00 → N07 → N08 → N13 → N16 → N20 → N21 | JS and Wasm share the compiler backend. N09 supplies the DOM integration needed to finish N13. |
+
+These chains show ordering. Elapsed time also depends on the work remaining
+at each node, access to target hardware and independent verification.
+Run the [graph checker](../tools/ci/check_roadmap.py) after changing the
+diagram, prerequisite lists or acceptance states.
+
+```fish
+python3 -B tools/ci/check_roadmap.py
+python3 -B -m unittest discover -s tools/ci -p test_roadmap.py
+```
 
 ---
 
@@ -212,6 +280,13 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 
 ## 4. Outcome Node Registry
 
+An `active` node has work in progress. A `verified` node has evidence for
+the specific checkpoint named in its entry. An `accepted` node requires
+all its implementation prerequisites accepted, its own acceptance checks
+passed and its integration evidence reproduced by an independent reviewer.
+Dated checkpoint notes record the original measurements. Use
+[STATUS.md](STATUS.md) for the present checkout.
+
 ### N00 — M0 Workspace, Core Primitives, IPC, Sandbox & CI Ratchets
 - **State**: `accepted` (bootstrapped and verified via `cargo xtask verify` on 2026-11-29; commit `3eed331`)
 - **Requirements covered**: §4 (process skeleton, macOS/Linux sandbox, capability IPC), §5 (Tier 0/1/2 policy, unsafe ledger), §29 (anti-slop CI gates)
@@ -223,13 +298,14 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Small, high confidence.
 
 ### N01 — M0 Specgen, WPT/Test262 Runners & Differential Oracles
-- **State**: `active` (Wave 1 checkpoint merged from `lane/n01-specgen-oracles` @ `5154090` after independent adversarial verification; full acceptance awaits pinned upstream CI mirrors & real reference oracle binaries)
+- **State**: `active` (Wave 1 checkpoint merged from `lane/n01-specgen-oracles` @ `5154090` after independent adversarial verification; local corpora and oracle pins are available. Full acceptance requires CI reproduction and live differential results across target platforms)
 - **Requirements covered**: §1 (test infrastructure), §7 (`ae-specgen`), §24 (WPT, Test262, html5lib, differential oracles, fuzz farm harnesses)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-testing`, `xtask`)
 - **Scope**: `crates/ae-specgen` ingesting pinned `webref` + WHATWG HTML/URL/ARIA tables; `ae-testing` drivers for WPT (`wpt.fyi` output + per-directory ratchet), Test262, `html5lib-tests`, Wasm spec suite, Chromium/Gecko/V8 differential runner, Perf lab telemetry schema, and `cargo-fuzz` + Vest decoder verification harness.
 - **Ownership**: `crates/ae-specgen/`, `crates/ae-testing/`, `tools/oracles/`, `fuzz/`
 - **Acceptance**: `ae-specgen` deterministically generates sample HTML/CSS/WebIDL/AAM tables with zero diffs across runs; WPT/Test262/html5lib smoke harness executes and emits ratchet-verified JSON reports.
-- **Resources**: Pinned spec mirrors (`webref`, WPT, Test262, html5lib), Chromium/Gecko/V8 oracle binaries in CI.
+- **Coverage check**: Reconcile the pinned WPT manifest with discovered, run, skipped and unsupported cases. Include nested directories, XHTML, match and mismatch references, multiple references, variants and named testharness subtests. Report each denominator before comparing shipping engines on identical inputs. The 482 current pairs cover top-level HTML positive comparisons only.
+- **Resources**: Pinned spec mirrors (`webref`, WPT, Test262, html5lib), plus [pinned oracle definitions](../corpus-pins.toml). The configured CI comparisons use V8 and JavaScriptCore on macOS arm64 and V8 on Linux x86-64. Live Chromium and Gecko comparisons and Linux arm64 oracle runs remain open.
 - **Effort / confidence**: Medium, high confidence.
 
 ### N02 — M1 Formally Verified URL, Encoding & Clean-Room Core Networking
@@ -243,13 +319,13 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N03 — M1 HTML5, FastPath Parser, Quirks, XML & Pure-Rust XSLT 1.0
-- **State**: `verified` (checkpoint merged from `lane/n03-html-xml-xslt` @ `41aa56d`. html5lib tree, tokenizer, and serializer corpora passed on the lane. Full WPT `/xslt` and the OASIS corpus are not vendored. `format-number` has no locale data. `key()` indexes the source document only. Full WPT tree conformance (2026-12-09): the official WPT `.dat` tree corpus (`corpora/wpt/html/syntax/parsing/resources`, 3,904 runs) is **3,898/3,904 (99.85%)** under the WPT tree-only convention (the official WPT runner ignores the legacy `#errors` sections); the 6 remaining runs are all `scripted_*` fixtures that require a scripting host, and every non-scripted tree is exact. Under the strict legacy diagnostic-count convention the result is 3,547/3,904; the 357 differences are `#errors` rows contradicted by html5lib 1.1 and the spec (see `evidence/html5lib-tree-2026-12-09.strict.json`). The upstream tokenizer corpus is **7,046/7,050**; the four residuals exercise unpaired surrogate input and need a UTF-16 tokenizer input path.)
+- **State**: `verified` (checkpoint merged from `lane/n03-html-xml-xslt` @ `41aa56d`. html5lib tree, tokenizer, and serializer corpora passed on the lane. Full WPT `/xml/xslt` and the OASIS corpus are not vendored. `format-number` has no locale data. `key()` indexes the source document only. Full WPT tree conformance (2026-12-09): the official WPT `.dat` tree corpus (`.corpora/wpt/html/syntax/parsing/resources`, 3,904 runs) is **3,898/3,904 (99.85%)** under the WPT tree-only convention (the official WPT runner ignores the legacy `#errors` sections); the 6 remaining runs are all `scripted_*` fixtures that require a scripting host, and every non-scripted tree is exact. Under the strict legacy diagnostic-count convention the result is 3,547/3,904; the 357 differences are `#errors` rows contradicted by html5lib 1.1 and the spec (see `evidence/html5lib-tree-2026-12-09.strict.json`). The upstream tokenizer corpus is **7,046/7,050**; the four residuals exercise unpaired surrogate input and need a UTF-16 tokenizer input path.)
 - **Requirements covered**: §7 (HTML5 tokenizer/tree builder, SIMD scanner, speculative preload scanner, `HTMLFastPathParser`, Declarative Shadow DOM, Quirks Mode, XML/XHTML, pure-safe-Rust XSLT 1.0)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` HTML tables)
-- **Acceptance prerequisites**: `N01` (`html5lib-tests`, WPT `/html/syntax`, `/quirks`, `/xslt`)
+- **Acceptance prerequisites**: `N01` (`html5lib-tests`, WPT `/html/syntax`, `/quirks`, `/xml/xslt`)
 - **Scope**: `crates/ae-html`, `crates/ae-xml`, `crates/ae-xslt` (all Tier 0 `#![forbid(unsafe_code)]` except optional SIMD leaf in `ae-base`).
 - **Ownership**: `crates/ae-html/`, `crates/ae-xml/`, `crates/ae-xslt/`
-- **Acceptance**: 100% `html5lib-tests` tokenizer + tree-builder + serializer; 100% WPT `/quirks`; `HTMLFastPathParser` >= 5x faster than full tree builder on Speedometer fragment bench with 100% differential equivalence; pure-Rust XSLT passes WPT `/xslt` & OASIS corpus.
+- **Acceptance**: 100% `html5lib-tests` tokenizer + tree-builder + serializer; 100% WPT `/quirks`; `HTMLFastPathParser` >= 5x faster than full tree builder on Speedometer fragment bench with 100% differential equivalence; pure-Rust XSLT passes WPT `/xml/xslt` & OASIS corpus.
 - **Effort / confidence**: Medium-Large, high confidence.
 
 ### N04 — M1 CSS Syntax, Typed Values, Selectors 4 & Serial Cascade
@@ -279,7 +355,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Acceptance prerequisites**: `N05` (`FragmentTree` display-list feeding), `N01` (pixel diff oracle)
 - **Scope**: `crates/ae-shader`, `crates/ae-gpu`, `crates/ae-raster`, `crates/ae-paint`.
 - **Ownership**: `crates/ae-shader/`, `crates/ae-gpu/`, `crates/ae-raster/`, `crates/ae-paint/`
-- **Acceptance**: Deterministic CPU rasterizer produces bit-identical output across Apple Silicon and Linux x86-64; Metal 3/4 and Vulkan 1.3 GPU backends match CPU golden pixels within <= 1 LSB; `ae-shader` passes differential validation against `naga` on WGSL/GLSL corpus.
+- **Acceptance**: Require bit-identical CPU output on macOS arm64, Linux arm64 and Linux x86-64. Compare Metal 3/4 and Vulkan 1.3 with the CPU on images, repeated backgrounds, glyphs, clipping, opacity and filter groups. Reject missing geometry and unsupported commands. Allow at most one least-significant bit of error on antialiased edges and require exact interiors. Verify `ae-shader` against `naga` on the WGSL/GLSL corpus.
 - **Effort / confidence**: Very Large, medium confidence (shader compiler + Metal/Vulkan HAL validation).
 
 ### N07 — M2 Dual-Region Unified GC & 32 GB Heap Sandbox
@@ -323,9 +399,11 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **State**: `verified` (checkpoint merged from `lane/n11-layout` @ `5f2fc5e`. Flex, explicit grid, fixed and auto tables, a size container query, and a two-fragmentainer break are in. Block, inline, and float formatting remain. Absolute positioning for out-of-flow boxes with definite insets or a stretch size is in from `lane/n11-absolute` @ `5af1858`. The containing block is the padding edge of the nearest non-static ancestor, or the layout root. Static position for a direct block-level child with a definite size is in from `lane/n11-static` @ `5b877a6`. A missing static position stays unsupported. A definite `min-*` or `max-*` on a size that already solves is applied from `lane/n11-minmax` @ `9a714a5`. Max is applied first, then min, so min wins when it is greater. A stretch that is already larger than `min-width` stays at that stretch. Inline shrink-to-fit for `width: auto` is in from `lane/n11-shrink` @ `c1ac9bb`. A stretch stays a stretch. A definite width does not shrink. Auto margins on a shrink-to-fit axis become 0. Auto margins on a definite-size static-position axis become 0, and the recorded static position fills that axis (`lane/n11-automargin` @ `310b7e9`). A specified margin stays. A missing static position stays unsupported and is not placed at 0. Block-axis shrink-to-fit for plain block containers is in from `lane/n11-bshrink` @ `eea875e`. Fixed boxes share it. Nested absolute and fixed boxes can use hypothetical positions recorded by normal-flow static block ancestors (`lane/n11-nested-absolute` @ `42b95cf`). The static parent direction chooses the inline edge, and the containing block direction resolves overconstraints. Inline-level boxes, flex, grid, and table items, and floats stay unsupported. Fixed boxes place against the root padding edge through the same solver (`lane/n11-fixed` @ `605bd1e`). A fixed box inside a relative, absolute, or fixed ancestor still uses the root. Transform and filter containing blocks are not modeled. An in-flow `inline-block` is an atomic inline: a definite size is placed on the line between the surrounding text, it wraps when it does not fit, and `width: auto` is shrink-to-fit. `inline-flex`, `inline-grid`, and `inline-table` use that same atomic line slot. A column span wider than the explicit grid adds implicit columns that repeat a definite `grid-auto-columns` track; a missing or `auto` value stays unsupported because content-sized tracks are not implemented. An absolute or fixed layout root is positioned against the initial containing block, and a fixed descendant of an offset root stays on the viewport. Stretching `top` and `bottom` needs a definite viewport height. A table-cell, table-row, or table-row-group in a block formatting context is wrapped with its consecutive in-flow table-internal siblings in one anonymous table that keeps the initial 2px border-spacing. `display: none` does not split that run. The layout root, a float, and a flex or grid item blockify instead of generating that table. A real table child is not wrapped again. A table caption is a block box outside the grid border. `caption-side: top`, the initial value, sits above the border and `bottom` sits after it. An auto table grows to the caption's min-content. `caption-side: left` stays unsupported. A caption inside a row group stays unsupported. A column box is one column. A definite width sets that column in fixed layout and is a minimum in automatic layout, and it wins over the first cell. A column group with column children uses those columns, and the group's definite width is a minimum across them. A column group with no columns is one column. A misparented column generates an anonymous table. A column inside a row stays unsupported. `visibility: collapse` on a column or column group drops that column after widths are solved, and the table shrinks by that width while the other columns stay. A collapsed row or row group is omitted and the next row moves up. `visibility: hidden` does not collapse. A float on a column and a percentage column width on an auto-width table stay unsupported. An absolute with definite insets inside a relative table-row uses that row's border box, including when the absolute is inside a static cell and when the table is nested under another block. A fixed box in that row stays on the viewport. Auto insets on that row stay unsupported because the row records no static position. An absolute with definite insets inside a single-line relative inline uses that inline's padding box, including left padding and a preceding text run. An empty relative inline still generates that box. A fixed box inside the inline stays on the viewport. A block sibling wraps that inline in an anonymous block, and the padding box is still the containing block, including a preceding text run and a skipped `display: none`. A fixed box there stays on the viewport. A relative inline split across lines stays unsupported because CSS 2.2 leaves that containing block undefined. A sticky block stays in flow until viewport scroll reaches its inset, then shifts and clamps inside the containing block's padding edge. `top` and `left` follow that scroll. `bottom` pulls a box that would sit past the viewport. A nested `overflow: hidden` box is the sticky scrollport, so viewport scroll does not move its sticky child. A sticky inline stays unsupported. A fixed `repeat()` count, `repeat(auto-fill)`, `repeat(auto-fit)`, and a definite `minmax()` track are in. `auto-fit` collapses empty repeated tracks and the gutters beside them. An indefinite axis repeats once. Content-sized `auto`, `min-content`, `max-content`, and `minmax()` tracks use the items' contributions: a definite item floors `minmax(auto, 100px)` when it exceeds the free space, `minmax(40px, auto)` stops at max-content unless the container stretches an `auto` maximum, and an implicit column repeats the initial `auto` track. `fit-content(50px)` clamps max-content at the argument unless the item's minimum is larger, and it does not stretch. A bracketed line name places an item: `[a] 100px [b] 100px [c]` with `grid-column: a / c` spans both tracks, `b` is the second track, and `a 2` or `a -1` selects that occurrence. An unknown name stays unsupported. A grid item with `subgrid` adopts the parent tracks it spans: a grandchild in the parent's second 100px column sits at x=100, and `auto` columns grow from those items. A `subgrid` that is not a grid item computes to `none`. A subgrid line list names those lines: `subgrid [label] [field]` places `grid-column: field` on the second track, parent names stay available, excess names are ignored, and `repeat(auto-fill, [x])` fills the remaining lines. A multicol container flows its content into column boxes: `column-count: 2` with a 0 gap places the third 40px block in the second column, `column-gap: normal` is 1em, `column-width` stretches to fill, a definite height honors `column-fill: auto` versus `balance`, a nested block splits across columns, and a percentage width resolves against the column box. `column-span`, `column-rule`, and `balance-all` stay unsupported. A ruby container is one unbreakable inline box: its base text sits on the line, its `ruby-text` annotation is centered above it at the user-agent's 50% size, and the box baseline is the base baseline. `ruby-base` and `ruby-text-container` are accepted as display values, and `rp` is hidden by the user-agent sheet. Inter-character ruby alignment and `ruby-position` are still absent. Basic `MathML` Core layout is in from `lane/mathml-core`: the user-agent sheet gives `math` the `block math` display type and the row, token, script, fraction, radical, space, phantom, error, and table elements the internal `math` display type; a multi-keyword `display` computes to one canonical keyword; an inline math container is one unbreakable atomic box whose baseline is the math baseline; and a block math container takes the row's height as its content. Rows pack children left to right, `msup`/`msub`/`msubsup` scale scripts to 0.7 and shift them 0.45em up or 0.2em down because the OpenType MATH table is not read, `mfrac` centers its operands on a rule at the 0.25em math axis, `msqrt` reserves a 0.5em radical prefix with an overbar and `mroot` places a 0.7-scale index before it, `mspace` reads the CSS `width`, `mphantom` keeps its metrics without painting, `merror` lays out as a row, and `mtable`/`mtr`/`mtd` center cells in their columns with no inter-cell or inter-row spacing. Operator spacing, `munder`/`mover`/`munderover`, `mmultiscripts`, `mstyle`, `maction`, and `semantics` return an explicit `LayoutError::Unsupported`, and `ms` does not add its default quote characters. WPT parity is still absent.)
 - **Requirements covered**: §10 (parallel Stylo-class restyle, `:has`, container queries, anchor positioning, CSS Color 4/5, View Transitions, Scroll-Driven animations, Oklch Auto Dark Mode), §11 (Flex, Grid+Subgrid+Grid Lanes, Tables, Multicol, Ruby, MathML Core, native SVG, logical writing modes, unified `BreakToken` fragmentation, `content-visibility: auto`)
 - **Implementation prerequisites**: `N04`, `N05`, `N09`
+- **Acceptance prerequisites**: `N01` (WPT case inventory), `N06` (CPU and GPU comparisons), `N10` (controls, selection and input)
 - **Scope**: Full parallel `crates/ae-style` and full `crates/ae-layout`.
 - **Ownership**: `crates/ae-style/`, `crates/ae-layout/`
 - **Acceptance**: Every `/css/*` WPT directory (including `/css/css-break` > 98.5%, `/css/css-grid`, `/css/css-anchor-position`, `/css/css-contain`) strictly at or above best shipping engine; differential Chromium/Gecko layout-box & screenshot corpus clean.
+- **Geometry handoff to N17**: Compare CSSOM View rectangles with fragment geometry and browser readings for wrapped inlines, table row groups, zero-area boxes, scrolling, transforms and fragmented content. Assert hit targets and accessibility bounds against the same pages before handing off geometry.
 - **Effort / confidence**: Very Large, medium confidence (fragmentation + grid/table/anchor interactions).
 
 ### N12 — M5 Strict Site Isolation, OOPIFs, Partitions & Un-Nerfed WebExtensions
@@ -340,7 +418,8 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 ### N13 — M6 Shared `ae-codegen` & 4-Tier JS Optimizing JIT
 - **State**: `verified` for the integer core @ `1f67996`, the baseline integer-add JIT @ `deef6bd`, straight-line integer arithmetic @ `146edc4`, straight-line f64 add/sub/mul @ `5d2115b`, straight-line f64 division @ `32cb7d5`, straight-line f64 remainder @ `1afc165`, and non-finite f64 add/sub/mul @ `a3f9d7e`. `20 + 22` is 42 and `(20 + 22) * 2 - 4` is 80. `1.5 + 1.25` emits `FADD` and returns `2.75`. `1.5 / 0.5` emits `FDIV` and returns `3`. `1 / 0` emits and returns `Infinity`. `(1 / 0) + 1` emits `FADD` and returns `Infinity`. `(-1 / 0) + 1` returns `-Infinity`. `(1 / 0) - (1 / 0)` and `(1 / 0) * 0` emit and return `NaN`. `(-1 / 0) * (-1 / 0)` and `1e308 * 2` emit `FMUL` and return `Infinity`. `Infinity` and `NaN` return with `FMOV` and no `FCVTZS`. `5 % 2` emits `FDIV` and `FRINTZ` and returns `1`. `1 % 0` emits and returns `NaN`. `-5 % 2` returns `-1`. `-4 % 2` returns `-0`. Wide integer leaves materialize blinded with a fresh key (`lane/n13-wideimm` @ `1f1b6d8`). `1000000+1` emits and the plain constant never appears in the code. String concatenation, `1.5 << 1`, and a shift whose mask disagrees with JavaScript still deopt. Each float compile blinds multi-lane constants with a fresh non-zero key from `/dev/urandom` (`lane/n13-blind` @ `53bed0a`). Computed unary minus flips the IEEE-754 sign bit (`lane/n13-neg` @ `e3b9832`). `-(1.5+1.25)` returns the bits of `-2.75` with `FADD` and `EOR` and no `FCVTZS`. `-(1/0)` returns `-Infinity`. `-(0/0)` flips the sign of that NaN. `-(20+22)` returns `-42` with `FCVTZS`. A finite constant minus stays folded. Unsigned right shift lowers to the existing logical shift when both operands are known integers and the six-bit result equals the JavaScript five-bit result (`lane/n13-ushr` @ `3a7fdcf`). `8 >>> 1` returns 4. `1 >>> 40` returns 0. A constant shift folds to that immediate. `-1 >>> 0` stays interpreted and returns 4294967295. A runtime operand deopts. There is no new opcode. Unary plus of a known number reuses that number (`lane/n13-plus` @ `bfe1e8f`). `+(20+22)` returns 42 and emits the same code as `20+22`. `+(1.5+1.25)` returns the bits of `2.75`. `+(1/0)` returns `Infinity`. `+42` and `+'x'` stay interpreted. A runtime operand deopts. Computed bitwise not complements a known integer when the result equals the JavaScript `ToInt32` result (`lane/n13-not` @ `39d879e`). `~(20+22)` returns -43 and emits `EOR`. `~(0/0)`, `~(1/0)`, and `~42` deopt. Unary `!` stays interpreted because the straight-line JIT has no boolean result. Loop OSR, DOMJIT, Tier 2, Tier 3, SMT ISLE, and Lean deopt proofs are still open.
 - **Requirements covered**: §4 (JIT W^X, constant blinding, Spectre bounds-check masking, optional OOP JIT), §5 (SMT ISLE verifier, Lean 4 deopt/OSR proof, SMT bounds-check elimination), §14 (Tier 1 baseline, Tier 2 fast SSA, Tier 3 `ae-codegen` e-graph + ISLE + SSA regalloc + DOMJIT inlining, bidirectional OSR/deopt)
-- **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`); `N09` for DOMJIT intrinsics
+- **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`)
+- **Acceptance prerequisites**: `N09` (DOMJIT intrinsics exercised against live DOM objects)
 - **Scope**: `crates/ae-codegen`, `crates/ae-jit`, `proofs/isle-smt/`, `proofs/lean-deopt/`.
 - **Ownership**: `crates/ae-codegen/`, `crates/ae-jit/`, `proofs/`
 - **Acceptance**: **Speedometer 3.x** and **JetStream 3** strictly beat the fastest shipping engine on pinned Apple Silicon & Linux hardware; Test262 >= 99.8% across all 4 tiers forced on; SMT ISLE & Lean 4 deopt proofs pass; 72h Fuzzilli differential fuzzing zero crashes/mismatches.
@@ -361,7 +440,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Implementation prerequisites**: `N02` (`ae-net`), `N06` (`ae-gpu`/`ae-shader`/`ae-raster`), `N10` (`ae-compositor`)
 - **Scope**: `crates/ae-codec`, `crates/ae-media`, `crates/ae-audio`, `crates/ae-webrtc`, `crates/ae-webnn`, `crates/ae-pdf`.
 - **Ownership**: `crates/ae-codec/`, `crates/ae-media/`, `crates/ae-audio/`, `crates/ae-webrtc/`, `crates/ae-webnn/`, `crates/ae-pdf/`
-- **Acceptance**: **MotionMark 1.3** strictly beats fastest shipping engine; WPT `/webrtc`, `/webgpu`, `/webnn`, `/webcodecs`, `/2dcontext`, `/webaudio` at or above best shipping engine; hardware video overlays active on macOS and Linux; Vest proofs & 24h decoder fuzzing clean.
+- **Acceptance**: **MotionMark 1.3** strictly beats fastest shipping engine; WPT `/webrtc`, `/webgpu`, `/webnn`, `/webcodecs`, `/html/canvas/element`, `/html/canvas/offscreen`, `/webaudio` at or above best shipping engine; hardware video overlays active on macOS and Linux; Vest proofs & 24h decoder fuzzing clean.
 - **Effort / confidence**: Very Large, medium confidence (WebRTC + WebGPU + hardware video surface integration).
 
 ### N16 — M9 Complete WebAssembly + Unified GC + JS↔Wasm Cross-Inlining
@@ -418,7 +497,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Implementation prerequisites**: `N20`
 - **Scope**: Single immutable release candidate audited across one pinned WPT revision, Test262, html5lib/URL/Wasm suites, pinned perf lab, security audit receipts, and full `ae-shell` daily-driver certification on macOS and Linux.
 - **Ownership**: Integrator + independent adversarial sign-off verifier.
-- **Acceptance**: All Section 1 north-star metrics simultaneously green on one commit hash with archived reproducible evidence bundle.
+- **Acceptance**: All Section 1 north-star metrics simultaneously green on one commit hash with archived reproducible evidence bundle. Include task results for NVDA, Narrator and TalkBack alongside the N17 VoiceOver and Orca results.
 
 ---
 
@@ -434,14 +513,15 @@ To prevent concurrent AI lanes from colliding on shared files or hardware, every
 | `crates/ae-ipc-schema/` | **Integrator (schema owner)** | Strictly additive versioned message schemas; decoder & fuzz tests updated atomically with schema |
 | `crates/ae-gc/` handle API (`Gc<'gc, T>`) | **Lane `N07` until frozen, then Integrator** | Freeze public rooting & allocation traits early so `N08`, `N09`, `N16` build cleanly against them |
 | `crates/ae-embed/` public API | **Lane `N18` / Integrator** | Semver-gated; breaking changes require migration note |
-| Pinned Perf Lab (macOS arm64 + Linux) | **Serialized CI Queue** | Exclusive benchmark runs only; never share host during Speedometer/JetStream/MotionMark/power capture |
+| Pinned Perf Lab (macOS arm64 + Linux) | **Exclusive host required** | Hosted CI serializes jobs by runner class. Reserve dedicated hardware separately for Speedometer, JetStream, MotionMark and power capture. |
 | `wpt-exclusions.toml` | **Owner-approved / Integrator** | Additions strictly limited to non-standard ad-tech/deprecated specs with written spec citation |
 
 ---
 
-## 6. First Parallel Execution Wave & Dispatch Briefs
+## 6. Historical First Wave and Dispatch Briefs
 
-The moment `N00` (this initial baseline commit) passes `cargo xtask verify`, **6 parallel implementation lanes + 1 Integrator** can launch immediately on isolated git worktrees:
+This section preserves the original work allocation. For the next
+iteration, use the [current work queue](#current-work-queue).
 
 | Lane | Node | Owned Directories | Consumes | Next Ready Queue After Merge |
 | --- | --- | --- | --- | --- |
@@ -453,7 +533,7 @@ The moment `N00` (this initial baseline commit) passes `cargo xtask verify`, **6
 | **Worker 5 (HTML / XML / XSLT)** | `N03` | `crates/ae-html/`, `crates/ae-xml/`, `crates/ae-xslt/` | `N00` + `N01` spec tables | `N09` (DOM) |
 | **Worker 6 (CSS & Compiler Backend Foundation)** | `N04` (then `N13` `ae-codegen` core) | `crates/ae-css/`, `crates/ae-style/` | `N00` + `N01` CSS tables | `N05` (Text & LayoutNG) |
 
-### Copy-Pasteable First-Wave Dispatch Briefs
+### Historical first-wave instructions
 
 - **Worker 1 (`N01`)**:
   > Deliver `N01` from `N00` baseline commit. Own `crates/ae-specgen/`, `crates/ae-testing/`, `tools/oracles/`, `fuzz/`. Implement deterministic `webref`/WHATWG table codegen and `wpt.fyi`/Test262/`html5lib`/differential oracle runners with regression ratcheting. Propose `Cargo.toml` additions to Integrator. Verify `cargo xtask verify` + deterministic codegen tests + smoke oracle run. Return branch ref, check output, and remaining gaps.
@@ -472,22 +552,47 @@ The moment `N00` (this initial baseline commit) passes `cargo xtask verify`, **6
 
 ## 7. Integration, Differential Oracles, & Evidence Reuse Protocol
 
-1. **Rolling Ready Queue**: Do not stall fast lanes waiting for slower siblings. As soon as any node passes its focused checks and independent verifier audit, the Integrator merges it to `main`, updates node states in this file, and dispatches the highest critical-path ready node.
-2. **Independent Adversarial Verification**: No implementing worker approves its own milestone gate. A separate verifier reviews every `unsafe` block against `security/unsafe-ledger.toml`, runs differential oracles (Chromium, Gecko, V8, JSC, Wasmtime, `naga`, `libwebrtc`), and runs fuzzers before flipping a node to `verified`.
-3. **Ratchet-Only Gates**: Every merge to `main` executes `cargo xtask verify` (fmt, clippy `-D warnings`, tests, `cargo-deny`, unsafe-ledger & anti-slop ratchet, `oxlint`) plus applicable conformance/perf ratchets. Regressions block merge unconditionally.
-4. **Evidence Reuse**: Validated unit, proof, and conformance receipts remain valid across unrelated merges and are re-run whenever an owned crate, upstream dependency, compiler toolchain, or oracle harness changes, plus unconditionally at M13 (`N21`).
-5. **Anti-Slop Enforcement**: Zero `todo!()`, `unimplemented!()`, `unwrap()`/`expect()` on untrusted inputs, dead code, or hardcoded test/site hacks.
+### Review a change
+
+1. Record the previous and proposed revisions, affected nodes, target
+   architecture, toolchain, corpus pins and commands. Include the first
+   failing case and a control that would expose a missing implementation.
+2. Run `cargo xtask verify` and confirm that dependency, unsafe-code and
+   lint checks ran. This command type-checks fuzz targets. Run the fuzz smoke
+   set, differential oracles, formal checks and performance jobs separately
+   as required by SPEC §29. Report unavailable runners and missing artifacts.
+3. Compare identical case sets before summarizing totals. Reject lost cases,
+   newly skipped cases, wider tolerances and regressions even when another
+   test improves. Document the reason and spec basis for any change to
+   `wpt-exclusions.toml`. Never substitute a passing aggregate for per-case
+   review.
+4. Have an independent reviewer reproduce the result, audit unsafe changes
+   against the [ledger](../security/unsafe-ledger.toml) and verify the
+   changed integration paths. Keep the evidence with the revision whose
+   code was tested. Refresh the [status](STATUS.md) and record any open
+   gates with their owning nodes.
+
+### Decide whether the evidence is sufficient
+
+| Area | Required distinction |
+| --- | --- |
+| Web standards | Report per-directory WPT pass, fail, error, skip, script errors and omitted content. Compare to current shipping engines on the same cases. For blank matches, verify the expected absence of content and include a visible control. |
+| JavaScript and Wasm | Track semantic completion separately from actual native execution and OSR. Identify the compiled region. Expected parser rejection counts toward semantic correctness only. A helper executing cannot establish that the tested built-in was compiled. |
+| Memory and safety | Link model assumptions to production invariants and Rust tests. Record proof tools, failures, unsupported targets and fuzz duration. A proof of a model covers only the invariants shown to correspond to the implementation. |
+| Performance | Use hosted jobs to find regressions. Collect release evidence on [pinned machines](perf-lab.md) with raw runs, environment, thermal state and matched browser baselines. Keep startup, RSS, frame drops, energy and tail latency separate. |
+| Release | Archive the [evidence bundle](EVIDENCE-BUNDLE.md) with the source revision, input digests, platform results and independent sign-off. Reuse earlier evidence only when its code, dependencies, compiler, inputs and harness are unchanged. Rerun everything at N21. |
 
 ---
 
 ## 8. Terminal Completion Criteria & Execution Handoff
 
-Aux Engine is complete when **Node `N21`** is accepted:
-- Every requirement in Section 3 is mapped to a `verified` & `accepted` node.
+Before accepting N21, confirm all of the following on the same release candidate.
+
+- All nodes N00–N20 have been accepted. Every requirement in Section 3 has a recorded result and reviewer.
 - Every North-Star metric in [SPEC.md §1](../SPEC.md#1-mission-philosophy-and-north-star-targets) passes simultaneously on one commit hash on pinned macOS (arm64) and Linux (x86-64/arm64) hardware.
 - Zero open formal proof failures, zero unresolved external red-team high/critical findings, and `ae-shell` passes full daily-driver certification.
 
-### Reusable Execution Prompt
+### Historical Wave 1 Execution Prompt
 
 ```text
 Execute docs/ROADMAP-EXECUTION-GRAPH.md toward M13 North-Star Graduation of Aux Engine per SPEC.md.

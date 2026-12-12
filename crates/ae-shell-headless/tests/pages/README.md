@@ -7,8 +7,8 @@ declares its own width (`html, body { width: 240px }`) and all styling in one in
 
 | Fixture         | Exercises                                              | Canvas  |
 | --------------- | ------------------------------------------------------ | ------- |
-| `block.html`    | block flow, four-sided margins, padding, solid border, background, stacked blocks | 240x146 |
-| `inline.html`   | inline spans, wrapped lines, underline/overline/line-through | 240x200 |
+| `block.html`    | block flow, four-sided margins, padding, solid border, background, stacked blocks | 240x128 |
+| `inline.html`   | inline spans, wrapped lines, underline/overline/line-through | 240x178 |
 | `flex-grid.html`| flex row containing a 2x2 grid cell with gaps          | 240x104 |
 
 `../golden/<stem>.png` holds the expected PNG for each fixture. The test in
@@ -29,16 +29,15 @@ cargo test -p ae-shell-headless --offline --test golden_pages -- --ignored regen
 
 Review the PNG diff before committing a regenerated golden.
 
-## Fixture writing constraints
+## Text and spacing
 
-- Flex and grid containers reject text children at this revision, including whitespace
-  between tags (`LayoutError::unsupported("display", "flex-text"/"grid-text")`). The
-  flex/grid children in `flex-grid.html` are therefore written adjacent with no
-  whitespace.
-- Line breaking does not split between adjacent inline siblings at this revision, so each
-  decorated run in `inline.html` is the only child of its paragraph and stays inside the
-  canvas.
-- The builtin face draws printable ASCII as a hand-written 5x8 pixel font: every
-  glyph is a distinct outline, `.notdef` is a slashed box, and U+0020 is blank. Text
-  ink therefore differs per character while advances stay one em, so `inline.html`
-  exercises real letterforms rather than repeated box ink.
+The fixtures use the default proportional Aux Sans face. Its printable
+ASCII glyphs use a 5×8 grid with 100-unit square cells on a 1,000-unit em.
+Each glyph has half a cell of space on both sides. The word space is 300
+units wide. Explicit `monospace` selects Aux Mono with a fixed one-em
+advance. The password bullet (U+2022) has its own round outline in each
+face. Both fonts use a slashed box for missing characters.
+
+In `block.html` the card wraps to two lines. In `inline.html` the paragraph
+wraps to three lines and the decoration probes check every column. The
+flex and grid containers ignore whitespace-only runs between items.

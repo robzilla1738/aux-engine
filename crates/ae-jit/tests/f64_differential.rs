@@ -40,7 +40,7 @@
 //!   read as binary64 bits directly, so the whole 64-bit pattern domain is
 //!   measured, including the patterns a guard can never admit.
 //! * [`run_constant_differential`] — loop bodies of compile-time constant pairs,
-//!   which is the only form in which a binary64 remainder can be published.
+//!   where a binary64 remainder requires proof for the particular pair.
 //!
 //! Run with `cargo test -p ae-jit --test f64_differential -- --nocapture`.
 
@@ -255,9 +255,14 @@ struct RegionCase {
 }
 
 /// The int32 argument tuples each expression is measured on.
-const REGION_ARGUMENTS: [(i32, i32); 9] = [
+const REGION_ARGUMENTS: [(i32, i32); 14] = [
     (0, 0),
     (0, -3),
+    (i32::MIN, -1),
+    (i32::MIN, i32::MIN),
+    (-4, 2),
+    (-3, 0),
+    (3, 0),
     (1, 2),
     (-1, -2),
     (21, 22),
@@ -357,6 +362,12 @@ fn run_region_differential() -> Result<Vec<(&'static str, Totals)>, String> {
             )
         })?;
         let emitted = run.path == ae_jit::Tier1Path::Compiled;
+        if matches!(case.expression, "a % b" | "a % 2") && run.completed != 1 {
+            return Err(format!(
+                "{} with {:?}: expected a compiled remainder, got {run:?}",
+                case.expression, case.arguments
+            ));
+        }
         accumulate(
             &mut table,
             case.expression,
@@ -366,6 +377,43 @@ fn run_region_differential() -> Result<Vec<(&'static str, Totals)>, String> {
         );
     }
     Ok(table)
+}
+
+/// Exact int32 guards must reject the other binary64 classes on either
+/// side, including negative zero. Compare the fallback result byte for byte.
+#[test]
+fn remainder_guards_replay_wide_operands_bit_exactly() -> Test {
+    let mut rng = Rng::new(0xB17E_5EED);
+    let patterns = special_bits()
+        .into_iter()
+        .chain((0..32).map(|_| random_pattern(&mut rng)));
+    for bits in patterns {
+        let value = f64::from_bits(bits);
+        if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)
+            && value.fract() == 0.0
+            && bits != (-0.0_f64).to_bits()
+        {
+            continue;
+        }
+        let operand = literal(bits);
+        for arguments in [format!("{operand}, 3"), format!("-7, {operand}")] {
+            let source =
+                format!("{PROLOGUE}function f(a, b) {{ return a % b }} bitsOf(f({arguments}));");
+            let run = ae_jit::run_function(&source, 2, Tier1Options::default())?;
+            assert_eq!(run.completed, 0, "{arguments}");
+            assert_eq!(run.unsupported, None, "{arguments}");
+            assert_eq!(run.bailouts.len(), 1, "{arguments}");
+            assert!(
+                matches!(
+                    run.bailouts[0].reason,
+                    ae_js_vm::jit::BailoutReason::RegisterNotInt32 { .. }
+                ),
+                "{arguments}"
+            );
+            assert_eq!(run.outcome.value, tier0(&source)?, "{arguments}");
+        }
+    }
+    Ok(())
 }
 
 // ---- shape 2 and 3: loop bodies ---------------------------------------
@@ -621,9 +669,8 @@ fn binary64_tier2_lowering_is_bit_exact_against_tier0() -> Test {
     for (label, totals) in [("region", region_total), ("loop", loop_total)] {
         assert!(totals.emitted > 0, "{label} emitted nothing");
     }
-    // A runtime binary64 remainder is a typed deopt by construction (the
-    // division expansion is proven per constant pair only), so the loop corner
-    // must report zero emissions and zero divergences for `%`.
+    // Loop OSR admits arbitrary binary64 operands without int32 guards.
+    // Its dynamic remainder must still deopt.
     let rem = loop_osr
         .iter()
         .find(|(label, _)| *label == "rem")

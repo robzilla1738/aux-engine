@@ -2,7 +2,7 @@
 
 Historical. The repository has moved far past this note. Read [STATUS.md](STATUS.md) for local `main`. Section 2 below described 2026-11-30 and is not the current tree.
 
-This is the operational handoff for the next model/integrator. Read it before touching any lane. It reflects the repository state after multiple implementation/remediation rounds and adversarial audits.
+This records the original operational handoff for the Wave 1 integrator. It reflects the repository state after multiple implementation/remediation rounds and adversarial audits.
 
 ## 1. Binding context
 

@@ -8,7 +8,7 @@
 //! [`core_member_offset`]. Each node has one `GC` cell ([`ae_gc::DomNodeCell`]) rooted
 //! for the life of the [`Document`].
 //!
-//! Not implemented, and not stubbed: `document.all`, slot distribution,
+//! Not implemented, and not stubbed: `document.all`, manual slot assignment,
 //! declarative shadow adoption, focus delegation, node iterators, `Attr`
 //! wrappers (`createAttribute`/`createAttributeNS` return data, not nodes),
 //! `AbortSignal` listeners, trusted-event legacy aliases, and running
@@ -34,6 +34,7 @@ mod ime;
 mod name;
 mod observe;
 mod popover;
+mod slots;
 mod types;
 
 pub use canvas::{CanvasBitmap, CanvasFill};
@@ -44,9 +45,12 @@ pub use editing::{
     LiveRangeId, Range, Selection, StaticRange,
 };
 pub use error::DomError;
-pub use forms::{FormEntry, SelectPhase, SelectPopup, ValidationReport, ValidityState};
+pub use forms::{
+    ControlDisplay, FormEntry, SelectPhase, SelectPopup, ValidationReport, ValidityState,
+};
 pub use html_steps::RenderingUpdate;
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
+pub use slots::SlotAssignments;
 pub use types::{
     ClosedBy, CustomElementDefinition, CustomElementState, DetailsToggle, DialogEvent,
     DialogPointer, DispatchOutcome, DispatchRecord, EventInit, EventPhase, ListenerEffect,

@@ -7,8 +7,8 @@ use ae_specgen::{JsonValue, parse_json};
 use ae_url::{Url, UrlError, domain_to_ascii};
 
 fn corpus(name: &str) -> Result<JsonValue, String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../corpora/wpt/url/resources")
+    let path = PathBuf::from(env!("AUX_CORPORA_DIR"))
+        .join("wpt/url/resources")
         .join(name);
     let text =
         fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;

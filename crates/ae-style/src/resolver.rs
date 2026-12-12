@@ -8,6 +8,8 @@
 // splitting it further would scatter spec order across files.
 #![allow(clippy::too_many_lines)]
 
+mod markers;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,8 +29,11 @@ use crate::computed::{
     ComputedStyle, compute_value, cyclic_custom_properties, initial_value, is_inherited_property,
     substitute_var,
 };
+use crate::container::ResolvedContainers;
 use crate::element::Element;
-use crate::matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};
+use crate::matcher::{
+    MatchingContext, RuleIndex, matches_complex, matches_selector_list, matches_slotted,
+};
 use crate::properties::validate_declaration_value;
 use crate::rule_tree::{RuleStep, RuleTree};
 use crate::ua::ua_stylesheet;
@@ -92,6 +97,7 @@ impl SupportsEvaluator for DefaultSupportsEvaluator {
                 | "layer"
                 | "scope"
                 | "keyframes"
+                | "counter-style"
                 | "font-face"
                 | "property"
                 | "import"
@@ -248,12 +254,18 @@ struct SheetIndex {
     sheet_ord: u64,
 }
 
+struct AncestorStyles<'a, E> {
+    parent: Option<&'a Arc<ComputedStyle>>,
+    lookup: &'a dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
+}
+
 /// Combined resolver state for a document.
 #[derive(Debug)]
 pub struct StyleResolver {
     /// Device/media environment. Changed through [`StyleResolver::set_media`].
     media: MediaEnvironment,
     indices: Vec<SheetIndex>,
+    markers: Arc<markers::MarkerScope>,
     layer_orderings: OriginLayerOrderings,
     rule_tree: RuleTree,
     sharing_cache: HashMap<ShareKey, Vec<SharedStyle>>,
@@ -266,6 +278,33 @@ pub struct StyleResolver {
     has_before: bool,
     /// An author, user, or UA sheet contains `::after`.
     has_after: bool,
+}
+
+/// The shadow tree which assigns the element to a slot. Its rules can
+/// reach the assigned element through `::slotted()` only.
+#[derive(Debug)]
+pub struct SlotStyle<'a, E> {
+    /// The slot acting as the originating element.
+    pub slot: E,
+    /// Host of the tree containing the slot.
+    pub host: E,
+    /// Stylesheets and layer order for that tree.
+    pub resolver: &'a StyleResolver,
+}
+
+/// Computed style and the generated styles of one element in a tree-scope pass.
+#[derive(Debug)]
+pub struct ElementStyles {
+    /// The cascade result on the element itself.
+    pub element: Arc<ComputedStyle>,
+    /// Applicable first-line properties.
+    pub first_line: Option<Arc<ComputedStyle>>,
+    /// Generated leading box.
+    pub before: Option<Arc<ComputedStyle>>,
+    /// Generated trailing box.
+    pub after: Option<Arc<ComputedStyle>>,
+    /// The content pseudo of a disclosure or form control.
+    pub content_box: Option<Arc<ComputedStyle>>,
 }
 
 const FIRST_LINE: PseudoElement = PseudoElement::FirstLine;
@@ -339,6 +378,7 @@ impl StyleResolver {
         let mut resolver = Self {
             media,
             indices,
+            markers: Arc::default(),
             layer_orderings: OriginLayerOrderings::default(),
             rule_tree: RuleTree::new(),
             sharing_cache: HashMap::new(),
@@ -436,6 +476,7 @@ impl StyleResolver {
                 }
             }
         }
+        self.markers = Arc::new(markers::MarkerScope::collect(self));
         self.sharing_cache.clear();
     }
 
@@ -501,7 +542,99 @@ impl StyleResolver {
     /// ancestor inline declarations (including custom properties) participate correctly.
     #[must_use]
     pub fn resolve<E: Element>(&mut self, element: &E) -> Arc<ComputedStyle> {
-        self.resolve_inner(element, 0, None, None)
+        self.resolve_inner(element, None, None)
+    }
+
+    /// Resolves one element in flattened tree order. `parent` supplies
+    /// inheritance, `host` bounds selector matching in this tree, and
+    /// `shadow` contributes inner-context rules if this element has a root.
+    ///
+    /// Spec: CSS Scoping §3.1–3.2, CSS Cascade 5 §6.1 and §7.2.
+    #[must_use]
+    pub fn resolve_in_tree<E: Element>(
+        &mut self,
+        element: &E,
+        parent: Option<&Arc<ComputedStyle>>,
+        host: Option<&E>,
+        shadow: Option<&Self>,
+        assignments: &[SlotStyle<'_, E>],
+    ) -> ElementStyles {
+        self.resolve_with_ancestors(element, parent, host, shadow, assignments, &|candidate| {
+            parent
+                .filter(|_| element.query_container_parent().as_ref() == Some(candidate))
+                .cloned()
+        })
+    }
+
+    /// Spec: CSS Conditional Rules 5 §5.4. The lookup returns snapshots for
+    /// already-resolved flat-tree ancestors, including named outer containers.
+    #[must_use]
+    pub fn resolve_with_ancestors<E: Element>(
+        &mut self,
+        element: &E,
+        parent: Option<&Arc<ComputedStyle>>,
+        host: Option<&E>,
+        shadow: Option<&Self>,
+        assignments: &[SlotStyle<'_, E>],
+        lookup: &dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
+    ) -> ElementStyles {
+        let style = self.resolve_at(
+            element,
+            None,
+            &AncestorStyles { parent, lookup },
+            host,
+            shadow,
+            assignments,
+        );
+        let pseudo_parent = AncestorStyles {
+            parent: Some(&style),
+            lookup,
+        };
+        let first_line = (self.has_first_line || shadow.is_some_and(|tree| tree.has_first_line))
+            .then(|| {
+                self.resolve_at(
+                    element,
+                    Some(&FIRST_LINE),
+                    &pseudo_parent,
+                    host,
+                    shadow,
+                    &[],
+                )
+            })
+            .filter(|line| !line.specified.is_empty());
+        let mut inner = shadow
+            .into_iter()
+            .chain(assignments.iter().map(|slot| slot.resolver));
+        let before = self.has_before || inner.clone().any(|tree| tree.has_before);
+        let after = self.has_after || inner.any(|tree| tree.has_after);
+        let content_box = content_pseudo(element).map(|pseudo| {
+            self.resolve_at(
+                element,
+                Some(&pseudo),
+                &pseudo_parent,
+                host,
+                shadow,
+                assignments,
+            )
+        });
+        let mut generated = |pseudo| {
+            let computed = self.resolve_at(
+                element,
+                Some(pseudo),
+                &pseudo_parent,
+                host,
+                shadow,
+                assignments,
+            );
+            crate::computed::generated_string_content(&computed).map(|_| computed)
+        };
+        ElementStyles {
+            before: if before { generated(&BEFORE) } else { None },
+            after: if after { generated(&AFTER) } else { None },
+            first_line,
+            content_box,
+            element: style,
+        }
     }
 
     /// Computed style for `element`'s `::first-line`, if a rule sets one.
@@ -520,7 +653,7 @@ impl StyleResolver {
         if !self.has_first_line {
             return None;
         }
-        let style = self.resolve_inner(element, 0, Some(&FIRST_LINE), Some(originating));
+        let style = self.resolve_inner(element, Some(&FIRST_LINE), Some(originating));
         if style.specified.is_empty() {
             None
         } else {
@@ -562,7 +695,7 @@ impl StyleResolver {
         if !present {
             return None;
         }
-        let style = self.resolve_inner(element, 0, Some(pseudo), Some(originating));
+        let style = self.resolve_inner(element, Some(pseudo), Some(originating));
         crate::computed::generated_string_content(&style).map(|_| style)
     }
 
@@ -579,21 +712,97 @@ impl StyleResolver {
     fn resolve_inner<E: Element>(
         &mut self,
         element: &E,
-        depth: u32,
         pseudo: Option<&PseudoElement>,
         explicit_parent: Option<&Arc<ComputedStyle>>,
     ) -> Arc<ComputedStyle> {
-        if depth > crate::element::MAX_TREE_DEPTH {
-            return Arc::new(ComputedStyle::default());
+        // Resolve each ancestor once, outermost first. Keep this walk local to
+        // the call so a later DOM mutation never reuses a stale query snapshot.
+        let mut chain = Vec::new();
+        let mut ancestor = element.query_container_parent();
+        while let Some(current) = ancestor {
+            if chain.len() >= crate::element::MAX_TREE_DEPTH as usize {
+                break;
+            }
+            ancestor = current.query_container_parent();
+            chain.push(current);
         }
-        let parent_style = if let Some(parent) = explicit_parent {
-            Some(Arc::clone(parent))
-        } else {
-            element
-                .parent_element()
-                .map(|parent| self.resolve_inner(&parent, depth + 1, None, None))
+        let mut resolved: Vec<(E, Arc<ComputedStyle>)> = Vec::with_capacity(chain.len());
+        for current in chain.into_iter().rev() {
+            let styles = AncestorStyles {
+                parent: resolved.last().map(|(_, style)| style),
+                lookup: &|node| {
+                    resolved
+                        .iter()
+                        .rev()
+                        .find(|(el, _)| el == node)
+                        .map(|(_, style)| Arc::clone(style))
+                },
+            };
+            let style = self.resolve_at(&current, None, &styles, None, None, &[]);
+            resolved.push((current, style));
+        }
+        let styles = AncestorStyles {
+            parent: explicit_parent.or_else(|| resolved.last().map(|(_, style)| style)),
+            lookup: &|node| {
+                resolved
+                    .iter()
+                    .rev()
+                    .find(|(el, _)| el == node)
+                    .map(|(_, style)| Arc::clone(style))
+            },
         };
+        self.resolve_at(element, pseudo, &styles, None, None, &[])
+    }
 
+    fn resolve_at<E: Element>(
+        &mut self,
+        element: &E,
+        pseudo: Option<&PseudoElement>,
+        ancestors: &AncestorStyles<'_, E>,
+        host: Option<&E>,
+        shadow: Option<&Self>,
+        assignments: &[SlotStyle<'_, E>],
+    ) -> Arc<ComputedStyle> {
+        let mut style = self.cascade_at(element, pseudo, ancestors, host, shadow, assignments);
+        if pseudo.is_none() {
+            markers::list_hints(&mut style, element);
+        }
+        // CSS Display 3 §2.5 and §2.7. Blockify the root itself, never
+        // its generated pseudos or an unrelated element sharing the rule path.
+        if pseudo.is_none()
+            && element.is_root()
+            && let Some(crate::computed::PropertyValue::Keyword(value)) = style.get("display")
+        {
+            let block = match value.as_str() {
+                "contents" | "inline" | "inline-block" => "block",
+                "inline-flex" => "flex",
+                "inline-grid" => "grid",
+                "inline-table" => "table",
+                _ => return style,
+            };
+            Arc::make_mut(&mut style).properties.insert(
+                "display".to_owned(),
+                crate::computed::PropertyValue::Keyword(block.to_owned()),
+            );
+        }
+        style
+    }
+
+    fn cascade_at<E: Element>(
+        &mut self,
+        element: &E,
+        pseudo: Option<&PseudoElement>,
+        ancestors: &AncestorStyles<'_, E>,
+        host: Option<&E>,
+        shadow: Option<&Self>,
+        assignments: &[SlotStyle<'_, E>],
+    ) -> Arc<ComputedStyle> {
+        let parent = ancestors.parent;
+        let parent_style = parent.cloned();
+        let containers = ResolvedContainers {
+            lookup: ancestors.lookup,
+            originating: pseudo.and(parent).map(|style| (element, style)),
+        };
         // Inline declarations: element-attached, author origin. The sharing key keeps the
         // original attribute text; serialization would erase comments inside idents.
         // A pseudo-element does not take the originating element's inline style.
@@ -602,37 +811,71 @@ impl StyleResolver {
         } else {
             element.style_attribute().unwrap_or_default()
         };
-        let inline = if inline_text.is_empty() {
+        let mut inline = if inline_text.is_empty() {
             Vec::new()
         } else {
             parse_declaration_list(&inline_text)
         };
+
+        // CSS Cascade 5 §6.1. The animation sample wins over all normal rules
+        // (including the last inline declaration) and loses to every !important.
+        // Feed only value tokens into a fixed longhand, never declaration text.
+        let sampled = pseudo
+            .is_none()
+            .then(|| element.animated_list_image())
+            .flatten();
+        if let Some(image) = sampled {
+            inline.push(RawDeclaration {
+                name: "list-style-image".to_owned(),
+                value: ae_css::parser::parse_component_values_str(image),
+                important: false,
+            });
+        }
 
         let bloom = Self::build_bloom(element);
 
         let mut inputs: Vec<CascadeInput> = Vec::new();
         let mut steps: Vec<RuleStep> = Vec::new();
         let mut profile_parts: Vec<u8> = Vec::new();
-        for sheet_entry in &self.indices {
+        // Layer order and namespaces stay local to each tree. Only
+        // author rules can cross to a host or an assigned element.
+        let outer = self
+            .indices
+            .iter()
+            .map(|entry| (&*self, entry, host, element, 0));
+        let inner = assignments
+            .iter()
+            .map(|assigned| (assigned.resolver, &assigned.host, &assigned.slot))
+            .chain(shadow.map(|tree| (tree, element, element)))
+            .enumerate()
+            .flat_map(|(depth, (tree, boundary, subject))| {
+                tree.indices
+                    .iter()
+                    .filter(|entry| entry.origin == CascadeOrigin::Author)
+                    .map(move |entry| (tree, entry, Some(boundary), subject, depth + 1))
+            });
+        for (tree, sheet_entry, matching_host, subject, context_depth) in outer.chain(inner) {
+            let slotted = (subject != element).then_some(element);
             let sheet_ord = sheet_entry.sheet_ord;
             let base_ctx: MatchingContext<'_, E> = MatchingContext {
                 scope: None,
                 pseudo,
                 namespaces: &sheet_entry.namespaces,
-                bloom: Some(&bloom),
-                host: None,
+                bloom: slotted.is_none().then_some(&bloom),
+                host: matching_host,
                 default_namespace: sheet_entry.default_namespace.as_deref(),
             };
-            for rule_idx in sheet_entry.index.candidates(element) {
+            for rule_idx in sheet_entry.index.candidates(subject) {
                 let Some(rule) = sheet_entry.sheet.style_rules.get(rule_idx) else {
                     continue;
                 };
-                if !self.conditions_match(element, rule) {
+                if !tree.conditions_match(element, rule, &containers) {
                     continue;
                 }
                 // Try every eligible scope root. Specificity wins, then the closest root
                 // whose selector actually matches (CSS Cascade 6 §3.5).
-                let Some((specificity, proximity)) = rule_match(rule, element, &base_ctx) else {
+                let Some((specificity, proximity)) = rule_match(rule, subject, &base_ctx, slotted)
+                else {
                     continue;
                 };
                 steps.push(RuleStep {
@@ -646,7 +889,7 @@ impl StyleResolver {
                 profile_parts.extend_from_slice(&specificity.classes.to_le_bytes());
                 profile_parts.extend_from_slice(&specificity.types.to_le_bytes());
                 profile_parts.extend_from_slice(&proximity.unwrap_or(u32::MAX).to_le_bytes());
-                let layer_position = self.layer_orderings.get(sheet_entry.origin).position(
+                let layer_position = tree.layer_orderings.get(sheet_entry.origin).position(
                     &rule.layer_path,
                     u32::try_from(sheet_ord).unwrap_or(u32::MAX),
                 );
@@ -658,6 +901,7 @@ impl StyleResolver {
                     &rule.declarations,
                     &CascadeSlot {
                         origin: sheet_entry.origin,
+                        context_depth,
                         element_attached: false,
                         layer_position: &layer_position,
                         specificity,
@@ -676,12 +920,31 @@ impl StyleResolver {
                 &inline,
                 &CascadeSlot {
                     origin: CascadeOrigin::Author,
+                    context_depth: 0,
                     element_attached: true,
                     layer_position: &inline_layer,
                     specificity: ae_css::selector::Specificity::ZERO,
                     proximity: None,
                     order: u64::MAX,
                 },
+            );
+        }
+
+        // A second rule tree has its own sheet ordinals. Its
+        // matched path cannot be interned in the outer tree's cache.
+        if sampled.is_some() || shadow.is_some() || !assignments.is_empty() {
+            let inner: Vec<_> = assignments
+                .iter()
+                .map(|slot| slot.resolver.markers.as_ref())
+                .chain(shadow.map(|tree| tree.markers.as_ref()))
+                .collect();
+            return self.compute_style(
+                &inputs,
+                &cascade_declarations(&inputs),
+                parent,
+                &self.property_registry,
+                pseudo,
+                &inner,
             );
         }
 
@@ -726,13 +989,13 @@ impl StyleResolver {
         }
 
         let winners = cascade_declarations(&inputs);
-        let style = Self::compute_style(
-            element,
+        let style = self.compute_style(
             &inputs,
             &winners,
             parent_style.as_ref(),
             &self.property_registry,
-            pseudo == Some(&FIRST_LINE),
+            pseudo,
+            &[],
         );
 
         self.sharing_cache
@@ -750,13 +1013,14 @@ impl StyleResolver {
     /// Computes the final style from cascaded winners: custom properties (with substitution
     /// and cyclic handling), cascade-wide keywords, rollback keywords, typed computation,
     /// and inheritance.
-    fn compute_style<E: Element>(
-        _element: &E,
+    fn compute_style(
+        &self,
         inputs: &[CascadeInput],
         winners: &[crate::cascade::CascadedProperty],
         parent_style: Option<&Arc<ComputedStyle>>,
         registry: &HashMap<String, RegisteredProperty>,
-        first_line: bool,
+        pseudo: Option<&PseudoElement>,
+        inner: &[&markers::MarkerScope],
     ) -> Arc<ComputedStyle> {
         // Pass 1: custom properties. CSS-wide keywords are interpreted at cascaded-value
         // time (CSS Cascade 5 §7.3): they never survive as literal tokens in the computed
@@ -794,18 +1058,31 @@ impl StyleResolver {
         let mut had_invalid_var = false;
         let mut cascaded = winners.to_vec();
         overlay_deferred_shorthands(&mut cascaded, &custom, &mut had_invalid_var);
+        crate::cascade::apply_animation_resets(&mut cascaded);
         // Custom properties already ran from the unfiltered winners. Drop longhands
         // `::first-line` does not apply (CSS 2.1 §5.12.1) after shorthand expansion
         // so a deferred `font` or `background` is not discarded by its shorthand name.
-        if first_line {
+        if pseudo == Some(&FIRST_LINE) {
             cascaded.retain(|winner| first_line_longhand(&winner.input.declaration.name));
         }
 
         // Pass 2: regular longhands. Deferred shorthands have already been expanded
         // against the substituted value, or replaced with `unset` when that value is invalid.
         let mut style = ComputedStyle {
+            box_pseudo: match pseudo {
+                Some(PseudoElement::Before) => Some(crate::computed::BoxPseudo::Before),
+                Some(PseudoElement::After) => Some(crate::computed::BoxPseudo::After),
+                Some(PseudoElement::DetailsContent) => {
+                    Some(crate::computed::BoxPseudo::DetailsContent)
+                }
+                Some(PseudoElement::Placeholder) => Some(crate::computed::BoxPseudo::Placeholder),
+                Some(PseudoElement::FileSelectorButton) => {
+                    Some(crate::computed::BoxPseudo::FileSelectorButton)
+                }
+                _ => None,
+            },
             properties: HashMap::new(),
-            custom_properties: custom.clone(),
+            custom_properties: custom,
             had_invalid_var: false,
             ..ComputedStyle::default()
         };
@@ -820,8 +1097,8 @@ impl StyleResolver {
                 inputs,
                 &winner.input,
                 parent_style,
-                &custom,
                 &mut had_invalid_var,
+                (&self.markers, inner),
             );
         }
 
@@ -841,9 +1118,31 @@ impl StyleResolver {
         if let Some(parent) = parent_style {
             for (name, value) in &parent.properties {
                 if is_inherited_property(name) && !style.properties.contains_key(name) {
+                    if name == "list-style-type" {
+                        style.marker_binding.clone_from(&parent.marker_binding);
+                    }
                     style.properties.insert(name.clone(), value.clone());
                 }
             }
+        }
+        self.markers.animate(&mut style, &cascaded, inner);
+        project_logical_padding(&mut style, &cascaded);
+        // CSS Color 5 §7 and CSS Color Adjustment 1 §3.1. Select the
+        // image before inheritance by descendants. Honor the user's
+        // preference if the element supports both schemes.
+        let dark = style.get("color-scheme").is_some_and(|value| {
+            let scheme = value.serialize().to_ascii_lowercase();
+            scheme.split_ascii_whitespace().any(|s| s == "dark")
+                && (self.media.prefers_color_scheme.eq_ignore_ascii_case("dark")
+                    || !scheme.split_ascii_whitespace().any(|s| s == "light"))
+        });
+        if let Some(crate::computed::PropertyValue::Tokens(values)) = style.get("list-style-image")
+            && let Some(image) = ae_css::property::list_style_image(values, dark)
+        {
+            style.properties.insert(
+                "list-style-image".to_owned(),
+                crate::computed::PropertyValue::Tokens(vec![image]),
+            );
         }
         // Pass 4: `currentcolor` resolution. CSS Color 4 §4.4 + Color 5 §3/§4:
         // `currentcolor` (bare or nested in `color-mix()`, `color-layers()`,
@@ -876,6 +1175,8 @@ impl StyleResolver {
                 );
             }
         }
+        style.registered_colors =
+            crate::computed::RegisteredColors::compute(&style, registry, dark);
         style.had_invalid_var = had_invalid_var;
         Self::absolutize_font_size(&mut style, parent_style);
         Arc::new(style)
@@ -983,8 +1284,8 @@ impl StyleResolver {
         all_inputs: &[CascadeInput],
         winner: &CascadeInput,
         parent_style: Option<&Arc<ComputedStyle>>,
-        custom: &HashMap<String, Vec<ComponentValue>>,
         had_invalid_var: &mut bool,
+        scopes: (&markers::MarkerScope, &[&markers::MarkerScope]),
     ) {
         let mut current = winner.clone();
         let mut remaining: Option<Vec<CascadeInput>> = None;
@@ -992,7 +1293,9 @@ impl StyleResolver {
         loop {
             let resolved_tokens = if trim_keyword(&current.declaration.value).is_some() {
                 current.declaration.value.clone()
-            } else if let Ok(substituted) = substitute_var(&current.declaration.value, custom) {
+            } else if let Ok(substituted) =
+                substitute_var(&current.declaration.value, &style.custom_properties)
+            {
                 substituted
             } else {
                 *had_invalid_var = true;
@@ -1100,6 +1403,12 @@ impl StyleResolver {
             }
             let value = compute_value(name, &resolved_tokens);
             style.properties.insert(name.to_owned(), value);
+            if name == "list-style-type" {
+                scopes
+                    .0
+                    .at_depth(scopes.1, current.context_depth)
+                    .bind(style);
+            }
             Self::note_specified(style, name, false);
             return;
         }
@@ -1126,6 +1435,9 @@ impl StyleResolver {
             && let Some(parent) = parent_style
             && let Some(value) = parent.properties.get(name)
         {
+            if name == "list-style-type" {
+                style.marker_binding.clone_from(&parent.marker_binding);
+            }
             style.properties.insert(name.to_owned(), value.clone());
             return;
         }
@@ -1134,11 +1446,55 @@ impl StyleResolver {
         }
     }
 
-    fn conditions_match<E: Element>(&self, element: &E, rule: &CompiledStyleRule) -> bool {
+    fn conditions_match<E: Element>(
+        &self,
+        element: &E,
+        rule: &CompiledStyleRule,
+        containers: &ResolvedContainers<'_, E>,
+    ) -> bool {
         rule.conditions.iter().all(|condition| match condition {
-            RuleCondition::Container(query) => crate::container::query_matches(element, query),
+            RuleCondition::Container(query) => containers.matches(element, query),
             other => conditions_active(std::slice::from_ref(other), &self.media),
         })
+    }
+}
+
+/// Spec: CSS Logical 1 §4.2, CSS Writing Modes 4 §6.4. The element's own
+/// computed flow maps each padding longhand. Compare the winning declarations
+/// *before* copying the value so author resets beat logical UA defaults.
+fn project_logical_padding(style: &mut ComputedStyle, winners: &[CascadedProperty]) {
+    use crate::logical::{Flow, LogicalEdge, LogicalLonghand};
+
+    let flow = Flow::from_style(style);
+    for edge in [
+        LogicalEdge::InlineStart,
+        LogicalEdge::InlineEnd,
+        LogicalEdge::BlockStart,
+        LogicalEdge::BlockEnd,
+    ] {
+        let longhand = LogicalLonghand::Padding(edge);
+        let logical = longhand.name();
+        let Some(source) = winners
+            .iter()
+            .find(|p| p.input.declaration.name.eq_ignore_ascii_case(logical))
+        else {
+            continue;
+        };
+        let physical = longhand.physical(flow).name();
+        let physical_wins = winners.iter().any(|p| {
+            p.input.declaration.name.eq_ignore_ascii_case(physical)
+                && p.input.compare_precedence(&source.input).is_gt()
+        });
+        let (winner, alias) = if physical_wins {
+            (physical, logical)
+        } else {
+            (logical, physical)
+        };
+        if let Some(value) = style.get(winner).cloned() {
+            style.properties.insert(alias.to_owned(), value);
+        } else {
+            style.properties.remove(alias);
+        }
     }
 }
 
@@ -1176,12 +1532,35 @@ fn sheet_selects_pseudo(sheet: &Stylesheet, pseudo: &PseudoElement) -> bool {
     })
 }
 
+/// The tree-abiding pseudo describing an HTML element's internal content.
+/// Spec: CSS Pseudo-Elements 4 §4, WHATWG HTML §4.10.5 and §4.11.1.
+fn content_pseudo<E: Element>(element: &E) -> Option<PseudoElement> {
+    let pseudo = match element.tag_name().as_str() {
+        "details" => PseudoElement::DetailsContent,
+        "input"
+            if element
+                .attribute("type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("file")) =>
+        {
+            PseudoElement::FileSelectorButton
+        }
+        "input" | "textarea" if element.attribute("placeholder").is_some() => {
+            PseudoElement::Placeholder
+        }
+        _ => return None,
+    };
+    (element.namespace() == "http://www.w3.org/1999/xhtml").then_some(pseudo)
+}
+
 /// Share-cache salt so two pseudos with the same rule path do not alias.
 fn pseudo_share_salt(pseudo: &PseudoElement) -> u64 {
     match pseudo {
         PseudoElement::FirstLine => 0xF125_71E0,
         PseudoElement::Before => 0xB4E0_0001,
         PseudoElement::After => 0xB4E0_0002,
+        PseudoElement::DetailsContent => 0xB4E0_0003,
+        PseudoElement::Placeholder => 0xB4E0_0004,
+        PseudoElement::FileSelectorButton => 0xB4E0_0005,
         _ => 0xB4E0_0100,
     }
 }
@@ -1189,6 +1568,7 @@ fn pseudo_share_salt(pseudo: &PseudoElement) -> u64 {
 /// Cascade metadata shared by every longhand expanded from one declaration.
 struct CascadeSlot<'a> {
     origin: CascadeOrigin,
+    context_depth: usize,
     element_attached: bool,
     layer_position: &'a [u32],
     specificity: ae_css::selector::Specificity,
@@ -1205,7 +1585,7 @@ fn append_expanded_inputs(
     declarations: &[RawDeclaration],
     slot: &CascadeSlot<'_>,
 ) {
-    for source in declarations {
+    for (declaration_index, source) in declarations.iter().enumerate() {
         let from_all = source.name.eq_ignore_ascii_case("all");
         for declaration in expand_shorthands(std::slice::from_ref(source)) {
             if !validate_declaration_value(&declaration.name, &declaration.value) {
@@ -1219,11 +1599,13 @@ fn append_expanded_inputs(
             inputs.push(CascadeInput {
                 declaration,
                 origin: slot.origin,
+                context_depth: slot.context_depth,
                 element_attached: slot.element_attached,
                 layer_position: slot.layer_position.to_vec(),
                 specificity: slot.specificity,
                 proximity: slot.proximity,
                 order: slot.order,
+                declaration_index,
                 css_wide_only: from_all,
                 deferred_shorthand: deferred,
             });
@@ -1670,22 +2052,29 @@ fn rule_match<E: Element>(
     rule: &CompiledStyleRule,
     element: &E,
     ctx: &MatchingContext<'_, E>,
+    slotted: Option<&E>,
 ) -> Option<(ae_css::selector::Specificity, Option<u32>)> {
     if rule.scopes.is_empty() {
-        return unscoped_specificity(rule, element, ctx).map(|specificity| (specificity, None));
+        return matching_specificity(rule, element, ctx, slotted)
+            .map(|specificity| (specificity, None));
     }
-    best_scope_match(rule, element, ctx)
+    best_scope_match(rule, element, ctx, slotted)
         .map(|(specificity, proximity)| (specificity, Some(proximity)))
 }
 
-fn unscoped_specificity<E: Element>(
+fn matching_specificity<E: Element>(
     rule: &CompiledStyleRule,
     element: &E,
     ctx: &MatchingContext<'_, E>,
+    slotted: Option<&E>,
 ) -> Option<ae_css::selector::Specificity> {
     let mut best = None;
     for selector in &rule.selectors.selectors {
-        if matches_complex(selector, element, ctx) {
+        let matches = match slotted {
+            Some(assigned) => matches_slotted(selector, element, assigned, ctx),
+            None => matches_complex(selector, element, ctx),
+        };
+        if matches {
             let specificity = selector.specificity();
             best = Some(best.map_or(specificity, |current| {
                 if specificity >= current {
@@ -1704,6 +2093,7 @@ fn best_scope_match<E: Element>(
     rule: &CompiledStyleRule,
     element: &E,
     ctx: &MatchingContext<'_, E>,
+    slotted: Option<&E>,
 ) -> Option<(ae_css::selector::Specificity, u32)> {
     let mut best: Option<(ae_css::selector::Specificity, u32)> = None;
     for roots in scope_root_chains(&rule.scopes, element, element, ctx) {
@@ -1717,11 +2107,7 @@ fn best_scope_match<E: Element>(
             scope: Some(root),
             ..ctx.clone()
         };
-        for selector in &rule.selectors.selectors {
-            if !matches_complex(selector, element, &scoped) {
-                continue;
-            }
-            let specificity = selector.specificity();
+        if let Some(specificity) = matching_specificity(rule, element, &scoped, slotted) {
             let wins = best.is_none_or(|(best_spec, best_prox)| {
                 specificity > best_spec || (specificity == best_spec && proximity < best_prox)
             });
@@ -1763,6 +2149,9 @@ fn scope_root_chains<E: Element>(
                 found.push(roots);
             }
         }
+        if ctx.host == Some(&current) {
+            break;
+        }
         candidate = current.parent_element();
     }
     found
@@ -1775,8 +2164,8 @@ fn scope_root_matches<E: Element>(
 ) -> bool {
     match &spec.root {
         Some(root) => matches_selector_list(root, candidate, ctx),
-        // Omitted `<scope-start>` is the element with no parent, not `:root`.
-        None => candidate.parent_element().is_none(),
+        // An omitted start uses the root of this selector tree.
+        None => ctx.host == Some(candidate) || candidate.parent_element().is_none(),
     }
 }
 
@@ -1895,7 +2284,7 @@ fn keep_for_revert(input: &CascadeInput, winner_origin: CascadeOrigin) -> bool {
 /// neither a later normal nor a later important declaration beats the earlier layer that the
 /// important rollback was supposed to reach.
 fn keep_for_revert_layer(input: &CascadeInput, winner: &CascadeInput) -> bool {
-    if input.origin != winner.origin {
+    if input.origin != winner.origin || input.context_depth != winner.context_depth {
         return true;
     }
     if winner.element_attached {
@@ -2174,6 +2563,114 @@ mod tests {
 
     fn color_rgb(r: u8, g: u8, b: u8) -> crate::computed::PropertyValue {
         crate::computed::PropertyValue::Color(ae_css::color::Rgba::from_u8(r, g, b, 255))
+    }
+
+    #[test]
+    fn style_query_compares_registered_colors_and_preserves_untyped_tokens() {
+        let sheet = Stylesheet::parse(
+            r"
+            @property --ink { syntax: '<color>'; inherits: false; initial-value: red }
+            :root { --ink: contrast-color(black); --plain: white; --alias: #fff }
+            body { background: red }
+            @container style(--ink: var(--alias)) { body { background: green } }
+            @container style(--plain: #fff) { body { background: black } }
+            @container style(--ink: initial) { body { background: blue } }
+            @container style(--ink: rgba(255,255,255,0.5)) { body { background: yellow } }
+        ",
+        );
+        let mut resolver = StyleResolver::new(&[sheet], media_env());
+        let tree = Rc::new(TestTree::new());
+        let root = tree.add("html", None);
+        let body = tree.element(tree.add("body", Some(root)));
+        assert_eq!(
+            resolver.resolve(&body).get("background-color"),
+            Some(&color_rgb(0, 128, 0))
+        );
+    }
+
+    #[test]
+    fn style_query_uses_nearest_eligible_container_even_when_it_does_not_match() {
+        let sheet = Stylesheet::parse(
+            r"
+            html { --mode: compact; container-name: outer Theme }
+            body { --mode: roomy }
+            @container style(--mode: compact) { span { color: red } }
+            @container Theme style(--mode: compact) { span { background-color: green } }
+            @container theme style(--mode: compact) { span { background-color: red } }
+            @container style(--mode: roomy) { span { contain: layout paint } }
+        ",
+        );
+        let mut resolver = StyleResolver::new(&[sheet], media_env());
+        let tree = Rc::new(TestTree::new());
+        let html = tree.add("html", None);
+        let body = tree.add("body", Some(html));
+        let span = tree.element(tree.add("span", Some(body)));
+        let style = resolver.resolve(&span);
+        assert_ne!(style.get("color"), Some(&color_rgb(255, 0, 0)));
+        assert_eq!(style.get("background-color"), Some(&color_rgb(0, 128, 0)));
+        assert_eq!(
+            style
+                .get("contain")
+                .map(crate::PropertyValue::serialize)
+                .as_deref(),
+            Some("layout paint")
+        );
+    }
+
+    #[test]
+    fn named_marker_rules_respect_layers_conditions_and_case() {
+        let sheet = Stylesheet::parse(
+            r"
+            @layer first, last;
+            @layer last { @counter-style Stamp { system: cyclic; symbols: 'X' } }
+            @layer first { @counter-style Stamp { system: cyclic; symbols: 'Y' } }
+            @counter-style stamp { system: cyclic; symbols: 'Z' }
+            @media (max-width: 500px) {
+                @counter-style Stamp { system: cyclic; symbols: 'M' }
+            }
+            ul { list-style-type: Stamp }
+            .lower { list-style-type: stamp }
+        ",
+        );
+        let mut resolver = StyleResolver::new(&[sheet], media_env());
+        let tree = Rc::new(TestTree::new());
+        let parent = tree.add("ul", None);
+        let first = tree.element(tree.add("li", Some(parent)));
+        let second = tree.element(tree.add("li", Some(parent)));
+        second.add_class("lower");
+        assert_eq!(
+            resolver.resolve(&first).marker_text(1).as_deref(),
+            Some("X. ")
+        );
+        assert_eq!(
+            resolver.resolve(&second).marker_text(1).as_deref(),
+            Some("Z. ")
+        );
+        resolver.set_media(MediaEnvironment {
+            width: 400.0,
+            ..media_env()
+        });
+        assert_eq!(
+            resolver.resolve(&first).marker_text(2).as_deref(),
+            Some("M. ")
+        );
+    }
+
+    #[test]
+    fn important_declaration_beats_paused_marker() {
+        let sheet = Stylesheet::parse(
+            r"
+            @keyframes switch { from { list-style-type: decimal } to { list-style-type: lower-alpha } }
+            ol { animation: switch 2s -1s paused linear; list-style-type: upper-roman !important }
+        ",
+        );
+        let mut resolver = StyleResolver::new(&[sheet], media_env());
+        let tree = Rc::new(TestTree::new());
+        let list = tree.element(tree.add("ol", None));
+        assert_eq!(
+            resolver.resolve(&list).marker_text(4).as_deref(),
+            Some("IV. ")
+        );
     }
 
     #[test]
@@ -2475,6 +2972,28 @@ mod tests {
     }
 
     #[test]
+    fn list_images_select_the_scheme_before_inheritance() {
+        let css = "ul { color-scheme: light dark; list-style-image: light-dark(image(blue), none); }
+                   li { color-scheme: only light; list-style-image: light-dark(image(red), bogus); }";
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let tree = Rc::new(TestTree::new());
+        let parent = tree.add("ul", None);
+        let item = tree.element(tree.add("li", Some(parent)));
+        assert_eq!(
+            resolver.resolve(&item).list_image_css_text(),
+            "image(rgb(0, 0, 255))"
+        );
+        resolver.set_media(MediaEnvironment {
+            prefers_color_scheme: "dark".to_owned(),
+            ..media_env()
+        });
+        assert_eq!(
+            resolver.resolve(&item).list_image_css_text(),
+            "image(rgba(0, 0, 0, 0))"
+        );
+    }
+
+    #[test]
     fn parse_component_values_str_smoke() {
         assert_eq!(parse_component_values_str("1px").len(), 1);
     }
@@ -2532,6 +3051,46 @@ mod probe_regressions {
         let idx = tree.add("div", None);
         let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
         resolver.resolve(&tree.element(idx))
+    }
+
+    #[test]
+    fn logical_padding_uses_the_cascaded_flow_and_precedence() {
+        for (css, side, expected) in [
+            (
+                "direction:rtl; padding-inline-start:9px",
+                "padding-right",
+                9.0,
+            ),
+            (
+                "padding-inline-start:9px; padding-left:7px",
+                "padding-left",
+                7.0,
+            ),
+            (
+                "padding-left:7px; padding-inline-start:9px",
+                "padding-left",
+                9.0,
+            ),
+            (
+                "padding-inline-start:9px!important; padding:7px",
+                "padding-left",
+                9.0,
+            ),
+            (
+                "writing-mode:vertical-rl; padding-inline-start:9px",
+                "padding-top",
+                9.0,
+            ),
+            (
+                "writing-mode:vertical-lr; direction:rtl; padding-inline-start:9px",
+                "padding-bottom",
+                9.0,
+            ),
+        ] {
+            let style = resolve_single(&format!("div {{ {css} }}"));
+            assert_eq!(style.get(side), Some(&px(expected)), "{css}");
+            assert_eq!(style.get("padding-inline-start"), style.get(side), "{css}");
+        }
     }
 
     #[test]

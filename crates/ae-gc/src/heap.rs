@@ -131,6 +131,10 @@ pub struct MajorSweepStats {
 /// Point-in-time heap telemetry useful for embedders, `DevTools`, and tests.
 #[derive(Debug, Clone, Copy)]
 pub struct GcHeapStats {
+    /// Completed nursery scavenges since heap creation, including in-script safepoints.
+    pub minor_collections: u64,
+    /// Completed major sweeps since heap creation.
+    pub major_collections: u64,
     /// Total reserved virtual bytes.
     pub reserved_bytes: usize,
     /// Currently committed cage bytes.
@@ -547,6 +551,8 @@ impl GcHeap {
     #[must_use]
     pub fn stats(&self) -> GcHeapStats {
         GcHeapStats {
+            minor_collections: self.minor_collections,
+            major_collections: self.major_collections,
             reserved_bytes: self.cage.reserved_size(),
             committed_bytes: self.cage.committed_bytes(),
             pages_released_bytes: self.cage.pages_released_bytes(),

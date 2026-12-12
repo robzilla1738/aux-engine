@@ -239,6 +239,10 @@ pub(crate) const KIND_DOM_STYLE: u8 = 71;
 /// the canvas element's host handle as decimal. `name` is the current
 /// `fillStyle` CSS color string. One canvas keeps one context object.
 pub(crate) const KIND_CANVAS_CONTEXT: u8 = 72;
+/// CSSOM §6.2.2. A linked or embedded stylesheet. `text` is its owner handle.
+pub(crate) const KIND_DOM_STYLE_SHEET: u8 = 73;
+/// Geometry Interfaces §4. Readonly snapshot of an element's CSS boxes.
+pub(crate) const KIND_DOM_RECT_LIST: u8 = 74;
 
 /// FNV-1a 64-bit offset basis for [`JsCell::layout_id`].
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

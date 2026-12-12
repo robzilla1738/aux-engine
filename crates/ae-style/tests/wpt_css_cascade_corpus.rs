@@ -103,8 +103,8 @@ struct Row {
 }
 
 fn corpus_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../corpora/wpt/css/css-cascade")
+    PathBuf::from(env!("AUX_CORPORA_DIR"))
+        .join("wpt/css/css-cascade")
         .join(name)
 }
 

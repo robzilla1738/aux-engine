@@ -1,95 +1,27 @@
-//! Frame elision for a call to a small leaf callee.
+//! Guarded frame elision for all compiled tiers (SPEC.md §14).
 //!
-//! Spec: SPEC.md §14 (Tier 1 baseline; bidirectional OSR and deopt).
+//! Spec: ECMA-262 §13.3.6.2 (`EvaluateCall`), §13.3.8.1 (`ArgumentListEvaluation`)
+//! and §10.2.11 (`FunctionDeclarationInstantiation`).
 //!
-//! The guarded straight-line region in `crate::region` replaces arithmetic
-//! inside one function. This module replaces a whole *ordinary call*: an
-//! `Op::Call` whose callee register statically holds a closure of a small arrow
-//! function is lowered into one leaf that computes the call's argument
-//! expressions, binds the callee's parameters, and evaluates its straight-line
-//! body. The callee's interpreter frame is never pushed, so a loop that calls
-//! such a leaf ten thousand times never grows the frame stack.
+//! A closure, function declaration, or assignment supplies a candidate only.
+//! The live callee must match its linked bytecode function on every entry.
+//! Only ordinary and arrow functions with simple parameters and straight-line
+//! bodies qualify. Reads of `this`, `arguments`, captures, nested calls, direct
+//! eval, and construction stay in Tier 0.
 //!
-//! # Representable subset
-//!
-//! A call site is a region exactly when all of the following hold.
-//!
-//! * The opcode is `Op::Call` with [`CALL`] mode. A method call carries a
-//!   receiver this tier does not model, `new` constructs an instance, and a
-//!   direct `eval` call must stay in the interpreter, so all three are refused.
-//! * The callee register is written by a `Closure { dst, func }` immediately
-//!   before the call's `ArgMark`, possibly through `Move`s and `Nop`s. This is
-//!   *candidate selection*: [`Guard::Function`] proves at run time that the
-//!   register really holds that function, so a path that reached the call with
-//!   another value bails instead of running the wrong body.
-//! * The callee is an arrow function (no `arguments` object and no `this`
-//!   binding of its own), is not async, a generator, a class constructor, a
-//!   derived constructor, or a script, has no parameter expressions, and has no
-//!   instance field initializers.
-//! * The callee's body is straight-line and ends in its first `Return`. It may
-//!   use `EnterEnv`, `Declare` of a `var`/`let`/`const` binding, `InitName`,
-//!   `GetName`, `ResolveNameRef`/`SetNameRef` of a binding it declared itself,
-//!   `LoadArg`, numeric `LoadConst`, `Move`, the integer/float unary and binary
-//!   opcodes, `Nop`, and `Return`. A body that creates a closure, reads
-//!   `this`/`new.target`/`arguments`, performs a property access, calls, jumps,
-//!   or touches a binding it did not declare is refused: those observe the frame
-//!   this region does not create, or run script before the safepoint.
-//! * The call's argument expressions are the same arithmetic subset over
-//!   constants, frame registers, and the *calling frame's own* bindings (read
-//!   through [`ValueSource::Name`]). Every `Arg` the call pushes binds one
-//!   callee parameter to the value the region computed at that point.
-//!
-//! # Deopt
-//!
-//! The region starts at the call's `ArgMark`, so `return_pc` is the instruction
-//! after the `Call`, `return_register` is its destination, and every guard's
-//! `pc` is the `ArgMark`. Guard evaluation only reads (registers, frame-local
-//! bindings, own int32 data properties on registers) and never runs script or
-//! throws where the interpreter would not: a `with` object, an uninitialized
-//! binding, a module alias, an outer scope, and a getter all bail instead. When
-//! a guard fails, Tier 0 resumes at the `ArgMark`, re-evaluates the arguments,
-//! and pushes the callee frame exactly once. That is the "reconstructs the
-//! caller and callee frames" half of the contract: the region wrote nothing
-//! before the guards, so the frame image is the state the `ArgMark` expects.
-//!
-//! # Why a call site is the whole region
-//!
-//! A deopt safepoint after an inlined call would have to name the value the
-//! call produced in a `crate::region` snapshot, and that vocabulary holds only
-//! guard results, constants, and `undefined` — not a computed leaf result. So a
-//! region never continues past the `Call` it elides: the interpreter consumes
-//! the result and the next region (if any) starts after it. Inlining a call into
-//! the *middle* of a straight-line region is therefore not represented, and
-//! this module does not approximate it.
-//!
-//! A callee that calls again (directly or through recursion) is not inlined: a
-//! nested `Call` in the body is outside the subset, so the inliner has exactly
-//! one level. A call whose candidate callee is the caller itself is reported as
-//! [`UnsupportedReason::RecursiveCall`] and never planned.
-//!
-//! # Left to Tier 0
-//!
-//! Each refusal below is a typed [`UnsupportedReason::CallNotInlined`] at the
-//! call's `pc`, counted by the host like every other unsupported shape:
-//!
-//! * a `CallName` (an identifier callee) — proving which function a binding
-//!   holds at the call needs the callee guard to read a binding *by name*, which
-//!   this plan shape does not carry; the receiver of a method call, the
-//!   instance of `new`, and a direct `eval` are likewise unmodelled;
-//! * a callee that is not an arrow, or that has parameter expressions;
-//! * a callee body that accesses a property, creates a closure, reads
-//!   `this`/`new.target`/`arguments`/`eval`, branches, or calls;
-//! * a call that passes a non-integer value the body uses as a number — the
-//!   guard bails at run time and Tier 0 completes the call;
-//! * a call that passes fewer arguments than the body reads.
-//!
-//! None of these is approximated: the site stays interpreted and the completion
-//! is Tier 0's.
+//! The caller's inputs retain their provenance through parameter binding,
+//! local copies, and moves. Arithmetic needs exact int32 inputs. Property
+//! reads instead require an ordinary object with an own int32 data property.
+//! Even discarded reads need guards because evaluation could throw or invoke
+//! script. All guards resume at the `ArgMark`, before the first argument and
+//! before any observable effect. The leaf writes only the call's result.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use ae_js_bytecode::{ByteFunc, CALL, Constant, DECL_CONST, DECL_LET, DECL_VAR, Op};
 use ae_js_vm::jit::{Guard, GuardSite, Tier1Region, ValueSource};
 
-use crate::region::{RegionPlan, UnsupportedReason};
+use crate::region::{Goal, RegionPlan, UnsupportedReason};
 use crate::{Shape, Sym};
 
 /// Why a function has no frame-elision region.
@@ -132,6 +64,17 @@ pub(crate) fn plan(
     functions: &[ByteFunc],
     constants: &[Constant],
 ) -> Result<RegionPlan, CallRefusal> {
+    plan_for(function, func, functions, constants, Goal::AnyResume)
+}
+
+/// Search only sites whose result can reach the requested resume point.
+pub(crate) fn plan_for(
+    function: u32,
+    func: &ByteFunc,
+    functions: &[ByteFunc],
+    constants: &[Constant],
+    goal: Goal,
+) -> Result<RegionPlan, CallRefusal> {
     let mut first = None;
     for (index, op) in func.ops.iter().enumerate() {
         let (dst, callee) = match op {
@@ -143,30 +86,48 @@ pub(crate) fn plan(
                     first = first.or(Some(CallRefusal::NotInlined { pc }));
                     continue;
                 }
-                (*dst, Callee::Register(*callee))
+                (*dst, ValueSource::Register(*callee))
             }
-            // A direct `foo(...)` whose binding is statically initialized to a
-            // script function in this frame is the named analogue of the
-            // register-callee path; the entry guard proves the binding still
-            // holds that function.
-            Op::CallName { dst, name } => (
-                *dst,
-                match named_function(func, index, *name) {
-                    // A top-level function declaration that no `SetName`
-                    // reassigns is fixed for the whole script, so the region
-                    // needs no runtime callee check.
-                    Some(function) if name_is_immutable(func, *name) => Callee::Static(function),
-                    _ => Callee::Name(*name),
-                },
-            ),
+            Op::CallName { dst, name } => (*dst, ValueSource::Name(*name)),
             _ => continue,
         };
-        match site(function, func, functions, constants, index, dst, callee) {
+        let Some(resume) = call_resume(&func.ops, index, dst, goal) else {
+            first = first.or(Some(CallRefusal::NotInlined { pc: pc_of(index) }));
+            continue;
+        };
+        match site(function, func, functions, constants, index, resume, callee) {
             Ok(plan) => return Ok(plan),
             Err(reason) => first = first.or(Some(reason)),
         }
     }
     Err(first.unwrap_or(CallRefusal::NoCall))
+}
+
+#[derive(Clone, Copy)]
+struct CallResume {
+    pc: u32,
+    register: u32,
+}
+
+/// The bytecode compiler copies a call temporary into the result register
+/// for `return f(x)`. Fold only an uninterrupted chain of copies of that
+/// value. The temporaries die at the return and Tier 0 still executes it.
+fn call_resume(ops: &[Op], call: usize, mut register: u32, goal: Goal) -> Option<CallResume> {
+    let next = call.checked_add(1)?;
+    for (index, op) in ops.iter().enumerate().skip(next) {
+        if goal == Goal::AnyResume || matches!(op, Op::Return { src } if *src == register) {
+            return Some(CallResume {
+                pc: pc_of(index),
+                register,
+            });
+        }
+        match op {
+            Op::Move { dst, src } if *src == register => register = *dst,
+            Op::Nop => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Plans the `Call` at `call`, or reports why it stays in Tier 0.
@@ -176,17 +137,24 @@ fn site(
     functions: &[ByteFunc],
     constants: &[Constant],
     call: usize,
-    dst: u32,
-    callee: Callee,
+    resume: CallResume,
+    callee: ValueSource,
 ) -> Result<RegionPlan, CallRefusal> {
     let pc = pc_of(call);
     let Some(mark) = call_mark(func, call) else {
         return Err(CallRefusal::NotInlined { pc });
     };
     let Some(callee_function) = (match callee {
-        Callee::Register(register) => callee_function(func, mark, register),
-        Callee::Name(name) => named_function(func, mark, name),
-        Callee::Static(function) => Some(function),
+        ValueSource::Register(register) => callee_function(func, mark, register),
+        ValueSource::Name(name) => named_function(func, mark, name).or_else(|| {
+            // A nested caller can see a declaration in the enclosing script.
+            // Shadowing is resolved by the lexical identity guard at entry.
+            let script = functions
+                .first()
+                .filter(|entry| entry.script && !func.script)?;
+            named_function(script, script.ops.len(), name)
+        }),
+        ValueSource::Argument(_) => None,
     }) else {
         return Err(CallRefusal::NotInlined { pc });
     };
@@ -202,71 +170,24 @@ fn site(
     if !inlinable_callee(callee_body) {
         return Err(CallRefusal::NotInlined { pc });
     }
-    let Some(return_index) = call.checked_add(1) else {
-        return Err(CallRefusal::NotInlined { pc });
-    };
-    if return_index >= func.ops.len() {
-        return Err(CallRefusal::NotInlined { pc });
-    }
-
+    let refusal = CallRefusal::NotInlined { pc };
     let mut lowering = Lowering::new(func.ops.len(), constants);
-    let Some(prelude) = func.ops.get(mark.saturating_add(1)..call) else {
-        return Err(CallRefusal::NotInlined { pc });
-    };
-    if !lowering.prelude(prelude) {
-        return Err(CallRefusal::NotInlined { pc });
+    for op in func.ops.get(mark + 1..call).ok_or(refusal)? {
+        lowering.step(op).ok_or(refusal)?;
     }
-    lowering.shape.switch_stream(callee_body.ops.len());
-    let Some(returned) = lowering.body(callee_body) else {
-        return Err(CallRefusal::NotInlined { pc });
-    };
-    let Some(leaf) = lowering.shape.build(returned) else {
-        return Err(CallRefusal::NotInlined { pc });
-    };
+    let returned = lowering.body(callee_body).ok_or(refusal)?;
+    let leaf = lowering.shape.build(returned).ok_or(refusal)?;
     let result = lowering.shape.result_kind(returned);
-
-    // Every source the region read becomes one int32 leaf argument, in the
-    // order the reads happened. `Shape::build` only keeps the arguments the
-    // returned expression needs, so a source past `args` is evaluated but feeds
-    // no leaf slot.
     let args = u32::from(leaf.func.arg_count());
-    let mut guards = Vec::with_capacity(lowering.sources.len().saturating_add(1));
-    if !matches!(callee, Callee::Static(_)) {
-        guards.push(GuardSite {
-            pc: pc_of(mark),
-            guard: Guard::Function {
-                source: match callee {
-                    Callee::Register(register) => ValueSource::Register(register),
-                    Callee::Name(name) => ValueSource::Name(name),
-                    Callee::Static(_) => unreachable!(),
-                },
-                function: callee_function,
-            },
-            slots: Vec::new(),
-        });
-    }
-    for (index, source) in lowering.sources.iter().enumerate() {
-        let Ok(arg) = u32::try_from(index) else {
-            return Err(CallRefusal::NotInlined { pc });
-        };
-        if arg >= args {
-            continue;
-        }
-        guards.push(GuardSite {
-            pc: pc_of(mark),
-            guard: Guard::Int32 {
-                source: *source,
-                arg,
-            },
-            slots: Vec::new(),
-        });
-    }
+    let guards = lowering
+        .guards(pc_of(mark), callee, callee_function)
+        .ok_or(refusal)?;
     Ok(RegionPlan {
         region: Tier1Region {
             function,
             start_pc: pc_of(mark),
-            return_pc: pc_of(return_index),
-            return_register: dst,
+            return_pc: resume.pc,
+            return_register: resume.register,
             result,
             args,
             guards,
@@ -280,47 +201,23 @@ fn pc_of(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-/// Where a call's callee comes from: a register or a frame-local name.
-#[derive(Clone, Copy)]
-enum Callee {
-    Register(u32),
-    Name(u32),
-    /// A script function binding statically proven not to change.
-    Static(u32),
-}
-
-/// Resolves a `CallName` binding to the script function it was initialized
-/// with, when the binding has not been reassigned before the call.
+/// Spec: ECMA-262 §13.3.6.1. Declaration and assignment sites predict the
+/// callee. A write through the global object, a closure or `eval` can change
+/// the value without another assignment in this stream.
 fn named_function(func: &ByteFunc, mark: usize, name: u32) -> Option<u32> {
-    let mut index = mark;
-    while let Some(previous) = index.checked_sub(1) {
-        match func.ops.get(previous)? {
-            Op::InitName {
-                name: initialized,
-                src,
-            } if *initialized == name => {
-                return callee_function(func, previous, *src);
-            }
-            Op::SetName { name: assigned, .. } | Op::SetNameRef { name: assigned, .. }
-                if *assigned == name =>
-            {
-                return None;
-            }
-            _ => index = previous,
-        }
-    }
-    None
-}
-
-/// Whether no instruction reassigns the binding `name`.
-fn name_is_immutable(func: &ByteFunc, name: u32) -> bool {
-    !func.ops.iter().any(|op| {
-        matches!(
-            op,
-            Op::SetName { name: assigned, .. } | Op::SetNameRef { name: assigned, .. }
-                if *assigned == name
-        )
-    })
+    func.ops
+        .get(..mark)?
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, op)| match op {
+            Op::InitName { name: target, src }
+            | Op::SetName { name: target, src }
+            | Op::SetNameRef {
+                name: target, src, ..
+            } if *target == name => closure_before(func, index, *src),
+            _ => None,
+        })
 }
 
 /// The `ArgMark` whose pending argument list the `Call` at `call` consumes.
@@ -335,10 +232,24 @@ fn call_mark(func: &ByteFunc, call: usize) -> Option<usize> {
         .find(|index| matches!(func.ops.get(*index), Some(Op::ArgMark)))
 }
 
-/// The function index of the closure the callee register holds, when the
-/// instructions immediately before the call's `ArgMark` are exactly the
-/// `Closure` that created it and any `Move`s of it.
 fn callee_function(func: &ByteFunc, mark: usize, callee: u32) -> Option<u32> {
+    let (index, op) = defining_op(func, mark, callee)?;
+    match op {
+        Op::Closure { func, .. } => Some(*func),
+        Op::GetName { name, .. } => named_function(func, index, *name),
+        _ => None,
+    }
+}
+
+fn closure_before(func: &ByteFunc, index: usize, register: u32) -> Option<u32> {
+    match defining_op(func, index, register)?.1 {
+        Op::Closure { func, .. } => Some(*func),
+        _ => None,
+    }
+}
+
+/// Follow moves back to a closure or identifier read without crossing effectful ops.
+fn defining_op(func: &ByteFunc, mark: usize, callee: u32) -> Option<(usize, &Op)> {
     let mut register = callee;
     let mut index = mark;
     for _ in 0..func.ops.len() {
@@ -349,21 +260,15 @@ fn callee_function(func: &ByteFunc, mark: usize, callee: u32) -> Option<u32> {
                 register = *src;
                 index = previous;
             }
-            Op::Closure { dst, func } if *dst == register => return Some(*func),
+            op @ (Op::Closure { dst, .. } | Op::GetName { dst, .. }) if *dst == register => {
+                return Some((previous, op));
+            }
             _ => return None,
         }
     }
     None
 }
 
-/// The callee shape a frame-elision region requires.
-///
-/// An arrow has no `arguments` object and no `this` binding of its own, so a
-/// body that only reads its own parameters and numeric constants cannot observe
-/// the frame that is not being created. An ordinary function or method
-/// materializes `arguments` in its prologue, a generator or async function
-/// returns a driver object instead of a value, and a class constructor called
-/// without `new` throws: each is left to Tier 0.
 fn inlinable_callee(callee: &ByteFunc) -> bool {
     // An ordinary function is eligible when its body never observes the frame
     // it would not get: `arguments`, `this`, closures, or `eval` lower to ops
@@ -378,310 +283,221 @@ fn inlinable_callee(callee: &ByteFunc) -> bool {
         && callee.field_inits.is_empty()
 }
 
-/// One inlined region under construction: the shared value graph, the call's
-/// argument values, and the callee's own binding table.
+/// Delay the choice of a guard until the consuming operation is known.
+#[derive(Clone, Copy)]
+enum Value {
+    Source(ValueSource),
+    Number(Sym),
+    String(u32),
+    Reference(u32),
+    Arguments,
+}
+
+struct Binding {
+    kind: u8,
+    value: Option<Value>,
+}
+
 struct Lowering<'a> {
     shape: Shape,
-    /// Leaf arguments in guard order, deduplicated by source.
-    sources: Vec<ValueSource>,
-    /// Values bound to callee parameters, by `LoadArg` index.
-    arguments: Vec<Sym>,
-    /// Callee bindings: constant-pool name index and current value, or `None`
-    /// while the binding is declared but uninitialized.
-    bindings: Vec<(u32, Option<Sym>)>,
-    /// Callee `ResolveNameRef` destinations: register and binding name.
-    references: Vec<(u32, u32)>,
-    /// Register the callee's `arguments` object would occupy. It is skipped
-    /// only when the body never reads the binding; any read fails the body.
-    arguments_dst: Option<u32>,
-    /// The callee body phase. Its register file is not the caller's, so a
-    /// register the body has not written is not a live-in and must never be
-    /// guarded as one.
-    in_body: bool,
     constants: &'a [Constant],
+    inputs: Vec<(ValueSource, Option<u32>)>,
+    names: BTreeSet<u32>,
+    registers: BTreeMap<u32, Value>,
+    arguments: Vec<Value>,
+    bindings: BTreeMap<u32, Binding>,
+    in_body: bool,
 }
 
 impl<'a> Lowering<'a> {
     fn new(caller_bound: usize, constants: &'a [Constant]) -> Self {
         Self {
             shape: Shape::region(caller_bound, Vec::new(), Vec::new(), Vec::new()),
-            sources: Vec::new(),
-            arguments: Vec::new(),
-            bindings: Vec::new(),
-            references: Vec::new(),
-            arguments_dst: None,
-            in_body: false,
             constants,
+            inputs: Vec::new(),
+            names: BTreeSet::new(),
+            registers: BTreeMap::new(),
+            arguments: Vec::new(),
+            bindings: BTreeMap::new(),
+            in_body: false,
         }
     }
 
-    /// The leaf argument for `source`, reusing the guard already allocated for
-    /// it. `None` means the leaf ABI cannot address it.
-    fn argument(&mut self, source: ValueSource) -> Option<Sym> {
-        if let Some(index) = self
-            .sources
-            .iter()
-            .position(|candidate| *candidate == source)
-        {
-            return Some(Sym::Arg(u8::try_from(index).ok()?));
-        }
-        let arg = u8::try_from(self.sources.len()).ok()?;
-        self.sources.push(source);
-        Some(Sym::Arg(arg))
-    }
-
-    /// Feeds `register` with a guard argument when the region has not written
-    /// it yet. `false` means the register holds something this tier will not
-    /// guard: a memoized reference, a callee register the body never wrote, or
-    /// an unwritable index.
-    fn seed(&mut self, register: u32) -> bool {
-        if self.shape.read(register).is_some() {
-            return true;
-        }
-        if self.in_body {
-            return false;
-        }
-        if self.references.iter().any(|(known, _)| *known == register) {
-            return false;
-        }
-        let Some(symbol) = self.argument(ValueSource::Register(register)) else {
-            return false;
+    /// A name read may throw even when its value never contributes to the
+    /// result. Keep those checks after leaf dead-code elimination.
+    fn guards(mut self, pc: u32, source: ValueSource, function: u32) -> Option<Vec<GuardSite>> {
+        let site = |guard| GuardSite {
+            pc,
+            guard,
+            slots: Vec::new(),
         };
-        self.shape.write(register, symbol)
-    }
-
-    /// Drops the reference capsule recorded for `register`; a write of a real
-    /// value replaces it.
-    fn drop_reference(&mut self, register: u32) {
-        self.references.retain(|(known, _)| *known != register);
-    }
-
-    /// Forgets whatever a non-value write to `register` replaced, so a stale
-    /// value or a reference capsule is never read back.
-    fn forget(&mut self, register: u32) {
-        self.drop_reference(register);
-        self.shape.forget(register);
-    }
-
-    /// Lowers the call's argument expressions. `Arg` binds one callee parameter
-    /// to the value the expression produced at that point.
-    fn prelude(&mut self, ops: &[Op]) -> bool {
-        for op in ops {
-            if !self.step(op) {
-                return false;
+        let mut guards = vec![site(Guard::Function { source, function })];
+        for (input, _) in &self.inputs {
+            if let ValueSource::Name(name) = input {
+                self.names.remove(name);
             }
         }
-        true
+        for name in self.names {
+            self.inputs.push((ValueSource::Name(name), None));
+        }
+        for (index, (source, key)) in self.inputs.into_iter().enumerate() {
+            let arg = u32::try_from(index).ok()?;
+            guards.push(site(match key {
+                Some(key) => {
+                    let Constant::String(text) = self.constants.get(usize::try_from(key).ok()?)?
+                    else {
+                        return None;
+                    };
+                    Guard::OwnInt32Property {
+                        source,
+                        key: text.clone(),
+                        arg,
+                    }
+                }
+                None => Guard::Int32 { source, arg },
+            }));
+        }
+        Some(guards)
     }
 
-    /// Lowers the callee body up to its first `Return` and yields the returned
-    /// symbol. `None` refuses the body.
+    fn input(&mut self, source: ValueSource, key: Option<u32>) -> Option<Sym> {
+        let input = (source, key);
+        let index = self
+            .inputs
+            .iter()
+            .position(|known| *known == input)
+            .unwrap_or_else(|| {
+                self.inputs.push(input);
+                self.inputs.len() - 1
+            });
+        Some(Sym::Arg(u8::try_from(index).ok()?))
+    }
+
+    fn read(&self, register: u32) -> Option<Value> {
+        self.registers.get(&register).copied().or_else(|| {
+            // Only the caller can have live registers at the `ArgMark`.
+            (!self.in_body).then_some(Value::Source(ValueSource::Register(register)))
+        })
+    }
+
+    fn number(&mut self, register: u32) -> Option<Sym> {
+        match self.read(register)? {
+            Value::Number(symbol) => Some(symbol),
+            Value::Source(source) => self.input(source, None),
+            _ => None,
+        }
+    }
+
+    fn numeric_operand(&mut self, register: u32) -> Option<()> {
+        let number = self.number(register)?;
+        self.shape.write(register, number).then_some(())
+    }
+
+    /// Spec: ECMA-262 §10.2.11. The leaf can elide local bindings only while
+    /// all their reads and writes have ordinary declarative semantics.
     fn body(&mut self, callee: &ByteFunc) -> Option<Sym> {
         self.in_body = true;
+        self.registers.clear();
+        self.shape.switch_stream(callee.ops.len());
         for (index, op) in callee.ops.iter().enumerate() {
-            // The frame's own declarative environment. Nothing outside this
-            // body can observe it: the subset creates no closure and runs no
-            // script that could reach it.
-            if index == 0 && matches!(op, Op::EnterEnv) {
-                continue;
-            }
-            if let Op::Return { src } = op {
-                if !self.seed(*src) {
-                    return None;
-                }
-                return self.shape.read(*src);
-            }
-            let lowered = match op {
+            match *op {
+                Op::EnterEnv if index == 0 => {}
                 Op::MakeArguments { dst } => {
-                    self.arguments_dst = Some(*dst);
-                    true
+                    self.registers.insert(dst, Value::Arguments);
                 }
-                Op::Declare { .. }
-                | Op::InitName { .. }
-                | Op::GetName { .. }
-                | Op::ResolveNameRef { .. }
-                | Op::SetNameRef { .. } => self.binding(op),
-                _ => self.step(op),
-            };
-            if !lowered {
-                return None;
+                Op::Declare { name, kind } if matches!(kind, DECL_VAR | DECL_LET | DECL_CONST) => {
+                    if let Some(old) = self.bindings.get(&name) {
+                        if kind != DECL_VAR || old.kind != DECL_VAR {
+                            return None;
+                        }
+                    } else {
+                        self.bindings.insert(name, Binding { kind, value: None });
+                    }
+                }
+                Op::InitName { name, src } => {
+                    let value = self.read(src)?;
+                    self.bindings.get_mut(&name)?.value = Some(value);
+                }
+                Op::ResolveNameRef { dst, name } => {
+                    self.bindings.get(&name)?;
+                    self.registers.insert(dst, Value::Reference(name));
+                }
+                Op::SetNameRef { name, ref_obj, src } => {
+                    if !matches!(self.read(ref_obj)?, Value::Reference(found) if found == name) {
+                        return None;
+                    }
+                    let value = self.read(src)?;
+                    let binding = self.bindings.get_mut(&name)?;
+                    if binding.kind == DECL_CONST
+                        || (binding.kind == DECL_LET && binding.value.is_none())
+                    {
+                        return None;
+                    }
+                    binding.value = Some(value);
+                }
+                Op::Return { src } => return self.number(src),
+                _ => self.step(op)?,
             }
         }
         None
     }
 
-    /// Lowers one binding opcode of the callee body: a declaration, an
-    /// initialization, a read, or a memoized reference and its write.
-    fn binding(&mut self, op: &Op) -> bool {
-        match op {
-            Op::Declare { name, kind } => {
-                if !matches!(*kind, DECL_VAR | DECL_LET | DECL_CONST) {
-                    return false;
-                }
-                if !self.bindings.iter().any(|(declared, _)| declared == name) {
-                    self.bindings.push((*name, None));
-                }
-                true
-            }
-            Op::InitName { name, src } => {
-                if self.arguments_dst == Some(*src) {
-                    return true;
-                }
-                if !self.seed(*src) {
-                    return false;
-                }
-                let Some(value) = self.shape.read(*src) else {
-                    return false;
-                };
-                let Some((_, slot)) = self
-                    .bindings
-                    .iter_mut()
-                    .find(|(declared, _)| declared == name)
-                else {
-                    return false;
-                };
-                *slot = Some(value);
-                true
-            }
+    /// Spec: ECMA-262 §13.3.2 (property access). Only an input receiver
+    /// and a constant string key can be read without converting a key or
+    /// materializing a computed object.
+    fn step(&mut self, op: &Op) -> Option<()> {
+        let (dst, value) = match *op {
+            Op::Nop => return Some(()),
+            Op::GetName { dst, name } if self.in_body => (dst, self.bindings.get(&name)?.value?),
             Op::GetName { dst, name } => {
-                let Some(value) = self
-                    .bindings
-                    .iter()
-                    .find(|(declared, _)| declared == name)
-                    .and_then(|(_, value)| *value)
-                else {
-                    return false;
+                self.names.insert(name);
+                (dst, Value::Source(ValueSource::Name(name)))
+            }
+            Op::Arg { src } if !self.in_body => {
+                self.arguments.push(self.read(src)?);
+                return Some(());
+            }
+            Op::LoadArg { dst, index } if self.in_body => {
+                (dst, *self.arguments.get(usize::try_from(index).ok()?)?)
+            }
+            Op::LoadArg { dst, index } => (dst, Value::Source(ValueSource::Argument(index))),
+            Op::Move { dst, src } => (dst, self.read(src)?),
+            Op::GetProp { dst, obj, key } => {
+                let Value::Source(source) = self.read(obj)? else {
+                    return None;
                 };
-                self.forget(*dst);
-                self.shape.write(*dst, value)
-            }
-            Op::ResolveNameRef { dst, name } => {
-                // Only a binding this body declared: the capsule refers to the
-                // environment of the frame that is not created, and this body is
-                // its only observer.
-                if !self.bindings.iter().any(|(declared, _)| declared == name) {
-                    return false;
-                }
-                self.forget(*dst);
-                self.references.push((*dst, *name));
-                true
-            }
-            Op::SetNameRef { name, ref_obj, src } => {
-                if !self
-                    .references
-                    .iter()
-                    .any(|(known, declared)| known == ref_obj && declared == name)
-                {
-                    return false;
-                }
-                if !self.seed(*src) {
-                    return false;
-                }
-                let Some(value) = self.shape.read(*src) else {
-                    return false;
+                let Value::String(key) = self.read(key)? else {
+                    return None;
                 };
-                let Some((_, slot)) = self
-                    .bindings
-                    .iter_mut()
-                    .find(|(declared, _)| declared == name)
-                else {
-                    return false;
-                };
-                *slot = Some(value);
-                true
+                (dst, Value::Number(self.input(source, Some(key))?))
             }
-            _ => false,
-        }
-    }
-
-    /// Lowers one value-producing opcode shared by the argument expressions and
-    /// the callee body. Every operand the region has not written is a guarded
-    /// live-in.
-    fn step(&mut self, op: &Op) -> bool {
-        match op {
-            Op::Nop => true,
-            Op::GetName { dst, name } => {
-                self.forget(*dst);
-                let Some(symbol) = self.argument(ValueSource::Name(*name)) else {
-                    return false;
-                };
-                self.shape.write(*dst, symbol)
+            Op::LoadConst { dst, idx }
+                if matches!(
+                    self.constants.get(usize::try_from(idx).ok()?),
+                    Some(Constant::String(_))
+                ) =>
+            {
+                (dst, Value::String(idx))
             }
-            Op::Arg { src } => {
-                if !self.seed(*src) {
-                    return false;
+            Op::LoadConst { dst, .. }
+            | Op::LoadBool { dst, .. }
+            | Op::Un { dst, .. }
+            | Op::Bin { dst, .. } => {
+                match *op {
+                    Op::Un { src, .. } => self.numeric_operand(src)?,
+                    Op::Bin { left, right, .. } => {
+                        self.numeric_operand(left)?;
+                        self.numeric_operand(right)?;
+                    }
+                    _ => {}
                 }
-                let Some(symbol) = self.shape.read(*src) else {
-                    return false;
-                };
-                self.arguments.push(symbol);
-                true
+                self.shape.record(op, self.constants).then_some(())?;
+                (dst, Value::Number(self.shape.read(dst)?))
             }
-            Op::LoadConst { dst, idx } => {
-                let constant = usize::try_from(*idx)
-                    .ok()
-                    .and_then(|index| self.constants.get(index));
-                // A string constant is only meaningful as a property key, and
-                // this subset has no property reads: clearing the register
-                // makes any later read refuse the body instead of seeing a
-                // stale value.
-                if matches!(constant, Some(Constant::String(_))) {
-                    self.forget(*dst);
-                    return true;
-                }
-                self.drop_reference(*dst);
-                self.shape.load_const(*dst, *idx, self.constants)
-            }
-            Op::LoadArg { dst, index } => {
-                // In the callee body `LoadArg` reads the argument the call
-                // pushed. In the caller's prelude it reads one of the caller's
-                // own arguments, which is a guarded live-in of its frame.
-                let value = if self.in_body {
-                    usize::try_from(*index)
-                        .ok()
-                        .and_then(|index| self.arguments.get(index).copied())
-                } else {
-                    self.argument(ValueSource::Argument(*index))
-                };
-                let Some(value) = value else {
-                    return false;
-                };
-                self.drop_reference(*dst);
-                self.shape.write(*dst, value)
-            }
-            Op::Move { dst, src } => {
-                if dst == src {
-                    return true;
-                }
-                if !self.seed(*src) {
-                    return false;
-                }
-                self.drop_reference(*dst);
-                self.shape.copy(*dst, *src)
-            }
-            Op::Un { dst, op, src } => {
-                if !self.seed(*src) {
-                    return false;
-                }
-                self.drop_reference(*dst);
-                self.shape.plus(*dst, *op, *src)
-                    || self.shape.negate(*dst, *op, *src)
-                    || self.shape.bit_not(*dst, *op, *src)
-            }
-            Op::Bin {
-                dst,
-                op,
-                left,
-                right,
-            } => {
-                if !self.seed(*left) || !self.seed(*right) {
-                    return false;
-                }
-                self.drop_reference(*dst);
-                self.shape.binary(*dst, *op, *left, *right)
-            }
-            _ => false,
-        }
+            _ => return None,
+        };
+        self.registers.insert(dst, value);
+        Some(())
     }
 }
 

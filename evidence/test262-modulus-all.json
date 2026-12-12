@@ -1,0 +1,1329 @@
+{
+  "case_count": 40,
+  "case_results": {
+    "S11.5.3_A1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.1_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.1_T2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.1_T3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.2_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.3_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.4_T1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.4_T2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.4_T3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A2.4_T4.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T1.1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T1.2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T1.3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T1.4.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T1.5.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.4.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.5.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.6.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.7.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.8.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A3_T2.9.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T1.1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T1.2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T3.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T4.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T5.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T6.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "S11.5.3_A4_T7.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "bigint-and-number.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "bigint-arithmetic.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "bigint-errors.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "bigint-modulo-zero.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "bigint-toprimitive.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "bigint-wrapped-values.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "line-terminator.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "order-of-evaluation.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    }
+  },
+  "diagnostic_samples": {
+    "tier0-interpreter": [],
+    "tier1-baseline-jit": [
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.1_T1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.1_T2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.1_T3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.2_T1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.3_T1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.5.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.5.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.6.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.7.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.8.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.9.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T1.1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T1.2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T5.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T6.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T7.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-and-number.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-arithmetic.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-errors.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-modulo-zero.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-toprimitive.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-wrapped-values.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "line-terminator.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "order-of-evaluation.js"
+      }
+    ],
+    "tier2-fast-optimizing-jit": [
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 16 is not inlinable",
+        "test_id": "S11.5.3_A2.1_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 16 is not inlinable",
+        "test_id": "S11.5.3_A2.1_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 22 is not inlinable",
+        "test_id": "S11.5.3_A2.2_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 32 is not inlinable",
+        "test_id": "S11.5.3_A2.3_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 16 is not inlinable",
+        "test_id": "S11.5.3_A2.4_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 20 is not inlinable",
+        "test_id": "S11.5.3_A2.4_T3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T1.3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T1.4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T1.5.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T2.2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T2.4.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T2.6.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A3_T2.8.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A4_T1.1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "S11.5.3_A4_T3.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "bigint-and-number.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "bigint-arithmetic.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "bigint-errors.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "bigint-modulo-zero.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "bigint-toprimitive.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "bigint-wrapped-values.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "order-of-evaluation.js"
+      }
+    ],
+    "tier3-peak-optimizing-compiler": [
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 7 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 20 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.1_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.1_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.1_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 22 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.2_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 32 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.3_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 20 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 20 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A2.4_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T1.5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.6.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.7.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.8.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A3_T2.9.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 18 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T1.1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 18 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T1.2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 18 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T3.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 9 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T4.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 22 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T5.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T6.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 30 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "S11.5.3_A4_T7.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 13 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-and-number.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 15 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-arithmetic.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 13 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-errors.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 13 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-modulo-zero.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 38 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-toprimitive.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 11 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "bigint-wrapped-values.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 20 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "line-terminator.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 22 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "order-of-evaluation.js"
+      }
+    ]
+  },
+  "divergent_cases": [
+    "S11.5.3_A1.js",
+    "S11.5.3_A2.1_T1.js",
+    "S11.5.3_A2.1_T2.js",
+    "S11.5.3_A2.1_T3.js",
+    "S11.5.3_A2.2_T1.js",
+    "S11.5.3_A2.3_T1.js",
+    "S11.5.3_A2.4_T1.js",
+    "S11.5.3_A2.4_T2.js",
+    "S11.5.3_A2.4_T3.js",
+    "S11.5.3_A2.4_T4.js",
+    "S11.5.3_A3_T1.1.js",
+    "S11.5.3_A3_T1.2.js",
+    "S11.5.3_A3_T1.3.js",
+    "S11.5.3_A3_T1.4.js",
+    "S11.5.3_A3_T1.5.js",
+    "S11.5.3_A3_T2.1.js",
+    "S11.5.3_A3_T2.2.js",
+    "S11.5.3_A3_T2.3.js",
+    "S11.5.3_A3_T2.4.js",
+    "S11.5.3_A3_T2.5.js",
+    "S11.5.3_A3_T2.6.js",
+    "S11.5.3_A3_T2.7.js",
+    "S11.5.3_A3_T2.8.js",
+    "S11.5.3_A3_T2.9.js",
+    "S11.5.3_A4_T1.1.js",
+    "S11.5.3_A4_T1.2.js",
+    "S11.5.3_A4_T2.js",
+    "S11.5.3_A4_T3.js",
+    "S11.5.3_A4_T4.js",
+    "S11.5.3_A4_T5.js",
+    "S11.5.3_A4_T6.js",
+    "S11.5.3_A4_T7.js",
+    "bigint-and-number.js",
+    "bigint-arithmetic.js",
+    "bigint-errors.js",
+    "bigint-modulo-zero.js",
+    "bigint-toprimitive.js",
+    "bigint-wrapped-values.js",
+    "line-terminator.js",
+    "order-of-evaluation.js"
+  ],
+  "osr": {
+    "cases_with_compiled_entries": 0,
+    "compiled_entries": 0,
+    "compiled_iterations": 0,
+    "compiled_loops": 0,
+    "deopts": 0,
+    "emulated_iterations": 0,
+    "refusals": {
+      "below OSR threshold": 80
+    }
+  },
+  "tier0_failures": [],
+  "tiers": {
+    "tier0-interpreter": {
+      "deoptimized": 0,
+      "emitted": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "passed": 40,
+      "total": 40,
+      "unavailable": 0
+    },
+    "tier1-baseline-jit": {
+      "deoptimized": 40,
+      "emitted": 0,
+      "emitted_not_passed": 0,
+      "emitted_passed": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 0,
+      "total": 40,
+      "unavailable": 0
+    },
+    "tier2-fast-optimizing-jit": {
+      "deoptimized": 16,
+      "emitted": 18,
+      "emitted_not_passed": 0,
+      "emitted_passed": 18,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 18,
+      "total": 40,
+      "unavailable": 6
+    },
+    "tier3-peak-optimizing-compiler": {
+      "deoptimized": 0,
+      "emitted": 0,
+      "emitted_not_passed": 0,
+      "emitted_passed": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 0,
+      "total": 40,
+      "unavailable": 40
+    }
+  }
+}

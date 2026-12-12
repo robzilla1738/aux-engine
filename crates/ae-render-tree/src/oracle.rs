@@ -24,7 +24,7 @@ const NODE_TYPE_DOCUMENT: u16 = 9;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UncachedElement<'a> {
     document: &'a Document,
-    slot: NodeSlot,
+    pub(crate) slot: NodeSlot,
 }
 
 impl PartialEq for UncachedElement<'_> {
@@ -180,14 +180,14 @@ impl Element for UncachedElement<'_> {
 
     fn state(&self) -> ElementState {
         // Spec: WHATWG HTML §4.5.1.1 — `:any-link` matches `a`, `area`, and `link` with an
-        // `href` attribute. Form-control and history states stay false: the DOM does not
-        // expose them yet, and pretending otherwise would style controls wrongly.
+        // `href` attribute.
         let link = matches!(
             self.document.element_local_name(self.slot).ok(),
             Some("a" | "area" | "link")
         ) && self.attr("href").is_some();
         ElementState {
             link,
+            placeholder_shown: self.document.placeholder_shown(self.slot).unwrap_or(false),
             ..ElementState::default()
         }
     }

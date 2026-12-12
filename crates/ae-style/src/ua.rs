@@ -4,7 +4,7 @@
 //! parts of §15.3.1–§15.3.7 (display types, margins, phrasing content) that the engine can
 //! express in CSS. Table/form/media sections are included where they are plain CSS.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ae_css::stylesheet::Stylesheet;
 
@@ -15,6 +15,10 @@ pub const UA_STYLESHEET_TEXT: &str = r"
 [hidden], template, script, style, head, title, meta, link, base, param, source, track {
     display: none;
 }
+
+/* WHATWG HTML §15.3.1: slot elements expose their assigned children */
+slot { display: contents; }
+details::details-content { display: block; }
 
 /* WHATWG HTML §15.3.2: the page */
 html, body { display: block; }
@@ -90,6 +94,12 @@ a:any-link { color: rgb(0, 0, 238); text-decoration-line: underline; cursor: poi
 a:any-link:visited { color: rgb(85, 26, 139); }
 a:active { color: rgb(255, 0, 0); }
 input, textarea, select, button { display: inline-block; font-family: inherit; }
+input, textarea { border: 1px solid #767676; padding: 2px; background-color: white; color: black; }
+input { white-space: pre; }
+textarea { white-space: pre-wrap; }
+input[type=file i] { border: none; padding: 0; background-color: transparent; }
+::placeholder { color: #757575; }
+::file-selector-button { display: inline-block; border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: black; }
 fieldset { display: block; margin-inline: 2px; padding-block: 0.35em; padding-inline: 0.75em; }
 legend { display: block; padding-inline: 2px; }
 button { cursor: default; }
@@ -103,7 +113,10 @@ noscript { display: inline; }
 /// and therefore trivially shareable across documents.
 #[must_use]
 pub fn ua_stylesheet() -> Arc<Stylesheet> {
-    Stylesheet::parse(UA_STYLESHEET_TEXT)
+    // A document can have many shadow scopes. All share the immutable UA rules.
+    static SHEET: LazyLock<Arc<Stylesheet>> =
+        LazyLock::new(|| Stylesheet::parse(UA_STYLESHEET_TEXT));
+    Arc::clone(&SHEET)
 }
 
 #[cfg(test)]

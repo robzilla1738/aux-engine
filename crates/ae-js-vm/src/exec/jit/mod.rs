@@ -26,10 +26,9 @@
 //!
 //! * [`Input::Register`] is the frame register file, read through
 //!   [`Interp::read_reg`](crate::exec::Interp).
-//! * [`Input::Name`] is an identifier binding, resolved with the same
-//!   `ResolveNameRef` + `GetNameRef` pair the bytecode uses, and only accepted
-//!   when it is a declarative binding or a writable data property of the
-//!   global object. A `with` object, an accessor, or an unresolvable name is
+//! * [`Input::Name`] is an identifier binding. Its entry guard inspects only
+//!   initialized declarative bindings and own global data properties. All
+//!   destinations must be writable. A `with` object, an accessor, or an unresolvable name is
 //!   rejected with a typed [`DeoptReason`].
 //! * Every input must already hold a JavaScript Number ([`value::as_f64`]);
 //!   otherwise the loop returns to the interpreter with
@@ -51,7 +50,7 @@
 //!
 //! # Limits
 //!
-//! Nested loops, loops whose body has control flow (an `if`, `break`,
+//! Loops containing other backedges, loops whose body has control flow (an `if`, `break`,
 //! `continue`, or a trailing `do … while` test), calls, property access, and
 //! non-numeric operators stay interpreted; each is refused once with a typed
 //! [`Unsupported`] reason and never retried. A refused loop costs one
@@ -76,7 +75,8 @@ use std::fmt;
 
 use ae_js_bytecode::Program;
 
-use crate::cell::KIND_ENV;
+use crate::cell::{BIND_IMPORT, KIND_ORDINARY, Key};
+use crate::exec::exec_run::{ChainSeen, fail_gc};
 use crate::exec::{Fail, Interp, Val};
 use crate::value;
 
@@ -118,7 +118,7 @@ impl Default for OsrConfig {
 pub enum Unsupported {
     /// The loop body span is empty.
     EmptyBody,
-    /// Another loop interval contains this loop, or lies inside it.
+    /// Another loop backedge lies inside this loop.
     NestedLoop,
     /// A branch inside the loop header or body keeps the span non-linear.
     ControlFlow {
@@ -199,7 +199,7 @@ pub enum DeoptReason {
         /// Identifier text.
         name: String,
     },
-    /// Reading a named input threw before the body ran.
+    /// A binding was uninitialized, imported, or immutable on a write.
     BindingRead {
         /// Identifier text.
         name: String,
@@ -222,7 +222,7 @@ impl fmt::Display for DeoptReason {
             Self::GlobalProperty { name } => {
                 write!(formatter, "{name} is not a writable global data property")
             }
-            Self::BindingRead { name } => write!(formatter, "reading {name} threw"),
+            Self::BindingRead { name } => write!(formatter, "binding {name} is unavailable"),
             Self::LeafFailure { message } => write!(formatter, "leaf failed: {message}"),
         }
     }
@@ -437,7 +437,28 @@ struct Active {
     backedge: u32,
     exit: Option<ExitTest>,
     compiled: Box<dyn CompiledLoop>,
-    record: usize,
+    header: u32,
+    record: Option<usize>,
+}
+
+impl Active {
+    fn report_index(&mut self, report: &mut OsrReport) -> usize {
+        *self.record.get_or_insert_with(|| {
+            let index = report.loops.len();
+            report.loops.push(LoopRecord {
+                function: self.function,
+                header: self.header,
+                body_start: self.body_start,
+                backedge: self.backedge,
+                inputs: self.compiled.inputs().len(),
+                outputs: self.compiled.outputs().len(),
+                leaves: self.compiled.leaves(),
+                code_bytes: self.compiled.code_bytes(),
+                iterations: 0,
+            });
+            index
+        })
+    }
 }
 
 /// One loop's backedge counter.
@@ -456,6 +477,7 @@ type LoopKey = (u32, u32, u32);
 pub struct JitState {
     config: OsrConfig,
     compiler: Option<Box<dyn LoopCompiler>>,
+    first_function: usize,
     hits: Vec<Hits>,
     decided: Vec<LoopKey>,
     active: Vec<Active>,
@@ -481,6 +503,12 @@ impl fmt::Debug for JitState {
 impl JitState {
     /// Installs the compiler used for every later loop decision.
     pub fn set_compiler(&mut self, compiler: Box<dyn LoopCompiler>) {
+        self.set_compiler_from(compiler, 0);
+    }
+
+    pub(crate) fn set_compiler_from(&mut self, compiler: Box<dyn LoopCompiler>, first: usize) {
+        self.clear_compiler();
+        self.first_function = first;
         self.compiler = Some(compiler);
     }
 
@@ -511,6 +539,11 @@ impl JitState {
 
     /// Takes the report, leaving an empty one in its place.
     pub fn take_report(&mut self) -> OsrReport {
+        // After a drain, a previously compiled body earns a fresh record
+        // on its next entry. A new loop can safely reuse its former index.
+        for active in &mut self.active {
+            active.record = None;
+        }
         std::mem::take(&mut self.report)
     }
 
@@ -569,26 +602,17 @@ impl JitState {
         };
         match compiler.compile(&request) {
             LoopCompile::Compiled(compiled) => {
-                let record = self.report.loops.len();
-                self.report.loops.push(LoopRecord {
+                let mut active = Active {
                     function,
                     header,
                     body_start: compiled.body_start(),
                     backedge,
-                    inputs: compiled.inputs().len(),
-                    outputs: compiled.outputs().len(),
-                    leaves: compiled.leaves(),
-                    code_bytes: compiled.code_bytes(),
-                    iterations: 0,
-                });
-                self.active.push(Active {
-                    function,
-                    body_start: compiled.body_start(),
-                    backedge,
                     exit: compiled.exit_test(),
                     compiled,
-                    record,
-                });
+                    record: None,
+                };
+                active.report_index(&mut self.report);
+                self.active.push(active);
             }
             LoopCompile::Unsupported(reason) => {
                 self.report.unsupported.push(UnsupportedRecord {
@@ -603,7 +627,8 @@ impl JitState {
 
     fn note_backedge(&mut self, function: u32, header: u32, backedge: u32, program: &Program) {
         let key = (function, header, backedge);
-        if self.is_decided(key)
+        if value::u32_as_usize(function) < self.first_function
+            || self.is_decided(key)
             || self
                 .active
                 .iter()
@@ -645,7 +670,8 @@ impl JitState {
 
     fn count_iteration(&mut self, index: usize, engine: Engine) {
         if let Some(active) = self.active.get_mut(index) {
-            if let Some(record) = self.report.loops.get_mut(active.record) {
+            let index = active.report_index(&mut self.report);
+            if let Some(record) = self.report.loops.get_mut(index) {
                 record.iterations = record.iterations.saturating_add(1);
             }
         }
@@ -661,6 +687,7 @@ impl JitState {
 struct Capsule<'gc> {
     name: u32,
     base: Val<'gc>,
+    value: Val<'gc>,
 }
 
 impl<'gc> Interp<'gc> {
@@ -730,8 +757,11 @@ impl<'gc> Interp<'gc> {
         // frame state the interpreter already has.
         let mut capsules: Vec<Capsule<'gc>> = Vec::new();
         for name in Self::jit_names(&inputs, &outputs) {
-            match self.jit_capsule(name)? {
-                Ok(base) => capsules.push(Capsule { name, base }),
+            let writing = outputs
+                .iter()
+                .any(|output| matches!(output, Output::Name { name: dest, .. } if *dest == name));
+            match self.jit_capsule(name, writing)? {
+                Ok(capsule) => capsules.push(capsule),
                 Err(reason) => {
                     self.jit.deopt(index, reason);
                     return Ok(false);
@@ -762,16 +792,7 @@ impl<'gc> Interp<'gc> {
                             .deopt(index, DeoptReason::UnresolvedName { name: text });
                         return Ok(false);
                     };
-                    let value = match self.get_name_ref(&text, capsule.base) {
-                        Ok(value) => value,
-                        Err(Fail::Throw(_)) => {
-                            self.jit
-                                .deopt(index, DeoptReason::BindingRead { name: text });
-                            return Ok(false);
-                        }
-                        Err(fail) => return Err(fail),
-                    };
-                    let Some(number) = value::as_f64(value.raw_bits()) else {
+                    let Some(number) = value::as_f64(capsule.value.raw_bits()) else {
                         self.jit
                             .deopt(index, DeoptReason::InputNotNumber { input: text });
                         return Ok(false);
@@ -878,39 +899,72 @@ impl<'gc> Interp<'gc> {
         names
     }
 
-    /// Resolves one identifier to the capsule a compiled body may read and
-    /// write, or reports why it may not.
-    ///
-    /// A declarative binding is safe: reads and writes have no script-visible
-    /// effect. A writable data property of the global object is safe for the
-    /// same reason. Any other object environment can run script from a getter
-    /// or a proxy trap, so the loop stays interpreted.
-    fn jit_capsule(&mut self, name: u32) -> Result<Result<Val<'gc>, DeoptReason>, Fail<'gc>> {
+    /// Spec: ECMA-262 §9.1.2.1 and §9.1.1.4. Probe the lexical chain
+    /// without performing HasBinding on a with-object or proxy. The
+    /// interpreter will perform any observable lookup once after bailout.
+    /// Validate all write permissions before committing a single result.
+    fn jit_capsule(
+        &mut self,
+        name: u32,
+        writing: bool,
+    ) -> Result<Result<Capsule<'gc>, DeoptReason>, Fail<'gc>> {
         let text = self.const_str(name)?;
-        let base = match self.resolve_name_ref(&text) {
-            Ok(base) => base,
-            Err(Fail::Throw(_)) => {
-                return Ok(Err(DeoptReason::BindingRead { name: text }));
+        let mut current = self.envs.last().copied();
+        let mut seen = ChainSeen::new();
+        while let Some(env) = current {
+            if seen.visit(env.compressed().raw()) {
+                return Ok(Err(DeoptReason::UnresolvedName { name: text }));
             }
-            Err(fail) => return Err(fail),
+            let object = self.scope.get(env).map_err(fail_gc)?;
+            if object.with_obj {
+                return Ok(Err(DeoptReason::ObjectEnvironment { name: text }));
+            }
+            if let Some(binding) = object.bindings.iter().find(|binding| binding.name == text) {
+                if !binding.initialized
+                    || binding.kind == BIND_IMPORT
+                    || (writing && !binding.mutable)
+                {
+                    return Ok(Err(DeoptReason::BindingRead { name: text }));
+                }
+                let value = self
+                    .scope
+                    .resolve_field(&binding.slot.edge)
+                    .map_err(fail_gc)?;
+                return Ok(Ok(Capsule {
+                    name,
+                    base: Val::from_cell(env),
+                    value: value.map_or_else(|| Val::bits(binding.slot.imm), Val::from_cell),
+                }));
+            }
+            current = self.scope.resolve_field(&object.parent).map_err(fail_gc)?;
+        }
+        let global = match self.frames.last().and_then(|frame| frame.callee.cell) {
+            Some(callee) => self.realm_global_of(callee)?.unwrap_or(self.global),
+            None => self.global,
         };
-        if self.is_nullish(base) {
-            return Ok(Err(DeoptReason::UnresolvedName { name: text }));
+        let object = self.scope.get(global).map_err(fail_gc)?;
+        if object.kind != KIND_ORDINARY {
+            return Ok(Err(DeoptReason::ObjectEnvironment { name: text }));
         }
-        let Some(cell) = base.cell() else {
+        let Some(property) = object
+            .props
+            .iter()
+            .find(|property| matches!(&property.key, Key::Str(key) if *key == text))
+        else {
             return Ok(Err(DeoptReason::UnresolvedName { name: text }));
         };
-        if self.kind(cell)? == KIND_ENV {
-            return Ok(Ok(base));
+        if property.accessor || (writing && !property.writable) {
+            return Ok(Err(DeoptReason::GlobalProperty { name: text }));
         }
-        if base.same_object(Val::from_cell(self.global)) {
-            let key = crate::exec::exec_run::parse_key(&text);
-            return match self.prop_at(self.global, &key)? {
-                Some(view) if !view.accessor && view.writable => Ok(Ok(base)),
-                _ => Ok(Err(DeoptReason::GlobalProperty { name: text })),
-            };
-        }
-        Ok(Err(DeoptReason::ObjectEnvironment { name: text }))
+        let value = self
+            .scope
+            .resolve_field(&property.value.edge)
+            .map_err(fail_gc)?;
+        Ok(Ok(Capsule {
+            name,
+            base: Val::from_cell(global),
+            value: value.map_or_else(|| Val::bits(property.value.imm), Val::from_cell),
+        }))
     }
 
     /// One produced or incoming value as `f64`.

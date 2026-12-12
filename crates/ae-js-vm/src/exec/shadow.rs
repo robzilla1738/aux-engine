@@ -13,13 +13,8 @@
 //! `addEventListener`, and the `ParentNode` queries all work through the
 //! `DocumentFragment.prototype` chain. The wrapper is cached in the hidden
 //! handle cache under the same key [`super::dom::Interp::dom_wrap`] uses, so the
-//! root keeps one JavaScript identity. `ShadowRoot.prototype` differs from
-//! `DocumentFragment.prototype` only by its `host`, `mode`, `slotAssignment`,
-//! and `innerHTML` members.
-//!
-//! Slot distribution is not performed by this engine (see `ae-dom`'s module
-//! documentation), so `slotAssignment` records and reports the requested
-//! assignment mode; assigned nodes are a later lane.
+//! root keeps one JavaScript identity. The host computes slot distribution
+//! from the reflected `name` and `slot` attributes at render time.
 
 use ae_gc::Gc;
 
@@ -275,6 +270,39 @@ impl<'gc> Interp<'gc> {
         let html = self.to_string(value)?;
         self.dom_host_call(|host| host.set_shadow_inner_html(root, &html))?;
         Ok(Val::undef())
+    }
+
+    fn dom_slot_element(&mut self, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        let element = self.dom_shadow_element(this)?;
+        if self.dom_host_call(|host| host.local_name(element))? != "slot"
+            || self
+                .dom_host_call(|host| host.namespace_uri(element))?
+                .as_deref()
+                != Some(super::dom::HTML_NAMESPACE_URI)
+        {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        Ok(element)
+    }
+
+    /// Spec: WHATWG HTML §4.12.4. `HTMLSlotElement.name` reflects the
+    /// null-namespace name attribute. The empty string names the default slot.
+    pub(crate) fn dom_slot_name(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_slot_element(this)?;
+        let name = self
+            .dom_host_call(|host| host.get_attribute_ns(element, None, "name"))?
+            .unwrap_or_default();
+        self.new_string(&name)
+    }
+
+    pub(crate) fn dom_set_slot_name(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.dom_slot_element(this)?;
+        let name = self.new_string("name")?;
+        self.dom_set_attribute_ns_observed(this, Val::null(), name, value)
     }
 
     /// `Element.slot` getter (WHATWG HTML §4.4): the null-namespace `slot`

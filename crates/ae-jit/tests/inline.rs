@@ -1,4 +1,4 @@
-//! Frame elision: a call to a small arrow leaf becomes one guarded leaf call.
+//! Frame elision for guarded ordinary and arrow function calls.
 //!
 //! Every case asserts the observable completion against a fresh Tier 0 realm and
 //! the frame depth the evaluation actually reached, so a region that returns the
@@ -341,9 +341,8 @@ fn a_call_inside_a_callee_body_is_refused() -> Test {
 }
 
 #[test]
-fn an_immutable_named_callee_is_inlined() -> Test {
-    // `f(20)` is a `CallName`. The script declares `f` once and never
-    // reassigns the binding, so the region needs no runtime callee check.
+fn a_named_callee_is_inlined_with_an_identity_guard() -> Test {
+    // A function declaration at script scope creates a writable property.
     let source = "function f(x) { return x + 1 } f(20);";
     let run = with(source)?;
     assert!(run.unsupported.is_none(), "{run:?}");
@@ -382,14 +381,10 @@ fn an_immutable_named_callee_is_inlined() -> Test {
 #[test]
 fn a_callee_that_observes_its_frame_stays_in_tier0() -> Test {
     for source in [
-        // An ordinary function materializes `arguments` and a sloppy `this`, so
-        // its prologue is outside the leaf subset even when the body is
-        // arithmetic.
-        "var f = function (x) { return x + 1 }; (0, f)(20);",
+        "var f = function (x) { return arguments[0] + 1 }; (0, f)(20);",
         // Control flow inside the body is not straight-line.
         "var f = (x) => (x > 0 ? x : -x); (0, f)(20);",
-        // A property read observes an object, which the leaf subset does not
-        // model for an inlined callee.
+        // The prototype property cannot be read as an own data property.
         "var f = (x) => x.toString; (0, f)(20);",
     ] {
         let run = with(source)?;
@@ -433,11 +428,202 @@ fn a_named_call_to_a_small_leaf_is_inlined() -> Test {
     assert!(run.completed > 0);
     let region = plan(source)?;
     assert!(
-        region
-            .guards
-            .iter()
-            .all(|site| !matches!(site.guard, Guard::Function { .. })),
-        "an immutable binding needs no callee identity guard: {region:?}"
+        region.guards.iter().any(|site| matches!(
+            site.guard,
+            Guard::Function {
+                source: ValueSource::Name(_),
+                function: 1
+            }
+        )),
+        "a mutable global must have a callee identity guard: {region:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn tier2_inlines_property_reads_in_arguments_and_parameters() -> Test {
+    for source in [
+        "function add(x, y) { return x + y; } var p = {x: 40, y: 2}; add(p.x, p.y);",
+        "var sum = p => p.x + p.y; let point = {x: 17, y: 25}; sum(point);",
+        "let sum = p => { const q = p; return q.x + q.y; }; let p = {x: 30, y: 12}; (0, sum)(p);",
+        "function sum(p) { return p.x + p.x; } var p = {x: 21}; sum(p);",
+    ] {
+        let program = ae_jit::tier2(source)?.map_err(|reason| format!("{source}: {reason}"))?;
+        let plan = program.plan();
+        assert_eq!(plan.function, 0, "{source} {plan:?}");
+        assert!(
+            matches!(
+                plan.guards.first().map(|site| &site.guard),
+                Some(Guard::Function { .. })
+            ),
+            "{source} {plan:?}"
+        );
+        assert!(
+            plan.guards
+                .iter()
+                .any(|site| matches!(site.guard, Guard::OwnInt32Property { .. })),
+            "{source} {plan:?}"
+        );
+        let mut realm = Realm::new()?;
+        realm.eval("function unrelated() { return 7; }")?;
+        let run = program.eval_in(&mut realm, source, Tier1Options::default())?;
+        assert_eq!(run.completed, 1, "{source} {run:?}");
+        assert_eq!(run.max_frames, 1, "{source} {run:?}");
+        assert!(run.bailouts.is_empty(), "{source} {run:?}");
+        assert_eq!(run.outcome, tier0(source)?, "{source}");
+        assert_eq!(run.outcome.value, "42");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mutated_global_or_shadowed_binding_cannot_change_the_inlined_target() -> Test {
+    for source in [
+        "function f(x) {return x + 1} globalThis.f = x => x * 2; f(21);",
+        "function f(x) {return x + 1} with ({ f: x => x * 2 }) { f(21); }",
+        "function f(x) {return x + 1} function replace(){f = x => x * 2} replace(); f(21);",
+    ] {
+        let run = with(source)?;
+        assert_eq!(run.completed, 0, "{source} {run:?}");
+        assert_eq!(run.bailouts.len(), 1, "{source} {run:?}");
+        assert_eq!(run.outcome, tier0(source)?, "{source}");
+        assert_eq!(run.outcome.value, "42");
+    }
+    Ok(())
+}
+
+#[test]
+fn discarded_arguments_still_throw_and_getters_run_once_on_bailout() -> Test {
+    for source in [
+        "function f(x) { return 1; } let n = 0; try { f(missing); } catch(e) { n++; } n;",
+        "function f(x) { return 1; } var n = 0; let p = {get x(){ n++; return 5; }}; f(p.x); n;",
+        "function f(x) { return x.a + x.b; } var n = 0; let p = {a: 4, get b(){ n++; return 5; }}; f(p); n;",
+        "function f() { const x = 0; x = 2; return x; } let n = 0; try { f(); } catch(e) { n++; } n;",
+    ] {
+        let run = with(source)?;
+        assert_eq!(run.outcome, tier0(source)?, "{source} {run:?}");
+        assert_eq!(run.outcome.value, "1", "{source} {run:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_caller_resolves_the_lexical_callee_and_rechecks_property_values() -> Test {
+    let source = "function read(p) { return p.x + 1; }                   function run(p) { return read(p); }                   function invoke(read, p) { return run(p); }                   let point = {x: 3}; let a = invoke(null, point);                   point.x = 37; let b = invoke(null, point); a + b;";
+    let run = with_function(source, 2)?;
+    assert_eq!(run.outcome, tier0(source)?);
+    assert_eq!(run.outcome.value, "42");
+    assert_eq!(run.completed, 2, "{run:?}");
+    assert_eq!(run.max_frames, 3, "{run:?}");
+    assert_eq!(run.property_caches.len(), 1);
+    assert_eq!(run.property_caches[0].hits, 1);
+    assert!(run.bailouts.is_empty(), "{run:?}");
+    Ok(())
+}
+
+#[test]
+fn guarded_property_call_replays_only_the_failing_iteration() -> Test {
+    let source = "let calls = 0; let read = p => p.x + 1; let total = 0;                   let point = {x: 19}; for (let i = 0; i < 2; i++) {                     if (i) point = {get x() { calls++; return 21; }};                     total += read(point);                   } total + ':' + calls;";
+    let run = with(source)?;
+    assert_eq!(run.outcome, tier0(source)?);
+    assert_eq!(run.outcome.value, "42:1");
+    assert_eq!(run.completed, 1, "{run:?}");
+    assert_eq!(run.bailouts.len(), 1);
+    assert!(matches!(
+        run.bailouts[0].reason,
+        BailoutReason::AccessorProperty { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn arguments_uses_the_original_values_intrinsic_without_calling_a_getter() -> Test {
+    let source = "let original = Array.prototype.values; let n = 0; \
+                  Object.defineProperty(Array.prototype, 'values', { get: () => { n++; } }); \
+                  function f(x) {return x + 1;} \
+                  function check(){return arguments[Symbol.iterator] === original;} \
+                  f(41) + ':' + check() + ':' + n;";
+    let run = with(source)?;
+    assert_eq!(run.completed, 1, "{run:?}");
+    assert_eq!(run.outcome, tier0(source)?);
+    assert_eq!(run.outcome.value, "42:true:0");
+    Ok(())
+}
+
+#[test]
+fn folded_comparisons_preserve_numeric_representation_and_boolean_type() -> Test {
+    for (expression, expected) in [
+        ("+((x < 2) === 1)", "0"),
+        ("+((x < 2) !== 1)", "1"),
+        ("+((x < 2) == 1)", "1"),
+        ("((x / 2) === 0.5) + 0", "1"),
+        ("((x / 0) > 4) + 0", "1"),
+        ("((x / 2) !== 0.5) + 0", "0"),
+        ("((x / 0) === (x / 0)) + 0", "1"),
+        ("((0 / 0) === (0 / 0)) + 0", "0"),
+    ] {
+        let source = format!("function f(x) {{return {expression};}} f(1);");
+        let run = with(&source)?;
+        assert_eq!(run.completed, 1, "{source} {run:?}");
+        assert_eq!(run.outcome, tier0(&source)?, "{source}");
+        assert_eq!(run.outcome.value, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_equality_distinguishes_number_and_boolean_arms() -> Test {
+    let source = "function f(x) {return +((x < 0 ? 1 : x < 2) === 1);} \
+                  f(-1) + ':' + f(1);";
+    let run = with_function(source, 1)?;
+    assert_eq!(run.outcome, tier0(source)?);
+    assert_eq!(run.outcome.value, "1:0");
+    Ok(())
+}
+
+#[test]
+fn foreign_arguments_retain_their_own_realms_iterator() -> Test {
+    let mut realm = Realm::with_config(cage(512))?;
+    let run = realm.eval(
+        "let other = $262.createRealm().global; \
+         let values = other.Array.prototype.values; \
+         let make = other.Function('return arguments'); \
+         other.Array.prototype.values = null; \
+         let args = make(); \
+         args[Symbol.iterator] === values && Object.getPrototypeOf(args) === other.Object.prototype;",
+    )?;
+    assert_eq!(run.value, "true");
+    Ok(())
+}
+
+#[test]
+fn tier2_elides_predicate_frames_and_replays_only_a_failed_iteration() -> Test {
+    for (source, completed, bails, depth) in [
+        (
+            "function lt(a,b){return a<b} var n=0; for(var i=0;i<1000;i++) if(lt(i,500)) n++; n;",
+            1000,
+            0,
+            1,
+        ),
+        (
+            "function lt(a,b){return a<b} var out=''; for(var i=0;i<3;i++) {var a=i===2?'10':i; out+=lt(a,2);} out;",
+            2,
+            1,
+            2,
+        ),
+        ("function f(a){return !a} var a=-0; f(a);", 0, 1, 2),
+    ] {
+        let program = ae_jit::tier2(source)?.map_err(|reason| reason.to_string())?;
+        assert_eq!(
+            program.plan().result,
+            ae_js_vm::jit::LeafResult::Boolean,
+            "{source}"
+        );
+        let run = program.eval_in(&mut Realm::new()?, source, Tier1Options::default())?;
+        assert_eq!(run.completed, completed, "{source} {run:?}");
+        assert_eq!(run.bailouts.len(), bails, "{source} {run:?}");
+        assert_eq!(run.max_frames, depth, "{source} {run:?}");
+        assert_eq!(run.outcome, tier0(source)?, "{source}");
+    }
     Ok(())
 }

@@ -79,9 +79,11 @@ fn finish_text(run: &mut Option<TextRun>) -> Option<TextRun> {
     }
 }
 
-/// CSS Text 4 §4.1 document white space, plus the line and paragraph
+/// Whether a text sequence generates no anonymous flex or grid item.
+/// Spec: CSS Text 4 §4.1 document white space, plus the line and paragraph
 /// separators this engine already treats as segment breaks.
-fn is_document_white_space(text: &str) -> bool {
+#[must_use]
+pub fn is_document_white_space(text: &str) -> bool {
     text.chars().all(|ch| {
         matches!(
             ch,

@@ -1,4 +1,4 @@
-//! Offline HTML to PNG rendering.
+//! HTML to PNG rendering for in-memory documents, files and HTTP(S) pages.
 //!
 //! [`render_html`] runs the full render pipeline on a standalone HTML string:
 //!
@@ -6,15 +6,15 @@
 //! 2. Evaluate classic inline scripts in the production heap, then pump at most
 //!    32 animation frames so a `requestAnimationFrame` callback can change the
 //!    document before style and layout. A script exception is counted and does
-//!    not fail the page. The small embedder heap is not used: a document script
-//!    that builds a few hundred elements has to survive the animation-frame pump.
-//! 3. Collect author styles (`<style>`, inline `style=`, plus `<link>` when the
-//!    host supplied file roots), then resolve the
-//!    cascade with [`ae_render_tree::RenderTree`] and a viewport [`MediaEnvironment`].
+//!    not fail the page. Synchronous CSSOM queries rebuild style or layout
+//!    with the same page loader, media environment and fonts as paint.
+//! 3. Collect document and shadow stylesheets, including imports and linked
+//!    sheets when a loader is available. Resolve each scope with
+//!    [`ae_render_tree::RenderTree`] and a viewport [`MediaEnvironment`].
 //! 4. Project the document onto a [`LayoutArena`] and lay it out under a viewport
 //!    [`ConstraintSpace`].
-//! 5. Build the paint style side table from each fragment's governing DOM slot
-//!    ([`ae_layout::Fragment::node`]), never by zipping layout node order with DOM order.
+//! 5. Build the paint style table from each fragment's governing DOM slot
+//!    ([`ae_layout::Fragment::node`]) and pseudo-element identity.
 //! 6. Record a [`DisplayListBuilder`] display list, lower it, rasterize it with the CPU
 //!    reference rasterizer, and encode the result as PNG.
 //!
@@ -26,14 +26,15 @@
 //!
 //! # Stated gaps
 //!
-//! These are reported as typed errors or counted in [`RenderDiagnostics`]; none is
-//! approximated silently.
+//! [`RenderDiagnostics`] counts skipped SVG transforms and unsupported
+//! drawing elements. It does not count every missing filter or paint server.
+//! A pixel match alone cannot establish support for those effects.
 //!
 //! - Text fragments carry the element that owns the characters (`Fragment::node`).
 //!   `::first-line` recolors that text on the block's first line box unless an
 //!   element between the run and the originating block specified a concrete
-//!   `color`. A later line keeps the element color. Other pseudo-elements are
-//!   not painted.
+//!   `color`. A later line keeps the element color. Generated `::before` and
+//!   `::after` boxes use their own pseudo-element styles.
 //! - Text rasterizes through `ae-raster`'s Tier A glyph atlas: `ae-text` draws each glyph
 //!   outline at the run's device size and the atlas caches the coverage mask by
 //!   `(face, size, glyph id)`. The atlas key has no variation coordinates, so a variable
@@ -47,8 +48,8 @@
 //! - Classic inline scripts run in tree order before style and layout. A
 //!   classic `src` is read from [`RenderOptions::document_dir`] or
 //!   [`RenderOptions::server_root`] when that path stays inside the root.
-//!   A missing file is a script error and does not fail the page. With neither
-//!   root set, `src` stays inert. `type=module` and a non-JavaScript MIME
+//!   URL documents resolve external scripts against the final page URL.
+//!   Without a loader, `src` stays inert. `type=module` and a non-JavaScript MIME
 //!   type are skipped. A script inside `<template>` does not run. Before those
 //!   scripts, again before the load event, and again before animation frames,
 //!   each element `id` is copied onto `window` when that property is still free
@@ -57,12 +58,10 @@
 //!   `load` event is dispatched. `document.write` during these scripts is not
 //!   implemented. A script inserted by an earlier script is not re-scanned.
 //!   XHTML rendering does not run scripts.
-//! - `<link rel=stylesheet>` resolves through [`RenderOptions::document_dir`]
-//!   and [`RenderOptions::server_root`] when set; with neither set every
-//!   `<link>` stays inert and is counted in
-//!   [`RenderDiagnostics::inert_stylesheets`].
-//! - `@font-face` `url()` sources load through those same roots and are
-//!   appended after the user-agent face. The `font-family` descriptor is the
+//! - Linked stylesheets use the file or network loader. Without a loader,
+//!   [`RenderDiagnostics::inert_stylesheets`] counts inert links.
+//! - `@font-face` `url()` sources load through the same loader and are
+//!   appended after the user-agent faces. The `font-family` descriptor is the
 //!   family used for matching. A `unicode-range` other than the whole
 //!   codespace, a `local()` source, and `woff` / `woff2` are counted in
 //!   [`RenderDiagnostics::font_faces_skipped`] and are not given a substitute
@@ -73,9 +72,11 @@
 //! Spec: WHATWG HTML §13.2 (parsing), CSS Cascade 5 §6 (cascade), CSS 2.2 §9–§10 (box
 //! generation and layout), Aux Engine SPEC §13 (`PaintNG` display lists and raster).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ae_base::NodeSlot;
@@ -91,9 +92,10 @@ use ae_raster::{
     CpuRasterizer, FaceId, GlyphAtlas, GlyphKey, GlyphMask, LinearColor, OutlineSource, Path,
     RasterError,
 };
-use ae_render_tree::RenderTree;
+use ae_render_tree::{RenderTree, StyleMap};
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
 use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
+use ae_runtime::dom::{DocumentView, DomHostError};
 
 use crate::net_loader::{self, NetLoader};
 use crate::page_loader::{FilePageLoader, PageLoader, ResourceFailure};
@@ -102,7 +104,7 @@ pub use crate::net_loader::NetworkError;
 pub use crate::page_loader::ResourceFailureReason;
 use ae_style::{ComputedStyle, PropertyValue};
 use ae_text::TextError;
-use ae_text::{Face, FontQuery, FontSet, OutlineCommand, builtin_face};
+use ae_text::{Face, FontQuery, FontSet, OutlineCommand};
 
 /// Default layout viewport width in CSS pixels for [`RenderOptions`].
 pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1024.0;
@@ -147,10 +149,10 @@ pub struct RenderOptions {
     /// File-system root for server-absolute (`/...`) references (WPT harness
     /// parity). `None` keeps them inert.
     pub server_root: Option<PathBuf>,
-    /// Augment the builtin face with system fonts for the generic families.
+    /// Augment Aux Sans and Aux Mono with system fonts for the generic families.
     ///
-    /// Off by default: the builtin stays the only face, keeping every pixel
-    /// deterministic across hosts. When on, glyphs the builtin lacks fall
+    /// Off by default: the builtins are independent of the host, keeping every pixel
+    /// deterministic across hosts. When on, glyphs the builtins lack fall
     /// back to system faces (per-cluster fallback in `ae-text`) and
     /// `sans-serif`/`serif`/`monospace` resolve to real faces; pixels then
     /// depend on host fonts and must not be committed as goldens.
@@ -250,6 +252,8 @@ pub struct RenderDiagnostics {
     pub text_fragments_without_style: usize,
     /// Element fragments whose DOM slot had no computed style.
     pub missing_element_styles: usize,
+    /// SVG elements with unsupported geometry, effects, or paint.
+    pub unsupported_svg_elements: usize,
     /// Display-list items recorded.
     pub display_items: usize,
     /// Glyph runs recorded and lowered.
@@ -347,24 +351,16 @@ impl std::error::Error for RenderError {
     }
 }
 
-/// Process-wide font set: the deterministic builtin face first, then system
-/// faces for the three generic families.
-///
-/// The builtin stays index zero, so every glyph it covers (all ASCII the
-/// goldens and reftests use) shapes exactly as before; system faces only
-/// supply glyphs the builtin lacks (per-cluster fallback in `ae-text`) and
-/// real matches for `sans-serif`/`serif`/`monospace`. Discovery runs once per
-/// process; a host without system fonts renders builtin-only.
-fn shared_fonts() -> &'static Arc<FontSet> {
-    static FONTS: std::sync::OnceLock<Arc<FontSet>> = std::sync::OnceLock::new();
-    FONTS.get_or_init(|| {
+/// Discover optional system faces once per process. All pages start
+/// with the same deterministic builtins, including pages without a host
+/// font enumerator.
+fn system_faces() -> &'static [Face] {
+    static FACES: std::sync::OnceLock<Vec<Face>> = std::sync::OnceLock::new();
+    FACES.get_or_init(|| {
         let mut faces = Vec::new();
-        if let Ok(builtin) = builtin_face() {
-            faces.push(builtin);
-        }
         if let Ok(system) = ae_text::discover_system_fonts() {
             for family in ["sans-serif", "serif", "monospace"] {
-                let query = ae_text::FontQuery {
+                let query = FontQuery {
                     families: vec![family.to_owned()],
                     ..Default::default()
                 };
@@ -373,7 +369,7 @@ fn shared_fonts() -> &'static Arc<FontSet> {
                 }
             }
         }
-        Arc::new(FontSet::new(faces))
+        faces
     })
 }
 
@@ -396,7 +392,7 @@ fn load_page_images(
     document: &Document,
     styles: &ae_render_tree::StyleMap,
     loader: Option<&dyn PageLoader>,
-) -> PageImages {
+) -> Result<PageImages, DomError> {
     let mut pixels: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>> =
         std::collections::HashMap::new();
     let mut by_slot: std::collections::HashMap<NodeSlot, String> = std::collections::HashMap::new();
@@ -417,7 +413,7 @@ fn load_page_images(
         }
         Some(key)
     };
-    collect_img_urls(document, &mut load_url, &mut by_slot);
+    collect_img_urls(document, &mut load_url, &mut by_slot)?;
     for style in styles.map().values() {
         for property in ["background-image", "background"] {
             let Some(value) = style.get(property) else {
@@ -437,15 +433,16 @@ fn load_page_images(
             intrinsic.insert(*slot, (image.width, image.height));
         }
     }
-    PageImages {
+    Ok(PageImages {
         intrinsic,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             by_slot,
             resolve_url: loader.map(PageLoader::url_resolver),
             canvas: collect_canvas_bitmaps(document),
+            svg: std::collections::HashMap::new(),
         },
-    }
+    })
 }
 
 /// Copies canvas 2D bitmaps onto the paint store, keyed by DOM slot.
@@ -506,37 +503,29 @@ fn collect_img_urls(
     document: &Document,
     load_url: &mut dyn FnMut(&str) -> Option<String>,
     by_slot: &mut std::collections::HashMap<NodeSlot, String>,
-) {
-    fn walk(
-        document: &Document,
-        slot: NodeSlot,
-        load_url: &mut dyn FnMut(&str) -> Option<String>,
-        by_slot: &mut std::collections::HashMap<NodeSlot, String>,
-    ) {
-        let mut cursor = document.first_child(slot).ok().flatten();
-        while let Some(child) = cursor {
-            if document.node_type(child).ok() == Some(1)
-                && document.element_local_name(child).as_deref() == Ok("img")
-                && let Ok(Some(src)) = document.attribute(child, "src")
-                && let Some(key) = load_url(src)
-            {
-                by_slot.insert(child, key);
-            }
-            walk(document, child, load_url, by_slot);
-            cursor = document.next_sibling(child).ok().flatten();
+) -> Result<(), DomError> {
+    document.visit_shadow_including_elements(|node, _| {
+        if document.element_local_name(node)? == "img"
+            && let Some(src) = document.attribute(node, "src")?
+            && let Some(key) = load_url(src)
+        {
+            by_slot.insert(node, key);
         }
-    }
-    walk(document, document.root(), load_url, by_slot);
+        Ok(())
+    })
 }
+
+/// Renders an HTML string and records diagnostics for skipped content.
 ///
 /// # Errors
-/// Returns [`RenderError`] from the stage that rejected the document: HTML parse, stylesheet
-/// collection, layout, paint lowering, rasterization, or encoding. A stage this revision
-/// does not support returns its own typed error (for example
-/// [`PaintError::Unsupported`] for text), never an approximate page.
+/// Returns [`RenderError`] if parsing, resource loading, layout, paint
+/// lowering, rasterization or PNG encoding rejects the page.
 pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
-    let mut opened = open_loader(base)?;
-    render_html_with(html, base, &mut opened)
+    let view = Rc::new(PageView {
+        options: base.clone(),
+        opened: RefCell::new(open_loader(base)?),
+    });
+    render_html_with(html, base, &view)
 }
 
 /// Fetches `url` and renders it.
@@ -586,15 +575,48 @@ fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
     Ok(OpenedLoader::None)
 }
 
+/// CSSOM and paint share one loader. A classic script releases the loader
+/// before executing, so a synchronous layout can resolve the same resources.
+struct PageView {
+    options: RenderOptions,
+    opened: RefCell<OpenedLoader>,
+}
+
+impl DocumentView for PageView {
+    fn viewport(&self) -> (f64, f64) {
+        (self.options.viewport_width, self.options.viewport_height)
+    }
+
+    fn styles(&self, document: &Document) -> Result<StyleMap, DomHostError> {
+        let mut opened = self
+            .opened
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        resolve_styles(document, &self.options, opened.as_page())
+            .map(|page| page.styles)
+            .map_err(|error| DomHostError::Host(error.to_string()))
+    }
+
+    fn layout(&self, document: &Document) -> Result<(StyleMap, Fragment), DomHostError> {
+        let mut opened = self
+            .opened
+            .try_borrow_mut()
+            .map_err(|error| DomHostError::Host(error.to_string()))?;
+        layout_page(document, &self.options, opened.as_page())
+            .map(|page| (page.cascade.styles, page.laid.fragment_tree.root))
+            .map_err(|error| DomHostError::Host(error.to_string()))
+    }
+}
+
 fn render_html_with(
     html: &str,
     base: &RenderOptions,
-    opened: &mut OpenedLoader,
+    view: &Rc<PageView>,
 ) -> Result<RenderedPage, RenderError> {
     let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
     event_loop
         .window()
-        .install_dom()
+        .install_dom_with_view(view.clone())
         .map_err(RenderError::Script)?;
     event_loop
         .window()
@@ -604,8 +626,8 @@ fn render_html_with(
     // again after scripts and `load` so a frame callback sees an id they added.
     let mut early_errors = Vec::new();
     publish_window_named_elements(event_loop.window(), &mut early_errors);
-    let mut scripts = run_scripts(&mut event_loop, opened, &mut early_errors)?;
-    settle_if_needed(event_loop.window(), base, opened)?;
+    let mut scripts = run_scripts(&mut event_loop, &view.opened, &mut early_errors)?;
+    settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     if let Err(error) = event_loop.window().eval(WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
@@ -614,11 +636,11 @@ fn render_html_with(
     event_loop
         .pump(RENDER_ANIMATION_STEPS)
         .map_err(RenderError::Script)?;
-    settle_if_needed(event_loop.window(), base, opened)?;
+    settle_if_needed(event_loop.window(), base, &mut view.opened.borrow_mut())?;
     let document = event_loop.window().document().ok_or(RenderError::Script(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
-    let mut page = render_document(&document, base, opened.as_page())?;
+    let mut page = render_document(&document, base, view.opened.borrow_mut().as_page())?;
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     Ok(page)
@@ -626,12 +648,14 @@ fn render_html_with(
 
 fn run_scripts(
     event_loop: &mut ae_runtime::EventLoop,
-    opened: &mut OpenedLoader,
+    opened: &RefCell<OpenedLoader>,
     early_errors: &mut Vec<String>,
 ) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
     let mut scripts = event_loop
         .window()
-        .run_classic_scripts_with(|src| load_classic_script(opened.as_page().as_deref(), src))
+        .run_classic_scripts_with(|src| {
+            load_classic_script(opened.borrow_mut().as_page().as_deref(), src)
+        })
         .map_err(RenderError::Script)?;
     early_errors.append(&mut scripts.errors);
     scripts.errors.clone_from(early_errors);
@@ -717,19 +741,19 @@ fn fetch_subresources(
     let collected = loader
         .collect_sheets(document)
         .map_err(RenderError::Styles)?;
-    prefetch_images(document, loader);
+    prefetch_images(document, loader).map_err(RenderError::Html)?;
     let sheets = collected.sheets_matching(&media_environment(base));
     prefetch_faces(&sheets, loader);
     Ok(())
 }
 
-fn prefetch_images(document: &Document, loader: &dyn PageLoader) {
+fn prefetch_images(document: &Document, loader: &dyn PageLoader) -> Result<(), DomError> {
     let mut ignored = std::collections::HashMap::new();
     collect_img_urls(
         document,
         &mut |src| loader.read_bytes(src).map(|_| src.to_owned()),
         &mut ignored,
-    );
+    )
 }
 
 fn prefetch_faces(sheets: &[Arc<Stylesheet>], loader: &dyn PageLoader) {
@@ -782,11 +806,65 @@ fn collect_page_sheets(
     Ok(collected)
 }
 
-fn render_document(
+fn canvas_size(root: PhysicalRect, base: &RenderOptions) -> Result<(u32, u32), RenderError> {
+    let (width, height) = if base.canvas_covers_viewport {
+        (
+            root.width.max(base.viewport_width),
+            root.height.max(base.viewport_height),
+        )
+    } else {
+        (root.width, root.height)
+    };
+    Ok((canvas_edge(width)?, canvas_edge(height)?))
+}
+
+struct Cascade {
+    styles: StyleMap,
+    sheets: Vec<Arc<Stylesheet>>,
+    sheet_count: usize,
+    inert_stylesheets: usize,
+    inline_styles: usize,
+}
+
+fn resolve_styles(
+    document: &Document,
+    base: &RenderOptions,
+    loader: Option<&mut dyn PageLoader>,
+) -> Result<Cascade, RenderError> {
+    // External stylesheets resolve against the file roots or the document URL
+    // when the host supplied one; otherwise every `<link>` stays inert.
+    // ICC color profiles (`@color-profile`) resolve the same way.
+    let collected = collect_page_sheets(document, loader)?;
+    let media = media_environment(base);
+    let sheets = collected.sheets_matching(&media);
+    let shadow_sheets = collected.shadow_sheets_matching(&media);
+    let sheet_count = sheets.len() + shadow_sheets.values().map(Vec::len).sum::<usize>();
+    let styles = RenderTree::build_scoped(document, &sheets, &shadow_sheets, &media)
+        .map_err(RenderError::Styles)?;
+
+    Ok(Cascade {
+        styles,
+        sheets,
+        sheet_count,
+        inert_stylesheets: collected.inert().len(),
+        inline_styles: collected.inline().len(),
+    })
+}
+
+struct PageLayout {
+    cascade: Cascade,
+    fonts: Arc<FontSet>,
+    font_faces_installed: usize,
+    font_faces_skipped: usize,
+    image_store: PageImages,
+    laid: ae_layout::LayoutResult,
+}
+
+fn layout_page(
     document: &Document,
     base: &RenderOptions,
     mut loader: Option<&mut dyn PageLoader>,
-) -> Result<RenderedPage, RenderError> {
+) -> Result<PageLayout, RenderError> {
     if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
         return Err(RenderError::Encode(format!(
             "viewport width must be finite and positive, got {}",
@@ -794,29 +872,24 @@ fn render_document(
         )));
     }
 
-    // External stylesheets resolve against the file roots or the document URL
-    // when the host supplied one; otherwise every `<link>` stays inert.
-    // ICC color profiles (`@color-profile`) resolve the same way.
-    let collected = if let Some(loader) = loader.as_mut() {
-        collect_page_sheets(document, Some(&mut **loader))?
-    } else {
-        collect_page_sheets(document, None)?
-    };
-    let media = media_environment(base);
-    let sheets = collected.sheets_matching(&media);
-    let sheet_count = sheets.len();
-    let styles = RenderTree::build_with_sheets_and_media(document, &sheets, media);
-
+    let cascade = resolve_styles(
+        document,
+        base,
+        loader
+            .as_mut()
+            .map(|loader| &mut **loader as &mut dyn PageLoader),
+    )?;
     let page_loader = loader.as_deref();
     let (fonts, font_faces_installed, font_faces_skipped) =
-        assemble_fonts(base.system_fonts, &sheets, page_loader)?;
+        assemble_fonts(base.system_fonts, &cascade.sheets, page_loader)?;
     // Raster images are decoded once up front (applying any ICC profile):
     // layout takes intrinsic sizes, paint takes shared pixels, and anything
     // unloadable keeps the typed refusal it always produced.
-    let image_store = load_page_images(document, &styles, page_loader);
+    let image_store =
+        load_page_images(document, &cascade.styles, page_loader).map_err(RenderError::Html)?;
     let arena = LayoutArena::build_with_images(
         document,
-        &styles,
+        &cascade.styles,
         Arc::clone(&fonts),
         &image_store.intrinsic,
     )
@@ -825,23 +898,85 @@ fn render_document(
         .layout(&ConstraintSpace::horizontal(base.viewport_width))
         .map_err(RenderError::Layout)?;
 
-    let layout_root = laid.fragment_tree.root.rect;
-    let mut canvas_width = layout_root.width;
-    let mut canvas_height = layout_root.height;
-    if base.canvas_covers_viewport {
-        canvas_width = canvas_width.max(base.viewport_width);
-        canvas_height = canvas_height.max(base.viewport_height);
+    Ok(PageLayout {
+        cascade,
+        fonts,
+        font_faces_installed,
+        font_faces_skipped,
+        image_store,
+        laid,
+    })
+}
+
+/// Spec: CSS Backgrounds 3 §2.11.2. Only the first direct body in the
+/// HTML namespace may supply the background of an HTML document.
+fn first_html_body(document: &Document, root: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+    const HTML: &str = "http://www.w3.org/1999/xhtml";
+    if document.element_namespace_uri(root)? != Some(HTML)
+        || document.element_local_name(root)? != "html"
+    {
+        return Ok(None);
     }
-    let width = canvas_edge(canvas_width)?;
-    let height = canvas_edge(canvas_height)?;
+    let mut child = document.first_child(root)?;
+    while let Some(node) = child {
+        if document.node_type(node)? == 1
+            && document.element_namespace_uri(node)? == Some(HTML)
+            && document.element_local_name(node)? == "body"
+        {
+            return Ok(Some(node));
+        }
+        child = document.next_sibling(node)?;
+    }
+    Ok(None)
+}
+
+fn render_document(
+    document: &Document,
+    base: &RenderOptions,
+    mut loader: Option<&mut dyn PageLoader>,
+) -> Result<RenderedPage, RenderError> {
+    let PageLayout {
+        cascade,
+        fonts,
+        font_faces_installed,
+        font_faces_skipped,
+        mut image_store,
+        laid,
+    } = layout_page(
+        document,
+        base,
+        loader
+            .as_mut()
+            .map(|loader| &mut **loader as &mut dyn PageLoader),
+    )?;
+    let Cascade {
+        styles,
+        sheet_count,
+        inert_stylesheets,
+        inline_styles,
+        ..
+    } = cascade;
+    let svg = ae_runtime::dom::svg::layout_viewports(document, &styles, &laid.fragment_tree)
+        .map_err(RenderError::Layout)?;
+    image_store.paint.svg = svg.fills;
+    let layout_root = laid.fragment_tree.root.rect;
+    let (width, height) = canvas_size(layout_root, base)?;
 
     let (paint_styles, keying) = paint_styles(&laid.fragment_tree, &styles, document);
     let mut builder =
         DisplayListBuilder::with_images(&laid.fragment_tree, &paint_styles, &image_store.paint);
+    if let Some(root) = laid.fragment_tree.root.node
+        && let Some(style) = styles.style(root)
+    {
+        let body = first_html_body(document, root)
+            .map_err(RenderError::Html)?
+            .and_then(|slot| Some((slot, styles.style(slot)?.as_ref())));
+        builder.set_canvas_background((root, style), body, width, height);
+    }
     builder.set_selected_fragments(
         selected_text_slots(&laid.fragment_tree.root, document).map_err(RenderError::Html)?,
     );
-    builder.set_tree_order(document_tree_order(document).map_err(RenderError::Html)?);
+    builder.set_tree_order(document_tree_order(document, &styles).map_err(RenderError::Html)?);
     let display_list = builder.build();
     let mut text = GlyphText::new(Arc::clone(&fonts));
     let scene = ae_paint::lower_display_list_with_text(
@@ -861,8 +996,8 @@ fn render_document(
 
     let mut diagnostics = RenderDiagnostics {
         stylesheets: sheet_count,
-        inert_stylesheets: collected.inert().len(),
-        inline_styles: collected.inline().len(),
+        inert_stylesheets,
+        inline_styles,
         resolved_elements: styles.len(),
         style_traversal_errors: styles.traversal_errors(),
         shadow_roots_skipped: styles.shadow_roots_skipped(),
@@ -871,6 +1006,7 @@ fn render_document(
         text_fragments: keying.text_fragments,
         text_fragments_without_style: keying.text_without_style,
         missing_element_styles: keying.missing_element_styles,
+        unsupported_svg_elements: svg.unsupported + builder.diagnostics().unsupported_svg_surfaces,
         display_items: display_list.items.len(),
         glyph_runs: builder.text_diagnostics().glyph_runs,
         glyph_masks: text.atlas.len(),
@@ -884,7 +1020,10 @@ fn render_document(
         paint: *builder.diagnostics(),
         resource_failures: 0,
     };
-    let resource_errors = page_loader.map(PageLoader::failures).unwrap_or_default();
+    let resource_errors = loader
+        .as_deref()
+        .map(PageLoader::failures)
+        .unwrap_or_default();
     diagnostics.resource_failures = resource_errors.len();
 
     Ok(RenderedPage {
@@ -907,11 +1046,12 @@ fn assemble_fonts(
     sheets: &[Arc<Stylesheet>],
     loader: Option<&dyn PageLoader>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
-    let mut fonts = if system_fonts {
-        shared_fonts().as_ref().clone()
-    } else {
-        FontSet::new(vec![builtin_face().map_err(RenderError::Font)?])
-    };
+    let mut fonts = FontSet::builtin().map_err(RenderError::Font)?;
+    if system_fonts {
+        for face in system_faces() {
+            fonts.push(face.clone());
+        }
+    }
     let (installed, skipped) = loader.map_or((0, 0), |loader| {
         install_authored_faces(&mut fonts, sheets, loader)
     });
@@ -1195,46 +1335,43 @@ struct KeyCtx<'a> {
 /// WHATWG DOM node type of a `Text` node.
 const TEXT_NODE: u16 = 3;
 
+/// Spec: CSS 2.2 Appendix E and CSS Scoping §4. Positioned paint follows
+/// flattened preorder, including assigned nodes at their slot position.
+fn document_tree_order(
+    document: &Document,
+    styles: &ae_render_tree::StyleMap,
+) -> Result<HashMap<NodeSlot, u32>, DomError> {
+    let mut order = HashMap::new();
+    let mut pending = vec![document.root()];
+    while let Some(node) = pending.pop() {
+        order.insert(
+            node,
+            u32::try_from(order.len()).map_err(|_| DomError::Capacity)?,
+        );
+        let assigned = styles.assigned_nodes(node);
+        if !assigned.is_empty() {
+            pending.extend(assigned.iter().rev());
+            continue;
+        }
+        let container = if document.node_type(node)? == 1 {
+            document.shadow_root_for_rendering(node)?.unwrap_or(node)
+        } else {
+            node
+        };
+        let mut child = document.last_child(container)?;
+        while let Some(slot) = child {
+            pending.push(slot);
+            child = document.previous_sibling(slot)?;
+        }
+    }
+    Ok(order)
+}
+
 /// Fragment slots of text runs that lie inside the document selection.
 ///
 /// # Errors
 /// Returns a boundary error when the stored selection or a fragment node is
 /// not a point in `document`.
-/// DOM preorder of every node. Positioned paint uses this instead of the
-/// slot allocated at `createElement`.
-///
-/// Spec: CSS 2.2 Appendix E. Tree order is the order a preorder walk visits
-/// nodes after scripts have moved them.
-///
-/// # Errors
-/// Returns a boundary error when a child link does not name a node in `document`.
-fn document_tree_order(document: &Document) -> Result<HashMap<NodeSlot, u32>, DomError> {
-    let mut order = HashMap::new();
-    let mut next = 0u32;
-    number_tree(document, document.root(), &mut order, &mut next)?;
-    Ok(order)
-}
-
-/// Assigns `node` and its descendants the next preorder numbers.
-///
-/// # Errors
-/// Returns a boundary error when a child link does not name a node in `document`.
-fn number_tree(
-    document: &Document,
-    node: NodeSlot,
-    order: &mut HashMap<NodeSlot, u32>,
-    next: &mut u32,
-) -> Result<(), DomError> {
-    order.insert(node, *next);
-    *next = next.saturating_add(1);
-    let mut child = document.first_child(node)?;
-    while let Some(slot) = child {
-        number_tree(document, slot, order, next)?;
-        child = document.next_sibling(slot)?;
-    }
-    Ok(())
-}
-
 fn selected_text_slots(
     root: &Fragment,
     document: &Document,
@@ -1335,7 +1472,7 @@ fn paint_styles(
         keying: &mut keying,
         index: &mut index,
     };
-    key_fragment(&tree.root, None, None, None, &mut ctx);
+    key_fragment(&tree.root, None, None, &mut ctx);
     (styles, keying)
 }
 
@@ -1345,11 +1482,15 @@ fn paint_styles(
 /// An element box starts its own search and does not consume its ancestor's.
 fn key_fragment(
     fragment: &Fragment,
-    inherited: Option<NodeSlot>,
+    parent: Option<NodeSlot>,
     incoming: Option<FirstLine>,
-    generated: Option<&Arc<ComputedStyle>>,
     ctx: &mut KeyCtx<'_>,
 ) -> bool {
+    let inherited = parent;
+    let generated = fragment
+        .node
+        .zip(fragment.box_pseudo)
+        .and_then(|(node, pseudo)| ctx.cascade.pseudo_style(node, pseudo));
     let slot = ae_paint::fragment_slot(*ctx.index);
     // The display-list recorder counts exactly one index per fragment and saturates the
     // same way, so the two walks cannot diverge on an adversarial tree.
@@ -1357,10 +1498,14 @@ fn key_fragment(
     ctx.keying.fragments = ctx.keying.fragments.saturating_add(1);
 
     let governing = if let Some(style) = generated {
-        // A `::before` or `::after` box reuses its originating element's slot.
-        // The element's own style would paint over the pseudo.
+        // Pseudo identity survives inline splitting, line wrapping and
+        // anonymous wrappers independently of the originating DOM slot.
         ctx.styles.insert(slot, Arc::clone(style));
-        ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
+        if matches!(fragment.kind, FragmentKind::Text) {
+            ctx.keying.text_fragments = ctx.keying.text_fragments.saturating_add(1);
+        } else {
+            ctx.keying.element_fragments = ctx.keying.element_fragments.saturating_add(1);
+        }
         fragment.node
     } else if let Some(node) = fragment.node {
         match ctx.cascade.style(node) {
@@ -1412,67 +1557,40 @@ fn key_fragment(
                 line
             });
             for child in &fragment.children {
-                key_fragment(child, governing, active.clone(), None, ctx);
+                key_fragment(child, parent, active.clone(), ctx);
             }
             false
         }
         FragmentKind::AnonymousBlock if incoming.as_ref().is_some_and(|line| !line.active) => {
-            walk_first_line(fragment, governing, incoming, ctx)
+            walk_first_line(fragment, parent, incoming, ctx)
         }
         FragmentKind::AnonymousBlock => {
             for child in &fragment.children {
-                key_fragment(child, governing, incoming.clone(), None, ctx);
+                key_fragment(child, parent, incoming.clone(), ctx);
             }
             false
         }
         _ => {
             let pass = incoming.filter(|line| line.active);
             for child in &fragment.children {
-                key_fragment(child, governing, pass.clone(), None, ctx);
+                key_fragment(child, governing, pass.clone(), ctx);
             }
             false
         }
     }
 }
 
-/// Style of a child box that is this element's `::before` or `::after`.
-///
-/// Those boxes reuse the originating slot, so the node alone cannot tell them
-/// from the element. The first same-slot element child is `::before` when that
-/// pseudo exists; a later one is `::after`.
-fn generated_box_style<'a>(
-    parent: &Fragment,
-    child: &Fragment,
-    cascade: &'a ae_render_tree::StyleMap,
-    seen_before: &mut bool,
-) -> Option<&'a Arc<ComputedStyle>> {
-    if !element_box(&child.kind) {
-        return None;
-    }
-    let node = child.node?;
-    if parent.node != Some(node) {
-        return None;
-    }
-    if !*seen_before && let Some(style) = cascade.before(node) {
-        *seen_before = true;
-        return Some(style);
-    }
-    cascade.after(node)
-}
-
 /// Walks children while `seeking` is still looking for the first line box.
 fn walk_first_line(
     fragment: &Fragment,
-    governing: Option<NodeSlot>,
+    parent: Option<NodeSlot>,
     mut seeking: Option<FirstLine>,
     ctx: &mut KeyCtx<'_>,
 ) -> bool {
     let mut consumed = false;
-    let mut seen_before = false;
     for child in &fragment.children {
         let (incoming, took_line) = assign_first_line(&mut seeking, child);
-        let generated = generated_box_style(fragment, child, ctx.cascade, &mut seen_before);
-        let nested = key_fragment(child, governing, incoming, generated, ctx);
+        let nested = key_fragment(child, parent, incoming, ctx);
         if took_line || (matches!(child.kind, FragmentKind::AnonymousBlock) && nested) {
             seeking = None;
             consumed = true;
@@ -2329,10 +2447,10 @@ mod tests {
         };
         let base = "text-decoration-line:";
 
-        // Glyph ink spans x 2.4..13.6, so column 15 carries decoration ink only.
+        // Aux Sans M spans x 0.8..8.8, so column 9 carries decoration ink only.
         let plain = decode(&page_for("text-decoration-line: none")?)?;
         assert!(
-            !plain.has_ink_in(15, 16, 0, plain.height),
+            !plain.has_ink_in(9, 10, 0, plain.height),
             "the undecorated page has no ink at the fragment edge"
         );
 
@@ -2340,34 +2458,34 @@ mod tests {
         let geometry = "text-decoration-thickness: 2px; text-underline-offset: 3px;";
         let underline = decode(&page_for(&format!("{base} underline; {geometry}"))?)?;
         assert!(
-            underline.has_ink_in(15, 16, 19, 22),
+            underline.has_ink_in(9, 10, 19, 22),
             "2 px underline at baseline + 3 px is rows 19..=21"
         );
-        assert!(!underline.has_ink_in(15, 16, 0, 19));
-        assert!(!underline.has_ink_in(15, 16, 22, underline.height));
+        assert!(!underline.has_ink_in(9, 10, 0, 19));
+        assert!(!underline.has_ink_in(9, 10, 22, underline.height));
 
         let overline = decode(&page_for(&format!("{base} overline; {geometry}"))?)?;
         assert!(
-            overline.has_ink_in(15, 16, 4, 6),
+            overline.has_ink_in(9, 10, 4, 6),
             "auto overline sits on the 12.8 px ascent, rows 4..=5"
         );
-        assert!(!overline.has_ink_in(15, 16, 6, overline.height));
+        assert!(!overline.has_ink_in(9, 10, 6, overline.height));
 
         let line_through = decode(&page_for(&format!("{base} line-through; {geometry}"))?)?;
         assert!(
-            line_through.has_ink_in(15, 16, 10, 13),
+            line_through.has_ink_in(9, 10, 10, 13),
             "auto line-through sits half an ascent above the baseline, rows 10..=12"
         );
-        assert!(!line_through.has_ink_in(15, 16, 13, line_through.height));
+        assert!(!line_through.has_ink_in(9, 10, 13, line_through.height));
 
         // Without explicit metrics the face's suggested thickness (0.8 px, floored
         // to one device pixel) and offset (1.6 px) apply.
         let automatic = decode(&page_for(&format!("{base} underline"))?)?;
         assert!(
-            automatic.has_ink_in(15, 16, 18, 20),
+            automatic.has_ink_in(9, 10, 18, 20),
             "auto underline is rows 18..=19 at baseline 16.8"
         );
-        assert!(!automatic.has_ink_in(15, 16, 0, 18));
+        assert!(!automatic.has_ink_in(9, 10, 0, 18));
         Ok(())
     }
 
@@ -2462,7 +2580,7 @@ mod tests {
 
     #[test]
     fn authored_font_face_uses_the_declared_family_and_size() -> TestResult {
-        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../corpora/wpt");
+        let corpus = PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt");
         let html =
             std::fs::read_to_string(corpus.join("css/css-color/opacity-overlapping-letters.html"))?;
         let with_fonts = RenderOptions::with_resource_dirs(800.0, None, Some(corpus.clone()));

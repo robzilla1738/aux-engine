@@ -8,8 +8,8 @@ use ae_net::MimeType;
 use ae_specgen::{JsonValue, parse_json};
 
 fn corpus(name: &str) -> Result<JsonValue, String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../corpora/wpt/mimesniff/mime-types/resources")
+    let path = PathBuf::from(env!("AUX_CORPORA_DIR"))
+        .join("wpt/mimesniff/mime-types/resources")
         .join(name);
     let text =
         fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;

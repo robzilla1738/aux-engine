@@ -220,10 +220,21 @@ impl Tier3Program {
         source: &str,
         options: Tier1Options,
     ) -> Result<ae_js_vm::jit::Tier1Execution, BaselineError> {
-        let plan = self.plan.clone();
         realm
-            .eval_tier1(source, &plan, Box::new(self), options)
+            .eval_tier1(source, &self.plan, crate::install(self.code), options)
             .map_err(BaselineError::Interpreter)
+    }
+
+    /// Evaluates once and reports native completions and bailouts even
+    /// when the script subsequently throws. See [`Realm::eval_tier1_report`].
+    #[must_use]
+    pub fn eval_in_report(
+        self,
+        realm: &mut Realm,
+        source: &str,
+        options: Tier1Options,
+    ) -> ae_js_vm::jit::Tier1Execution<Result<ae_js_vm::EvalOutcome, ae_js_vm::VmError>> {
+        realm.eval_tier1_report(source, &self.plan, crate::install(self.code), options)
     }
 }
 
@@ -286,14 +297,16 @@ fn plan_function_peak(
             "program has no function {function}"
         )));
     };
-    let planned = match crate::inline::plan(function, func, &program.functions, &program.constants)
-    {
-        Ok(plan) => Ok(plan),
-        Err(call) => match region::plan(function, func, &program.constants) {
+    let goal = region::Goal::FunctionReturn;
+    let planned =
+        match crate::inline::plan_for(function, func, &program.functions, &program.constants, goal)
+        {
             Ok(plan) => Ok(plan),
-            Err(suffix) => Err(call.reason().unwrap_or(suffix)),
-        },
-    };
+            Err(call) => match region::plan_for(function, func, &program.constants, goal) {
+                Ok(plan) => Ok(plan),
+                Err(suffix) => Err(call.reason().unwrap_or(suffix)),
+            },
+        };
     let mut plan = match planned {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(Tier3Reason::Unsupported(reason))),
@@ -306,7 +319,7 @@ fn plan_function_peak(
     let returns = usize::try_from(plan.region.return_pc)
         .ok()
         .and_then(|index| func.ops.get(index));
-    if !matches!(returns, Some(Op::Return { .. })) {
+    if !matches!(returns, Some(Op::Return { src }) if *src == plan.region.return_register) {
         return Ok(Err(Tier3Reason::Unsupported(
             region::UnsupportedReason::NoRegion,
         )));
@@ -370,39 +383,36 @@ fn execute_peak(
     use crate::{Tier1Path, Tier1Run};
     use ae_js_vm::jit::Tier1Execution;
     let mut realm = Realm::with_config(interpreter_cage()).map_err(BaselineError::Interpreter)?;
-    match planned {
-        Ok(program) => {
-            let plan = program.plan.clone();
-            let execution: Tier1Execution = realm
-                .eval_tier1(source, &plan, Box::new(program), options)
-                .map_err(BaselineError::Interpreter)?;
-            Ok(Tier1Run {
-                outcome: execution.outcome,
-                path: if execution.completed > 0 {
-                    Tier1Path::Compiled
-                } else {
-                    Tier1Path::Interpreted
-                },
-                bailouts: execution.bailouts,
-                completed: execution.completed,
-                property_caches: execution.property_caches,
-                max_frames: execution.max_frames,
-                unsupported: None,
-            })
-        }
-        Err(reason) => {
-            let outcome = realm.eval(source).map_err(BaselineError::Interpreter)?;
-            Ok(Tier1Run {
-                outcome,
-                path: crate::Tier1Path::Interpreted,
+    realm.set_loop_compiler(Box::new(crate::PeakLoopCompiler));
+    let (execution, unsupported) = match planned {
+        Ok(program) => (program.eval_in(&mut realm, source, options)?, None),
+        Err(reason) => (
+            Tier1Execution {
+                outcome: realm.eval(source).map_err(BaselineError::Interpreter)?,
                 bailouts: Vec::new(),
                 completed: 0,
                 property_caches: Vec::new(),
                 max_frames: 0,
-                unsupported: Some(unsupported_for_tier1(reason)),
-            })
-        }
-    }
+            },
+            Some(unsupported_for_tier1(reason)),
+        ),
+    };
+    let osr = realm.take_osr_report();
+    let native = execution.completed > 0 || osr.iterations > osr.emulated_iterations;
+    Ok(Tier1Run {
+        outcome: execution.outcome,
+        path: if native {
+            Tier1Path::Compiled
+        } else {
+            Tier1Path::Interpreted
+        },
+        osr,
+        bailouts: execution.bailouts,
+        completed: execution.completed,
+        property_caches: execution.property_caches,
+        max_frames: execution.max_frames,
+        unsupported,
+    })
 }
 
 fn unsupported_for_tier1(reason: Tier3Reason) -> region::UnsupportedReason {

@@ -16,6 +16,7 @@
 mod anchor;
 mod anonymous;
 mod block;
+pub use block::forms_fixed_containing_block;
 mod constraint;
 mod error;
 mod exclusion;
@@ -24,6 +25,7 @@ mod flow;
 mod fragment;
 mod grid;
 mod inline;
+mod marker;
 mod math;
 mod multicol;
 pub mod ruby;
@@ -38,14 +40,17 @@ pub use anchor::{
     PhysicalAxis, PositionArea, anchor_inset, anchor_size, place_against_named_anchor,
     place_in_position_area, place_with_insets,
 };
+pub use anonymous::is_document_white_space;
 pub use constraint::ConstraintSpace;
 pub use error::LayoutError;
 pub use exclusion::{Clear, ExclusionSpace, FloatSide};
 pub use fragment::{Fragment, FragmentKind, FragmentTree, PhysicalRect, PositionedGlyph};
 pub use svg::{
-    SvgAlign, SvgAlignX, SvgAlignY, SvgLayout, SvgLength, SvgMeetOrSlice, SvgNode,
-    SvgPreserveAspectRatio, SvgRect, SvgSizing, SvgUsedSize, ViewBox, ViewportTransform,
-    layout_svg, layout_svg_with_sizing,
+    SvgAlign, SvgAlignX, SvgAlignY, SvgDiffuseLighting, SvgFill, SvgLayout, SvgLength,
+    SvgLinearGradient, SvgMeetOrSlice, SvgNode, SvgPaint, SvgPreserveAspectRatio, SvgRect,
+    SvgSizing, SvgSpread, SvgUsedSize, ViewBox, ViewportTransform, layout_svg,
+    layout_svg_with_sizing,
 };
 pub use token::BreakToken;
 pub use tree::{ElementNode, LaidQueryContainer, LayoutResult, Node, layout, layout_with_break};
+pub use used::font_families;

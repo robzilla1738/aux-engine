@@ -37,6 +37,7 @@ pub use linebreak::{
 pub use shape::{
     Cluster, GlyphOrientation, ScriptTag, ShapeFeatures, ShapedGlyph, ShapedText, TextOrientation,
     VerticalCluster, VerticalMetrics, glyph_orientation, shape_text, shape_text_with,
+    shape_text_with_settings,
 };
 
 /// Horizontal text metrics for one face at one used font size.

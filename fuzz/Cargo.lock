@@ -313,6 +313,7 @@ dependencies = [
  "ae-base",
  "ae-storage-kv",
  "aws-lc-rs",
+ "ed25519-compact",
 ]
 
 [[package]]
@@ -325,6 +326,7 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-css",
+ "icu_segmenter",
 ]
 
 [[package]]
@@ -605,6 +607,12 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "either"

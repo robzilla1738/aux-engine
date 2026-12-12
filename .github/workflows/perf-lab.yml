@@ -5,16 +5,11 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Nightly pinned-lab sweep (04:15 UTC, serialized per runner)
+    # Nightly hosted sweep (04:15 UTC, serialized per runner class)
     - cron: "15 4 * * *"
 
 permissions:
   contents: read
-
-concurrency:
-  # One benchmark at a time per runner: never share the host during capture.
-  group: perf-lab-${{ github.workflow }}-${{ matrix.name }}
-  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,6 +19,10 @@ jobs:
   perf-lab:
     name: Pinned lab (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    concurrency:
+      # Serialize captures for each runner class across workflow runs.
+      group: perf-lab-${{ github.workflow }}-${{ matrix.name }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -46,14 +45,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release lab binaries
-        run: cargo build --release -p ae-testing --bin perf_lab -p ae-shell-headless
+        run: |
+          cargo build --release \
+            -p ae-testing --bin perf_lab --bin perf_harness \
+            -p ae-shell-headless --bin ae-shell-headless \
+            -p ae-renderer --bin ae-renderer
 
-      - name: Run deterministic lab (noisy-neighbor-free, single job)
+      - name: Run the lab with startup and spare assignment budgets
         run: ./target/release/perf_lab --out target/perf-lab-report.json --enforce
 
       - name: Ratchet local workload against committed baseline
         run: |
-          cargo run --release -p ae-testing --bin perf_harness \
+          ./target/release/perf_harness \
             --out target/perf-local.json \
             --baseline evidence/perf-lab-local-baseline.json \
             --ratchet-out target/perf-local-ratchet.json

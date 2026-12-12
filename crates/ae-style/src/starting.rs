@@ -725,6 +725,8 @@ mod tests {
                 important: false,
             },
             origin: CascadeOrigin::Author,
+            context_depth: 0,
+            declaration_index: 0,
             element_attached: false,
             layer_position: vec![IMPLICIT],
             specificity: Specificity::ZERO,

@@ -51,21 +51,12 @@
 //!
 //! # Implemented phases and extension points
 //!
-//! The current phase records one solid [`DisplayItemKind::SolidRect`] per box
-//! fragment whose computed `background-color` is a resolved, non-transparent
-//! color, one [`DisplayItemKind::GlyphRun`] per exactly resolvable text
-//! fragment, and paint property nodes for transforms, opacity groups, and
-//! overflow clips. Box rects are the fragment's border box, matching a
-//! `background-clip: border-box` default; any other computed `background-clip`
-//! is reported as unresolved rather than painted with the wrong area. Border,
-//! border-radius, and outline geometry and background images/gradients are not
-//! implemented in this phase; they extend [`DisplayItemKind`] and the
-//! per-fragment emission step in [`DisplayListBuilder::build`], and none of them
-//! is stubbed with an approximate item. A box whose `background-color` cannot be
-//! resolved or painted exactly is counted in [`BuildDiagnostics`] rather than
-//! silently coerced. The root element's background is recorded as its border box
-//! only; canvas propagation
-//! (CSS 2.2 §14.2) is not implemented in this phase.
+//! The recorder emits box decoration, images and shaped glyphs with
+//! transforms, opacity groups and overflow clips. Document callers supply
+//! canvas bounds and the first HTML body to propagate the appropriate
+//! background before painting the tree (CSS Backgrounds 3 §2.11).
+//! Fragment-only callers paint box backgrounds without a document canvas.
+//! Unresolved paint properties are counted in [`BuildDiagnostics`].
 //!
 //! `z-index` and float paint order are **not** implemented. `position: relative`,
 //! `absolute`, `fixed`, and `sticky` boxes, with the descendants they contain, paint
@@ -87,7 +78,7 @@ use ae_style::ComputedStyle;
 use ae_style::computed::PropertyValue;
 
 use crate::display::{DisplayItem, DisplayList, PaintPropertyTrees};
-use crate::properties::ClipNodeId;
+use crate::properties::{ClipNodeId, ClipShape, TransformNodeId};
 
 mod box_decoration;
 pub mod effects;
@@ -151,6 +142,10 @@ pub struct BuildDiagnostics {
     pub unresolved_outlines: usize,
     /// Image items emitted (`img` content and background tiles).
     pub image_items: usize,
+    /// Pixels allocated for SVG gradient and lighting surfaces.
+    pub svg_surface_pixels: usize,
+    /// SVG effects whose surfaces exceeded the display-list raster budget.
+    pub unsupported_svg_surfaces: usize,
     /// Image references that could not be painted (missing pixels, bad URL,
     /// empty source). Never a placeholder; the box keeps its other paint.
     pub unresolved_images: usize,
@@ -168,6 +163,7 @@ pub struct BuildDiagnostics {
 #[derive(Debug)]
 pub struct DisplayListBuilder<'a> {
     fragments: &'a FragmentTree,
+    canvas: Option<box_decoration::canvas::Canvas<'a>>,
     styles: &'a StyleMap,
     images: Option<&'a crate::display::ImagePaintStore>,
     diagnostics: BuildDiagnostics,
@@ -187,6 +183,7 @@ impl<'a> DisplayListBuilder<'a> {
     pub fn new(fragments: &'a FragmentTree, styles: &'a StyleMap) -> Self {
         Self {
             fragments,
+            canvas: None,
             styles,
             images: None,
             diagnostics: BuildDiagnostics::default(),
@@ -211,6 +208,7 @@ impl<'a> DisplayListBuilder<'a> {
     ) -> Self {
         Self {
             fragments,
+            canvas: None,
             styles,
             images: Some(images),
             diagnostics: BuildDiagnostics::default(),
@@ -220,6 +218,19 @@ impl<'a> DisplayListBuilder<'a> {
             selection: HashSet::new(),
             tree_order: HashMap::new(),
         }
+    }
+
+    /// Spec: CSS Backgrounds 3 §2.11. Propagate the document background
+    /// once, independently of the root or body border box. The caller
+    /// supplies the first direct HTML body child of an HTML root, if any.
+    pub fn set_canvas_background(
+        &mut self,
+        root: (NodeSlot, &'a ComputedStyle),
+        body: Option<(NodeSlot, &'a ComputedStyle)>,
+        width: u32,
+        height: u32,
+    ) {
+        self.canvas = box_decoration::canvas::Canvas::select(root, body, width, height);
     }
 
     /// Marks text fragments whose governing element is inside the document selection.
@@ -248,6 +259,7 @@ impl<'a> DisplayListBuilder<'a> {
     pub fn build(&mut self) -> DisplayList {
         let mut recorder = Recorder {
             styles: self.styles,
+            canvas: self.canvas,
             images: self.images,
             properties: PaintPropertyTrees::new(),
             diagnostics: BuildDiagnostics::default(),
@@ -266,6 +278,7 @@ impl<'a> DisplayListBuilder<'a> {
             effects::PropertyContext::root(),
             false,
             false,
+            None,
         );
         recorder.order_positioned_items();
         self.properties = recorder.properties;
@@ -324,6 +337,7 @@ pub fn build_display_list(fragments: &FragmentTree, styles: &StyleMap) -> Displa
 
 /// One display-list recording pass: fragment cursor, counters, trees, and items.
 struct Recorder<'a> {
+    canvas: Option<box_decoration::canvas::Canvas<'a>>,
     styles: &'a StyleMap,
     images: Option<&'a crate::display::ImagePaintStore>,
     properties: PaintPropertyTrees,
@@ -359,6 +373,7 @@ impl Recorder<'_> {
         mut context: effects::PropertyContext,
         suppressed: bool,
         in_math: bool,
+        grid: Option<&box_decoration::SharedGridLines>,
     ) {
         // The box was parented under an opacity or filter ancestor. Its
         // containing block's clip replaces the clips of the elements in between.
@@ -417,28 +432,14 @@ impl Recorder<'_> {
             );
             children_context = installed.children;
             children_suppressed = suppressed || installed.suppress_children;
-            if paints_visible(style) {
-                if suppressed || installed.suppress_own {
-                    self.property_diagnostics.suppressed_backgrounds += 1;
-                } else {
-                    let start = self.items.len();
-                    box_decoration::emit_box(
-                        fragment,
-                        slot,
-                        style,
-                        self.images,
-                        &mut self.diagnostics,
-                        &mut self.items,
-                    );
-                    for item in &mut self.items[start..] {
-                        item.transform = installed.own.transform;
-                        item.clip = installed.own.clip;
-                        item.effect = installed.own.effect;
-                        item.scroll = installed.own.scroll;
-                    }
-                    self.note_paint_group(start);
-                }
-            }
+            self.record_box(
+                fragment,
+                slot,
+                style,
+                grid,
+                installed.own,
+                suppressed || installed.suppress_own,
+            );
         }
 
         self.paint_text_fragment(fragment, slot, style, context, suppressed, in_math);
@@ -449,10 +450,48 @@ impl Recorder<'_> {
         }
 
         let child_in_math = in_math || matches!(fragment.kind, FragmentKind::Math);
+        let table;
+        let child_grid = match fragment.kind {
+            FragmentKind::Table => {
+                table = box_decoration::SharedGridLines::collect(fragment);
+                Some(&table)
+            }
+            FragmentKind::TableRow => grid,
+            _ => None,
+        };
         for child in &fragment.children {
-            self.walk(child, children_context, children_suppressed, child_in_math);
+            self.walk(
+                child,
+                children_context,
+                children_suppressed,
+                child_in_math,
+                child_grid,
+            );
         }
         self.paint_group = saved_group;
+    }
+
+    /// SVG 2 §8.2 and WHATWG HTML §15.3.12. Apply each clip in the element's
+    /// local paint space, intersected with any ancestor clips.
+    fn clip_items(
+        &mut self,
+        viewport: box_decoration::ItemClip,
+        context: effects::PropertyContext,
+    ) {
+        let clip = self.properties.clips.insert(
+            context.clip,
+            context.transform,
+            ClipShape::Rect(viewport.bounds),
+        );
+        if let Ok(id) = clip {
+            self.property_diagnostics.clip_nodes += 1;
+            for item in &mut self.items[viewport.items] {
+                item.clip = Some(id);
+            }
+        } else {
+            self.property_diagnostics.property_node_failures += 1;
+            self.items.drain(viewport.items);
+        }
     }
 
     /// Sets the paint group when this fragment is positioned, and returns the previous group.
@@ -466,6 +505,64 @@ impl Recorder<'_> {
             self.paint_group = Some(index);
         }
         saved
+    }
+
+    /// Paint the canvas and box in the correct effect group. Only the
+    /// local box inherits the element transform and clipping chain.
+    fn record_box(
+        &mut self,
+        fragment: &Fragment,
+        slot: NodeSlot,
+        style: &ComputedStyle,
+        grid: Option<&box_decoration::SharedGridLines>,
+        own: effects::PropertyContext,
+        suppressed: bool,
+    ) {
+        // Spec: Compositing 1 §8.4. The canvas belongs to the root
+        // group, independent of the body's effects or the root box clip.
+        if slot == fragment_slot(0)
+            && let Some(canvas) = self.canvas
+        {
+            canvas.emit(
+                fragment,
+                self.images,
+                &mut self.diagnostics,
+                &mut self.items,
+            );
+            for item in &mut self.items {
+                item.effect = own.effect;
+            }
+            self.note_paint_group(0);
+        }
+        if paints_visible(style) {
+            if suppressed {
+                self.property_diagnostics.suppressed_backgrounds += 1;
+            } else {
+                let start = self.items.len();
+                let clips = box_decoration::emit_box(
+                    fragment,
+                    grid.filter(|_| own.transform == TransformNodeId::ROOT),
+                    slot,
+                    style,
+                    box_decoration::BoxPaint {
+                        images: self.images,
+                        canvas_source: self.canvas.map(|canvas| canvas.source),
+                    },
+                    &mut self.diagnostics,
+                    &mut self.items,
+                );
+                for item in &mut self.items[start..] {
+                    item.transform = own.transform;
+                    item.clip = own.clip;
+                    item.effect = own.effect;
+                    item.scroll = own.scroll;
+                }
+                for clip in clips {
+                    self.clip_items(clip, own);
+                }
+                self.note_paint_group(start);
+            }
+        }
     }
 
     /// Paints a text run inside the current ancestor group.

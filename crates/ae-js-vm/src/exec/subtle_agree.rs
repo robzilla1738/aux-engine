@@ -7,24 +7,20 @@
 
 use ae_storage::crypto::{
     CryptoError, EcdsaP256SigningKey, RsaOaepSha256PrivateKey, RsaOaepSha256PublicKey,
-    SecureHashAlgorithm, X25519PrivateKey, ecdsa_p256_public_point, ecdsa_p256_public_spki,
-    ecdsa_p256_sha256_verify, hkdf_derive, pbkdf2_derive,
+    SecureHashAlgorithm, X25519PrivateKey, ecdsa_p256_sha256_verify, hkdf_derive, pbkdf2_derive,
 };
 
 use super::subtle_crypto::{
-    KeyCut, KeyFormat, USE_DECRYPT, USE_DERIVE_BITS, USE_DERIVE_KEY, USE_ENCRYPT, USE_SIGN,
-    USE_VERIFY, aes_algorithm, aes_generation_length, aes_usages, algorithm_name, buffer_source,
-    decode_hex, derivation_hash, hmac_import_hash, hmac_usages, install_named_key, kdf_failure,
-    key_format, load_branded_key_id, load_derivation_key, new_aes_key, new_array_buffer,
-    new_hmac_key, optional_hmac_length, pbkdf2_iterations, reject_named, required_bytes,
-    take_key_material, usage_strings,
+    CURVE_PRIVATE, CURVE_PUBLIC, Curve, ImportData, KeyCut, KeyFormat, USE_DECRYPT,
+    USE_DERIVE_BITS, USE_DERIVE_KEY, USE_ENCRYPT, USE_SIGN, USE_VERIFY, aes_algorithm,
+    aes_generation_length, algorithm_name, buffer_source, decode_hex, derivation_hash,
+    hmac_bit_length, hmac_hash_parameter, install_named_key, kdf_byte_length, kdf_failure,
+    load_branded_key_id, load_derivation_key, new_aes_key, new_array_buffer, new_hmac_key,
+    pbkdf2_iterations, reject_named, require_extractable, required_bytes, secret_usages,
+    take_key_material,
 };
 use super::{Fail, Interp, Val, host};
 
-const X25519_PRIVATE: u32 = 1;
-const X25519_PUBLIC: u32 = 2;
-const ECDSA_PRIVATE: u32 = 1;
-const ECDSA_PUBLIC: u32 = 2;
 const RSA_PRIVATE: u32 = 1;
 const RSA_PUBLIC: u32 = 2;
 const X25519_BITS: u32 = 256;
@@ -44,120 +40,17 @@ struct DerivedSpec {
     bits: u32,
 }
 
-pub(super) fn import_x25519<'gc>(
-    vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key_data: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    if key_format(vm, format)? != KeyFormat::Raw {
-        return reject_named(
-            vm,
-            "NotSupportedError",
-            "X25519 import only supports raw keys",
-        );
-    }
-    let bytes = require_bytes(vm, key_data, "import")?;
-    if bytes.len() != 32 {
-        return reject_named(vm, "DataError", "X25519 raw key must be 32 bytes");
-    }
-    let (func_id, usage_bits, key_type, names) = x25519_usages(vm, usages)?;
-    if func_id == X25519_PRIVATE {
-        let seed = to_array(&bytes).map_err(|_| host("X25519 private key is corrupt"))?;
-        X25519PrivateKey::from_bytes(&seed).map_err(|error| import_failure(vm, error))?;
-    }
-    let extractable = vm.to_boolean(extractable)?;
-    install_named_key(
-        vm,
-        "X25519",
-        &bytes,
-        usage_bits,
-        func_id,
-        extractable,
-        key_type,
-        &names,
-    )
-}
-
-pub(super) fn import_ecdsa<'gc>(
-    vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key_data: Val<'gc>,
-    algorithm: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    require_p256(vm, algorithm)?;
-    let format = key_format(vm, format)?;
-    let bytes = require_bytes(vm, key_data, "import")?;
-    let extractable = vm.to_boolean(extractable)?;
-    let key = match format {
-        KeyFormat::Raw => {
-            let point = ecdsa_point(vm, &bytes, false)?;
-            let names = curve_usages(vm, usages, KeySide::Public)?;
-            install_named_key(
-                vm,
-                "ECDSA",
-                &point,
-                USE_VERIFY,
-                ECDSA_PUBLIC,
-                extractable,
-                "public",
-                &names,
-            )?
-        }
-        KeyFormat::Spki => {
-            let point = ecdsa_point(vm, &bytes, true)?;
-            let names = curve_usages(vm, usages, KeySide::Public)?;
-            install_named_key(
-                vm,
-                "ECDSA",
-                &point,
-                USE_VERIFY,
-                ECDSA_PUBLIC,
-                extractable,
-                "public",
-                &names,
-            )?
-        }
-        KeyFormat::Pkcs8 => {
-            EcdsaP256SigningKey::from_pkcs8(&bytes).map_err(|error| import_failure(vm, error))?;
-            let names = curve_usages(vm, usages, KeySide::Private)?;
-            install_named_key(
-                vm,
-                "ECDSA",
-                &bytes,
-                USE_SIGN,
-                ECDSA_PRIVATE,
-                extractable,
-                "private",
-                &names,
-            )?
-        }
-        KeyFormat::Jwk => {
-            return reject_named(
-                vm,
-                "NotSupportedError",
-                "ECDSA jwk import is not implemented",
-            );
-        }
-    };
-    add_named_curve(vm, key)
-}
-
 pub(super) fn import_rsa_oaep<'gc>(
     vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key_data: Val<'gc>,
+    data: ImportData,
     algorithm: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
+    extractable: bool,
+    usages: &[String],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     require_sha256(vm, algorithm, "RSA-OAEP")?;
-    let format = key_format(vm, format)?;
-    let bytes = require_bytes(vm, key_data, "import")?;
-    let extractable = vm.to_boolean(extractable)?;
+    let ImportData::Bytes(format, bytes) = data else {
+        return reject_named(vm, "NotSupportedError", "Expected binary key material");
+    };
     let (key, bits, exponent) = match format {
         KeyFormat::Pkcs8 => {
             let parsed = RsaOaepSha256PrivateKey::from_pkcs8(&bytes)
@@ -217,7 +110,7 @@ pub(super) fn sign_ecdsa<'gc>(
     data: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     require_sha256(vm, algorithm, "ECDSA")?;
-    let loaded = load_typed(vm, key, "ECDSA", ECDSA_PRIVATE, USE_SIGN, "sign")?;
+    let loaded = load_typed(vm, key, "ECDSA", CURVE_PRIVATE, USE_SIGN, "sign")?;
     let message = require_bytes(vm, data, "sign")?;
     let signing =
         EcdsaP256SigningKey::from_pkcs8(&loaded).map_err(|error| kdf_failure(vm, error))?;
@@ -235,7 +128,7 @@ pub(super) fn verify_ecdsa<'gc>(
     data: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     require_sha256(vm, algorithm, "ECDSA")?;
-    let public = load_typed(vm, key, "ECDSA", ECDSA_PUBLIC, USE_VERIFY, "verify")?;
+    let public = load_typed(vm, key, "ECDSA", CURVE_PUBLIC, USE_VERIFY, "verify")?;
     let signature = require_bytes(vm, signature, "verify")?;
     let message = require_bytes(vm, data, "verify")?;
     if signature.len() != 64 {
@@ -274,77 +167,7 @@ pub(super) fn rsa_oaep_cipher<'gc>(
     Ok(Val::from_cell(new_array_buffer(vm, output)?))
 }
 
-pub(super) fn generate_x25519<'gc>(
-    vm: &mut Interp<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let (func_id, usage_bits, _key_type, names) = x25519_usages(vm, usages)?;
-    if func_id != X25519_PRIVATE {
-        return reject_named(vm, "SyntaxError", "X25519 key usages must not be empty");
-    }
-    let private = X25519PrivateKey::generate().map_err(|error| kdf_failure(vm, error))?;
-    let seed = private.to_bytes().map_err(|error| kdf_failure(vm, error))?;
-    let public = private
-        .public_key_bytes()
-        .map_err(|error| kdf_failure(vm, error))?;
-    let extractable = vm.to_boolean(extractable)?;
-    let private_key = install_named_key(
-        vm,
-        "X25519",
-        &seed,
-        usage_bits,
-        X25519_PRIVATE,
-        extractable,
-        "private",
-        &names,
-    )?;
-    let public_key =
-        install_named_key(vm, "X25519", &public, 0, X25519_PUBLIC, true, "public", &[])?;
-    key_pair(vm, public_key, private_key)
-}
-
-pub(super) fn generate_ecdsa<'gc>(
-    vm: &mut Interp<'gc>,
-    algorithm: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    require_p256(vm, algorithm)?;
-    let (sign, verify) = ecdsa_generate_usages(vm, usages)?;
-    let key = EcdsaP256SigningKey::generate().map_err(|error| kdf_failure(vm, error))?;
-    let pkcs8 = key.to_pkcs8().map_err(|error| kdf_failure(vm, error))?;
-    let point = key
-        .public_key_bytes()
-        .map_err(|error| kdf_failure(vm, error))?;
-    let extractable = vm.to_boolean(extractable)?;
-    let private_names: Vec<&str> = if sign { vec!["sign"] } else { Vec::new() };
-    let public_names: Vec<&str> = if verify { vec!["verify"] } else { Vec::new() };
-    let private_key = install_named_key(
-        vm,
-        "ECDSA",
-        &pkcs8,
-        if sign { USE_SIGN } else { 0 },
-        ECDSA_PRIVATE,
-        extractable,
-        "private",
-        &private_names,
-    )?;
-    let private_key = add_named_curve(vm, private_key)?;
-    let public_key = install_named_key(
-        vm,
-        "ECDSA",
-        &point,
-        if verify { USE_VERIFY } else { 0 },
-        ECDSA_PUBLIC,
-        true,
-        "public",
-        &public_names,
-    )?;
-    let public_key = add_named_curve(vm, public_key)?;
-    key_pair(vm, public_key, private_key)
-}
-
+/// Spec: Web Cryptography API Level 2 §26.3.1.
 pub(super) fn derive_x25519_bits<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
@@ -352,12 +175,8 @@ pub(super) fn derive_x25519_bits<'gc>(
     length: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let bits = x25519_length(vm, length)?;
-    let secret = x25519_secret(vm, algorithm, key, USE_DERIVE_BITS)?;
-    let bytes = usize::try_from(bits / 8).map_err(|_| host("X25519 length overflow"))?;
-    Ok(Val::from_cell(new_array_buffer(
-        vm,
-        secret[..bytes].to_vec(),
-    )?))
+    let bytes = x25519_material(vm, algorithm, key, bits, USE_DERIVE_BITS)?;
+    Ok(Val::from_cell(new_array_buffer(vm, bytes)?))
 }
 
 pub(super) fn derive_key<'gc>(
@@ -366,7 +185,7 @@ pub(super) fn derive_key<'gc>(
     base_key: Val<'gc>,
     derived: Val<'gc>,
     extractable: Val<'gc>,
-    usages: Val<'gc>,
+    usages: &[String],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let name = algorithm_name(vm, algorithm)?;
     let derived_name = algorithm_name(vm, derived)?;
@@ -374,7 +193,7 @@ pub(super) fn derive_key<'gc>(
     let material = match name.to_ascii_lowercase().as_str() {
         "hkdf" => hkdf_material(vm, algorithm, base_key, spec.bits)?,
         "pbkdf2" => pbkdf2_material(vm, algorithm, base_key, spec.bits)?,
-        "x25519" => x25519_material(vm, algorithm, base_key, spec.bits)?,
+        "x25519" => x25519_material(vm, algorithm, base_key, spec.bits, USE_DERIVE_KEY)?,
         _ => {
             return reject_named(vm, "NotSupportedError", "Unrecognized derivation algorithm");
         }
@@ -388,78 +207,24 @@ pub(super) fn export_asymmetric<'gc>(
     format: KeyFormat,
     key: Val<'gc>,
 ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-    let (name, func_id, _usages, text) = load_branded_key_id(vm, key)?;
+    let (name, func_id, usages, text) = load_branded_key_id(vm, key)?;
+    require_extractable(vm, usages)?;
     let exported = match name.as_str() {
-        "X25519" => export_x25519(vm, format, key, &text)?,
-        "ECDSA" => export_ecdsa(vm, format, key, func_id, &text)?,
-        "RSA-OAEP" => export_rsa(vm, format, key, func_id, &text)?,
+        "Ed25519" => Curve::Ed25519.export(vm, format, func_id, usages, &text)?,
+        "X25519" => Curve::X25519.export(vm, format, func_id, usages, &text)?,
+        "ECDSA" => Curve::P256.export(vm, format, func_id, usages, &text)?,
+        "RSA-OAEP" => export_rsa(vm, format, func_id, &text)?,
         _ => return Ok(None),
     };
     Ok(Some(exported))
 }
 
-fn export_x25519<'gc>(
-    vm: &mut Interp<'gc>,
-    format: KeyFormat,
-    key: Val<'gc>,
-    text: &str,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    if format != KeyFormat::Raw {
-        return reject_named(
-            vm,
-            "NotSupportedError",
-            "X25519 export only supports raw keys",
-        );
-    }
-    require_extractable(vm, key)?;
-    let bytes = decode_hex(text).map_err(host)?;
-    Ok(Val::from_cell(new_array_buffer(vm, bytes)?))
-}
-
-fn export_ecdsa<'gc>(
-    vm: &mut Interp<'gc>,
-    format: KeyFormat,
-    key: Val<'gc>,
-    func_id: u32,
-    text: &str,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    require_extractable(vm, key)?;
-    let bytes = decode_hex(text).map_err(host)?;
-    let output = match (func_id, format) {
-        (ECDSA_PUBLIC, KeyFormat::Raw) => bytes,
-        (ECDSA_PUBLIC, KeyFormat::Spki) => {
-            let point = <[u8; 65]>::try_from(bytes.as_slice())
-                .map_err(|_| host("ECDSA public key is corrupt"))?;
-            ecdsa_p256_public_spki(&point).map_err(|error| kdf_failure(vm, error))?
-        }
-        (ECDSA_PRIVATE, KeyFormat::Pkcs8) => bytes,
-        (ECDSA_PUBLIC, KeyFormat::Pkcs8) | (ECDSA_PRIVATE, KeyFormat::Raw | KeyFormat::Spki) => {
-            return reject_named(
-                vm,
-                "InvalidAccessError",
-                "ECDSA export format does not match the key type",
-            );
-        }
-        (_, KeyFormat::Jwk) => {
-            return reject_named(
-                vm,
-                "NotSupportedError",
-                "ECDSA jwk export is not implemented",
-            );
-        }
-        _ => return Err(host("ECDSA key type is corrupt")),
-    };
-    Ok(Val::from_cell(new_array_buffer(vm, output)?))
-}
-
 fn export_rsa<'gc>(
     vm: &mut Interp<'gc>,
     format: KeyFormat,
-    key: Val<'gc>,
     func_id: u32,
     text: &str,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    require_extractable(vm, key)?;
     if matches!(format, KeyFormat::Raw | KeyFormat::Jwk) {
         return reject_named(
             vm,
@@ -495,8 +260,11 @@ fn derived_spec<'gc>(
         });
     }
     if name.eq_ignore_ascii_case("HMAC") {
-        let hash = hmac_import_hash(vm, derived)?;
+        let hash = hmac_hash_parameter(vm, derived)?;
         let bits = hmac_bit_length(vm, derived, hash)?;
+        if bits == 0 {
+            return Err(vm.type_error("Derived HMAC length must be positive"));
+        }
         return Ok(DerivedSpec {
             kind: DerivedKind::Hmac(hash),
             bits,
@@ -507,27 +275,6 @@ fn derived_spec<'gc>(
         "NotSupportedError",
         "deriveKey cannot produce this key type",
     )
-}
-
-fn hmac_bit_length<'gc>(
-    vm: &mut Interp<'gc>,
-    algorithm: Val<'gc>,
-    hash: SecureHashAlgorithm,
-) -> Result<u32, Fail<'gc>> {
-    if let Some(bits) = optional_hmac_length(vm, algorithm)? {
-        if bits == 0 {
-            return reject_named(
-                vm,
-                "OperationError",
-                "HMAC length must be greater than zero",
-            );
-        }
-        return Ok(bits);
-    }
-    let bytes = u32::try_from(hash.output_len()).map_err(|_| host("HMAC hash length overflow"))?;
-    bytes
-        .checked_mul(8)
-        .ok_or_else(|| host("HMAC hash length overflow"))
 }
 
 fn hkdf_material<'gc>(
@@ -565,18 +312,22 @@ fn fill_kdf<'gc>(
     bits: u32,
     derive: impl FnOnce(&mut [u8]) -> Result<(), CryptoError>,
 ) -> Result<Vec<u8>, Fail<'gc>> {
-    let len = derived_len(vm, bits)?;
+    let len = kdf_byte_length(vm, bits)?;
     let mut out = vec![0_u8; len];
     derive(&mut out).map_err(|error| kdf_failure(vm, error))?;
     Ok(out)
 }
 
+/// Spec: Web Cryptography API Level 2 §§9 and 26.3.1. Validate the shared
+/// secret even for an empty prefix. Partial bytes retain the leading bits.
 fn x25519_material<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
     key: Val<'gc>,
     bits: u32,
+    usage: u32,
 ) -> Result<Vec<u8>, Fail<'gc>> {
+    let secret = x25519_secret(vm, algorithm, key, usage)?;
     if bits > X25519_BITS {
         return reject_named(
             vm,
@@ -584,9 +335,15 @@ fn x25519_material<'gc>(
             "X25519 cannot derive more than 256 bits",
         );
     }
-    let secret = x25519_secret(vm, algorithm, key, USE_DERIVE_KEY)?;
-    let len = derived_len(vm, bits)?;
-    Ok(secret[..len].to_vec())
+    let len = usize::try_from(bits.div_ceil(8)).map_err(|_| host("X25519 length overflow"))?;
+    let mut prefix = secret[..len].to_vec();
+    let remainder = bits % 8;
+    if remainder != 0
+        && let Some(last) = prefix.last_mut()
+    {
+        *last &= 0xff_u8 << (8 - remainder);
+    }
+    Ok(prefix)
 }
 
 fn install_derived<'gc>(
@@ -594,16 +351,16 @@ fn install_derived<'gc>(
     material: &[u8],
     spec: DerivedSpec,
     extractable: bool,
-    usages: Val<'gc>,
+    usages: &[String],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     match spec.kind {
         DerivedKind::Aes(name) => {
-            let uses = aes_usages(vm, usages, name)?;
+            let uses = secret_usages(vm, usages, name)?;
             let width = usize::try_from(spec.bits / 8).map_err(|_| host("AES length overflow"))?;
             if material.len() != width {
                 return reject_named(vm, "OperationError", "derived AES key has the wrong length");
             }
-            new_aes_key(vm, material, spec.bits, extractable, &uses, name)
+            new_aes_key(vm, material, spec.bits, extractable, uses, name)
         }
         DerivedKind::Hmac(hash) => {
             let (bytes, bits) = match take_key_material(material, Some(spec.bits)) {
@@ -617,8 +374,8 @@ fn install_derived<'gc>(
                     );
                 }
             };
-            let uses = hmac_usages(vm, usages)?;
-            new_hmac_key(vm, &bytes, hash, bits, extractable, &uses)
+            let uses = secret_usages(vm, usages, "HMAC")?;
+            new_hmac_key(vm, &bytes, hash, bits, extractable, uses)
         }
     }
 }
@@ -634,7 +391,7 @@ fn x25519_secret<'gc>(
     } else {
         "deriveBits"
     };
-    let private = load_typed(vm, key, "X25519", X25519_PRIVATE, usage, operation)?;
+    let private = load_typed(vm, key, "X25519", CURVE_PRIVATE, usage, operation)?;
     let peer = x25519_peer(vm, algorithm)?;
     let seed = to_array(&private).map_err(|_| host("X25519 private key is corrupt"))?;
     let parsed = X25519PrivateKey::from_bytes(&seed).map_err(|error| kdf_failure(vm, error))?;
@@ -652,7 +409,7 @@ fn x25519_peer<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<[u8; 32
         return Err(vm.type_error("X25519 parameters are missing a public key"));
     }
     let (name, func_id, _usages, text) = load_branded_key_id(vm, public)?;
-    if name != "X25519" || func_id != X25519_PUBLIC {
+    if name != "X25519" || func_id != CURVE_PUBLIC {
         return reject_named(vm, "InvalidAccessError", "X25519 public key is required");
     }
     let bytes = decode_hex(&text).map_err(host)?;
@@ -667,142 +424,12 @@ fn x25519_length<'gc>(vm: &mut Interp<'gc>, length: Val<'gc>) -> Result<u32, Fai
     if !number.is_finite() || number < 0.0 || number > f64::from(u32::MAX) {
         return Err(vm.type_error("deriveBits length is out of range"));
     }
-    let bits = number.trunc() as u32;
-    if bits == 0 || bits > X25519_BITS || !bits.is_multiple_of(8) {
-        return reject_named(
-            vm,
-            "OperationError",
-            "X25519 deriveBits length must be a multiple of 8 up to 256",
-        );
-    }
-    Ok(bits)
-}
-
-fn derived_len<'gc>(vm: &mut Interp<'gc>, bits: u32) -> Result<usize, Fail<'gc>> {
-    if bits == 0 {
-        return reject_named(
-            vm,
-            "OperationError",
-            "derived key length must be greater than zero",
-        );
-    }
-    usize::try_from(bits.div_ceil(8)).map_err(|_| host("derived key length overflow"))
-}
-
-fn x25519_usages<'gc>(
-    vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
-) -> Result<(u32, u32, &'static str, Vec<&'static str>), Fail<'gc>> {
-    let mut bits = 0_u32;
-    let mut names = Vec::new();
-    let mut saw_bits = false;
-    let mut saw_key = false;
-    for usage in usage_strings(vm, usages)? {
-        match usage.as_str() {
-            "deriveBits" if saw_bits => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "deriveBits" => {
-                saw_bits = true;
-                bits |= USE_DERIVE_BITS;
-                names.push("deriveBits");
-            }
-            "deriveKey" if saw_key => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "deriveKey" => {
-                saw_key = true;
-                bits |= USE_DERIVE_KEY;
-                names.push("deriveKey");
-            }
-            "sign" | "verify" | "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" => {
-                return reject_named(
-                    vm,
-                    "SyntaxError",
-                    "X25519 key usage must be deriveBits or deriveKey",
-                );
-            }
-            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
-        }
-    }
-    if bits == 0 {
-        return Ok((X25519_PUBLIC, 0, "public", names));
-    }
-    Ok((X25519_PRIVATE, bits, "private", names))
-}
-
-fn curve_usages<'gc>(
-    vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
-    side: KeySide,
-) -> Result<Vec<&'static str>, Fail<'gc>> {
-    let allowed = match side {
-        KeySide::Private => "sign",
-        KeySide::Public => "verify",
-    };
-    let mut names = Vec::new();
-    let mut seen = false;
-    for usage in usage_strings(vm, usages)? {
-        if usage == allowed && seen {
-            return reject_named(vm, "SyntaxError", "Duplicate key usage");
-        }
-        if usage == allowed {
-            seen = true;
-            names.push(allowed);
-            continue;
-        }
-        if matches!(
-            usage.as_str(),
-            "sign"
-                | "verify"
-                | "encrypt"
-                | "decrypt"
-                | "deriveKey"
-                | "deriveBits"
-                | "wrapKey"
-                | "unwrapKey"
-        ) {
-            return reject_named(
-                vm,
-                "SyntaxError",
-                &format!("ECDSA key usage must be {allowed}"),
-            );
-        }
-        return Err(vm.type_error("Key usage is not a recognized KeyUsage"));
-    }
-    if !seen {
-        return reject_named(vm, "SyntaxError", "ECDSA key usages must not be empty");
-    }
-    Ok(names)
-}
-
-fn ecdsa_generate_usages<'gc>(
-    vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
-) -> Result<(bool, bool), Fail<'gc>> {
-    let mut sign = false;
-    let mut verify = false;
-    for usage in usage_strings(vm, usages)? {
-        match usage.as_str() {
-            "sign" if sign => return reject_named(vm, "SyntaxError", "Duplicate key usage"),
-            "sign" => sign = true,
-            "verify" if verify => return reject_named(vm, "SyntaxError", "Duplicate key usage"),
-            "verify" => verify = true,
-            "encrypt" | "decrypt" | "deriveKey" | "deriveBits" | "wrapKey" | "unwrapKey" => {
-                return reject_named(vm, "SyntaxError", "ECDSA key usage must be sign or verify");
-            }
-            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
-        }
-    }
-    if !sign && !verify {
-        return reject_named(vm, "SyntaxError", "ECDSA key usages must not be empty");
-    }
-    Ok((sign, verify))
+    Ok(number.trunc() as u32)
 }
 
 fn rsa_usages<'gc>(
     vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
+    usages: &[String],
     side: KeySide,
 ) -> Result<Vec<&'static str>, Fail<'gc>> {
     let allowed = match side {
@@ -811,7 +438,7 @@ fn rsa_usages<'gc>(
     };
     let mut names = Vec::new();
     let mut seen = false;
-    for usage in usage_strings(vm, usages)? {
+    for usage in usages {
         if usage == allowed && seen {
             return reject_named(vm, "SyntaxError", "Duplicate key usage");
         }
@@ -843,34 +470,6 @@ fn rsa_usages<'gc>(
         return reject_named(vm, "SyntaxError", "RSA-OAEP key usages must not be empty");
     }
     Ok(names)
-}
-
-fn ecdsa_point<'gc>(vm: &mut Interp<'gc>, bytes: &[u8], spki: bool) -> Result<[u8; 65], Fail<'gc>> {
-    if spki == (bytes.len() == 65) {
-        let message = if spki {
-            "ECDSA spki key must be a SubjectPublicKeyInfo"
-        } else {
-            "ECDSA raw public key must be 65 bytes"
-        };
-        return reject_named(vm, "DataError", message);
-    }
-    ecdsa_p256_public_point(bytes).map_err(|error| import_failure(vm, error))
-}
-
-fn require_p256<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<(), Fail<'gc>> {
-    if !vm.is_object(algorithm)? {
-        return Err(vm.type_error("ECDSA parameters are missing namedCurve"));
-    }
-    let curve = vm.get_str(algorithm, "namedCurve")?;
-    if vm.is_undefined(curve) {
-        return Err(vm.type_error("ECDSA parameters are missing namedCurve"));
-    }
-    let name = vm.to_string(curve)?;
-    if name == "P-256" {
-        Ok(())
-    } else {
-        reject_named(vm, "NotSupportedError", "ECDSA namedCurve must be P-256")
-    }
 }
 
 fn require_sha256<'gc>(
@@ -907,13 +506,6 @@ fn optional_label<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<Vec<
     require_bytes(vm, label, "RSA-OAEP")
 }
 
-fn add_named_curve<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-    let algorithm = vm.get_str(key, "algorithm")?;
-    let curve = vm.new_string("P-256")?;
-    vm.create_data_str(algorithm, "namedCurve", curve)?;
-    Ok(key)
-}
-
 fn add_rsa_algorithm<'gc>(
     vm: &mut Interp<'gc>,
     key: Val<'gc>,
@@ -943,17 +535,6 @@ fn rsa_exponent<'gc>(
         .map_err(|error| kdf_failure(vm, error))
 }
 
-fn key_pair<'gc>(
-    vm: &mut Interp<'gc>,
-    public_key: Val<'gc>,
-    private_key: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let object = vm.new_object()?;
-    vm.create_data_str(object, "publicKey", public_key)?;
-    vm.create_data_str(object, "privateKey", private_key)?;
-    Ok(object)
-}
-
 fn load_typed<'gc>(
     vm: &mut Interp<'gc>,
     key: Val<'gc>,
@@ -980,15 +561,6 @@ fn load_typed<'gc>(
     decode_hex(&text).map_err(host)
 }
 
-fn require_extractable<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<(), Fail<'gc>> {
-    let value = vm.get_str(key, "extractable")?;
-    if vm.to_boolean(value)? {
-        Ok(())
-    } else {
-        reject_named(vm, "InvalidAccessError", "CryptoKey is not extractable")
-    }
-}
-
 fn require_bytes<'gc>(
     vm: &mut Interp<'gc>,
     value: Val<'gc>,
@@ -1004,7 +576,7 @@ fn to_array(bytes: &[u8]) -> Result<[u8; 32], Vec<u8>> {
     <[u8; 32]>::try_from(bytes).map_err(|_| bytes.to_vec())
 }
 
-fn import_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
+pub(super) fn import_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
     let name = match error {
         CryptoError::InvalidPrivateKey | CryptoError::InvalidPublicKey => "DataError",
         _ => "OperationError",

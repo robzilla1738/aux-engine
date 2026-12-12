@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ae_a11y::{Snapshot, SnapshotNode};
-use ae_gc::GcConfig;
+pub use ae_gc::{GcConfig, GcHeapStats};
 use ae_js_vm::{DomHost, DomHostError, EvalOutcome, Realm, VmError};
 
 use json::Json;
@@ -161,19 +161,32 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 impl Session {
-    /// Session bound to `snapshot`. Evaluations use the small embedder cage,
-    /// not the 32 GiB production cage.
+    /// Session bound to `snapshot` with the VM's production heap (SPEC §9).
     ///
     /// # Errors
     /// The `JavaScript` realm could not be constructed.
     pub fn new(snapshot: Snapshot) -> Result<Self, SessionError> {
-        let realm = Realm::with_config(session_cage()).map_err(SessionError::Realm)?;
+        Self::with_gc_config(snapshot, GcConfig::default())
+    }
+
+    /// Open a session with explicit per-realm heap sizing.
+    ///
+    /// # Errors
+    /// The heap configuration was invalid or the realm could not be constructed.
+    pub fn with_gc_config(snapshot: Snapshot, config: GcConfig) -> Result<Self, SessionError> {
+        let realm = Realm::with_config(config).map_err(SessionError::Realm)?;
         Ok(Self {
             snapshot,
             realm,
             document: None,
             events: Vec::new(),
         })
+    }
+
+    /// Report this session's heap use without running script or collecting.
+    #[must_use]
+    pub fn heap_stats(&self) -> GcHeapStats {
+        self.realm.heap_stats()
     }
 
     /// Drain the CDP events earlier commands queued, as JSON-RPC notification
@@ -455,14 +468,6 @@ impl Session {
             }
             Err(error) => dom_error(id, METHOD, &error),
         }
-    }
-}
-
-fn session_cage() -> GcConfig {
-    GcConfig {
-        reserved_bytes: 64 * ae_gc::cage::CAGE_CHUNK_SIZE,
-        nursery_semi_space_bytes: ae_gc::cage::CAGE_CHUNK_SIZE,
-        tenure_age: 2,
     }
 }
 

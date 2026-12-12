@@ -72,7 +72,7 @@ struct FlexCtx<'a> {
     direction: Direction,
     wrap: WrapMode,
     align: Align,
-    justify: Justify,
+    justify: ContentAlign,
     align_content: ContentAlign,
     main_axis: Axis,
     cross_axis: Axis,
@@ -118,8 +118,8 @@ impl<'a> FlexCtx<'a> {
             direction,
             wrap,
             align: item_align(element.style, "align-items")?.in_direction(direction.row),
-            justify: justify_content(element.style)?,
-            align_content: content_align(element.style)?,
+            justify: content_align(element.style, "justify-content")?,
+            align_content: content_align(element.style, "align-content")?,
             main_axis: Axis {
                 vertical: !direction.row,
                 positive: main_positive,
@@ -199,13 +199,6 @@ impl Align {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Justify {
-    Start,
-    End,
-    Center,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ContentAlign {
     Stretch,
     Start,
@@ -217,12 +210,13 @@ enum ContentAlign {
 }
 
 impl ContentAlign {
-    /// Logical cross-start offset and inter-line spacing for `free` space.
+    /// Logical start offset and inter-item or inter-line spacing for `free` space.
     ///
     /// Spec: CSS Box Alignment Level 3 §5.2. `stretch` never reaches this
-    /// point because [`stretch_lines`] resizes the lines first. Negative free
-    /// space uses the distribution fallbacks: `space-between` starts at the
-    /// cross-start edge and `space-around`/`space-evenly` center the lines.
+    /// point on the cross axis because [`stretch_lines`] resizes the lines
+    /// first. On the main axis flex growth consumes free space before this
+    /// step, and stretch behaves as start. Negative free space uses the
+    /// distribution fallbacks for the alignment keyword.
     fn distribute(self, free: f64, lines: usize) -> (f64, f64) {
         let count = unit_px(lines);
         if lines <= 1 || free <= EPS {
@@ -411,30 +405,19 @@ fn self_align(style: &ComputedStyle, container: Align) -> Result<Align, LayoutEr
     align_keyword("align-self", &keyword)
 }
 
-fn justify_content(style: &ComputedStyle) -> Result<Justify, LayoutError> {
-    Ok(
-        match used::keyword_of(style, "justify-content", "normal")?.as_str() {
-            "normal" | "flex-start" | "start" | "left" => Justify::Start,
-            "flex-end" | "end" => Justify::End,
-            "center" => Justify::Center,
-            other => return Err(LayoutError::unsupported("justify-content", other)),
-        },
-    )
-}
-
-fn content_align(style: &ComputedStyle) -> Result<ContentAlign, LayoutError> {
-    Ok(
-        match used::keyword_of(style, "align-content", "normal")?.as_str() {
-            "normal" | "stretch" => ContentAlign::Stretch,
-            "flex-start" | "start" => ContentAlign::Start,
-            "flex-end" | "end" => ContentAlign::End,
-            "center" => ContentAlign::Center,
-            "space-between" => ContentAlign::SpaceBetween,
-            "space-around" => ContentAlign::SpaceAround,
-            "space-evenly" => ContentAlign::SpaceEvenly,
-            other => return Err(LayoutError::unsupported("align-content", other)),
-        },
-    )
+/// Spec: CSS Flexbox §8.2 and §8.4, Box Alignment §5.2.
+fn content_align(style: &ComputedStyle, name: &str) -> Result<ContentAlign, LayoutError> {
+    Ok(match used::keyword_of(style, name, "normal")?.as_str() {
+        "normal" | "stretch" => ContentAlign::Stretch,
+        "flex-start" | "start" => ContentAlign::Start,
+        "left" if name == "justify-content" => ContentAlign::Start,
+        "flex-end" | "end" => ContentAlign::End,
+        "center" => ContentAlign::Center,
+        "space-between" => ContentAlign::SpaceBetween,
+        "space-around" => ContentAlign::SpaceAround,
+        "space-evenly" => ContentAlign::SpaceEvenly,
+        other => return Err(LayoutError::unsupported(name, other)),
+    })
 }
 
 fn collect<'a>(
@@ -783,7 +766,7 @@ fn content_inline_intrinsic(
 /// formatting path does. Single-line row containers sum their min-content
 /// contributions because they cannot wrap; multi-line containers use the
 /// largest one.
-fn inline_intrinsic(
+pub(crate) fn inline_intrinsic(
     element: &ElementNode<'_>,
     fonts: &FontSet,
     inherited: &Inherited,
@@ -819,7 +802,7 @@ fn inline_intrinsic(
                 if child_used.float_side.is_some() {
                     return Err(LayoutError::unsupported("float", "flex-item"));
                 }
-                inline_contribution(child, &child_used, fonts, &next)?
+                block::margin_box_intrinsic(child, &child_used, fonts, &next)?
             }
         };
         largest_min = largest_min.max(min);
@@ -847,35 +830,6 @@ fn inline_intrinsic(
         total_max
     };
     Ok((min, max))
-}
-
-/// Margin-box inline min/max-content contribution of one flex item.
-///
-/// Spec: CSS Flexbox Level 1 §9.9.1. A definite `width` contributes as a fixed
-/// size; otherwise the contribution is the item's own intrinsic size.
-fn inline_contribution(
-    element: &ElementNode<'_>,
-    used: &UsedStyle,
-    fonts: &FontSet,
-    inherited: &Inherited,
-) -> Result<(f64, f64), LayoutError> {
-    let font = used.font_size;
-    let root = used.root_font_size;
-    let border_padding = used.border.horizontal()
-        + used::padding_px(&used.padding.left, font, root, 0.0)
-        + used::padding_px(&used.padding.right, font, root, 0.0);
-    let margins = used::margin_px(&used.margin.left, font, root, 0.0).unwrap_or(0.0)
-        + used::margin_px(&used.margin.right, font, root, 0.0).unwrap_or(0.0);
-    let outer = border_padding + margins;
-    if let SpecifiedPx::Px(width) = resolve_specified(&used.width, font, root, None) {
-        let content = match used.box_sizing {
-            BoxSizing::BorderBox => (width - border_padding).max(0.0),
-            BoxSizing::ContentBox => width.max(0.0),
-        };
-        return Ok((content + outer, content + outer));
-    }
-    let (min, max) = inline_intrinsic(element, fonts, inherited)?;
-    Ok((min + outer, max + outer))
 }
 
 fn outer_main(item: &FlexItem<'_>) -> f64 {
@@ -1393,11 +1347,7 @@ fn place_line(
     // distributed equally to main-axis auto margins before justify-content.
     // Only space left after that distribution participates in packing.
     let packing_free = if auto_share > 0.0 { 0.0 } else { free };
-    let mut main_cursor = match ctx.justify {
-        Justify::Start => 0.0,
-        Justify::End => packing_free,
-        Justify::Center => packing_free / 2.0,
-    };
+    let (mut main_cursor, distributed_gap) = ctx.justify.distribute(packing_free, indexes.len());
     for (offset, index) in indexes.iter().enumerate() {
         let item = &packed.items[*index];
         let content_main = contents[offset];
@@ -1443,7 +1393,7 @@ fn place_line(
         }
         out.containers.append(&mut laid.containers);
         out.fragments.push(laid.fragment);
-        main_cursor += outer + ctx.main_gap;
+        main_cursor += outer + ctx.main_gap + distributed_gap;
     }
     Ok(())
 }

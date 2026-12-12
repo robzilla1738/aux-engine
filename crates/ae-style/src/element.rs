@@ -98,6 +98,11 @@ pub trait Element: Clone + PartialEq {
     fn namespace(&self) -> String;
     /// `id` attribute value, if any.
     fn id(&self) -> Option<String>;
+    /// Full quirks mode (WHATWG DOM §4.5). XML and standards documents
+    /// compare class tokens verbatim.
+    fn in_quirks_mode(&self) -> bool {
+        false
+    }
     /// Whether the `class` attribute contains `class` as a whitespace-separated token.
     fn has_class(&self, class: &str) -> bool;
     /// Space-separated class attribute value, if present (used for hashing/share keys).
@@ -106,12 +111,29 @@ pub trait Element: Clone + PartialEq {
     fn attribute(&self, name: &str) -> Option<String>;
     /// Parent element, skipping non-element nodes.
     fn parent_element(&self) -> Option<Self>;
+
+    /// Spec: CSS Conditional 5 §5.4. Query containers follow the flat tree.
+    /// An assigned node looks at its slot before the enclosing host.
+    fn query_container_parent(&self) -> Option<Self> {
+        self.parent_element()
+    }
     /// Previous element sibling.
     fn prev_sibling_element(&self) -> Option<Self>;
     /// Next element sibling.
     fn next_sibling_element(&self) -> Option<Self>;
     /// First child element.
     fn first_child_element(&self) -> Option<Self>;
+    /// First child element of this host's shadow root, if any. Used for
+    /// relative selectors anchored at the host from inside that tree.
+    fn first_shadow_child_element(&self) -> Option<Self> {
+        None
+    }
+    /// Spec: CSS Shadow 1 §3.2.5. Visit flattened assignments until
+    /// `test` succeeds. Text nodes (even whitespace) are passed as `None`.
+    /// Trees without slots have no assignments.
+    fn any_flattened_assignment(&self, _test: impl FnMut(Option<Self>) -> bool) -> bool {
+        false
+    }
     /// Whether this element has no child nodes at all (including text), for `:empty`.
     fn is_empty_element(&self) -> bool;
     /// Whether this element is the document root element.
@@ -129,6 +151,11 @@ pub trait Element: Clone + PartialEq {
     /// Whether the element is the shadow host for `:host` matching.
     fn is_shadow_host(&self) -> bool {
         false
+    }
+
+    /// Spec: CSS Cascade 5 §6.1. Sampled Web Animations value, if any.
+    fn animated_list_image(&self) -> Option<&str> {
+        None
     }
 
     /// Raw `style` attribute text, if present. Inline declarations are element-attached

@@ -1,19 +1,21 @@
-//! `Document.elementFromPoint` and `Element.getBoundingClientRect`.
+//! CSSOM View hit testing, client rectangles and HTML element offsets.
 //!
-//! Spec: CSSOM View §5 and §6. The VM checks the receiver and builds the
+//! Spec: CSSOM View §§5–7. The VM checks the receiver and builds the
 //! `DOMRect`-like object. The host owns the fragment tree. A host with no
 //! layout reports no hit and an empty rect.
 
-use super::{Fail, Interp, Val, host};
+use super::{Fail, Interp, PKey, Val, fail_gc, host};
 use crate::ClientRect;
-use crate::native::{N_DOM_ELEMENT_FROM_POINT, N_DOM_GET_BOUNDING_CLIENT_RECT};
+use crate::cell::{JsCell, KIND_DOM_RECT_LIST};
+use crate::native::{
+    DOM_RECT_LIST_PROTO_ROOT, N_DOM_ELEMENT_FROM_POINT, N_DOM_GET_BOUNDING_CLIENT_RECT,
+    N_DOM_GET_CLIENT_RECTS, N_DOM_OFFSET_HEIGHT, N_DOM_OFFSET_LEFT, N_DOM_OFFSET_PARENT,
+    N_DOM_OFFSET_TOP, N_DOM_OFFSET_WIDTH, N_DOM_RECT_LIST_ITEM, N_DOM_RECT_LIST_LENGTH,
+};
 
 /// Whether `id` is a hit-testing native.
 pub(crate) fn owns(id: u32) -> bool {
-    matches!(
-        id,
-        N_DOM_ELEMENT_FROM_POINT | N_DOM_GET_BOUNDING_CLIENT_RECT
-    )
+    matches!(id, N_DOM_ELEMENT_FROM_POINT..=N_DOM_OFFSET_HEIGHT)
 }
 
 /// Dispatches the hit-testing natives.
@@ -27,11 +29,34 @@ pub(crate) fn call<'gc>(
     match id {
         N_DOM_ELEMENT_FROM_POINT => vm.element_from_point(this, arg(0), arg(1)),
         N_DOM_GET_BOUNDING_CLIENT_RECT => vm.bounding_client_rect(this),
+        N_DOM_GET_CLIENT_RECTS => vm.client_rect_list(this),
+        N_DOM_RECT_LIST_LENGTH => vm.rect_list_length(this).map(Val::number),
+        N_DOM_RECT_LIST_ITEM => vm.rect_list_item(this, args.first().copied()),
+        N_DOM_OFFSET_PARENT..=N_DOM_OFFSET_HEIGHT => vm.html_offset_member(this, id),
         _ => Err(host("unknown hit-test native")),
     }
 }
 
 impl<'gc> Interp<'gc> {
+    /// CSSOM View §7. Round only after subtracting the padding edge.
+    fn html_offset_member(&mut self, this: Val<'gc>, id: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let offsets = self.dom_host_call(|host| host.element_offsets(element))?;
+        let value = match id {
+            N_DOM_OFFSET_PARENT => {
+                return offsets
+                    .parent
+                    .map_or(Ok(Val::null()), |parent| self.dom_wrap(parent));
+            }
+            N_DOM_OFFSET_LEFT => offsets.rect.x,
+            N_DOM_OFFSET_TOP => offsets.rect.y,
+            N_DOM_OFFSET_WIDTH => offsets.rect.width,
+            N_DOM_OFFSET_HEIGHT => offsets.rect.height,
+            _ => return Err(host("unknown HTML offset member")),
+        };
+        Ok(Val::number(value.round() + 0.0))
+    }
+
     /// `Document.elementFromPoint(x, y)`, CSSOM View §5.
     fn element_from_point(
         &mut self,
@@ -53,6 +78,71 @@ impl<'gc> Interp<'gc> {
         let element = self.dom_element_handle(this)?;
         let rect = self.dom_host_call(|host| host.bounding_client_rect(element))?;
         self.client_rect(rect)
+    }
+
+    /// Spec: CSSOM View §6, Element.getClientRects(). Snapshot each
+    /// fragment in content order, including zero-sized boxes.
+    fn client_rect_list(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let element = self.dom_element_handle(this)?;
+        let rects = self.dom_host_call(|host| host.client_rects(element))?;
+        let length = u32::try_from(rects.len()).map_err(|_| host("DOMRectList too long"))?;
+        let proto = self
+            .scope
+            .handle_from_named_root::<JsCell>(DOM_RECT_LIST_PROTO_ROOT)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DOM_RECT_LIST);
+            cell.proto = token.field(proto);
+            cell.length = f64::from(length);
+            cell
+        })?;
+        self.with_native_roots(|vm| {
+            let list = vm.root_native(Val::from_cell(cell));
+            for (index, rect) in (0..length).zip(rects) {
+                vm.safepoint_poll()?;
+                let value = vm.client_rect(rect)?;
+                let cell = list
+                    .get(vm)
+                    .cell
+                    .ok_or_else(|| host("missing DOMRectList"))?;
+                vm.def_val(cell, &PKey::Index(index), value, false, true, true)?;
+            }
+            Ok(list.get(vm))
+        })
+    }
+
+    /// Spec: Geometry Interfaces §4, DOMRectList.length.
+    fn rect_list_length(&mut self, this: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        if let Some(cell) = this.cell {
+            let list = self.scope.get(cell).map_err(fail_gc)?;
+            if list.kind == KIND_DOM_RECT_LIST {
+                return Ok(list.length);
+            }
+        }
+        Err(self.type_error("Expected a DOMRectList"))
+    }
+
+    /// Spec: Geometry Interfaces §4, DOMRectList.item(unsigned long).
+    /// The indexed getter returns null beyond the end. Bracket syntax
+    /// performs ordinary prototype lookup for unsupported indices.
+    fn rect_list_item(
+        &mut self,
+        this: Val<'gc>,
+        index: Option<Val<'gc>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let length = self.rect_list_length(this)?;
+        let Some(index) = index else {
+            return Err(self.type_error("DOMRectList.item requires an index"));
+        };
+        self.with_native_roots(|vm| {
+            let list = vm.root_native(this);
+            let index = vm.dom_unsigned_long(index)?;
+            if f64::from(index) >= length {
+                return Ok(Val::null());
+            }
+            let list = list.get(vm);
+            vm.get(list, PKey::Index(index), list)
+        })
     }
 
     /// A fresh object with the eight `DOMRect` members. Not live.

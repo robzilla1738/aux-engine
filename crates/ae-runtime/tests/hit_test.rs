@@ -35,3 +35,79 @@ fn element_from_point_hits_the_top_border_box() -> Result<(), Box<dyn Error>> {
     assert_eq!(outcome.value, "true|40,40,0,0|true");
     Ok(())
 }
+
+#[test]
+fn offset_metrics_use_the_first_box_and_the_parent_padding_edge() -> Result<(), Box<dyn Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html(
+        r#"<!doctype html>
+        <style>body{margin:13px} section{position:relative;border:3px solid;padding:7px}
+        #child {width:21px;height:9px;border:1px solid;padding:2px}</style>
+        <section><div id="child"></div></section>"#,
+    )?;
+    let result = window.eval(
+        r"
+        const el = document.getElementById('child');
+        const live = getComputedStyle(el);
+        const container = el.parentNode;
+        function metrics() {
+            return [live.display, el.offsetParent === container, el.offsetLeft,
+                    el.offsetTop, el.offsetWidth, el.offsetHeight].join(',');
+        }
+        metrics()
+     ",
+    )?;
+    assert_eq!(result.value, "block,true,7,7,27,15");
+    for display in ["contents", "none"] {
+        let result = window.eval(&format!("el.style.display = '{display}'; metrics()"))?;
+        assert_eq!(result.value, format!("{display},false,0,0,0,0"));
+    }
+    assert_eq!(
+        window.eval("el.style.display = ''; metrics()")?.value,
+        "block,true,7,7,27,15"
+    );
+    assert_eq!(
+        window.eval("el.remove(); metrics()")?.value,
+        ",false,0,0,0,0"
+    );
+    Ok(())
+}
+
+#[test]
+fn slotted_offsets_respect_closed_shadow_boundaries() -> Result<(), Box<dyn Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html("<!doctype html><body style='margin:0'></body>")?;
+    let result = window.eval(
+        r#"
+        function parentIsVisible(mode) {
+            const host = document.createElement("div");
+            document.body.appendChild(host);
+            host.innerHTML = "<div style='height:10px'></div>";
+            const root = host.attachShadow({mode});
+            root.innerHTML = "<section style='position:relative'><slot></slot></section>";
+            const parent = host.firstChild.offsetParent;
+            return [parent === root.firstChild, parent === document.body].join(',');
+        }
+        parentIsVisible("open") + "|" + parentIsVisible("closed")
+    "#,
+    )?;
+    assert_eq!(result.value, "true,false|false,true");
+    Ok(())
+}
+
+#[test]
+fn only_the_root_blockifies_shared_contents_styles() -> Result<(), Box<dyn Error>> {
+    let mut event_loop = EventLoop::for_document()?;
+    let window = event_loop.window();
+    window.install_dom()?;
+    window.set_document_html("<!doctype html><style>*{display:contents} span{display:flow-root inline}</style><span>X</span>")?;
+    let result = window.eval(
+        "getComputedStyle(document.documentElement).display + ',' + getComputedStyle(document.body).display + ',' + getComputedStyle(document.querySelector('span')).display"
+    )?;
+    assert_eq!(result.value, "block,contents,inline-block");
+    Ok(())
+}

@@ -11,17 +11,18 @@
 //! Test262 INTERPRETING.md (Test Execution, Strict Mode, `includes`, and `flags`) and Aux
 //! Engine SPEC §14/§24.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use ae_jit::{BaselineError as JitError, NumericLoopCompiler, Tier1Options};
+use ae_jit::{BaselineError as JitError, NumericLoopCompiler, PeakLoopCompiler, Tier1Options};
 use ae_js_syntax::{
     Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
     ModuleItem, ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, UnaryOp, parse_script,
 };
-use ae_js_vm::jit::{OsrConfig, OsrReport, Unsupported};
+use ae_js_vm::jit::{OsrReport, Unsupported};
 use ae_js_vm::{EvalOutcome, Realm, VmError};
 
 use crate::test262::{
@@ -929,14 +930,10 @@ impl AeJsVmTest262Executor {
         &self.harness_dir
     }
 
-    /// Runs the case through the guarded-region compiler (Tier 2).
-    ///
-    /// A case is Tier 2 only when at least one strictness variant actually
-    /// entered and completed a compiled region; a plan refusal or a run whose
-    /// regions all bailed out is `Deoptimized`/`Unavailable`, never a pass.
-    /// The completion is the real interpreter completion with the region
-    /// installed, so metadata is evaluated exactly as Tier 0 evaluates it.
-    fn execute_tier2(&self, case: &Test262Case) -> Test262TierRun {
+    /// Each mandatory strictness variant needs its own native execution.
+    /// A planned but unentered region, a refusal, and a baseline-only loop
+    /// cannot supply evidence for an optimizing tier. Spec: Aux Engine §14/§24.
+    fn execute_optimized(&self, case: &Test262Case, tier: Test262Tier) -> Test262TierRun {
         if let Err(err) = validate_mode_flags(case) {
             return Test262TierRun {
                 baseline: Test262BaselineState::Unreported,
@@ -944,252 +941,159 @@ impl AeJsVmTest262Executor {
                 outcome: Err(err),
             };
         }
-        if case.metadata.flags.contains("module") {
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unavailable,
-                osr: None,
-                outcome: Err(execution_error(
-                    "tier2-fast-optimizing-jit is unavailable: module evaluation is not a guarded region".to_owned(),
-                )),
-            };
+        if case.metadata.flags.contains("module") || case.metadata.flags.contains("async") {
+            return unavailable(
+                tier,
+                "module and async execution need a separate driver",
+                None,
+            );
         }
-        if case.metadata.flags.contains("async") {
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unavailable,
-                osr: None,
-                outcome: Err(execution_error(
-                    "tier2-fast-optimizing-jit is unavailable: async tests need an event loop"
-                        .to_owned(),
-                )),
-            };
+        if let Some(reason) = unavailable_capability(case) {
+            return unavailable(tier, reason, None);
         }
+        self.execute_guarded_variants(case, tier)
+    }
+
+    /// Every required mode must complete a native region or enter a native
+    /// loop. A single deoptimized mode disqualifies the entire case.
+    fn execute_guarded_variants(&self, case: &Test262Case, tier: Test262Tier) -> Test262TierRun {
         let mut completions = Vec::new();
-        let mut compiled_any = false;
-        let mut refusal: Option<String> = None;
+        let mut observed = None;
+        let mut baseline = Test262BaselineState::Emitted;
         for strict in strict_modes(&case.metadata) {
-            match self.execute_region_variant(case, strict) {
-                Ok(Ok((completion, compiled))) => {
-                    completions.push(completion);
-                    compiled_any |= compiled;
-                }
-                Ok(Err(reason)) => {
-                    if refusal.is_none() {
-                        refusal = Some(reason);
-                    }
-                }
+            let run = self.guarded_variant(case, tier, strict);
+            if let Some(variant) = run.osr {
+                merge_observation(observed.get_or_insert_with(Default::default), variant);
+            }
+            match run.outcome {
                 Err(err) => {
                     return Test262TierRun {
-                        baseline: Test262BaselineState::Unreported,
-                        osr: None,
+                        baseline: run.baseline,
+                        osr: observed,
                         outcome: Err(err),
                     };
                 }
+                Ok(completion) => completions.push(completion),
+            }
+            if run.baseline == Test262BaselineState::Deoptimized
+                || (run.baseline == Test262BaselineState::Osr
+                    && baseline == Test262BaselineState::Emitted)
+            {
+                baseline = run.baseline;
             }
         }
-        if completions.is_empty() {
-            let reason = refusal.unwrap_or_else(|| "no guarded region".to_owned());
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unavailable,
-                osr: None,
-                outcome: Err(execution_error(format!(
-                    "tier2-fast-optimizing-jit unavailable: {reason}"
-                ))),
-            };
+        Test262TierRun {
+            baseline,
+            osr: observed,
+            outcome: aggregate_mode_completions(&case.metadata, completions),
         }
-        let outcome = aggregate_mode_completions(&case.metadata, completions);
-        let baseline = if compiled_any {
+    }
+
+    /// The guarded region and loop compiler share one evaluation. In particular,
+    /// a never-called helper can have a valid plan without preventing the
+    /// script's hot loop from entering peak code.
+    fn guarded_variant(
+        &self,
+        case: &Test262Case,
+        tier: Test262Tier,
+        strict: bool,
+    ) -> Test262TierRun {
+        let mut realm = match self.prepare_realm(case) {
+            Ok(realm) => realm,
+            Err(err) => {
+                return Test262TierRun {
+                    baseline: Test262BaselineState::Unreported,
+                    osr: None,
+                    outcome: Err(err),
+                };
+            }
+        };
+        let source = variant_source(case, strict);
+        let (completion, completed, osr) = match tier {
+            Test262Tier::Tier1BaselineJit => {
+                realm.set_loop_compiler_for_new_scripts(Box::new(NumericLoopCompiler));
+                let _ = realm.take_osr_report();
+                let (outcome, entries) = match ae_jit::tier1_return(&source) {
+                    Ok(Some(program)) => {
+                        let run =
+                            program.eval_in_report(&mut realm, &source, Tier1Options::default());
+                        (run.outcome, run.completed)
+                    }
+                    Ok(None) => (realm.eval(&source), 0),
+                    Err(err) => return tier1_unavailable(err.to_string()),
+                };
+                (
+                    outcome,
+                    entries,
+                    Some(osr_observation(&realm.take_osr_report())),
+                )
+            }
+            Test262Tier::Tier2FastOptimizingJit => {
+                let run = match ae_jit::tier2(&source) {
+                    Ok(Ok(program)) => {
+                        program.eval_in_report(&mut realm, &source, Tier1Options::default())
+                    }
+                    Ok(Err(reason)) => return unavailable(tier, reason, None),
+                    Err(err) => return unavailable(tier, err, None),
+                };
+                (run.outcome, run.completed, None)
+            }
+            Test262Tier::Tier3PeakOptimizingCompiler => {
+                realm.set_loop_compiler_for_new_scripts(Box::new(PeakLoopCompiler));
+                let run = match ae_jit::tier3::tier3(&source) {
+                    Ok(Ok(program)) => {
+                        program.eval_in_report(&mut realm, &source, Tier1Options::default())
+                    }
+                    Ok(Err(reason)) => {
+                        // No region reached a Return. A peak-compiled loop may
+                        // still run, so execute the script exactly once here.
+                        let result = realm.eval(&source);
+                        let observation = osr_observation(&realm.take_osr_report());
+                        if !observation.executed_compiled() {
+                            return unavailable(tier, reason, Some(observation));
+                        }
+                        return Test262TierRun {
+                            baseline: Test262BaselineState::Osr,
+                            osr: Some(observation),
+                            outcome: completion_from_vm(result),
+                        };
+                    }
+                    Err(err) => return unavailable(tier, err, None),
+                };
+                (
+                    run.outcome,
+                    run.completed,
+                    Some(osr_observation(&realm.take_osr_report())),
+                )
+            }
+            Test262Tier::Tier0Interpreter => {
+                return unavailable(tier, "interpreter has no compiled variant", None);
+            }
+        };
+        let outcome = completion_from_vm(completion);
+        let baseline = if outcome.is_err() {
+            Test262BaselineState::Unreported
+        } else if completed > 0 {
             Test262BaselineState::Emitted
+        } else if osr
+            .as_ref()
+            .is_some_and(Test262OsrObservation::executed_compiled)
+        {
+            Test262BaselineState::Osr
         } else {
             Test262BaselineState::Deoptimized
         };
         Test262TierRun {
             baseline,
-            osr: None,
+            osr,
             outcome,
         }
     }
 
-    /// Runs the case through the peak compiler (Tier 3).
-    ///
-    /// Tier 3 shares the Tier 2 guarded-region planner and the shared
-    /// `ae-codegen` backend (e-graph, ISLE lowering, SSA graph-coloring
-    /// regalloc, W^X publication, constant blinding, Spectre masking), plus
-    /// the peak layer: global value numbering, constant folding, strength
-    /// reduction, dead-code elimination, interval-proven bounds-check
-    /// elimination, and DOMJIT inline-cache recognition. OSR shares the Tier
-    /// 1 loop compiler as a fallback when no guarded region exists.
-    ///
-    /// A case is Tier 3 `Emitted` only when a peak region actually entered
-    /// and completed; it is `Osr` only when a loop body executed compiled
-    /// machine code. Any other outcome is `Deoptimized` (a planned region
-    /// bailed) or `Unavailable` (no region and no loop compiled), never a
-    /// pass. The completion is the real interpreter completion with the
-    /// region installed, so metadata is evaluated exactly as Tier 0 does.
-    fn execute_tier3(&self, case: &Test262Case) -> Test262TierRun {
-        if let Err(err) = validate_mode_flags(case) {
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unreported,
-                osr: None,
-                outcome: Err(err),
-            };
-        }
-        if case.metadata.flags.contains("module") {
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unavailable,
-                osr: None,
-                outcome: Err(execution_error(
-                    "tier3-peak-optimizing-compiler is unavailable: module evaluation is not a peak region"
-                        .to_owned(),
-                )),
-            };
-        }
-        if case.metadata.flags.contains("async") {
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unavailable,
-                osr: None,
-                outcome: Err(execution_error(
-                    "tier3-peak-optimizing-compiler is unavailable: async tests need an event loop"
-                        .to_owned(),
-                )),
-            };
-        }
-        let mut completions = Vec::new();
-        let mut compiled_any = false;
-        let mut refusal: Option<String> = None;
-        for strict in strict_modes(&case.metadata) {
-            match self.execute_tier3_region_variant(case, strict) {
-                Ok(Ok((completion, compiled))) => {
-                    completions.push(completion);
-                    compiled_any |= compiled;
-                }
-                Ok(Err(reason)) => {
-                    if refusal.is_none() {
-                        refusal = Some(reason);
-                    }
-                }
-                Err(err) => {
-                    return Test262TierRun {
-                        baseline: Test262BaselineState::Unreported,
-                        osr: None,
-                        outcome: Err(err),
-                    };
-                }
-            }
-        }
-        if !completions.is_empty() {
-            let outcome = aggregate_mode_completions(&case.metadata, completions);
-            let baseline = if compiled_any {
-                Test262BaselineState::Emitted
-            } else {
-                Test262BaselineState::Deoptimized
-            };
-            return Test262TierRun {
-                baseline,
-                osr: None,
-                outcome,
-            };
-        }
-        // No guarded peak region exists: fall back to the real loop-OSR path.
-        // An executed loop body is `Osr` evidence; anything else stays
-        // `Unavailable` so a case with neither a region nor a loop never
-        // becomes a deopt pass.
-        let mut osr_completions = Vec::new();
-        let mut observed = Test262OsrObservation::default();
-        for strict in strict_modes(&case.metadata) {
-            match self.execute_variant_observed(case, strict, true) {
-                Ok((completion, Some(observation))) => {
-                    osr_completions.push(completion);
-                    merge_observation(&mut observed, observation);
-                }
-                Ok((completion, None)) => {
-                    osr_completions.push(completion);
-                }
-                Err(err) => {
-                    return Test262TierRun {
-                        baseline: Test262BaselineState::Unreported,
-                        osr: Some(observed),
-                        outcome: Err(err),
-                    };
-                }
-            }
-        }
-        if observed.executed_compiled() {
-            let outcome = aggregate_mode_completions(&case.metadata, osr_completions);
-            return Test262TierRun {
-                baseline: Test262BaselineState::Osr,
-                osr: Some(observed),
-                outcome,
-            };
-        }
-        let reason = refusal.unwrap_or_else(|| "no peak region".to_owned());
-        Test262TierRun {
-            baseline: Test262BaselineState::Unavailable,
-            osr: Some(observed),
-            outcome: Err(execution_error(format!(
-                "tier3-peak-optimizing-compiler unavailable: {reason}"
-            ))),
-        }
-    }
-
-    /// Runs one strictness variant through the peak compiler.
-    ///
-    /// `Ok(Err(reason))` is a typed plan refusal, not a completion.
-    /// `Ok(Ok((completion, compiled)))` reports whether compiled code ran.
-    fn execute_tier3_region_variant(
-        &self,
-        case: &Test262Case,
-        strict: bool,
-    ) -> Result<Result<(JsCompletion, bool), String>, Test262ExecutionError> {
-        let mut realm = self.prepare_realm(case)?;
-        let strict_source;
-        let source = if strict {
-            strict_source = format!("\"use strict\";\n{}", case.source);
-            strict_source.as_str()
-        } else {
-            case.source.as_str()
-        };
-        let planned = match ae_jit::tier3::tier3(source) {
-            Ok(planned) => planned,
-            Err(err) => return Ok(Err(format!("peak plan failed: {err}"))),
-        };
-        let program = match planned {
-            Ok(program) => program,
-            Err(reason) => return Ok(Err(reason.to_string())),
-        };
-        let execution = match program.eval_in(&mut realm, source, Tier1Options::default()) {
-            Ok(execution) => execution,
-            Err(JitError::Interpreter(err)) => {
-                let completion = completion_from_vm(Err(err))?;
-                return Ok(Ok((completion, false)));
-            }
-            Err(err) => {
-                return Err(execution_error(format!(
-                    "tier3 peak-region run failed for {}: {err}",
-                    case.test_id
-                )));
-            }
-        };
-        let compiled = execution.completed > 0;
-        let completion = completion_from_vm(Ok(execution.outcome))?;
-        Ok(Ok((completion, compiled)))
-    }
-
     fn execute_tier0(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
         validate_mode_flags(case)?;
-        if let Some((feature, reason)) = case
-            .metadata
-            .features
-            .iter()
-            .find_map(|feature| unsupported_feature(feature).map(|reason| (feature, reason)))
-        {
-            return Err(execution_error(format!(
-                "feature '{feature}' is unavailable: {reason}"
-            )));
-        }
-        if let Some(name) = unsupported_source_capability(case) {
-            return Err(execution_error(format!(
-                "host or engine capability '{name}' referenced by the test is unavailable"
-            )));
+        if let Some(reason) = unavailable_capability(case) {
+            return Err(execution_error(reason));
         }
         if case.metadata.flags.contains("module") {
             return self.execute_module(case);
@@ -1204,32 +1108,10 @@ impl AeJsVmTest262Executor {
 
     /// Runs `case` through the real `ae-jit` Tier 1 baseline and loop OSR.
     ///
-    /// Two independent paths can make Tier 1 real evidence, and they are tried in
-    /// this documented precedence:
-    ///
-    /// 1. `Emitted` — [`ae_jit::emit`] publishes a straight-line numeric leaf for
-    ///    the *whole* entry script and executes it. Stronger and cheaper, so it
-    ///    wins. A whole-entry leaf cannot contain a loop, so a case is never both.
-    /// 2. `Osr` — the case runs in a real realm with
-    ///    [`ae_jit::NumericLoopCompiler`] installed at a low backedge threshold.
-    ///    The cell is `Osr` only when the realm reports that a compiled loop body
-    ///    was entered, ran to its backedge, and executed machine code
-    ///    (`compiled_entries > 0`, `compiled_iterations > 0`,
-    ///    `emulated_iterations == 0`). The reported completion is the real
-    ///    interpreter completion of the case with compiled bodies, so metadata is
-    ///    evaluated exactly as Tier 0 evaluates it.
-    ///
-    /// Installing a compiler is never evidence by itself: a case with no loop, a
-    /// refused loop, or a run-time deopt reports `Deoptimized` with the refusal
-    /// categories as diagnostics. The whole-entry path deliberately does not
-    /// evaluate the Test262 harness includes (they would force every call site to
-    /// deopt); the OSR path does, because it is a real realm run.
-    ///
-    /// The strictness variants are not re-run through the whole-entry leaf: an
-    /// emittable leaf contains only numeric constants and arithmetic, where strict
-    /// and sloppy semantics coincide, while `"use strict";` is itself a directive
-    /// prologue the straight-line leaf cannot model. The OSR path does execute
-    /// every required variant, because loop bodies can observe strictness.
+    /// First try a whole-entry numeric leaf. Otherwise, run the script
+    /// once in a fresh realm with a guarded arithmetic or strict comparison template and
+    /// loop OSR enabled after the harness. A variant earns credit only for
+    /// a completed template or an actual compiled loop iteration.
     fn execute_tier1(&self, case: &Test262Case) -> Test262TierRun {
         if let Err(err) = validate_mode_flags(case) {
             return Test262TierRun {
@@ -1248,154 +1130,45 @@ impl AeJsVmTest262Executor {
                 "async tests need the event loop, which the baseline leaf cannot run",
             );
         }
-        if let Some((feature, reason)) = case
-            .metadata
-            .features
-            .iter()
-            .find_map(|feature| unsupported_feature(feature).map(|reason| (feature, reason)))
-        {
-            return tier1_unavailable(format!("feature '{feature}' is unavailable: {reason}"));
+        if let Some(reason) = unavailable_capability(case) {
+            return tier1_unavailable(reason);
         }
-        if let Some(name) = unsupported_source_capability(case) {
-            return tier1_unavailable(format!(
-                "host or engine capability '{name}' referenced by the test is unavailable"
-            ));
-        }
-        match ae_jit::emit(&case.source) {
-            Ok(Some(_)) => Test262TierRun {
-                baseline: Test262BaselineState::Emitted,
-                osr: None,
-                outcome: Ok(JsCompletion::Normal),
-            },
-            // The whole-entry leaf declined. Fall through to loop OSR; the deopt
-            // text below is only used when no loop body compiles.
-            Ok(None) => self.execute_tier1_osr(case),
-            Err(JitError::Syntax(message)) => tier1_unavailable(format!(
-                "{} did not parse, so the baseline had no entry function: {message}",
-                case.test_id
-            )),
-            Err(JitError::Bytecode(message)) => tier1_unavailable(format!(
-                "{} has no bytecode entry for the baseline: {message}",
-                case.test_id
-            )),
-            Err(JitError::Codegen(err)) => Test262TierRun {
-                baseline: Test262BaselineState::Unreported,
-                osr: None,
-                outcome: Err(execution_error(format!(
-                    "tier1-baseline-jit codegen failure for {}: {err}",
-                    case.test_id
-                ))),
-            },
-            // `emit` never constructs an interpreter, so this arm is a bug in
-            // `ae-jit`, not a property of the case. Report it as a harness error.
-            Err(JitError::Interpreter(err)) => Test262TierRun {
-                baseline: Test262BaselineState::Unreported,
-                osr: None,
-                outcome: Err(execution_error(format!(
-                    "tier1-baseline-jit unexpectedly interpreted {}: {err}",
-                    case.test_id
-                ))),
-            },
-        }
-    }
-
-    /// Runs `case` in a real realm with the numeric loop compiler installed.
-    ///
-    /// This is the second Tier 1 path. It is only reached when the whole-entry
-    /// leaf declined, so the two states are mutually exclusive by construction.
-    /// The reported completion is the interpreter's, so metadata and the Tier 0
-    /// oracle are evaluated exactly as they are for Tier 0.
-    fn execute_tier1_osr(&self, case: &Test262Case) -> Test262TierRun {
-        let mut completions = Vec::new();
-        let mut observed = Test262OsrObservation::default();
         for strict in strict_modes(&case.metadata) {
-            match self.execute_variant_observed(case, strict, true) {
-                Ok((completion, Some(observation))) => {
-                    completions.push(completion);
-                    merge_observation(&mut observed, observation);
+            match ae_jit::emit_with_strict(&case.source, strict) {
+                Ok(Some(_)) => {
+                    // Whole-entry leaves are pure and independent of the
+                    // realm. A missing or throwing include still fails the case.
+                    if let Err(err) = self.prepare_realm(case) {
+                        return Test262TierRun {
+                            baseline: Test262BaselineState::Unreported,
+                            osr: None,
+                            outcome: Err(err),
+                        };
+                    }
                 }
-                // `osr = true` always reports an observation.
-                Ok((completion, None)) => completions.push(completion),
+                Ok(None) => {
+                    return self.execute_guarded_variants(case, Test262Tier::Tier1BaselineJit);
+                }
+                Err(err @ (JitError::Syntax(_) | JitError::Bytecode(_))) => {
+                    return tier1_unavailable(format!("{}: {err}", case.test_id));
+                }
                 Err(err) => {
-                    // A realm, harness, or fuel failure is infrastructure, not a
-                    // deopt: report it as a harness error even if earlier
-                    // variants entered compiled code.
                     return Test262TierRun {
                         baseline: Test262BaselineState::Unreported,
-                        osr: Some(observed),
-                        outcome: Err(err),
+                        osr: None,
+                        outcome: Err(execution_error(format!(
+                            "tier1-baseline-jit failure for {}: {err}",
+                            case.test_id
+                        ))),
                     };
                 }
             }
         }
-        let outcome = aggregate_mode_completions(&case.metadata, completions);
-        if outcome.is_err() {
-            return Test262TierRun {
-                baseline: Test262BaselineState::Unreported,
-                osr: Some(observed),
-                outcome,
-            };
-        }
-        let baseline = if observed.executed_compiled() {
-            Test262BaselineState::Osr
-        } else {
-            Test262BaselineState::Deoptimized
-        };
         Test262TierRun {
-            baseline,
-            osr: Some(observed),
-            outcome,
+            baseline: Test262BaselineState::Emitted,
+            osr: None,
+            outcome: Ok(JsCompletion::Normal),
         }
-    }
-
-    /// Runs one strictness variant through the guarded-region compiler.
-    ///
-    /// `Ok(Err(reason))` is a typed plan refusal (no region exists), not a
-    /// completion. `Ok(Ok((completion, compiled)))` reports whether compiled
-    /// code actually ran; an interpreted result after a guard bailout is
-    /// `false`, so installing a planner is never evidence by itself.
-    fn execute_region_variant(
-        &self,
-        case: &Test262Case,
-        strict: bool,
-    ) -> Result<Result<(JsCompletion, bool), String>, Test262ExecutionError> {
-        let mut realm = self.prepare_realm(case)?;
-        let strict_source;
-        let source = if strict {
-            strict_source = format!("\"use strict\";\n{}", case.source);
-            strict_source.as_str()
-        } else {
-            case.source.as_str()
-        };
-        // A parse/bytecode rejection is a typed plan refusal, not a harness
-        // failure: Tier 0 may still execute the same source (for example a
-        // legacy octal literal in a non-strict test).
-        let planned = match ae_jit::tier2(source) {
-            Ok(planned) => planned,
-            Err(err) => return Ok(Err(format!("plan failed: {err}"))),
-        };
-        let program = match planned {
-            Ok(program) => program,
-            Err(reason) => return Ok(Err(reason.to_string())),
-        };
-        let execution = match program.eval_in(&mut realm, source, Tier1Options::default()) {
-            Ok(execution) => execution,
-            // A script exception is a Test262 completion, not a harness
-            // failure: the native region path surfaces it as a VM error.
-            Err(JitError::Interpreter(err)) => {
-                let completion = completion_from_vm(Err(err))?;
-                return Ok(Ok((completion, false)));
-            }
-            Err(err) => {
-                return Err(execution_error(format!(
-                    "tier2 guarded-region run failed for {}: {err}",
-                    case.test_id
-                )));
-            }
-        };
-        let compiled = execution.completed > 0;
-        let completion = completion_from_vm(Ok(execution.outcome))?;
-        Ok(Ok((completion, compiled)))
     }
 
     fn execute_module(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
@@ -1460,8 +1233,13 @@ impl AeJsVmTest262Executor {
         case: &Test262Case,
         strict: bool,
     ) -> Result<JsCompletion, Test262ExecutionError> {
-        self.execute_variant_observed(case, strict, false)
-            .map(|(completion, _)| completion)
+        let mut realm = self.prepare_realm(case)?;
+        let completion = realm.eval(&variant_source(case, strict));
+        if case.metadata.flags.contains("async") {
+            async_completion_from_vm(&mut realm, completion)
+        } else {
+            completion_from_vm(completion)
+        }
     }
 
     /// Creates the realm every non-module tier runs in: host preludes,
@@ -1523,97 +1301,6 @@ impl AeJsVmTest262Executor {
         }
         Ok(realm)
     }
-
-    /// One strictness variant in a fresh realm, optionally with loop OSR armed.
-    ///
-    /// When `osr` is set the compiler is installed after the host preludes and
-    /// harness includes and the report is drained immediately after the case
-    /// source runs, so the observation belongs to the case and not to the
-    /// prologues.
-    fn execute_variant_observed(
-        &self,
-        case: &Test262Case,
-        strict: bool,
-        osr: bool,
-    ) -> Result<(JsCompletion, Option<Test262OsrObservation>), Test262ExecutionError> {
-        let mut realm = Realm::new().map_err(|err| {
-            execution_error(format!(
-                "create an ae-js-vm realm for {}: {err}",
-                case.test_id
-            ))
-        })?;
-        // A pathological or non-terminating program must not consume a worker
-        // forever: one billion bytecode instructions bounds the worst case
-        // cooperatively while accommodating legitimate million-iteration
-        // conformance tests (S15.1.3.1_A2.5_T1 performs ~1M decodeURI
-        // iterations, ~100M+ instructions). Fuel exhaustion surfaces as a
-        // host error and is counted as a failure, never a pass.
-        realm.set_instruction_fuel(1_000_000_000);
-        install_module_loader(&mut realm, case);
-        if let Err(err) = realm.eval(PRINT_PRELUDE) {
-            return Err(execution_error(format!(
-                "host print prelude did not complete normally: {err}"
-            )));
-        }
-        if let Err(err) = realm.eval(AGENT_PRELUDE) {
-            return Err(execution_error(format!(
-                "host agent prelude did not complete normally: {err}"
-            )));
-        }
-        if case.metadata.flags.contains("CanBlockIsFalse")
-            && let Err(err) = realm.eval(CANNOT_BLOCK_PRELUDE)
-        {
-            return Err(execution_error(format!(
-                "host cannot-block prelude did not complete normally: {err}"
-            )));
-        }
-        if case.metadata.flags.contains("CanBlockIsTrue")
-            && let Err(err) = realm.eval(CAN_BLOCK_PRELUDE)
-        {
-            return Err(execution_error(format!(
-                "host can-block prelude did not complete normally: {err}"
-            )));
-        }
-        if !case.metadata.flags.contains("raw") {
-            for include in harness_include_names(&case.metadata) {
-                let key = normalize_include_name(include)?;
-                let source = self.harness_files.get(&key).ok_or_else(|| {
-                    execution_error(format!(
-                        "harness include '{include}' was not found below {}",
-                        self.harness_dir.display()
-                    ))
-                })?;
-                if let Err(err) = realm.eval(source) {
-                    return Err(execution_error(format!(
-                        "harness include '{include}' did not complete normally: {err}"
-                    )));
-                }
-            }
-        }
-        let strict_source;
-        let source = if strict {
-            strict_source = format!("\"use strict\";\n{}", case.source);
-            strict_source.as_str()
-        } else {
-            case.source.as_str()
-        };
-        if osr {
-            realm.set_osr_config(OsrConfig {
-                loop_threshold: TIER1_OSR_THRESHOLD,
-            });
-            realm.set_loop_compiler(Box::new(NumericLoopCompiler));
-            // Prelude and include loops are host scaffolding, not the case.
-            let _ = realm.take_osr_report();
-        }
-        let completion = realm.eval(source);
-        let observation = osr.then(|| osr_observation(&realm.take_osr_report()));
-        let completion = if case.metadata.flags.contains("async") {
-            async_completion_from_vm(&mut realm, completion)
-        } else {
-            completion_from_vm(completion)
-        };
-        completion.map(|completion| (completion, observation))
-    }
 }
 
 fn async_completion_from_vm(
@@ -1672,8 +1359,9 @@ impl Test262Executor for AeJsVmTest262Executor {
                 outcome: self.execute_tier0(case),
             },
             Test262Tier::Tier1BaselineJit => self.execute_tier1(case),
-            Test262Tier::Tier2FastOptimizingJit => self.execute_tier2(case),
-            Test262Tier::Tier3PeakOptimizingCompiler => self.execute_tier3(case),
+            Test262Tier::Tier2FastOptimizingJit | Test262Tier::Tier3PeakOptimizingCompiler => {
+                self.execute_optimized(case, tier)
+            }
         }
     }
 }
@@ -1754,11 +1442,28 @@ fn tier1_unavailable(message: impl Into<String>) -> Test262TierRun {
     }
 }
 
-/// Backedges a loop takes before Test262 Tier 1 asks for a compiled body.
-///
-/// Low on purpose: the matrix measures whether the loop-OSR path works on real
-/// corpus programs, not how quickly a production tier-up would fire.
-const TIER1_OSR_THRESHOLD: u32 = 8;
+fn unavailable(
+    tier: Test262Tier,
+    reason: impl fmt::Display,
+    osr: Option<Test262OsrObservation>,
+) -> Test262TierRun {
+    Test262TierRun {
+        baseline: Test262BaselineState::Unavailable,
+        osr,
+        outcome: Err(execution_error(format!(
+            "{} unavailable: {reason}",
+            tier.report_label()
+        ))),
+    }
+}
+
+fn variant_source(case: &Test262Case, strict: bool) -> Cow<'_, str> {
+    if strict {
+        Cow::Owned(format!("\"use strict\";\n{}", case.source))
+    } else {
+        Cow::Borrowed(&case.source)
+    }
+}
 
 /// Coarse, stable label for one compile-time loop refusal.
 fn refusal_label(reason: &Unsupported) -> &'static str {
@@ -1791,8 +1496,8 @@ fn osr_observation(report: &OsrReport) -> Test262OsrObservation {
     }
     Test262OsrObservation {
         compiled_loops: u64::try_from(report.loops.len()).unwrap_or(u64::MAX),
-        compiled_entries: report.entries,
-        compiled_iterations: report.iterations,
+        compiled_entries: report.entries.saturating_sub(report.emulated_iterations),
+        compiled_iterations: report.iterations.saturating_sub(report.emulated_iterations),
         emulated_iterations: report.emulated_iterations,
         deopts: u64::try_from(report.deopts.len()).unwrap_or(u64::MAX),
         refusals,
@@ -2096,6 +1801,17 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "host-gc-required" => Some("a host-exposed GC hook is absent"),
         _ => None,
     }
+}
+
+fn unavailable_capability(case: &Test262Case) -> Option<String> {
+    for feature in &case.metadata.features {
+        if let Some(reason) = unsupported_feature(feature) {
+            return Some(format!("feature '{feature}' is unavailable: {reason}"));
+        }
+    }
+    unsupported_source_capability(case).map(|name| {
+        format!("host or engine capability '{name}' referenced by the test is unavailable")
+    })
 }
 
 fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
@@ -2753,6 +2469,37 @@ assert.sameValue(eval('1 + 2'), 3);
     }
 
     #[test]
+    fn tier1_numeric_returns_require_execution_in_each_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("tier1-callback")?;
+        let executor = fixture.executor()?;
+        for (body, expected) in [
+            (
+                "assert.sameValue([11].map(above)[0], true);",
+                Test262BaselineState::Emitted,
+            ),
+            ("[].map(above);", Test262BaselineState::Deoptimized),
+            ("[10.5].map(above);", Test262BaselineState::Deoptimized),
+            (
+                "if ((function(){return this;})()) above(11);",
+                Test262BaselineState::Deoptimized,
+            ),
+            (
+                "if (!(function(){return this;})()) above(11);",
+                Test262BaselineState::Deoptimized,
+            ),
+        ] {
+            let test = case(&format!(
+                "/*---\ndescription: numeric callback\n---*/\nfunction above(v) {{ return v > 10; }} {body}"
+            ))?;
+            let run = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
+            assert_eq!(run.outcome, Ok(JsCompletion::Normal), "{body}");
+            assert_eq!(run.baseline, expected, "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tier2_guarded_region_is_evidence_only_when_it_runs() -> Result<(), Box<dyn std::error::Error>>
     {
         let fixture = Fixture::new("tier2-region")?;
@@ -2882,6 +2629,137 @@ assert.sameValue(eval('1 + 2'), 3);
         let json = test262_parity_matrix_json(&matrix);
         assert!(json.contains("\"osr\": 1"), "{json}");
         assert!(json.contains("\"osr_passed\": 1"), "{json}");
+        Ok(())
+    }
+
+    #[test]
+    fn all_compilers_require_valid_harness_and_features() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("tier-gates")?;
+        let executor = fixture.executor()?;
+        for condition in ["includes: [absent.js]", "features: [host-gc-required]"] {
+            let test = case(&format!(
+                "/*---\ndescription: required capability\n{condition}\n---*/\n20 + 22;"
+            ))?;
+            for tier in Test262Tier::ALL {
+                let run = executor.execute_detailed(tier, &test);
+                assert!(run.outcome.is_err(), "{tier:?}: {run:?}");
+                assert!(!matches!(
+                    run.baseline,
+                    Test262BaselineState::Emitted | Test262BaselineState::Osr
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_helper_before_a_runtime_throw_preserves_negative_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("native-throw")?;
+        let executor = fixture.executor()?;
+        let test = case(
+            "/*---\ndescription: throws after native add\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nfunction add(a,b){return a+b;} assert.sameValue(add(20,22),42); throw new TypeError();",
+        )?;
+        for tier in [
+            Test262Tier::Tier1BaselineJit,
+            Test262Tier::Tier2FastOptimizingJit,
+            Test262Tier::Tier3PeakOptimizingCompiler,
+        ] {
+            let run = executor.execute_detailed(tier, &test);
+            assert_eq!(run.baseline, Test262BaselineState::Emitted, "{run:?}");
+            assert!(
+                matches!(run.outcome, Ok(JsCompletion::Throw {ref error_type, ..}) if error_type == "TypeError"),
+                "{run:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peak_loops_execute_alongside_a_dormant_guarded_region()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("peak-osr")?;
+        let executor = fixture.executor()?;
+        let test = case(
+            "/*---\ndescription: peak loop\n---*/\n\
+            function dormant(x) { return x + 1; }\n\
+            var s = 0, i = 0;\n\
+            while (i < 32) { s = s + (1e30 % 3); i = i + 1; }\n\
+            assert.sameValue(s, (1e30 % 3) * 32);",
+        )?;
+        let baseline = executor.execute_detailed(Test262Tier::Tier1BaselineJit, &test);
+        assert_eq!(
+            baseline.baseline,
+            Test262BaselineState::Deoptimized,
+            "{baseline:?}"
+        );
+        let run = executor.execute_detailed(Test262Tier::Tier3PeakOptimizingCompiler, &test);
+        let observed = run.osr.as_ref().ok_or("missing peak observation")?;
+        if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            assert_ne!(run.baseline, Test262BaselineState::Osr);
+            assert_eq!(observed.compiled_iterations, 0);
+            assert_eq!(observed.emulated_iterations, 48);
+            return Ok(());
+        }
+        assert_eq!(run.baseline, Test262BaselineState::Osr, "{run:?}");
+        assert_eq!(run.outcome, Ok(JsCompletion::Normal));
+        assert_eq!(observed.compiled_iterations, 48);
+        assert_eq!(observed.emulated_iterations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn harness_loops_do_not_supply_native_case_evidence() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("osr-harness")?;
+        fixture.write(
+            "harness/loop.js",
+            "function helper() { var i = 0; while (i < 32) { i = i + 1; } return i; }",
+        )?;
+        let executor = fixture.executor()?;
+        let test = case("/*---\ndescription: harness loop\nincludes: [loop.js]\n---*/\nhelper();")?;
+        for tier in [
+            Test262Tier::Tier1BaselineJit,
+            Test262Tier::Tier3PeakOptimizingCompiler,
+        ] {
+            let run = executor.execute_detailed(tier, &test);
+            assert_eq!(run.osr.ok_or("missing observation")?.compiled_entries, 0);
+            assert!(matches!(
+                run.baseline,
+                Test262BaselineState::Deoptimized | Test262BaselineState::Unavailable
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_native_strictness_variant_does_not_pass() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("osr-strict")?;
+        let executor = fixture.executor()?;
+        let test = case(
+            "/*---\ndescription: sloppy loop only\n---*/\n\
+            function f() { if (this === undefined) return; var i = 0; while (i < 32) { i = i + 1; } } f();",
+        )?;
+        for tier in [
+            Test262Tier::Tier1BaselineJit,
+            Test262Tier::Tier3PeakOptimizingCompiler,
+        ] {
+            let run = executor.execute_detailed(tier, &test);
+            let observation = run.osr.as_ref().ok_or("missing observation")?;
+            assert_eq!(
+                observation.compiled_iterations + observation.emulated_iterations,
+                24
+            );
+            assert!(
+                matches!(
+                    run.baseline,
+                    Test262BaselineState::Deoptimized | Test262BaselineState::Unavailable
+                ),
+                "{run:?}"
+            );
+        }
         Ok(())
     }
 

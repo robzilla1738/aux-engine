@@ -5,8 +5,12 @@
 //! `sign`, and `verify` call [`ae_storage::crypto::hmac_sign`] and
 //! [`ae_storage::crypto::hmac_verify`]. AES-GCM, AES-CBC, and AES-CTR
 //! `importKey`, `generateKey`, `exportKey`, `encrypt`, and `decrypt` call the
-//! matching `ae_storage::crypto` primitives. `exportKey` returns raw bytes
-//! only, and only when the key is extractable.
+//! matching `ae_storage::crypto` primitives. Extractable AES and HMAC keys
+//! support both raw and JSON Web Key formats. Ed25519, X25519 and ECDSA
+//! P-256 use raw or SPKI for public keys, PKCS#8 for private keys, and
+//! JSON Web Keys for either type.
+//! `iter_index` holds usages and extractability on a branded key. Export
+//! never reads these permissions from script-visible properties.
 //! `getRandomValues` and `randomUUID`
 //! draw from the operating-system random source. HKDF and PBKDF2 `deriveBits`
 //! call [`ae_storage::crypto::hkdf_derive`] and
@@ -25,6 +29,10 @@
 //! That field is not a JavaScript property, so a non-extractable key does not
 //! expose key material, and the bytes travel with the cell instead of an
 //! external handle the buffer finalizer would not recognize.
+
+mod curves;
+mod jwk;
+pub(super) use curves::Curve;
 
 use std::io::Read;
 use std::num::NonZeroU32;
@@ -94,10 +102,10 @@ const USE_WRAP: u32 = 16;
 const USE_UNWRAP: u32 = 32;
 pub(super) const USE_DERIVE_BITS: u32 = 64;
 pub(super) const USE_DERIVE_KEY: u32 = 128;
-/// `func_id` of an Ed25519 private seed.
-const ED25519_PRIVATE: u32 = 1;
-/// `func_id` of an Ed25519 public key.
-const ED25519_PUBLIC: u32 = 2;
+const EXTRACTABLE: u32 = 1 << 8;
+/// Internal type tags for Ed25519, X25519, and ECDSA keys.
+pub(super) const CURVE_PRIVATE: u32 = 1;
+pub(super) const CURVE_PUBLIC: u32 = 2;
 
 /// `getRandomValues` refuses views larger than this many bytes.
 ///
@@ -362,8 +370,7 @@ fn random_uuid<'gc>(
 
 /// `SubtleCrypto.importKey(format, keyData, algorithm, extractable, keyUsages)`.
 ///
-/// The implemented path is raw HMAC with SHA-256, SHA-384, or SHA-512. The
-/// returned key is a non-extractable object when `extractable` is false.
+/// Spec: Web Cryptography Level 2 §14.3.9.
 fn import_key<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -381,17 +388,33 @@ fn import_key<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
+        let format = key_format(vm, format)?;
+        // Dictionary conversion precedes the keyUsages sequence. A
+        // BufferSource is copied after argument conversion, but before
+        // any algorithm getters can mutate the input.
+        let jwk = if format == KeyFormat::Jwk {
+            Some(jwk::snapshot(vm, key_data)?)
+        } else {
+            None
+        };
+        let extractable = vm.to_boolean(extractable)?;
+        let usages = &key_usages(vm, usages)?;
+        let data = match jwk {
+            Some(key) => ImportData::Jwk(Box::new(key)),
+            None => {
+                let bytes = buffer_source(vm, key_data, "import")?.ok_or_else(|| {
+                    vm.type_error("SubtleCrypto.importKey requires a BufferSource")
+                })?;
+                ImportData::Bytes(format, bytes)
+            }
+        };
         let name = algorithm_name(vm, algorithm)?;
         if let Some(canonical) = aes_algorithm(&name) {
-            return import_aes(
-                vm,
-                format,
-                key_data,
-                algorithm,
-                extractable,
-                usages,
-                canonical,
-            );
+            let uses = secret_usages(vm, usages, canonical)?;
+            let bytes =
+                import_secret_bytes(vm, data, jwk::Algorithm::Aes(canonical), extractable, uses)?;
+            let bits = aes_key_length(vm, &bytes, canonical)?;
+            return new_aes_key(vm, &bytes, bits, extractable, uses, canonical);
         }
         if name.eq_ignore_ascii_case("HKDF") || name.eq_ignore_ascii_case("PBKDF2") {
             let canonical = if name.eq_ignore_ascii_case("HKDF") {
@@ -399,50 +422,21 @@ fn import_key<'gc>(
             } else {
                 "PBKDF2"
             };
-            return import_derivation_key(vm, format, key_data, extractable, usages, canonical);
+            return import_derivation_key(vm, data, extractable, usages, canonical);
         }
-        if name.eq_ignore_ascii_case("Ed25519") {
-            return import_ed25519(vm, format, key_data, extractable, usages);
-        }
-        if name.eq_ignore_ascii_case("X25519") {
-            return super::subtle_agree::import_x25519(vm, format, key_data, extractable, usages);
-        }
-        if name.eq_ignore_ascii_case("ECDSA") {
-            return super::subtle_agree::import_ecdsa(
-                vm,
-                format,
-                key_data,
-                algorithm,
-                extractable,
-                usages,
-            );
+        if let Some(curve) = Curve::normalize(vm, &name, algorithm)? {
+            return curve.import(vm, data, extractable, usages);
         }
         if name.eq_ignore_ascii_case("RSA-OAEP") {
-            return super::subtle_agree::import_rsa_oaep(
-                vm,
-                format,
-                key_data,
-                algorithm,
-                extractable,
-                usages,
-            );
+            return super::subtle_agree::import_rsa_oaep(vm, data, algorithm, extractable, usages);
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
         }
-        let hash = hmac_import_hash(vm, algorithm)?;
+        let hash = hmac_hash_parameter(vm, algorithm)?;
         let requested = optional_hmac_length(vm, algorithm)?;
-        let format = key_format(vm, format)?;
-        if format != KeyFormat::Raw {
-            return reject_named(
-                vm,
-                "NotSupportedError",
-                "HMAC import only supports raw keys",
-            );
-        }
-        let Some(data) = buffer_source(vm, key_data, "import")? else {
-            return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
-        };
+        let uses = secret_usages(vm, usages, "HMAC")?;
+        let data = import_secret_bytes(vm, data, jwk::Algorithm::Hmac(hash), extractable, uses)?;
         let (bytes, bits) = match take_key_material(&data, requested) {
             Ok(taken) => taken,
             Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
@@ -450,9 +444,7 @@ fn import_key<'gc>(
                 return reject_named(vm, "DataError", "HMAC key length is not valid");
             }
         };
-        let uses = hmac_usages(vm, usages)?;
-        let extractable = vm.to_boolean(extractable)?;
-        new_hmac_key(vm, &bytes, hash, bits, extractable, &uses)
+        new_hmac_key(vm, &bytes, hash, bits, extractable, uses)
     })
 }
 
@@ -596,16 +588,16 @@ fn normalize_digest(name: &str) -> Option<DigestAlgorithm> {
     }
 }
 
-pub(super) fn hmac_import_hash<'gc>(
+pub(super) fn hmac_hash_parameter<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
 ) -> Result<SecureHashAlgorithm, Fail<'gc>> {
     if !vm.is_object(algorithm)? {
-        return Err(vm.type_error("HmacImportParams is missing a hash"));
+        return Err(vm.type_error("HMAC parameters are missing a hash"));
     }
     let hash = vm.get_str(algorithm, "hash")?;
     if vm.is_undefined(hash) {
-        return Err(vm.type_error("HmacImportParams is missing a hash"));
+        return Err(vm.type_error("HMAC parameters are missing a hash"));
     }
     let name = algorithm_name(vm, hash)?;
     match name.to_ascii_lowercase().as_str() {
@@ -616,7 +608,7 @@ pub(super) fn hmac_import_hash<'gc>(
     }
 }
 
-pub(super) fn optional_hmac_length<'gc>(
+fn optional_hmac_length<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
 ) -> Result<Option<u32>, Fail<'gc>> {
@@ -664,55 +656,87 @@ pub(super) fn key_format<'gc>(
     }
 }
 
-pub(super) struct HmacUsages {
-    sign: bool,
-    verify: bool,
-    names: Vec<&'static str>,
+/// Spec: Web Cryptography Level 2 §9, §14.3.9. Normalize the requested
+/// operations into the order of the KeyUsage enum, with no duplicates.
+const KEY_USAGES: [(&str, u32); 8] = [
+    ("encrypt", USE_ENCRYPT),
+    ("decrypt", USE_DECRYPT),
+    ("sign", USE_SIGN),
+    ("verify", USE_VERIFY),
+    ("deriveKey", USE_DERIVE_KEY),
+    ("deriveBits", USE_DERIVE_BITS),
+    ("wrapKey", USE_WRAP),
+    ("unwrapKey", USE_UNWRAP),
+];
+
+fn usage_names(bits: u32) -> Vec<&'static str> {
+    KEY_USAGES
+        .iter()
+        .filter_map(|&(name, flag)| (bits & flag != 0).then_some(name))
+        .collect()
 }
 
-pub(super) fn hmac_usages<'gc>(
+pub(super) fn secret_usages<'gc>(
     vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
-) -> Result<HmacUsages, Fail<'gc>> {
-    if !vm.is_object(usages)? {
-        return Err(vm.type_error("keyUsages must be a sequence"));
-    }
-    let length_value = vm.get_str(usages, "length")?;
-    let length = vm.to_number(length_value)?;
-    let count = crate::value::to_uint32(length);
-    let mut parsed = HmacUsages {
-        sign: false,
-        verify: false,
-        names: Vec::new(),
+    usages: &[String],
+    name: &str,
+) -> Result<u32, Fail<'gc>> {
+    let allowed = match name {
+        "HMAC" => USE_SIGN | USE_VERIFY,
+        "AES-KW" => USE_WRAP | USE_UNWRAP,
+        _ => USE_ENCRYPT | USE_DECRYPT,
     };
-    for index in 0..count {
-        let item = vm.get_index(usages, index)?;
-        let usage = vm.to_string(item)?;
-        match usage.as_str() {
-            "sign" if parsed.sign => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "sign" => {
-                parsed.sign = true;
-                parsed.names.push("sign");
-            }
-            "verify" if parsed.verify => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "verify" => {
-                parsed.verify = true;
-                parsed.names.push("verify");
-            }
-            "encrypt" | "decrypt" | "deriveKey" | "deriveBits" | "wrapKey" | "unwrapKey" => {
-                return reject_named(vm, "SyntaxError", "HMAC key usage must be sign or verify");
-            }
-            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
+    let mut bits = 0;
+    for usage in usages {
+        let Some(&(_, bit)) = KEY_USAGES
+            .iter()
+            .find(|&&(label, _)| label == usage.as_str())
+        else {
+            return Err(vm.type_error("Key usage is not a recognized KeyUsage"));
+        };
+        if allowed == (USE_ENCRYPT | USE_DECRYPT) && bit & (USE_WRAP | USE_UNWRAP) != 0 {
+            return reject_named(
+                vm,
+                "NotSupportedError",
+                &format!("{name} wrapping is not implemented"),
+            );
         }
+        if allowed & bit == 0 {
+            return reject_named(vm, "SyntaxError", &format!("Invalid {name} key usage"));
+        }
+        bits |= bit;
     }
-    if !parsed.sign && !parsed.verify {
-        return reject_named(vm, "SyntaxError", "HMAC key usages must not be empty");
+    if bits == 0 {
+        return reject_named(
+            vm,
+            "SyntaxError",
+            &format!("{name} key usages must not be empty"),
+        );
     }
-    Ok(parsed)
+    Ok(bits)
+}
+
+pub(super) enum ImportData {
+    Bytes(KeyFormat, Vec<u8>),
+    Jwk(Box<jwk::JsonWebKey>),
+}
+
+fn import_secret_bytes<'gc>(
+    vm: &mut Interp<'gc>,
+    data: ImportData,
+    algorithm: jwk::Algorithm,
+    extractable: bool,
+    usages: u32,
+) -> Result<Vec<u8>, Fail<'gc>> {
+    match data {
+        ImportData::Bytes(KeyFormat::Raw, bytes) => Ok(bytes),
+        ImportData::Jwk(key) => jwk::import(vm, &key, algorithm, extractable, usages),
+        ImportData::Bytes(..) => reject_named(
+            vm,
+            "NotSupportedError",
+            "Secret keys require raw or jwk format",
+        ),
+    }
 }
 
 pub(super) enum KeyCut {
@@ -784,87 +808,39 @@ pub(super) fn new_hmac_key<'gc>(
     hash: SecureHashAlgorithm,
     bits: u32,
     extractable: bool,
-    usages: &HmacUsages,
+    usages: u32,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let object = vm.new_object()?;
-    let Some(cell) = object.cell() else {
-        return Err(host("CryptoKey allocation returned no cell"));
-    };
-    let encoded = encode_hex(bytes);
     let hash_id = match hash {
         SecureHashAlgorithm::Sha256 => HASH_SHA_256,
         SecureHashAlgorithm::Sha384 => HASH_SHA_384,
         SecureHashAlgorithm::Sha512 => HASH_SHA_512,
     };
-    let mut usage_bits = 0_u32;
-    if usages.sign {
-        usage_bits |= USE_SIGN;
-    }
-    if usages.verify {
-        usage_bits |= USE_VERIFY;
-    }
-    vm.scope
-        .mutate_cell(cell, |object, _| {
-            object.primitive_id = KEY_BRAND;
-            object.func_id = hash_id;
-            object.iter_index = usage_bits;
-            "HMAC".clone_into(&mut object.name);
-            object.text = encoded;
-        })
-        .map_err(fail_gc)?;
-
-    let type_name = vm.new_string("secret")?;
-    vm.def_val(
-        cell,
-        &PKey::Str("type".to_owned()),
-        type_name,
-        false,
-        true,
-        true,
+    let key = install_named_key(
+        vm,
+        "HMAC",
+        bytes,
+        usages,
+        hash_id,
+        extractable,
+        "secret",
+        &usage_names(usages),
     )?;
-    vm.def_val(
-        cell,
-        &PKey::Str("extractable".to_owned()),
-        Val::bool(extractable),
-        false,
-        true,
-        true,
-    )?;
-
-    let algorithm = vm.new_object()?;
-    let hmac_name = vm.new_string("HMAC")?;
-    vm.create_data_str(algorithm, "name", hmac_name)?;
+    let algorithm = vm.get_str(key, "algorithm")?;
     vm.create_data_str(algorithm, "length", Val::number(f64::from(bits)))?;
     let hash_object = vm.new_object()?;
     let hash_name = vm.new_string(hash_label(hash))?;
     vm.create_data_str(hash_object, "name", hash_name)?;
     vm.create_data_str(algorithm, "hash", hash_object)?;
-    vm.def_val(
-        cell,
-        &PKey::Str("algorithm".to_owned()),
-        algorithm,
-        false,
-        true,
-        true,
-    )?;
+    Ok(key)
+}
 
-    let list = vm.new_array()?;
-    for (index, name) in usages.names.iter().enumerate() {
-        let index = u32::try_from(index).map_err(|_| host("too many key usages"))?;
-        let usage_name = vm.new_string(name)?;
-        vm.create_data_index(list, index, usage_name)?;
+fn hmac_hash(id: u32) -> Result<SecureHashAlgorithm, &'static str> {
+    match id {
+        HASH_SHA_256 => Ok(SecureHashAlgorithm::Sha256),
+        HASH_SHA_384 => Ok(SecureHashAlgorithm::Sha384),
+        HASH_SHA_512 => Ok(SecureHashAlgorithm::Sha512),
+        _ => Err("HMAC key hash is corrupt"),
     }
-    vm.def_val(
-        cell,
-        &PKey::Str("usages".to_owned()),
-        list,
-        false,
-        true,
-        true,
-    )?;
-    let tag = vm.new_string("CryptoKey")?;
-    vm.def_val(cell, &PKey::Sym(SYM_TO_STRING_TAG), tag, false, false, true)?;
-    Ok(object)
 }
 
 fn hash_label(hash: SecureHashAlgorithm) -> &'static str {
@@ -898,14 +874,8 @@ fn load_hmac_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<LoadedHmac,
     if name != "HMAC" {
         return reject_named(vm, "InvalidAccessError", "CryptoKey algorithm is not HMAC");
     }
-    let hash = match hash_id {
-        HASH_SHA_256 => SecureHashAlgorithm::Sha256,
-        HASH_SHA_384 => SecureHashAlgorithm::Sha384,
-        HASH_SHA_512 => SecureHashAlgorithm::Sha512,
-        _ => return Err(host("HMAC key hash is corrupt")),
-    };
     Ok(LoadedHmac {
-        hash,
+        hash: hmac_hash(hash_id).map_err(host)?,
         bytes: decode_hex(&text).map_err(host)?,
         sign: usages & USE_SIGN != 0,
         verify: usages & USE_VERIFY != 0,
@@ -1027,9 +997,6 @@ fn wrap_aes_kw<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let format = key_format(vm, format)?;
     let secret = load_secret_key(vm, key)?;
-    if !secret.extractable {
-        return reject_named(vm, "InvalidAccessError", "CryptoKey is not extractable");
-    }
     if !matches!(format, KeyFormat::Raw) {
         return reject_named(vm, "NotSupportedError", "AES-KW only wraps raw keys");
     }
@@ -1094,6 +1061,7 @@ fn unwrap_aes_kw<'gc>(
     usages: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let format = key_format(vm, format)?;
+    let usages = &key_usages(vm, usages)?;
     if !matches!(format, KeyFormat::Raw) {
         return reject_named(vm, "NotSupportedError", "AES-KW only unwraps raw keys");
     }
@@ -1128,27 +1096,24 @@ fn import_unwrapped<'gc>(
     bytes: &[u8],
     algorithm: Val<'gc>,
     extractable: bool,
-    usages: Val<'gc>,
+    usages: &[String],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let name = algorithm_name(vm, algorithm)?;
     if let Some(canonical) = aes_algorithm(&name) {
-        let bits = u32::try_from(bytes.len().saturating_mul(8)).unwrap_or(0);
-        if !matches!(bits, 128 | 192 | 256) {
-            return reject_named(vm, "DataError", "Unwrapped AES key has a bad length");
-        }
-        let uses = aes_usages(vm, usages, canonical)?;
-        return new_aes_key(vm, bytes, bits, extractable, &uses, canonical);
+        let bits = aes_key_length(vm, bytes, canonical)?;
+        let uses = secret_usages(vm, usages, canonical)?;
+        return new_aes_key(vm, bytes, bits, extractable, uses, canonical);
     }
     if name.eq_ignore_ascii_case("HMAC") {
-        let hash = hmac_import_hash(vm, algorithm)?;
+        let hash = hmac_hash_parameter(vm, algorithm)?;
         let requested = optional_hmac_length(vm, algorithm)?;
         let (material, material_bits) = match take_key_material(bytes, requested) {
             Ok(taken) => taken,
             Err(KeyCut::Overflow) => return Err(host("HMAC key is too large")),
             Err(_) => return reject_named(vm, "DataError", "HMAC key length is not valid"),
         };
-        let uses = hmac_usages(vm, usages)?;
-        return new_hmac_key(vm, &material, hash, material_bits, extractable, &uses);
+        let uses = secret_usages(vm, usages, "HMAC")?;
+        return new_hmac_key(vm, &material, hash, material_bits, extractable, uses);
     }
     reject_named(
         vm,
@@ -1159,9 +1124,7 @@ fn import_unwrapped<'gc>(
 
 /// `SubtleCrypto.exportKey(format, key)`.
 ///
-/// Spec: Web Cryptography API Level 2 §14.3.9. HMAC and AES secret keys export
-/// their raw bytes when `extractable` is true. `pkcs8`, `spki`, and `jwk` are
-/// recognized and rejected. Any other format is a `TypeError`.
+/// Spec: Web Cryptography Level 2 §14.3.10.
 fn export_key<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -1175,10 +1138,10 @@ fn export_key<'gc>(
     if !is_subtle(vm, this)? {
         return Err(vm.type_error("Illegal invocation"));
     }
-    promise_of(vm, |vm| export_key_bytes(vm, format, key))
+    promise_of(vm, |vm| export_key_data(vm, format, key))
 }
 
-fn export_key_bytes<'gc>(
+fn export_key_data<'gc>(
     vm: &mut Interp<'gc>,
     format: Val<'gc>,
     key: Val<'gc>,
@@ -1188,15 +1151,13 @@ fn export_key_bytes<'gc>(
         return Ok(exported);
     }
     let loaded = load_secret_key(vm, key)?;
-    if !loaded.extractable {
-        return reject_named(vm, "InvalidAccessError", "CryptoKey is not extractable");
-    }
     match format {
         KeyFormat::Raw => {
             let buffer = new_array_buffer(vm, loaded.bytes)?;
             Ok(Val::from_cell(buffer))
         }
-        KeyFormat::Pkcs8 | KeyFormat::Spki | KeyFormat::Jwk => reject_named(
+        KeyFormat::Jwk => jwk::export(vm, &loaded),
+        KeyFormat::Pkcs8 | KeyFormat::Spki => reject_named(
             vm,
             "NotSupportedError",
             "Key export format is not supported",
@@ -1206,33 +1167,32 @@ fn export_key_bytes<'gc>(
 
 struct SecretKeyBytes {
     bytes: Vec<u8>,
-    extractable: bool,
+    name: String,
+    func_id: u32,
+    usages: u32,
 }
 
-/// Raw bytes of an HMAC or AES `CryptoKey`, plus its `extractable` flag.
+/// Spec: Web Cryptography Level 2 §14.3.10 and §14.3.11. Only the
+/// internal slot authorizes export, including export for wrapping.
+pub(super) fn require_extractable<'gc>(vm: &mut Interp<'gc>, flags: u32) -> Result<(), Fail<'gc>> {
+    if flags & EXTRACTABLE == 0 {
+        return reject_named(vm, "InvalidAccessError", "CryptoKey is not extractable");
+    }
+    Ok(())
+}
+
 fn load_secret_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<SecretKeyBytes, Fail<'gc>> {
-    let Some(cell) = key.cell() else {
-        return Err(vm.type_error("CryptoKey is required"));
-    };
-    if vm.kind(cell)? != KIND_ORDINARY {
-        return Err(vm.type_error("CryptoKey is required"));
+    let (name, func_id, usages, text) = load_branded_key_id(vm, key)?;
+    require_extractable(vm, usages)?;
+    if name == "Ed25519" && func_id == CURVE_PRIVATE {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "A private key cannot be exported as raw",
+        );
     }
-    let (brand, name, text) = {
-        let object = vm.scope.get(cell).map_err(fail_gc)?;
-        (
-            object.primitive_id,
-            object.name.clone(),
-            object.text.clone(),
-        )
-    };
-    if brand != KEY_BRAND {
-        return Err(vm.type_error("CryptoKey is required"));
-    }
-    if name != "HMAC"
+    if !matches!(name.as_str(), "HMAC" | "HKDF" | "PBKDF2" | "Ed25519")
         && aes_algorithm(&name).is_none()
-        && name != "HKDF"
-        && name != "PBKDF2"
-        && name != "Ed25519"
     {
         return reject_named(
             vm,
@@ -1240,18 +1200,17 @@ fn load_secret_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<SecretKey
             "CryptoKey algorithm cannot be exported",
         );
     }
-    let extractable_value = vm.get_str(key, "extractable")?;
-    let extractable = vm.to_boolean(extractable_value)?;
     Ok(SecretKeyBytes {
         bytes: decode_hex(&text).map_err(host)?,
-        extractable,
+        name,
+        func_id,
+        usages,
     })
 }
 
 /// `SubtleCrypto.generateKey(algorithm, extractable, keyUsages)`.
 ///
-/// Spec: Web Cryptography API Level 2 §14.3.6 and §28–§29 AES key generation.
-/// AES-GCM, AES-CBC, and AES-CTR share `AesKeyGenParams`.
+/// Spec: Web Cryptography Level 2 §§14.3.6, 27.7.3, 28.4.3, 29.4.3, 30.3.3, 31.6.3.
 fn generate_key<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -1267,12 +1226,21 @@ fn generate_key<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
+        let usages = &key_usages(vm, usages)?;
         let name = algorithm_name(vm, algorithm)?;
-        if name.eq_ignore_ascii_case("X25519") {
-            return super::subtle_agree::generate_x25519(vm, extractable, usages);
+        let extractable = vm.to_boolean(extractable)?;
+        if let Some(curve) = Curve::normalize(vm, &name, algorithm)? {
+            return curve.generate(vm, extractable, usages);
         }
-        if name.eq_ignore_ascii_case("ECDSA") {
-            return super::subtle_agree::generate_ecdsa(vm, algorithm, extractable, usages);
+        if name.eq_ignore_ascii_case("HMAC") {
+            let hash = hmac_hash_parameter(vm, algorithm)?;
+            let uses = secret_usages(vm, usages, "HMAC")?;
+            let bits = hmac_bit_length(vm, algorithm, hash)?;
+            if bits == 0 {
+                return reject_named(vm, "OperationError", "HMAC length must be positive");
+            }
+            let bytes = generate_secret(vm, bits)?;
+            return new_hmac_key(vm, &bytes, hash, bits, extractable, uses);
         }
         let Some(canonical) = aes_algorithm(&name) else {
             return reject_named(
@@ -1281,23 +1249,43 @@ fn generate_key<'gc>(
                 "Unrecognized key generation algorithm",
             );
         };
-        generate_aes(vm, algorithm, extractable, usages, canonical)
+        let bits = aes_generation_length(vm, algorithm)?;
+        let uses = secret_usages(vm, usages, canonical)?;
+        let bytes = generate_secret(vm, bits)?;
+        new_aes_key(vm, &bytes, bits, extractable, uses, canonical)
     })
 }
 
-fn generate_aes<'gc>(
+/// Spec: Web Cryptography Level 2 §§31.6.3, 31.6.6. Both generateKey
+/// and deriveKey default to the hash block size, not its digest length.
+pub(super) fn hmac_bit_length<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-    name: &'static str,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let bits = aes_generation_length(vm, algorithm)?;
-    let uses = aes_usages(vm, usages, name)?;
-    let extractable = vm.to_boolean(extractable)?;
-    let mut bytes = vec![0_u8; (bits / 8) as usize];
-    fill_os_random(&mut bytes).map_err(host)?;
-    new_aes_key(vm, &bytes, bits, extractable, &uses, name)
+    hash: SecureHashAlgorithm,
+) -> Result<u32, Fail<'gc>> {
+    match optional_hmac_length(vm, algorithm)? {
+        Some(bits) => Ok(bits),
+        None => Ok(match hash {
+            SecureHashAlgorithm::Sha256 => 512,
+            SecureHashAlgorithm::Sha384 | SecureHashAlgorithm::Sha512 => 1024,
+        }),
+    }
+}
+
+fn generate_secret<'gc>(vm: &mut Interp<'gc>, bits: u32) -> Result<Vec<u8>, Fail<'gc>> {
+    let size = usize::try_from(bits.div_ceil(8)).map_err(|_| host("Key size overflow"))?;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return reject_named(vm, "OperationError", "Could not allocate key material");
+    }
+    bytes.resize(size, 0);
+    if let Err(reason) = fill_os_random(&mut bytes) {
+        return reject_named(vm, "OperationError", &reason);
+    }
+    if let Some(last) = bytes.last_mut() {
+        *last &= 0xff_u8 << ((8 - bits % 8) % 8);
+    }
+    Ok(bytes)
 }
 
 /// `AesKeyGenParams.length`. 128, 192, or 256 are the only AES widths.
@@ -1431,50 +1419,6 @@ fn aes_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
     }
 }
 
-/// Raw AES `importKey` for `AES-GCM` and `AES-CBC`.
-///
-/// Spec: Web Cryptography API Level 2 §28.4.4 and §29.4.4. The key is 128,
-/// 192, or 256 bits. A dictionary `length` must match those bits. Usages are
-/// `encrypt` and `decrypt`.
-fn import_aes<'gc>(
-    vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key_data: Val<'gc>,
-    algorithm: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-    name: &'static str,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let format = key_format(vm, format)?;
-    if format != KeyFormat::Raw {
-        return reject_named(
-            vm,
-            "NotSupportedError",
-            &format!("{name} import only supports raw keys"),
-        );
-    }
-    let Some(data) = buffer_source(vm, key_data, "import")? else {
-        return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
-    };
-    let (bytes, bits) = aes_key_material(vm, &data, name)?;
-    if vm.is_object(algorithm)? {
-        let length_value = vm.get_str(algorithm, "length")?;
-        if !vm.is_undefined(length_value) {
-            let number = vm.to_number(length_value)?;
-            if number != f64::from(bits) {
-                return reject_named(
-                    vm,
-                    "DataError",
-                    &format!("{name} length does not match the key"),
-                );
-            }
-        }
-    }
-    let uses = aes_usages(vm, usages, name)?;
-    let extractable = vm.to_boolean(extractable)?;
-    new_aes_key(vm, &bytes, bits, extractable, &uses, name)
-}
-
 /// `SubtleCrypto` AES-CBC encrypt or decrypt.
 ///
 /// Spec: Web Cryptography API Level 2 §28.4. The `iv` is 16 bytes. Padding
@@ -1597,11 +1541,7 @@ fn aes_ctr_parameters<'gc>(
     Ok((counter, number as u32))
 }
 
-fn aes_key_material<'gc>(
-    vm: &mut Interp<'gc>,
-    data: &[u8],
-    name: &str,
-) -> Result<(Vec<u8>, u32), Fail<'gc>> {
+fn aes_key_length<'gc>(vm: &mut Interp<'gc>, data: &[u8], name: &str) -> Result<u32, Fail<'gc>> {
     let bits = match data.len() {
         16 => 128,
         24 => 192,
@@ -1614,15 +1554,7 @@ fn aes_key_material<'gc>(
             );
         }
     };
-    Ok((data.to_vec(), bits))
-}
-
-pub(super) struct AesUsages {
-    encrypt: bool,
-    decrypt: bool,
-    wrap: bool,
-    unwrap: bool,
-    names: Vec<&'static str>,
+    Ok(bits)
 }
 
 struct LoadedAes {
@@ -1633,175 +1565,27 @@ struct LoadedAes {
     unwrap: bool,
 }
 
-pub(super) fn aes_usages<'gc>(
-    vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
-    name: &str,
-) -> Result<AesUsages, Fail<'gc>> {
-    if !vm.is_object(usages)? {
-        return Err(vm.type_error("keyUsages must be a sequence"));
-    }
-    let length_value = vm.get_str(usages, "length")?;
-    let length = vm.to_number(length_value)?;
-    let count = crate::value::to_uint32(length);
-    let mut parsed = AesUsages {
-        encrypt: false,
-        decrypt: false,
-        wrap: false,
-        unwrap: false,
-        names: Vec::new(),
-    };
-    for index in 0..count {
-        let item = vm.get_index(usages, index)?;
-        let usage = vm.to_string(item)?;
-        match usage.as_str() {
-            "encrypt" | "decrypt" if name == "AES-KW" => {
-                return reject_named(
-                    vm,
-                    "SyntaxError",
-                    "AES-KW key usage must be wrapKey or unwrapKey",
-                );
-            }
-            "encrypt" if parsed.encrypt => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "encrypt" => {
-                parsed.encrypt = true;
-                parsed.names.push("encrypt");
-            }
-            "decrypt" if parsed.decrypt => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "decrypt" => {
-                parsed.decrypt = true;
-                parsed.names.push("decrypt");
-            }
-            "wrapKey" if name == "AES-KW" && parsed.wrap => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "wrapKey" if name == "AES-KW" => {
-                parsed.wrap = true;
-                parsed.names.push("wrapKey");
-            }
-            "unwrapKey" if name == "AES-KW" && parsed.unwrap => {
-                return reject_named(vm, "SyntaxError", "Duplicate key usage");
-            }
-            "unwrapKey" if name == "AES-KW" => {
-                parsed.unwrap = true;
-                parsed.names.push("unwrapKey");
-            }
-            "wrapKey" | "unwrapKey" => {
-                return reject_named(
-                    vm,
-                    "NotSupportedError",
-                    &format!("{name} wrapKey is not implemented"),
-                );
-            }
-            "sign" | "verify" | "deriveKey" | "deriveBits" => {
-                return reject_named(
-                    vm,
-                    "SyntaxError",
-                    &format!("{name} key usage must be encrypt or decrypt"),
-                );
-            }
-            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
-        }
-    }
-    let present = if name == "AES-KW" {
-        parsed.wrap || parsed.unwrap
-    } else {
-        parsed.encrypt || parsed.decrypt
-    };
-    if !present {
-        return reject_named(
-            vm,
-            "SyntaxError",
-            &format!("{name} key usages must not be empty"),
-        );
-    }
-    Ok(parsed)
-}
-
 pub(super) fn new_aes_key<'gc>(
     vm: &mut Interp<'gc>,
     bytes: &[u8],
     bits: u32,
     extractable: bool,
-    usages: &AesUsages,
+    usages: u32,
     name: &str,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let object = vm.new_object()?;
-    let Some(cell) = object.cell() else {
-        return Err(host("CryptoKey allocation returned no cell"));
-    };
-    let encoded = encode_hex(bytes);
-    let mut usage_bits = 0_u32;
-    if usages.encrypt {
-        usage_bits |= USE_ENCRYPT;
-    }
-    if usages.decrypt {
-        usage_bits |= USE_DECRYPT;
-    }
-    if usages.wrap {
-        usage_bits |= USE_WRAP;
-    }
-    if usages.unwrap {
-        usage_bits |= USE_UNWRAP;
-    }
-    vm.scope
-        .mutate_cell(cell, |object, _| {
-            object.primitive_id = KEY_BRAND;
-            object.iter_index = usage_bits;
-            name.clone_into(&mut object.name);
-            object.text = encoded;
-        })
-        .map_err(fail_gc)?;
-    let type_name = vm.new_string("secret")?;
-    vm.def_val(
-        cell,
-        &PKey::Str("type".to_owned()),
-        type_name,
-        false,
-        true,
-        true,
+    let key = install_named_key(
+        vm,
+        name,
+        bytes,
+        usages,
+        0,
+        extractable,
+        "secret",
+        &usage_names(usages),
     )?;
-    vm.def_val(
-        cell,
-        &PKey::Str("extractable".to_owned()),
-        Val::bool(extractable),
-        false,
-        true,
-        true,
-    )?;
-    let algorithm = vm.new_object()?;
-    let aes_name = vm.new_string(name)?;
-    vm.create_data_str(algorithm, "name", aes_name)?;
+    let algorithm = vm.get_str(key, "algorithm")?;
     vm.create_data_str(algorithm, "length", Val::number(f64::from(bits)))?;
-    vm.def_val(
-        cell,
-        &PKey::Str("algorithm".to_owned()),
-        algorithm,
-        false,
-        true,
-        true,
-    )?;
-    let list = vm.new_array()?;
-    for (index, name) in usages.names.iter().enumerate() {
-        let index = u32::try_from(index).map_err(|_| host("too many key usages"))?;
-        let usage_name = vm.new_string(name)?;
-        vm.create_data_index(list, index, usage_name)?;
-    }
-    vm.def_val(
-        cell,
-        &PKey::Str("usages".to_owned()),
-        list,
-        false,
-        true,
-        true,
-    )?;
-    let tag = vm.new_string("CryptoKey")?;
-    vm.def_val(cell, &PKey::Sym(SYM_TO_STRING_TAG), tag, false, false, true)?;
-    Ok(object)
+    Ok(key)
 }
 
 fn load_aes_key<'gc>(
@@ -1994,6 +1778,10 @@ fn derive_byte_length<'gc>(vm: &mut Interp<'gc>, length: Val<'gc>) -> Result<usi
         return Err(vm.type_error("deriveBits length is out of range"));
     }
     let bits = number.trunc() as u32;
+    kdf_byte_length(vm, bits)
+}
+
+pub(super) fn kdf_byte_length<'gc>(vm: &mut Interp<'gc>, bits: u32) -> Result<usize, Fail<'gc>> {
     if !bits.is_multiple_of(8) {
         return reject_named(
             vm,
@@ -2038,38 +1826,32 @@ pub(super) fn load_derivation_key<'gc>(
 
 fn import_derivation_key<'gc>(
     vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key_data: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
+    data: ImportData,
+    extractable: bool,
+    usages: &[String],
     name: &'static str,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let format = key_format(vm, format)?;
-    if format != KeyFormat::Raw {
+    let ImportData::Bytes(KeyFormat::Raw, bytes) = data else {
         return reject_named(
             vm,
             "NotSupportedError",
             &format!("{name} import only supports raw keys"),
         );
-    }
-    let Some(bytes) = buffer_source(vm, key_data, "import")? else {
-        return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
     };
     let (bits, names) = derivation_usages(vm, usages, name)?;
-    let extractable = vm.to_boolean(extractable)?;
     install_named_key(vm, name, &bytes, bits, 0, extractable, "secret", &names)
 }
 
 fn derivation_usages<'gc>(
     vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
+    usages: &[String],
     name: &str,
 ) -> Result<(u32, Vec<&'static str>), Fail<'gc>> {
     let mut bits = 0_u32;
     let mut names = Vec::new();
     let mut saw_bits = false;
     let mut saw_key = false;
-    for usage in usage_strings(vm, usages)? {
+    for usage in usages {
         match usage.as_str() {
             "deriveBits" if saw_bits => {
                 return reject_named(vm, "SyntaxError", "Duplicate key usage");
@@ -2128,6 +1910,7 @@ fn derive_key<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
+        let usages = &key_usages(vm, usages)?;
         super::subtle_agree::derive_key(vm, algorithm, base_key, derived, extractable, usages)
     })
 }
@@ -2137,7 +1920,7 @@ fn sign_ed25519<'gc>(
     key: Val<'gc>,
     data: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let loaded = load_ed25519_key(vm, key, ED25519_PRIVATE, USE_SIGN, "sign")?;
+    let loaded = load_ed25519_key(vm, key, CURVE_PRIVATE, USE_SIGN, "sign")?;
     let Some(message) = buffer_source(vm, data, "sign")? else {
         return Err(vm.type_error("SubtleCrypto.sign requires a BufferSource"));
     };
@@ -2158,7 +1941,7 @@ fn verify_ed25519<'gc>(
     signature: Val<'gc>,
     data: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let loaded = load_ed25519_key(vm, key, ED25519_PUBLIC, USE_VERIFY, "verify")?;
+    let loaded = load_ed25519_key(vm, key, CURVE_PUBLIC, USE_VERIFY, "verify")?;
     let Some(signature) = buffer_source(vm, signature, "verify")? else {
         return Err(vm.type_error("SubtleCrypto.verify requires a signature BufferSource"));
     };
@@ -2178,79 +1961,6 @@ fn verify_ed25519<'gc>(
         &message,
         &signature_bytes,
     )))
-}
-
-fn import_ed25519<'gc>(
-    vm: &mut Interp<'gc>,
-    format: Val<'gc>,
-    key_data: Val<'gc>,
-    extractable: Val<'gc>,
-    usages: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let format = key_format(vm, format)?;
-    if format != KeyFormat::Raw {
-        return reject_named(
-            vm,
-            "NotSupportedError",
-            "Ed25519 import only supports raw keys",
-        );
-    }
-    let Some(bytes) = buffer_source(vm, key_data, "import")? else {
-        return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
-    };
-    if bytes.len() != 32 {
-        return reject_named(vm, "DataError", "Ed25519 raw key must be 32 bytes");
-    }
-    let (func_id, usage_bit, key_type, names) = ed25519_import_usage(vm, usages)?;
-    let extractable = vm.to_boolean(extractable)?;
-    install_named_key(
-        vm,
-        "Ed25519",
-        &bytes,
-        usage_bit,
-        func_id,
-        extractable,
-        key_type,
-        &names,
-    )
-}
-
-fn ed25519_import_usage<'gc>(
-    vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
-) -> Result<(u32, u32, &'static str, Vec<&'static str>), Fail<'gc>> {
-    let mut sign = false;
-    let mut verify = false;
-    for usage in usage_strings(vm, usages)? {
-        match usage.as_str() {
-            "sign" if sign => return reject_named(vm, "SyntaxError", "Duplicate key usage"),
-            "sign" => sign = true,
-            "verify" if verify => return reject_named(vm, "SyntaxError", "Duplicate key usage"),
-            "verify" => verify = true,
-            "encrypt" | "decrypt" | "deriveKey" | "deriveBits" | "wrapKey" | "unwrapKey" => {
-                return reject_named(
-                    vm,
-                    "SyntaxError",
-                    "Ed25519 key usage must be sign or verify",
-                );
-            }
-            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
-        }
-    }
-    if sign && verify {
-        return reject_named(
-            vm,
-            "SyntaxError",
-            "Ed25519 key cannot be both a private and a public key",
-        );
-    }
-    if sign {
-        return Ok((ED25519_PRIVATE, USE_SIGN, "private", vec!["sign"]));
-    }
-    if verify {
-        return Ok((ED25519_PUBLIC, USE_VERIFY, "public", vec!["verify"]));
-    }
-    reject_named(vm, "SyntaxError", "Ed25519 key usages must not be empty")
 }
 
 fn load_ed25519_key<'gc>(
@@ -2278,22 +1988,31 @@ fn load_ed25519_key<'gc>(
     decode_hex(&text).map_err(host)
 }
 
-pub(super) fn usage_strings<'gc>(
+fn string_sequence<'gc>(
     vm: &mut Interp<'gc>,
-    usages: Val<'gc>,
+    value: Val<'gc>,
+    validate: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, Fail<'gc>> {
-    if !vm.is_object(usages)? {
-        return Err(vm.type_error("keyUsages must be a sequence"));
+    if !vm.is_object(value)? {
+        return Err(vm.type_error("Expected a sequence of strings"));
     }
-    let length_value = vm.get_str(usages, "length")?;
-    let length = vm.to_number(length_value)?;
-    let count = crate::value::to_uint32(length);
+    let iterator = vm.get_iterator(value)?;
+    let next = vm.iter_next_method(iterator)?;
     let mut names = Vec::new();
-    for index in 0..count {
-        let item = vm.get_index(usages, index)?;
-        names.push(vm.to_string(item)?);
+    while let Some(item) = vm.iter_step_with(iterator, next)? {
+        let name = vm.to_string(item)?;
+        if !validate(&name) {
+            return Err(vm.type_error("Key usage is not a recognized KeyUsage"));
+        }
+        names.push(name);
     }
     Ok(names)
+}
+
+fn key_usages<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+    string_sequence(vm, value, |name| {
+        KEY_USAGES.iter().any(|&(label, _)| label == name)
+    })
 }
 
 fn load_branded_key<'gc>(
@@ -2349,7 +2068,7 @@ pub(super) fn install_named_key<'gc>(
         .mutate_cell(cell, |object, _| {
             object.primitive_id = KEY_BRAND;
             object.func_id = func_id;
-            object.iter_index = usage_bits;
+            object.iter_index = usage_bits | if extractable { EXTRACTABLE } else { 0 };
             name.clone_into(&mut object.name);
             object.text = encoded;
         })
@@ -3422,7 +3141,7 @@ mod tests {
             crypto.subtle.importKey('raw', key, 'AES-CTR', true, ['encrypt']).then(
               function (cryptoKey) {
                 return crypto.subtle.exportKey('jwk', cryptoKey).then(
-                  function () { jwk = 'ok'; },
+                  function (value) { jwk = [value.kty, value.alg, value.k, value.ext, value.key_ops.join(',')].join(':'); },
                   function (error) { jwk = error.name; }
                 );
               }
@@ -3443,7 +3162,10 @@ mod tests {
             "0102030405060708090a0b0c0d0e0f10"
         );
         assert_eq!(eval(&mut realm, "locked")?, "InvalidAccessError");
-        assert_eq!(eval(&mut realm, "jwk")?, "NotSupportedError");
+        assert_eq!(
+            eval(&mut realm, "jwk")?,
+            "oct:A128CTR:AQIDBAUGBwgJCgsMDQ4PEA:true:encrypt"
+        );
         assert_eq!(eval(&mut realm, "badFormat")?, "TypeError");
         assert_eq!(
             eval(
@@ -3681,7 +3403,9 @@ mod tests {
 
     #[test]
     fn ed25519_sign_and_verify_match_rfc8032_empty_message() -> Result<(), VmError> {
-        let seed = hex_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?;
+        let seed = hex_bytes(
+            "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        )?;
         let public = hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?;
         let signature = hex_bytes(
             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
@@ -3702,7 +3426,7 @@ mod tests {
             var verified = 'pending';
             var forged = 'pending';
             var empty = new Uint8Array([]);
-            crypto.subtle.importKey('raw', {seed}, 'Ed25519', false, ['sign']).then(
+            crypto.subtle.importKey('pkcs8', {seed}, 'Ed25519', false, ['sign']).then(
               function (key) {{
                 return crypto.subtle.sign('Ed25519', key, empty).then(
                   function (buffer) {{ signed = hex(buffer); }},
@@ -3869,8 +3593,9 @@ mod tests {
 
     #[test]
     fn x25519_derive_bits_matches_rfc7748() -> Result<(), VmError> {
-        let private =
-            hex_bytes("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")?;
+        let private = hex_bytes(
+            "302e020100300506032b656e04220420a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+        )?;
         let public = hex_bytes("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")?;
         let secret = hex_bytes("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")?;
         let mut realm = Realm::new()?;
@@ -3890,7 +3615,7 @@ mod tests {
             var zero = 'pending';
             var generated = 'pending';
             var stable = 'pending';
-            crypto.subtle.importKey('raw', {private}, 'X25519', false, ['deriveBits']).then(
+            crypto.subtle.importKey('pkcs8', {private}, 'X25519', false, ['deriveBits']).then(
               function (key) {{
                 return crypto.subtle.importKey('raw', {public}, 'X25519', true, []).then(
                   function (peer) {{
@@ -3909,7 +3634,7 @@ mod tests {
               }},
               function (error) {{ full = 'import:' + error.name; }}
             );
-            crypto.subtle.importKey('raw', {private}, 'X25519', false, ['deriveBits']).then(
+            crypto.subtle.importKey('pkcs8', {private}, 'X25519', false, ['deriveBits']).then(
               function (key) {{
                 return crypto.subtle.importKey('raw', new Uint8Array(32), 'X25519', false, []).then(
                   function (peer) {{

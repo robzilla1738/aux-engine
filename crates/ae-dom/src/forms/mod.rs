@@ -140,9 +140,11 @@ enum HighlightDir {
     Previous,
 }
 
+mod display;
 mod ownership;
 mod validation;
 
+pub use display::ControlDisplay;
 pub use validation::{ValidationReport, ValidityState};
 
 impl Document {
@@ -749,6 +751,18 @@ impl Document {
 
     fn descendant_text(&self, root: NodeSlot) -> Result<String, DomError> {
         let mut text = String::new();
+        self.any_descendant_text(root, |data| {
+            text.push_str(data);
+            false
+        })?;
+        Ok(text)
+    }
+
+    fn any_descendant_text(
+        &self,
+        root: NodeSlot,
+        mut predicate: impl FnMut(&str) -> bool,
+    ) -> Result<bool, DomError> {
         let mut stack = self.children(root);
         stack.reverse();
         let mut seen = HashSet::new();
@@ -759,8 +773,11 @@ impl Document {
             }
             let index = self.must(node)?;
             if self.columns.kind[index] == NodeKind::Text {
-                if let Some(data) = self.columns.text[index].as_deref() {
-                    text.push_str(data);
+                if self.columns.text[index]
+                    .as_deref()
+                    .is_some_and(&mut predicate)
+                {
+                    return Ok(true);
                 }
                 continue;
             }
@@ -768,7 +785,7 @@ impl Document {
             kids.reverse();
             stack.extend(kids);
         }
-        Ok(text)
+        Ok(false)
     }
 
     fn control_kind(&self, node: NodeSlot) -> Result<ControlKind, DomError> {

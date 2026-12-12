@@ -1,2 +1,5 @@
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+AUX_CORPORA_DIR = { value = ".corpora", relative = true }

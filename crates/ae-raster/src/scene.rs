@@ -190,6 +190,20 @@ pub enum DisplayCommand {
         /// Optional axis-aligned clip rectangle.
         clip: Option<Rect>,
     },
+    /// Spec: CSS Backgrounds 3 §2.4. Repeat the complete image on both
+    /// axes, clipping partial tiles without stretching the source.
+    RepeatedImage {
+        /// Painting area in device pixels.
+        rect: Rect,
+        /// Position and size of one full tile in device pixels.
+        tile: Rect,
+        /// Source pixels (sRGB-encoded RGBA8).
+        image: Arc<Image>,
+        /// Effect opacity multiplier in `[0, 1]`.
+        opacity: f32,
+        /// Optional axis-aligned clip rectangle.
+        clip: Option<Rect>,
+    },
     /// Opens an isolated transparent buffer. Later commands paint into it until
     /// the matching [`DisplayCommand::EndLayer`].
     ///
@@ -230,7 +244,8 @@ impl DisplayCommand {
             | Self::LinearGradientRect { clip, .. }
             | Self::FillPath { clip, .. }
             | Self::GlyphRun { clip, .. }
-            | Self::Image { clip, .. } => clip,
+            | Self::Image { clip, .. }
+            | Self::RepeatedImage { clip, .. } => clip,
             Self::BeginLayer | Self::EndLayer { .. } => None,
         }
     }
@@ -324,9 +339,35 @@ impl DisplayScene {
                     }
                 }
                 DisplayCommand::Image {
-                    rect, image, clip, ..
+                    rect,
+                    image,
+                    opacity,
+                    clip,
+                }
+                | DisplayCommand::RepeatedImage {
+                    rect,
+                    image,
+                    opacity,
+                    clip,
+                    ..
                 } => {
                     validate_rect(*rect, "image rect")?;
+                    if let DisplayCommand::RepeatedImage { tile, .. } = command {
+                        validate_rect(*tile, "image tile")?;
+                        if tile.is_empty()
+                            || !tile.width().is_finite()
+                            || !tile.height().is_finite()
+                        {
+                            return Err(RasterError::Validation(
+                                "image tile dimensions must be positive and finite".into(),
+                            ));
+                        }
+                    }
+                    if !(0.0..=1.0).contains(opacity) {
+                        return Err(RasterError::Validation(
+                            "image opacity must be in [0, 1]".into(),
+                        ));
+                    }
                     if let Some(clip) = clip {
                         validate_rect(*clip, "image clip")?;
                     }

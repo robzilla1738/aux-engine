@@ -113,6 +113,19 @@ fn run_ledger(root: &Path) -> Result<(), String> {
 fn run_verify(root: &Path) -> Result<(), String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
 
+    run_step(
+        root,
+        "node",
+        &[
+            "tools/ci/provision-corpora.ts",
+            "--workspace-tests",
+            "--verify-only",
+            "--corpora-root",
+            env!("AUX_CORPORA_DIR"),
+            "--out",
+            "target/workspace-pins.json",
+        ],
+    )?;
     run_step(root, &cargo, &["fmt", "--all", "--", "--check"])?;
     run_step(root, &cargo, &["build", "--workspace", "--all-targets"])?;
     run_step(

@@ -122,6 +122,10 @@ const COLLECTION_CLASS_NAME: u32 = 4;
 /// The namespace rides `name` (`""` is the null namespace, `"*"` any) and the
 /// local name rides `keys[0]`.
 const COLLECTION_TAG_NAME_NS: u32 = 5;
+/// A live `StyleSheetList` over a document or shadow root.
+const COLLECTION_STYLE_SHEETS: u32 = 6;
+
+mod sheets;
 
 /// The HTML namespace, WHATWG Infra §6.
 pub(crate) const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
@@ -672,6 +676,7 @@ impl<'gc> Interp<'gc> {
             .map_err(|_| host("DOM collection holds a corrupt scope handle"))?;
         match source {
             COLLECTION_CHILD_NODES => self.dom_host_call(|host| host.child_nodes(scope)),
+            COLLECTION_STYLE_SHEETS => self.dom_host_call(|host| host.style_sheet_owners(scope)),
             COLLECTION_CHILDREN => self.dom_host_call(|host| host.children(scope)),
             COLLECTION_TAG_NAME => {
                 self.dom_host_call(|host| host.get_elements_by_tag_name(scope, &argument))
@@ -736,7 +741,7 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let handles = self.dom_collection_handles(cell)?;
         match handles.get(index as usize) {
-            Some(handle) => Ok(Some(self.dom_wrap(*handle)?)),
+            Some(handle) => Ok(Some(self.dom_collection_member(cell, *handle)?)),
             None => Ok(None),
         }
     }
@@ -800,7 +805,7 @@ impl<'gc> Interp<'gc> {
         let handles = self.dom_collection_handles(cell)?;
         let items = self.new_array()?;
         for (index, handle) in handles.iter().enumerate() {
-            let wrapper = self.dom_wrap(*handle)?;
+            let wrapper = self.dom_collection_member(cell, *handle)?;
             self.set_str(items, &index.to_string(), wrapper, false)?;
         }
         Ok(items)
@@ -1066,6 +1071,15 @@ impl<'gc> Interp<'gc> {
         self.dom_pre_remove_child_of(parent, child)?;
         let replaced = self.dom_host_call(|host| host.replace_child(parent, node, child))?;
         self.dom_wrap(replaced)
+    }
+
+    /// Spec: WHATWG HTML §4.12.3, HTMLTemplateElement.content [SameObject].
+    pub(crate) fn dom_template_content(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let handle = self.dom_handle(this)?;
+        let Some(fragment) = self.dom_host_call(|host| host.template_contents(handle))? else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        self.dom_wrap(fragment)
     }
 
     pub(crate) fn dom_clone_node(
@@ -3302,14 +3316,14 @@ impl<'gc> Interp<'gc> {
         self.dom_document_url(this)
     }
 
-    /// `Document.compatMode` (WHATWG DOM §4.5). No quirks mode is modelled,
-    /// so every document reports `"CSS1Compat"`.
+    /// Spec: WHATWG DOM §4.5. Only quirks documents report `BackCompat`.
     pub(crate) fn dom_document_compat_mode(
         &mut self,
         this: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.dom_document_handle(this)?;
-        self.new_string("CSS1Compat")
+        let document = self.dom_document_handle(this)?;
+        let quirks = self.dom_host_call(|host| host.document_in_quirks_mode(document))?;
+        self.new_string(if quirks { "BackCompat" } else { "CSS1Compat" })
     }
 
     /// `Document.characterSet` (WHATWG DOM §4.5). The tier decodes everything

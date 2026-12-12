@@ -1,36 +1,49 @@
 # Pinned Perf Lab (N20/N21)
 
-Spec: Aux Engine SPEC §1 (north-star perf rows) and §23 (performance, memory,
-energy engineering). Owner: perf-lab lane. Status: lab harness landed;
-full browser-parity claims await pinned-hardware runs.
+The lab tracks the [performance targets](../SPEC.md#1-mission-philosophy-and-north-star-targets)
+and [measurement requirements](../SPEC.md#23-performance-memory-and-energy-engineering).
+Browser parity still requires controlled runs on pinned hardware.
 
-## What this lab is
+## Hosted CI
 
-A reproducible, noise-aware performance gate for Aux Engine. It measures the
-engine's own deterministic proxies on every merge and reserves the
-cross-browser parity claims (Speedometer 3.x, JetStream 3, MotionMark 1.3 vs
-the fastest shipping engine) for the pinned hardware below. No benchmark
-gaming: every workload verifies the exact operations it performed, and a
-mismatch aborts the run instead of producing a faster score
-(`crates/ae-testing/src/perf.rs`).
+The [Perf Lab workflow](../.github/workflows/perf-lab.yml) runs on pull
+requests, pushes to `main`, and daily at 04:15 UTC. It uses GitHub-hosted
+macOS arm64, Linux x86-64 and Linux arm64 runners. Each matrix job has its
+own concurrency group keyed by workflow and runner class. Jobs for the
+same class run one at a time across workflow runs. Different classes can
+run in parallel. The workflow leaves active runs in progress.
+
+Each job builds the release versions of `perf_lab`, `perf_harness`,
+`ae-shell-headless` and `ae-renderer` together. The lab finds the
+[renderer beside its executable](../crates/ae-testing/src/startup.rs)
+and measures assignment to a pre-warmed process separately from spawning
+it. The workflow runs `perf_lab --enforce` and uses `perf_harness` to
+compare the [local workload](../crates/ae-testing/src/perf.rs) with the
+[development baseline](../evidence/perf-lab-local-baseline.json).
+Each scenario verifies its operation count. The workflow uploads available
+reports and comparison results for 90 days. Serialization does not pin the
+physical machine, power state or background load. Use these results to
+investigate regressions. Reserve browser comparisons for the lab below.
 
 ## Pinned hardware (authoritative runs only)
 
 | Role | Machine | OS | Toolchain |
 | --- | --- | --- | --- |
-| Primary | Apple Silicon arm64 (M-series), 16 GB+ unified memory | Pinned macOS release | `rustc 1.99.0`, `node v26.13.1`, Xcode CLT pin in CI image |
+| Primary | Apple Silicon arm64 (M-series), 16 GB+ unified memory | Pinned macOS release | `rustc 1.99.0`, `node v26.13.1`, pinned Xcode Command Line Tools |
 | Secondary | Linux x86-64 runner | Pinned Ubuntu LTS | `rustc 1.99.0` |
 | Secondary | Linux arm64 runner | Pinned Ubuntu LTS | `rustc 1.99.0` |
 
-Rules: one benchmark at a time (serialized CI queue), AC power, no other
-load, same machine class for baseline vs current, air-cooled settle of 60 s
-before power capture. `tools/perf/lab.sh` records `uname`, CPU model,
-`rustc --version`, and commit hash into every evidence file.
+Run one benchmark at a time on AC power with no competing load. Use the
+same machine class for baseline and current measurements and let the
+machine settle for 60 seconds before power capture.
+[The lab script](../tools/perf/lab.sh) writes `uname -srm`, the Rust
+version, and the short commit hash to `<out>.host`. Record the CPU model
+separately for hardware comparisons.
 
 ## Pinned benchmark revisions
 
-Real browser-parity suites run only here (they need a full browser surface
-plus reference browsers). Revisions are pinned in `corpus-pins.toml`.
+The [pinned suites](../corpus-pins.toml) require a full browser surface
+and reference browsers on the same hardware.
 
 | Suite | Claim | Pin |
 | --- | --- | --- |
@@ -39,8 +52,9 @@ plus reference browsers). Revisions are pinned in `corpus-pins.toml`.
 | MotionMark 1.3 | Strictly above fastest shipping engine, same machine | `[bench.motionmark]` |
 | Local deterministic workload | Engine-owned DOM/JS proxy, runs everywhere | `ae_testing::perf::local_workload` (`speedometer-local`) |
 
-The local workload is a development proxy, never a parity claim. Its binary
-says so in `--help` output and in `perf_harness.rs` docs.
+The [local harness](../crates/ae-testing/src/bin/perf_harness.rs) measures
+the engine's own JavaScript and DOM workload. Its throughput cannot be
+compared with a Speedometer score.
 
 ## Corpora
 
@@ -52,16 +66,17 @@ says so in `--help` output and in `perf_harness.rs` docs.
 | Memory 10/50/200 tabs | Synthetic top-site-shaped docs, N live documents | Per-tab and total RSS **<= 70% of Chromium** with full site isolation |
 | Power | Idle / video / scroll capture model + timer-coalescing audit | Energy draw **<= Safari** on Apple Silicon (lab meter; local proxy is informational) |
 | Scroll / interaction | `FrameSchedule` at 60/120/240 Hz + `TileGrid` prefetch | **Zero dropped frames** at 120–240 Hz VRR/ProMotion (scheduler accounting; display trace in lab) |
-| Agent loop | `ae-agent` semantic tree + diff latency | Tree + diff **< 0.5 ms** (owned by agent lane; lab records it) |
+| Agent loop | `ae-agent` semantic tree + diff latency | Tree + diff **< 0.5 ms** (planned, absent from the current report) |
 
 ## Noise-aware gating
 
-Throughput uses the median+MAD band in `ae_testing::perf`
-(`mad_multiplier 3.0`, relative floor 0.5%); the p99 tail uses a 5% relative
-floor. A regression beyond the band blocks the merge; structural changes
-(renamed scenario, changed op count) are violations and must re-record the
-baseline deliberately. Wall-clock budgets (150 ms / 5 ms) are checked by
-`perf_lab --enforce`; the CI `perf-lab.yml` workflow runs the same binary.
+Throughput uses a median absolute deviation multiplier of 3.0 and a
+relative floor of 0.5%. The p99 latency check uses a 5% relative floor.
+A regression beyond the band fails the comparison. Renaming a scenario
+or changing its operation count also fails the check and requires a
+deliberate baseline update. [The lab binary](../crates/ae-testing/src/bin/perf_lab.rs)
+enforces the 150 ms startup budget and the 5 ms spare assignment budget
+when those measurements are available.
 
 ## Anti-gaming rules (binding)
 
@@ -70,36 +85,39 @@ baseline deliberately. Wall-clock budgets (150 ms / 5 ms) are checked by
    `ae-*` crates. `grep -rn speedometer crates/` must be docs/tests only.
 3. No dead-code elimination of measured work: results are consumed
    (`textContent` reads, query lengths, click counts asserted).
-4. Baselines are checked in (`evidence/perf-lab-baseline.json`); re-recording
+4. Baselines are checked in (`evidence/perf-lab-local-baseline.json`); re-recording
    needs a commit with the reason, never a silent update.
 5. Cross-browser numbers are reported with machine, revision, and both raw
    scores. A parity claim without pinned-hardware evidence is rejected.
 
-## Current status (honest)
+## Saved development run
 
-First lab pass on a dev machine (macOS arm64, `evidence/perf-lab-report.json`,
-`cargo xtask perf --enforce` EXIT 0):
+The [committed report](../evidence/perf-lab-report.json) records these
+results on macOS arm64 with enforcement enabled.
 
 | Gate | Result |
 | --- | --- |
-| `speedometer-local` proxy | 2,881 ops/s total (evidence file has per-scenario p50/p99) |
-| Cold start to first paint | 9.5 ms of the 150 ms budget |
-| Spare `assign_site` IPC (pre-warmed) | 29 µs of the 5 ms budget; full spawn+verify 70 ms reported separately |
+| `speedometer-local` proxy | 15,505 ops/s total (evidence file has per-scenario p50/p99) |
+| Cold start to first paint | 9.78 ms of the 150 ms budget |
+| Spare `assign_site` IPC (pre-warmed) | 107.75 µs of the 5 ms budget (spawn took 40.70 ms) |
 | Memory linear scaling 10/50/200 tabs | pass (2,390–2,426 bytes/tab synthetic source) |
 | RSS <= 70% of Chromium | pending pinned lab (both RSS figures must come from the same host) |
 | Zero scheduler drops 60/120/240 Hz | pass, 240 frames each |
 | Background throttling audit | pass (1 active + 199 occluded mix) |
 
-Not claimed: Speedometer/JetStream/MotionMark parity, real-RSS comparison,
-display-vsync proof, and wattage-vs-Safari. The harness, pins, and CI exist;
-the numbers await pinned runs. The committed `perf-lab-local-baseline.json`
-is a dev-machine seed: the first pinned run re-records it (and the lab
-report) in the same commit, with the machine metadata attached.
+Browser benchmark parity, real RSS comparisons, display timing and power
+comparisons with Safari remain open. Record the first pinned baseline and
+lab report in the same commit with machine metadata.
 
 ## Entry points
 
+For local runs, build the release renderer first with
+`cargo build --release -p ae-renderer`. Without the renderer the lab skips
+spare assignment even with `--enforce`. The hosted workflow includes the
+renderer in its release build. Check the report for skipped and pending gates.
+
 - `cargo run --release -p ae-testing --bin perf_lab -- --out <json> [--enforce]`
 - `cargo xtask perf [--enforce] [--out <path>]`
-- `tools/perf/lab.sh` (repro: builds release, runs lab, writes evidence)
-- `tools/perf/pgo.sh` / `tools/perf/bolt.sh` (tuning runbook in
-  `docs/perf-tuning.md`)
+- `tools/perf/lab.sh --out target/lab.json` writes the report and host metadata locally
+- See the [tuning runbook](perf-tuning.md) for [PGO](../tools/perf/pgo.sh)
+  and [BOLT](../tools/perf/bolt.sh).

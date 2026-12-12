@@ -1,6 +1,6 @@
 //! html5lib encoding corpus: labels, initial sniffing, parser-level change, and decode.
 //!
-//! The vendored corpus at `html5lib-tests/encoding` holds 83 fixture cases: 59 in
+//! The pinned corpus at `html5lib-tests/encoding` holds 83 fixture cases: 59 in
 //! `tests1.dat`, 22 in `tests2.dat`, one in `test-yahoo-jp.dat`, and one in
 //! `scripted/tests1.dat`. Every one is exercised here end to end:
 //!
@@ -130,7 +130,7 @@ enum CaseOutcome {
 }
 
 fn corpus_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../html5lib-tests/encoding")
+    Path::new(env!("AUX_CORPORA_DIR")).join("html5lib-tests/encoding")
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

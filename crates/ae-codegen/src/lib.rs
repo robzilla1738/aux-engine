@@ -35,6 +35,7 @@ pub use blind::random_blinding_key;
 pub use error::CodegenError;
 pub use ir::{Function, Opcode, Value, interpret, number_remainder};
 pub use peak::{PeakStats, SmtProof, optimize_peak, verify_smt};
+pub use wx::PublishedLeaves;
 
 /// Knobs for [`compile`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,7 +101,7 @@ pub fn compile(func: &Function, options: &CompileOptions) -> Result<CompiledCode
 /// Returns [`CodegenError`] when the argument count does not match or a byte
 /// does not decode to an instruction this core emits.
 pub fn emulate(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
-    check_args(code.arg_count, args)?;
+    check_args(code.arg_count, args.len())?;
     emu::run(&code.bytes, args)
 }
 
@@ -113,16 +114,13 @@ pub fn emulate(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
 /// Returns [`CodegenError`] when the argument count does not match, the host
 /// cannot publish a JIT page, or an OS call fails.
 pub fn execute(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
-    check_args(code.arg_count, args)?;
+    check_args(code.arg_count, args.len())?;
     wx::execute(&code.bytes, args)
 }
 
-fn check_args(expected: u8, args: &[u64]) -> Result<(), CodegenError> {
-    if args.len() != usize::from(expected) {
-        return Err(CodegenError::ArgumentCount {
-            expected,
-            actual: args.len(),
-        });
+fn check_args(expected: u8, actual: usize) -> Result<(), CodegenError> {
+    if actual != usize::from(expected) {
+        return Err(CodegenError::ArgumentCount { expected, actual });
     }
     Ok(())
 }
@@ -597,7 +595,7 @@ mod tests {
         one.set_return(one.arg(0)?)?;
         let code = compile(&one, &CompileOptions::default())?;
         assert!(matches!(
-            check_args(code.arg_count(), &[]),
+            check_args(code.arg_count(), 0),
             Err(CodegenError::ArgumentCount { .. })
         ));
         Ok(())

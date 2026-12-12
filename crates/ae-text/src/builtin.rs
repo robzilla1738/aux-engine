@@ -1,24 +1,28 @@
 #![forbid(unsafe_code)]
 
-//! Built-in monospace TrueType face used by layout tests and as a last-resort face.
+//! Deterministic Aux Sans and Aux Mono TrueType faces.
 //!
-//! The face is an SFNT we assemble ourselves: ASCII U+0020..=U+007E maps to glyphs
-//! 1..=95, every glyph advances 1000 units on a 1000-unit em, ascent is 800, and
-//! descent is -200. At 20px that is 20px per character, 16px ascent, and 4px descent.
+//! Both faces map ASCII U+0020..=U+007E to glyphs 1..=95 on a 1000-unit em,
+//! with 800 ascent and -200 descent. Glyph 96 is U+2022 BULLET.
+//! Aux Mono uses a fixed one-em advance.
+//! Aux Sans uses square cells, trims each letter's empty outside columns and
+//! adds half a cell of space on either side. Its word space spans three cells.
 //!
-//! Printable ASCII is a hand-written 5x8 pixel font. Each glyph is five columns of
-//! 140 font units and eight rows of 100 units: the first seven rows rise from the
+//! Printable ASCII is a hand-written 5x8 pixel font. Aux Mono uses 140-unit
+//! columns. Both use rows of 100 units: the first seven rows rise from the
 //! alphabetic baseline and the eighth row is the descender row. Each horizontal run
 //! of set pixels becomes a clockwise rectangle contour, and the non-zero winding
 //! rule fills the letterform, so a page of text draws distinct shapes instead of a
 //! wall of boxes.
 //! Glyph 0 is `.notdef`: a hollow box with a diagonal slash, reserved for scalars
 //! the cmap does not cover and deliberately unlike any letter. U+0020 keeps an
-//! empty outline. Advances and line metrics are unchanged from the original face.
+//! empty outline.
 
 use crate::error::TextError;
 
-const GLYPH_COUNT: u16 = 96;
+const BULLET: u16 = 0x2022;
+const BULLET_GLYPH: u16 = 96;
+pub(super) const GLYPH_COUNT: u16 = BULLET_GLYPH + 1;
 const UPEM: u16 = 1000;
 const ADVANCE: u16 = 1000;
 const ADVANCE_I16: i16 = 1000;
@@ -297,6 +301,44 @@ fn rectangle(left: i16, top: i16, right: i16, bottom: i16) -> Ring {
     [(left, top), (right, top), (right, bottom), (left, bottom)]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Mono,
+    Sans,
+}
+
+/// The same horizontal geometry drives both TrueType outlines and advances.
+/// Spec: OpenType §Horizontal Metrics Table (`hmtx`), long horizontal metric.
+struct GlyphGrid {
+    origin: i16,
+    column_width: i16,
+    advance: u16,
+}
+
+impl GlyphGrid {
+    fn new(family: Family, bitmap: &Bitmap) -> Result<Self, TextError> {
+        if family == Family::Mono {
+            return Ok(Self {
+                origin: GRID_LEFT,
+                column_width: CELL_WIDTH,
+                advance: ADVANCE,
+            });
+        }
+        let mut ink = (0..BITMAP_COLUMNS).filter(|&column| bitmap.iter().any(|row| row[column]));
+        let first = ink.next().ok_or(TextError::FontData)?;
+        let last = ink.next_back().unwrap_or(first);
+        // Two half-cell bearings separate adjacent outlines by one cell.
+        let first = i16::try_from(first).map_err(|_| TextError::FontData)?;
+        let last = i16::try_from(last).map_err(|_| TextError::FontData)?;
+        Ok(Self {
+            origin: CELL_HEIGHT / 2 - first * CELL_HEIGHT,
+            column_width: CELL_HEIGHT,
+            advance: u16::try_from((last - first + 2) * CELL_HEIGHT)
+                .map_err(|_| TextError::FontData)?,
+        })
+    }
+}
+
 /// Joins each row's adjacent ink cells into one rectangle.
 ///
 /// Horizontal runs keep the contour count low and every ring winds the same way,
@@ -306,7 +348,7 @@ fn rectangle(left: i16, top: i16, right: i16, bottom: i16) -> Ring {
 /// # Errors
 /// Returns [`TextError::FontData`] when a bitmap index or coordinate does not fit
 /// the font-unit encoding.
-fn bitmap_rings(bitmap: &Bitmap) -> Result<Vec<Ring>, TextError> {
+fn bitmap_rings(bitmap: &Bitmap, grid: &GlyphGrid) -> Result<Vec<Ring>, TextError> {
     let mut rings = Vec::new();
     for (row, cells) in bitmap.iter().enumerate() {
         let row = i16::try_from(row).map_err(|_| TextError::FontData)?;
@@ -324,11 +366,12 @@ fn bitmap_rings(bitmap: &Bitmap) -> Result<Vec<Ring>, TextError> {
             while column < BITMAP_COLUMNS && cells[column] {
                 column = column.saturating_add(1);
             }
-            let left = GRID_LEFT
+            let left = grid
+                .origin
                 .checked_add(
                     i16::try_from(start)
                         .map_err(|_| TextError::FontData)?
-                        .checked_mul(CELL_WIDTH)
+                        .checked_mul(grid.column_width)
                         .ok_or(TextError::FontData)?,
                 )
                 .ok_or(TextError::FontData)?;
@@ -336,7 +379,7 @@ fn bitmap_rings(bitmap: &Bitmap) -> Result<Vec<Ring>, TextError> {
                 .checked_add(
                     i16::try_from(column - start)
                         .map_err(|_| TextError::FontData)?
-                        .checked_mul(CELL_WIDTH)
+                        .checked_mul(grid.column_width)
                         .ok_or(TextError::FontData)?,
                 )
                 .ok_or(TextError::FontData)?;
@@ -348,6 +391,7 @@ fn bitmap_rings(bitmap: &Bitmap) -> Result<Vec<Ring>, TextError> {
 
 /// One encoded glyph and the horizontal origin its outline implies.
 struct EncodedGlyph {
+    advance: u16,
     /// The simple `glyf` record, or empty for a glyph with no ink.
     record: Vec<u8>,
     /// Minimum `x` of the outline in font units, or zero for an empty glyph.
@@ -368,18 +412,23 @@ struct EncodedGlyph {
 /// # Errors
 /// Returns [`TextError::FontData`] when a contour or delta does not fit its
 /// 16-bit field.
-fn encode_glyph(rings: &[Ring]) -> Result<EncodedGlyph, TextError> {
+fn encode_glyph<const N: usize>(
+    rings: &[[(i16, i16); N]],
+    advance: u16,
+) -> Result<EncodedGlyph, TextError> {
     if rings.is_empty() {
         return Ok(EncodedGlyph {
+            advance,
             record: Vec::new(),
             x_min: 0,
         });
     }
     let contours = i16::try_from(rings.len()).map_err(|_| TextError::FontData)?;
-    let points = rings.len().checked_mul(4).ok_or(TextError::FontData)?;
-    let first = rings.first().ok_or(TextError::FontData)?;
-    let mut x_min = first[0].0;
-    let mut y_min = first[0].1;
+    let points = rings.len().checked_mul(N).ok_or(TextError::FontData)?;
+    let &(mut x_min, mut y_min) = rings
+        .first()
+        .and_then(|ring| ring.first())
+        .ok_or(TextError::FontData)?;
     let mut x_max = x_min;
     let mut y_max = y_min;
     for ring in rings {
@@ -397,8 +446,8 @@ fn encode_glyph(rings: &[Ring]) -> Result<EncodedGlyph, TextError> {
     push_i16(&mut glyph, y_min);
     push_i16(&mut glyph, x_max);
     push_i16(&mut glyph, y_max);
-    for index in 0..rings.len() {
-        let end = index.checked_mul(4).and_then(|at| at.checked_add(3));
+    for index in 1..=rings.len() {
+        let end = index.checked_mul(N).and_then(|at| at.checked_sub(1));
         push_u16(
             &mut glyph,
             u16::try_from(end.ok_or(TextError::FontData)?).map_err(|_| TextError::FontData)?,
@@ -428,9 +477,40 @@ fn encode_glyph(rings: &[Ring]) -> Result<EncodedGlyph, TextError> {
         }
     }
     Ok(EncodedGlyph {
+        advance,
         record: glyph,
         x_min,
     })
+}
+
+/// A single clockwise contour centered at half cap height. Both faces use
+/// the same ink diameter, even though their advances differ.
+const BULLET_RING: [(i16, i16); 16] = [
+    (0, 200),
+    (77, 185),
+    (141, 141),
+    (185, 77),
+    (200, 0),
+    (185, -77),
+    (141, -141),
+    (77, -185),
+    (0, -200),
+    (-77, -185),
+    (-141, -141),
+    (-185, -77),
+    (-200, 0),
+    (-185, 77),
+    (-141, 141),
+    (-77, 185),
+];
+
+fn bullet_glyph(family: Family) -> Result<EncodedGlyph, TextError> {
+    // A half-em plus a quarter cell on each side preserves the rounded
+    // OS/2 average width of Aux Sans as well as all ASCII metrics.
+    let advance = if family == Family::Mono { ADVANCE } else { 550 };
+    let center = i16::try_from(advance / 2).map_err(|_| TextError::FontData)?;
+    let ring = BULLET_RING.map(|(x, y)| (center + x, 350 + y));
+    encode_glyph(&[ring], advance)
 }
 
 /// The assembled glyphs in glyph order, plus the `maxp` limits they need.
@@ -446,24 +526,29 @@ impl GlyphTable {
     /// # Errors
     /// Returns [`TextError::FontData`] when a bitmap is malformed or a glyph does
     /// not fit the TrueType encoding.
-    fn build() -> Result<Self, TextError> {
+    fn build(family: Family) -> Result<Self, TextError> {
         let mut glyphs = Vec::with_capacity(usize::from(GLYPH_COUNT));
-        glyphs.push(encode_glyph(&NOTDEF_RINGS)?);
-        glyphs.push(encode_glyph(&[])?);
+        glyphs.push(encode_glyph(&NOTDEF_RINGS, ADVANCE)?);
+        let space = if family == Family::Mono { ADVANCE } else { 300 };
+        glyphs.push(encode_glyph::<4>(&[], space)?);
         let mut max_points =
             u16::try_from(NOTDEF_RINGS.len() * 4).map_err(|_| TextError::FontData)?;
         let mut max_contours =
             u16::try_from(NOTDEF_RINGS.len()).map_err(|_| TextError::FontData)?;
         for index in 1..GLYPHS.len() {
             let bitmap = glyph_bitmap(index)?;
-            let rings = bitmap_rings(&bitmap)?;
+            let grid = GlyphGrid::new(family, &bitmap)?;
+            let rings = bitmap_rings(&bitmap, &grid)?;
             let points =
                 u16::try_from(rings.len().saturating_mul(4)).map_err(|_| TextError::FontData)?;
             let contours = u16::try_from(rings.len()).map_err(|_| TextError::FontData)?;
             max_points = max_points.max(points);
             max_contours = max_contours.max(contours);
-            glyphs.push(encode_glyph(&rings)?);
+            glyphs.push(encode_glyph(&rings, grid.advance)?);
         }
+        glyphs.push(bullet_glyph(family)?);
+        max_points =
+            max_points.max(u16::try_from(BULLET_RING.len()).map_err(|_| TextError::FontData)?);
         if glyphs.len() != usize::from(GLYPH_COUNT) {
             return Err(TextError::FontData);
         }
@@ -489,9 +574,24 @@ fn glyf_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
 /// # Errors
 /// Returns [`TextError::FontData`] if a table offset does not fit in the SFNT directory.
 pub fn builtin_mono_font() -> Result<Vec<u8>, TextError> {
-    let glyphs = GlyphTable::build()?;
+    build_face(Family::Mono)
+}
+
+pub(crate) fn builtin_sans_font() -> Result<Vec<u8>, TextError> {
+    build_face(Family::Sans)
+}
+
+fn build_face(family: Family) -> Result<Vec<u8>, TextError> {
+    let glyphs = GlyphTable::build(family)?;
+    let total: u32 = glyphs
+        .glyphs
+        .iter()
+        .map(|glyph| u32::from(glyph.advance))
+        .sum();
+    let count = u32::from(GLYPH_COUNT);
+    let average = i16::try_from((total + count / 2) / count).map_err(|_| TextError::FontData)?;
     let tables = [
-        (*b"OS/2", os2_table()),
+        (*b"OS/2", os2_table(average)),
         (*b"cmap", cmap_table()),
         (*b"glyf", glyf_table(&glyphs.glyphs)),
         (*b"head", head_table()),
@@ -499,8 +599,8 @@ pub fn builtin_mono_font() -> Result<Vec<u8>, TextError> {
         (*b"hmtx", hmtx_table(&glyphs.glyphs)),
         (*b"loca", loca_table(&glyphs.glyphs)),
         (*b"maxp", maxp_table(glyphs.max_points, glyphs.max_contours)),
-        (*b"name", name_table()?),
-        (*b"post", post_table()),
+        (*b"name", name_table(family)?),
+        (*b"post", post_table(family)),
     ];
     assemble(&tables)
 }
@@ -662,7 +762,7 @@ fn maxp_table(max_points: u16, max_contours: u16) -> Vec<u8> {
 fn hmtx_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
     let mut table = Vec::with_capacity(glyphs.len() * 4);
     for glyph in glyphs {
-        push_u16(&mut table, ADVANCE);
+        push_u16(&mut table, glyph.advance);
         push_i16(&mut table, glyph.x_min);
     }
     table
@@ -682,10 +782,10 @@ fn loca_table(glyphs: &[EncodedGlyph]) -> Vec<u8> {
     table
 }
 
-fn os2_table() -> Vec<u8> {
+fn os2_table(average: i16) -> Vec<u8> {
     let mut table = Vec::with_capacity(96);
     push_u16(&mut table, 4);
-    push_i16(&mut table, ADVANCE_I16);
+    push_i16(&mut table, average);
     push_u16(&mut table, 400);
     push_u16(&mut table, 5);
     push_u16(&mut table, 0);
@@ -694,14 +794,15 @@ fn os2_table() -> Vec<u8> {
     }
     push_i16(&mut table, 0);
     table.extend_from_slice(&[0u8; 10]);
-    push_u32(&mut table, 1);
+    // OpenType OS/2 ulUnicodeRange1: Basic Latin and General Punctuation.
+    push_u32(&mut table, 1 | (1 << 31));
     push_u32(&mut table, 0);
     push_u32(&mut table, 0);
     push_u32(&mut table, 0);
     table.extend_from_slice(b"AUX ");
     push_u16(&mut table, 0x0040);
     push_u16(&mut table, 32);
-    push_u16(&mut table, 126);
+    push_u16(&mut table, BULLET);
     push_i16(&mut table, ASCENT);
     push_i16(&mut table, DESCENT);
     push_i16(&mut table, 0);
@@ -717,24 +818,28 @@ fn os2_table() -> Vec<u8> {
     table
 }
 
+/// Spec: OpenType `cmap`, format 4 (segment mapping to delta values).
+/// Keep ASCII at glyphs 1 through 95, followed by a singleton and the sentinel.
 fn cmap_table() -> Vec<u8> {
-    let mut sub = Vec::with_capacity(32);
+    let mut sub = Vec::with_capacity(40);
     push_u16(&mut sub, 4);
-    push_u16(&mut sub, 32);
+    push_u16(&mut sub, 40);
     push_u16(&mut sub, 0);
-    push_u16(&mut sub, 4);
-    push_u16(&mut sub, 4);
-    push_u16(&mut sub, 1);
-    push_u16(&mut sub, 0);
-    push_u16(&mut sub, 126);
-    push_u16(&mut sub, 0xFFFF);
-    push_u16(&mut sub, 0);
-    push_u16(&mut sub, 32);
-    push_u16(&mut sub, 0xFFFF);
+    push_u16(&mut sub, 6); // segCountX2
+    push_u16(&mut sub, 4); // searchRange
+    push_u16(&mut sub, 1); // entrySelector
+    push_u16(&mut sub, 2); // rangeShift
+    for end in [0x7E, BULLET, 0xFFFF] {
+        push_u16(&mut sub, end);
+    }
+    push_u16(&mut sub, 0); // reservedPad
+    for start in [0x20, BULLET, 0xFFFF] {
+        push_u16(&mut sub, start);
+    }
     push_i16(&mut sub, -31);
+    push_u16(&mut sub, BULLET_GLYPH.wrapping_sub(BULLET));
     push_i16(&mut sub, 1);
-    push_u16(&mut sub, 0);
-    push_u16(&mut sub, 0);
+    sub.extend_from_slice(&[0; 6]); // idRangeOffset: direct deltas for all segments
 
     let mut table = Vec::with_capacity(12 + sub.len());
     push_u16(&mut table, 0);
@@ -746,13 +851,13 @@ fn cmap_table() -> Vec<u8> {
     table
 }
 
-fn post_table() -> Vec<u8> {
+fn post_table(family: Family) -> Vec<u8> {
     let mut table = Vec::with_capacity(32);
     push_u32(&mut table, 0x0003_0000);
     push_u32(&mut table, 0);
     push_i16(&mut table, -100);
     push_i16(&mut table, 50);
-    push_u32(&mut table, 1);
+    push_u32(&mut table, u32::from(family == Family::Mono));
     push_u32(&mut table, 0);
     push_u32(&mut table, 0);
     push_u32(&mut table, 0);
@@ -760,13 +865,17 @@ fn post_table() -> Vec<u8> {
     table
 }
 
-fn name_table() -> Result<Vec<u8>, TextError> {
+fn name_table(family: Family) -> Result<Vec<u8>, TextError> {
+    let (name, full, postscript) = match family {
+        Family::Mono => ("Aux Mono", "Aux Mono Regular", "AuxMono"),
+        Family::Sans => ("Aux Sans", "Aux Sans Regular", "AuxSans"),
+    };
     let strings = [
-        (1u16, "Aux Mono"),
+        (1u16, name),
         (2, "Regular"),
-        (3, "Aux Mono Regular"),
-        (4, "Aux Mono Regular"),
-        (6, "AuxMono"),
+        (3, full),
+        (4, full),
+        (6, postscript),
     ];
     let encoded: Vec<(u16, Vec<u8>)> = strings
         .into_iter()
@@ -812,7 +921,7 @@ fn name_table() -> Result<Vec<u8>, TextError> {
 mod tests {
     use super::{
         ADVANCE, ASCENT, BITMAP_ROWS, Bitmap, DESCENT, GLYPH_COUNT, GLYPHS, TextError,
-        builtin_mono_font, encode_glyph, glyph_bitmap,
+        builtin_mono_font, builtin_sans_font, encode_glyph, glyph_bitmap,
     };
 
     /// Finds one table in the assembled SFNT by tag.
@@ -941,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_and_cmap_are_unchanged() -> Result<(), TextError> {
+    fn mono_metrics_and_ascii_mapping_are_preserved() -> Result<(), TextError> {
         let font = builtin_mono_font()?;
         let hhea = table(&font, *b"hhea").ok_or(TextError::FontData)?;
         assert_eq!(read_i16(hhea, 4), Some(ASCENT), "ascent");
@@ -975,11 +1084,72 @@ mod tests {
         let cmap = table(&font, *b"cmap").ok_or(TextError::FontData)?;
         let subtable = 12usize;
         assert_eq!(read_u16(cmap, subtable), Some(4), "format 4 subtable");
-        assert_eq!(read_u16(cmap, subtable + 6), Some(4), "two segments");
-        assert_eq!(read_u16(cmap, subtable + 14), Some(0x7E), "end code");
-        assert_eq!(read_u16(cmap, subtable + 16), Some(0xFFFF), "sentinel end");
-        assert_eq!(read_u16(cmap, subtable + 20), Some(0x20), "start code");
-        assert_eq!(read_i16(cmap, subtable + 24), Some(-31), "id delta");
+        assert_eq!(read_u16(cmap, subtable + 6), Some(6), "three segments");
+        assert_eq!(read_u16(cmap, subtable + 14), Some(0x7E), "ASCII end");
+        assert_eq!(read_u16(cmap, subtable + 18), Some(0xFFFF), "sentinel end");
+        assert_eq!(read_u16(cmap, subtable + 22), Some(0x20), "ASCII start");
+        assert_eq!(read_i16(cmap, subtable + 28), Some(-31), "ASCII id delta");
+        Ok(())
+    }
+
+    #[test]
+    fn both_faces_append_a_single_bullet_after_ascii() -> Result<(), TextError> {
+        for (bytes, average) in [(builtin_mono_font()?, 1000), (builtin_sans_font()?, 545)] {
+            let face = crate::Face::from_bytes(&bytes, 0)?;
+            let font = face.instantiate(&[]);
+            let cmap = font.charmap();
+            for code in 0x20..=0x7E {
+                assert_eq!(
+                    cmap.map_unicode(code),
+                    Some(skrifa::GlyphId::new(code - 31))
+                );
+            }
+            assert_eq!(cmap.map_unicode('•'), Some(skrifa::GlyphId::new(96)));
+            for gap in [0x1F_u32, 0x7F, 0x2021, 0x2023, 0xFFFF] {
+                assert_eq!(cmap.map_unicode(gap), None, "unexpected U+{gap:04X}");
+            }
+            let os2 = table(&bytes, *b"OS/2").ok_or(TextError::FontData)?;
+            assert_eq!(read_i16(os2, 2), Some(average));
+            assert_eq!(read_u16(os2, 66), Some(0x2022));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn password_bullets_shape_and_draw_one_centered_round_contour() -> Result<(), TextError> {
+        use crate::{FontQuery, FontSet, GlyphOutline, OutlineCommand, shape_text};
+        let fonts = FontSet::builtin()?;
+        for (family, advance) in [("Aux Mono", 20.0), ("Aux Sans", 11.0)] {
+            let query = FontQuery {
+                families: vec![family.to_owned()],
+                size_px: 20.0,
+                ..FontQuery::default()
+            };
+            let shaped = shape_text("••", &query, &fonts)?;
+            assert_eq!(shaped.clusters.len(), 2);
+            for cluster in &shaped.clusters {
+                assert_eq!(cluster.glyphs.len(), 1);
+                let glyph = &cluster.glyphs[0];
+                assert!(!glyph.missing);
+                assert_eq!(glyph.glyph_id, 96);
+                assert!((glyph.advance - advance).abs() < 0.01);
+            }
+            let index = fonts.match_family(&query).ok_or(TextError::FontData)?;
+            let face = fonts.get(index).ok_or(TextError::FontData)?;
+            let mut outline = GlyphOutline::default();
+            assert!(face.write_glyph_outline(96, 20.0, &[], &mut outline));
+            let commands = outline.commands();
+            assert_eq!(commands.len(), 17);
+            assert!(matches!(commands.last(), Some(OutlineCommand::Close)));
+            for command in &commands[..16] {
+                let (OutlineCommand::MoveTo { x, y } | OutlineCommand::LineTo { x, y }) = *command
+                else {
+                    return Err(TextError::FontData);
+                };
+                let radius = (x - advance / 2.0).hypot(y + 7.0);
+                assert!((radius - 4.0).abs() < 0.04, "{family}: radius {radius}");
+            }
+        }
         Ok(())
     }
 
@@ -1006,7 +1176,7 @@ mod tests {
 
     #[test]
     fn empty_ring_list_encodes_as_an_empty_record() -> Result<(), TextError> {
-        let glyph = encode_glyph(&[])?;
+        let glyph = encode_glyph::<4>(&[], ADVANCE)?;
         assert_eq!(glyph.record, Vec::new());
         assert_eq!(glyph.x_min, 0);
         Ok(())

@@ -1,0 +1,1584 @@
+{
+  "case_count": 47,
+  "case_results": {
+    "Array.from-descriptor.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "unavailable",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "Array.from-name.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "Array.from_arity.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "Array.from_forwards-length-for-array-likes.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "array-like-has-length-but-no-indexes-with-values.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "calling-from-valid-1-noStrict.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "emitted",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "emitted"
+    },
+    "calling-from-valid-1-onlyStrict.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "emitted",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "emitted"
+    },
+    "calling-from-valid-2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "emitted",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "emitted"
+    },
+    "elements-added-after.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "elements-deleted-after.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "elements-updated-after.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "from-array.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "from-string.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "get-iter-method-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "items-is-arraybuffer.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "items-is-null-throws.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-adv-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-cstm-ctor-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-cstm-ctor.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-get-iter-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-get-iter-val-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-map-fn-args.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-map-fn-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-map-fn-return.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-map-fn-this-arg.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-map-fn-this-non-strict.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-map-fn-this-strict.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-set-elem-prop-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-set-elem-prop-non-writable.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-set-elem-prop.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-set-length-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "iter-set-length.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "mapfn-is-not-callable-typeerror.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "mapfn-is-symbol-throws.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "mapfn-throws-exception.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "not-a-constructor.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "proto-from-ctor-realm.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-array-boundary.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "emitted",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-constructor.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-iterator-1.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-iterator-2.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-length-set-elem-prop-err.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-length-set-elem-prop-non-writable.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-length.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-missing.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "source-object-without.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    },
+    "this-null.js": {
+      "tier0-interpreter": "interpreted",
+      "tier1-baseline-jit": "deoptimized",
+      "tier2-fast-optimizing-jit": "deoptimized",
+      "tier3-peak-optimizing-compiler": "unavailable"
+    }
+  },
+  "diagnostic_samples": {
+    "tier0-interpreter": [],
+    "tier1-baseline-jit": [
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from-descriptor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from-name.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from_arity.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from_forwards-length-for-array-likes.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "array-like-has-length-but-no-indexes-with-values.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "elements-added-after.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "elements-deleted-after.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "elements-updated-after.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "from-array.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "from-string.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "get-iter-method-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "items-is-arraybuffer.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "items-is-null-throws.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-adv-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-cstm-ctor-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-cstm-ctor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-get-iter-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-get-iter-val-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-args.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-return.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-this-arg.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-this-non-strict.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-this-strict.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-elem-prop-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-elem-prop-non-writable.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-elem-prop.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-length-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-length.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "mapfn-is-not-callable-typeerror.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "mapfn-is-symbol-throws.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "mapfn-throws-exception.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "not-a-constructor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "proto-from-ctor-realm.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-array-boundary.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-constructor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-iterator-1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-iterator-2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-length-set-elem-prop-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-length-set-elem-prop-non-writable.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-length.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-missing.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-without.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "compiled_entries": 0,
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "refusals": [
+          "below OSR threshold",
+          "below OSR threshold"
+        ],
+        "test_id": "this-null.js"
+      }
+    ],
+    "tier2-fast-optimizing-jit": [
+      {
+        "baseline": "unavailable",
+        "kind": "unavailable",
+        "message": "tier2-fast-optimizing-jit unavailable: call at pc 17 is not inlinable",
+        "test_id": "Array.from-descriptor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "Array.from-name.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "Array.from_arity.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "Array.from_forwards-length-for-array-likes.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "array-like-has-length-but-no-indexes-with-values.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "calling-from-valid-1-noStrict.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "calling-from-valid-1-onlyStrict.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "calling-from-valid-2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "from-array.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "from-string.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "get-iter-method-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "items-is-arraybuffer.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "items-is-null-throws.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-adv-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-cstm-ctor-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-cstm-ctor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-get-iter-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-get-iter-val-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-map-fn-args.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-map-fn-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-map-fn-return.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-map-fn-this-arg.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-map-fn-this-non-strict.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-map-fn-this-strict.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-set-elem-prop-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-set-elem-prop-non-writable.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-set-elem-prop.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-set-length-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "iter-set-length.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "mapfn-is-not-callable-typeerror.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "mapfn-is-symbol-throws.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "mapfn-throws-exception.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "not-a-constructor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "proto-from-ctor-realm.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-constructor.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-iterator-1.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-iterator-2.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-length-set-elem-prop-err.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-length-set-elem-prop-non-writable.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-length.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-missing.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "source-object-without.js"
+      },
+      {
+        "baseline": "deoptimized",
+        "completion": "Normal",
+        "kind": "deoptimized",
+        "test_id": "this-null.js"
+      }
+    ],
+    "tier3-peak-optimizing-compiler": [
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 17 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from-descriptor.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from-name.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 25 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from_arity.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 24 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "Array.from_forwards-length-for-array-likes.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 17 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "array-like-has-length-but-no-indexes-with-values.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 78 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "elements-added-after.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 68 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "elements-deleted-after.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 44 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "elements-updated-after.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 24 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "from-array.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 17 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "from-string.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 26 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "get-iter-method-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 8 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "items-is-arraybuffer.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 13 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "items-is-null-throws.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 28 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-adv-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 33 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-cstm-ctor-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 44 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-cstm-ctor.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 28 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-get-iter-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 26 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-get-iter-val-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 68 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-args.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 38 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 80 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-return.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 65 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-this-arg.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 43 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-this-non-strict.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 60 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-map-fn-this-strict.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 46 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-elem-prop-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 28 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-elem-prop-non-writable.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 69 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-elem-prop.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 31 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-length-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 37 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "iter-set-length.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 13 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "mapfn-is-not-callable-typeerror.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 13 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "mapfn-is-symbol-throws.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 36 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "mapfn-throws-exception.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 16 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "not-a-constructor.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 12 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "proto-from-ctor-realm.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 66 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-array-boundary.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 22 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-constructor.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 47 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-iterator-1.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 53 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-iterator-2.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 27 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-length-set-elem-prop-err.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 34 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-length-set-elem-prop-non-writable.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 62 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-length.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 48 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-missing.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 29 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "source-object-without.js"
+      },
+      {
+        "baseline": "unavailable",
+        "compiled_entries": 0,
+        "kind": "unavailable",
+        "message": "tier3-peak-optimizing-compiler unavailable: call at pc 18 is not inlinable",
+        "refusals": [
+          "below OSR threshold"
+        ],
+        "test_id": "this-null.js"
+      }
+    ]
+  },
+  "divergent_cases": [
+    "Array.from-descriptor.js",
+    "Array.from-name.js",
+    "Array.from_arity.js",
+    "Array.from_forwards-length-for-array-likes.js",
+    "array-like-has-length-but-no-indexes-with-values.js",
+    "elements-added-after.js",
+    "elements-deleted-after.js",
+    "elements-updated-after.js",
+    "from-array.js",
+    "from-string.js",
+    "get-iter-method-err.js",
+    "items-is-arraybuffer.js",
+    "items-is-null-throws.js",
+    "iter-adv-err.js",
+    "iter-cstm-ctor-err.js",
+    "iter-cstm-ctor.js",
+    "iter-get-iter-err.js",
+    "iter-get-iter-val-err.js",
+    "iter-map-fn-args.js",
+    "iter-map-fn-err.js",
+    "iter-map-fn-return.js",
+    "iter-map-fn-this-arg.js",
+    "iter-map-fn-this-non-strict.js",
+    "iter-map-fn-this-strict.js",
+    "iter-set-elem-prop-err.js",
+    "iter-set-elem-prop-non-writable.js",
+    "iter-set-elem-prop.js",
+    "iter-set-length-err.js",
+    "iter-set-length.js",
+    "mapfn-is-not-callable-typeerror.js",
+    "mapfn-is-symbol-throws.js",
+    "mapfn-throws-exception.js",
+    "not-a-constructor.js",
+    "proto-from-ctor-realm.js",
+    "source-array-boundary.js",
+    "source-object-constructor.js",
+    "source-object-iterator-1.js",
+    "source-object-iterator-2.js",
+    "source-object-length-set-elem-prop-err.js",
+    "source-object-length-set-elem-prop-non-writable.js",
+    "source-object-length.js",
+    "source-object-missing.js",
+    "source-object-without.js",
+    "this-null.js"
+  ],
+  "osr": {
+    "cases_with_compiled_entries": 0,
+    "compiled_entries": 0,
+    "compiled_iterations": 0,
+    "compiled_loops": 0,
+    "deopts": 0,
+    "emulated_iterations": 0,
+    "refusals": {
+      "below OSR threshold": 94
+    }
+  },
+  "tier0_failures": [],
+  "tiers": {
+    "tier0-interpreter": {
+      "deoptimized": 0,
+      "emitted": 0,
+      "harness_errors": 0,
+      "osr": 0,
+      "passed": 47,
+      "total": 47,
+      "unavailable": 0
+    },
+    "tier1-baseline-jit": {
+      "deoptimized": 44,
+      "emitted": 3,
+      "emitted_not_passed": 0,
+      "emitted_passed": 3,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 3,
+      "total": 47,
+      "unavailable": 0
+    },
+    "tier2-fast-optimizing-jit": {
+      "deoptimized": 42,
+      "emitted": 4,
+      "emitted_not_passed": 0,
+      "emitted_passed": 4,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 4,
+      "total": 47,
+      "unavailable": 1
+    },
+    "tier3-peak-optimizing-compiler": {
+      "deoptimized": 0,
+      "emitted": 3,
+      "emitted_not_passed": 0,
+      "emitted_passed": 3,
+      "harness_errors": 0,
+      "osr": 0,
+      "osr_not_passed": 0,
+      "osr_passed": 0,
+      "passed": 3,
+      "total": 47,
+      "unavailable": 44
+    }
+  }
+}

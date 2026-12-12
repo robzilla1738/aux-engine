@@ -13,6 +13,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use ae_css::color::{CssColor, Rgba, parse_color_from_values};
 use ae_css::conditional::StyleQuery;
@@ -132,6 +133,8 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "caption-side"
             | "caret-color"
             | "color"
+            | "color-interpolation"
+            | "color-interpolation-filters"
             | "color-scheme"
             | "cursor"
             | "direction"
@@ -228,9 +231,11 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         "text-transform" => "none",
         "white-space" => "normal",
         "word-spacing" | "letter-spacing" => "normal",
+        "list-style-image" => "none",
         "list-style-position" => "outside",
         "list-style-type" => "disc",
         "box-sizing" => "content-box",
+        "contain" => "none",
         "flex-direction" => "row",
         "flex-wrap" => "nowrap",
         "justify-content" | "align-content" | "align-items" | "justify-items" | "align-self"
@@ -273,16 +278,86 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
     Some(PropertyValue::Keyword(keyword.to_owned()))
 }
 
+/// Tree-abiding pseudo boxes keep the originating DOM identity. Carry the
+/// distinction through line splitting so paint can recover the correct style.
+/// Spec: CSS Pseudo-Elements 4 §4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoxPseudo {
+    /// `::before`
+    Before,
+    /// `::after`
+    After,
+    /// `::details-content`
+    DetailsContent,
+    /// `::placeholder`
+    Placeholder,
+    /// `::file-selector-button`
+    FileSelectorButton,
+}
+
+/// A counter style bound in the tree where the reference originated.
+/// Spec: CSS Shadow 1, "Shadow DOM and CSS Names".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MarkerBinding(pub(crate) Option<crate::marker_counter::MarkerCounter>);
+
+/// Computed values of single `<color>` registrations for style queries.
+/// Keep XYZ-D65 and alpha to avoid comparing quantized, gamut-clipped pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisteredColors {
+    dark: bool,
+    entries: HashMap<String, ColorEntry>,
+}
+
+type AbsoluteColor = ([f64; 3], f64);
+
+#[derive(Debug, Clone, PartialEq)]
+struct ColorEntry {
+    actual: AbsoluteColor,
+    initial: AbsoluteColor,
+}
+
+impl RegisteredColors {
+    /// Spec: CSS Properties and Values API 1 §2.4 and CSS Color 5 §6.
+    /// Resolve dynamic color functions in the container's own context.
+    pub(crate) fn compute(
+        style: &ComputedStyle,
+        registry: &HashMap<String, crate::resolver::RegisteredProperty>,
+        dark: bool,
+    ) -> Option<Arc<Self>> {
+        let color = |tokens: &[ComponentValue]| {
+            parse_color_from_values(tokens)
+                .ok()
+                .map(|value| value.to_xyz_d65(style.current_color(), dark))
+        };
+        let entries: HashMap<_, _> = registry
+            .iter()
+            .filter_map(|(name, registration)| {
+                if registration.syntax.trim() != "<color>" {
+                    return None;
+                }
+                let initial = color(registration.initial_value.as_deref()?)?;
+                let actual = color(style.custom(name)?)?;
+                Some((name.clone(), ColorEntry { actual, initial }))
+            })
+            .collect();
+        (!entries.is_empty()).then(|| Arc::new(Self { dark, entries }))
+    }
+}
+
 /// Computed style for one element (or pseudo-element).
 ///
 /// Spec: CSS Cascade Level 4 §5 — computed values are absolute-keyword/length reduced as far
 /// as possible without layout. Custom properties compute to their substituted token stream.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ComputedStyle {
+    /// Origin of a tree-abiding pseudo box, if any.
+    pub box_pseudo: Option<BoxPseudo>,
     /// Longhand properties keyed by lowercase property name.
     pub properties: HashMap<String, PropertyValue>,
     /// Custom properties after substitution (inherited or registered-initial values included).
     pub custom_properties: HashMap<String, Vec<ComponentValue>>,
+    /// Typed color comparisons coexist with the substitution token streams.
+    pub registered_colors: Option<Arc<RegisteredColors>>,
     /// Whether any `var()` reference was invalid at computed-value time for at least one
     /// property. Exposed for diagnostics; the affected properties already fell back per spec.
     pub had_invalid_var: bool,
@@ -296,9 +371,30 @@ pub struct ComputedStyle {
     /// `color: currentcolor` computes as `inherit` (CSS Color 4 §4.4). A concrete
     /// specified color stays false so a later pass can tell it from an inherited one.
     pub color_from_inherit: bool,
+    /// Resolved list marker inherited along with the list style type.
+    pub marker_binding: MarkerBinding,
+    /// HTML ordered list start or explicit list item value.
+    pub list_ordinal: Option<i32>,
+    /// Whether this ordered list counts down.
+    pub reversed_list: bool,
 }
 
 impl ComputedStyle {
+    /// Spec: CSS Lists 3 §§3.2, 3.4. Text including the prefix and suffix.
+    /// Image and geometric markers are handled independently by paint.
+    #[must_use]
+    pub fn marker_text(&self, ordinal: i32) -> Option<String> {
+        if let Some(PropertyValue::Tokens(tokens)) = self.get("list-style-type")
+            && let [ComponentValue::PreservedToken(Token::String(value))] = tokens.as_slice()
+        {
+            return Some(value.clone());
+        }
+        self.marker_binding
+            .0
+            .as_ref()
+            .map(|counter| counter.text(ordinal))
+    }
+
     /// Looks up a computed longhand value.
     #[must_use]
     pub fn get(&self, property: &str) -> Option<&PropertyValue> {
@@ -318,6 +414,38 @@ impl ComputedStyle {
             Some(PropertyValue::Color(c)) => *c,
             _ => Rgba::from_u8(0, 0, 0, 255),
         }
+    }
+
+    /// Spec: CSS Images 4 §§2.3, 3. A color-only image or single-stop
+    /// gradient fills its entire concrete image size with the same color.
+    #[must_use]
+    pub fn solid_list_image(&self) -> Option<(&str, Rgba)> {
+        let PropertyValue::Tokens(values) = self.get("list-style-image")? else {
+            return None;
+        };
+        let [ComponentValue::Function { name, value }] = values.as_slice() else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case("image") && !name.eq_ignore_ascii_case("linear-gradient") {
+            return None;
+        }
+        let color = parse_color_from_values(value).ok()?;
+        Some((name, color.resolve(self.current_color(), false)))
+    }
+
+    /// Spec: CSSOM §7.2, CSS Color 4 §15, CSS Color 5 §7.
+    #[must_use]
+    pub fn list_image_css_text(&self) -> String {
+        if let Some((name, color)) = self.solid_list_image() {
+            let [r, g, b, a] = color.to_u8_rgba();
+            return if a == 255 {
+                format!("{name}(rgb({r}, {g}, {b}))")
+            } else {
+                format!("{name}(rgba({r}, {g}, {b}, {}))", color.a)
+            };
+        }
+        self.get("list-style-image")
+            .map_or_else(|| "none".to_owned(), PropertyValue::serialize)
     }
 
     /// Whether this element specified a concrete `color`, not `inherit` / `currentcolor`.
@@ -657,6 +785,16 @@ fn substitute_fallback(
 #[must_use]
 pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     let trimmed = trim_whitespace_slice(values);
+    // CSS Animations 1 §3 and CSS Counter Styles 3 §2.1.
+    // A name is a custom identifier, preserving case except for predefined styles.
+    if matches!(name, "animation" | "animation-name") {
+        return PropertyValue::Tokens(trimmed.to_vec());
+    }
+    if name == "list-style-type"
+        && let [ComponentValue::PreservedToken(Token::Ident(ident))] = trimmed
+    {
+        return PropertyValue::Keyword(crate::marker_counter::canonical_name(ident));
+    }
     // Spec: CSS Display 3 §2 and MathML Core §2.2. Multi-keyword display values
     // (`block math`, `inline flow-root`) compute to one canonical keyword string
     // so the cascade stores a single comparable value.
@@ -668,6 +806,10 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     if trimmed.len() == 1 {
         match &trimmed[0] {
             ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                // CSS Conditional 5 §5.2. Only the keyword none folds case.
+                if name == "container-name" && !ident.eq_ignore_ascii_case("none") {
+                    return PropertyValue::Keyword(ident.clone());
+                }
                 // Spec: CSS Color Level 4 §4.4 — preserve `currentcolor` so the resolver
                 // treats `color: currentcolor` as `inherit` and resolves other properties
                 // against the element's final computed `color` in Pass 4.
@@ -721,7 +863,26 @@ fn display_keyword(values: &[ComponentValue]) -> Option<String> {
             _ => return None,
         }
     }
-    (!keyword.is_empty()).then_some(keyword)
+    // CSS Display 3 §2. Use the shortest equivalent legacy spelling so
+    // layout, CSSOM and anonymous box construction agree on both orders.
+    let canonical = match keyword.as_str() {
+        "" => return None,
+        "inline flow" | "flow inline" => "inline",
+        "block flow" | "flow block" | "flow" => "block",
+        "block flow-root" | "flow-root block" => "flow-root",
+        "inline flow-root" | "flow-root inline" => "inline-block",
+        "inline flex" | "flex inline" => "inline-flex",
+        "block flex" | "flex block" => "flex",
+        "inline grid" | "grid inline" => "inline-grid",
+        "block grid" | "grid block" => "grid",
+        "inline table" | "table inline" => "inline-table",
+        "block table" | "table block" => "table",
+        "inline ruby" | "ruby inline" => "ruby",
+        "math block" => "block math",
+        "math inline" => "inline math",
+        _ => return Some(keyword),
+    };
+    Some(canonical.to_owned())
 }
 
 fn is_color_property(name: &str) -> bool {
@@ -878,6 +1039,16 @@ fn custom_property_feature_matches(
     name: &str,
     value: &[ComponentValue],
 ) -> bool {
+    if let Some(colors) = &style.registered_colors
+        && let Some(entry) = colors.entries.get(name)
+    {
+        if single_keyword(value).as_deref() == Some("initial") {
+            return entry.actual == entry.initial;
+        }
+        return parse_color_from_values(value).is_ok_and(|expected| {
+            expected.to_xyz_d65(style.current_color(), colors.dark) == entry.actual
+        });
+    }
     match single_keyword(value).as_deref() {
         // `initial` computes to the guaranteed-invalid value, which the resolver represents
         // by leaving the custom property absent (or explicitly empty).

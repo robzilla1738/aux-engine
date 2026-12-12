@@ -396,7 +396,7 @@ impl HybridRasterizer {
                             .into(),
                     ));
                 }
-                DisplayCommand::Image { .. } => {
+                DisplayCommand::Image { .. } | DisplayCommand::RepeatedImage { .. } => {
                     // Textured quads are a Tier A instanced batch that does not
                     // exist yet; the CPU reference rasterizer owns image blits.
                     return Err(RasterError::Unsupported(

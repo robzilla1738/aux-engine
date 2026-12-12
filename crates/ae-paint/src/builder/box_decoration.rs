@@ -13,10 +13,10 @@
 //! `thin`/`medium`/`thick` are 1, 3, and 5 px, and an absent width is the
 //! `medium` initial value.
 //!
-//! The cascade expands `border-width`, `border-style`, and `border-color` into
-//! longhands, but `border`, `border-<side>`, `border-radius`, and `outline` are
-//! not expanded yet, so this module also reads those shorthand values out of the
-//! computed style. A longhand always wins over a shorthand. Between shorthands
+//! The cascade expands physical border shorthands into longhands. Direct
+//! style-map callers can also supply shorthands, so this module reads them
+//! along with `border-radius` and `outline`. A longhand always wins over a
+//! shorthand. Between shorthands
 //! the order is `border-<side>` > `border-<edge>` > `border`; that tie-break is
 //! documented here because a flat computed-style map cannot recover declaration
 //! order.
@@ -76,6 +76,12 @@
     clippy::too_many_lines
 )]
 
+pub(super) mod canvas;
+mod marker;
+mod svg;
+
+use std::collections::HashSet;
+
 use ae_base::NodeSlot;
 use ae_css::ComponentValue;
 use ae_css::color::{CssColor, Rgba, parse_color_from_values};
@@ -124,28 +130,135 @@ const CORNER_NAMES: [&str; 4] = [
 /// Horizontal and vertical components of one `border-radius` corner.
 type RadiusSpec = (LengthPercentage, LengthPercentage);
 
+/// Spec: CSS 2.2 §17.5.1 and §17.6.1. Touching cells tile the table layer.
+/// Antialiasing both sides of a grid line independently would let the backdrop
+/// show through. Snap shared edges once at raster precision, leaving outside
+/// edges, border spacing and the fractional positions of cell contents intact.
+#[derive(Default)]
+pub(super) struct SharedGridLines {
+    columns: HashSet<u32>,
+    rows: HashSet<u32>,
+}
+
+impl SharedGridLines {
+    pub(super) fn collect(table: &Fragment) -> Self {
+        let boxes = table
+            .children
+            .iter()
+            .filter(|row| matches!(row.kind, FragmentKind::TableRow))
+            .flat_map(|row| std::iter::once(row).chain(&row.children))
+            .filter_map(|fragment| BoxRect::from_physical(fragment.rect))
+            .filter(|rect| !rect.is_empty());
+        let mut lines = Self::default();
+        let mut ends = Self::default();
+        for rect in boxes {
+            lines.columns.insert((rect.x0 as f32).to_bits());
+            lines.rows.insert((rect.y0 as f32).to_bits());
+            ends.columns.insert((rect.x1 as f32).to_bits());
+            ends.rows.insert((rect.y1 as f32).to_bits());
+        }
+        lines.columns.retain(|line| ends.columns.contains(line));
+        lines.rows.retain(|line| ends.rows.contains(line));
+        lines
+    }
+
+    fn align(&self, rect: BoxRect) -> BoxRect {
+        let snap = |lines: &HashSet<u32>, edge: f64| {
+            let pixel = edge as f32;
+            if lines.contains(&pixel.to_bits()) {
+                f64::from(pixel.round())
+            } else {
+                edge
+            }
+        };
+        let x0 = snap(&self.columns, rect.x0);
+        let y0 = snap(&self.rows, rect.y0);
+        BoxRect {
+            x0,
+            y0,
+            x1: snap(&self.columns, rect.x1).max(x0),
+            y1: snap(&self.rows, rect.y1).max(y0),
+        }
+    }
+}
+
+/// Clip only the relevant graphics or decorations inside an element.
+pub(super) struct ItemClip {
+    pub bounds: Rect,
+    pub items: std::ops::Range<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BoxPaint<'a> {
+    pub images: Option<&'a crate::display::ImagePaintStore>,
+    pub canvas_source: Option<NodeSlot>,
+}
+
 /// Emits background, border, and outline items for one box fragment.
 pub(super) fn emit_box(
     fragment: &Fragment,
+    grid: Option<&SharedGridLines>,
     slot: NodeSlot,
     computed: &ComputedStyle,
-    images: Option<&crate::display::ImagePaintStore>,
+    paint: BoxPaint<'_>,
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
-) {
+) -> Vec<ItemClip> {
+    let images = paint.images;
+    let mut clips = Vec::new();
     if !paints_visible(computed) {
-        return;
+        return clips;
     }
     let Some(rect) = BoxRect::from_physical(fragment.rect) else {
         diagnostics.invalid_rects += 1;
-        return;
+        return clips;
+    };
+    let fieldset = fragment.fieldset_border().and_then(|(border, gap)| {
+        Some((
+            BoxRect::from_physical(border)?,
+            BoxRect::from_physical(gap)?,
+        ))
+    });
+    let rect = fieldset.map_or(rect, |(border, _)| border);
+    let rect = match (&fragment.kind, grid) {
+        (FragmentKind::TableRow | FragmentKind::TableCell, Some(lines)) => lines.align(rect),
+        _ => rect,
     };
     let corners = resolve_corners(computed, rect, diagnostics);
-    emit_background(rect, corners, computed, slot, diagnostics, items);
-    emit_background_image(rect, computed, slot, images, diagnostics, items);
+    if fragment.box_pseudo.is_some()
+        || paint.canvas_source.is_none()
+        || fragment.node != paint.canvas_source
+    {
+        if clips_to_border_box(computed) {
+            emit_background(rect, corners, computed, slot, diagnostics, items);
+        } else {
+            diagnostics.unresolved_backgrounds += 1;
+        }
+        emit_background_image(
+            rect,
+            fragment.padding_origin(),
+            computed,
+            slot,
+            images,
+            diagnostics,
+            items,
+        );
+    }
+    if matches!(computed.get("display"), Some(PropertyValue::Keyword(kind)) if kind == "list-item")
+    {
+        marker::paint(fragment, rect, computed, slot, diagnostics, items);
+    }
     emit_element_image(rect, computed, slot, images, diagnostics, items);
     emit_canvas_bitmap(fragment, rect, slot, images, diagnostics, items);
+    let svg_clip = fragment
+        .node
+        .and_then(|node| images?.svg.get(&node))
+        .and_then(|fills| emit_svg(rect, fills, slot, diagnostics, items));
+    if let Some(clip) = svg_clip {
+        clips.push(clip);
+    }
     if !rect.is_empty() {
+        let start = items.len();
         emit_borders(
             &fragment.kind,
             rect,
@@ -155,10 +268,56 @@ pub(super) fn emit_box(
             diagnostics,
             items,
         );
+        if let Some((_, gap)) = fieldset
+            && start < items.len()
+        {
+            clip_legend_gap(rect, gap, start, items, &mut clips);
+        }
     }
     // An outline is painted outside the border box, so a zero-area box still
     // shows its outline (for example a focus ring on an empty element).
     emit_outline(rect, corners, computed, slot, diagnostics, items);
+    clips
+}
+
+/// WHATWG HTML §15.3.12. Intersect the border with three disjoint
+/// rectangles outside the legend. Reuse the original border geometry so
+/// patterns and rounded corners have the same phase on both sides.
+fn clip_legend_gap(
+    rect: BoxRect,
+    gap: BoxRect,
+    start: usize,
+    items: &mut Vec<DisplayItem>,
+    clips: &mut Vec<ItemClip>,
+) {
+    let left = gap.x0.clamp(rect.x0, rect.x1);
+    let right = gap.x1.clamp(rect.x0, rect.x1);
+    let bottom = gap.y1.clamp(rect.y0, rect.y1);
+    if left >= right || bottom <= rect.y0 {
+        return;
+    }
+    let borders = items.split_off(start);
+    for part in [
+        BoxRect { x1: left, ..rect },
+        BoxRect { x0: right, ..rect },
+        BoxRect {
+            x0: left,
+            x1: right,
+            y0: bottom,
+            ..rect
+        },
+    ] {
+        if !part.is_empty()
+            && let Some(bounds) = part.raster()
+        {
+            let from = items.len();
+            items.extend_from_slice(&borders);
+            clips.push(ItemClip {
+                bounds,
+                items: from..items.len(),
+            });
+        }
+    }
 }
 
 /// Whether the computed `visibility` lets this box paint its decoration.
@@ -305,7 +464,6 @@ struct Corners {
 }
 
 impl Corners {
-    #[cfg(test)]
     fn all(radius: Radius) -> Self {
         Self {
             top_left: radius,
@@ -1021,10 +1179,6 @@ fn emit_background(
     diagnostics: &mut BuildDiagnostics,
     items: &mut Vec<DisplayItem>,
 ) {
-    if !clips_to_border_box(computed) {
-        diagnostics.unresolved_backgrounds += 1;
-        return;
-    }
     let color = match background_color(computed) {
         BackgroundColor::Resolved(color) => color,
         BackgroundColor::Transparent => return,
@@ -1123,6 +1277,76 @@ fn emit_element_image(
     });
 }
 
+/// Spec: SVG 2 §13.4 and CSS Masking 1 §5.1. Emit one nonzero path for
+/// each shape's clipped area. Paint order and opacity remain those of the
+/// viewport's existing display-list context.
+fn emit_svg(
+    viewport: BoxRect,
+    fills: &[ae_layout::SvgFill],
+    slot: NodeSlot,
+    diagnostics: &mut BuildDiagnostics,
+    items: &mut Vec<DisplayItem>,
+) -> Option<ItemClip> {
+    let Some(bounds) = viewport.raster() else {
+        diagnostics.invalid_rects += 1;
+        return None;
+    };
+    let start = items.len();
+    let mut overflows = false;
+    for fill in fills {
+        let (ae_layout::SvgPaint::Solid(rgba), None) = (&fill.paint, &fill.lighting) else {
+            if let Some(item) = svg::surface(viewport, fill, slot, diagnostics) {
+                diagnostics.image_items += 1;
+                items.push(item);
+            } else {
+                diagnostics.unsupported_svg_surfaces += 1;
+            }
+            continue;
+        };
+        let Some(color) = linear_color(*rgba) else {
+            diagnostics.unresolved_images += 1;
+            continue;
+        };
+        let mut path = Path::builder();
+        let mut has_regions = false;
+        for region in &fill.regions {
+            let mut geometry = region.rect;
+            geometry.x += viewport.x0;
+            geometry.y += viewport.y0;
+            let Some(rect) = BoxRect::from_physical(geometry) else {
+                diagnostics.invalid_rects += 1;
+                continue;
+            };
+            overflows |= rect.x0 < viewport.x0
+                || rect.y0 < viewport.y0
+                || rect.x1 > viewport.x1
+                || rect.y1 > viewport.y1;
+            let corners = Corners::all(Radius {
+                x: region.rx,
+                y: region.ry,
+            });
+            let result = if corners.is_zero() {
+                rect_path(&mut path, rect, true)
+            } else {
+                rounded_rect_path(&mut path, rect, corners, true)
+            };
+            if result.is_err() {
+                diagnostics.invalid_rects += 1;
+                continue;
+            }
+            has_regions = true;
+        }
+        if has_regions {
+            items.push(fill_item(slot, path.finish(), color));
+            diagnostics.image_items += 1;
+        }
+    }
+    (overflows && start < items.len()).then_some(ItemClip {
+        bounds,
+        items: start..items.len(),
+    })
+}
+
 /// Emits an HTML `canvas` bitmap over its border box.
 ///
 /// Spec: WHATWG HTML, the `canvas` element, and CSS Images 3 §5. The bitmap
@@ -1177,6 +1401,7 @@ fn emit_canvas_bitmap(
 /// painting a wrong tile. A missing image never blocks the color.
 fn emit_background_image(
     rect: BoxRect,
+    origin: (f64, f64),
     computed: &ComputedStyle,
     slot: NodeSlot,
     images: Option<&crate::display::ImagePaintStore>,
@@ -1213,43 +1438,37 @@ fn emit_background_image(
         diagnostics.invalid_rects += 1;
         return;
     };
-    // Non-zero dimensions were checked above, so these casts are exact for
-    // any decoded image (bounded by `MAX_IMAGE_BYTES`).
-    #[allow(clippy::cast_precision_loss)]
-    let (tile_w, tile_h) = (image.width as f32, image.height as f32);
-    let cols = ((area.x1 - area.x0) / tile_w).ceil().max(1.0) as usize;
-    let rows = ((area.y1 - area.y0) / tile_h).ceil().max(1.0) as usize;
-    if cols.saturating_mul(rows) > 4096 {
-        diagnostics.unresolved_images += 1;
+    // Spec: CSS Backgrounds 3 §§2.4, 2.11. Keep the grid origin
+    // independent of the painting area. Rasterization samples each
+    // destination pixel once, including partial tiles on every edge.
+    if area.x1 <= area.x0 || area.y1 <= area.y0 {
         return;
     }
-    // The box's node owns every tile so hit testing and invalidation treat
-    // the tiling as one background layer.
-    for row in 0..rows {
-        for col in 0..cols {
-            let tile = Rect {
-                x0: area.x0 + col as f32 * tile_w,
-                y0: area.y0 + row as f32 * tile_h,
-                x1: (area.x0 + (col + 1) as f32 * tile_w).min(area.x1),
-                y1: (area.y0 + (row + 1) as f32 * tile_h).min(area.y1),
-            };
-            if tile.x1 <= tile.x0 || tile.y1 <= tile.y0 {
-                continue;
-            }
-            diagnostics.image_items += 1;
-            items.push(DisplayItem {
-                node: slot,
-                kind: DisplayItemKind::Image(crate::display::ImageTile {
-                    rect: tile,
-                    image: std::sync::Arc::clone(image),
-                }),
-                transform: crate::properties::TransformNodeId::ROOT,
-                clip: None,
-                effect: crate::properties::EffectNodeId::ROOT,
-                scroll: crate::properties::ScrollNodeId::ROOT,
-            });
-        }
+    let tile = Rect {
+        x0: origin.0 as f32,
+        y0: origin.1 as f32,
+        x1: (origin.0 + f64::from(image.width)) as f32,
+        y1: (origin.1 + f64::from(image.height)) as f32,
+    };
+    if !tile.x0.is_finite() || !tile.y0.is_finite() || tile.x1 <= tile.x0 || tile.y1 <= tile.y0 {
+        diagnostics.invalid_rects += 1;
+        return;
     }
+    diagnostics.image_items += 1;
+    items.push(DisplayItem {
+        node: slot,
+        kind: DisplayItemKind::RepeatedImage {
+            rect: area,
+            tile: crate::display::ImageTile {
+                rect: tile,
+                image: std::sync::Arc::clone(image),
+            },
+        },
+        transform: TransformNodeId::ROOT,
+        clip: None,
+        effect: EffectNodeId::ROOT,
+        scroll: ScrollNodeId::ROOT,
+    });
 }
 
 /// First `url()` reference in `background-image`, else in `background`.
@@ -1530,6 +1749,34 @@ fn emit_split_borders(
         bottom: sides.bottom.map_or(0.0, |side| side.width),
         left: sides.left.map_or(0.0, |side| side.width),
     });
+    // CSS Backgrounds 3 §4.4. With a single solid color there is no
+    // color transition at the corner. Even for asymmetric widths the
+    // entire ring must cover the backdrop once, without antialiasing
+    // both halves of a diagonal independently.
+    if let Some(top) = sides.top
+        && [sides.top, sides.right, sides.bottom, sides.left]
+            .iter()
+            .all(|side| {
+                side.is_some_and(|border| {
+                    border.style == BorderStyle::Solid && border.color == top.color
+                })
+            })
+    {
+        push_ring_item(
+            Ring {
+                outer: rect,
+                outer_corners: corners,
+                inner,
+                inner_corners: corners,
+            },
+            top.color,
+            Count::Border,
+            slot,
+            diagnostics,
+            items,
+        );
+        return;
+    }
     for (side, border) in [
         (Side::Top, sides.top),
         (Side::Right, sides.right),

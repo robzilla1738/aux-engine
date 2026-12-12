@@ -210,6 +210,20 @@ struct ReadyBody {
 }
 
 impl StylesheetLoader for NetLoader {
+    fn resolve_import(&self, parent: Option<&str>, href: &str) -> Option<String> {
+        let base = match parent {
+            Some(url) => Url::parse_with_base(url, Some(&self.base)).ok()?,
+            None => self.base.clone(),
+        };
+        match resolve_reference(&base, href) {
+            Ok(key) => Some(key),
+            Err(failure) => {
+                self.record(failure);
+                None
+            }
+        }
+    }
+
     fn load(&mut self, request: &LinkRequest) -> Option<String> {
         self.read_text(&request.href)
     }

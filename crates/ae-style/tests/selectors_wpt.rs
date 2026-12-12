@@ -3,7 +3,7 @@
 //! Spec: W3C Selectors Level 4 §3–§18 (selector syntax, evaluation, specificity) and
 //! §17 (grammar); WHATWG HTML §13.2 (tree construction subset used to build the tree).
 //!
-//! The corpus is the vendored `corpora/wpt/css/selectors` tree. Most of those files are
+//! The corpus is the pinned `wpt/css/selectors` tree. Most of those files are
 //! reftests that need style resolution, layout, and paint; this suite deliberately measures
 //! only the two layers that `ae-css` and `ae-style` own outright:
 //!
@@ -20,13 +20,12 @@
 //!   built from the test file's own markup, so the expectation comes from the corpus, not
 //!   from this file.
 //!
-//! Three outcomes are kept apart so nothing disappears silently:
+//! Every extracted parser row is evaluated. Matching rows distinguish these outcomes:
 //!
 //! * **pass** — measured against the corpus expectation.
-//! * **unsupported** — the selector uses syntax this engine deliberately does not implement
-//!   (`:has-slotted()`, `:heading`, class prefix selectors); the row is counted and named.
-//! * **unevaluable** — the row needs DOM state the markup cannot describe (created and never
-//!   inserted nodes). Helper calls whose arguments are expressions rather than literals never
+//! * **live** — `test_matches` with script-created subjects. The companion integration test
+//!   in `ae-testing/tests/selectors_live.rs` executes every such helper in the original DOM.
+//! * **unevaluable** — unaccounted rows fail the count audit. Non-literal arguments may never
 //!   become rows; `wpt_css_selectors_helper_coverage_is_complete` accounts for each one.
 //!
 //! The markup reader is a subset HTML/XML tree builder: start/end tags, the HTML void
@@ -60,7 +59,7 @@ const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 // ---------------------------------------------------------------------------------------
 
 fn corpus_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../corpora/wpt/css/selectors")
+    PathBuf::from(env!("AUX_CORPORA_DIR")).join("wpt/css/selectors")
 }
 
 fn corpus_files(root: &Path, out: &mut Vec<PathBuf>) {
@@ -773,11 +772,6 @@ fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
-/// CSS identifier characters, which include the hyphen the class-prefix syntax relies on.
-fn is_css_ident_byte(byte: u8) -> bool {
-    is_ident_byte(byte) || byte == b'-'
-}
-
 /// Byte ranges of `<script>` bodies.
 fn script_bodies(source: &str) -> Vec<(usize, usize)> {
     let bytes = source.as_bytes();
@@ -993,59 +987,6 @@ fn boolean_literal(arg: &str) -> Option<bool> {
 // ---------------------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------------------
-
-/// Selector syntax that belongs to a specification this engine does not implement. Those
-/// rows are counted separately: the gap is real, so it must stay visible, but it is a
-/// feature decision rather than a parser defect.
-///
-/// * class prefix selectors (`.foo-*`) — an experimental Selectors 5 feature
-///   (`parsing/parse-class-prefix.tentative.html`);
-/// * `:has-slotted()` — CSS Scoping's slot-assignment pseudo-class, which needs flattened
-///   shadow trees;
-/// * `:heading` — the proposed Selectors 5 heading pseudo-class.
-fn unsupported_selector_feature(selector: &str) -> Option<&'static str> {
-    let lower = selector.to_ascii_lowercase();
-    if lower.contains(":has-slotted") {
-        return Some(":has-slotted() is not implemented");
-    }
-    if lower.contains(":heading") {
-        return Some(":heading is not implemented");
-    }
-    // `.foo-*`: a class identifier ending in a hyphen followed by the universal `*`.
-    // Quoted strings are skipped so an attribute value cannot trigger the detection.
-    let bytes = selector.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'"' | b'\'' => {
-                let quote = bytes[idx];
-                idx += 1;
-                while idx < bytes.len() {
-                    if bytes[idx] == b'\\' {
-                        idx += 2;
-                        continue;
-                    }
-                    if bytes[idx] == quote {
-                        break;
-                    }
-                    idx += 1;
-                }
-            }
-            b'.' if idx + 1 < bytes.len() && is_ident_start(bytes[idx + 1]) => {
-                let mut end = idx + 1;
-                while end < bytes.len() && is_css_ident_byte(bytes[end]) {
-                    end += 1;
-                }
-                if bytes.get(end) == Some(&b'*') && end > idx + 1 && bytes[end - 1] == b'-' {
-                    return Some("class prefix selectors (.foo-*) are not implemented");
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    None
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParseKind {
@@ -1411,25 +1352,17 @@ fn find_by_id(doc: &MiniDoc, id: &str) -> Option<usize> {
 struct Report {
     parse_pass: usize,
     parse_fail: usize,
-    parse_unsupported: usize,
     match_pass: usize,
     match_fail: usize,
     match_unevaluable: usize,
+    live_true: usize,
+    live_false: usize,
     failures: Vec<String>,
     unevaluable: Vec<String>,
-    unsupported: Vec<String>,
     coverage: Coverage,
 }
 
 fn evaluate_parse_row(row: &ParseRow, report: &mut Report) {
-    if let Some(reason) = unsupported_selector_feature(&row.selector) {
-        report.parse_unsupported += 1;
-        report.unsupported.push(format!(
-            "[parse] {} :: {:?} ({reason})",
-            row.file, row.selector
-        ));
-        return;
-    }
     let outcome = match row.kind {
         ParseKind::Valid => parse_selector(&row.selector).is_ok(),
         ParseKind::Invalid => parse_selector(&row.selector).is_err(),
@@ -1473,13 +1406,13 @@ fn evaluate() -> Report {
     let mut report = Report {
         parse_pass: 0,
         parse_fail: 0,
-        parse_unsupported: 0,
         match_pass: 0,
         match_fail: 0,
         match_unevaluable: 0,
+        live_true: 0,
+        live_false: 0,
         failures: Vec::new(),
         unevaluable: Vec::new(),
-        unsupported: Vec::new(),
         coverage,
     };
 
@@ -1522,6 +1455,15 @@ fn evaluate_match_row(doc: &Rc<MiniDoc>, row: &MatchRow, report: &mut Report) {
     // Resolve the subject element for `matches`/`closest` rows.
     if let Some(subject_id) = &row.subject_id {
         let Some(idx) = find_by_id(doc, subject_id) else {
+            // ae-testing runs all test_matches helpers with their actual script setup.
+            if let MatchExpectation::Boolean(expected) = row.expectation {
+                if expected {
+                    report.live_true += 1;
+                } else {
+                    report.live_false += 1;
+                }
+                return;
+            }
             report.match_unevaluable += 1;
             report.unevaluable.push(format!(
                 "[dynamic dom] {} :: {subject_id} is not in the markup",
@@ -1847,13 +1789,14 @@ fn report_text(report: &Report) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "parse pass={} fail={} unsupported={}; match pass={} fail={} unevaluable={}",
+        "parse pass={} fail={}; match pass={} fail={} unevaluable={}; live true={} false={}",
         report.parse_pass,
         report.parse_fail,
-        report.parse_unsupported,
         report.match_pass,
         report.match_fail,
-        report.match_unevaluable
+        report.match_unevaluable,
+        report.live_true,
+        report.live_false
     );
     for (helper, calls) in &report.coverage.calls {
         let _ = writeln!(
@@ -1864,9 +1807,6 @@ fn report_text(report: &Report) -> String {
     }
     for failure in &report.failures {
         let _ = writeln!(out, "FAIL {failure}");
-    }
-    for row in &report.unsupported {
-        let _ = writeln!(out, "UNSUPPORTED {row}");
     }
     for row in &report.unevaluable {
         let _ = writeln!(out, "UNEVALUABLE {row}");
@@ -1903,12 +1843,13 @@ fn wpt_css_selectors_corpus_counts_are_pinned() {
         (
             report.parse_pass,
             report.parse_fail,
-            report.parse_unsupported,
             report.match_pass,
             report.match_fail,
             report.match_unevaluable,
+            report.live_true,
+            report.live_false,
         ),
-        (233, 0, 77, 125, 0, 12),
+        (310, 0, 125, 0, 0, 8, 4),
         "WPT css/selectors counts changed\n{}",
         report_text(&report)
     );

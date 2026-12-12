@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 interface CorpusPin {
   name: string;
@@ -96,12 +96,13 @@ function parsePins(source: string): Pins {
   for (const rawLine of source.split("\n")) {
     const line = rawLine.trim();
     if (line.length === 0 || line.startsWith("#")) continue;
-    const tableMatch = /^\[(corpus|oracle)\.([a-z0-9-]+)\]$/.exec(line);
+    // Every table ends the previous pin, including manually provisioned benchmarks.
+    const tableMatch = /^\[([a-z0-9-]+)\.([a-z0-9-]+)\]$/.exec(line);
     if (tableMatch) {
       flush();
       section = tableMatch[1];
       block = new Map([["name", tableMatch[2]]]);
-      inBlock = true;
+      inBlock = section === "corpus" || section === "oracle";
       continue;
     }
     if (!inBlock) continue;
@@ -141,8 +142,15 @@ function provisionCorpus(pin: CorpusPin, root: string, verifyOnly: boolean): Cor
   if (existsSync(join(target, ".git"))) {
     const head = run("git", ["-C", target, "rev-parse", "HEAD"]);
     const revision = head.stdout.trim();
+    const changes = run("git", ["--no-optional-locks", "-C", target, "status", "--porcelain=v1", "--untracked-files=normal"]);
+    if (changes.status !== 0 || changes.stdout.length > 0) {
+      const detail = changes.status === 0
+        ? `corpus has local changes: ${changes.stdout.slice(0, 200)}`
+        : `cannot inspect corpus: ${changes.stderr.slice(0, 200)}`;
+      return { name: pin.name, revision, path: target, status: "failed", detail };
+    }
     if (head.status === 0 && revision === pin.revision) {
-      return { name: pin.name, revision, path: target, status: "verified", detail: "HEAD matches pin" };
+      return { name: pin.name, revision, path: target, status: "verified", detail: "clean checkout at pinned revision" };
     }
     if (verifyOnly) {
       return {
@@ -193,7 +201,7 @@ function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function provisionOracle(pin: OraclePin, root: string): OracleEvidence {
+function provisionOracle(pin: OraclePin, root: string, verifyOnly: boolean): OracleEvidence {
   if (pin.provision === "system") {
     if (pin.darwinPath.length > 0 && process.platform === "darwin" && existsSync(pin.darwinPath)) {
       const probe = spawnSync(pin.darwinPath, ["--help"], { encoding: "utf8", timeout: 10_000 });
@@ -230,9 +238,17 @@ function provisionOracle(pin: OraclePin, root: string): OracleEvidence {
     }
     const oracleDir = join(root, "oracles", pin.name, pin.version);
     const archivePath = join(oracleDir, "download.zip");
-    const markerPath = join(oracleDir, "digest.txt");
-    if (existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === expectedDigest) {
-      return { name: pin.name, engine: pin.engine, status: "verified", detail: `provisioned ${pin.version} at ${oracleDir}` };
+    const verify = () => run("python3", ["-B", join(import.meta.dirname, "verify-oracle.py"), archivePath, expectedDigest]);
+    if (existsSync(archivePath)) {
+      const result = verify();
+      if (result.status === 0) {
+        return { name: pin.name, engine: pin.engine, status: "verified", detail: `verified archive and installed files for ${pin.version} at ${oracleDir}` };
+      }
+      if (verifyOnly) {
+        return { name: pin.name, engine: pin.engine, status: "failed", detail: result.stderr.trim().slice(0, 240) };
+      }
+    } else if (verifyOnly) {
+      return { name: pin.name, engine: pin.engine, status: "failed", detail: "oracle archive absent in verify-only mode" };
     }
     mkdirSync(oracleDir, { recursive: true });
     const download = run("curl", ["-sL", "--fail", "-o", archivePath, url]);
@@ -249,7 +265,10 @@ function provisionOracle(pin: OraclePin, root: string): OracleEvidence {
     if (unzip.status !== 0) {
       return { name: pin.name, engine: pin.engine, status: "failed", detail: "archive extraction failed" };
     }
-    writeFileSync(markerPath, `${expectedDigest}\n`);
+    const installed = verify();
+    if (installed.status !== 0) {
+      return { name: pin.name, engine: pin.engine, status: "failed", detail: installed.stderr.trim().slice(0, 240) };
+    }
     return { name: pin.name, engine: pin.engine, status: "provisioned", detail: `downloaded ${pin.version} (${platformKey}), digest verified` };
   }
   return { name: pin.name, engine: pin.engine, status: "unavailable", detail: `provision mode '${pin.provision}' unknown` };
@@ -260,17 +279,38 @@ function main(): void {
   const rootIndex = args.indexOf("--corpora-root");
   const outIndex = args.indexOf("--out");
   const verifyOnly = args.includes("--verify-only");
+  const workspaceTests = args.includes("--workspace-tests");
+  const test262Only = args.includes("--test262-only");
+  if (workspaceTests && test262Only) throw new Error("select one corpus group at a time");
   if (rootIndex < 0 || outIndex < 0) {
-    throw new Error("required: --corpora-root <dir> --out <report.json> [--verify-only]");
+    throw new Error("required: --corpora-root <dir> --out <report.json> [--workspace-tests | --test262-only] [--verify-only]");
   }
   const corporaRoot = resolve(args[rootIndex + 1]);
   const outPath = resolve(args[outIndex + 1]);
   const manifestPath = resolve("corpus-pins.toml");
   const pins = parsePins(readFileSync(manifestPath, "utf8"));
+  if (workspaceTests || test262Only) {
+    const names = test262Only ? ["test262"] : ["wpt", "html5lib-tests"];
+    pins.corpora = names.map((name) => {
+      const matches = pins.corpora.filter((pin) => pin.name === name);
+      if (matches.length !== 1) throw new Error(`expected exactly one corpus pin for '${name}'`);
+      return matches[0];
+    });
+    pins.oracles = [];
+  }
 
-  mkdirSync(corporaRoot, { recursive: true });
+  if (!verifyOnly) mkdirSync(corporaRoot, { recursive: true });
   const corpusEvidence = pins.corpora.map((pin) => provisionCorpus(pin, corporaRoot, verifyOnly));
-  const oracleEvidence = pins.oracles.map((pin) => provisionOracle(pin, corporaRoot));
+  for (const row of corpusEvidence) {
+    if (row.status === "failed") console.error(`${row.name}: ${row.detail}`);
+  }
+  if (verifyOnly && corpusEvidence.some((row) => row.status === "failed")) {
+    console.error("Provision the pinned corpora before verification. See README.md, Verify changes.");
+  }
+  const oracleEvidence = pins.oracles.map((pin) => provisionOracle(pin, corporaRoot, verifyOnly));
+  for (const row of oracleEvidence) {
+    if (row.status === "failed") console.error(`${row.name}: ${row.detail}`);
+  }
   const failed = corpusEvidence.filter((row) => row.status === "failed").length
     + oracleEvidence.filter((row) => row.status === "failed").length;
 
@@ -281,6 +321,7 @@ function main(): void {
     oracles: oracleEvidence,
     failures: failed,
   };
+  mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
   console.log(`provision-corpora: ${corpusEvidence.length} corpora, ${oracleEvidence.length} oracles, ${failed} failures`);
   if (failed > 0) process.exitCode = 1;

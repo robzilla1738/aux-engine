@@ -260,12 +260,22 @@ impl Document {
         if !self.is_html_named(parent, "details")? {
             return Ok(false);
         }
-        for child in self.children(parent) {
+        Ok(self.details_summary(parent)? == Some(summary))
+    }
+
+    /// The first summary child labels a disclosure. All other children
+    /// participate in its content box. Spec: WHATWG HTML §4.11.1–2.
+    ///
+    /// # Errors
+    /// Returns a DOM error if `details` is stale or not an HTML disclosure.
+    pub fn details_summary(&self, details: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+        self.require_details(details)?;
+        for child in self.children(details) {
             if self.is_html_named(child, "summary")? {
-                return Ok(child == summary);
+                return Ok(Some(child));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn details_has_open(&self, element: NodeSlot) -> Result<bool, DomError> {

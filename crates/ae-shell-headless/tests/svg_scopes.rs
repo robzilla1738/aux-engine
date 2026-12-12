@@ -1,0 +1,103 @@
+//! SVG 2 §8.2, §10.2, CSS Masking §5.1 and CSS Scoping §3.5.
+
+use ae_shell_headless::render::{RenderOptions, render_html};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn compare(markup: &str, reference: &str) -> TestResult {
+    let render = |body: &str| {
+        render_html(
+            &format!("<!doctype html><body style='margin:0'>{body}"),
+            &RenderOptions::new(80.0),
+        )
+    };
+    let actual = render(markup)?;
+    assert_eq!(actual.diagnostics.script_errors, 0);
+    assert_eq!(actual.diagnostics.unsupported_svg_elements, 0);
+    assert!(
+        actual.png == render(reference)?.png,
+        "SVG differs from reference"
+    );
+    Ok(())
+}
+
+#[test]
+fn forward_references_select_the_first_id_in_their_own_tree() -> TestResult {
+    compare(
+        r#"<svg style="display:block" width="80" height="20" viewBox="0 0 40 10">
+        <rect width="100%" height="100%" fill="green" clip-path="url(#cut)"/>
+        <defs><clipPath id="cut"><rect width="10" height="10"/></clipPath></defs>
+        <clipPath id="cut"><rect width="40" height="10"/></clipPath></svg>
+        <div><template shadowrootmode="closed">
+        <svg style="display:block" width="80" height="20">
+        <g fill="blue"><rect width="80" height="20" clip-path="url('#cut')"/></g>
+        <clipPath id="cut"><rect x="50" width="30" height="20"/></clipPath></svg>
+        </template></div>"#,
+        "<div style='width:20px;height:20px;background:green'></div><div style='margin-left:50px;height:20px;background:blue'></div>",
+    )
+}
+
+#[test]
+fn missing_local_reference_never_uses_the_documents_empty_clip() -> TestResult {
+    compare(
+        r#"<svg style="display:block" width="80" height="15">
+        <rect width="80" height="15" fill="red" clip-path="url(#empty)"/>
+        <clipPath id="empty"></clipPath></svg>
+        <div><template shadowrootmode="open">
+        <svg style="display:block" width="80" height="15">
+        <rect width="80" height="15" fill="green" clip-path="url(#empty)"/></svg>
+        </template></div>"#,
+        "<div style='height:15px'></div><div style='height:15px;background:green'></div>",
+    )
+}
+
+#[test]
+fn slotted_svg_keeps_light_tree_ids_and_unions_overlapping_regions() -> TestResult {
+    compare(
+        r#"<div><template shadowrootmode="open">
+        <svg style="display:none"><clipPath id="cut"></clipPath></svg><slot></slot>
+        </template>
+        <svg style="display:block" width="80" height="20">
+        <rect width="80" height="20" fill="rgba(0, 0, 255, 0.5)" clip-path="url(#cut)"/></svg></div>
+        <svg style="display:none"><clipPath id="cut">
+        <rect x="10" width="30" height="20"/><rect x="30" width="35" height="20"/>
+        </clipPath></svg>"#,
+        "<div style='margin-left:10px;width:55px;height:20px;background:rgba(0,0,255,0.5)'></div>",
+    )
+}
+
+#[test]
+fn viewport_crops_rounded_rectangles_without_moving_their_corners() -> TestResult {
+    compare(
+        r"<svg style='display:block;margin-left:20px' width='40' height='20'>
+        <rect x='-10' width='60' height='20' rx='10' fill='green'/></svg>",
+        "<div style='margin-left:20px;width:40px;height:20px;background:green'></div>",
+    )
+}
+
+#[test]
+fn unsupported_transforms_are_counted_without_painting_misplaced_shapes() -> TestResult {
+    let render = |body: &str| {
+        render_html(
+            &format!("<!doctype html><body style='margin:0'>{body}"),
+            &RenderOptions::new(80.0),
+        )
+    };
+    let actual = render(
+        r#"<svg style="display:block" width="80" height="20">
+        <g transform="translate(20)"><rect width="80" height="20" fill="red"/></g>
+        <rect transform="scale(2)" width="40" height="20" fill="red"/>
+        <rect style="transform:translateX(5px)" width="30" height="20" fill="red"/>
+        <clipPath id="cut"><rect transform="scale(2)" width="10" height="10"/></clipPath>
+        <rect width="80" height="20" fill="red" clip-path="url(#cut)"/>
+        <rect x="60" width="20" height="20" fill="green"/></svg>
+        <svg style="display:block" width="80" height="20" transform="translate(10)">
+        <rect width="80" height="20" fill="red"/></svg>"#,
+    )?;
+    let reference = render(
+        "<div style='margin-left:60px;width:20px;height:20px;background:green'></div><div style='height:20px'></div>",
+    )?;
+    assert_eq!(actual.diagnostics.unsupported_svg_elements, 5);
+    assert_eq!(actual.png, reference.png);
+    Ok(())
+}

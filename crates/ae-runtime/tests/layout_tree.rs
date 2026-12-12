@@ -181,6 +181,48 @@ fn before_string_is_a_child_and_ignores_pseudo_parent_nesting() -> TestResult {
     Ok(())
 }
 
+/// CSS Grid §6. Whitespace beside a stretched item must not create implicit tracks.
+#[test]
+fn grid_ignores_white_space_items_when_resolving_percentage_heights() -> TestResult {
+    let (_, arena) = built(
+        "<main> \n<section><span><b></b></span></section><i>\t </i> </main>",
+        "main {display:grid;width:40px;height:36px}
+         i {display:contents}
+         b {display:inline-block;width:100%;height:100%}",
+    )?;
+    assert_eq!(arena.text_count(), 0);
+    assert_eq!(arena.node_slots().len(), 6);
+    let result = arena.layout(&ConstraintSpace::horizontal(200.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let item = all
+        .iter()
+        .find(|f| matches!(f.kind, FragmentKind::InlineBlock))
+        .ok_or_else(|| missing("missing stretched inline-block"))?;
+    assert!(near(item.rect.width, 40.0));
+    assert!(near(item.rect.height, 36.0));
+    Ok(())
+}
+
+/// CSS Flexbox §4. Keep visible runs, including nonbreaking spaces, as one item.
+#[test]
+fn flex_text_preserves_nonbreaking_spaces_and_anonymous_item_slots() -> TestResult {
+    let (_, arena) = built(
+        "<main> \t<div></div> \u{00a0}<span>B</span> </main>",
+        "main {display:flex} span {display:contents}",
+    )?;
+    let root = arena.root();
+    let mut runs = Vec::new();
+    text_runs(&root, &mut runs);
+    assert_eq!(runs, [" \u{00a0}", "B", " "]);
+    let mut elements = Vec::new();
+    view_elements(&root, &mut elements);
+    assert_eq!(elements, ["html", "body", "main", "div", "", ""]);
+    assert_eq!(arena.node_slots().len(), elements.len() + runs.len());
+    assert_eq!(arena.node_slot(4), arena.node_slot(2));
+    Ok(())
+}
+
 /// Block flow: two `div`s with fixed heights are stacked and sized by the body's width.
 #[test]
 fn block_flow_sizes_and_stacks_blocks() -> TestResult {
@@ -581,11 +623,13 @@ fn canvas_fallback_content_generates_no_box() -> TestResult {
 
 /// The canvas projection does not drop the other replaced-element refusals.
 #[test]
-fn replaced_elements_other_than_canvas_still_refuse() -> TestResult {
+fn unsupported_replaced_elements_still_refuse() -> TestResult {
     for name in [
-        "audio", "button", "embed", "iframe", "input", "object", "select", "textarea",
+        "audio", "button", "embed", "iframe", "input", "object", "select",
     ] {
-        let markup = if name == "embed" || name == "input" {
+        let markup = if name == "input" {
+            "<html><body><input type=checkbox></body></html>".to_owned()
+        } else if name == "embed" {
             format!("<html><body><{name}></body></html>")
         } else {
             format!("<html><body><{name}></{name}></body></html>")
@@ -897,6 +941,160 @@ fn anonymous_block_text_keeps_the_block_slot() -> TestResult {
     assert_eq!(wrappers.len(), 2, "one wrapper per inline run");
     for wrapper in wrappers {
         assert_eq!(wrapper.node, None, "the wrapper has no element");
+    }
+    Ok(())
+}
+
+/// Spec: WHATWG HTML §4.10.5.1.6, password state, and §4.10.5.1.17, file upload.
+#[test]
+fn controls_project_display_text_without_private_values_or_dom_children() -> TestResult {
+    let (document, tree) = arena(
+        "<html><body><input id=p type=password value='sëcret'><input type=file value='secret.txt' multiple><input type=text value=ok><textarea>typed</textarea></body></html>",
+    )?;
+    let root = tree.root();
+    let mut texts = Vec::new();
+    text_runs(&root, &mut texts);
+    assert_eq!(
+        texts,
+        ["••••••", "Choose Files", " No files chosen", "ok", "typed"]
+    );
+    let field = document
+        .get_element_by_id("p")?
+        .ok_or("missing password field")?;
+    assert_eq!(document.first_child(field)?, None);
+    Ok(())
+}
+
+/// CSS 2.2 §17.2.1. Anonymous boxes are not DOM elements. The generated
+/// row and cell must not inherit the parent's sizing or background.
+#[test]
+fn table_fixup_groups_adjacent_improper_children_and_preserves_text_order() -> TestResult {
+    let (_, arena) = built(
+        "<main> \n <div>ab<span>cd</span> e<i>f</i>g</div> <section>h</section> </main>",
+        "main {display:table} div {display:table-row; color:green; width:200px; background:red}
+         i {display:table-cell} section {display:table-row-group; color:teal}",
+    )?;
+    let root = arena.root();
+    let mut runs = Vec::new();
+    text_runs(&root, &mut runs);
+    assert_eq!(runs, ["ab", "cd", " e", "f", "g", "h"]);
+    let mut boxes = Vec::new();
+    collect_anonymous_boxes(&root, &mut boxes);
+    let properties = |name: &str| {
+        boxes
+            .iter()
+            .map(|b| {
+                b.style
+                    .get(name)
+                    .map(ae_style::computed::PropertyValue::serialize)
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        properties("display"),
+        ["table-cell", "table-cell", "table-row", "table-cell"]
+    );
+    assert_eq!(
+        properties("color"),
+        [
+            "rgb(0, 128, 0)",
+            "rgb(0, 128, 0)",
+            "rgb(0, 128, 128)",
+            "rgb(0, 128, 128)"
+        ]
+    );
+    assert!(
+        boxes
+            .iter()
+            .all(|b| b.style.get("width").is_none() && b.style.get("background-color").is_none())
+    );
+    let result = arena.layout(&ConstraintSpace::horizontal(400.0))?;
+    let mut all = Vec::new();
+    fragments(&result.fragment_tree.root, &mut all);
+    let cells: Vec<_> = all
+        .iter()
+        .filter(|f| f.kind == FragmentKind::TableCell)
+        .collect();
+    assert_eq!(cells.len(), 4);
+    assert!(cells[0].rect.x < cells[1].rect.x && cells[1].rect.x < cells[2].rect.x);
+    assert!(cells[3].rect.y > cells[0].rect.y);
+    Ok(())
+}
+
+fn collect_anonymous_boxes<'a>(element: &'a ElementNode<'a>, boxes: &mut Vec<&'a ElementNode<'a>>) {
+    if element.node.is_none() {
+        boxes.push(element);
+    }
+    for child in &element.children {
+        if let Node::Element(child) = child {
+            collect_anonymous_boxes(child, boxes);
+        }
+    }
+}
+
+/// CSS Display 3 §2.5 and CSS 2.2 §17.2.1. Recompute anonymous parents
+/// from the flattened children on every mutation, including a hidden run.
+#[test]
+fn misparented_table_parts_regroup_when_contents_changes() -> TestResult {
+    let mut document = Document::new()?;
+    document.set_document_html(
+        "<main><div id=wrap><i>A</i> \n <i>B</i></div> <i>C</i>text<i>D</i></main>",
+    )?;
+    let wrapper = document
+        .get_element_by_id("wrap")?
+        .ok_or_else(|| missing("no wrapper"))?;
+    for (display, expected, runs) in [
+        (
+            "contents",
+            vec!["table", "table-row", "table", "table-row"],
+            vec!["A", "B", "C", "text", "D"],
+        ),
+        (
+            "none",
+            vec!["table", "table-row", "table", "table-row"],
+            vec![" ", "C", "text", "D"],
+        ),
+        (
+            "inline",
+            vec![
+                "inline-table",
+                "table-row",
+                "table",
+                "table-row",
+                "table",
+                "table-row",
+            ],
+            vec!["A", "B", " ", "C", "text", "D"],
+        ),
+        (
+            "contents",
+            vec!["table", "table-row", "table", "table-row"],
+            vec!["A", "B", "C", "text", "D"],
+        ),
+    ] {
+        document.set_attribute(wrapper, "style", &format!("display:{display}"))?;
+        let styles = RenderTree::build_with_sheets(
+            &document,
+            &[Stylesheet::parse("i { display:table-cell }")],
+        );
+        let arena = LayoutArena::build(&document, &styles, fonts()?)?;
+        let root = arena.root();
+        let mut boxes = Vec::new();
+        collect_anonymous_boxes(&root, &mut boxes);
+        let roles: Vec<_> = boxes
+            .iter()
+            .filter_map(|b| {
+                b.style
+                    .get("display")
+                    .map(ae_style::computed::PropertyValue::serialize)
+            })
+            .collect();
+        assert_eq!(roles, expected, "{display}");
+        let mut actual = Vec::new();
+        text_runs(&root, &mut actual);
+        assert_eq!(actual, runs, "{display}");
+        arena.layout(&ConstraintSpace::horizontal(400.0))?;
     }
     Ok(())
 }

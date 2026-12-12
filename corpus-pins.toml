@@ -15,7 +15,7 @@ purpose = "ECMA-262 conformance suite (N01 harness, N08 Tier 0 acceptance, N13 f
 
 [corpus.wpt]
 url = "https://github.com/web-platform-tests/wpt"
-revision = "e537cb40fa870f31d68471d5ba37d72342a5acb2"
+revision = "791182be1d23ddd7e5d05b14d07fd53fe6c76c7f"
 purpose = "web-platform-tests across all standard directories (N01 harness, §1 north-star >= 98.5%)"
 
 [corpus.html5lib-tests]

@@ -49,6 +49,14 @@ pub enum DisplayItemKind {
     ///
     /// Spec: CSS Images 3 §5 (replaced content and background tiling).
     Image(ImageTile),
+    /// Spec: CSS Backgrounds 3 §2.4. A repeat grid clipped to the
+    /// painting area. Its memory cost is independent of the tile count.
+    RepeatedImage {
+        /// Background painting area.
+        rect: Rect,
+        /// One positioned tile and shared pixels.
+        tile: ImageTile,
+    },
 }
 
 impl DisplayItemKind {
@@ -56,7 +64,9 @@ impl DisplayItemKind {
     #[must_use]
     pub fn local_bounds(&self) -> Option<Rect> {
         match self {
-            Self::SolidRect { rect, .. } | Self::LinearGradientRect { rect, .. } => Some(*rect),
+            Self::SolidRect { rect, .. }
+            | Self::RepeatedImage { rect, .. }
+            | Self::LinearGradientRect { rect, .. } => Some(*rect),
             Self::FillPath { path, .. } => path.control_bounds(),
             Self::GlyphRun(run) => Some(run.bounds),
             Self::Image(tile) => Some(tile.rect),
@@ -95,6 +105,8 @@ pub struct ImagePaintStore {
     pub by_slot: std::collections::HashMap<ae_base::NodeSlot, String>,
     /// Resolves a raw `url()` reference to a `by_url` key, or `None`.
     pub resolve_url: Option<UrlResolver>,
+    /// Native SVG fills in paint order, relative to each viewport's CSS box.
+    pub svg: std::collections::HashMap<ae_base::NodeSlot, Vec<ae_layout::SvgFill>>,
     /// Canvas 2D bitmaps keyed by the element's DOM slot.
     ///
     /// Spec: WHATWG HTML, the `canvas` element. Paint scales the bitmap to the
@@ -109,6 +121,7 @@ impl std::fmt::Debug for ImagePaintStore {
             .field("by_url", &self.by_url.keys().collect::<Vec<_>>())
             .field("by_slot", &self.by_slot)
             .field("resolve_url", &self.resolve_url.is_some())
+            .field("svg", &self.svg.keys().collect::<Vec<_>>())
             .field("canvas", &self.canvas.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -221,6 +234,7 @@ pub fn hit_test(
         let local = inverse.transform_point(point);
         let hit = match &item.kind {
             DisplayItemKind::SolidRect { rect, .. }
+            | DisplayItemKind::RepeatedImage { rect, .. }
             | DisplayItemKind::LinearGradientRect { rect, .. } => rect.contains(local),
             DisplayItemKind::Image(tile) => tile.rect.contains(local),
             DisplayItemKind::FillPath {

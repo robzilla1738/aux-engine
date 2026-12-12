@@ -1,12 +1,11 @@
 //! Projection of one [`ae_dom::Document`] element onto [`ae_style::Element`].
 //!
 //! Spec: W3C Selectors Level 4 §18 — the style engine evaluates selectors against the
-//! embedder's tree through the `Element` trait. This module is the shared projection: the
-//! DOM query functions in `dom::selectors` and the style and layout passes use it, so a
-//! selector observes the same tree through `document.querySelector`, through the cascade,
-//! and through a host that styles a document directly.
+//! embedder's tree through the `Element` trait. DOM queries use this projection.
+//! The render tree caches a separate set of facts for each style traversal.
+//! Both derive placeholder visibility from the live control value.
 //!
-//! Every accessor reads the live `SoA` columns; there is no copied snapshot. A slot that
+//! Queries read live DOM columns and cache slot assignments per query. A slot that
 //! is no longer an element (a recycled row, or a handle kept past its removal) yields the
 //! trait's empty value (`""`, `None`, `false`) instead of a panic, so selector matching
 //! stays total even when the candidate list and the tree disagree.
@@ -16,13 +15,15 @@
 //! The document owns the tree; focus and link history belong to the host session. A host
 //! that tracks them implements [`HostElementState`] and passes it to
 //! [`StyleElement::with_host`]; `:focus`, `:focus-visible`, `:focus-within`, and
-//! `:visited` then reflect the live session. Without a host those flags stay false, which
-//! is the honest answer for a document nobody has interacted with.
+//! `:visited` then reflect the live session. Without a host the focus flags
+//! stay false. An empty hyperlink URL refers to the loaded document and
+//! matches `:visited` offline.
 
+use std::cell::OnceCell;
 use std::fmt;
 
 use ae_base::NodeSlot;
-use ae_dom::{CustomElementState, Document};
+use ae_dom::{CustomElementState, Document, DomError, SlotAssignments};
 use ae_style::element::{Element, ElementState};
 
 /// `Node.ELEMENT_NODE` (WHATWG DOM §4.4).
@@ -75,6 +76,10 @@ pub trait HostElementState {
     }
 }
 
+/// A query borrows its document immutably. Compute slot assignments on the
+/// first slot test and reuse them until the query returns.
+pub(super) type SlotCache = OnceCell<Result<SlotAssignments, DomError>>;
+
 /// One element handle borrowing the document it belongs to.
 ///
 /// `Clone` is cheap, equality is `(document, slot)` identity, and every accessor reads the
@@ -85,6 +90,7 @@ pub struct StyleElement<'a> {
     document: &'a Document,
     slot: NodeSlot,
     host: Option<&'a dyn HostElementState>,
+    slots: Option<&'a SlotCache>,
 }
 
 impl PartialEq for StyleElement<'_> {
@@ -115,6 +121,7 @@ impl<'a> StyleElement<'a> {
             document,
             slot,
             host: None,
+            slots: None,
         }
     }
 
@@ -129,6 +136,14 @@ impl<'a> StyleElement<'a> {
             document,
             slot,
             host: Some(host),
+            slots: None,
+        }
+    }
+
+    pub(super) fn with_slot_cache(self, slots: &'a SlotCache) -> Self {
+        Self {
+            slots: Some(slots),
+            ..self
         }
     }
 
@@ -375,6 +390,10 @@ impl Element for StyleElement<'_> {
         self.attr("id")
     }
 
+    fn in_quirks_mode(&self) -> bool {
+        self.document.in_quirks_mode()
+    }
+
     fn has_class(&self, class: &str) -> bool {
         self.class_attr()
             .is_some_and(|classes| classes.split_ascii_whitespace().any(|token| token == class))
@@ -430,6 +449,23 @@ impl Element for StyleElement<'_> {
 
     fn first_child_element(&self) -> Option<Self> {
         self.child_element()
+    }
+
+    fn any_flattened_assignment(&self, mut test: impl FnMut(Option<Self>) -> bool) -> bool {
+        if !self.html_tag("slot") {
+            return false;
+        }
+        let local = SlotCache::new();
+        let slots = self
+            .slots
+            .unwrap_or(&local)
+            .get_or_init(|| SlotAssignments::collect(self.document, self.slot));
+        slots.as_ref().is_ok_and(|assignments| {
+            assignments.any_flattened(self.slot, |slot| {
+                let element = self.document.node_type(slot) == Ok(NODE_TYPE_ELEMENT);
+                test(element.then_some(Self { slot, ..*self }))
+            })
+        })
     }
 
     fn is_empty_element(&self) -> bool {
@@ -491,6 +527,9 @@ impl Element for StyleElement<'_> {
         let open = html && OPENABLE.contains(&name) && self.attr("open").is_some();
         let (focus, focus_visible, focus_within) = self.focus_flags();
         ElementState {
+            placeholder_shown: html
+                && matches!(name, "input" | "textarea")
+                && self.document.placeholder_shown(self.slot).unwrap_or(false),
             link,
             visited,
             checked,
@@ -523,6 +562,10 @@ impl Element for StyleElement<'_> {
             }
         }
         "ltr".to_owned()
+    }
+
+    fn animated_list_image(&self) -> Option<&str> {
+        self.document.animated_list_image(self.slot)
     }
 
     fn style_attribute(&self) -> Option<String> {
@@ -687,7 +730,8 @@ mod tests {
 
     #[test]
     fn class_and_id_projection_matches_selectors() -> TestResult {
-        let document = parse("<div id=\"Main\" class=\"alpha  beta\tgamma\"></div>")?;
+        let document =
+            parse("<!doctype html><div id=\"Main\" class=\"alpha  beta\tgamma\"></div>")?;
         let node = by_id(&document, "Main")?;
         let projected = StyleElement::new(&document, node);
         assert_eq!(projected.id(), Some("Main".to_owned()));
@@ -706,6 +750,16 @@ mod tests {
         assert!(matches(&document, node, ".alpha.beta.gamma")?);
         assert!(!matches(&document, node, ".Alpha")?);
         assert!(matches(&document, node, "div#Main[class]")?);
+        Ok(())
+    }
+
+    #[test]
+    fn quirks_class_and_id_fold_ascii_only() -> TestResult {
+        let document = parse("<div id='Main' class='alpha Café'></div>")?;
+        let node = by_id(&document, "Main")?;
+        assert!(matches(&document, node, "#main.Alpha.CAFé")?);
+        assert!(!matches(&document, node, ".CAFÉ")?);
+        assert!(!matches(&document, node, "[id=main]")?);
         Ok(())
     }
 

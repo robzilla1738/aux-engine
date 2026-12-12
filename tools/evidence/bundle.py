@@ -126,6 +126,9 @@ REFTEST_SCHEMA = "aux-engine-wpt-reftest/1"
 REFTEST_SUITE = "reftest"
 REFTEST_FORMAT = "wpt-reftest"
 REFTEST_STATUSES = ("pass", "fail", "skip", "error")
+RENDER_ROLES = ("actual", "expected")
+PIXEL_COUNTS = tuple(f"{role}_non_background_pixels" for role in RENDER_ROLES)
+SIDE_COUNTS = ("script_errors", "unsupported_svg_elements", "scripts_executed")
 # Runners spell verdicts differently; normalize the common participles and
 # case variants instead of rejecting an otherwise valid pixel receipt.
 REFTEST_STATUS_ALIASES = {
@@ -692,12 +695,68 @@ def reftest_artifact_refs(
     return [(role, hashes[role], paths.get(role)) for role in sorted(hashes)]
 
 
-def reftest_metrics(document: dict[str, object], where: str) -> Metrics:
+def reftest_viewport(document: dict[str, object], where: str) -> tuple[int, int]:
+    viewport = require_object_field(document, "viewport", where)
+    width = require_count(viewport, "width", where)
+    height = require_count(viewport, "height", where)
+    if not width or not height:
+        raise BundleError(f"{where}: empty viewport")
+    return width, height
+
+
+def reftest_side_counts(
+    row: dict[str, object], where: str, status: str, rendered: set[str],
+    viewport: tuple[int, int], *, required: bool,
+) -> dict[str, int]:
+    """Validate measured sides, including partial renders on error rows.
+
+    Older receipts may lack either diagnostic group. A measured comparison
+    always needs pixel counts from both sides, even for an exact match.
+    """
+    width, height = viewport
+    comparison = status in ("pass", "fail")
+    measured = any(field in row for field in PIXEL_COUNTS)
+    counts = {}
+    for role, count_key in zip(RENDER_ROLES, PIXEL_COUNTS, strict=True):
+        fields = [f"{role}_{metric}" for metric in SIDE_COUNTS]
+        diagnostics = any(field in row for field in fields)
+        size_key = f"{role}_size"
+        if not (comparison or role in rendered or size_key in row or diagnostics or count_key in row):
+            continue
+        if diagnostics or required:
+            for field in fields:
+                counts[field] = require_count(row, field, where)
+        if not (measured or required or size_key in row):
+            continue
+        size = require_string(row, size_key, where)
+        match = re.fullmatch(r"([0-9]+)x([0-9]+)", size)
+        if not match or int(match[1]) < width or int(match[2]) < height:
+            raise BundleError(f"{where}: canvas does not cover viewport")
+        if measured or required:
+            count = require_count(row, count_key, where)
+            if count > int(match[1]) * int(match[2]):
+                raise BundleError(f"{where}: {role} non-background count exceeds canvas")
+            counts[count_key] = count
+    if measured and comparison and row["actual_size"] == row["expected_size"]:
+        actual, expected = (counts[field] for field in PIXEL_COUNTS)
+        pixels = require_count(row, "differing_pixels", where)
+        if not abs(actual - expected) <= pixels <= actual + expected:
+            raise BundleError(f"{where}: differing pixels contradict non-background counts")
+    return counts
+
+
+def reftest_metrics(
+    document: dict[str, object], where: str, *, require_side_counts: bool = False,
+) -> Metrics:
     """Normalize a render reftest receipt: pixel statuses, never WPT subtests."""
     rows = require_list_field(document, "tests", where)
     if not rows:
         raise BundleError(f"{where}.tests: no test rows")
+    viewport = reftest_viewport(document, where) if "viewport" in document or require_side_counts else (1, 1)
     counts = {status: 0 for status in REFTEST_STATUSES}
+    diagnostics: dict[str, int] = {}
+    measured_passes = 0
+    both_blank_passes = 0
     artifacts: list[ArtifactRef] = []
     seen_names: set[str] = set()
     max_delta = 0
@@ -742,6 +801,16 @@ def reftest_metrics(document: dict[str, object], where: str) -> Metrics:
             max_delta = max(max_delta, delta)
             if delta > threshold:
                 threshold_violations += 1
+        side_counts = reftest_side_counts(
+            row, row_where, status, {role for role, _, _ in refs},
+            viewport, required=require_side_counts,
+        )
+        for field, count in side_counts.items():
+            diagnostics[field] = diagnostics.get(field, 0) + count
+        if status == "pass" and all(field in side_counts for field in PIXEL_COUNTS):
+            measured_passes += 1
+            if not any(side_counts[field] for field in PIXEL_COUNTS):
+                both_blank_passes += 1
         counts[status] += 1
         for role, digest, path in refs:
             artifacts.append(
@@ -767,6 +836,12 @@ def reftest_metrics(document: dict[str, object], where: str) -> Metrics:
                 f"{where}.total: claims {claimed} tests but the tests array has "
                 f"{len(rows)} rows"
             )
+    if any(field in diagnostics for field in PIXEL_COUNTS):
+        diagnostics.update(
+            measured_passes=measured_passes,
+            unmeasured_passes=counts["pass"] - measured_passes,
+            both_blank_passes=both_blank_passes,
+        )
     executed = counts["pass"] + counts["fail"] + counts["error"]
     artifacts.sort(key=lambda ref: (ref.test, ref.role, ref.sha256, ref.path or ""))
     return Metrics(
@@ -783,6 +858,7 @@ def reftest_metrics(document: dict[str, object], where: str) -> Metrics:
             "skipped": counts["skip"],
             "tests": len(rows),
             "threshold_violations": threshold_violations,
+            **diagnostics,
         },
         artifacts=tuple(artifacts),
     )

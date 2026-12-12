@@ -102,6 +102,48 @@ pub fn matches_complex<E: Element>(
     matches_at(selector, selector.compounds.len() - 1, element, ctx)
 }
 
+/// Spec: CSS Shadow 1 §3.2.4. The selector prefix targets the slot,
+/// the argument targets a flattened assignment, and a trailing tree-abiding
+/// pseudo-element targets that assignment's pseudo box.
+pub(crate) fn matches_slotted<E: Element>(
+    selector: &ComplexSelector,
+    slot: &E,
+    assigned: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> bool {
+    let Some(subject) = selector.subject() else {
+        return false;
+    };
+    let simples = match (subject.simples.as_slice(), ctx.pseudo) {
+        ([prefix @ .., SimpleSelector::PseudoElement(found)], Some(pseudo)) if found == pseudo => {
+            prefix
+        }
+        (simples, None) => simples,
+        _ => return false,
+    };
+    let [
+        prefix @ ..,
+        SimpleSelector::PseudoElement(PseudoElement::Slotted(argument)),
+    ] = simples
+    else {
+        return false;
+    };
+    let slot_ctx = MatchingContext {
+        pseudo: None,
+        ..ctx.clone()
+    };
+    let light_ctx = MatchingContext {
+        host: None,
+        scope: None,
+        ..slot_ctx.clone()
+    };
+    prefix
+        .iter()
+        .all(|simple| matches_simple(simple, slot, &slot_ctx))
+        && matches_prefix(selector, selector.compounds.len() - 1, slot, &slot_ctx)
+        && matches_compound(argument, assigned, &light_ctx)
+}
+
 /// Whether the subject compound contains `pseudo` itself, not inside a functional argument.
 fn subject_selects_pseudo(selector: &ComplexSelector, pseudo: &PseudoElement) -> bool {
     selector.subject().is_some_and(|compound| {
@@ -121,8 +163,21 @@ fn matches_at<E: Element>(
     if !matches_compound(&selector.compounds[idx], element, ctx) {
         return false;
     }
+    matches_prefix(selector, idx, element, ctx)
+}
+
+fn matches_prefix<E: Element>(
+    selector: &ComplexSelector,
+    idx: usize,
+    element: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> bool {
     if idx == 0 {
         return true;
+    }
+    // CSS Scoping §3.1. The host is the root of the selector tree.
+    if ctx.host == Some(element) {
+        return false;
     }
     let combinator = selector.combinators[idx - 1];
     match combinator {
@@ -134,6 +189,7 @@ fn matches_at<E: Element>(
             // ancestor. If its strongest key is definitely absent from the ancestor chain,
             // the entire descendant scan can be skipped. False positives cost time only.
             if let Some(bloom) = ctx.bloom
+                && !element.in_quirks_mode()
                 && idx >= 2
                 && let Some(key) = prefix_key(selector, idx - 1)
                 && !bloom.may_contain(&key)
@@ -144,6 +200,9 @@ fn matches_at<E: Element>(
             while let Some(current) = ancestor {
                 if matches_at(selector, idx - 1, &current, ctx) {
                     return true;
+                }
+                if ctx.host == Some(&current) {
+                    break;
                 }
                 ancestor = current.parent_element();
             }
@@ -165,6 +224,34 @@ fn matches_at<E: Element>(
         // The column combinator requires table layout structure which belongs to the layout
         // engine; until N05+ wires column data in, it matches nothing rather than guessing.
         Combinator::Column => false,
+    }
+}
+
+/// Spec: Selectors 5 §2.1 and Quirks Mode §3. The class attribute
+/// folds ASCII case in quirks mode. The prefix itself stays case sensitive.
+fn matches_class_prefix<E: Element>(element: &E, prefix: &str) -> bool {
+    let Some(mut attr) = element.class_attr() else {
+        return false;
+    };
+    if element.in_quirks_mode() {
+        attr.make_ascii_lowercase();
+    }
+    attr.split_ascii_whitespace().any(|token| {
+        token
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('-'))
+    })
+}
+
+/// Spec: Selectors 5 §8 and HTML §4.3.6. Only native HTML headings
+/// have a level. Namespace prefixes and ARIA annotations do not change it.
+fn heading_level<E: Element>(element: &E) -> Option<i64> {
+    if element.namespace() != "http://www.w3.org/1999/xhtml" {
+        return None;
+    }
+    match element.tag_name().as_bytes() {
+        [b'h', level @ b'1'..=b'6'] => Some(i64::from(level - b'0')),
+        _ => None,
     }
 }
 
@@ -217,10 +304,40 @@ fn matches_compound<E: Element>(
     element: &E,
     ctx: &MatchingContext<'_, E>,
 ) -> bool {
+    // Selectors 4 §3.2 and CSS Scoping §3.1. A host is featureless
+    // inside its own shadow tree. Even a universal selector cannot match
+    // it. Logical combinations test each branch in the same context.
+    if ctx.host == Some(element) && !targets_featureless_host(compound) {
+        return false;
+    }
     compound
         .simples
         .iter()
         .all(|simple| matches_simple(simple, element, ctx))
+}
+
+fn targets_featureless_host(compound: &CompoundSelector) -> bool {
+    let mut explicit = false;
+    for simple in &compound.simples {
+        match simple {
+            SimpleSelector::PseudoClass(
+                PseudoClass::Host | PseudoClass::HostSelector(_) | PseudoClass::HostContext(_),
+            ) => explicit = true,
+            SimpleSelector::PseudoClass(
+                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+            ) if list
+                .selectors
+                .iter()
+                .any(|selector| selector.subject().is_some_and(targets_featureless_host)) =>
+            {
+                explicit = true;
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Has(_)) | SimpleSelector::PseudoElement(_) => {
+            }
+            _ => return false,
+        }
+    }
+    explicit
 }
 
 fn matches_simple<E: Element>(
@@ -244,8 +361,22 @@ fn matches_simple<E: Element>(
                 tag == *name
             }
         }
+        SimpleSelector::Class(class) if element.in_quirks_mode() => {
+            element.class_attr().is_some_and(|attr| {
+                attr.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case(class))
+            })
+        }
         SimpleSelector::Class(class) => element.has_class(class),
-        SimpleSelector::Id(id) => element.id().is_some_and(|el_id| el_id == *id),
+        SimpleSelector::ClassPrefix(prefix) => matches_class_prefix(element, prefix),
+        // Spec: Selectors 4 §6.7. Quirks mode folds only ASCII letters.
+        SimpleSelector::Id(id) => element.id().is_some_and(|el_id| {
+            if element.in_quirks_mode() {
+                el_id.eq_ignore_ascii_case(id)
+            } else {
+                el_id == *id
+            }
+        }),
         SimpleSelector::Attribute(attr) => matches_attribute(attr, element, ctx),
         SimpleSelector::PseudoClass(pseudo) => matches_pseudo_class(pseudo, element, ctx),
         SimpleSelector::PseudoElement(pe) => {
@@ -414,6 +545,8 @@ fn matches_pseudo_class<E: Element>(
     let state = element.state();
     match pseudo {
         PseudoClass::Root => element.is_root(),
+        PseudoClass::Heading(levels) => heading_level(element)
+            .is_some_and(|level| levels.as_ref().is_none_or(|levels| levels.contains(&level))),
         PseudoClass::Empty => element.is_empty_element(),
         PseudoClass::FirstChild => element.prev_sibling_element().is_none(),
         PseudoClass::LastChild => element.next_sibling_element().is_none(),
@@ -428,10 +561,39 @@ fn matches_pseudo_class<E: Element>(
         PseudoClass::NthOfType(an) => an.matches(count_of_type_siblings(element).0 + 1),
         PseudoClass::NthLastOfType(an) => an.matches(count_of_type_siblings(element).1 + 1),
         PseudoClass::NthCol(_) | PseudoClass::NthLastCol(_) => false,
-        PseudoClass::Is(list) | PseudoClass::Where(list) => {
-            matches_selector_list(list, element, ctx)
+        PseudoClass::Is(list) | PseudoClass::Where(list) => matches_selector_list(
+            list,
+            element,
+            &MatchingContext {
+                pseudo: None,
+                ..ctx.clone()
+            },
+        ),
+        PseudoClass::Not(list) => !matches_selector_list(
+            list,
+            element,
+            &MatchingContext {
+                pseudo: None,
+                ..ctx.clone()
+            },
+        ),
+        // CSS Shadow 1 §3.2.5. A functional argument selects only elements,
+        // in their own tree. The slot's ancestor bloom and scope do not apply.
+        PseudoClass::HasSlotted(argument) => {
+            let light = MatchingContext {
+                pseudo: None,
+                scope: None,
+                bloom: None,
+                host: None,
+                ..ctx.clone()
+            };
+            element.any_flattened_assignment(|node| match argument {
+                None => true,
+                Some(list) => {
+                    node.is_some_and(|assigned| matches_selector_list(list, &assigned, &light))
+                }
+            })
         }
-        PseudoClass::Not(list) => !matches_selector_list(list, element, ctx),
         PseudoClass::Has(relatives) => relatives
             .iter()
             .any(|relative| matches_relative(relative, element, ctx)),
@@ -546,11 +708,30 @@ fn matches_pseudo_class<E: Element>(
         PseudoClass::Host => {
             ctx.host.is_some_and(|host| *host == *element) || element.is_shadow_host()
         }
-        PseudoClass::HostSelector(list) => {
-            (ctx.host.is_some_and(|host| *host == *element) || element.is_shadow_host())
-                && matches_selector_list(list, element, ctx)
+        PseudoClass::HostSelector(list) | PseudoClass::HostContext(list) => {
+            // CSS Scoping §3.2–3.3. Evaluate the compound against the
+            // ordinary host in its own tree, with all its features visible.
+            if ctx.host != Some(element) && !element.is_shadow_host() {
+                return false;
+            }
+            let outer = MatchingContext {
+                host: None,
+                pseudo: None,
+                bloom: None,
+                ..ctx.clone()
+            };
+            let mut candidate = Some(element.clone());
+            while let Some(current) = candidate {
+                if matches_selector_list(list, &current, &outer) {
+                    return true;
+                }
+                if matches!(pseudo, PseudoClass::HostSelector(_)) {
+                    break;
+                }
+                candidate = current.parent_element();
+            }
+            false
         }
-        PseudoClass::HostContext(_) => false,
         PseudoClass::CustomState(_) => false,
     }
 }
@@ -587,7 +768,7 @@ fn matches_relative<E: Element>(
     // filter cannot prune here.
     let scoped_ctx = MatchingContext {
         scope: ctx.scope,
-        pseudo: ctx.pseudo,
+        pseudo: None,
         namespaces: ctx.namespaces,
         bloom: None,
         host: ctx.host,
@@ -602,6 +783,9 @@ fn matches_relative<E: Element>(
         // after it, including later siblings reached through inner sibling combinators.
         // `leading_combinator_matches` narrows the first compound to the exact relationship.
         Combinator::NextSibling | Combinator::SubsequentSibling => {
+            if ctx.host == Some(anchor) {
+                return false;
+            }
             let mut sibling = anchor.next_sibling_element();
             while let Some(current) = sibling {
                 if matches_relative_at(
@@ -629,7 +813,13 @@ fn matches_relative_subtree<E: Element>(
     anchor: &E,
     ctx: &MatchingContext<'_, E>,
 ) -> bool {
-    let mut child = root.first_child_element();
+    // CSS Scoping §3.1: :host:has(...) starts inside the shadow tree.
+    // In :host(:has(...)) the argument instead sees the ordinary light tree.
+    let mut child = if ctx.host == Some(root) {
+        root.first_shadow_child_element()
+    } else {
+        root.first_child_element()
+    };
     while let Some(current) = child {
         if matches_relative_at(
             relative,
@@ -745,8 +935,12 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
     selector.compounds.iter().all(|compound| {
         compound.simples.iter().all(|simple| match simple {
             SimpleSelector::PseudoClass(pseudo) => pseudo_class_is_supported(pseudo),
-            // `::first-line` is cascaded onto the first line box. The other
-            // pseudo-elements match a pseudo context but are not boxes yet.
+            SimpleSelector::PseudoElement(PseudoElement::Slotted(argument)) => {
+                argument.simples.iter().all(|part| match part {
+                    SimpleSelector::PseudoClass(class) => pseudo_class_is_supported(class),
+                    _ => true,
+                })
+            }
             SimpleSelector::PseudoElement(pe) => matches!(
                 pe,
                 PseudoElement::Before
@@ -756,6 +950,8 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
                     | PseudoElement::Selection
                     | PseudoElement::Marker
                     | PseudoElement::Placeholder
+                    | PseudoElement::DetailsContent
+                    | PseudoElement::FileSelectorButton
             ),
             _ => true,
         })
@@ -764,9 +960,12 @@ fn complex_is_supported(selector: &ComplexSelector) -> bool {
 
 fn pseudo_class_is_supported(pseudo: &PseudoClass) -> bool {
     match pseudo {
-        PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => {
-            selector_list_is_supported(list)
-        }
+        PseudoClass::Is(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::Not(list)
+        | PseudoClass::HostContext(list)
+        | PseudoClass::HasSlotted(Some(list))
+        | PseudoClass::HostSelector(list) => selector_list_is_supported(list),
         PseudoClass::Has(relatives) => relatives
             .iter()
             .all(|relative| complex_is_supported(&relative.selector)),
@@ -774,7 +973,7 @@ fn pseudo_class_is_supported(pseudo: &PseudoClass) -> bool {
             nth.of.as_ref().is_none_or(selector_list_is_supported)
         }
         // Unimplemented subsystems: media element states, table columns, time-dimensional
-        // pseudo-classes, custom element states, shadow host context, and local-link URL
+        // pseudo-classes, custom element states, and local-link URL
         // comparison all honestly report unsupported.
         PseudoClass::Closed
         | PseudoClass::Seeking
@@ -789,7 +988,6 @@ fn pseudo_class_is_supported(pseudo: &PseudoClass) -> bool {
         | PseudoClass::Past
         | PseudoClass::Future
         | PseudoClass::CustomState(_)
-        | PseudoClass::HostContext(_)
         | PseudoClass::LocalLink => false,
         _ => true,
     }
@@ -840,8 +1038,18 @@ impl RuleIndex {
             seen_keys.push(dedupe_key);
             inserted = true;
             match key {
-                SelectorKey::Id(v) => self.by_id.entry(v).or_default().push(index),
-                SelectorKey::Class(v) => self.by_class.entry(v).or_default().push(index),
+                SelectorKey::Id(v) => self
+                    .by_id
+                    .entry(v.to_ascii_lowercase())
+                    .or_default()
+                    .push(index),
+                // Fold candidate keys only. The matcher still compares
+                // exact class tokens outside quirks mode.
+                SelectorKey::Class(v) => self
+                    .by_class
+                    .entry(v.to_ascii_lowercase())
+                    .or_default()
+                    .push(index),
                 SelectorKey::Type(v) => self
                     .by_type
                     .entry(v.to_ascii_lowercase())
@@ -888,13 +1096,13 @@ impl RuleIndex {
         };
         push_all(&self.universal);
         if let Some(id) = element.id()
-            && let Some(indices) = self.by_id.get(&id)
+            && let Some(indices) = self.by_id.get(&id.to_ascii_lowercase())
         {
             push_all(indices);
         }
         if let Some(classes) = element.class_attr() {
             for class in classes.split_ascii_whitespace() {
-                if let Some(indices) = self.by_class.get(class) {
+                if let Some(indices) = self.by_class.get(&class.to_ascii_lowercase()) {
                     push_all(indices);
                 }
             }

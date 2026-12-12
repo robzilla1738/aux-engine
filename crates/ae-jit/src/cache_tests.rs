@@ -344,3 +344,22 @@ fn a_region_never_commits_more_than_one_store() -> Test {
     assert!(plan.guards.len() >= 2, "{plan:?}");
     Ok(())
 }
+
+#[test]
+fn boolean_store_and_return_share_the_same_js_value() -> Test {
+    let source = "function f(o) { return o.done = o.x > 0 }
+        var o = {done:null, x:1};
+        var first = f(o) === true && o.done === true;
+        o.x = -1;
+        first && f(o) === false && o.done === false";
+    let run = guarded(source, 1)?;
+    assert_eq!(run.completed, 2, "{run:?}");
+    assert!(
+        run.property_caches
+            .iter()
+            .any(|site| site.kind == PropertySiteKind::Store && site.hits == 1),
+        "{run:?}"
+    );
+    assert_eq!(run.outcome.value, "true");
+    Ok(())
+}

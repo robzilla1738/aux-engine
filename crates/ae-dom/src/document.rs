@@ -243,13 +243,14 @@ impl Columns {
 /// The tree is pinned `SoA` columns. Each live node has one [`DomNodeCell`] rooted for
 /// the document's lifetime, so a get clones that root instead of allocating another cell.
 ///
-/// Slot distribution and declarative shadow adoption are absent.
+/// Shadow trees are separate from the light DOM, including declarative roots.
 /// Popover showing does not move focus. Dialog focusing writes [`Self::focused_element`].
 /// Form control state, live ranges, and the document selection live beside the tree.
 #[derive(Debug)]
 pub struct Document {
     slots: Arc<Mutex<SlotAllocator>>,
     heap: GcHeap,
+    pub(crate) quirks_mode: ae_html::QuirksMode,
     pub(crate) columns: Columns,
     pub(crate) attrs: Vec<Attr>,
     pub(crate) definitions: Vec<crate::types::CustomElementDefinition>,
@@ -278,6 +279,10 @@ pub struct Document {
     pub(crate) find_matches: Vec<crate::editing::Range>,
     pub(crate) find_active: Option<u32>,
     pub(crate) find_tasks: Vec<NodeSlot>,
+    /// CSSOM disabled flags are independent of author-visible attributes.
+    disabled_sheets: HashSet<NodeSlot>,
+    /// Current Web Animations sample, independent of attributes and cloning.
+    animated_list_images: std::collections::HashMap<NodeSlot, String>,
     /// Canvas 2D bitmaps keyed by the element that owns them.
     pub(crate) canvas_bitmaps: std::collections::HashMap<NodeSlot, crate::canvas::CanvasBitmap>,
     root_node: NodeSlot,
@@ -292,6 +297,12 @@ impl Drop for Document {
 }
 
 impl Document {
+    /// Spec: WHATWG DOM §4.5. Limited quirks still reports `CSS1Compat`.
+    #[must_use]
+    pub fn in_quirks_mode(&self) -> bool {
+        self.quirks_mode == ae_html::QuirksMode::Quirks
+    }
+
     /// Document backed by the small embedder cage.
     ///
     /// # Errors
@@ -319,6 +330,7 @@ impl Document {
         let mut document = Self {
             slots,
             heap,
+            quirks_mode: ae_html::QuirksMode::NoQuirks,
             columns: Columns::new(),
             attrs: Vec::new(),
             definitions: Vec::new(),
@@ -347,6 +359,8 @@ impl Document {
             find_matches: Vec::new(),
             find_active: None,
             find_tasks: Vec::new(),
+            disabled_sheets: HashSet::new(),
+            animated_list_images: std::collections::HashMap::new(),
             canvas_bitmaps: std::collections::HashMap::new(),
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
@@ -1620,6 +1634,142 @@ impl Document {
         })
     }
 
+    /// Spec: Web Animations 1 §5.4. The current sample for the marker image.
+    #[must_use]
+    pub fn animated_list_image(&self, node: NodeSlot) -> Option<&str> {
+        self.animated_list_images.get(&node).map(String::as_str)
+    }
+
+    /// Spec: Web Animations 1 §5.4. Replace or clear the sampled effect.
+    ///
+    /// # Errors
+    /// Returns a DOM error for a stale or non-element target.
+    pub fn set_animated_list_image(
+        &mut self,
+        node: NodeSlot,
+        image: Option<String>,
+    ) -> Result<(), DomError> {
+        self.require_element(node)?;
+        if let Some(image) = image {
+            self.animated_list_images.insert(node, image);
+        } else {
+            self.animated_list_images.remove(&node);
+        }
+        Ok(())
+    }
+
+    /// CSSOM §6.2.1. Reads the style sheet's disabled flag.
+    ///
+    /// # Errors
+    /// Returns a DOM error for a stale or non-element owner.
+    pub fn style_sheet_disabled(&self, owner: NodeSlot) -> Result<bool, DomError> {
+        self.require_element(owner)?;
+        Ok(self.disabled_sheets.contains(&owner))
+    }
+
+    /// CSSOM §6.2.1. Set the flag without changing the element's attributes.
+    ///
+    /// # Errors
+    /// Returns a DOM error for a stale or non-element owner.
+    pub fn set_style_sheet_disabled(
+        &mut self,
+        owner: NodeSlot,
+        disabled: bool,
+    ) -> Result<(), DomError> {
+        self.require_element(owner)?;
+        if disabled {
+            self.disabled_sheets.insert(owner);
+        } else {
+            self.disabled_sheets.remove(&owner);
+        }
+        Ok(())
+    }
+
+    /// Whether `node` is closed-shadow-hidden from `against`, WHATWG DOM §4.8.
+    /// An open root nested inside a closed one still inherits its boundary.
+    ///
+    /// # Errors
+    /// A node or one of its shadow hosts is invalid.
+    pub fn closed_shadow_hidden(
+        &self,
+        node: NodeSlot,
+        against: NodeSlot,
+    ) -> Result<bool, DomError> {
+        self.must(against)?;
+        let mut root = self.tree_root(node)?;
+        while let Some(host) = self.shadow_host(root)? {
+            if self.shadow_chain_contains(root, against)? {
+                break;
+            }
+            if self.shadow_options(root)?.mode == ShadowRootMode::Closed {
+                return Ok(true);
+            }
+            root = self.tree_root(host)?;
+        }
+        Ok(false)
+    }
+
+    /// Returns the attached root for engine traversal, including closed roots.
+    /// Script-facing code must use [`Self::shadow_root`] instead.
+    ///
+    /// Spec: WHATWG DOM §4.8 (shadow tree).
+    ///
+    /// # Errors
+    /// Returns [`DomError::TypeMismatch`] for a non-element.
+    pub fn shadow_root_for_rendering(&self, host: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+        let index = self.require_element(host)?;
+        Ok(self.attached_shadow(index))
+    }
+
+    /// Host of a shadow root, or `None` for every other node.
+    ///
+    /// Spec: WHATWG DOM §4.8 (shadow tree).
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for a stale node.
+    pub fn shadow_host(&self, node: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
+        Ok(self.columns.host[self.must(node)?])
+    }
+
+    /// Visits elements in shadow-including tree order. The second argument is
+    /// the host of the current tree, or `None` in the document tree. Closed
+    /// trees are included for engine use. Template contents remain inert.
+    ///
+    /// Spec: WHATWG DOM §4.8, shadow-including tree order.
+    ///
+    /// # Errors
+    /// Propagates stale tree links and visitor errors.
+    pub fn visit_shadow_including_elements(
+        &self,
+        visit: impl FnMut(NodeSlot, Option<NodeSlot>) -> Result<(), DomError>,
+    ) -> Result<(), DomError> {
+        self.visit_shadow_tree(self.root(), visit)
+    }
+
+    pub(crate) fn visit_shadow_tree(
+        &self,
+        root: NodeSlot,
+        mut visit: impl FnMut(NodeSlot, Option<NodeSlot>) -> Result<(), DomError>,
+    ) -> Result<(), DomError> {
+        let mut pending = vec![(root, None)];
+        while let Some((node, host)) = pending.pop() {
+            if let Some(next) = self.next_sibling(node)? {
+                pending.push((next, host));
+            }
+            if let Some(child) = self.first_child(node)? {
+                pending.push((child, host));
+            }
+            let index = self.must(node)?;
+            if self.columns.kind[index] == NodeKind::Element {
+                visit(node, host)?;
+                if let Some(shadow) = &self.columns.shadow[index] {
+                    pending.push((shadow.root, Some(node)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Options stored for a shadow root, including a closed root.
     ///
     /// # Errors
@@ -1704,7 +1854,12 @@ impl Document {
         out
     }
 
-    pub(crate) fn is_connected(&self, node: NodeSlot) -> Result<bool, DomError> {
+    /// Spec: WHATWG DOM §4.2. A node is connected when its shadow-including
+    /// root is a document.
+    ///
+    /// # Errors
+    /// Returns a DOM error on an invalid node or ancestor.
+    pub fn is_connected(&self, node: NodeSlot) -> Result<bool, DomError> {
         let root = self.shadow_including_root(node)?;
         let index = self.must(root)?;
         Ok(self.columns.kind[index] == NodeKind::Document)
@@ -2160,7 +2315,7 @@ impl Document {
         Ok(())
     }
 
-    fn shadow_including_root(&self, mut node: NodeSlot) -> Result<NodeSlot, DomError> {
+    pub(crate) fn shadow_including_root(&self, mut node: NodeSlot) -> Result<NodeSlot, DomError> {
         let limit = self.columns.kind.len().saturating_add(1);
         for _ in 0..limit {
             let index = self.must(node)?;

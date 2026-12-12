@@ -36,21 +36,20 @@
 //!
 //! # Known gaps, stated rather than approximated
 //!
-//! - Shadow trees are not traversed: a shadow root is not a light-tree child, and
-//!   [`ae_style::StyleResolver`] exposes no host-context hook for `:host`. Open roots that
-//!   are encountered are counted in [`StyleMap::shadow_roots_skipped`].
+//! - Use [`RenderTree::build_scoped`] for shadow trees. The original document-only
+//!   builders count omitted open roots in [`StyleMap::shadow_roots_skipped`].
 //! - `<template>` contents are not traversed. They live in a separate document fragment and
 //!   the UA stylesheet hides `template` itself, so they are not rendered.
 //! - `@container` queries evaluate false: size queries need layout-recorded query containers,
 //!   which do not exist before the layout milestone.
-//! - Element state is limited to `:any-link` (derived from a hyperlink `href`); form-control
-//!   states, `:visited`, and history-dependent states stay false until the DOM/runtime
-//!   exposes them.
+//! - The offline adapter computes `:any-link` and live `:placeholder-shown`.
+//!   An empty hyperlink `href` points at the loaded document and matches
+//!   `:visited`. Other history and interaction states require host input.
 //! - `dir=auto` directionality is inherited from the parent rather than computed from the
 //!   element's first strong character; that needs the bidi milestone.
-//! - Pseudo-elements other than `::first-line` are not resolved. `::first-line` is
-//!   stored beside the element style ([`StyleMap::first_line`]); the element map
-//!   itself stays keyed by element [`ae_base::NodeSlot`].
+//! - Pseudo styles are stored beside each element style, including
+//!   `::first-line`, `::before`, `::after`, `::details-content`, `::placeholder`
+//!   and `::file-selector-button`. Each map uses the originating [`ae_base::NodeSlot`].
 //!
 //! Spec: CSS Cascade Level 5 §6 (cascade sorting), CSS Style Attributes 1 §3, WHATWG HTML
 //! §15 (rendering defaults), and W3C Selectors Level 4 §18 (evaluating a selector against a
@@ -59,6 +58,7 @@
 mod element;
 #[cfg(test)]
 mod oracle;
+mod scoped;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -69,8 +69,10 @@ use std::sync::Arc;
 use ae_base::NodeSlot;
 use ae_css::media::MediaEnvironment;
 use ae_css::stylesheet::Stylesheet;
-use ae_dom::Document;
+use ae_dom::{Document, DomError};
+use ae_style::computed::BoxPseudo;
 use ae_style::element::Element;
+use ae_style::resolver::ElementStyles;
 use ae_style::{ComputedStyle, StyleResolver};
 
 use crate::element::{DomElement, FactCache};
@@ -95,8 +97,10 @@ pub struct StyleMap {
     befores: HashMap<NodeSlot, Arc<ComputedStyle>>,
     /// `::after` styles whose `content` is a string, including the empty string.
     afters: HashMap<NodeSlot, Arc<ComputedStyle>>,
+    content_boxes: HashMap<NodeSlot, Arc<ComputedStyle>>,
     traversal_errors: usize,
     shadow_roots_skipped: usize,
+    assignments: HashMap<NodeSlot, Vec<NodeSlot>>,
 }
 
 impl StyleMap {
@@ -128,6 +132,20 @@ impl StyleMap {
     #[must_use]
     pub fn after(&self, node: NodeSlot) -> Option<&Arc<ComputedStyle>> {
         self.afters.get(&node)
+    }
+
+    /// Style of a tree-abiding pseudo box on an originating element.
+    #[must_use]
+    pub fn pseudo_style(&self, node: NodeSlot, pseudo: BoxPseudo) -> Option<&Arc<ComputedStyle>> {
+        match pseudo {
+            BoxPseudo::Before => self.before(node),
+            BoxPseudo::After => self.after(node),
+            BoxPseudo::DetailsContent | BoxPseudo::Placeholder | BoxPseudo::FileSelectorButton => {
+                self.content_boxes
+                    .get(&node)
+                    .filter(|style| style.box_pseudo == Some(pseudo))
+            }
+        }
     }
 
     /// Every resolved `::before` style, keyed by the originating element.
@@ -171,8 +189,7 @@ impl StyleMap {
 
     /// Open shadow roots encountered on visited elements and left unresolved.
     ///
-    /// Shadow-tree style resolution needs a host context the resolver does not yet accept
-    /// (see the crate docs). The count makes the omission observable instead of silent.
+    /// [`RenderTree::build_scoped`] includes both open and closed trees.
     #[must_use]
     pub fn shadow_roots_skipped(&self) -> usize {
         self.shadow_roots_skipped
@@ -185,6 +202,74 @@ impl StyleMap {
 /// so styles can never be resolved against a document the caller no longer holds.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderTree;
+
+/// Keeps both traversal modes on the same inheritance and pseudo-element path.
+#[derive(Default)]
+struct StyleBuilder {
+    map: StyleMap,
+    summaries: HashMap<NodeSlot, NodeSlot>,
+    cells: Vec<NodeSlot>,
+}
+
+impl StyleBuilder {
+    /// Spec: CSS Scoping §4 and CSS Pseudo-Elements §4.3. The first summary
+    /// inherits directly from details, outside its content pseudo-element.
+    fn inherited(
+        &self,
+        document: &Document,
+        node: NodeSlot,
+        slot: Option<NodeSlot>,
+        host: Option<NodeSlot>,
+    ) -> Result<Option<&Arc<ComputedStyle>>, DomError> {
+        let parent = document.parent(node)?;
+        Ok(parent
+            .filter(|parent| self.summaries.get(parent) != Some(&node))
+            .and_then(|parent| self.map.pseudo_style(parent, BoxPseudo::DetailsContent))
+            .or_else(|| slot.or(parent).and_then(|parent| self.map.style(parent)))
+            .or_else(|| host.and_then(|host| self.map.style(host))))
+    }
+
+    fn insert(
+        &mut self,
+        document: &Document,
+        node: NodeSlot,
+        resolved: ElementStyles,
+    ) -> Result<(), DomError> {
+        if matches!(document.element_local_name(node)?, "td" | "th") {
+            self.cells.push(node);
+        }
+        if let Some(style) = resolved.content_box {
+            if style.box_pseudo == Some(BoxPseudo::DetailsContent)
+                && let Some(summary) = document.details_summary(node)?
+            {
+                self.summaries.insert(node, summary);
+            }
+            self.map.content_boxes.insert(node, style);
+        }
+        if let Some(style) = resolved.first_line {
+            self.map.first_lines.insert(node, style);
+        }
+        if let Some(style) = resolved.before {
+            self.map.befores.insert(node, style);
+        }
+        if let Some(style) = resolved.after {
+            self.map.afters.insert(node, style);
+        }
+        self.map.styles.insert(node, resolved.element);
+        Ok(())
+    }
+
+    fn finish(mut self, document: &Document) -> StyleMap {
+        // Inject layout-only hints after inheritance. A nested cell must not
+        // inherit the enclosing cell's synthetic row or column span.
+        for node in self.cells {
+            if let Some(style) = self.map.styles.get_mut(&node) {
+                *style = RenderTree::apply_table_span_hints(document, node, Arc::clone(style));
+            }
+        }
+        self.map
+    }
+}
 
 impl RenderTree {
     /// Resolves user-agent defaults, inheritance, and inline `style` for every element.
@@ -221,9 +306,13 @@ impl RenderTree {
         media: MediaEnvironment,
     ) -> StyleMap {
         let cache = FactCache::new();
-        Self::build_with(document, sheets, media, |slot| {
-            DomElement::new(document, &cache, slot)
-        })
+        Self::build_with(
+            document,
+            sheets,
+            media,
+            |slot| DomElement::new(document, &cache, slot),
+            |element| element.slot,
+        )
     }
 
     /// Builds with a caller-chosen projection of each element slot.
@@ -236,39 +325,26 @@ impl RenderTree {
         sheets: &[Arc<Stylesheet>],
         media: MediaEnvironment,
         element_of: impl Fn(NodeSlot) -> E,
+        slot_of: impl Fn(&E) -> NodeSlot,
     ) -> StyleMap {
         let mut resolver = StyleResolver::new(sheets, media);
-        let mut styles = HashMap::new();
-        let mut first_lines = HashMap::new();
-        let mut befores = HashMap::new();
-        let mut afters = HashMap::new();
-        let mut shadow_roots_skipped = 0usize;
-        let traversal_errors = visit_elements(document, |slot| {
-            if document.shadow_root(slot).is_ok_and(|root| root.is_some()) {
-                shadow_roots_skipped = shadow_roots_skipped.saturating_add(1);
+        let mut builder = StyleBuilder::default();
+        builder.map.traversal_errors = visit_elements(document, |slot| {
+            if document.shadow_root(slot)?.is_some() {
+                builder.map.shadow_roots_skipped += 1;
             }
-            let element = element_of(slot);
-            let style = resolver.resolve(&element);
-            let style = Self::apply_table_span_hints(document, slot, style);
-            if let Some(first) = resolver.resolve_first_line(&element, &style) {
-                first_lines.insert(slot, first);
-            }
-            if let Some(before) = resolver.resolve_before(&element, &style) {
-                befores.insert(slot, before);
-            }
-            if let Some(after) = resolver.resolve_after(&element, &style) {
-                afters.insert(slot, after);
-            }
-            styles.insert(slot, style);
+            let inherited = builder.inherited(document, slot, None, None)?;
+            let styles = resolver.resolve_with_ancestors(
+                &element_of(slot),
+                inherited,
+                None,
+                None,
+                &[],
+                &|ancestor| builder.map.style(slot_of(ancestor)).cloned(),
+            );
+            builder.insert(document, slot, styles)
         });
-        StyleMap {
-            styles,
-            first_lines,
-            befores,
-            afters,
-            traversal_errors,
-            shadow_roots_skipped,
-        }
+        builder.finish(document)
     }
 
     /// Carries HTML `colspan`/`rowspan` into layout as custom properties.
@@ -293,12 +369,6 @@ impl RenderTree {
         const COLSPAN_PROPERTY: &str = "--ae-table-colspan";
         const ROWSPAN_PROPERTY: &str = "--ae-table-rowspan";
 
-        if document
-            .element_local_name(slot)
-            .is_ok_and(|name| name != "td" && name != "th")
-        {
-            return style;
-        }
         if style.custom_properties.contains_key(COLSPAN_PROPERTY)
             && style.custom_properties.contains_key(ROWSPAN_PROPERTY)
         {
@@ -332,8 +402,12 @@ impl RenderTree {
         sheets: &[Arc<Stylesheet>],
         media: MediaEnvironment,
     ) -> StyleMap {
-        Self::build_with(document, sheets, media, |slot| {
-            crate::oracle::UncachedElement::new(document, slot)
-        })
+        Self::build_with(
+            document,
+            sheets,
+            media,
+            |slot| crate::oracle::UncachedElement::new(document, slot),
+            |element| element.slot,
+        )
     }
 }

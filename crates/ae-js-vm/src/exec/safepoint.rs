@@ -13,15 +13,53 @@
 use ae_gc::cage::CompressedPtr;
 
 use super::exec_run::fail_gc;
-use super::{Fail, Interp, Microtask, ModuleProgress, Pending, VariableEnv, host};
+use super::{Fail, Interp, Microtask, ModuleProgress, Pending, Val, VariableEnv, host};
 use crate::cell::JsCell;
 use crate::value;
 
+/// A native local that survives a moving collection. Its index is valid
+/// for the enclosing `with_native_roots` call. Only immediate values can
+/// be reused directly across a callback.
+#[derive(Clone, Copy)]
+pub(super) enum NativeRoot<'gc> {
+    Immediate(Val<'gc>),
+    Pinned(usize),
+}
+
+impl<'gc> NativeRoot<'gc> {
+    pub(super) fn get(self, vm: &Interp<'gc>) -> Val<'gc> {
+        match self {
+            Self::Immediate(value) => value,
+            Self::Pinned(index) => Val::from_cell(vm.resume_pins[index]),
+        }
+    }
+}
+
 impl<'gc> Interp<'gc> {
-    /// Polls the nursery trigger and scavenges when full.
-    ///
-    /// Called on loop backedges (the only place a straight-line interpreter
-    /// can allocate unboundedly) and from allocation-failure retry paths.
+    /// Spec: Aux Engine SPEC §9. Native calls can nest through accessors,
+    /// proxies and callbacks. Release only this scope's roots on either exit.
+    pub(super) fn with_native_roots<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, Fail<'gc>>,
+    ) -> Result<T, Fail<'gc>> {
+        let base = self.resume_pins.len();
+        let outcome = body(self);
+        self.resume_pins.truncate(base);
+        outcome
+    }
+
+    pub(super) fn root_native(&mut self, value: Val<'gc>) -> NativeRoot<'gc> {
+        if let Some(cell) = value.cell() {
+            let index = self.resume_pins.len();
+            self.resume_pins.push(cell);
+            NativeRoot::Pinned(index)
+        } else {
+            NativeRoot::Immediate(value)
+        }
+    }
+
+    /// Polls the nursery trigger on bytecode backedges and in native loops
+    /// after all live native values have been published to the collector.
     pub(crate) fn safepoint_poll(&mut self) -> Result<(), Fail<'gc>> {
         if self.scope.should_collect_minor() {
             self.safepoint_collect()?;

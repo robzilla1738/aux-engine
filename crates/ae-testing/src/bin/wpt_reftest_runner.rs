@@ -88,7 +88,7 @@ use std::path::{Component, Path, PathBuf};
 use ae_codec::decode_png;
 use ae_layout::LayoutError;
 use ae_paint::PaintError;
-use ae_raster::RasterError;
+use ae_raster::{LinearColor, RasterError};
 use ae_runtime::dom::layout_tree::LayoutTreeError;
 use ae_shell_headless::render::{RenderError, RenderOptions, render_html, render_xhtml};
 use ae_specgen::{JsonValue, to_json_string_pretty};
@@ -245,6 +245,7 @@ fn run() -> Result<(), String> {
         corpus_root: absolute(&cwd, args.corpus_root.as_deref().unwrap_or(&args.tests)),
         out_dir: absolute(&cwd, args.out_dir.as_deref().unwrap_or(&default_out_dir)),
         cwd,
+        background: LinearColor::WHITE,
         channel_threshold: args.channel_threshold,
         pixel_budget: args.pixel_budget,
         record_artifact_paths: args.artifact_paths,
@@ -748,14 +749,22 @@ impl Image {
 struct Comparison {
     max_channel_delta: u8,
     differing_pixels: u64,
-    same_size: bool,
+    actual_size: (u32, u32),
+    expected_size: (u32, u32),
 }
 
 fn compare_images(actual: &Image, expected: &Image) -> Comparison {
+    let mut comparison = Comparison {
+        max_channel_delta: 0,
+        differing_pixels: 0,
+        actual_size: (actual.width, actual.height),
+        expected_size: (expected.width, expected.height),
+    };
+    if actual == expected {
+        return comparison;
+    }
     let width = actual.width.max(expected.width);
     let height = actual.height.max(expected.height);
-    let mut max_channel_delta = 0_u8;
-    let mut differing_pixels = 0_u64;
     for y in 0..height {
         for x in 0..width {
             let lhs = actual.pixel(x, y);
@@ -767,16 +776,12 @@ fn compare_images(actual: &Image, expected: &Image) -> Comparison {
                 .max()
                 .unwrap_or(0);
             if delta > 0 {
-                differing_pixels += 1;
-                max_channel_delta = max_channel_delta.max(delta);
+                comparison.differing_pixels += 1;
+                comparison.max_channel_delta = comparison.max_channel_delta.max(delta);
             }
         }
     }
-    Comparison {
-        max_channel_delta,
-        differing_pixels,
-        same_size: actual.width == expected.width && actual.height == expected.height,
-    }
+    comparison
 }
 
 /// High ends of a WPT reftest `meta name="fuzzy"` content string.
@@ -907,41 +912,60 @@ fn effective_limits(
     (threshold, budget)
 }
 
-fn verdict(actual: &Image, expected: &Image, threshold: u8, budget: u64) -> (Status, String) {
-    let comparison = compare_images(actual, expected);
-    if !comparison.same_size {
-        return (
-            Status::Fail,
-            format!(
-                "size mismatch: actual {}x{}, expected {}x{}",
-                actual.width, actual.height, expected.width, expected.height
-            ),
-        );
+impl Comparison {
+    fn verdict(self, threshold: u8, budget: u64) -> (Status, String) {
+        if self.actual_size != self.expected_size {
+            return (
+                Status::Fail,
+                format!(
+                    "size mismatch: actual {}x{}, expected {}x{}",
+                    self.actual_size.0,
+                    self.actual_size.1,
+                    self.expected_size.0,
+                    self.expected_size.1
+                ),
+            );
+        }
+        if self.max_channel_delta > threshold {
+            return (
+                Status::Fail,
+                format!(
+                    "channel delta {} exceeds threshold {} ({} differing pixels)",
+                    self.max_channel_delta, threshold, self.differing_pixels
+                ),
+            );
+        }
+        if self.differing_pixels > budget {
+            return (
+                Status::Fail,
+                format!(
+                    "{} differing pixels exceed budget {} (max channel delta {})",
+                    self.differing_pixels, budget, self.max_channel_delta
+                ),
+            );
+        }
+        (Status::Pass, String::new())
     }
-    if comparison.max_channel_delta > threshold {
-        return (
-            Status::Fail,
-            format!(
-                "channel delta {} exceeds threshold {} ({} differing pixels)",
-                comparison.max_channel_delta, threshold, comparison.differing_pixels
-            ),
-        );
-    }
-    if comparison.differing_pixels > budget {
-        return (
-            Status::Fail,
-            format!(
-                "{} differing pixels exceed budget {} (max channel delta {})",
-                comparison.differing_pixels, budget, comparison.max_channel_delta
-            ),
-        );
-    }
-    (Status::Pass, String::new())
+}
+
+/// A matching PNG alone cannot detect a script that stopped before mutation
+/// or an unsupported effect omitted on both sides of a comparison.
+#[derive(Debug, Clone, Copy, Default)]
+struct Side {
+    size: (u32, u32),
+    non_background_pixels: usize,
+    scripts_executed: usize,
+    script_errors: usize,
+    unsupported_svg_elements: usize,
 }
 
 #[derive(Debug, Clone)]
 enum RenderOutcome {
-    Rendered { png: Vec<u8>, image: Image },
+    Rendered {
+        png: Vec<u8>,
+        image: Image,
+        side: Side,
+    },
     Unsupported(String),
     Failed(String),
 }
@@ -959,24 +983,31 @@ fn is_xhtml_document(path: &Path) -> bool {
         })
 }
 
-fn render_path(path: &Path, corpus_root: &Path) -> Result<RenderOutcome, String> {
-    let html = read_text(path)?;
+fn render_path(path: &Path, html: &str, suite: &SuiteOptions) -> RenderOutcome {
     let mut options = RenderOptions::with_resource_dirs(
         VIEWPORT_WIDTH,
         path.parent().map(Path::to_path_buf),
-        Some(corpus_root.to_path_buf()),
+        Some(suite.corpus_root.clone()),
     );
+    options.background = suite.background;
     options.viewport_height = VIEWPORT_HEIGHT;
     options.canvas_covers_viewport = true;
     let rendered = if is_xhtml_document(path) {
-        render_xhtml(&html, &options)
+        render_xhtml(html, &options)
     } else {
-        render_html(&html, &options)
+        render_html(html, &options)
     };
-    Ok(match rendered {
+    match rendered {
         Ok(page) => match decode_png(&page.png) {
             Ok(image) => RenderOutcome::Rendered {
                 png: page.png,
+                side: Side {
+                    size: (image.width(), image.height()),
+                    non_background_pixels: non_background_pixels(image.rgba(), options.background),
+                    scripts_executed: page.diagnostics.scripts_executed,
+                    script_errors: page.diagnostics.script_errors,
+                    unsupported_svg_elements: page.diagnostics.unsupported_svg_elements,
+                },
                 image: Image {
                     width: image.width(),
                     height: image.height(),
@@ -986,7 +1017,18 @@ fn render_path(path: &Path, corpus_root: &Path) -> Result<RenderOutcome, String>
             Err(error) => RenderOutcome::Failed(format!("png decode failed: {error}")),
         },
         Err(error) => classify_render_error(&error),
-    })
+    }
+}
+
+/// Count exact RGBA differences from the canvas before applying pair tolerances.
+/// Spec: Aux Engine SPEC §24 (rendering evidence).
+fn non_background_pixels(rgba: &[u8], background: LinearColor) -> usize {
+    let pixel = background.to_rgba8_srgb();
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&p| p != pixel)
+        .count()
 }
 
 fn classify_render_error(error: &RenderError) -> RenderOutcome {
@@ -1031,6 +1073,7 @@ struct SuiteOptions {
     corpus_root: PathBuf,
     out_dir: PathBuf,
     cwd: PathBuf,
+    background: LinearColor,
     channel_threshold: u8,
     pixel_budget: u64,
     record_artifact_paths: bool,
@@ -1054,8 +1097,8 @@ struct CaseResult {
     pixel_budget: u64,
     max_channel_delta: Option<u8>,
     differing_pixels: Option<u64>,
-    actual_size: Option<(u32, u32)>,
-    expected_size: Option<(u32, u32)>,
+    actual: Option<Side>,
+    expected: Option<Side>,
     reason: Option<String>,
     artifacts: Vec<Artifact>,
 }
@@ -1069,8 +1112,8 @@ impl CaseResult {
             pixel_budget,
             max_channel_delta: None,
             differing_pixels: None,
-            actual_size: None,
-            expected_size: None,
+            actual: None,
+            expected: None,
             reason: Some(reason),
             artifacts: Vec::new(),
         }
@@ -1080,6 +1123,7 @@ impl CaseResult {
 #[derive(Debug)]
 struct Report {
     suite: String,
+    background: LinearColor,
     threshold: u8,
     pixel_budget: u64,
     cases: Vec<CaseResult>,
@@ -1132,6 +1176,7 @@ fn run_suite(options: &SuiteOptions) -> Result<Report, String> {
     validate_counters(counters, cases.len())?;
     Ok(Report {
         suite: options.suite.clone(),
+        background: options.background,
         threshold: options.channel_threshold,
         pixel_budget: options.pixel_budget,
         cases,
@@ -1139,16 +1184,16 @@ fn run_suite(options: &SuiteOptions) -> Result<Report, String> {
 }
 
 fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, String> {
-    let test_html = read_text(&pair.test).unwrap_or_default();
-    let reference_html = read_text(&pair.reference).unwrap_or_default();
+    let test_html = read_text(&pair.test)?;
+    let reference_html = read_text(&pair.reference)?;
     let (threshold, pixel_budget) = effective_limits(
         options.channel_threshold,
         options.pixel_budget,
         &test_html,
         &reference_html,
     );
-    let actual = render_path(&pair.test, &options.corpus_root)?;
-    let expected = render_path(&pair.reference, &options.corpus_root)?;
+    let actual = render_path(&pair.test, &test_html, options);
+    let expected = render_path(&pair.reference, &reference_html, options);
     let mut artifacts = Vec::new();
     let artifact_dir = options.out_dir.join(artifact_slug(&pair.name));
     let record_paths = options.record_artifact_paths;
@@ -1173,8 +1218,6 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
         )?;
     }
 
-    let actual_size = outcome_size(&actual);
-    let expected_size = outcome_size(&expected);
     let mut case = CaseResult {
         name: pair.name.clone(),
         status: Status::Error,
@@ -1182,8 +1225,8 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
         pixel_budget,
         max_channel_delta: None,
         differing_pixels: None,
-        actual_size,
-        expected_size,
+        actual: outcome_side(&actual),
+        expected: outcome_side(&expected),
         reason: None,
         artifacts,
     };
@@ -1196,7 +1239,7 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
             },
         ) => {
             let comparison = compare_images(&actual, &expected);
-            let (status, reason) = verdict(&actual, &expected, threshold, pixel_budget);
+            let (status, reason) = comparison.verdict(threshold, pixel_budget);
             case.status = status;
             case.max_channel_delta = Some(comparison.max_channel_delta);
             case.differing_pixels = Some(comparison.differing_pixels);
@@ -1220,9 +1263,9 @@ fn execute_case(pair: &Pair, options: &SuiteOptions) -> Result<CaseResult, Strin
     Ok(case)
 }
 
-const fn outcome_size(outcome: &RenderOutcome) -> Option<(u32, u32)> {
+const fn outcome_side(outcome: &RenderOutcome) -> Option<Side> {
     match outcome {
-        RenderOutcome::Rendered { image, .. } => Some((image.width, image.height)),
+        RenderOutcome::Rendered { side, .. } => Some(*side),
         RenderOutcome::Unsupported(_) | RenderOutcome::Failed(_) => None,
     }
 }
@@ -1454,10 +1497,13 @@ fn receipt_json(report: &Report) -> String {
         JsonValue::Number(f64::from(report.threshold)),
     );
     policy.insert("pixel_budget".to_owned(), json_u64(report.pixel_budget));
-    policy.insert(
-        "background".to_owned(),
-        JsonValue::String("#ffffff".to_owned()),
-    );
+    let [r, g, b, a] = report.background.to_rgba8_srgb();
+    let background = if a == u8::MAX {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    };
+    policy.insert("background".to_owned(), JsonValue::String(background));
     root.insert("policy".to_owned(), JsonValue::Object(policy));
 
     root.insert(
@@ -1494,17 +1540,22 @@ fn case_json(case: &CaseResult) -> JsonValue {
     if let Some(pixels) = case.differing_pixels {
         row.insert("differing_pixels".to_owned(), json_u64(pixels));
     }
-    if let Some((width, height)) = case.actual_size {
-        row.insert(
-            "actual_size".to_owned(),
-            JsonValue::String(format!("{width}x{height}")),
-        );
-    }
-    if let Some((width, height)) = case.expected_size {
-        row.insert(
-            "expected_size".to_owned(),
-            JsonValue::String(format!("{width}x{height}")),
-        );
+    for (role, side) in [("actual", case.actual), ("expected", case.expected)] {
+        if let Some(side) = side {
+            let (width, height) = side.size;
+            row.insert(
+                format!("{role}_size"),
+                JsonValue::String(format!("{width}x{height}")),
+            );
+            for (name, count) in [
+                ("non_background_pixels", side.non_background_pixels),
+                ("scripts_executed", side.scripts_executed),
+                ("script_errors", side.script_errors),
+                ("unsupported_svg_elements", side.unsupported_svg_elements),
+            ] {
+                row.insert(format!("{role}_{name}"), json_count(count));
+            }
+        }
     }
     if let Some(reason) = &case.reason {
         row.insert("reason".to_owned(), JsonValue::String(reason.clone()));
@@ -1604,6 +1655,7 @@ mod tests {
             corpus_root: root.to_path_buf(),
             out_dir: root.join("artifacts"),
             cwd: root.to_path_buf(),
+            background: LinearColor::WHITE,
             channel_threshold: DEFAULT_CHANNEL_THRESHOLD,
             pixel_budget: DEFAULT_PIXEL_BUDGET,
             record_artifact_paths: true,
@@ -1628,7 +1680,7 @@ mod tests {
     #[test]
     fn identical_images_pass() {
         let image = solid(3, 2, [10, 20, 30, 255]);
-        let (status, reason) = verdict(&image, &image, 0, 0);
+        let (status, reason) = compare_images(&image, &image).verdict(0, 0);
         assert_eq!(status, Status::Pass);
         assert_eq!(reason, "");
     }
@@ -1639,10 +1691,16 @@ mod tests {
         let expected = solid(2, 1, [254, 0, 0, 255]);
         // Both pixels differ by one step: the magnitude is within the channel
         // threshold, and the count is within the budget.
-        assert_eq!(verdict(&actual, &expected, 1, 2).0, Status::Pass);
+        assert_eq!(
+            compare_images(&actual, &expected).verdict(1, 2).0,
+            Status::Pass
+        );
         // The budget is a hard count: one pixel over fails.
-        assert_eq!(verdict(&actual, &expected, 1, 1).0, Status::Fail);
-        let (status, reason) = verdict(&actual, &expected, 0, 2);
+        assert_eq!(
+            compare_images(&actual, &expected).verdict(1, 1).0,
+            Status::Fail
+        );
+        let (status, reason) = compare_images(&actual, &expected).verdict(0, 2);
         assert_eq!(status, Status::Fail);
         assert!(reason.contains("channel delta 1 exceeds threshold 0"));
     }
@@ -1655,19 +1713,25 @@ mod tests {
         let (threshold, budget) = effective_limits(0, 0, html, "");
         assert_eq!((threshold, budget), (1, 10));
         assert_eq!(
-            verdict(&actual, &expected, threshold, budget).0,
+            compare_images(&actual, &expected)
+                .verdict(threshold, budget)
+                .0,
             Status::Pass
         );
         let strict = r#"<meta name="fuzzy" content="maxDifference=0-0;totalPixels=0-10">"#;
         let (threshold, budget) = effective_limits(0, 0, strict, "");
         assert_eq!(
-            verdict(&actual, &expected, threshold, budget).0,
+            compare_images(&actual, &expected)
+                .verdict(threshold, budget)
+                .0,
             Status::Fail
         );
         let (threshold, budget) = effective_limits(0, 0, "<meta name=viewport>", "");
         assert_eq!((threshold, budget), (0, 0));
         assert_eq!(
-            verdict(&actual, &expected, threshold, budget).0,
+            compare_images(&actual, &expected)
+                .verdict(threshold, budget)
+                .0,
             Status::Fail
         );
         let reference = r"<meta name='fuzzy' content='maxDifference=2;totalPixels=4'>";
@@ -1683,7 +1747,7 @@ mod tests {
     fn a_delta_over_the_threshold_fails_even_with_a_budget() {
         let actual = solid(1, 1, [0, 0, 250, 255]);
         let expected = solid(1, 1, [0, 0, 0, 255]);
-        let (status, reason) = verdict(&actual, &expected, 1, 100);
+        let (status, reason) = compare_images(&actual, &expected).verdict(1, 100);
         assert_eq!(status, Status::Fail);
         assert!(reason.contains("channel delta 250"));
     }
@@ -1695,19 +1759,25 @@ mod tests {
         actual.rgba[0] = 1;
         actual.rgba[4] = 1;
         let expected = solid(3, 1, [0, 0, 0, 255]);
-        assert_eq!(verdict(&actual, &expected, 1, 1).0, Status::Fail);
-        assert_eq!(verdict(&actual, &expected, 1, 2).0, Status::Pass);
+        assert_eq!(
+            compare_images(&actual, &expected).verdict(1, 1).0,
+            Status::Fail
+        );
+        assert_eq!(
+            compare_images(&actual, &expected).verdict(1, 2).0,
+            Status::Pass
+        );
     }
 
     #[test]
     fn a_size_mismatch_fails() {
         let actual = solid(2, 2, [0, 0, 0, 255]);
         let expected = solid(2, 1, [0, 0, 0, 255]);
-        let (status, reason) = verdict(&actual, &expected, 255, 100);
+        let (status, reason) = compare_images(&actual, &expected).verdict(255, 100);
         assert_eq!(status, Status::Fail);
         assert!(reason.contains("size mismatch: actual 2x2, expected 2x1"));
         let comparison = compare_images(&actual, &expected);
-        assert!(!comparison.same_size);
+        assert_ne!(comparison.actual_size, comparison.expected_size);
         assert_eq!(comparison.differing_pixels, 2);
     }
 
@@ -1832,8 +1902,14 @@ mod tests {
             pixel_budget: 0,
             max_channel_delta: Some(0),
             differing_pixels: Some(0),
-            actual_size: Some((40, 20)),
-            expected_size: Some((40, 20)),
+            actual: Some(Side {
+                size: (40, 20),
+                ..Side::default()
+            }),
+            expected: Some(Side {
+                size: (40, 20),
+                ..Side::default()
+            }),
             reason: None,
             artifacts: vec![
                 Artifact {
@@ -1850,6 +1926,7 @@ mod tests {
         };
         let report = Report {
             suite: "unit".to_owned(),
+            background: LinearColor::WHITE,
             threshold: 0,
             pixel_budget: 0,
             cases: vec![case],
@@ -1948,6 +2025,67 @@ mod tests {
         let first = receipt_json(&report);
         let second = receipt_json(&run_suite(&options)?);
         assert_eq!(first, second);
+        assert!(first.contains("\"actual_non_background_pixels\": 800"));
+        assert!(first.contains("\"expected_non_background_pixels\": 800"));
+        Ok(())
+    }
+
+    #[test]
+    fn visible_pixels_follow_the_policy_background_on_each_side()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = TempTree::new("background")?;
+        tree.write("case.html", "<!doctype html><body>")?;
+        tree.write(
+            "case-ref.html",
+            "<!doctype html><div style='width:3px;height:2px;background:white'></div>",
+        )?;
+        let mut options = render_options(&tree.root);
+        options.background = LinearColor::BLACK;
+        options.channel_threshold = 255;
+        options.pixel_budget = 6;
+        let report = run_suite(&options)?;
+        let case = &report.cases[0];
+        assert_eq!(case.status, Status::Pass);
+        assert_eq!(
+            case.actual.ok_or("missing actual")?.non_background_pixels,
+            0
+        );
+        assert_eq!(
+            case.expected
+                .ok_or("missing reference")?
+                .non_background_pixels,
+            6
+        );
+        assert!(receipt_json(&report).contains("\"background\": \"#000000\""));
+        Ok(())
+    }
+
+    #[test]
+    fn alpha_and_single_channel_steps_count_before_fuzzy_matching() {
+        let rgba = [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0];
+        assert_eq!(non_background_pixels(&rgba, LinearColor::TRANSPARENT), 2);
+    }
+
+    #[test]
+    fn identical_pixels_retain_independent_script_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = TempTree::new("script-errors")?;
+        tree.write(
+            "case.html",
+            "<!doctype html><script>throw new Error('failed')</script><body>",
+        )?;
+        tree.write("case-ref.html", "<!doctype html><body>")?;
+        let report = run_suite(&render_options(&tree.root))?;
+        let case = &report.cases[0];
+        assert_eq!(case.status, Status::Pass);
+        assert_eq!(case.actual.ok_or("actual not rendered")?.script_errors, 1);
+        assert_eq!(
+            case.expected.ok_or("reference not rendered")?.script_errors,
+            0
+        );
+        let json = receipt_json(&report);
+        assert!(json.contains("\"actual_script_errors\": 1"));
+        assert!(json.contains("\"expected_script_errors\": 0"));
         Ok(())
     }
 

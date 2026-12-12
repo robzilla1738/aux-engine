@@ -340,7 +340,7 @@ impl WindowProxy {
     ///
     /// Selector queries are real: `querySelector(All)`, `getElementsByTagName`,
     /// `getElementsByClassName`, `matches`, and `closest` parse with `ae-css` and match
-    /// with `ae-style` over this document. This lane has no `innerHTML` or layout. Events are
+    /// with `ae-style` over this document. CSSOM reads use the live view. Events are
     /// VM-owned: a listener's `currentTarget` and the dispatch path come from
     /// the same wrappers, and the host contributes only `Node.parentNode`.
     ///
@@ -348,7 +348,19 @@ impl WindowProxy {
     /// Returns [`RuntimeError::Dom`] when the document cannot be created, or
     /// [`RuntimeError::Realm`] when platform object installation fails.
     pub fn install_dom(&mut self) -> Result<(), RuntimeError> {
-        let (host, document) = dom::RuntimeDomHost::new()?;
+        self.install_dom_with_view(Rc::new(dom::OfflineView))
+    }
+
+    /// Install a document whose synchronous CSSOM reads use the embedder's view.
+    ///
+    /// # Errors
+    /// See [`Self::install_dom`].
+    pub fn install_dom_with_view(
+        &mut self,
+        view: Rc<dyn dom::DocumentView>,
+    ) -> Result<(), RuntimeError> {
+        let (mut host, document) = dom::RuntimeDomHost::new()?;
+        host.view = view;
         self.realm
             .install_dom(Box::new(host))
             .map_err(RuntimeError::Realm)?;

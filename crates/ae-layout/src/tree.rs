@@ -97,6 +97,7 @@ pub fn layout_with_break(
     let mut exclusions = ExclusionSpace::new();
     let mut laid = block::layout_block(root, &ctx, &mut exclusions)?;
     crate::flow::apply_sticky(&mut laid.fragment, constraint);
+    crate::marker::place(root, &mut laid.fragment, fonts, break_token)?;
     Ok(LayoutResult {
         fragment_tree: FragmentTree {
             root: laid.fragment,

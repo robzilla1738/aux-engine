@@ -9,6 +9,8 @@
 //! and `max-height` are stored there as `auto`; CSS initial is `none`, so
 //! `auto` is treated as no cap.
 
+use std::collections::BTreeMap;
+
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token, ValueContext};
 use ae_style::computed::{ComputedStyle, PropertyValue, initial_value};
 use ae_style::is_inherited_property;
@@ -261,6 +263,7 @@ pub(crate) struct UsedStyle {
     pub padding: Edges<LengthPercentage>,
     pub border: Edges<f64>,
     pub font: FontQuery,
+    pub features: BTreeMap<[u8; 4], u32>,
     pub font_size: f64,
     pub root_font_size: f64,
     pub line_height: Option<f64>,
@@ -363,6 +366,7 @@ pub(crate) fn resolve(
         container_names: container_names_of(style)?,
         columns: columns_of(style, font_size, inherited.root_font_size)?,
         font,
+        features: font_features(style)?,
         font_size,
         root_font_size: inherited.root_font_size,
     })
@@ -826,8 +830,8 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
     Ok(match value.as_str() {
         "none" => Display::None,
         // Spec: CSS Lists 3 §2.1 — the principal box of a list item is a block
-        // box; markers are generated boxes this milestone does not paint, so
-        // the item lays out exactly like its block principal.
+        // box. Outside markers are painted alongside the first line and
+        // do not consume space inside the principal block.
         "block" | "list-item" => Display::Block,
         "inline-block" => Display::InlineBlock,
         "flow-root" => Display::FlowRoot,
@@ -871,14 +875,14 @@ fn container_names_of(style: &ComputedStyle) -> Result<Vec<String>, LayoutError>
     };
     match value {
         PropertyValue::Keyword(keyword) if keyword == "none" => Ok(Vec::new()),
-        PropertyValue::Keyword(keyword) => Ok(vec![keyword.to_ascii_lowercase()]),
+        PropertyValue::Keyword(keyword) => Ok(vec![keyword.clone()]),
         PropertyValue::Tokens(values) => {
             let mut names = Vec::new();
             for value in values {
                 match value {
                     ComponentValue::PreservedToken(Token::Whitespace) => {}
                     ComponentValue::PreservedToken(Token::Ident(ident)) if ident != "none" => {
-                        names.push(ident.to_ascii_lowercase());
+                        names.push(ident.clone());
                     }
                     other => {
                         return Err(LayoutError::unsupported(
@@ -1193,6 +1197,30 @@ fn definite_column_width(
     }
 }
 
+/// CSS Fonts 4 §6.3, §6.12 and §7.2. Apply kerning first, then let
+/// explicit feature settings override it before measuring or drawing text.
+fn font_features(style: &ComputedStyle) -> Result<BTreeMap<[u8; 4], u32>, LayoutError> {
+    let mut features = match style.get("font-feature-settings") {
+        None => BTreeMap::new(),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => BTreeMap::new(),
+        Some(PropertyValue::Tokens(tokens)) => ae_style::properties::font_feature_settings(tokens)
+            .ok_or_else(|| LayoutError::unsupported("font-feature-settings", "invalid list"))?,
+        Some(value) => {
+            return Err(LayoutError::unsupported(
+                "font-feature-settings",
+                &value.serialize(),
+            ));
+        }
+    };
+    let kerning = one_keyword(style, "font-kerning", "auto", &["auto", "normal", "none"])?;
+    if kerning != "auto" {
+        features
+            .entry(*b"kern")
+            .or_insert(u32::from(kerning == "normal"));
+    }
+    Ok(features)
+}
+
 fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
     let keywords: &[(&str, &[&str])] = &[
         (
@@ -1202,8 +1230,6 @@ fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
         ("text-orientation", &["mixed"]),
         ("text-combine-upright", &["none"]),
         ("box-decoration-break", &["slice"]),
-        ("font-kerning", &["auto", "normal"]),
-        ("font-feature-settings", &["normal"]),
         ("font-variation-settings", &["normal"]),
         ("text-transform", &["none"]),
         ("hanging-punctuation", &["none"]),
@@ -1359,7 +1385,13 @@ fn stretch_keyword(keyword: &str) -> Result<f64, LayoutError> {
     })
 }
 
-fn font_families(style: &ComputedStyle) -> Vec<String> {
+/// Reads the used family list for both shaping and glyph painting.
+/// Quoted generic keywords name a literal family, even when its spelling
+/// matches a built-in generic such as `monospace`.
+///
+/// Spec: CSS Fonts 4 §2.1.1 and §2.1.5.
+#[must_use]
+pub fn font_families(style: &ComputedStyle) -> Vec<String> {
     match style.get("font-family") {
         Some(PropertyValue::Keyword(name)) => vec![name.clone()],
         Some(PropertyValue::Tokens(tokens)) => family_list(tokens),
@@ -1374,6 +1406,13 @@ fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
         match token {
             ComponentValue::PreservedToken(Token::Comma) => {
                 push_family(&mut families, &mut current);
+            }
+            ComponentValue::PreservedToken(Token::String(name))
+                if ae_text::GenericFamily::parse(name).is_some() =>
+            {
+                current.push('"');
+                current.push_str(name);
+                current.push('"');
             }
             ComponentValue::PreservedToken(Token::Ident(ident) | Token::String(ident)) => {
                 if !current.is_empty() {
@@ -1456,4 +1495,47 @@ fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
         return None;
     }
     format!("{rounded:.0}").parse().ok()
+}
+
+#[cfg(test)]
+mod features {
+    use super::*;
+    use ae_css::parser::parse_component_values_str;
+    use ae_style::computed::compute_value;
+
+    #[test]
+    fn container_names_preserve_custom_identifier_case() -> Result<(), LayoutError> {
+        let mut style = ComputedStyle::default();
+        for input in ["SideBar", "Theme SideBar"] {
+            style.properties.insert(
+                "container-name".into(),
+                compute_value("container-name", &parse_component_values_str(input)),
+            );
+            assert_eq!(
+                container_names_of(&style)?,
+                input.split_whitespace().collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_tags_override_high_level_kerning() -> Result<(), LayoutError> {
+        let mut style = ComputedStyle::default();
+        style
+            .properties
+            .insert("font-kerning".into(), PropertyValue::Keyword("none".into()));
+        assert_eq!(font_features(&style)?[b"kern"], 0);
+        style.properties.insert(
+            "font-feature-settings".into(),
+            compute_value(
+                "font-feature-settings",
+                &parse_component_values_str("'kern' on, 'ss02' 2"),
+            ),
+        );
+        let features = font_features(&style)?;
+        assert_eq!(features[b"kern"], 1);
+        assert_eq!(features[b"ss02"], 2);
+        Ok(())
+    }
 }

@@ -163,6 +163,16 @@ impl Realm {
         self.jit.set_compiler(compiler);
     }
 
+    /// Installs a fresh compiler for code linked after this call. Functions
+    /// already in the realm stay interpreted even when called by new code.
+    /// This isolates a measured program from loops in its host or harness.
+    ///
+    /// Spec: Aux Engine §14 and §24, forced-tier execution.
+    pub fn set_loop_compiler_for_new_scripts(&mut self, compiler: Box<dyn jit::LoopCompiler>) {
+        self.jit
+            .set_compiler_from(compiler, self.program.functions.len());
+    }
+
     /// Removes the loop-OSR compiler and every compiled loop.
     pub fn clear_loop_compiler(&mut self) {
         self.jit.clear_compiler();
@@ -458,6 +468,18 @@ impl Realm {
             )
             .map_err(host_gc)?;
         self.heap
+            .register_named_root(
+                native::DOM_STYLE_SHEET_LIST_PROTO_ROOT,
+                &installed.style_sheet_list_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(
+                native::DOM_STYLE_SHEET_PROTO_ROOT,
+                &installed.style_sheet_proto,
+            )
+            .map_err(host_gc)?;
+        self.heap
             .register_named_root(native::DOM_COMMENT_PROTO_ROOT, &installed.comment_proto)
             .map_err(host_gc)?;
         self.heap
@@ -519,6 +541,9 @@ impl Realm {
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_OBSERVERS_ROOT, &installed.observers)
+            .map_err(host_gc)?;
+        self.heap
+            .register_named_root(native::DOM_RECT_LIST_PROTO_ROOT, &installed.rect_list_proto)
             .map_err(host_gc)?;
         self.heap
             .register_named_root(native::DOM_NODE_LIST_PROTO_ROOT, &installed.node_list_proto)
@@ -1159,6 +1184,12 @@ impl Realm {
         let _stats = self.heap.collect_major().map_err(host_gc)?;
         self.release_dead_buffers();
         Ok(())
+    }
+
+    /// Heap usage and collection counts at the last mutator boundary.
+    #[must_use]
+    pub fn heap_stats(&self) -> ae_gc::GcHeapStats {
+        self.heap.stats()
     }
 
     /// Cells still allocated.
@@ -1935,9 +1966,8 @@ pub(crate) struct Interp<'gc> {
     /// without bytecode frames, so error branding reads the active builtin's
     /// realm capture from here (ECMA-262 §9.3.1).
     pub(crate) native_callees: Vec<Gc<'gc, JsCell>>,
-    /// Generator objects held across `generator_drive`. A minor safepoint
-    /// moves them; the resume local is a copy and would otherwise keep the
-    /// pre-move pointer. The safepoint rewrites this vector in place.
+    /// Native and generator locals held across callbacks and safepoints.
+    /// The collector rewrites these cells in place when moving them.
     pub(crate) resume_pins: Vec<Gc<'gc, JsCell>>,
     exception: Option<Val<'gc>>,
     returned: Option<Val<'gc>>,

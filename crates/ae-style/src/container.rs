@@ -19,8 +19,7 @@ use crate::element::Element;
 /// Content box of a size query container, measured by layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerBox {
-    /// `container-name` values. Matched as ASCII-lowercase, the same folding the
-    /// container-query parser applies to the prelude name.
+    /// Case-sensitive `container-name` identifiers.
     pub names: Vec<String>,
     /// Content-box inline size in CSS pixels (`width` in `horizontal-tb`).
     pub inline_size: f64,
@@ -140,7 +139,7 @@ impl ScrollState {
 /// same provider handed to layout.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryContainerSnapshot {
-    /// `container-name` values, ASCII-lowercase.
+    /// Case-sensitive `container-name` identifiers.
     pub names: Vec<String>,
     /// Query types this element is established as a container for.
     pub capabilities: ContainerCapabilities,
@@ -203,7 +202,7 @@ impl<E: Element> QueryContainerProvider<E> for ElementQueryContainers {}
 
 /// Whether `query` matches an ancestor query container of `element`.
 ///
-/// This is the layout-recorded size view used by [`crate::resolver::StyleResolver`]: no
+/// This is the layout-recorded size view of a tree without a style resolver. No
 /// computed style or scroll state is reachable through [`Element`], so style and
 /// scroll-state features stay false. Use [`query_matches_with`] with a
 /// [`QueryContainerProvider`] that has those values.
@@ -224,7 +223,14 @@ pub fn query_matches_with<E: Element, P: QueryContainerProvider<E>>(
     query: &ContainerQuery,
     provider: &P,
 ) -> bool {
-    let mut ancestor = element.parent_element();
+    matches_from(element.query_container_parent(), query, provider)
+}
+
+fn matches_from<E: Element>(
+    mut ancestor: Option<E>,
+    query: &ContainerQuery,
+    provider: &impl QueryContainerProvider<E>,
+) -> bool {
     while let Some(current) = ancestor {
         if let Some(snapshot) = provider.query_container(&current) {
             let name_ok = query
@@ -235,9 +241,58 @@ pub fn query_matches_with<E: Element, P: QueryContainerProvider<E>>(
                 return condition_matches(&query.condition, &snapshot);
             }
         }
-        ancestor = current.parent_element();
+        ancestor = current.query_container_parent();
     }
     false
+}
+
+/// Spec: CSS Conditional Rules 5 §5.4. Resolve styles and geometry from the
+/// same ancestor. Pseudo-elements start at their originating element.
+pub(crate) struct ResolvedContainers<'a, E> {
+    pub(crate) lookup: &'a dyn Fn(&E) -> Option<Arc<ComputedStyle>>,
+    pub(crate) originating: Option<(&'a E, &'a Arc<ComputedStyle>)>,
+}
+
+impl<E: Element> ResolvedContainers<'_, E> {
+    pub(crate) fn matches(&self, element: &E, query: &ContainerQuery) -> bool {
+        let first = self
+            .originating
+            .map(|(origin, _)| origin.clone())
+            .or_else(|| element.query_container_parent());
+        matches_from(first, query, self)
+    }
+}
+
+impl<E: Element> QueryContainerProvider<E> for ResolvedContainers<'_, E> {
+    fn query_container(&self, element: &E) -> Option<QueryContainerSnapshot> {
+        let style = self
+            .originating
+            .filter(|(origin, _)| *origin == element)
+            .map(|(_, style)| Arc::clone(style))
+            .or_else(|| (self.lookup)(element));
+        let size = element.query_container_box();
+        if style.is_none() && size.is_none() {
+            return None;
+        }
+        let mut snapshot = size
+            .map(QueryContainerSnapshot::from_size_box)
+            .unwrap_or_default();
+        if let Some(value) = style.as_ref().and_then(|style| style.get("container-name")) {
+            snapshot.names = match value {
+                PropertyValue::Keyword(name) if name != "none" => vec![name.clone()],
+                PropertyValue::Tokens(values) => values
+                    .iter()
+                    .filter_map(|value| match value {
+                        ComponentValue::PreservedToken(Token::Ident(name)) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        }
+        snapshot.style = style;
+        Some(snapshot)
+    }
 }
 
 /// Whether `snapshot` is established as a query container for every feature in `condition`.
@@ -1052,36 +1107,10 @@ mod tests {
         Arc::new(style)
     }
 
-    fn parsed_condition(text: &str) -> Option<ae_css::conditional::ContainerCondition> {
-        let values = parse_component_values_str(text);
-        parse_container_query(&values)
-            .ok()
-            .map(|query| query.condition)
-    }
-
     fn matches_with(child: &TestElement, text: &str, containers: &TestContainers) -> Option<bool> {
         let values = parse_component_values_str(text);
         let query: ContainerQuery = parse_container_query(&values).ok()?;
         Some(query_matches_with(child, &query, containers))
-    }
-
-    /// Named variant built directly because the `@container` prelude parser does not accept
-    /// a container name followed by a `style()`/`scroll-state()` function.
-    fn matches_named(
-        child: &TestElement,
-        name: &str,
-        text: &str,
-        containers: &TestContainers,
-    ) -> Option<bool> {
-        let condition = parsed_condition(text)?;
-        Some(query_matches_with(
-            child,
-            &ContainerQuery {
-                name: Some(name.to_owned()),
-                condition,
-            },
-            containers,
-        ))
     }
 
     fn matches_recorded(child: &TestElement, text: &str) -> Option<bool> {
@@ -1248,7 +1277,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            matches_named(&child, "card", "style(--theme: dark)", &containers),
+            matches_with(&child, "card style(--theme: dark)", &containers),
             Some(true)
         );
         assert_eq!(
@@ -1390,7 +1419,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            matches_named(&child, "vertical", "scroll-state(stuck: top)", &containers),
+            matches_with(&child, "vertical scroll-state(stuck: top)", &containers),
             Some(true)
         );
         assert_eq!(

@@ -726,6 +726,20 @@ fn push_item(
         DisplayItemKind::GlyphRun(run) => {
             lower_glyph_run(run, paint, transform, clip, text, commands)?;
         }
+        DisplayItemKind::RepeatedImage { rect, tile } => {
+            if !inverts.is_empty() {
+                return Err(PaintError::Unsupported(
+                    "invert() on a background image requires a filtered image sample".into(),
+                ));
+            }
+            commands.push(DisplayCommand::RepeatedImage {
+                rect: transform.transform_rect_bounds(*rect),
+                tile: transform.transform_rect_bounds(tile.rect),
+                image: Arc::clone(&tile.image),
+                opacity,
+                clip,
+            });
+        }
         DisplayItemKind::Image(tile) => {
             if !inverts.is_empty() {
                 return Err(PaintError::Unsupported(

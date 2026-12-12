@@ -127,6 +127,7 @@ fn fill_color(item: &DisplayItem) -> Option<LinearColor> {
         }
         DisplayItemKind::LinearGradientRect { .. }
         | DisplayItemKind::GlyphRun(_)
+        | DisplayItemKind::RepeatedImage { .. }
         | DisplayItemKind::Image(_) => None,
     }
 }
@@ -135,6 +136,7 @@ fn fill_bounds(item: &DisplayItem) -> Option<Rect> {
     match &item.kind {
         DisplayItemKind::FillPath { path, .. } => path.control_bounds(),
         DisplayItemKind::SolidRect { rect, .. }
+        | DisplayItemKind::RepeatedImage { rect, .. }
         | DisplayItemKind::LinearGradientRect { rect, .. } => Some(*rect),
         DisplayItemKind::Image(tile) => Some(tile.rect),
         DisplayItemKind::GlyphRun(_) => None,

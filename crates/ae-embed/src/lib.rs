@@ -23,6 +23,7 @@ use ae_a11y::{
     AccessibleNode, Attribute, Snapshot, SnapshotError, SnapshotNode, accessibility_tree,
 };
 use ae_devtools::{DocumentBridge, RuntimeNode, Session, SessionError};
+pub use ae_devtools::{GcConfig, GcHeapStats};
 use ae_dom::{Document, DomError};
 use ae_js_vm::{DomHost, DomHostError};
 use ae_runtime::dom::{DocumentRef, RuntimeDomHost, dom_host_error, node_handle, node_slot};
@@ -90,7 +91,16 @@ impl Embed {
     /// # Errors
     /// The JavaScript realm or the runtime document could not be constructed.
     pub fn new(snapshot: Snapshot) -> Result<Self, EmbedError> {
-        let mut session = Session::new(snapshot.clone()).map_err(EmbedError::Session)?;
+        Self::with_gc_config(snapshot, GcConfig::default())
+    }
+
+    /// Open a live document with an explicit heap configuration for its realm.
+    ///
+    /// # Errors
+    /// The heap configuration was invalid or session setup failed.
+    pub fn with_gc_config(snapshot: Snapshot, config: GcConfig) -> Result<Self, EmbedError> {
+        let mut session =
+            Session::with_gc_config(snapshot.clone(), config).map_err(EmbedError::Session)?;
         let (host, document) = RuntimeDomHost::new().map_err(EmbedError::Document)?;
         session
             .install_dom(Box::new(host.clone()))
@@ -115,6 +125,13 @@ impl Embed {
     pub fn empty() -> Result<Self, EmbedError> {
         let snapshot = Snapshot::new(Vec::new()).map_err(EmbedError::Snapshot)?;
         Self::new(snapshot)
+    }
+
+    /// Return the realm's collection counts and heap use, including the
+    /// separate virtual reservation and committed byte counts.
+    #[must_use]
+    pub fn heap_stats(&self) -> GcHeapStats {
+        self.session.heap_stats()
     }
 
     /// Evaluate `expression` with CDP `Runtime.evaluate`.
@@ -448,7 +465,7 @@ fn description_text(remote: &Json) -> String {
 #[cfg(test)]
 mod tests {
     use super::json::Json;
-    use super::{ABI_VERSION, Embed, EmbedError, evaluated_value};
+    use super::{ABI_VERSION, Embed, EmbedError, GcConfig, evaluated_value};
     use ae_a11y::{Attribute, Snapshot, SnapshotNode};
 
     fn button_snapshot(label: &str) -> Result<Embed, EmbedError> {
@@ -598,6 +615,40 @@ mod tests {
         assert_eq!(text_field(body, "childNodeCount")?, "2");
         assert_eq!(text_field(child(body, 0)?, "nodeName")?, "P");
         assert_eq!(text_field(child(body, 1)?, "nodeName")?, "SECTION");
+        Ok(())
+    }
+
+    #[test]
+    fn array_from_keeps_results_across_evaluations_on_both_heap_sizes() -> Result<(), EmbedError> {
+        let small = GcConfig {
+            reserved_bytes: 2 * 1024 * 1024,
+            nursery_semi_space_bytes: 32 * 1024,
+            ..GcConfig::default()
+        };
+        for config in [GcConfig::default(), small] {
+            let mut embed = if config == small {
+                Embed::with_gc_config(
+                    Snapshot::new(Vec::new()).map_err(EmbedError::Snapshot)?,
+                    config,
+                )?
+            } else {
+                Embed::empty()?
+            };
+            let before = embed.heap_stats();
+            assert_eq!(before.reserved_bytes, config.reserved_bytes);
+            assert!(before.committed_bytes < before.reserved_bytes);
+            assert_eq!(
+                embed.eval_js(
+                    r#"let a = Array.from({length:512}, () => "".padStart(2,"0")); a.length"#
+                )?,
+                "512"
+            );
+            let after = embed.heap_stats();
+            if config == small {
+                assert!(after.minor_collections > before.minor_collections);
+            }
+            assert_eq!(embed.eval_js("a.join('')")?, "00".repeat(512));
+        }
         Ok(())
     }
 

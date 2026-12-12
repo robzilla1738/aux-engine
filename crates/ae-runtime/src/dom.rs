@@ -48,7 +48,6 @@
 //! resource state, the dimension attributes, and the cascaded sizes.
 
 use std::cell::{Ref, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use ae_base::NodeSlot;
@@ -56,18 +55,21 @@ use ae_dom::{
     CollapseTo, CompareHow, Document, DomError, LiveRangeId, Namespace, ObserverId, Range,
     ShadowOptions, ShadowRootMode, SlotAssignmentMode,
 };
+pub use ae_js_vm::DomHostError;
 use ae_js_vm::{
-    AttributeName, AttributeValue, ClientRect, DomHost, DomHostError, MutationObserverInit,
-    MutationRecord, MutationRecordKind, SelectionPoint, ShadowRootInfo,
+    AttributeName, AttributeValue, ClientRect, DomHost, MutationObserverInit, MutationRecord,
+    MutationRecordKind, SelectionPoint, ShadowRootInfo,
 };
 use ae_xml::{XmlDocument, XmlEvent, XmlName, XmlNodeKind, XmlParser};
 
 mod hit_test;
+pub use hit_test::{DocumentView, OfflineView};
 pub mod layout_tree;
 pub mod replaced;
 mod selectors;
 pub mod style_element;
 pub mod stylesheets;
+pub mod svg;
 
 pub use style_element::{HostElementState, StyleElement};
 
@@ -123,6 +125,7 @@ impl DocumentMeta {
 /// primary document; `DOMParser` and `createHTMLDocument` append more.
 #[derive(Clone, Debug)]
 pub struct RuntimeDomHost {
+    pub(crate) view: Rc<dyn DocumentView>,
     documents: Vec<Rc<RefCell<Document>>>,
     /// Per-document [`DocumentMeta`], index-aligned with `documents`.
     meta: Vec<DocumentMeta>,
@@ -133,13 +136,6 @@ pub struct RuntimeDomHost {
     /// storage behind `document.activeElement` and the `focus`/`blur` event
     /// sequence.
     focused: Option<NodeSlot>,
-    /// Shadow-root handle to host handle, for the roots this host attached.
-    ///
-    /// Spec: WHATWG DOM §4.8. `ae-dom` reports `parentNode = null` for a shadow
-    /// root and does not expose the reverse `host` edge, so the bridge records
-    /// the pair when it attaches a root. A stale handle reports `None` because
-    /// the document rejects the generation, exactly like a stale node handle.
-    shadow_hosts: HashMap<u64, u64>,
     /// `true` when the selection's focus precedes its anchor (Selection API
     /// §Definition, "direction"). `ae-dom` stores the range in tree order, so
     /// the direction lives beside it.
@@ -177,10 +173,10 @@ impl RuntimeDomHost {
         let document = Rc::new(RefCell::new(document));
         Ok((
             Self {
+                view: Rc::new(OfflineView),
                 documents: vec![Rc::clone(&document)],
                 meta: vec![DocumentMeta::html()],
                 focused: None,
-                shadow_hosts: HashMap::new(),
                 selection_backwards: false,
                 observers: Vec::new(),
             },
@@ -844,6 +840,12 @@ impl DomHost for RuntimeDomHost {
             .map(|slot| pack_in(index, slot))
     }
 
+    fn template_contents(&mut self, handle: u64) -> Result<Option<u64>, DomHostError> {
+        let (index, slot) = unpack(handle);
+        self.read_at(index, |document| document.template_contents(slot))
+            .map(|contents| contents.map(|fragment| pack_in(index, fragment)))
+    }
+
     fn doctype(&mut self) -> Result<Option<u64>, DomHostError> {
         self.read(Document::doctype).map(|found| found.map(pack))
     }
@@ -1006,6 +1008,11 @@ impl DomHost for RuntimeDomHost {
     fn document_is_html(&mut self, document: u64) -> Result<bool, DomHostError> {
         let (index, _) = unpack(document);
         self.meta_at(index).map(|meta| meta.is_html)
+    }
+
+    fn document_in_quirks_mode(&mut self, document: u64) -> Result<bool, DomHostError> {
+        let (index, _) = unpack(document);
+        self.read_at(index, |doc| Ok(doc.in_quirks_mode()))
     }
 
     fn document_content_type(&mut self, document: u64) -> Result<String, DomHostError> {
@@ -1652,53 +1659,69 @@ impl DomHost for RuntimeDomHost {
         let root = self.with_at(index, |document| {
             document.attach_shadow(slot_of(host), options)
         })?;
-        self.shadow_hosts.insert(pack_in(index, root), host);
         Ok(pack_in(index, root))
     }
 
     fn shadow_root(&mut self, host: u64) -> Result<Option<u64>, DomHostError> {
         let index = unpack(host).0;
         self.read_at(index, |document| document.shadow_root(slot_of(host)))
-            .map(|found| found.map(pack))
+            .map(|found| found.map(|node| pack_in(index, node)))
     }
 
     fn shadow_root_info(&mut self, root: u64) -> Result<Option<ShadowRootInfo>, DomHostError> {
-        let index = unpack(root).0;
-        let Some(host) = self.shadow_hosts.get(&root).copied() else {
-            return Ok(None);
-        };
-        self.read_host_at(index, |document| {
-            // A stale handle fails the generation check, and a root whose host
-            // slot was reused is no longer a shadow root.
-            let options = match document.shadow_options(slot_of(root)) {
-                Ok(options) => options,
-                Err(DomError::TypeMismatch | DomError::InvalidNode) => return Ok(None),
-                Err(error) => return Err(dom_host_error(error)),
+        let (index, slot) = unpack(root);
+        self.read_at(index, |document| {
+            let Some(host) = document.shadow_host(slot)? else {
+                return Ok(None);
             };
+            let options = document.shadow_options(slot)?;
             Ok(Some(ShadowRootInfo {
-                host,
+                host: pack_in(index, host),
                 mode: shadow_mode_name(options.mode).to_owned(),
                 slot_assignment: slot_assignment_name(options.slot_assignment).to_owned(),
             }))
         })
     }
 
+    fn style_sheet_owners(&mut self, root: u64) -> Result<Vec<u64>, DomHostError> {
+        let (index, slot) = unpack(root);
+        self.read_at(index, |document| stylesheets::sheet_owners(document, slot))
+            .map(|owners| {
+                owners
+                    .into_iter()
+                    .map(|node| pack_in(index, node))
+                    .collect()
+            })
+    }
+
+    fn style_sheet_disabled(&mut self, owner: u64) -> Result<Option<bool>, DomHostError> {
+        let (index, node) = unpack(owner);
+        self.read_at(index, |document| {
+            if !document.is_connected(node)? || !stylesheets::is_sheet_owner(document, node)? {
+                return Ok(None);
+            }
+            document.style_sheet_disabled(node).map(Some)
+        })
+    }
+
+    fn set_style_sheet_disabled(&mut self, owner: u64, disabled: bool) -> Result<(), DomHostError> {
+        let (index, node) = unpack(owner);
+        self.with_at(index, |document| {
+            document.set_style_sheet_disabled(node, disabled)
+        })
+    }
+
     fn shadow_inner_html(&mut self, root: u64) -> Result<String, DomHostError> {
-        let index = unpack(root).0;
-        if !self.shadow_hosts.contains_key(&root) {
-            return Err(DomHostError::NotSupported(
-                "the node is not a shadow root".to_owned(),
-            ));
-        }
-        // `ae-dom`'s `inner_html` is an element service; the shadow root's
-        // children serialize exactly like a fragment's, which `outer_html`
-        // implements (WHATWG HTML §13.3).
-        self.read_at(index, |document| document.outer_html(slot_of(root)))
+        let (index, slot) = unpack(root);
+        self.read_at(index, |document| {
+            document.shadow_options(slot)?;
+            document.outer_html(slot)
+        })
     }
 
     fn set_shadow_inner_html(&mut self, root: u64, html: &str) -> Result<(), DomHostError> {
         let index = unpack(root).0;
-        let Some(host) = self.shadow_hosts.get(&root).copied() else {
+        let Some(host) = self.shadow_root_info(root)?.map(|info| info.host) else {
             return Err(DomHostError::NotSupported(
                 "the node is not a shadow root".to_owned(),
             ));
@@ -1982,8 +2005,66 @@ impl DomHost for RuntimeDomHost {
             return Ok(None);
         }
         self.read_host_at(index, |document| {
-            let slot = hit_test::element_from_point(document, x, y)?;
+            let slot = hit_test::element_from_point(self.view.as_ref(), document, x, y)?;
             Ok(slot.map(|slot| pack_in(index, slot)))
+        })
+    }
+
+    fn computed_list_image(&mut self, element: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(String::new());
+        }
+        self.read_host_at(index, |doc| {
+            if !doc.is_connected(slot).map_err(dom_host_error)? {
+                return Ok(String::new());
+            }
+            let styles = self.view.styles(doc)?;
+            Ok(styles
+                .style(slot)
+                .map_or_else(String::new, |style| style.list_image_css_text()))
+        })
+    }
+
+    fn set_animated_list_image(
+        &mut self,
+        element: u64,
+        value: Option<String>,
+    ) -> Result<(), DomHostError> {
+        let (index, slot) = unpack(element);
+        self.with_at(index, |doc| doc.set_animated_list_image(slot, value))
+    }
+
+    fn computed_display(&mut self, element: u64) -> Result<String, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(String::new());
+        }
+        self.read_host_at(index, |doc| {
+            hit_test::display(self.view.as_ref(), doc, slot)
+        })
+    }
+
+    fn element_offsets(&mut self, element: u64) -> Result<ae_js_vm::ElementOffsets, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(ae_js_vm::ElementOffsets::EMPTY);
+        }
+        self.read_host_at(index, |doc| {
+            hit_test::offsets(self.view.as_ref(), doc, slot)
+        })
+    }
+
+    fn client_rects(&mut self, element: u64) -> Result<Vec<ClientRect>, DomHostError> {
+        let (index, slot) = unpack(element);
+        if index != 0 {
+            return Ok(Vec::new());
+        }
+        self.read_host_at(index, |doc| {
+            Ok(hit_test::boxes(self.view.as_ref(), doc, slot)?
+                .into_iter()
+                .map(hit_test::client_rect)
+                .collect())
         })
     }
 
@@ -1993,7 +2074,11 @@ impl DomHost for RuntimeDomHost {
             return Ok(ClientRect::EMPTY);
         }
         self.read_host_at(index, |document| {
-            hit_test::bounding_client_rect(document, slot)
+            Ok(hit_test::union_border_boxes(&hit_test::boxes(
+                self.view.as_ref(),
+                document,
+                slot,
+            )?))
         })
     }
 }
@@ -2071,6 +2156,40 @@ mod tests {
         let mut window = WindowProxy::new()?;
         window.install_dom()?;
         Ok(window)
+    }
+
+    /// Spec: WHATWG HTML §4.12.3, template contents and cloning steps.
+    #[test]
+    fn template_content_is_inert_and_clones_into_closed_roots() -> TestResult {
+        let mut window = window()?;
+        window.eval(
+            "var tpl = document.createElement('template');
+             tpl.innerHTML = '<span>first</span>';
+             var inert = tpl.content;
+             var copy = tpl.cloneNode(true);
+             var tree = document.body.attachShadow({ mode: 'closed' });
+             tree.appendChild(inert.cloneNode(true));
+             tpl.innerHTML = '<b>next</b>';
+             var desc = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'content');",
+        )?;
+        for (source, expected) in [
+            ("tpl.content === inert", "true"),
+            ("inert instanceof DocumentFragment", "true"),
+            ("tpl.firstChild", "null"),
+            ("inert.firstChild.textContent", "next"),
+            ("copy.content !== inert", "true"),
+            ("copy.content.firstChild.textContent", "first"),
+            ("tree.querySelector('span').textContent", "first"),
+            ("tree.firstChild !== copy.content.firstChild", "true"),
+            ("desc.set === undefined", "true"),
+            (
+                "try { desc.get.call(document.body); false } catch(e) { e instanceof TypeError }",
+                "true",
+            ),
+        ] {
+            assert_eq!(window.eval(source)?.value, expected, "{source}");
+        }
+        Ok(())
     }
 
     /// Spec: WHATWG DOM §4.8, attach a shadow root and the `ShadowRoot` members.

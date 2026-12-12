@@ -52,7 +52,7 @@
 //! characters.
 
 use ae_style::computed::{ComputedStyle, PropertyValue};
-use ae_text::{FontSet, shape_text};
+use ae_text::{FontSet, shape_text_with_settings};
 
 use crate::block::{BoxEnv, FlowState};
 use crate::error::LayoutError;
@@ -489,7 +489,7 @@ fn layout_text(
     let used = resolve(style, inherited)?;
     let mut query = used.font.clone();
     query.size_px = used.font_size * scale;
-    let shaped = shape_text(text, &query, fonts)?;
+    let shaped = shape_text_with_settings(text, &query, fonts, &used.features)?;
     let mut glyphs = Vec::new();
     let mut pen = 0.0;
     let mut ascent: f64 = 0.0;

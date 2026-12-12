@@ -19,7 +19,7 @@ use ae_dom::{Document, DomError};
 use ae_style::element::Element;
 use ae_style::matcher::{MatchingContext, matches_selector_list};
 
-use super::style_element::StyleElement;
+use super::style_element::{SlotCache, StyleElement};
 
 const NODE_TYPE_ELEMENT: u16 = 1;
 
@@ -117,11 +117,16 @@ pub(crate) fn query_selector(
     selector: &str,
 ) -> Result<Option<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
+    let slots = SlotCache::new();
     let scope = Scope::new(document, scope)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     for node in descendant_elements(document, scope.root)? {
-        if matches_selector_list(&list, &StyleElement::new(document, node), &context) {
+        if matches_selector_list(
+            &list,
+            &StyleElement::new(document, node).with_slot_cache(&slots),
+            &context,
+        ) {
             return Ok(Some(node));
         }
     }
@@ -139,12 +144,17 @@ pub(crate) fn query_selector_all(
     selector: &str,
 ) -> Result<Vec<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
+    let slots = SlotCache::new();
     let scope = Scope::new(document, scope)?;
     let namespaces = HashMap::new();
     let context = scope.context(&namespaces);
     let mut matches = Vec::new();
     for node in descendant_elements(document, scope.root)? {
-        if matches_selector_list(&list, &StyleElement::new(document, node), &context) {
+        if matches_selector_list(
+            &list,
+            &StyleElement::new(document, node).with_slot_cache(&slots),
+            &context,
+        ) {
             matches.push(node);
         }
     }
@@ -163,8 +173,9 @@ pub(crate) fn matches_selector(
     selector: &str,
 ) -> Result<bool, SelectorError> {
     let list = parse(selector)?;
+    let slots = SlotCache::new();
     let namespaces = HashMap::new();
-    let element = StyleElement::new(document, element);
+    let element = StyleElement::new(document, element).with_slot_cache(&slots);
     let context = MatchingContext {
         scope: Some(&element),
         pseudo: None,
@@ -188,8 +199,9 @@ pub(crate) fn closest(
     selector: &str,
 ) -> Result<Option<NodeSlot>, SelectorError> {
     let list = parse(selector)?;
+    let slots = SlotCache::new();
     let namespaces = HashMap::new();
-    let start = StyleElement::new(document, element);
+    let start = StyleElement::new(document, element).with_slot_cache(&slots);
     let context = MatchingContext {
         scope: Some(&start),
         pseudo: None,
@@ -356,6 +368,106 @@ mod tests {
     }
 
     #[test]
+    fn native_headings_use_html_local_name_and_ignore_aria() -> Result<(), SelectorError> {
+        let mut doc = Document::new()?;
+        doc.set_document_html("<!doctype html><body><section><h1 aria-level=5></h1></section><h3></h3><h7></h7><hgroup></hgroup><p role=heading aria-level=2></p>")?;
+        let root = doc.root();
+        let headings = query_selector_all(&doc, root, ":heading")?;
+        assert_eq!(headings.len(), 2);
+        assert_eq!(
+            query_selector_all(&doc, root, ":heading(-1, 0, 1, 3, 99999)")?,
+            headings
+        );
+        assert_eq!(
+            query_selector_all(&doc, root, ":heading(2, 5, 7)")?,
+            Vec::<NodeSlot>::new()
+        );
+        for level in 1..=6 {
+            let heading = doc.create_element_ns_uri(
+                Some("http://www.w3.org/1999/xhtml"),
+                &format!("html:h{level}"),
+            )?;
+            assert!(matches_selector(&doc, heading, ":heading")?);
+            assert!(matches_selector(
+                &doc,
+                heading,
+                &format!(":heading({level})")
+            )?);
+        }
+        for ns in [None, Some("http://www.w3.org/2000/svg")] {
+            let foreign = doc.create_element_ns_uri(ns, "h2")?;
+            assert!(!matches_selector(&doc, foreign, ":heading")?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn class_prefix_queries_recheck_tokens_after_mutations() -> Result<(), SelectorError> {
+        let mut doc = Document::new()?;
+        doc.set_document_html("<!doctype html><body><p></p><div class='foo-'></div><div class='foo--a'></div><div class='active foo-bar-baz'></div>")?;
+        let root = doc.root();
+        let one = query_selector_all(&doc, root, "div.foo-*")?;
+        assert_eq!(one.len(), 1);
+        let subject = one[0];
+        assert!(matches_selector(
+            &doc,
+            subject,
+            ".active.foo-bar-*:is(.foo-*)"
+        )?);
+        assert!(!matches_selector(&doc, subject, ".foo--*")?);
+        assert!(query_selector(&doc, root, "p:has(~ .foo-*)")?.is_some());
+        assert!(query_selector(&doc, root, "p:has(+ .foo-*)")?.is_none());
+        assert!(query_selector(&doc, root, ".foo-:has(+ .foo--*)")?.is_some());
+        doc.set_attribute(subject, "class", "foo---test")?;
+        assert!(query_selector(&doc, root, "body:has(> .foo-*)")?.is_none());
+        assert_eq!(query_selector_all(&doc, root, ".foo---*")?, one);
+        assert!(query_selector(&doc, root, ".foo-*")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn class_prefix_cascade_and_queries_share_the_parsed_quirks_mode() -> Result<(), SelectorError>
+    {
+        use ae_css::stylesheet::Stylesheet;
+        use ae_render_tree::RenderTree;
+        let css = Stylesheet::parse(
+            ".foo-* {color:green} .FOO-* {color:red} .bAr {background-color:blue} body .bAr .child {color:red}",
+        );
+        let mut doc = Document::new()?;
+        for (doctype, quirks) in [("", true), ("<!doctype html>", false)] {
+            doc.set_document_html(&format!(
+                "{doctype}<body><div class='FOO-a BAR'><b class=child></b></div>"
+            ))?;
+            let root = doc.root();
+            let nodes = query_selector_all(&doc, root, "div,b")?;
+            assert_eq!(nodes.len(), 2);
+            let target = nodes[0];
+            assert_eq!(matches_selector(&doc, target, ".foo-*")?, quirks);
+            assert_eq!(matches_selector(&doc, target, ".FOO-*")?, !quirks);
+            assert_eq!(matches_selector(&doc, target, ".bAr")?, quirks);
+            assert_eq!(doc.attribute(target, "class")?, Some("FOO-a BAR"));
+            let styles = RenderTree::build_with_sheets(&doc, std::slice::from_ref(&css));
+            let style = styles.style(target).ok_or(SelectorError::Syntax)?;
+            assert_eq!(
+                style.current_color().to_u8_rgba(),
+                if quirks {
+                    [0, 128, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+            assert_eq!(style.specified.contains("background-color"), quirks);
+            assert_eq!(
+                styles
+                    .style(nodes[1])
+                    .is_some_and(|s| s.specified.contains("color")),
+                quirks
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn adapter_matches_tag_class_id_and_attribute_selectors() -> Result<(), DomError> {
         let sample = sample()?;
         assert!(matches(&sample, sample.div, "div"));
@@ -409,6 +521,50 @@ mod tests {
         assert!(matches(&sample, sample.em, ":nth-child(2)"));
         assert!(matches(&sample, sample.em, ":empty"));
         assert!(!matches(&sample, sample.section, ":empty"));
+        Ok(())
+    }
+
+    #[test]
+    fn has_slotted_queries_follow_renaming_and_reprojection() -> Result<(), SelectorError> {
+        use ae_dom::{ShadowOptions, ShadowRootMode, SlotAssignmentMode};
+        let mut doc = Document::new()?;
+        let settings = ShadowOptions {
+            mode: ShadowRootMode::Open,
+            delegates_focus: false,
+            slot_assignment: SlotAssignmentMode::Named,
+            clonable: false,
+            serializable: false,
+        };
+        // Detached hosts must work too.
+        let host = doc.create_element("div")?;
+        let outer = doc.attach_shadow(host, settings)?;
+        let inner_host = doc.create_element("section")?;
+        doc.append_child(outer, inner_host)?;
+        let inner = doc.attach_shadow(inner_host, settings)?;
+        let slot = doc.create_element("slot")?;
+        doc.append_child(inner, slot)?;
+        let projected = doc.create_element("slot")?;
+        doc.append_child(inner_host, projected)?;
+        assert!(!matches_selector(&doc, slot, ":has-slotted")?);
+        let text = doc.create_text("")?;
+        doc.append_child(host, text)?;
+        assert_eq!(query_selector_all(&doc, inner, ":has-slotted")?, vec![slot]);
+        assert!(!matches_selector(&doc, slot, ":has-slotted(*)")?);
+        doc.remove_child(host, text)?;
+        let item = doc.create_element("span")?;
+        doc.set_attribute(item, "slot", "foo")?;
+        doc.append_child(host, item)?;
+        assert!(!matches_selector(&doc, slot, ":has-slotted")?);
+        doc.set_attribute(projected, "name", "foo")?;
+        assert_eq!(
+            query_selector(&doc, inner, ":has-slotted(span)")?,
+            Some(slot)
+        );
+        doc.remove_attribute(projected, "name")?;
+        assert!(!matches_selector(&doc, slot, ":has-slotted")?);
+        doc.append_child(projected, item)?;
+        assert!(matches_selector(&doc, slot, ":has-slotted(span)")?);
+        assert!(!matches_selector(&doc, projected, ":has-slotted")?);
         Ok(())
     }
 

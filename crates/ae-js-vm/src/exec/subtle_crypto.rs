@@ -46,9 +46,6 @@ use crate::cell::{
 };
 use crate::native::{SYM_TO_STRING_TAG, def_gc, def_gc_key, make_fn};
 
-#[path = "subtle_agree.rs"]
-mod agree;
-
 /// `SubtleCrypto.digest`. The 3180 block sits in the unused gap before the
 /// event-handler bases at 3220.
 pub(crate) const N_SUBTLE_DIGEST: u32 = 3180;
@@ -89,14 +86,14 @@ const KEY_BRAND: u32 = 0x4B45_5901;
 const HASH_SHA_256: u32 = 1;
 const HASH_SHA_384: u32 = 2;
 const HASH_SHA_512: u32 = 3;
-const USE_SIGN: u32 = 1;
-const USE_VERIFY: u32 = 2;
-const USE_ENCRYPT: u32 = 4;
-const USE_DECRYPT: u32 = 8;
+pub(super) const USE_SIGN: u32 = 1;
+pub(super) const USE_VERIFY: u32 = 2;
+pub(super) const USE_ENCRYPT: u32 = 4;
+pub(super) const USE_DECRYPT: u32 = 8;
 const USE_WRAP: u32 = 16;
 const USE_UNWRAP: u32 = 32;
-const USE_DERIVE_BITS: u32 = 64;
-const USE_DERIVE_KEY: u32 = 128;
+pub(super) const USE_DERIVE_BITS: u32 = 64;
+pub(super) const USE_DERIVE_KEY: u32 = 128;
 /// `func_id` of an Ed25519 private seed.
 const ED25519_PRIVATE: u32 = 1;
 /// `func_id` of an Ed25519 public key.
@@ -408,13 +405,27 @@ fn import_key<'gc>(
             return import_ed25519(vm, format, key_data, extractable, usages);
         }
         if name.eq_ignore_ascii_case("X25519") {
-            return agree::import_x25519(vm, format, key_data, extractable, usages);
+            return super::subtle_agree::import_x25519(vm, format, key_data, extractable, usages);
         }
         if name.eq_ignore_ascii_case("ECDSA") {
-            return agree::import_ecdsa(vm, format, key_data, algorithm, extractable, usages);
+            return super::subtle_agree::import_ecdsa(
+                vm,
+                format,
+                key_data,
+                algorithm,
+                extractable,
+                usages,
+            );
         }
         if name.eq_ignore_ascii_case("RSA-OAEP") {
-            return agree::import_rsa_oaep(vm, format, key_data, algorithm, extractable, usages);
+            return super::subtle_agree::import_rsa_oaep(
+                vm,
+                format,
+                key_data,
+                algorithm,
+                extractable,
+                usages,
+            );
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
@@ -466,7 +477,7 @@ fn sign<'gc>(
             return sign_ed25519(vm, key, data);
         }
         if name.eq_ignore_ascii_case("ECDSA") {
-            return agree::sign_ecdsa(vm, algorithm, key, data);
+            return super::subtle_agree::sign_ecdsa(vm, algorithm, key, data);
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm");
@@ -512,7 +523,7 @@ fn verify<'gc>(
             return verify_ed25519(vm, key, signature, data);
         }
         if name.eq_ignore_ascii_case("ECDSA") {
-            return agree::verify_ecdsa(vm, algorithm, key, signature, data);
+            return super::subtle_agree::verify_ecdsa(vm, algorithm, key, signature, data);
         }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm");
@@ -556,7 +567,10 @@ fn branded<'gc>(vm: &Interp<'gc>, this: Val<'gc>, brand: u32) -> Result<bool, Fa
 }
 
 /// Algorithm name from a DOMString or an algorithm dictionary's `name`.
-fn algorithm_name<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<String, Fail<'gc>> {
+pub(super) fn algorithm_name<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<String, Fail<'gc>> {
     if vm.is_string(algorithm)? {
         return vm.to_string(algorithm);
     }
@@ -582,7 +596,7 @@ fn normalize_digest(name: &str) -> Option<DigestAlgorithm> {
     }
 }
 
-fn hmac_import_hash<'gc>(
+pub(super) fn hmac_import_hash<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
 ) -> Result<SecureHashAlgorithm, Fail<'gc>> {
@@ -602,7 +616,7 @@ fn hmac_import_hash<'gc>(
     }
 }
 
-fn optional_hmac_length<'gc>(
+pub(super) fn optional_hmac_length<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
 ) -> Result<Option<u32>, Fail<'gc>> {
@@ -627,14 +641,17 @@ fn optional_hmac_length<'gc>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyFormat {
+pub(super) enum KeyFormat {
     Raw,
     Pkcs8,
     Spki,
     Jwk,
 }
 
-fn key_format<'gc>(vm: &mut Interp<'gc>, format: Val<'gc>) -> Result<KeyFormat, Fail<'gc>> {
+pub(super) fn key_format<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+) -> Result<KeyFormat, Fail<'gc>> {
     if !vm.is_string(format)? {
         return Err(vm.type_error("Key format must be a string"));
     }
@@ -647,13 +664,16 @@ fn key_format<'gc>(vm: &mut Interp<'gc>, format: Val<'gc>) -> Result<KeyFormat, 
     }
 }
 
-struct HmacUsages {
+pub(super) struct HmacUsages {
     sign: bool,
     verify: bool,
     names: Vec<&'static str>,
 }
 
-fn hmac_usages<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<HmacUsages, Fail<'gc>> {
+pub(super) fn hmac_usages<'gc>(
+    vm: &mut Interp<'gc>,
+    usages: Val<'gc>,
+) -> Result<HmacUsages, Fail<'gc>> {
     if !vm.is_object(usages)? {
         return Err(vm.type_error("keyUsages must be a sequence"));
     }
@@ -695,7 +715,7 @@ fn hmac_usages<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<HmacUsages
     Ok(parsed)
 }
 
-enum KeyCut {
+pub(super) enum KeyCut {
     Empty,
     TooLong,
     TruncatedAway,
@@ -706,7 +726,10 @@ enum KeyCut {
 ///
 /// Spec: Web Cryptography API Level 2 §31.6.4 steps 6–8. A requested length
 /// inside the final byte masks the unused low bits to zero.
-fn take_key_material(data: &[u8], requested: Option<u32>) -> Result<(Vec<u8>, u32), KeyCut> {
+pub(super) fn take_key_material(
+    data: &[u8],
+    requested: Option<u32>,
+) -> Result<(Vec<u8>, u32), KeyCut> {
     let Some(bit_len) = data.len().checked_mul(8) else {
         return Err(KeyCut::Overflow);
     };
@@ -755,7 +778,7 @@ struct LoadedHmac {
     verify: bool,
 }
 
-fn new_hmac_key<'gc>(
+pub(super) fn new_hmac_key<'gc>(
     vm: &mut Interp<'gc>,
     bytes: &[u8],
     hash: SecureHashAlgorithm,
@@ -949,14 +972,14 @@ fn aes_cipher<'gc>(
         return aes_ctr_operation(vm, algorithm, key, data, encrypting);
     }
     if name.eq_ignore_ascii_case("RSA-OAEP") {
-        return agree::rsa_oaep_cipher(vm, algorithm, key, data, encrypting);
+        return super::subtle_agree::rsa_oaep_cipher(vm, algorithm, key, data, encrypting);
     }
     reject_named(vm, "NotSupportedError", "Unrecognized cipher algorithm")
 }
 
 /// Canonical AES algorithm name, or `None` when `name` is not an AES mode
 /// this surface implements.
-fn aes_algorithm(name: &str) -> Option<&'static str> {
+pub(super) fn aes_algorithm(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("AES-GCM") {
         Some("AES-GCM")
     } else if name.eq_ignore_ascii_case("AES-CBC") {
@@ -1161,7 +1184,7 @@ fn export_key_bytes<'gc>(
     key: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let format = key_format(vm, format)?;
-    if let Some(exported) = agree::export_asymmetric(vm, format, key)? {
+    if let Some(exported) = super::subtle_agree::export_asymmetric(vm, format, key)? {
         return Ok(exported);
     }
     let loaded = load_secret_key(vm, key)?;
@@ -1246,10 +1269,10 @@ fn generate_key<'gc>(
     promise_of(vm, |vm| {
         let name = algorithm_name(vm, algorithm)?;
         if name.eq_ignore_ascii_case("X25519") {
-            return agree::generate_x25519(vm, extractable, usages);
+            return super::subtle_agree::generate_x25519(vm, extractable, usages);
         }
         if name.eq_ignore_ascii_case("ECDSA") {
-            return agree::generate_ecdsa(vm, algorithm, extractable, usages);
+            return super::subtle_agree::generate_ecdsa(vm, algorithm, extractable, usages);
         }
         let Some(canonical) = aes_algorithm(&name) else {
             return reject_named(
@@ -1278,7 +1301,10 @@ fn generate_aes<'gc>(
 }
 
 /// `AesKeyGenParams.length`. 128, 192, or 256 are the only AES widths.
-fn aes_generation_length<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<u32, Fail<'gc>> {
+pub(super) fn aes_generation_length<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<u32, Fail<'gc>> {
     if !vm.is_object(algorithm)? {
         return Err(vm.type_error("AES key generation requires a length"));
     }
@@ -1591,7 +1617,7 @@ fn aes_key_material<'gc>(
     Ok((data.to_vec(), bits))
 }
 
-struct AesUsages {
+pub(super) struct AesUsages {
     encrypt: bool,
     decrypt: bool,
     wrap: bool,
@@ -1607,7 +1633,7 @@ struct LoadedAes {
     unwrap: bool,
 }
 
-fn aes_usages<'gc>(
+pub(super) fn aes_usages<'gc>(
     vm: &mut Interp<'gc>,
     usages: Val<'gc>,
     name: &str,
@@ -1696,7 +1722,7 @@ fn aes_usages<'gc>(
     Ok(parsed)
 }
 
-fn new_aes_key<'gc>(
+pub(super) fn new_aes_key<'gc>(
     vm: &mut Interp<'gc>,
     bytes: &[u8],
     bits: u32,
@@ -1845,7 +1871,7 @@ fn derive_bits<'gc>(
             return derive_pbkdf2(vm, algorithm, key, length);
         }
         if name.eq_ignore_ascii_case("X25519") {
-            return agree::derive_x25519_bits(vm, algorithm, key, length);
+            return super::subtle_agree::derive_x25519_bits(vm, algorithm, key, length);
         }
         reject_named(vm, "NotSupportedError", "Unrecognized derivation algorithm")
     })
@@ -1886,7 +1912,7 @@ fn derive_pbkdf2<'gc>(
     Ok(Val::from_cell(buffer))
 }
 
-fn derivation_hash<'gc>(
+pub(super) fn derivation_hash<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
     which: &str,
@@ -1908,7 +1934,7 @@ fn derivation_hash<'gc>(
     }
 }
 
-fn required_bytes<'gc>(
+pub(super) fn required_bytes<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
     field: &str,
@@ -1927,7 +1953,7 @@ fn required_bytes<'gc>(
     Ok(bytes)
 }
 
-fn pbkdf2_iterations<'gc>(
+pub(super) fn pbkdf2_iterations<'gc>(
     vm: &mut Interp<'gc>,
     algorithm: Val<'gc>,
 ) -> Result<NonZeroU32, Fail<'gc>> {
@@ -1978,14 +2004,14 @@ fn derive_byte_length<'gc>(vm: &mut Interp<'gc>, length: Val<'gc>) -> Result<usi
     usize::try_from(bits / 8).map_err(|_| host("deriveBits length overflow"))
 }
 
-fn kdf_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
+pub(super) fn kdf_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
     match vm.dom_exception_value("OperationError", &error.to_string()) {
         Ok(value) => Fail::Throw(value),
         Err(fail) => fail,
     }
 }
 
-fn load_derivation_key<'gc>(
+pub(super) fn load_derivation_key<'gc>(
     vm: &mut Interp<'gc>,
     key: Val<'gc>,
     expected: &str,
@@ -2102,7 +2128,7 @@ fn derive_key<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
-        agree::derive_key(vm, algorithm, base_key, derived, extractable, usages)
+        super::subtle_agree::derive_key(vm, algorithm, base_key, derived, extractable, usages)
     })
 }
 
@@ -2252,7 +2278,10 @@ fn load_ed25519_key<'gc>(
     decode_hex(&text).map_err(host)
 }
 
-fn usage_strings<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+pub(super) fn usage_strings<'gc>(
+    vm: &mut Interp<'gc>,
+    usages: Val<'gc>,
+) -> Result<Vec<String>, Fail<'gc>> {
     if !vm.is_object(usages)? {
         return Err(vm.type_error("keyUsages must be a sequence"));
     }
@@ -2275,7 +2304,7 @@ fn load_branded_key<'gc>(
     Ok((name, usages, text))
 }
 
-fn load_branded_key_id<'gc>(
+pub(super) fn load_branded_key_id<'gc>(
     vm: &mut Interp<'gc>,
     key: Val<'gc>,
 ) -> Result<(String, u32, u32, String), Fail<'gc>> {
@@ -2301,7 +2330,7 @@ fn load_branded_key_id<'gc>(
     Ok((name, func_id, usages, text))
 }
 
-fn install_named_key<'gc>(
+pub(super) fn install_named_key<'gc>(
     vm: &mut Interp<'gc>,
     name: &str,
     bytes: &[u8],
@@ -2372,7 +2401,11 @@ fn install_named_key<'gc>(
     Ok(object)
 }
 
-fn reject_named<'gc, T>(vm: &mut Interp<'gc>, name: &str, message: &str) -> Result<T, Fail<'gc>> {
+pub(super) fn reject_named<'gc, T>(
+    vm: &mut Interp<'gc>,
+    name: &str,
+    message: &str,
+) -> Result<T, Fail<'gc>> {
     Err(Fail::Throw(vm.dom_exception_value(name, message)?))
 }
 
@@ -2422,7 +2455,7 @@ fn def_tag<'gc>(
     )
 }
 
-fn new_array_buffer<'gc>(
+pub(super) fn new_array_buffer<'gc>(
     vm: &mut Interp<'gc>,
     bytes: Vec<u8>,
 ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
@@ -2467,7 +2500,7 @@ fn array_buffer_bytes<'gc>(vm: &Interp<'gc>, cell: Gc<'gc, JsCell>) -> Result<Ve
 ///
 /// A detached buffer or an out-of-range view is a `TypeError`. `what` is the
 /// verb in that message (`digest`, `sign`, `import`).
-fn buffer_source<'gc>(
+pub(super) fn buffer_source<'gc>(
     vm: &mut Interp<'gc>,
     value: Val<'gc>,
     what: &str,
@@ -2679,7 +2712,7 @@ fn push_hex(out: &mut String, byte: u8) {
     out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
 }
 
-fn decode_hex(text: &str) -> Result<Vec<u8>, &'static str> {
+pub(super) fn decode_hex(text: &str) -> Result<Vec<u8>, &'static str> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         return Err("HMAC key encoding is corrupt");

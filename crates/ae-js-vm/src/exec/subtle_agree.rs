@@ -11,14 +11,15 @@ use ae_storage::crypto::{
     ecdsa_p256_sha256_verify, hkdf_derive, pbkdf2_derive,
 };
 
-use super::{
-    Fail, Interp, KeyCut, KeyFormat, USE_DECRYPT, USE_DERIVE_BITS, USE_DERIVE_KEY, USE_ENCRYPT,
-    USE_SIGN, USE_VERIFY, Val, aes_algorithm, aes_generation_length, aes_usages, algorithm_name,
-    buffer_source, decode_hex, derivation_hash, hmac_import_hash, hmac_usages, host,
-    install_named_key, kdf_failure, key_format, load_branded_key_id, load_derivation_key,
-    new_aes_key, new_array_buffer, new_hmac_key, optional_hmac_length, pbkdf2_iterations,
-    reject_named, required_bytes, take_key_material, usage_strings,
+use super::subtle_crypto::{
+    KeyCut, KeyFormat, USE_DECRYPT, USE_DERIVE_BITS, USE_DERIVE_KEY, USE_ENCRYPT, USE_SIGN,
+    USE_VERIFY, aes_algorithm, aes_generation_length, aes_usages, algorithm_name, buffer_source,
+    decode_hex, derivation_hash, hmac_import_hash, hmac_usages, install_named_key, kdf_failure,
+    key_format, load_branded_key_id, load_derivation_key, new_aes_key, new_array_buffer,
+    new_hmac_key, optional_hmac_length, pbkdf2_iterations, reject_named, required_bytes,
+    take_key_material, usage_strings,
 };
+use super::{Fail, Interp, Val, host};
 
 const X25519_PRIVATE: u32 = 1;
 const X25519_PUBLIC: u32 = 2;

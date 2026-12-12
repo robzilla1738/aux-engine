@@ -3,7 +3,7 @@
 //! Headless entry point.
 //!
 //! Without a subcommand, one JavaScript expression is evaluated through
-//! [`ae_embed::Embed`]. `render <file.html> <out.png>` runs the offline render pipeline
+//! [`ae_embed::Embed`]. `render <file.html|http-url> <out.png>` runs the render pipeline
 //! and writes a PNG. `serve` runs a line-delimited JSON-RPC evaluation server
 //! on stdin/stdout for CI, WPT/Test262 runners, and agent fleets: each input
 //! line `{"id":<n>,"expression":"..."}` answers one output line
@@ -16,10 +16,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ae_embed::Embed;
-use ae_shell_headless::render::{RenderOptions, render_html};
+use ae_shell_headless::render::{RenderOptions, render_html, render_url};
+use ae_url::Url;
 
 const USAGE: &str = "usage: ae-shell-headless <expression> | \
-                     ae-shell-headless render <file.html> <out.png> [--width <css-px>] | \
+                     ae-shell-headless render <file.html|http-url> <out.png> [--width <css-px>] | \
                      ae-shell-headless serve";
 
 fn main() -> ExitCode {
@@ -58,8 +59,9 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `render <file.html> <out.png> [--width <css-px>]`.
+/// `render <file.html|http-url> <out.png> [--width <css-px>]`.
 ///
+/// An `http` or `https` input is fetched. Anything else is a filesystem path.
 /// Exits non-zero with the typed pipeline error when any stage rejects the document.
 fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     let mut input: Option<PathBuf> = None;
@@ -93,17 +95,18 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
 
     let input = input.ok_or_else(|| USAGE.to_owned())?;
     let output = output.ok_or_else(|| USAGE.to_owned())?;
-    let html = std::fs::read_to_string(&input)
-        .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
-    let mut options = RenderOptions::with_resource_dirs(
-        RenderOptions::default().viewport_width,
-        input.parent().map(std::path::Path::to_path_buf),
-        None,
-    );
+    let mut options = RenderOptions::default();
     if let Some(width) = width {
         options.viewport_width = width;
     }
-    let page = render_html(&html, &options).map_err(|error| error.to_string())?;
+    let page = if let Some(url) = http_url(&input) {
+        render_url(&url, &options).map_err(|error| error.to_string())?
+    } else {
+        let html = std::fs::read_to_string(&input)
+            .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
+        options.document_dir = input.parent().map(std::path::Path::to_path_buf);
+        render_html(&html, &options).map_err(|error| error.to_string())?
+    };
     std::fs::write(&output, &page.png)
         .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
     Ok(format!(
@@ -113,6 +116,13 @@ fn render_command(args: impl IntoIterator<Item = OsString>) -> Result<String, St
         page.height,
         page.png.len()
     ))
+}
+
+/// Returns the URL when `input` is an `http` or `https` document address.
+fn http_url(input: &std::path::Path) -> Option<String> {
+    let text = input.to_str()?;
+    let url = Url::parse(text).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| text.to_owned())
 }
 
 /// Parses a positive, finite viewport width in CSS pixels.

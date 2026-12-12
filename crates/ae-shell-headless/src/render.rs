@@ -93,7 +93,13 @@ use ae_raster::{
 };
 use ae_render_tree::RenderTree;
 use ae_runtime::dom::layout_tree::{LayoutArena, LayoutTreeError};
-use ae_runtime::dom::stylesheets::{FileLoader, NoLoader, collect_stylesheets};
+use ae_runtime::dom::stylesheets::{NoLoader, collect_stylesheets};
+
+use crate::net_loader::{self, NetLoader};
+use crate::page_loader::{FilePageLoader, PageLoader, ResourceFailure};
+
+pub use crate::net_loader::NetworkError;
+pub use crate::page_loader::ResourceFailureReason;
 use ae_style::{ComputedStyle, PropertyValue};
 use ae_text::TextError;
 use ae_text::{Face, FontQuery, FontSet, OutlineCommand, builtin_face};
@@ -135,6 +141,9 @@ pub struct RenderOptions {
     /// references (`<link rel=stylesheet href>`, images, fonts). `None`
     /// keeps every external reference inert (previous behavior).
     pub document_dir: Option<PathBuf>,
+    /// Final document URL. When set, external references resolve against it
+    /// and are fetched over `http` or `https`. Filesystem roots are ignored.
+    pub document_url: Option<String>,
     /// File-system root for server-absolute (`/...`) references (WPT harness
     /// parity). `None` keeps them inert.
     pub server_root: Option<PathBuf>,
@@ -161,6 +170,7 @@ impl RenderOptions {
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             background: LinearColor::WHITE,
             document_dir: None,
+            document_url: None,
             server_root: None,
             system_fonts: false,
             canvas_covers_viewport: false,
@@ -179,6 +189,7 @@ impl RenderOptions {
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             background: LinearColor::WHITE,
             document_dir,
+            document_url: None,
             server_root,
             system_fonts: false,
             canvas_covers_viewport: false,
@@ -205,6 +216,11 @@ pub struct RenderedPage {
     pub layout_root: PhysicalRect,
     /// Pipeline coverage and gap counters.
     pub diagnostics: RenderDiagnostics,
+    /// Subresource fetches that failed. Empty for a filesystem render.
+    ///
+    /// Each entry is the reference and the reason it was not decoded. The
+    /// page does not substitute a blank image or an empty stylesheet.
+    pub resource_errors: Vec<ResourceFailure>,
 }
 
 /// Counters from one pipeline run.
@@ -260,6 +276,9 @@ pub struct RenderDiagnostics {
     pub font_faces_skipped: usize,
     /// Paint builder coverage counters.
     pub paint: BuildDiagnostics,
+    /// HTTP subresources that failed. Filesystem misses stay in the existing
+    /// script, sheet, and image counters and are not duplicated here.
+    pub resource_failures: usize,
 }
 
 /// Why a document could not be rendered.
@@ -286,6 +305,8 @@ pub enum RenderError {
     /// A script that throws does not use this variant. The page still paints,
     /// and [`RenderDiagnostics::script_errors`] counts the throw.
     Script(ae_runtime::RuntimeError),
+    /// The document URL could not be fetched as HTML.
+    Network(net_loader::NetworkError),
 }
 
 impl fmt::Display for RenderError {
@@ -300,7 +321,14 @@ impl fmt::Display for RenderError {
             Self::Encode(message) => write!(f, "png encoding failed: {message}"),
             Self::Xml(message) => write!(f, "xhtml parse failed: {message}"),
             Self::Script(error) => write!(f, "script host failed: {error}"),
+            Self::Network(error) => write!(f, "{error}"),
         }
+    }
+}
+
+impl From<net_loader::NetworkError> for RenderError {
+    fn from(error: net_loader::NetworkError) -> Self {
+        Self::Network(error)
     }
 }
 
@@ -314,6 +342,7 @@ impl std::error::Error for RenderError {
             Self::Font(error) => Some(error),
             Self::Encode(_) | Self::Xml(_) => None,
             Self::Script(error) => Some(error),
+            Self::Network(error) => Some(error),
         }
     }
 }
@@ -366,20 +395,21 @@ struct PageImages {
 fn load_page_images(
     document: &Document,
     styles: &ae_render_tree::StyleMap,
-    base: &RenderOptions,
+    loader: Option<&dyn PageLoader>,
 ) -> PageImages {
-    let loader = FileLoader::new(base.document_dir.clone(), base.server_root.clone());
     let mut pixels: std::collections::HashMap<String, std::sync::Arc<ae_raster::scene::Image>> =
         std::collections::HashMap::new();
     let mut by_slot: std::collections::HashMap<NodeSlot, String> = std::collections::HashMap::new();
     let mut intrinsic: std::collections::HashMap<NodeSlot, (u32, u32)> =
         std::collections::HashMap::new();
     // Key URLs by their resolved absolute form so layout, paint, and the
-    // `background-image` resolver all name one decode.
+    // `background-image` resolver all name one decode. A missing loader or a
+    // failed read leaves the image out of the store.
     let mut load_url = |raw: &str| -> Option<String> {
-        let key = loader.resolve(raw)?.to_string_lossy().into_owned();
+        let loader = loader?;
+        let key = loader.resolve_key(raw)?;
         if !pixels.contains_key(&key) {
-            let bytes = std::fs::read(&key).ok()?;
+            let bytes = loader.read_bytes(raw)?;
             let (width, height, rgba) = decode_image_bytes(&bytes)?;
             let image =
                 std::sync::Arc::new(ae_raster::scene::Image::new(width, height, rgba).ok()?);
@@ -407,18 +437,12 @@ fn load_page_images(
             intrinsic.insert(*slot, (image.width, image.height));
         }
     }
-    let document_dir = base.document_dir.clone();
-    let server_root = base.server_root.clone();
     PageImages {
         intrinsic,
         paint: ae_paint::ImagePaintStore {
             by_url: pixels,
             by_slot,
-            resolve_url: Some(std::sync::Arc::new(move |href: &str| {
-                FileLoader::new(document_dir.clone(), server_root.clone())
-                    .resolve(href)
-                    .map(|path| path.to_string_lossy().into_owned())
-            })),
+            resolve_url: loader.map(PageLoader::url_resolver),
             canvas: collect_canvas_bitmaps(document),
         },
     }
@@ -511,6 +535,62 @@ fn collect_img_urls(
 /// does not support returns its own typed error (for example
 /// [`PaintError::Unsupported`] for text), never an approximate page.
 pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
+    let mut opened = open_loader(base)?;
+    render_html_with(html, base, &mut opened)
+}
+
+/// Fetches `url` and renders it.
+///
+/// The client follows redirects. The base URL for subresources is the final
+/// response URL. Status outside 200–299 and a non-HTML content type fail the
+/// render. Subresource failures stay on [`RenderedPage::resource_errors`].
+///
+/// # Errors
+/// Returns [`RenderError::Network`] when the document itself cannot be fetched,
+/// and the same later-stage errors as [`render_html`].
+pub fn render_url(url: &str, options: &RenderOptions) -> Result<RenderedPage, RenderError> {
+    let document = net_loader::fetch_document(url)?;
+    let mut options = options.clone();
+    options.document_url = Some(document.final_url);
+    options.document_dir = None;
+    options.server_root = None;
+    render_html(&document.html, &options)
+}
+
+enum OpenedLoader {
+    Net(Box<NetLoader>),
+    File(FilePageLoader),
+    None,
+}
+
+impl OpenedLoader {
+    fn as_page(&mut self) -> Option<&mut dyn PageLoader> {
+        match self {
+            Self::Net(loader) => Some(loader.as_mut()),
+            Self::File(loader) => Some(loader),
+            Self::None => None,
+        }
+    }
+}
+
+fn open_loader(base: &RenderOptions) -> Result<OpenedLoader, RenderError> {
+    if let Some(url) = &base.document_url {
+        return Ok(OpenedLoader::Net(Box::new(NetLoader::open(url)?)));
+    }
+    if base.document_dir.is_some() || base.server_root.is_some() {
+        return Ok(OpenedLoader::File(FilePageLoader::new(
+            base.document_dir.clone(),
+            base.server_root.clone(),
+        )));
+    }
+    Ok(OpenedLoader::None)
+}
+
+fn render_html_with(
+    html: &str,
+    base: &RenderOptions,
+    opened: &mut OpenedLoader,
+) -> Result<RenderedPage, RenderError> {
     let mut event_loop = ae_runtime::EventLoop::for_document().map_err(RenderError::Script)?;
     event_loop
         .window()
@@ -520,20 +600,12 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
         .window()
         .set_document_html(html)
         .map_err(document_load_error)?;
-    let loader = ae_runtime::dom::stylesheets::FileLoader::new(
-        base.document_dir.clone(),
-        base.server_root.clone(),
-    );
     // Named access has to precede the script that reads the bare name, and
     // again after scripts and `load` so a frame callback sees an id they added.
     let mut early_errors = Vec::new();
     publish_window_named_elements(event_loop.window(), &mut early_errors);
-    let mut scripts = event_loop
-        .window()
-        .run_classic_scripts_with(|src| load_classic_script(&loader, src))
-        .map_err(RenderError::Script)?;
-    early_errors.append(&mut scripts.errors);
-    scripts.errors = early_errors;
+    let mut scripts = run_scripts(&mut event_loop, opened, &mut early_errors)?;
+    settle_if_needed(event_loop.window(), base, opened)?;
     publish_window_named_elements(event_loop.window(), &mut scripts.errors);
     if let Err(error) = event_loop.window().eval(WINDOW_LOAD_SCRIPT) {
         scripts.errors.push(error.to_string());
@@ -542,13 +614,28 @@ pub fn render_html(html: &str, base: &RenderOptions) -> Result<RenderedPage, Ren
     event_loop
         .pump(RENDER_ANIMATION_STEPS)
         .map_err(RenderError::Script)?;
+    settle_if_needed(event_loop.window(), base, opened)?;
     let document = event_loop.window().document().ok_or(RenderError::Script(
         ae_runtime::RuntimeError::Dom(ae_dom::DomError::InvalidState),
     ))?;
-    let mut page = render_document(&document, base)?;
+    let mut page = render_document(&document, base, opened.as_page())?;
     page.diagnostics.scripts_executed = scripts.executed;
     page.diagnostics.script_errors = scripts.errors.len();
     Ok(page)
+}
+
+fn run_scripts(
+    event_loop: &mut ae_runtime::EventLoop,
+    opened: &mut OpenedLoader,
+    early_errors: &mut Vec<String>,
+) -> Result<ae_runtime::ClassicScriptReport, RenderError> {
+    let mut scripts = event_loop
+        .window()
+        .run_classic_scripts_with(|src| load_classic_script(opened.as_page().as_deref(), src))
+        .map_err(RenderError::Script)?;
+    early_errors.append(&mut scripts.errors);
+    scripts.errors.clone_from(early_errors);
+    Ok(scripts)
 }
 
 /// `window.onload`, else the `<body onload>` source, then listeners for `load`.
@@ -591,15 +678,68 @@ fn publish_window_named_elements(window: &mut ae_runtime::WindowProxy, errors: &
 }
 
 fn load_classic_script(
-    loader: &ae_runtime::dom::stylesheets::FileLoader,
+    loader: Option<&dyn PageLoader>,
     src: &str,
 ) -> ae_runtime::ClassicScriptLoad {
-    let Some(path) = loader.resolve(src) else {
+    let Some(loader) = loader else {
         return ae_runtime::ClassicScriptLoad::Inert;
     };
-    match std::fs::read_to_string(path) {
-        Ok(source) => ae_runtime::ClassicScriptLoad::Source(source),
-        Err(_) => ae_runtime::ClassicScriptLoad::Missing,
+    match loader.read_script(src) {
+        Some(source) => ae_runtime::ClassicScriptLoad::Source(source),
+        None if loader.resolve_key(src).is_some() => ae_runtime::ClassicScriptLoad::Missing,
+        None => ae_runtime::ClassicScriptLoad::Inert,
+    }
+}
+
+/// Fetches stylesheets, images, and faces before `load` when the loader asks.
+fn settle_if_needed(
+    window: &ae_runtime::WindowProxy,
+    base: &RenderOptions,
+    opened: &mut OpenedLoader,
+) -> Result<(), RenderError> {
+    let Some(loader) = opened.as_page() else {
+        return Ok(());
+    };
+    if !loader.settles_before_load() {
+        return Ok(());
+    }
+    let Some(document) = window.document() else {
+        return Ok(());
+    };
+    fetch_subresources(&document, base, loader)
+}
+
+fn fetch_subresources(
+    document: &Document,
+    base: &RenderOptions,
+    loader: &mut dyn PageLoader,
+) -> Result<(), RenderError> {
+    let collected = loader
+        .collect_sheets(document)
+        .map_err(RenderError::Styles)?;
+    prefetch_images(document, loader);
+    let sheets = collected.sheets_matching(&media_environment(base));
+    prefetch_faces(&sheets, loader);
+    Ok(())
+}
+
+fn prefetch_images(document: &Document, loader: &dyn PageLoader) {
+    let mut ignored = std::collections::HashMap::new();
+    collect_img_urls(
+        document,
+        &mut |src| loader.read_bytes(src).map(|_| src.to_owned()),
+        &mut ignored,
+    );
+}
+
+fn prefetch_faces(sheets: &[Arc<Stylesheet>], loader: &dyn PageLoader) {
+    for sheet in sheets {
+        for rule in &sheet.font_faces {
+            let descriptors = rule.parse_descriptors();
+            if descriptors.is_valid() && covers_whole_codespace(&descriptors.unicode_ranges) {
+                let _ = load_face_bytes(&descriptors.sources, loader);
+            }
+        }
     }
 }
 
@@ -623,10 +763,30 @@ fn document_load_error(error: ae_runtime::RuntimeError) -> RenderError {
 /// same later-stage errors as [`render_html`].
 pub fn render_xhtml(xhtml: &str, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
     let document = ae_runtime::dom::document_from_xhtml(xhtml).map_err(RenderError::Xml)?;
-    render_document(&document, base)
+    let mut opened = open_loader(base)?;
+    render_document(&document, base, opened.as_page())
 }
 
-fn render_document(document: &Document, base: &RenderOptions) -> Result<RenderedPage, RenderError> {
+fn collect_page_sheets(
+    document: &Document,
+    loader: Option<&mut dyn PageLoader>,
+) -> Result<ae_runtime::dom::stylesheets::CollectedStyles, RenderError> {
+    let Some(loader) = loader else {
+        return collect_stylesheets(document, &mut NoLoader).map_err(RenderError::Styles);
+    };
+    let mut collected = loader
+        .collect_sheets(document)
+        .map_err(RenderError::Styles)?;
+    let loader: &dyn PageLoader = loader;
+    collected.apply_color_profiles(&|href| loader.read_bytes(href));
+    Ok(collected)
+}
+
+fn render_document(
+    document: &Document,
+    base: &RenderOptions,
+    mut loader: Option<&mut dyn PageLoader>,
+) -> Result<RenderedPage, RenderError> {
     if !base.viewport_width.is_finite() || base.viewport_width <= 0.0 {
         return Err(RenderError::Encode(format!(
             "viewport width must be finite and positive, got {}",
@@ -634,33 +794,26 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
         )));
     }
 
-    // External stylesheets resolve against the file roots when the host
-    // supplied them; otherwise every `<link>` stays inert (previous behavior).
-    // ICC color profiles (`@color-profile`) resolve the same way, rewriting
-    // literal `color(--name ...)` uses to computed sRGB before the cascade.
-    let (collected, loader) = if base.document_dir.is_some() || base.server_root.is_some() {
-        let mut loader = FileLoader::new(base.document_dir.clone(), base.server_root.clone());
-        let mut collected =
-            collect_stylesheets(document, &mut loader).map_err(RenderError::Styles)?;
-        collected.apply_color_profiles(&|href| loader.read_bytes(href));
-        (collected, Some(loader))
+    // External stylesheets resolve against the file roots or the document URL
+    // when the host supplied one; otherwise every `<link>` stays inert.
+    // ICC color profiles (`@color-profile`) resolve the same way.
+    let collected = if let Some(loader) = loader.as_mut() {
+        collect_page_sheets(document, Some(&mut **loader))?
     } else {
-        (
-            collect_stylesheets(document, &mut NoLoader).map_err(RenderError::Styles)?,
-            None,
-        )
+        collect_page_sheets(document, None)?
     };
     let media = media_environment(base);
     let sheets = collected.sheets_matching(&media);
     let sheet_count = sheets.len();
     let styles = RenderTree::build_with_sheets_and_media(document, &sheets, media);
 
+    let page_loader = loader.as_deref();
     let (fonts, font_faces_installed, font_faces_skipped) =
-        assemble_fonts(base.system_fonts, &sheets, loader.as_ref())?;
+        assemble_fonts(base.system_fonts, &sheets, page_loader)?;
     // Raster images are decoded once up front (applying any ICC profile):
     // layout takes intrinsic sizes, paint takes shared pixels, and anything
     // unloadable keeps the typed refusal it always produced.
-    let image_store = load_page_images(document, &styles, base);
+    let image_store = load_page_images(document, &styles, page_loader);
     let arena = LayoutArena::build_with_images(
         document,
         &styles,
@@ -706,7 +859,7 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
         .map_err(RenderError::Raster)?;
     let png = encode_rgba_png(image.width, image.height, &image.pixels)?;
 
-    let diagnostics = RenderDiagnostics {
+    let mut diagnostics = RenderDiagnostics {
         stylesheets: sheet_count,
         inert_stylesheets: collected.inert().len(),
         inline_styles: collected.inline().len(),
@@ -729,7 +882,10 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
         scripts_executed: 0,
         script_errors: 0,
         paint: *builder.diagnostics(),
+        resource_failures: 0,
     };
+    let resource_errors = page_loader.map(PageLoader::failures).unwrap_or_default();
+    diagnostics.resource_failures = resource_errors.len();
 
     Ok(RenderedPage {
         png,
@@ -737,6 +893,7 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
         height,
         layout_root,
         diagnostics,
+        resource_errors,
     })
 }
 
@@ -748,7 +905,7 @@ fn render_document(document: &Document, base: &RenderOptions) -> Result<Rendered
 fn assemble_fonts(
     system_fonts: bool,
     sheets: &[Arc<Stylesheet>],
-    loader: Option<&FileLoader>,
+    loader: Option<&dyn PageLoader>,
 ) -> Result<(Arc<FontSet>, usize, usize), RenderError> {
     let mut fonts = if system_fonts {
         shared_fonts().as_ref().clone()
@@ -771,7 +928,7 @@ fn assemble_fonts(
 fn install_authored_faces(
     fonts: &mut FontSet,
     sheets: &[Arc<Stylesheet>],
-    loader: &FileLoader,
+    loader: &dyn PageLoader,
 ) -> (usize, usize) {
     let mut installed = 0;
     let mut skipped = 0;
@@ -810,7 +967,7 @@ fn covers_whole_codespace(ranges: &[UnicodeRange]) -> bool {
 }
 
 /// First `url()` whose `format()` hint this renderer can parse, as raw bytes.
-fn load_face_bytes(sources: &[FontFaceSource], loader: &FileLoader) -> Option<Vec<u8>> {
+fn load_face_bytes(sources: &[FontFaceSource], loader: &dyn PageLoader) -> Option<Vec<u8>> {
     for source in sources {
         let FontFaceSource::Url { url, formats, .. } = source else {
             continue;

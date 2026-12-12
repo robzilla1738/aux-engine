@@ -12,6 +12,9 @@ ae-codec = { workspace = true }
 ae-css = { workspace = true }
 ae-dom = { workspace = true }
 ae-embed = { workspace = true }
+ae-encoding = { workspace = true }
+ae-net = { workspace = true }
+ae-url = { workspace = true }
 ae-layout = { workspace = true }
 ae-paint = { workspace = true }
 ae-raster = { workspace = true }

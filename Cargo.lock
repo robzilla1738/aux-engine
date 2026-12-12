@@ -354,13 +354,16 @@ dependencies = [
  "ae-css",
  "ae-dom",
  "ae-embed",
+ "ae-encoding",
  "ae-layout",
+ "ae-net",
  "ae-paint",
  "ae-raster",
  "ae-render-tree",
  "ae-runtime",
  "ae-style",
  "ae-text",
+ "ae-url",
 ]
 
 [[package]]

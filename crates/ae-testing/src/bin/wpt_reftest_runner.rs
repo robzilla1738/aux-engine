@@ -1012,7 +1012,8 @@ fn classify_render_error(error: &RenderError) -> RenderOutcome {
         | RenderError::Font(_)
         | RenderError::Encode(_)
         | RenderError::Xml(_)
-        | RenderError::Script(_) => None,
+        | RenderError::Script(_)
+        | RenderError::Network(_) => None,
     };
     match unsupported {
         Some(reason) => RenderOutcome::Unsupported(reason),

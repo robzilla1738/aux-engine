@@ -8,7 +8,11 @@
 //! matching `ae_storage::crypto` primitives. `exportKey` returns raw bytes
 //! only, and only when the key is extractable.
 //! `getRandomValues` and `randomUUID`
-//! draw from the operating-system random source.
+//! draw from the operating-system random source. HKDF and PBKDF2 `deriveBits`
+//! call [`ae_storage::crypto::hkdf_derive`] and
+//! [`ae_storage::crypto::pbkdf2_derive`]. Ed25519 `sign` and `verify` call
+//! [`ae_storage::crypto::Ed25519SigningKey`] and
+//! [`ae_storage::crypto::ed25519_verify`].
 //!
 //! `Crypto`, `SubtleCrypto`, and `CryptoKey` are ordinary objects branded
 //! through `primitive_id`, the same slot `TextEncoder` uses. A method call
@@ -21,14 +25,15 @@
 //! external handle the buffer finalizer would not recognize.
 
 use std::io::Read;
+use std::num::NonZeroU32;
 
 use ae_gc::external_table::ExternalTypeTag;
 use ae_gc::{ExternalHandle, Gc, GcError, GcScope};
 use ae_storage::crypto::{
     AesCtrParameters, AesGcmParameters, AesGcmTagLength, CryptoError, DigestAlgorithm,
-    SecureHashAlgorithm, aes_cbc_decrypt, aes_cbc_encrypt, aes_ctr_decrypt, aes_ctr_encrypt,
-    aes_gcm_decrypt, aes_gcm_encrypt, aes_kw_unwrap, aes_kw_wrap, digest_bytes, hmac_sign,
-    hmac_verify,
+    Ed25519SigningKey, SecureHashAlgorithm, aes_cbc_decrypt, aes_cbc_encrypt, aes_ctr_decrypt,
+    aes_ctr_encrypt, aes_gcm_decrypt, aes_gcm_encrypt, aes_kw_unwrap, aes_kw_wrap, digest_bytes,
+    ed25519_verify, hkdf_derive, hmac_sign, hmac_verify, pbkdf2_derive,
 };
 
 use super::exec_run::fail_gc;
@@ -64,6 +69,8 @@ pub(crate) const N_SUBTLE_EXPORT_KEY: u32 = 3189;
 pub(crate) const N_SUBTLE_WRAP_KEY: u32 = 3190;
 /// `SubtleCrypto.unwrapKey`.
 pub(crate) const N_SUBTLE_UNWRAP_KEY: u32 = 3191;
+/// `SubtleCrypto.deriveBits`.
+pub(crate) const N_SUBTLE_DERIVE_BITS: u32 = 3192;
 
 /// `primitive_id` brand of the realm's `crypto` object.
 const CRYPTO_BRAND: u32 = 0x4352_5950;
@@ -81,6 +88,11 @@ const USE_ENCRYPT: u32 = 4;
 const USE_DECRYPT: u32 = 8;
 const USE_WRAP: u32 = 16;
 const USE_UNWRAP: u32 = 32;
+const USE_DERIVE_BITS: u32 = 64;
+/// `func_id` of an Ed25519 private seed.
+const ED25519_PRIVATE: u32 = 1;
+/// `func_id` of an Ed25519 public key.
+const ED25519_PUBLIC: u32 = 2;
 
 /// `getRandomValues` refuses views larger than this many bytes.
 ///
@@ -89,7 +101,7 @@ const RANDOM_QUOTA: usize = 65_536;
 
 /// Whether `id` is dispatched by [`call`].
 pub(crate) fn owns(id: u32) -> bool {
-    (N_SUBTLE_DIGEST..=N_SUBTLE_UNWRAP_KEY).contains(&id)
+    (N_SUBTLE_DIGEST..=N_SUBTLE_DERIVE_BITS).contains(&id)
 }
 
 /// Dispatches `Crypto` and `SubtleCrypto` natives.
@@ -127,6 +139,7 @@ pub(crate) fn call<'gc>(
             arg(6),
             construct,
         ),
+        N_SUBTLE_DERIVE_BITS => derive_bits(vm, this, arg(0), arg(1), arg(2), construct),
         _ => Err(host("unknown subtle crypto native")),
     }
 }
@@ -201,6 +214,15 @@ pub(crate) fn install<'gc>(
         false,
     )?;
     def_gc(scope, subtle, "unwrapKey", unwrap_key, true, true, true)?;
+    let derive_bits = make_fn(
+        scope,
+        "deriveBits",
+        3,
+        N_SUBTLE_DERIVE_BITS,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, subtle, "deriveBits", derive_bits, true, true, true)?;
 
     let random_values = make_fn(
         scope,
@@ -354,6 +376,17 @@ fn import_key<'gc>(
                 canonical,
             );
         }
+        if name.eq_ignore_ascii_case("HKDF") || name.eq_ignore_ascii_case("PBKDF2") {
+            let canonical = if name.eq_ignore_ascii_case("HKDF") {
+                "HKDF"
+            } else {
+                "PBKDF2"
+            };
+            return import_derivation_key(vm, format, key_data, extractable, usages, canonical);
+        }
+        if name.eq_ignore_ascii_case("Ed25519") {
+            return import_ed25519(vm, format, key_data, extractable, usages);
+        }
         if !name.eq_ignore_ascii_case("HMAC") {
             return reject_named(vm, "NotSupportedError", "Unrecognized import algorithm");
         }
@@ -399,7 +432,13 @@ fn sign<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
-        require_hmac_operation(vm, algorithm)?;
+        let name = algorithm_name(vm, algorithm)?;
+        if name.eq_ignore_ascii_case("Ed25519") {
+            return sign_ed25519(vm, key, data);
+        }
+        if !name.eq_ignore_ascii_case("HMAC") {
+            return reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm");
+        }
         let loaded = load_hmac_key(vm, key)?;
         if !loaded.sign {
             return reject_named(
@@ -436,7 +475,13 @@ fn verify<'gc>(
         return Err(vm.type_error("Illegal invocation"));
     }
     promise_of(vm, |vm| {
-        require_hmac_operation(vm, algorithm)?;
+        let name = algorithm_name(vm, algorithm)?;
+        if name.eq_ignore_ascii_case("Ed25519") {
+            return verify_ed25519(vm, key, signature, data);
+        }
+        if !name.eq_ignore_ascii_case("HMAC") {
+            return reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm");
+        }
         let loaded = load_hmac_key(vm, key)?;
         if !loaded.verify {
             return reject_named(
@@ -499,15 +544,6 @@ fn normalize_digest(name: &str) -> Option<DigestAlgorithm> {
         "sha-384" => Some(DigestAlgorithm::Sha384),
         "sha-512" => Some(DigestAlgorithm::Sha512),
         _ => None,
-    }
-}
-
-fn require_hmac_operation<'gc>(vm: &mut Interp<'gc>, algorithm: Val<'gc>) -> Result<(), Fail<'gc>> {
-    let name = algorithm_name(vm, algorithm)?;
-    if name.eq_ignore_ascii_case("HMAC") {
-        Ok(())
-    } else {
-        reject_named(vm, "NotSupportedError", "Unrecognized signature algorithm")
     }
 }
 
@@ -1124,7 +1160,12 @@ fn load_secret_key<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<SecretKey
     if brand != KEY_BRAND {
         return Err(vm.type_error("CryptoKey is required"));
     }
-    if name != "HMAC" && aes_algorithm(&name).is_none() {
+    if name != "HMAC"
+        && aes_algorithm(&name).is_none()
+        && name != "HKDF"
+        && name != "PBKDF2"
+        && name != "Ed25519"
+    {
         return reject_named(
             vm,
             "NotSupportedError",
@@ -1725,6 +1766,532 @@ fn load_aes_key<'gc>(
     })
 }
 
+/// `SubtleCrypto.deriveBits(algorithm, baseKey, length)`.
+///
+/// Spec: Web Cryptography API Level 2 §14.3.8, §33.4.1 (HKDF), and §34.4.1
+/// (PBKDF2). `length` is a bit count. Null and a non-multiple of 8 reject.
+/// SHA-1 is not a derivation hash in `ae-storage`.
+fn derive_bits<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    length: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("SubtleCrypto.deriveBits is not a constructor"));
+    }
+    if !is_subtle(vm, this)? {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    promise_of(vm, |vm| {
+        let name = algorithm_name(vm, algorithm)?;
+        if name.eq_ignore_ascii_case("HKDF") {
+            return derive_hkdf(vm, algorithm, key, length);
+        }
+        if name.eq_ignore_ascii_case("PBKDF2") {
+            return derive_pbkdf2(vm, algorithm, key, length);
+        }
+        reject_named(vm, "NotSupportedError", "Unrecognized derivation algorithm")
+    })
+}
+
+fn derive_hkdf<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    length: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let loaded = load_derivation_key(vm, key, "HKDF")?;
+    let hash = derivation_hash(vm, algorithm, "HKDF")?;
+    let salt = required_bytes(vm, algorithm, "salt", "HKDF")?;
+    let info = required_bytes(vm, algorithm, "info", "HKDF")?;
+    let bytes = derive_byte_length(vm, length)?;
+    let mut out = vec![0_u8; bytes];
+    hkdf_derive(hash, &salt, &loaded, &info, &mut out).map_err(|error| kdf_failure(vm, error))?;
+    let buffer = new_array_buffer(vm, out)?;
+    Ok(Val::from_cell(buffer))
+}
+
+fn derive_pbkdf2<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    key: Val<'gc>,
+    length: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let loaded = load_derivation_key(vm, key, "PBKDF2")?;
+    let hash = derivation_hash(vm, algorithm, "PBKDF2")?;
+    let salt = required_bytes(vm, algorithm, "salt", "PBKDF2")?;
+    let iterations = pbkdf2_iterations(vm, algorithm)?;
+    let bytes = derive_byte_length(vm, length)?;
+    let mut out = vec![0_u8; bytes];
+    pbkdf2_derive(hash, iterations, &salt, &loaded, &mut out)
+        .map_err(|error| kdf_failure(vm, error))?;
+    let buffer = new_array_buffer(vm, out)?;
+    Ok(Val::from_cell(buffer))
+}
+
+fn derivation_hash<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    which: &str,
+) -> Result<SecureHashAlgorithm, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error(&format!("{which} parameters are missing a hash")));
+    }
+    let hash = vm.get_str(algorithm, "hash")?;
+    if vm.is_undefined(hash) {
+        return Err(vm.type_error(&format!("{which} parameters are missing a hash")));
+    }
+    let name = algorithm_name(vm, hash)?;
+    match name.to_ascii_lowercase().as_str() {
+        "sha-256" => Ok(SecureHashAlgorithm::Sha256),
+        "sha-384" => Ok(SecureHashAlgorithm::Sha384),
+        "sha-512" => Ok(SecureHashAlgorithm::Sha512),
+        "sha-1" => reject_named(vm, "NotSupportedError", "SHA-1 derivation is not supported"),
+        _ => reject_named(vm, "NotSupportedError", "Unrecognized derivation hash"),
+    }
+}
+
+fn required_bytes<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+    field: &str,
+    which: &str,
+) -> Result<Vec<u8>, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error(&format!("{which} parameters are missing {field}")));
+    }
+    let value = vm.get_str(algorithm, field)?;
+    if vm.is_undefined(value) {
+        return Err(vm.type_error(&format!("{which} parameters are missing {field}")));
+    }
+    let Some(bytes) = buffer_source(vm, value, "deriveBits")? else {
+        return Err(vm.type_error(&format!("{which} {field} must be a BufferSource")));
+    };
+    Ok(bytes)
+}
+
+fn pbkdf2_iterations<'gc>(
+    vm: &mut Interp<'gc>,
+    algorithm: Val<'gc>,
+) -> Result<NonZeroU32, Fail<'gc>> {
+    if !vm.is_object(algorithm)? {
+        return Err(vm.type_error("PBKDF2 parameters are missing iterations"));
+    }
+    let value = vm.get_str(algorithm, "iterations")?;
+    if vm.is_undefined(value) {
+        return Err(vm.type_error("PBKDF2 parameters are missing iterations"));
+    }
+    let number = vm.to_number(value)?;
+    if !number.is_finite() || number < 0.0 || number > f64::from(u32::MAX) {
+        return Err(vm.type_error("PBKDF2 iterations are out of range"));
+    }
+    let count = number.trunc() as u32;
+    NonZeroU32::new(count).map_or_else(
+        || {
+            reject_named(
+                vm,
+                "OperationError",
+                "PBKDF2 iterations must be greater than zero",
+            )
+        },
+        Ok,
+    )
+}
+
+fn derive_byte_length<'gc>(vm: &mut Interp<'gc>, length: Val<'gc>) -> Result<usize, Fail<'gc>> {
+    if vm.is_undefined(length) || vm.is_null(length) {
+        return reject_named(
+            vm,
+            "OperationError",
+            "deriveBits length is required for this algorithm",
+        );
+    }
+    let number = vm.to_number(length)?;
+    if !number.is_finite() || number < 0.0 || number > f64::from(u32::MAX) {
+        return Err(vm.type_error("deriveBits length is out of range"));
+    }
+    let bits = number.trunc() as u32;
+    if !bits.is_multiple_of(8) {
+        return reject_named(
+            vm,
+            "OperationError",
+            "deriveBits length must be a multiple of 8",
+        );
+    }
+    usize::try_from(bits / 8).map_err(|_| host("deriveBits length overflow"))
+}
+
+fn kdf_failure<'gc>(vm: &mut Interp<'gc>, error: CryptoError) -> Fail<'gc> {
+    match vm.dom_exception_value("OperationError", &error.to_string()) {
+        Ok(value) => Fail::Throw(value),
+        Err(fail) => fail,
+    }
+}
+
+fn load_derivation_key<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+    expected: &str,
+) -> Result<Vec<u8>, Fail<'gc>> {
+    let (name, usages, text) = load_branded_key(vm, key)?;
+    if name != expected {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            &format!("CryptoKey algorithm is not {expected}"),
+        );
+    }
+    if usages & USE_DERIVE_BITS == 0 {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey usages do not include deriveBits",
+        );
+    }
+    decode_hex(&text).map_err(host)
+}
+
+fn import_derivation_key<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+    key_data: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+    name: &'static str,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let format = key_format(vm, format)?;
+    if format != KeyFormat::Raw {
+        return reject_named(
+            vm,
+            "NotSupportedError",
+            &format!("{name} import only supports raw keys"),
+        );
+    }
+    let Some(bytes) = buffer_source(vm, key_data, "import")? else {
+        return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
+    };
+    let uses = derivation_usages(vm, usages, name)?;
+    let extractable = vm.to_boolean(extractable)?;
+    install_named_key(
+        vm,
+        name,
+        &bytes,
+        USE_DERIVE_BITS,
+        0,
+        extractable,
+        "secret",
+        &uses,
+    )
+}
+
+fn derivation_usages<'gc>(
+    vm: &mut Interp<'gc>,
+    usages: Val<'gc>,
+    name: &str,
+) -> Result<Vec<&'static str>, Fail<'gc>> {
+    let mut names = Vec::new();
+    let mut saw_bits = false;
+    for usage in usage_strings(vm, usages)? {
+        match usage.as_str() {
+            "deriveBits" if saw_bits => {
+                return reject_named(vm, "SyntaxError", "Duplicate key usage");
+            }
+            "deriveBits" => {
+                saw_bits = true;
+                names.push("deriveBits");
+            }
+            "deriveKey" => {
+                return reject_named(vm, "NotSupportedError", "deriveKey is not implemented");
+            }
+            "encrypt" | "decrypt" | "sign" | "verify" | "wrapKey" | "unwrapKey" => {
+                return reject_named(
+                    vm,
+                    "SyntaxError",
+                    &format!("{name} key usage must be deriveBits"),
+                );
+            }
+            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
+        }
+    }
+    if !saw_bits {
+        return reject_named(
+            vm,
+            "SyntaxError",
+            &format!("{name} key usages must not be empty"),
+        );
+    }
+    Ok(names)
+}
+
+fn sign_ed25519<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+    data: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let loaded = load_ed25519_key(vm, key, ED25519_PRIVATE, USE_SIGN, "sign")?;
+    let Some(message) = buffer_source(vm, data, "sign")? else {
+        return Err(vm.type_error("SubtleCrypto.sign requires a BufferSource"));
+    };
+    let seed: [u8; 32] = loaded
+        .try_into()
+        .map_err(|_| host("Ed25519 private key is corrupt"))?;
+    let signing = Ed25519SigningKey::from_seed(&seed).map_err(|error| kdf_failure(vm, error))?;
+    let signature = signing
+        .sign(&message)
+        .map_err(|error| kdf_failure(vm, error))?;
+    let buffer = new_array_buffer(vm, signature.to_vec())?;
+    Ok(Val::from_cell(buffer))
+}
+
+fn verify_ed25519<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+    signature: Val<'gc>,
+    data: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let loaded = load_ed25519_key(vm, key, ED25519_PUBLIC, USE_VERIFY, "verify")?;
+    let Some(signature) = buffer_source(vm, signature, "verify")? else {
+        return Err(vm.type_error("SubtleCrypto.verify requires a signature BufferSource"));
+    };
+    let Some(message) = buffer_source(vm, data, "verify")? else {
+        return Err(vm.type_error("SubtleCrypto.verify requires a BufferSource"));
+    };
+    let Ok(public): Result<[u8; 32], _> = loaded.try_into() else {
+        return Err(host("Ed25519 public key is corrupt"));
+    };
+    if signature.len() != 64 {
+        return Ok(Val::bool(false));
+    }
+    let mut signature_bytes = [0_u8; 64];
+    signature_bytes.copy_from_slice(&signature);
+    Ok(Val::bool(ed25519_verify(
+        &public,
+        &message,
+        &signature_bytes,
+    )))
+}
+
+fn import_ed25519<'gc>(
+    vm: &mut Interp<'gc>,
+    format: Val<'gc>,
+    key_data: Val<'gc>,
+    extractable: Val<'gc>,
+    usages: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let format = key_format(vm, format)?;
+    if format != KeyFormat::Raw {
+        return reject_named(
+            vm,
+            "NotSupportedError",
+            "Ed25519 import only supports raw keys",
+        );
+    }
+    let Some(bytes) = buffer_source(vm, key_data, "import")? else {
+        return Err(vm.type_error("SubtleCrypto.importKey requires a BufferSource"));
+    };
+    if bytes.len() != 32 {
+        return reject_named(vm, "DataError", "Ed25519 raw key must be 32 bytes");
+    }
+    let (func_id, usage_bit, key_type, names) = ed25519_import_usage(vm, usages)?;
+    let extractable = vm.to_boolean(extractable)?;
+    install_named_key(
+        vm,
+        "Ed25519",
+        &bytes,
+        usage_bit,
+        func_id,
+        extractable,
+        key_type,
+        &names,
+    )
+}
+
+fn ed25519_import_usage<'gc>(
+    vm: &mut Interp<'gc>,
+    usages: Val<'gc>,
+) -> Result<(u32, u32, &'static str, Vec<&'static str>), Fail<'gc>> {
+    let mut sign = false;
+    let mut verify = false;
+    for usage in usage_strings(vm, usages)? {
+        match usage.as_str() {
+            "sign" if sign => return reject_named(vm, "SyntaxError", "Duplicate key usage"),
+            "sign" => sign = true,
+            "verify" if verify => return reject_named(vm, "SyntaxError", "Duplicate key usage"),
+            "verify" => verify = true,
+            "encrypt" | "decrypt" | "deriveKey" | "deriveBits" | "wrapKey" | "unwrapKey" => {
+                return reject_named(
+                    vm,
+                    "SyntaxError",
+                    "Ed25519 key usage must be sign or verify",
+                );
+            }
+            _ => return Err(vm.type_error("Key usage is not a recognized KeyUsage")),
+        }
+    }
+    if sign && verify {
+        return reject_named(
+            vm,
+            "SyntaxError",
+            "Ed25519 key cannot be both a private and a public key",
+        );
+    }
+    if sign {
+        return Ok((ED25519_PRIVATE, USE_SIGN, "private", vec!["sign"]));
+    }
+    if verify {
+        return Ok((ED25519_PUBLIC, USE_VERIFY, "public", vec!["verify"]));
+    }
+    reject_named(vm, "SyntaxError", "Ed25519 key usages must not be empty")
+}
+
+fn load_ed25519_key<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+    func_id: u32,
+    usage_bit: u32,
+    operation: &str,
+) -> Result<Vec<u8>, Fail<'gc>> {
+    let (name, stored_id, usages, text) = load_branded_key_id(vm, key)?;
+    if name != "Ed25519" {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            "CryptoKey algorithm is not Ed25519",
+        );
+    }
+    if stored_id != func_id || usages & usage_bit == 0 {
+        return reject_named(
+            vm,
+            "InvalidAccessError",
+            &format!("CryptoKey usages do not include {operation}"),
+        );
+    }
+    decode_hex(&text).map_err(host)
+}
+
+fn usage_strings<'gc>(vm: &mut Interp<'gc>, usages: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+    if !vm.is_object(usages)? {
+        return Err(vm.type_error("keyUsages must be a sequence"));
+    }
+    let length_value = vm.get_str(usages, "length")?;
+    let length = vm.to_number(length_value)?;
+    let count = crate::value::to_uint32(length);
+    let mut names = Vec::new();
+    for index in 0..count {
+        let item = vm.get_index(usages, index)?;
+        names.push(vm.to_string(item)?);
+    }
+    Ok(names)
+}
+
+fn load_branded_key<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+) -> Result<(String, u32, String), Fail<'gc>> {
+    let (name, _func_id, usages, text) = load_branded_key_id(vm, key)?;
+    Ok((name, usages, text))
+}
+
+fn load_branded_key_id<'gc>(
+    vm: &mut Interp<'gc>,
+    key: Val<'gc>,
+) -> Result<(String, u32, u32, String), Fail<'gc>> {
+    let Some(cell) = key.cell() else {
+        return Err(vm.type_error("CryptoKey is required"));
+    };
+    if vm.kind(cell)? != KIND_ORDINARY {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    let (brand, name, func_id, usages, text) = {
+        let object = vm.scope.get(cell).map_err(fail_gc)?;
+        (
+            object.primitive_id,
+            object.name.clone(),
+            object.func_id,
+            object.iter_index,
+            object.text.clone(),
+        )
+    };
+    if brand != KEY_BRAND {
+        return Err(vm.type_error("CryptoKey is required"));
+    }
+    Ok((name, func_id, usages, text))
+}
+
+fn install_named_key<'gc>(
+    vm: &mut Interp<'gc>,
+    name: &str,
+    bytes: &[u8],
+    usage_bits: u32,
+    func_id: u32,
+    extractable: bool,
+    key_type: &str,
+    usage_names: &[&str],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let object = vm.new_object()?;
+    let Some(cell) = object.cell() else {
+        return Err(host("CryptoKey allocation returned no cell"));
+    };
+    let encoded = encode_hex(bytes);
+    vm.scope
+        .mutate_cell(cell, |object, _| {
+            object.primitive_id = KEY_BRAND;
+            object.func_id = func_id;
+            object.iter_index = usage_bits;
+            name.clone_into(&mut object.name);
+            object.text = encoded;
+        })
+        .map_err(fail_gc)?;
+    let type_name = vm.new_string(key_type)?;
+    vm.def_val(
+        cell,
+        &PKey::Str("type".to_owned()),
+        type_name,
+        false,
+        true,
+        true,
+    )?;
+    vm.def_val(
+        cell,
+        &PKey::Str("extractable".to_owned()),
+        Val::bool(extractable),
+        false,
+        true,
+        true,
+    )?;
+    let algorithm = vm.new_object()?;
+    let algorithm_name = vm.new_string(name)?;
+    vm.create_data_str(algorithm, "name", algorithm_name)?;
+    vm.def_val(
+        cell,
+        &PKey::Str("algorithm".to_owned()),
+        algorithm,
+        false,
+        true,
+        true,
+    )?;
+    let list = vm.new_array()?;
+    for (index, usage) in usage_names.iter().enumerate() {
+        let index = u32::try_from(index).map_err(|_| host("too many key usages"))?;
+        let usage_name = vm.new_string(usage)?;
+        vm.create_data_index(list, index, usage_name)?;
+    }
+    vm.def_val(
+        cell,
+        &PKey::Str("usages".to_owned()),
+        list,
+        false,
+        true,
+        true,
+    )?;
+    let tag = vm.new_string("CryptoKey")?;
+    vm.def_val(cell, &PKey::Sym(SYM_TO_STRING_TAG), tag, false, false, true)?;
+    Ok(object)
+}
+
 fn reject_named<'gc, T>(vm: &mut Interp<'gc>, name: &str, message: &str) -> Result<T, Fail<'gc>> {
     Err(Fail::Throw(vm.dom_exception_value(name, message)?))
 }
@@ -2060,9 +2627,11 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use ae_storage::crypto::{
         AesCtrParameters, AesGcmParameters, AesGcmTagLength, SecureHashAlgorithm, aes_cbc_encrypt,
-        aes_ctr_encrypt, aes_gcm_encrypt, aes_kw_wrap, hmac_sign,
+        aes_ctr_encrypt, aes_gcm_encrypt, aes_kw_wrap, hkdf_derive, hmac_sign, pbkdf2_derive,
     };
 
     use crate::{Realm, VmError};
@@ -2864,6 +3433,196 @@ mod tests {
             )?,
             "4,7"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hkdf_derive_bits_matches_rfc5869_a1() -> Result<(), VmError> {
+        let ikm = vec![0x0b_u8; 22];
+        let salt = hex_bytes("000102030405060708090a0b0c")?;
+        let info = hex_bytes("f0f1f2f3f4f5f6f7f8f9")?;
+        let mut expected = vec![0_u8; 42];
+        hkdf_derive(
+            SecureHashAlgorithm::Sha256,
+            &salt,
+            &ikm,
+            &info,
+            &mut expected,
+        )
+        .map_err(|error| VmError::Host(error.to_string()))?;
+        assert_eq!(
+            super::encode_hex(&expected),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var out = 'pending';
+            var badLength = 'pending';
+            crypto.subtle.importKey('raw', {ikm}, 'HKDF', false, ['deriveBits']).then(
+              function (key) {{
+                return crypto.subtle.deriveBits({{
+                  name: 'HKDF', hash: 'SHA-256', salt: {salt}, info: {info}
+                }}, key, 336).then(
+                  function (buffer) {{ out = hex(buffer); }},
+                  function (error) {{ out = error.name; }}
+                );
+              }},
+              function (error) {{ out = 'import:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', {ikm}, 'HKDF', false, ['deriveBits']).then(
+              function (key) {{
+                return crypto.subtle.deriveBits({{
+                  name: 'HKDF', hash: 'SHA-256', salt: {salt}, info: {info}
+                }}, key, 12).then(
+                  function () {{ badLength = 'ok'; }},
+                  function (error) {{ badLength = error.name; }}
+                );
+              }}
+            );
+            ",
+            ikm = js_bytes(&ikm),
+            salt = js_bytes(&salt),
+            info = js_bytes(&info),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "out")?, super::encode_hex(&expected));
+        assert_eq!(eval(&mut realm, "badLength")?, "OperationError");
+        assert_eq!(eval(&mut realm, "crypto.subtle.deriveBits.length")?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn pbkdf2_derive_bits_matches_the_one_iteration_vector() -> Result<(), VmError> {
+        let password = b"password";
+        let salt = b"salt";
+        let mut expected = vec![0_u8; 32];
+        let iterations =
+            NonZeroU32::new(1).ok_or_else(|| VmError::Host("iterations".to_owned()))?;
+        pbkdf2_derive(
+            SecureHashAlgorithm::Sha256,
+            iterations,
+            salt,
+            password,
+            &mut expected,
+        )
+        .map_err(|error| VmError::Host(error.to_string()))?;
+        assert_eq!(
+            super::encode_hex(&expected),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var out = 'pending';
+            var zero = 'pending';
+            crypto.subtle.importKey('raw', {password}, 'PBKDF2', false, ['deriveBits']).then(
+              function (key) {{
+                return crypto.subtle.deriveBits({{
+                  name: 'PBKDF2', hash: 'SHA-256', salt: {salt}, iterations: 1
+                }}, key, 256).then(
+                  function (buffer) {{ out = hex(buffer); }},
+                  function (error) {{ out = error.name; }}
+                );
+              }},
+              function (error) {{ out = 'import:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', {password}, 'PBKDF2', false, ['deriveBits']).then(
+              function (key) {{
+                return crypto.subtle.deriveBits({{
+                  name: 'PBKDF2', hash: 'SHA-256', salt: {salt}, iterations: 0
+                }}, key, 256).then(
+                  function () {{ zero = 'ok'; }},
+                  function (error) {{ zero = error.name; }}
+                );
+              }}
+            );
+            ",
+            password = js_bytes(password),
+            salt = js_bytes(salt),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "out")?, super::encode_hex(&expected));
+        assert_eq!(eval(&mut realm, "zero")?, "OperationError");
+        Ok(())
+    }
+
+    #[test]
+    fn ed25519_sign_and_verify_match_rfc8032_empty_message() -> Result<(), VmError> {
+        let seed = hex_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?;
+        let public = hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?;
+        let signature = hex_bytes(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        )?;
+        let mut realm = Realm::new()?;
+        let source = format!(
+            r"
+            function hex(buffer) {{
+              var view = new Uint8Array(buffer);
+              var parts = [];
+              for (var i = 0; i < view.length; i++) {{
+                var byte = view[i].toString(16);
+                parts.push(byte.length === 1 ? '0' + byte : byte);
+              }}
+              return parts.join('');
+            }}
+            var signed = 'pending';
+            var verified = 'pending';
+            var forged = 'pending';
+            var empty = new Uint8Array([]);
+            crypto.subtle.importKey('raw', {seed}, 'Ed25519', false, ['sign']).then(
+              function (key) {{
+                return crypto.subtle.sign('Ed25519', key, empty).then(
+                  function (buffer) {{ signed = hex(buffer); }},
+                  function (error) {{ signed = error.name; }}
+                );
+              }},
+              function (error) {{ signed = 'import:' + error.name; }}
+            );
+            crypto.subtle.importKey('raw', {public}, 'Ed25519', true, ['verify']).then(
+              function (key) {{
+                return crypto.subtle.verify('Ed25519', key, {signature}, empty).then(
+                  function (ok) {{
+                    verified = ok ? 'yes' : 'no';
+                    var bad = new Uint8Array({signature});
+                    bad[0] = bad[0] ^ 1;
+                    return crypto.subtle.verify('Ed25519', key, bad, empty).then(
+                      function (ok2) {{ forged = ok2 ? 'yes' : 'no'; }},
+                      function (error) {{ forged = error.name; }}
+                    );
+                  }},
+                  function (error) {{ verified = error.name; }}
+                );
+              }},
+              function (error) {{ verified = 'import:' + error.name; }}
+            );
+            ",
+            seed = js_bytes(&seed),
+            public = js_bytes(&public),
+            signature = js_bytes(&signature),
+        );
+        eval(&mut realm, &source)?;
+        assert_eq!(eval(&mut realm, "signed")?, super::encode_hex(&signature));
+        assert_eq!(eval(&mut realm, "verified")?, "yes");
+        assert_eq!(eval(&mut realm, "forged")?, "no");
         Ok(())
     }
 
